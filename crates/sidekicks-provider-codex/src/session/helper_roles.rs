@@ -3,7 +3,7 @@
 //! starts that helper, and the conversation pointed at each file by name. The folder is rewritten
 //! at every start and resume, and removed with the session's other daemon state.
 
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -14,8 +14,11 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_std::file::atomic_write::write_file_atomically;
 
+use crate::thread::settings::{ADDITIONAL_TOOL_SWITCHES, SHELL_TOOL_FEATURE_KEY};
+use crate::tools::{CODEX_COMMAND_TOOL, CodexBuiltInAccess};
+
 /// A role file is readable and writable by the person alone.
-const ROLE_FILE_MODE: u32 = 0o600;
+pub(crate) const ROLE_FILE_MODE: u32 = 0o600;
 
 /// One helper as the conversation's config names it: its role and the file that defines it.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -28,22 +31,15 @@ pub(crate) struct CodexHelperRole {
     pub(crate) config_file: PathBuf,
 }
 
-/// A definition member a Codex role file has no place for, so the file carries none of it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CodexRoleFileWithheldField {
-    /// The tools the helper may use.
-    Tools,
-    /// How many turns the helper may take.
-    MaxTurns,
-}
-
 // One role file as Codex reads it: `name`, `description` and `developer_instructions` always,
 // since Codex skips a role file without them, then the model and effort where set.
 #[derive(Serialize)]
 struct CodexRoleFile<'definition> {
     name: &'definition str,
     description: &'definition str,
-    developer_instructions: &'definition str,
+    developer_instructions: String,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    features: BTreeMap<&'static str, bool>,
     #[serde(skip_serializing_if = "Option::is_none")]
     model: Option<&'definition str>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -118,45 +114,30 @@ pub(crate) async fn remove_codex_helper_roles(
         .map_err(|error| DriverError::Internal(Box::new(error)))
 }
 
-/// The members of `definition` a Codex role file cannot carry, in a fixed order.
-pub(crate) fn read_codex_role_file_withheld_fields(
-    definition: &SubagentDefinition,
-) -> Vec<CodexRoleFileWithheldField> {
-    [
-        definition
-            .tools
-            .is_some()
-            .then_some(CodexRoleFileWithheldField::Tools),
-        definition
-            .max_turns
-            .is_some()
-            .then_some(CodexRoleFileWithheldField::MaxTurns),
-    ]
-    .into_iter()
-    .flatten()
-    .collect()
-}
-
-impl CodexRoleFileWithheldField {
-    /// The member's name as a definition spells it.
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Tools => "tools",
-            Self::MaxTurns => "maxTurns",
-        }
-    }
-}
-
 // The role file's TOML for one helper.
 fn compose_codex_role_file(definition: &SubagentDefinition) -> String {
+    let mut developer_instructions = definition.prompt.clone();
+    let mut features = BTreeMap::new();
+    if let Some(access) = CodexBuiltInAccess::for_helper(definition) {
+        access.add_to_instructions(&mut developer_instructions);
+        let shell = access
+            .denies(CODEX_COMMAND_TOOL)
+            .then_some(SHELL_TOOL_FEATURE_KEY);
+        for key in ADDITIONAL_TOOL_SWITCHES.into_iter().chain(shell) {
+            if let Some(feature) = key.strip_prefix("features.") {
+                features.insert(feature, false);
+            }
+        }
+    }
     let role_file = CodexRoleFile {
         name: &definition.name,
         description: &definition.description,
-        developer_instructions: &definition.prompt,
+        developer_instructions,
+        features,
         model: definition.model.as_ref().map(FreeFormText::as_str),
         model_reasoning_effort: definition.effort.as_ref().map(FreeFormText::as_str),
     };
-    toml::to_string(&role_file).expect("a role file's members are TOML strings")
+    toml::to_string(&role_file).expect("the role settings serialize to TOML")
 }
 
 // The file's name: its place in the list keeps two names apart that differ only in characters a

@@ -89,17 +89,40 @@ pub struct WorkflowCost {
     pub provider_account_id: ProviderAccountId,
 }
 
-/// A spent provider account as a wait names it: its id, its provider and the label every surface
-/// names an account by, so no account id reaches the screen.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+/// A wait names its account by provider and label while the account is still registered.
+/// Its id groups waits even when the account has since been removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+#[garde(custom(|account: &Self, (): &()| {
+    if account.provider.is_some() == account.label.is_some() {
+        Ok(())
+    } else {
+        Err(garde::Error::new("a spent account's provider and label travel together"))
+    }
+}))]
+#[schemars(extend("type" = "object", "dependentRequired" = {
+    "provider": ["label"], "label": ["provider"],
+}))]
 pub struct WorkflowSpentAccount {
     /// The account.
     pub provider_account_id: ProviderAccountId,
-    /// Its provider.
-    pub provider: ProviderId,
-    /// Its label.
-    pub label: FreeFormText<PROVIDER_ACCOUNT_LABEL_MAX_LEN>,
+    /// Its provider while registered.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderId")]
+    pub provider: Option<ProviderId>,
+    /// Its label while registered.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_ACCOUNT_LABEL_MAX_LEN>")]
+    pub label: Option<FreeFormText<PROVIDER_ACCOUNT_LABEL_MAX_LEN>>,
 }
 
 /// One input slot's feed: the node, its output and which execution of it fed the slot.
@@ -388,6 +411,7 @@ workflow_step! {
     /// wait resumes itself.
     pub struct WorkflowAccountWaitingStep {
         /// The spent account.
+        #[garde(dive)]
         pub wait_account: WorkflowSpentAccount,
         /// When the wait resumes itself; absent where none is armed, when only the person resumes
         /// it.
@@ -444,7 +468,7 @@ workflow_step! {
         )]
         #[schemars(with = "Never")]
         pub wait_account: Option<Never>,
-        /// Never present: only an account wait resumes itself.
+        /// Never present: only account waits and timers resume themselves.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -461,8 +485,14 @@ workflow_step! {
         #[schemars(with = "WireInstant")]
         #[garde(dive)]
         pub wait_deadline_at: Option<WireInstant>,
-        /// The question the chat reply answers.
-        pub question: WorkflowStepQuestion,
+        /// The question, once its card has been posted.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WorkflowStepQuestion")]
+        pub question: Option<WorkflowStepQuestion>,
         /// Never present: a waiting step's process has not ended.
         #[serde(
             default,
@@ -492,7 +522,7 @@ workflow_step! {
         )]
         #[schemars(with = "Never")]
         pub wait_account: Option<Never>,
-        /// Never present: only an account wait resumes itself.
+        /// Never present: only account waits and timers resume themselves.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -546,7 +576,7 @@ workflow_step! {
         )]
         #[schemars(with = "Never")]
         pub wait_account: Option<Never>,
-        /// Never present: only an account wait resumes itself.
+        /// Never present: only account waits and timers resume themselves.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -554,6 +584,53 @@ workflow_step! {
         )]
         #[schemars(with = "Never")]
         pub resume_at: Option<Never>,
+        /// Never present: only a wait on a person gives up.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub wait_deadline_at: Option<Never>,
+        /// Never present: only a chat reply holds a question.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub question: Option<Never>,
+        /// Never present: a waiting step's process has not ended.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub process_exit: Option<Never>,
+        /// Never present: nobody has answered a waiting step.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub resolution: Option<Never>,
+    }
+
+    /// A timer resumes itself at the specified instant.
+    pub struct WorkflowTimerWaitingStep {
+        /// Never present: only an account wait names an account.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub wait_account: Option<Never>,
+        /// When the timer fires.
+        #[garde(dive)]
+        pub resume_at: WireInstant,
         /// Never present: only a wait on a person gives up.
         #[serde(
             default,
@@ -729,6 +806,8 @@ pub enum WorkflowWaitingStep {
     Form(#[garde(dive)] WorkflowPersonWaitingStep),
     /// The chain's question.
     Chain(#[garde(dive)] WorkflowChainWaitingStep),
+    /// A timer.
+    Timer(#[garde(dive)] WorkflowTimerWaitingStep),
 }
 
 /// One execution of one node, told apart by its `status`. `executionIndex` is per run and

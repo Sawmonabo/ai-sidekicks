@@ -4,13 +4,14 @@
 import type { AppFacts } from "./app-facts.js";
 import type { PreloadApi } from "./preload-api.js";
 
-/** The channels the preload invokes, by bridge member; main answers each but the updater's. */
+/** The channels the preload invokes, by bridge member. */
 export const BRIDGE_CHANNELS = {
   closeDaemonSubscription: "daemon.unsubscribe",
   requestDaemonStart: "daemon.requestStart",
   readMachineSettings: "machineSettings.read",
   writeMachineSettings: "machineSettings.write",
   showOpenDialog: "native.showOpenDialog",
+  showSaveDialog: "native.showSaveDialog",
   getDroppedFileRef: "native.getDroppedFileRef",
   savePastedImage: "native.savePastedImage",
   openExternal: "native.openExternal",
@@ -43,12 +44,6 @@ export const BRIDGE_CHANNELS = {
 
 /** A channel the preload invokes. */
 export type InvokedBridgeChannel = (typeof BRIDGE_CHANNELS)[keyof typeof BRIDGE_CHANNELS];
-
-/**
- * The updater's channels. Main has no updater yet, so nothing answers them and a call on one
- * rejects with Electron's own no-handler error.
- */
-export type UpdaterBridgeChannel = Extract<InvokedBridgeChannel, `update.${string}`>;
 
 /**
  * The channel a topic main serves opens on: the daemon's status and the machine settings' feed.
@@ -101,19 +96,12 @@ type BridgeMember = Exclude<
   "window.lastUsedWindowId" | `app.${keyof AppFacts}`
 >;
 
-/** The updater's members, carried on `UpdaterBridgeChannel`s, which main does not answer. */
-type UpdaterMember = Extract<BridgeMember, `update.${string}`>;
-
 /**
- * The channels main answers for each bridge member: the one it invokes, and for a subscription
- * the one it opens on and the ones its first value is read from or it is closed on. Keyed by every
- * member but the updater's, so a member added to `PreloadApi` fails the build until it names the
- * channels main answers it on; main's installer is keyed by every channel but the updater's, so
- * each one fails the build until it has an answer.
+ * Each invoked channel has a handler in main. A push-only subscription invokes no channel.
  */
 export const BRIDGE_MEMBER_CHANNELS: Readonly<
   Record<
-    Exclude<BridgeMember, UpdaterMember>,
+    BridgeMember,
     readonly (
       | InvokedBridgeChannel
       | typeof OPEN_DAEMON_SUBSCRIPTION_CHANNEL
@@ -128,6 +116,7 @@ export const BRIDGE_MEMBER_CHANNELS: Readonly<
   ],
   "daemon.requestStart": [BRIDGE_CHANNELS.requestDaemonStart],
   "native.showOpenDialog": [BRIDGE_CHANNELS.showOpenDialog],
+  "native.showSaveDialog": [BRIDGE_CHANNELS.showSaveDialog],
   "native.getDroppedFileRef": [BRIDGE_CHANNELS.getDroppedFileRef],
   "native.savePastedImage": [BRIDGE_CHANNELS.savePastedImage],
   "native.openExternal": [BRIDGE_CHANNELS.openExternal],
@@ -141,6 +130,11 @@ export const BRIDGE_MEMBER_CHANNELS: Readonly<
   "native.copyToClipboardUnlessChanged": [BRIDGE_CHANNELS.copyToClipboardUnlessChanged],
   "native.addClipboardFormatting": [BRIDGE_CHANNELS.addClipboardFormatting],
   "native.revealInFileExplorer": [BRIDGE_CHANNELS.revealInFileExplorer],
+  "update.getState": [BRIDGE_CHANNELS.readUpdateState],
+  "update.subscribe": [],
+  "update.requestCheck": [BRIDGE_CHANNELS.requestUpdateCheck],
+  "update.requestDownload": [BRIDGE_CHANNELS.requestUpdateDownload],
+  "update.requestRestart": [BRIDGE_CHANNELS.requestUpdateRestart],
   "machineSettings.read": [BRIDGE_CHANNELS.readMachineSettings],
   "machineSettings.write": [BRIDGE_CHANNELS.writeMachineSettings],
   "machineSettings.subscribe": [

@@ -1,0 +1,276 @@
+//! Item attachments and large step payloads. Each manifest has its own id, even when a
+//! second run copies a step and the content store keeps just one copy of its bytes.
+
+mod stream;
+
+use std::borrow::Cow;
+use std::io::{self, Read as _};
+use std::sync::{Arc, LazyLock};
+
+use futures::future::BoxFuture;
+use rusqlite::Connection;
+use serde_json::json;
+use sha2::{Digest as _, Sha256};
+use sidekicks_contracts::artifacts::id::ArtifactId;
+use sidekicks_contracts::artifacts::manifest::ArtifactType;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::workflow::definition::item::WorkflowBinaryRef;
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::stored_column::{
+    closed_word, returned_parsed, safe_int_column, text_column, unsigned_integer_column,
+};
+use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_workflow::engine::ports::artifacts::{ArtifactStream, StepArtifact};
+use sidekicks_workflow::engine::ports::{PortError, StepPayloadArtifacts};
+
+use super::{ArtifactPublishService, DaemonPayload};
+use crate::id::mint_artifact_id;
+use crate::manifest_write::write_published_manifest;
+use crate::payload_store::ContentHash;
+use crate::refusals::ArtifactError;
+use crate::validation::MANIFEST_FILE_NAME_SQL;
+
+// A client may also publish workflowOutput. Only the daemon's own step manifests belong here.
+const STEP_MANIFEST: &str = "id = @id AND artifact_type = @kind AND created_by IS NULL
+    AND json_type(metadata, '$.workflowStep') = 'object'";
+
+static SAVED_OUTPUTS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT manifests.id, refs.media_type, {MANIFEST_FILE_NAME_SQL},
+                manifests.size_bytes
+           FROM artifact_manifests AS manifests
+           JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifests.id
+          WHERE manifests.created_by IS NULL AND manifests.artifact_type = ?1
+            AND json_extract(manifests.metadata, '$.workflowOutput.workflowRunId') = ?2
+            AND json_extract(manifests.metadata, '$.saved') = 1
+          ORDER BY manifests.created_at, manifests.id"
+    )
+});
+
+// Both statements must affect exactly the number of files named in the post. If a concurrent
+// purge removed the originals, the append fails without leaving dangling references.
+const COPY_MANIFESTS_SQL: &str = "INSERT INTO artifact_manifests
+    (id, session_id, artifact_type, content_hash, size_bytes, metadata, created_at)
+  SELECT json_extract(alias.value, '$.manifest'), @session, original.artifact_type,
+         original.content_hash, original.size_bytes,
+         json_remove(original.metadata, '$.workflowOutput', '$.saved'),
+         original.created_at
+    FROM json_each(@aliases) AS alias
+    JOIN artifact_manifests AS original
+      ON original.id = json_extract(alias.value, '$.source')
+   WHERE original.created_by IS NULL AND original.artifact_type = @kind
+     AND json_extract(original.metadata, '$.saved') = 1";
+const COPY_REFERENCES_SQL: &str = "INSERT INTO artifact_payload_refs
+    (id, manifest_id, storage_path, media_type, size_bytes, pixel_width, pixel_height,
+     created_at)
+  SELECT json_extract(alias.value, '$.reference'), json_extract(alias.value, '$.manifest'),
+         original.storage_path, original.media_type, original.size_bytes,
+         original.pixel_width, original.pixel_height, original.created_at
+    FROM json_each(@aliases) AS alias
+    JOIN artifact_payload_refs AS original
+      ON original.manifest_id = json_extract(alias.value, '$.source')";
+
+/// The workflow engine's storage for large step values and its cleanup of uncommitted artifacts.
+pub struct WorkflowPayloads {
+    publisher: Arc<ArtifactPublishService>,
+    writer: Arc<DatabaseWriter>,
+}
+
+impl WorkflowPayloads {
+    /// Stores through the daemon's publisher and removes abandoned manifests through its writer.
+    pub fn new(publisher: Arc<ArtifactPublishService>, writer: Arc<DatabaseWriter>) -> Self {
+        Self { publisher, writer }
+    }
+}
+
+impl StepPayloadArtifacts for WorkflowPayloads {
+    /// Lists the outputs saved by the run in publication order, excluding intermediate attachments
+    /// and client-made artifacts. Fails on a database read or a malformed stored reference.
+    fn saved_outputs(
+        &self,
+        connection: &Connection,
+        run_id: WorkflowRunId,
+    ) -> rusqlite::Result<Vec<WorkflowBinaryRef>> {
+        connection
+            .prepare_cached(&SAVED_OUTPUTS_SQL)?
+            .query_map(
+                rusqlite::params![
+                    <&'static str>::from(ArtifactType::WorkflowOutput),
+                    run_id.text().as_str()
+                ],
+                |row| {
+                    Ok(WorkflowBinaryRef {
+                        artifact_id: text_column(row, 0, |text| ArtifactId::new(&text))?,
+                        mime_type: text_column(row, 1, closed_word)?,
+                        file_name: text_column(row, 2, closed_word)?,
+                        size: safe_int_column(row, 3)?,
+                    })
+                },
+            )?
+            .collect()
+    }
+
+    /// Gives each posted file a manifest in the receiving session. Append these statements with
+    /// the results event so either session can be purged independently without copying the bytes.
+    fn post_files(
+        &self,
+        files: &mut [WorkflowBinaryRef],
+        session_id: SessionId,
+    ) -> Vec<WriteStatement> {
+        if files.is_empty() {
+            return Vec::new();
+        }
+        let aliases = files
+            .iter_mut()
+            .map(|file| {
+                let source = file.artifact_id;
+                file.artifact_id = mint_artifact_id();
+                serde_json::json!({
+                    "source": source,
+                    "manifest": file.artifact_id,
+                    "reference": mint_uuid_v7().to_string(),
+                })
+            })
+            .collect::<Vec<_>>();
+        let aliases = serde_json::to_string(&aliases).expect("artifact ids serialize to JSON");
+        let count = Some(files.len());
+        vec![
+            WriteStatement {
+                sql: Cow::Borrowed(COPY_MANIFESTS_SQL),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@session", session_id.text().as_str()),
+                    text_binding("@aliases", &aliases),
+                    text_binding("@kind", <&'static str>::from(ArtifactType::WorkflowOutput)),
+                ]),
+                expected_row_count: count,
+            },
+            WriteStatement {
+                sql: Cow::Borrowed(COPY_REFERENCES_SQL),
+                bindings: StatementBindings::Named(vec![text_binding("@aliases", &aliases)]),
+                expected_row_count: count,
+            },
+        ]
+    }
+
+    fn open(
+        &self,
+        session_id: SessionId,
+        artifact_id: ArtifactId,
+    ) -> BoxFuture<'_, Result<ArtifactStream, PortError>> {
+        Box::pin(self.publisher.open_attachment(session_id, artifact_id))
+    }
+
+    fn publish<'call>(
+        &'call self,
+        session_id: SessionId,
+        step: &'call WorkflowStepKey,
+        output: StepArtifact,
+    ) -> BoxFuture<'call, Result<WorkflowBinaryRef, PortError>> {
+        Box::pin(self.publisher.publish_attachment(session_id, step, output))
+    }
+
+    fn write<'call>(
+        &'call self,
+        session_id: SessionId,
+        step: &'call WorkflowStepKey,
+        artifact_id: ArtifactId,
+        bytes: Vec<u8>,
+        item_count: u64,
+    ) -> BoxFuture<'call, Result<(), PortError>> {
+        Box::pin(async move {
+            let payload = DaemonPayload {
+                artifact_id,
+                session_id,
+                // An artifact's run column names an agent run. The workflow run is in the key.
+                run_id: None,
+                artifact_type: ArtifactType::WorkflowOutput,
+                payload: bytes.into(),
+                media_type: "application/json".to_owned(),
+                metadata: serde_json::from_value(json!({
+                    "workflowStep": step,
+                    "itemCount": item_count,
+                }))?,
+            };
+            self.publisher
+                .store_daemon_payload(payload, |manifest| {
+                    write_published_manifest(&self.publisher.appender, manifest)
+                })
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn read<'call>(
+        &'call self,
+        artifact_id: &'call ArtifactId,
+    ) -> BoxFuture<'call, Result<Vec<u8>, PortError>> {
+        let artifact_id = *artifact_id;
+        Box::pin(async move {
+            let (hash, size) = self.publisher.reads.read(ReadLength::Short, move |connection| {
+                let sql = format!(
+                    "SELECT content_hash, size_bytes FROM artifact_manifests WHERE {STEP_MANIFEST}"
+                );
+                Ok::<_, ArtifactError>(connection.prepare_cached(&sql)?.query_row(
+                    rusqlite::named_params! {
+                        "@id": artifact_id.text().as_str(),
+                        "@kind": <&'static str>::from(ArtifactType::WorkflowOutput),
+                    },
+                    |row| Ok((
+                        text_column(row, 0, ContentHash::from_stored)?,
+                        unsigned_integer_column(row, 1)?,
+                    )),
+                )?)
+            }).await?;
+            let path = self.publisher.payloads.object_path_of(&hash);
+            Ok(tokio::task::spawn_blocking(move || {
+                let mut bytes = Vec::new();
+                std::fs::File::open(path)?
+                    .take(size.saturating_add(1))
+                    .read_to_end(&mut bytes)?;
+                if bytes.len() as u64 != size
+                    || ContentHash::of_sha256(&Sha256::digest(&bytes)) != hash
+                {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "The stored step payload does not match its manifest.",
+                    ));
+                }
+                Ok(bytes)
+            })
+            .await??)
+        })
+    }
+
+    fn delete<'call>(
+        &'call self,
+        artifact_id: &'call ArtifactId,
+    ) -> BoxFuture<'call, Result<(), PortError>> {
+        Box::pin(async move {
+            let statements = [
+                format!("DELETE FROM artifact_payload_refs WHERE manifest_id IN
+                    (SELECT id FROM artifact_manifests WHERE {STEP_MANIFEST}) RETURNING storage_path"),
+                format!("DELETE FROM artifact_manifests WHERE {STEP_MANIFEST}"),
+            ].map(|sql| WriteStatement {
+                sql: Cow::Owned(sql),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@id", artifact_id.text().as_str()),
+                    text_binding("@kind", <&'static str>::from(ArtifactType::WorkflowOutput)),
+                ]),
+                expected_row_count: None,
+            });
+            let removed = self.writer.write(statements.into()).await?;
+            for row in &removed[0].rows {
+                let hash = returned_parsed(row, 0, |key| ContentHash::from_stored(key.to_owned()))?;
+                self.publisher
+                    .payloads
+                    .reclaim(&self.publisher.reads, hash)
+                    .await?;
+            }
+            Ok(())
+        })
+    }
+}

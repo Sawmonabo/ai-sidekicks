@@ -14,7 +14,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::driver::run_control::DaemonTurnBindingError;
-use sidekicks_provider::port::run_host::{DaemonTurnHeld, RunHost, RunHostError};
+use sidekicks_provider::port::run_host::{AgentRounds, DaemonTurnHeld, RunHost, RunHostError};
 use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
 use sidekicks_provider::run::state_entry::ProviderProcessExit;
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, StartedTurn, TurnOutcome};
@@ -120,6 +120,21 @@ impl RunHost for RunEngine {
         session_id: SessionId,
     ) -> BoxFuture<'_, Result<Option<RuntimeBinding>, RunHostError>> {
         async move { Ok(read_session_leg(&self.pool, session_id).await?) }.boxed()
+    }
+
+    fn count_agent_round(&self, run_id: RunId, cap: SafeInt<1>, response_id: Option<&str>) {
+        lock(&self.live)
+            .agent_rounds
+            .entry(run_id)
+            .or_insert_with(|| AgentRounds::new(cap))
+            .count(response_id);
+    }
+
+    fn has_reached_turn_cap(&self, run_id: RunId) -> bool {
+        lock(&self.live)
+            .agent_rounds
+            .get(&run_id)
+            .is_some_and(AgentRounds::is_at_cap)
     }
 
     // From the stop that reaches the limit, through the hand of its interrupt or its helper's

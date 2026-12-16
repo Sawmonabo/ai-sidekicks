@@ -88,7 +88,7 @@ impl CodexAppServerConnection {
         &self,
         request_id: &str,
         answer: &CodexServerRequestAnswer,
-    ) -> Result<(), CodexError> {
+    ) -> Result<Value, CodexError> {
         let (id, method, result) = {
             let mut state = self.shared.lock_state();
             let held = state
@@ -119,7 +119,7 @@ impl CodexAppServerConnection {
         };
         self.shared.send_answer(&id, method, &result).await?;
         answering.is_sent = true;
-        Ok(())
+        Ok(result)
     }
 
     /// Lets go of a held ask Codex settled itself, so no answer is sent for it later. Answers who

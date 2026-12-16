@@ -19,7 +19,7 @@ use std::time::Duration;
 use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_platforms::{PathRules, Spawner};
-use sidekicks_provider::account::credential_home::is_account_home;
+use sidekicks_provider::account::credential_home::{ensure_agent_memory_link, is_account_home};
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::child_records::DaemonChildRecords;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -76,6 +76,9 @@ pub(crate) enum ClaudeLaunchError {
         #[source]
         source: io::Error,
     },
+    /// The managed home's link to shared notes could not be checked or repaired.
+    #[error("the Claude Code account's memory link could not be prepared")]
+    MemoryLink(#[source] sidekicks_std::file::BlockingStepError),
     /// The file the process reads its settings from could not be written.
     #[error("the Claude Code process's settings file could not be written")]
     SettingsFile(#[source] io::Error),
@@ -218,6 +221,9 @@ impl ClaudeProcessLauncher {
             return Err(ClaudeLaunchError::Stopping);
         }
         if let Some(account_home) = self.read_account_home(&launch.environment) {
+            ensure_agent_memory_link(&self.data_folder, &crate::DESCRIPTOR, &account_home)
+                .await
+                .map_err(ClaudeLaunchError::MemoryLink)?;
             if let Some(own_setup) = &self.own_setup {
                 own_setup
                     .sync_project_trust(&account_home, &launch.environment)
@@ -334,6 +340,7 @@ impl From<ClaudeLaunchError> for DriverError {
             | ClaudeLaunchError::SealedToken(_)
             | ClaudeLaunchError::Spawn(_)
             | ClaudeLaunchError::WorkingFolderGone { .. }
+            | ClaudeLaunchError::MemoryLink(_)
             | ClaudeLaunchError::SettingsFile(_)
             | ClaudeLaunchError::ToolServersFile(_)
             | ClaudeLaunchError::TelemetryBearer(_)

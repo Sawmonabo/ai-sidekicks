@@ -13,7 +13,7 @@ use std::path::PathBuf;
 use serde_json::{Map, Value};
 use sidekicks_contracts::approval::RememberedScopeKind;
 use sidekicks_policy::shell_commands::{ShellLineReader, unwrap_shell_command_line};
-use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_background_work};
+use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
 use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
 use sidekicks_provider::port::permission_ask::ProviderAskAction;
 use sidekicks_provider::record_readers::read_non_empty_string;
@@ -134,7 +134,7 @@ fn read_command_ask(
             ProviderAskAction::Command {
                 command: unwrap_shell_command_line(command, line_shells).into_owned(),
             },
-            refuse_background_work(background_work, reader, &reading),
+            refuse_shell_command(background_work, &[], reader, &reading),
         )
     };
     CodexAskReading {

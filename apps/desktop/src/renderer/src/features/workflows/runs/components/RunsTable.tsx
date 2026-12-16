@@ -4,17 +4,17 @@ import type { WorkflowRunSummary } from "@ai-sidekicks/contracts/workflow/run/li
 
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
-import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
-import { formatCount, formatUnitDuration } from "#renderer/lib/wire/figures.js";
+import { formatCount } from "#renderer/lib/wire/figures.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
 import { RunStatusChip } from "../../components/RunStatusChip.js";
 import { useWorkflowCall, type WorkflowCallState } from "../../hooks/useWorkflowCall.js";
-import { costWithPayer, type PayerReading } from "../cost.js";
-import { runDurationWords } from "../duration.js";
+import { costWithPayer } from "../cost.js";
+import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
+import { rowDuration, liveStepWords } from "../row.js";
 import { RunControl } from "../../components/RunControl.js";
 import { deleteRunAvailability, isGoing } from "../controls.js";
 import { TRIGGER_KIND_WORDS, startedByWords } from "../../words.js";
@@ -109,7 +109,7 @@ function RunRow(
         <span className="meridian-workflows-runs__status">
           {isGoing(run.status) ? <RunLiveDot markInView={props.markInView} /> : null}
           <RunStatusChip status={run.status} waitCause={run.waitCause} />
-          {run.waitCause === "account" ? (
+          {run.waitCause === "account" || run.waitCause === "timer" ? (
             <span className="meridian-workflows-runs__park">
               {run.resumeAt === undefined ? (
                 "parked · awaiting resume"
@@ -221,27 +221,6 @@ function DeleteRunConfirm(props: {
       />
     </div>
   );
-}
-
-// How long the run took, as the daemon sent it, or while it is going how long so far, which the app
-// counts on the window's clock. A run parked on a failed or stopped step has neither.
-function rowDuration(run: WorkflowRunSummary, nowMs: number): readonly FigureSentencePart[] {
-  if (run.durationMs !== undefined) {
-    return [{ wire: formatUnitDuration(run.durationMs) }];
-  }
-  return isGoing(run.status) ? [runDurationWords(run.startedAt, nowMs)] : [];
-}
-
-/** Where a going run is: `4 of 9 · Review one PR`. */
-function liveStepWords(
-  liveStep: NonNullable<WorkflowRunSummary["liveStep"]>,
-): readonly FigureSentencePart[] {
-  return [
-    { wire: formatCount(liveStep.index) },
-    " of ",
-    { wire: formatCount(liveStep.total) },
-    ` · ${liveStep.nodeName}`,
-  ];
 }
 
 /** The act state a sent delete holds its confirm in, from the send until the row goes. */

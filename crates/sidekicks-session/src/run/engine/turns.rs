@@ -34,7 +34,7 @@ use sidekicks_store::events::session::append_lock::SessionAppendHold;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventDraftError};
 use sidekicks_store::events::session::read::session_read_bound;
 
-use crate::checkpoints::store::insert_turn_start_checkpoint_statement;
+use crate::checkpoints::store::insert_anchor_checkpoint_statement;
 use crate::interventions::store::run_at_version_statement;
 use crate::run::engine::errors::RunEngineError;
 use crate::run::engine::limits::LimitStop;
@@ -283,7 +283,7 @@ impl RunEngine {
                 .expect("a turn start's payload serializes as a JSON object");
             let turn = standing_after_message_taken(reading.standing, started_payload);
             // After both guards, so a refusal's index still names the guard that refused.
-            transactional_prelude.push(insert_turn_start_checkpoint_statement(
+            transactional_prelude.push(insert_anchor_checkpoint_statement(
                 &checkpoint_id,
                 run.session_id,
                 run_id,
@@ -317,6 +317,7 @@ impl RunEngine {
             attempt += 1;
         };
         let mut live = lock(&self.live);
+        live.agent_rounds.remove(&run_id);
         match step_bound {
             Some(bound) => {
                 live.step_counts
@@ -458,7 +459,15 @@ impl RunEngine {
             turn_number,
             outcome,
         } = turn_end;
-        let held_limit = lock(&self.live).current_limit(&(*run_id, turn_number));
+        let live = lock(&self.live);
+        let held_limit = live.current_limit(&(*run_id, turn_number)).or_else(|| {
+            (matches!(outcome, TurnOutcome::Completed)
+                && live
+                    .agent_rounds
+                    .get(run_id)
+                    .is_some_and(sidekicks_provider::port::run_host::AgentRounds::is_at_cap))
+            .then_some(RunLimit::StepLimit)
+        });
         TurnEnd {
             turn_number,
             origin: TurnEndOrigin::Provider,

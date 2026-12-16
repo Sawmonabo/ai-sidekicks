@@ -12,13 +12,13 @@ use sidekicks_contracts::approval::{ApprovalResolveRequest, ApprovalResolveRespo
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_policy::authorizer::Authorizer;
+use sidekicks_policy::workflow_start::WorkflowAction;
 use sidekicks_provider::callback_tools::host::test_host::TestCallbackToolHost;
 use sidekicks_provider::callback_tools::host::{
     CallbackToolApprovalBasis, CallbackToolApprovalOutcome, CallbackToolApprovalSeam,
@@ -51,10 +51,9 @@ use crate::service::test_fixture::SETTLE_WAIT;
 use crate::service::tests::from_json;
 use crate::service::{RaisedCard, RaisedCardKey, RaisedRequestSettlement};
 
-// A tool that only reads, one that acts, and one that starts a workflow.
+// A tool that only reads and one that acts.
 const READ_TOOL: &str = "session_list";
 const SEND_TOOL: &str = "session_send";
-const START_TOOL: &str = "workflow_start";
 
 /// The seam under test over the fixture, with each provider's id by whether it asks before the
 /// app's own tools itself.
@@ -86,12 +85,6 @@ impl SeamFixture {
         let gates = HashMap::from([
             (READ_TOOL.to_owned(), CallbackToolGate::Read),
             (SEND_TOOL.to_owned(), CallbackToolGate::Level),
-            (
-                START_TOOL.to_owned(),
-                CallbackToolGate::WorkflowStart {
-                    workflow_id_of: named_workflow,
-                },
-            ),
         ]);
         let seam = Arc::new(CallbackToolApprovals::new(
             Arc::clone(&asks.check.check),
@@ -153,13 +146,13 @@ impl SeamFixture {
             .expect("the run's posture resolves");
     }
 
-    /// A host over the seam with `provider`'s spawn offering the three tools.
+    /// A host over the seam with `provider`'s spawn offering both tools.
     fn host(&self, provider: &ProviderId) -> Arc<TestCallbackToolHost> {
         Arc::new(TestCallbackToolHost::new(
             Arc::clone(&self.seam) as _,
             self.asks.check.approvals.session_id,
             provider.clone(),
-            &[READ_TOOL, SEND_TOOL, START_TOOL],
+            &[READ_TOOL, SEND_TOOL],
         ))
     }
 
@@ -226,16 +219,13 @@ impl SeamFixture {
 
     /// The check of a command step at Ask on the fixture's run.
     fn step_check(&self) -> StepActionCheck {
-        StepActionCheck {
-            session_id: self.asks.check.approvals.session_id,
-            run_id: self.asks.check.approvals.run_id,
-            requested_by: NonEmptyText::new("workflow-step".to_owned()).expect("a step's name"),
-            level: PermissionLevel::Ask,
-            action: StepAction::Command {
+        self.asks.check.step_check(
+            PermissionLevel::Ask,
+            &StepAction::Command {
                 line: "cargo test".to_owned(),
                 shown_line: "cargo test".to_owned(),
             },
-        }
+        )
     }
 
     fn set_level(&self, level: &str) {
@@ -452,56 +442,39 @@ async fn the_host_runs_an_acting_tool_only_once_its_card_is_approved() {
     assert_eq!(host.executed_count(), 2);
 }
 
-// Through the host, a workflow start whose asking run holds no resolved posture is refused as not
-// running, even where the provider asked before the call itself. Killed by dropping the asking
-// run's check from the workflow start's decision.
+// A workflow starts only with a live posture, and the rule sees a change in that posture.
 #[tokio::test]
-async fn the_host_refuses_a_workflow_start_from_a_run_with_no_posture() {
-    let fixture = SeamFixture::new().await;
-    let host = fixture.host(&fixture.asking);
-    let answer = tokio::time::timeout(SETTLE_WAIT, host.call(fixture.invocation(START_TOOL)))
-        .await
-        .expect("the start settles with no card");
-    assert_eq!(
-        answer,
-        CallbackToolResult::Denied {
-            error: Some(NO_LEVEL_REFUSAL.to_owned()),
-        }
-    );
-    assert_eq!(host.executed_count(), 0);
-}
-
-// Through the host, a workflow start rule that reads the asking run's posture reads the posture
-// the run's session moved to since the run's gate: a rule that permits a start only at YOLO
-// refuses the run at Sandboxed, and allows it once its session moved to YOLO. Killed by a move
-// that leaves the session's live runs at the postures their gates resolved.
-#[tokio::test]
-async fn the_host_decides_a_workflow_start_by_the_posture_its_session_moved_to() {
+async fn workflow_starts_use_the_calling_runs_current_posture() {
     let authorizer = Authorizer::load_test_rules(
         r#"permit (principal is User, action == Action::"workflow::start", resource)
         when { context has posture && context.posture.mode == "yolo" };"#,
     )
     .expect("the test rules load");
     let fixture = SeamFixture::deciding_by(authorizer).await;
-    fixture.resolve_posture().await;
-    let host = fixture.host(&fixture.asking);
-    let start = || tokio::time::timeout(SETTLE_WAIT, host.call(fixture.invocation(START_TOOL)));
+    let check = &fixture.asks.check;
+    let action = WorkflowAction::Start(
+        WorkflowDefinitionId::new("0190c8a0-0000-7000-8000-000000000002")
+            .expect("the text is a version 7 UUID"),
+    );
+    let start = || {
+        fixture
+            .seam
+            .check_workflow_action(action, check.approvals.run_id)
+    };
 
     assert_eq!(
-        start().await.expect("the start settles with no card"),
-        CallbackToolResult::Denied {
-            error: Some(WORKFLOW_START_REFUSAL.to_owned()),
-        }
+        start().await.expect("the rule runs"),
+        Some(NO_LEVEL_REFUSAL)
     );
-    let check = &fixture.asks.check;
+    fixture.resolve_posture().await;
+    assert_eq!(
+        start().await.expect("the rule runs"),
+        Some(WORKFLOW_START_REFUSAL)
+    );
     check
         .postures
         .move_session(&check.approvals.session_id, posture_at("yolo"));
-    assert!(matches!(
-        start().await.expect("the start settles with no card"),
-        CallbackToolResult::Completed { .. }
-    ));
-    assert_eq!(host.executed_count(), 1);
+    assert_eq!(start().await.expect("the rule runs"), None);
 }
 
 // A step's card settles the step as the person answered it: a decline, with words or with none,
@@ -538,13 +511,13 @@ async fn a_steps_card_settles_a_decline_apart_from_a_refusal() {
         );
     }
 
-    let (canceled, _card) = raise().await;
-    let approvals = &fixture.asks.check.approvals;
-    approvals
-        .service
-        .cancel_pending_for_run(approvals.run_id)
-        .await
-        .expect("the run's cards are canceled");
+    let check = fixture.step_check();
+    let cancel = check.cancel.clone();
+    let seam = Arc::clone(&fixture.seam);
+    let (canceled, _card) = fixture
+        .raise_by(async move { seam.check_step_action(check).await })
+        .await;
+    cancel.cancel();
     assert_eq!(
         settled(canceled).await.expect("the step's check decides"),
         StepActionVerdict::Refused {
@@ -555,7 +528,7 @@ async fn a_steps_card_settles_a_decline_apart_from_a_refusal() {
     let past: WireInstant = from_json(json!("2020-01-01T09:05:00.000Z"));
     let waits = KeyedWaits::default();
     let key = RaisedCardKey {
-        run_id: RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
+        run_id: None,
         approval_request_id: from_json(json!(mint_uuid_v7())),
     };
     let card = RaisedCard {
@@ -576,17 +549,6 @@ async fn a_steps_card_settles_a_decline_apart_from_a_refusal() {
             at: past,
         }
     );
-}
-
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "a workflow start's reader answers `None` for arguments that name no workflow"
-)]
-fn named_workflow(_arguments: &Map<String, serde_json::Value>) -> Option<WorkflowDefinitionId> {
-    Some(
-        WorkflowDefinitionId::new("0190c8a0-0000-7000-8000-000000000002")
-            .expect("the text is a version 7 UUID"),
-    )
 }
 
 // The posture at the level whose wire word is `mode`, writing nowhere.

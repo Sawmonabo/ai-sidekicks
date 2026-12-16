@@ -68,6 +68,8 @@ fn workflow_schema_sql() -> String {
     let cancellation_reasons = sql_list_of_every::<WorkflowPhaseCancellationReason>();
     let wait_causes = sql_list_of_every::<WorkflowWaitCause>();
     let account = <&'static str>::from(WorkflowWaitCause::Account);
+    let chain = <&'static str>::from(WorkflowWaitCause::Chain);
+    let timer = <&'static str>::from(WorkflowWaitCause::Timer);
     let person_wait_causes = sql_list_of(
         [
             WorkflowWaitCause::Approval,
@@ -87,6 +89,8 @@ fn workflow_schema_sql() -> String {
 -- data sit outside the content hash, so changing any of them mints no version.
 CREATE TABLE workflow_definitions (
   id                   TEXT PRIMARY KEY,
+  -- The session created for runs started outside a chat, cleared when the session is purged.
+  session_id           TEXT,
   name                 TEXT NOT NULL,                -- as the person cased it
   -- The full-Unicode case fold of name, written on every insert and rename.
   name_folded          TEXT NOT NULL,
@@ -136,6 +140,8 @@ CREATE TABLE workflow_definitions (
 
 -- A name names one workflow among those not deleted, ignoring case; a deleted
 -- workflow's name can be used again.
+CREATE UNIQUE INDEX idx_workflow_definitions_session
+  ON workflow_definitions(session_id) WHERE session_id IS NOT NULL;
 CREATE UNIQUE INDEX idx_workflow_definitions_name_folded
   ON workflow_definitions(name_folded) WHERE deleted_at IS NULL;
 CREATE INDEX idx_workflow_definitions_content_hash ON workflow_definitions(content_hash);
@@ -202,6 +208,9 @@ CREATE TABLE workflow_runs (
   -- JSON: the node a node run targets and what it covers; NULL on a whole run.
   node_run_json             TEXT
                             CHECK(node_run_json IS NULL OR json_valid(node_run_json)),
+  -- The step that started this child, including the attempt and execution.
+  parent_step_json          TEXT
+                            CHECK(parent_step_json IS NULL OR json_valid(parent_step_json)),
   -- The run a retry retries, which its trigger kind and whether it posts its results are read
   -- from; NULL on every run that is not a retry. Run ids are event-sourced, so no foreign key.
   retried_run_id            TEXT
@@ -245,6 +254,12 @@ CREATE TABLE workflow_runs (
 ) STRICT;
 
 -- Deleting old runs pages in session order, each page seeking past the last one's final run.
+CREATE UNIQUE INDEX idx_workflow_runs_parent_step ON workflow_runs(
+  json_extract(parent_step_json, '$.workflowRunId'),
+  json_extract(parent_step_json, '$.nodeId'),
+  json_extract(parent_step_json, '$.attempt'),
+  json_extract(parent_step_json, '$.executionIndex')
+) WHERE parent_step_json IS NOT NULL;
 CREATE INDEX idx_workflow_runs_session ON workflow_runs(session_id, id);
 CREATE INDEX idx_workflow_runs_status ON workflow_runs(status)
   WHERE status IN ({going_run_statuses});
@@ -259,6 +274,29 @@ CREATE INDEX idx_workflow_runs_unfinished ON workflow_runs(started_at)
 -- The restart reads a session's unfinished runs alone, oldest first.
 CREATE INDEX idx_workflow_runs_session_unfinished ON workflow_runs(session_id, started_at, id)
   WHERE finished_at IS NULL;
+
+-- ---------------------------------------------------------------------------
+-- A successful start records its answer in the same transaction as the run. Reconnecting
+-- replays the original answer even if the run has since ended or been deleted. A session
+-- purge erases its receipts. No request input is stored here.
+-- ---------------------------------------------------------------------------
+CREATE TABLE workflow_run_receipts (
+  client_idempotency_key TEXT PRIMARY KEY,
+  request_hash           TEXT NOT NULL,
+  session_id             TEXT NOT NULL,
+  workflow_run_id        TEXT NOT NULL UNIQUE,
+  source_workflow_run_id TEXT,
+  own_folder             INTEGER NOT NULL CHECK(own_folder IN (0, 1)),
+  response_json          TEXT NOT NULL CHECK(json_valid(response_json))
+) STRICT;
+CREATE INDEX idx_workflow_run_receipts_session ON workflow_run_receipts(session_id);
+
+-- A new session opened to fix a failed step. Its link survives a rebuild of
+-- either session's projections and goes with the run or the fix session.
+CREATE TABLE workflow_fix_sessions (
+  workflow_run_id TEXT PRIMARY KEY,
+  session_id      TEXT NOT NULL UNIQUE
+) STRICT;
 
 -- ---------------------------------------------------------------------------
 -- workflow_payload_reservations: each artifact id a run reserves before it
@@ -325,6 +363,7 @@ CREATE TABLE human_phase_form_state (
   workflow_run_id         TEXT NOT NULL REFERENCES workflow_runs(id),
   node_id                 TEXT NOT NULL,           -- the form node in the run's pinned version
   draft_json              TEXT NOT NULL DEFAULT '{{}}', -- JSON: the field values so far
+  draft_paths_json        TEXT,                  -- JSON: folders picked so far, by field
   -- Bumped by each autosave; the optimistic-concurrency token.
   draft_version           INTEGER NOT NULL DEFAULT 1,
   submitted               INTEGER NOT NULL DEFAULT 0
@@ -362,7 +401,7 @@ CREATE TABLE workflow_steps (
   -- provider account.
   wait_cause        TEXT
                     CHECK(wait_cause IS NULL OR wait_cause IN ({wait_causes})),
-  -- When a step parked on a spent account resumes itself; NULL where nothing is
+  -- When a timer or a step parked on a spent account resumes. NULL where nothing is
   -- armed, which reads as awaiting resume.
   resume_at         TEXT,
   -- The spent account an account wait groups under, so every run waiting on
@@ -408,6 +447,9 @@ CREATE TABLE workflow_steps (
   -- JSON: the typed step error; NULL on every status but failed.
   error_json        TEXT
                     CHECK(error_json IS NULL OR json_valid(error_json)),
+  -- The exit of the command or program that failed this step.
+  process_exit_json TEXT
+                    CHECK(process_exit_json IS NULL OR json_valid(process_exit_json)),
   -- JSON array of non-fatal hints; NULL where the step attached none.
   advisories_json   TEXT
                     CHECK(advisories_json IS NULL
@@ -416,6 +458,8 @@ CREATE TABLE workflow_steps (
   -- at in its place, from its workflow.step.started. NULL on every other step.
   permission_level  TEXT
                     CHECK(permission_level IS NULL OR permission_level IN ({permission_levels})),
+  -- The decision instant also identifies a decline with no words.
+  declined_at       TEXT,
   -- The words typed with the Decline on a command step's own approval card that
   -- failed it, from its workflow.step.failed. NULL on every other step and on a
   -- bare decline.
@@ -441,13 +485,17 @@ CREATE TABLE workflow_steps (
   CHECK((status = '{waiting}') = (wait_started_at IS NOT NULL)),
   CHECK(status = '{waiting}'
     OR (resume_at IS NULL AND wait_account_id IS NULL AND wait_deadline_at IS NULL)),
-  CHECK(wait_cause = '{account}' OR (resume_at IS NULL AND wait_account_id IS NULL)),
+  CHECK(wait_cause = '{account}' OR wait_account_id IS NULL),
+  CHECK(wait_cause IN ('{account}', '{timer}') OR resume_at IS NULL),
+  CHECK(wait_cause <> '{timer}' OR resume_at IS NOT NULL),
   CHECK(wait_deadline_at IS NULL OR wait_cause IN ({person_wait_causes})),
   CHECK((wait_id IS NOT NULL)
     = (status = '{waiting}' AND wait_cause IN ({person_wait_causes}))),
   CHECK(decline_reason IS NULL OR status = '{failed}')
 ) STRICT;
 
+CREATE INDEX idx_workflow_steps_chain ON workflow_steps(workflow_run_id)
+  WHERE wait_cause = '{chain}' AND status = '{waiting}';
 CREATE INDEX idx_workflow_steps_resume ON workflow_steps(resume_at)
   WHERE resume_at IS NOT NULL;
 CREATE INDEX idx_workflow_steps_wait_deadline ON workflow_steps(wait_deadline_at)
@@ -458,6 +506,17 @@ CREATE UNIQUE INDEX idx_workflow_steps_wait_id ON workflow_steps(wait_id)
   WHERE wait_id IS NOT NULL;
 -- A partial run's plan reads each node's newest settled step, newest end first.
 CREATE INDEX idx_workflow_steps_node_finished ON workflow_steps(node_id, finished_at);
+
+-- The files a step wrote between two review points. A rebuild replaces the run's rows,
+-- so the run's deletion removes its marks explicitly.
+CREATE TABLE workflow_step_files (
+  workflow_run_id     TEXT NOT NULL,
+  workflow_version_id TEXT NOT NULL REFERENCES workflow_versions(id),
+  node_id             TEXT NOT NULL,
+  changed_at          TEXT NOT NULL,
+  path                TEXT NOT NULL,
+  PRIMARY KEY(workflow_run_id, changed_at, path)
+) STRICT, WITHOUT ROWID;
 
 -- ---------------------------------------------------------------------------
 -- workflow_triggers: one row per armed trigger.
@@ -472,10 +531,14 @@ CREATE TABLE workflow_triggers (
   -- NULL where the kind has no schedule, or while disarmed.
   next_fire_at      TEXT,
   last_fire_at      TEXT,                          -- NULL until it first fires
+  -- A skipped occurrence and the start of the run it overlapped.
+  last_skipped_at   TEXT,
+  running_since     TEXT,
   -- A workflow is enabled as a whole: enabling arms every trigger it declares.
   enabled           INTEGER NOT NULL DEFAULT 0
                     CHECK(enabled IN (0, 1)),
-  PRIMARY KEY (definition_id, node_id)
+  PRIMARY KEY (definition_id, node_id),
+  CHECK((last_skipped_at IS NULL) = (running_since IS NULL))
 ) STRICT;
 
 -- The arming sweep's only scan.
@@ -515,6 +578,9 @@ CREATE TABLE workflow_node_state (
   CHECK(kept_by_run_id IS NULL OR node_id = ''),
   CHECK(artifact_id IS NULL OR kept_by_run_id IS NOT NULL)
 ) STRICT;
+CREATE INDEX idx_workflow_node_state_chain
+  ON workflow_node_state(json_extract(value_json, '$.chain.chainRootRunId'))
+  WHERE node_id <> '' AND key GLOB 'chain:*';
 
 -- ---------------------------------------------------------------------------
 -- workflow_secrets: one row per workflow secret, never its value.

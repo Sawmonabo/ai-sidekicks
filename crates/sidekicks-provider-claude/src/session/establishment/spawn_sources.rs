@@ -38,7 +38,11 @@ use crate::spawn::environment::{
 };
 
 /// The daemon's services a spawn reads where it builds its legs and context.
+#[derive(Clone)]
 pub(crate) struct ClaudeSpawnSources {
+    /// The fixed configuration of an agent working apart from the session's lead.
+    pub(crate) agent:
+        Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentRunSettings>>,
     /// The one thread every child is spawned from.
     pub(crate) spawner: Spawner,
     /// Points the session's binding at the conversation it moved onto.
@@ -84,6 +88,18 @@ pub(crate) struct ClaudeSettingsSourcesReading {
 
 /// The environment every process the driver starts composes from the daemon's services.
 impl ClaudeSpawnSources {
+    /// The config folder used by terminal plugin commands and their file readers.
+    pub(crate) fn plugin_folder(&self) -> PathBuf {
+        crate::spawn::environment::claude_configured_places(
+            &self.base_environment,
+            PathRules::NATIVE,
+        )
+        .unwrap_or_else(|| {
+            crate::spawn::environment::ClaudeConfigPlaces::in_home(self.home_folder.clone())
+        })
+        .config_folder
+    }
+
     /// The environment a process starts with on `home`, with a session's environment rows where
     /// given. Fails as the environment cannot be composed.
     pub(crate) fn process_environment(

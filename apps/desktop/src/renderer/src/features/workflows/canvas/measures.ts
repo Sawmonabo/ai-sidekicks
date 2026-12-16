@@ -5,13 +5,13 @@
 
 import { DEFAULT_APPEARANCE_RECORD } from "#shared/appearance.js";
 import { RADIUS_SCALE_PX, SPACE_SCALE_REM, scaleStep } from "#renderer/styles/palette.js";
-import { BODY_LINE_HEIGHT, TYPE_SCALE_REM } from "#renderer/styles/typography.js";
+import { TYPE_SCALE_REM } from "#renderer/styles/typography.js";
 
 /**
  * A node's ring, the stroke its state is drawn in, in canvas units. A stroke stays as drawn at
  * every size.
  */
-export const NODE_RING_WIDTH = 2;
+const NODE_RING_WIDTH = 2;
 
 /**
  * A step of a rem scale, such as `text-xs` of `TYPE_SCALE_REM`, in canvas units: its CSS pixels at
@@ -21,10 +21,14 @@ export function readCanvasUnits(scale: Readonly<Record<string, number>>, stepNam
   return scaleStep(scale, stepName) * DEFAULT_APPEARANCE_RECORD.textSize;
 }
 
-/** One line box of a type step, such as `text-xs`, at the body line height, in canvas units. */
-export function readCanvasLineHeight(stepName: string): number {
-  return readCanvasUnits(TYPE_SCALE_REM, stepName) * BODY_LINE_HEIGHT;
-}
+/**
+ * The padding an edge's count label keeps around its figure, across and then down, in canvas
+ * units; the graph library's own order for a label's background padding.
+ */
+export const EDGE_LABEL_PADDING: readonly [number, number] = [
+  readCanvasUnits(SPACE_SCALE_REM, "space-1"),
+  readCanvasUnits(SPACE_SCALE_REM, "space-1"),
+];
 
 /**
  * The custom properties a canvas's sheet sets a node's content from, written on the canvas

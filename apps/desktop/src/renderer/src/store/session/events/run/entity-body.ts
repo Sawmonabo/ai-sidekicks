@@ -114,6 +114,7 @@ const PER_TYPE_RUN_BODY_MEMBER_READERS: Readonly<
     parentRunId: "string",
     // A provider's own helper the run starts, carried whole as its creation names it.
     providerChild: "object",
+    workflow: "object",
     admittedModelFamily: "string",
     reachedBy: "string",
     effectiveRunConfig: "object",

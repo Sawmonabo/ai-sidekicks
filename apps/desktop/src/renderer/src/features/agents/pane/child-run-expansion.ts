@@ -1,13 +1,11 @@
-// Expanding a child run in place, and what stays on screen when it cannot be. A failed expansion
-// leaves the summary row visible and marked incomplete rather than dropping it, so the failure
-// arm still carries the summary. One expansion reads the first page only and reports the rest as
-// unread: draining the cursor would pull an unbounded child run into a capped window. State is
-// per child run (children expand independently) and per session (session stores outlive a
-// navigation, so a mount-scoped holder would carry one session's expansions into the next).
+// Keep one page per child, carrying the continuation and file tokens returned with that page.
 
+import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
+import { withEventFileRefs } from "#renderer/services/daemon/session/event/payload.js";
+import { readTranscriptReadRowAsEvent } from "#renderer/services/daemon/transcript/page.js";
+import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
 import type { TranscriptChildRunExpandResponse } from "@ai-sidekicks/contracts/transcript/operations";
-import type { TranscriptReadRow } from "@ai-sidekicks/contracts/transcript/row";
 
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -24,7 +22,10 @@ export type ChildRunExpansionStatus = "summarized" | "expanding" | "expanded" | 
 export interface ChildRunExpansion {
   readonly status: ChildRunExpansionStatus;
   /** The entries the expansion returned, in the order the daemon sent them. */
-  readonly entries: readonly TranscriptReadRow[];
+  readonly entries: readonly ProjectedSessionEvent[];
+  readonly joinedThrough: EventCursor | undefined;
+  readonly afterCursor: EventCursor | undefined;
+  readonly nextCursor: EventCursor | undefined;
   /** Whether the daemon has more entries than this expansion read. */
   readonly hasUnreadEntries: boolean;
   /** Why the expansion failed, on the `expand-failed` arm only. */
@@ -35,19 +36,20 @@ export interface ChildRunExpansion {
 export const CHILD_RUN_SUMMARIZED: ChildRunExpansion = {
   status: "summarized",
   entries: [],
+  joinedThrough: undefined,
+  afterCursor: undefined,
+  nextCursor: undefined,
   hasUnreadEntries: false,
   refusal: undefined,
 };
 
 /**
  * What one mounted transcript offers for a child-run summary row.
- *
- * @consumedBy opening a child in the agents pane
  */
 export interface ChildRunDisclosure {
   readonly expansionFor: (childRunId: RunId) => ChildRunExpansion;
-  /** Expand a summarized child run, or fold an expanded one back. */
-  readonly toggle: (childRunId: RunId) => void;
+  /** Read one page at the start or following the daemon's continuation. */
+  readonly readPage: (childRunId: RunId, afterCursor?: EventCursor) => void;
 }
 
 /**
@@ -98,7 +100,11 @@ export class ChildRunExpansionState {
    * them incomplete. An abandoned expansion restores the state its press replaced, so a row
    * is never frozen at `expanding`.
    */
-  public async expand(bridge: PlatformBridge, childRunId: RunId): Promise<ChildRunExpansion> {
+  public async expand(
+    bridge: PlatformBridge,
+    childRunId: RunId,
+    afterCursor?: EventCursor,
+  ): Promise<ChildRunExpansion> {
     const held = this.expansionFor(childRunId);
     // The in-flight fact is the `expanding` state itself; a separate set of ids would be a
     // second source of truth.
@@ -109,20 +115,15 @@ export class ChildRunExpansionState {
     // Opened after the guard: opening a round supersedes, and a dropped press must not abort
     // the expansion already in flight.
     const round = this.#readLineFor(childRunId).openRound();
-    const reply = await readChildRunEntries(bridge, childRunId, round.signal);
+    const reply = await readChildRunEntries(bridge, childRunId, round.signal, afterCursor);
     // No `catch`: `callDaemon` answers `served` or `refused` for every transport outcome.
     if (!round.isCurrent) {
       this.#restore(childRunId, held);
       return held;
     }
-    const settled = this.#settlementOf(held, reply);
+    const settled = this.#settlementOf(held, reply, afterCursor);
     this.#byChildRunId.set(childRunId, settled);
     return settled;
-  }
-
-  /** Fold an expanded child run back to its summary, keeping nothing it read. */
-  public collapse(childRunId: RunId): void {
-    this.#byChildRunId.delete(childRunId);
   }
 
   /** Put back exactly the state a press replaced; a never-expanded row goes back to untracked. */
@@ -138,13 +139,19 @@ export class ChildRunExpansionState {
   #settlementOf(
     held: ChildRunExpansion,
     reply: DaemonReply<TranscriptChildRunExpandResponse>,
+    afterCursor: EventCursor | undefined,
   ): ChildRunExpansion {
     if (reply.status === "refused") {
       return { ...held, status: "expand-failed", refusal: reply.refusal };
     }
     return {
       status: "expanded",
-      entries: reply.value.entries,
+      afterCursor,
+      joinedThrough: reply.value.joinedThrough,
+      nextCursor: reply.value.nextCursor,
+      entries: reply.value.entries.map((row) =>
+        withEventFileRefs(readTranscriptReadRowAsEvent(row), reply.fileRefs),
+      ),
       hasUnreadEntries: reply.value.hasMore,
       refusal: undefined,
     };
@@ -173,6 +180,12 @@ async function readChildRunEntries(
   bridge: PlatformBridge,
   childRunId: RunId,
   signal: AbortSignal,
+  afterCursor?: EventCursor,
 ): Promise<DaemonReply<TranscriptChildRunExpandResponse>> {
-  return callDaemon(bridge, "transcript.childRun.expand", { runId: childRunId }, { signal });
+  return callDaemon(
+    bridge,
+    "transcript.childRun.expand",
+    { runId: childRunId, ...(afterCursor === undefined ? {} : { afterCursor }) },
+    { signal },
+  );
 }

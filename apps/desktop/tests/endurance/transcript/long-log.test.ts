@@ -57,7 +57,7 @@ import {
 import { BudgetRegistry } from "../../helpers/budget/registry.js";
 import { evaluateBudget } from "../../helpers/budget/evaluation.js";
 import { runEntitiesOf } from "#test/helpers/transcript/run-facts.js";
-import { fixtureProviderNameOf } from "#renderer/features/transcript/system-messages/provider-names.test-support.js";
+import { fixtureMessageContext } from "#renderer/features/transcript/system-messages/kinds.test-support.js";
 
 /**
  * The length of log this tier measures the transcript at.
@@ -123,7 +123,7 @@ function foldCpuMilliseconds(transcript: readonly ProjectedSessionEvent[]): numb
   const transcriptWindow = deriveTranscriptWindow(
     transcript,
     runEntitiesOf(transcript),
-    fixtureProviderNameOf,
+    fixtureMessageContext,
   );
   const spent = process.threadCpuUsage(before);
   if (transcriptWindow.rows.length === 0) {
@@ -142,7 +142,7 @@ describe("endurance — the transcript's fold over a long session", () => {
     const transcriptWindow = deriveTranscriptWindow(
       transcript,
       runEntitiesOf(transcript),
-      fixtureProviderNameOf,
+      fixtureMessageContext,
     );
 
     // Every event the generator scripts is a registered kind the projection places, so every one
@@ -265,7 +265,7 @@ describe("endurance — the transcript's fold over a long session", () => {
     // Without this the walk above could pass over a fold that never cut the run: such a fold costs
     // a press about as little as a cut one, so only the rows it lists tell the two apart.
     const events = longRunEvents(LONG_RUN_EVENT_COUNT);
-    const model = deriveTranscriptWindow(events, runEntitiesOf(events), fixtureProviderNameOf);
+    const model = deriveTranscriptWindow(events, runEntitiesOf(events), fixtureMessageContext);
     const listRowBound = mostListRowsUnderLetGo(model.viewportRows.length, onlyRunGroupOf(model));
 
     const stage = new RunGroupFold().fold(model, new Set(), wholeRunWindowInputs());
@@ -334,7 +334,7 @@ async function walkRunWindow(
   const heapSampler = new HeapSampler();
   expect(heapSampler.isCollectorAvailable, "this runtime gives no collector").toBe(true);
   const events = longRunEvents(LONG_RUN_EVENT_COUNT);
-  const model = deriveTranscriptWindow(events, runEntitiesOf(events), fixtureProviderNameOf);
+  const model = deriveTranscriptWindow(events, runEntitiesOf(events), fixtureMessageContext);
   const runGroup = onlyRunGroupOf(model);
   const inputs = measuredRunWindowInputs(RUN_WINDOW_MEASURE);
   const fold = new RunGroupFold();
@@ -442,7 +442,7 @@ function dropFoldOf(transcript: readonly ProjectedSessionEvent[]): void {
   const rowCount = deriveTranscriptWindow(
     transcript,
     runEntitiesOf(transcript),
-    fixtureProviderNameOf,
+    fixtureMessageContext,
   ).rows.length;
   if (rowCount === 0) {
     throw new Error("the fold produced no rows, so nothing was measured");

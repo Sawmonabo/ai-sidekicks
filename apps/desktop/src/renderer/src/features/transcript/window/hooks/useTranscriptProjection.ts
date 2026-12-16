@@ -1,20 +1,25 @@
+import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
 
 import {
   useSessionPartition,
   useSessionStore,
 } from "#renderer/store/session/hooks/useOpenSessionStore.js";
-import { useLeadProviderName } from "#renderer/services/daemon/session/hooks/useLeadProviderName.js";
-import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
+import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
+import {
+  readLeadAgentId,
+  readLeadProviderId,
+} from "#renderer/services/daemon/session/event/agents.js";
+import { useSettingsFilePlaces } from "../../system-messages/hooks/useSettingsFilePlaces.js";
 import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
-import { selectTranscript } from "#renderer/store/session/selectors.js";
+import { selectStandingEvents, selectTranscript } from "#renderer/store/session/selectors.js";
 import { type SessionStoreState } from "#renderer/store/session/state.js";
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
 import { SentMessagePlacement, type PlacedQueue, type WaitingRow } from "../../queue/placement.js";
 import { type RunEntitiesByRunId } from "../../runs/groups.js";
-import { type ProviderNameOf } from "../../system-messages/kinds.js";
+import { type SystemMessageContext } from "../../system-messages/kinds.js";
 import { TranscriptWindowDerivation, type TranscriptWindowModel } from "../transcript-window.js";
 
 /**
@@ -24,6 +29,7 @@ import { TranscriptWindowDerivation, type TranscriptWindowModel } from "../trans
 export interface TranscriptProjection {
   /** The log's rows, with no waiting row among them: what the run group fold reads. */
   readonly logWindow: TranscriptWindowModel;
+  readonly queueProvider: string | undefined;
   /** The waiting rows' events, in the order drawn, which follow every row of `logWindow`. */
   readonly waitingTail: readonly ProjectedSessionEvent[];
   /** The waiting rows by key, in the order drawn. */
@@ -46,8 +52,8 @@ export interface TranscriptProjection {
   readonly placeSentMessages: (
     events: readonly ProjectedSessionEvent[],
   ) => readonly ProjectedSessionEvent[];
-  /** A provider's name from the served provider list, which the window's system messages read. */
-  readonly providerNameOf: ProviderNameOf;
+  /** The context used to word system messages in this window and in any copied pages. */
+  readonly messageContext: SystemMessageContext;
 }
 
 /**
@@ -61,6 +67,7 @@ export function useTranscriptProjection(
   sessionStore: SessionStore,
   queueItems: PlacedQueue["items"],
   retriedItemFrom: PlacedQueue["retriedItemFrom"],
+  child?: ChildRunLink,
 ): TranscriptProjection {
   const transcript = useSessionStore(sessionStore, selectTranscript);
   const isTailLive = useSessionStore(sessionStore, selectIsTailLive);
@@ -71,24 +78,39 @@ export function useTranscriptProjection(
     derivation: new TranscriptWindowDerivation(),
     placement: new SentMessagePlacement(sessionStore.sessionId),
   }));
-  const leadProvider = useLeadProviderName(sessionStore);
+  const providers = useProviderSections();
+  const standingEvents = useSessionStore(sessionStore, selectStandingEvents);
+  const leadProvider = useMemo(() => {
+    const provider = child?.head.providerName ?? readLeadProviderId(standingEvents);
+    return provider === undefined ? undefined : providerNameOf(providers, provider);
+  }, [child?.head.providerName, providers, standingEvents]);
+  const { hasUnanswered } = sentMessages;
   const queue = useMemo<PlacedQueue>(
-    () => ({ items: queueItems, retriedItemFrom, leadProvider }),
-    [queueItems, retriedItemFrom, leadProvider],
+    () => ({ items: queueItems, retriedItemFrom, leadProvider, hasUnanswered }),
+    [queueItems, retriedItemFrom, leadProvider, hasUnanswered],
   );
-  const providerSections = useProviderSections();
-  const nameOfProvider = useCallback<ProviderNameOf>(
-    (providerId) => providerNameOf(providerSections, providerId),
-    [providerSections],
+  const agentId = useMemo(
+    () =>
+      child === undefined
+        ? readLeadAgentId(standingEvents)
+        : child.kind === "run"
+          ? child.agentId
+          : undefined,
+    [standingEvents, child],
+  );
+  const places = useSettingsFilePlaces(sessionStore.sessionId, transcript);
+  const messageContext = useMemo<SystemMessageContext>(
+    () => ({ providers, agentId, places }),
+    [providers, agentId, places],
   );
   const deriveHeldWindow = useCallback(
     (heldTranscript: readonly ProjectedSessionEvent[]) =>
       held.derivation.derive(
         held.placement.place(heldTranscript, sentEntries, queue, isTailLive).events,
         runEntities,
-        nameOfProvider,
+        messageContext,
       ),
-    [held, sentEntries, queue, isTailLive, runEntities, nameOfProvider],
+    [held, sentEntries, queue, isTailLive, runEntities, messageContext],
   );
   // A placement of its own, so a read's events leave the one the window's rows keep untouched. A
   // read is of the log behind the window, where no row waits.
@@ -104,7 +126,12 @@ export function useTranscriptProjection(
   );
   // After the pass that found them: a send the service reported waits from then on only while its
   // queue item says so, and a send no row of the store's window reads any longer is let go.
-  const { reportedKeys, releasableKeys } = placed;
+  const { confirmed, reportedKeys, releasableKeys } = placed;
+  useEffect(() => {
+    if (confirmed.size > 0) {
+      sentMessages.confirm(confirmed);
+    }
+  }, [sentMessages, confirmed]);
   useEffect(() => {
     if (reportedKeys.size > 0) {
       sentMessages.noteReported(reportedKeys);
@@ -115,16 +142,17 @@ export function useTranscriptProjection(
   }, [sentMessages, reportedKeys, releasableKeys]);
   return useMemo(
     () => ({
-      logWindow: held.derivation.derive(placed.events, runEntities, nameOfProvider),
+      logWindow: held.derivation.derive(placed.events, runEntities, messageContext),
       waitingTail: placed.waitingEvents,
+      queueProvider: queue.leadProvider,
       waitingRowByKey: placed.waitingRowByKey,
       rowKeyByEventId: placed.rowKeyByEventId,
       runEntities,
       deriveHeldWindow,
       placeSentMessages,
-      providerNameOf: nameOfProvider,
+      messageContext,
     }),
-    [placed, runEntities, held, deriveHeldWindow, placeSentMessages, nameOfProvider],
+    [placed, runEntities, held, deriveHeldWindow, placeSentMessages, messageContext],
   );
 }
 

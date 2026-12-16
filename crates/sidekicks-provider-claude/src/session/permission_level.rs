@@ -105,7 +105,7 @@ impl ClaudeOfferedLevels {
             PermissionLevel::Reviewed => {
                 model.is_none_or(|model| self.auto_mode_models.contains(model))
             }
-            _ => true,
+            PermissionLevel::Readonly | PermissionLevel::Ask | PermissionLevel::Yolo => true,
         }
     }
 
@@ -116,7 +116,7 @@ impl ClaudeOfferedLevels {
         }
         let mut refusal = permission_level_not_offered(PermissionLevel::Sandboxed);
         if let Some(reason) = &self.sandbox_unavailable_reason {
-            refusal.message = reason.as_str().to_owned();
+            reason.as_str().clone_into(&mut refusal.message);
         }
         Err(refusal)
     }

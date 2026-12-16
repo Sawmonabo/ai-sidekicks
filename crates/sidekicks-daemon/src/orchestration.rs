@@ -12,6 +12,4 @@ pub(crate) mod goal_service;
 pub(crate) mod provider_switch;
 pub(crate) mod session_directory;
 pub(crate) mod session_messages;
-pub(crate) mod workflow_gate_cards;
-pub(crate) mod workflow_snapshot_points;
-pub(crate) mod workflow_wait_questions;
+pub(crate) mod workflow;

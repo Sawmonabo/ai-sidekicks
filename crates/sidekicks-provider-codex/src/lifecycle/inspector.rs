@@ -25,7 +25,7 @@ impl CodexDriver {
         session: &InspectedSession,
     ) -> Result<SessionHookListResponse, DriverError> {
         let folder = session.working_folder.to_string_lossy().into_owned();
-        let live = self.views.conversation(session.session_id);
+        let live = self.sessions.views.conversation(session.session_id);
         let service = self.inspected_service(session, live.as_ref()).await?;
         let hook_commands = service.hook_commands();
         // A conversation whose reply named no folder is listed by the session's folder alone.

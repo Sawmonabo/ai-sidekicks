@@ -1,0 +1,132 @@
+//! The two suffixes left by a record comparison, and their order in the session's log.
+
+use std::collections::HashSet;
+
+use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::run::control::{
+    AgentRunRecoveryStepsAddedPayload, AgentRunRecoveryStepsUnseenPayload, RunRecoveryQuestion,
+};
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::event_cursor::{START_OF_LOG_POSITION, encode_event_cursor};
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::driver::record_reading::{
+    ConversationAnchor, ProviderStep, ReadRecordParams, RecordAnchor, RecordReading, StepEffect,
+};
+use sidekicks_session::run::state_change::RunWriteCompanions;
+use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventDraftError};
+
+/// Only the prefix that could not change anything can be added without an answer.
+pub(super) struct Outcome {
+    pub(super) question: Option<RunRecoveryQuestion>,
+    pub(super) surplus: Vec<ProviderStep>,
+    pub(super) missing_turns: Option<SafeInt<1>>,
+    unseen: Vec<(RunId, i64)>,
+    pub(super) read_only: Vec<ProviderStep>,
+}
+
+impl Outcome {
+    /// Compares within turns, but cuts only at the opening of a turn.
+    pub(super) fn compare(anchors: &[ConversationAnchor], reading: RecordReading) -> Self {
+        let through = reading
+            .agreed_anchor
+            .as_ref()
+            .and_then(|agreed| anchors.iter().rposition(|anchor| anchor.anchor == *agreed))
+            .map_or(0, |index| index + 1);
+        let mut read_only = reading.provider_steps;
+        let prefix = read_only
+            .iter()
+            .take_while(|step| step.effect == StepEffect::ReadOnly)
+            .count();
+        let surplus = read_only.split_off(prefix);
+        let missing_turns = SafeInt::<1>::new(reading.missing_turn_openings.len() as u64);
+        let question = if let Some(first) = surplus.first() {
+            let mut openings = anchors[..through].iter().rev().filter_map(|anchor| {
+                matches!(anchor.anchor, RecordAnchor::TurnOpening(_)).then_some(anchor.sequence)
+            });
+            let cut_before_cursor = if first.is_opened_by_daemon_message {
+                openings
+                    .next()
+                    .map(|sequence| encode_event_cursor(sequence).expect("a stored sequence"))
+            } else {
+                None
+            };
+            let anchor_cursor =
+                encode_event_cursor(openings.next().unwrap_or(START_OF_LOG_POSITION))
+                    .expect("a stored sequence or the start of the log");
+            Some(RunRecoveryQuestion::ProviderAhead {
+                anchor_cursor,
+                cut_before_cursor,
+            })
+        } else {
+            missing_turns.map(|missing_turns| RunRecoveryQuestion::DaemonAhead { missing_turns })
+        };
+        let mut unseen_runs = HashSet::new();
+        let unseen = anchors[through..]
+            .iter()
+            .skip_while(|anchor| {
+                missing_turns.is_some() && !matches!(anchor.anchor, RecordAnchor::TurnOpening(_))
+            })
+            .filter(|anchor| unseen_runs.insert(anchor.run_id))
+            .map(|anchor| (anchor.run_id, anchor.sequence))
+            .collect();
+        Self {
+            question,
+            surplus,
+            missing_turns,
+            unseen,
+            read_only,
+        }
+    }
+
+    /// Each affected run needs its own marker. The range ends before the new transcript rows.
+    pub(super) fn append_unseen(
+        &self,
+        params: &ReadRecordParams,
+        provider: &ProviderId,
+        write: &mut RunWriteCompanions,
+    ) -> Result<(), SessionEventDraftError> {
+        let session_id = params.session_id;
+        for &(run_id, from) in &self.unseen {
+            write.preceding_events.push(SessionEventDraft::of_session(
+                session_id,
+                &SessionEvent::AgentRunRecoveryStepsUnseen(AgentRunRecoveryStepsUnseenPayload {
+                    session_id,
+                    run_id,
+                    provider: provider.clone(),
+                    from_sequence: SafeInt::new(from as u64).expect("a stored sequence"),
+                }),
+            )?);
+        }
+        Ok(())
+    }
+
+    /// Only resolve the daemon's suffix after the provider's when both need a decision.
+    pub(super) fn append_rows(
+        &mut self,
+        params: &ReadRecordParams,
+        provider: &ProviderId,
+        write: &mut RunWriteCompanions,
+    ) -> Result<(), SessionEventDraftError> {
+        let session_id = params.session_id;
+        let run_id = params.run_id;
+        if self.surplus.is_empty() {
+            self.append_unseen(params, provider, write)?;
+        }
+        if let Some(count) = SafeInt::<1>::new(self.read_only.len() as u64) {
+            write
+                .preceding_events
+                .extend(self.read_only.drain(..).flat_map(|step| step.rows));
+            write.preceding_events.push(SessionEventDraft::of_session(
+                session_id,
+                &SessionEvent::AgentRunRecoveryStepsAdded(AgentRunRecoveryStepsAddedPayload {
+                    session_id,
+                    run_id,
+                    provider: provider.clone(),
+                    count,
+                }),
+            )?);
+        }
+        Ok(())
+    }
+}

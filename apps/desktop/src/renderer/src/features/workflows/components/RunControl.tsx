@@ -1,5 +1,5 @@
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { WorkflowRefusal } from "./WorkflowRefusal.js";
 import type { WorkflowCallState } from "../hooks/useWorkflowCall.js";
 import type { RunControlAvailability } from "../runs/controls.js";
 import { ActionButton } from "./ActionButton.js";
@@ -32,7 +32,9 @@ export function RunControl(props: {
           {props.label}
         </ActionButton>
       </HoverLabel>
-      {reason === undefined && act.kind === "refused" ? <InlineRefusal {...act.refusal} /> : null}
+      {reason === undefined && act.kind === "refused" ? (
+        <WorkflowRefusal action={props.label.toLowerCase()} refusal={act.refusal} />
+      ) : null}
     </span>
   );
 }

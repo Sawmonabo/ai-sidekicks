@@ -185,6 +185,7 @@ fn copy_version(fixture: &Fixture, name: &str) -> WriteStatement {
             path: fixture.recorded(&format!("{name}.txt")),
             leg: CheckpointVersionLeg::Edit,
             content: CheckpointVersionContent::Copy {
+                line_count: 1,
                 hash: Sha256Hex::new(name.to_owned()).expect("a copy's hash"),
                 mode: CopyMode::Permissions(0o644),
             },

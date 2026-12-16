@@ -445,7 +445,9 @@ impl SessionCreation {
             group_id: None,
             directory: directory_in_mount(&planning_folder),
         };
-        let (mut new_session, account) = self.prepare_birth(target, hand_off.session_id).await?;
+        let (mut new_session, account) = self
+            .prepare_birth(target, hand_off.session_id, None)
+            .await?;
         // A blank title leaves the session for the naming pass to name after its first exchange.
         new_session.name = session_name_of(&hand_off.title)
             .expect("a plan's title holds no NUL, and the name is cut to its bound");

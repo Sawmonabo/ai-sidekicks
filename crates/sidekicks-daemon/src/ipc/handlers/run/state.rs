@@ -11,13 +11,14 @@
 //! cannot be read is refused before anything opens, and a read that fails later ends the
 //! subscription with the failure.
 
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::{Arc, LazyLock};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
-use sidekicks_contracts::event::session::SessionEventReadError;
+use sidekicks_contracts::event::session::{SessionEvent, SessionEventReadError};
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::run::control::{
     AgentRunSubscribe, AgentRunSubscribeRequest, RunFailedStateChangeMembers,
@@ -33,6 +34,7 @@ use sidekicks_contracts::wire::instant::{NotAnInstant, WireInstant};
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
 use sidekicks_ipc::stream::feed::{ChangeRecord, DistanceRead, Feed, RecordPage};
 use sidekicks_ipc::stream::frame_batcher::{ChangeFeed, FrameRead};
+use sidekicks_recovery::divergence::history::{RECOVERY_EVENT_TYPES, open_questions};
 use sidekicks_session::run::stored_state_change::{
     StoredRunStateChange, read_stored_run_state_change,
 };
@@ -55,6 +57,7 @@ static RUN_STATE_STREAM_EVENT_TYPES: LazyLock<Vec<&'static str>> = LazyLock::new
         .filter(|event_type| **event_type != RunStateEventType::Queued)
         .map(|event_type| event_type.session_event_type().as_str())
         .chain([ROLLBACK_EVENT_TYPE])
+        .chain(RECOVERY_EVENT_TYPES)
         .collect()
 });
 
@@ -80,6 +83,7 @@ enum RunStateStreamError {
 struct RunStatePage {
     changes: Vec<RunStateStreamChange>,
     holds_cursor: Option<EventCursor>,
+    questions_through: i64,
     // After the last event read, or the head once the read reached it.
     read_through: Option<EventCursor>,
     has_reached_head: bool,
@@ -91,6 +95,9 @@ struct RunStateRecord {
     log: Arc<EventLogService>,
     session_id: SessionId,
     holds: SafetyHoldsFollow,
+    // Open questions predating this subscription are sent once at the first live cursor.
+    questions_through: AtomicI64,
+    first_read: std::sync::OnceLock<i64>,
     change_count: watch::Receiver<u64>,
     /// Raises the stream's count by each event the session's log commits and each hold that comes,
     /// and ends the count once the log's signal is gone.
@@ -141,6 +148,8 @@ impl RunStateRecord {
             log,
             session_id,
             holds,
+            questions_through: AtomicI64::new(START_OF_LOG_POSITION),
+            first_read: std::sync::OnceLock::new(),
             change_count,
             forwarding,
         }
@@ -174,7 +183,11 @@ impl ChangeRecord for RunStateRecord {
         let cursor = cursor.clone();
         async move {
             let after_position = decode_event_cursor(&cursor).map_err(EventLogReadError::from)?;
+            let initial_position = *self.first_read.get_or_init(|| after_position);
+            let mut questions_through = self.questions_through.load(Ordering::Relaxed);
+            let session_id = self.session_id;
             let RunStatePage {
+                questions_through,
                 mut changes,
                 holds_cursor,
                 read_through,
@@ -186,7 +199,7 @@ impl ChangeRecord for RunStateRecord {
                     after_position,
                     max,
                     Some(RUN_STATE_STREAM_EVENT_TYPES.as_slice()),
-                    move |_connection, _read_damaged_from_sequence, page| {
+                    move |connection, damaged, page| {
                         // Read before the events, so a page that reached it holds every change
                         // stored up to it, and a hold at it skips none.
                         let mut newest_read =
@@ -217,15 +230,48 @@ impl ChangeRecord for RunStateRecord {
                                 .transpose()
                                 .map_err(EventLogReadError::from)?,
                         };
+                        if let Some(head) = &holds_cursor
+                            && questions_through != i64::MAX
+                        {
+                            let room = max - changes.len();
+                            let requests = open_questions(
+                                connection,
+                                damaged,
+                                &session_id,
+                                questions_through,
+                                Some(newest_read + 1),
+                                i64::try_from(room).unwrap_or(i64::MAX),
+                            )
+                            .map_err(EventLogReadError::from)?;
+                            let finished = requests.len() < room;
+                            for request in requests {
+                                questions_through = i64::from(request.sequence);
+                                // A question replayed by the feed has its own cursor.
+                                if questions_through <= initial_position
+                                    && let Some(event) = run_state_stream_event_of(&request)?
+                                {
+                                    changes.push(RunStateStreamChange {
+                                        cursor: head.clone(),
+                                        event,
+                                    });
+                                }
+                            }
+                            if finished {
+                                questions_through = i64::MAX;
+                            }
+                        }
                         Ok::<_, RunStateStreamError>(RunStatePage {
                             changes,
                             holds_cursor,
+                            questions_through,
                             read_through,
                             has_reached_head,
                         })
                     },
                 )
                 .await?;
+            self.questions_through
+                .store(questions_through, Ordering::Relaxed);
             if let Some(holds_cursor) = holds_cursor {
                 let room = max - changes.len();
                 changes.extend(self.holds.take(room).into_iter().map(|hold| {
@@ -238,7 +284,7 @@ impl ChangeRecord for RunStateRecord {
             // A run's state changes are small, so a read is cut by its count alone. Holds past a
             // full frame stay held, and the batcher reads again after a full frame.
             Ok(RecordPage {
-                is_cut_short: !has_reached_head,
+                is_cut_short: !has_reached_head || questions_through != i64::MAX,
                 changes,
                 read_through,
             })
@@ -330,6 +376,16 @@ async fn forward_changes(
 fn run_state_stream_event_of(
     event: &EventEnvelope,
 ) -> Result<Option<RunStateStreamEvent>, RunStateStreamError> {
+    if RECOVERY_EVENT_TYPES.contains(&event.event_type.as_str()) {
+        let change = SessionEvent::from_envelope(event)?;
+        if let SessionEvent::AgentRunRecoveryRequested(question) = change {
+            return Ok(Some(RunStateStreamEvent::RecoveryRequested(question)));
+        }
+        if let SessionEvent::AgentRunRecoveryResolved(answer) = change {
+            return Ok(Some(RunStateStreamEvent::RecoveryResolved(answer)));
+        }
+        unreachable!("the event type was checked above");
+    }
     if event.event_type.as_str() == ROLLBACK_EVENT_TYPE {
         let rollback =
             parse_stored_rollback(&event.payload, &event.session_id, i64::from(event.sequence))?;

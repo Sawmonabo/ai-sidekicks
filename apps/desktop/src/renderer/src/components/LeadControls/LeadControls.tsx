@@ -1,3 +1,8 @@
+import { LEVEL_WORDS, PERMISSION_ORDER } from "./levels.js";
+import {
+  useBindComposerControls,
+  type ControlChoice,
+} from "#renderer/hooks/useComposerControls.js";
 import { Menu } from "@base-ui/react/menu";
 import type { ReactNode } from "react";
 
@@ -24,8 +29,9 @@ import { HoverLabel } from "../HoverLabel/HoverLabel.js";
 import { Nothing } from "../Nothing/Nothing.js";
 import { OverlayMenuPopup } from "../OverlayPopups/OverlayMenuPopup.js";
 import { SpeedChip } from "../SpeedChip/SpeedChip.js";
+import { effortWord } from "#renderer/lib/provider-binding/effort.js";
 import { useModelLabel } from "#renderer/hooks/useModelLabel.js";
-import { refusalWords } from "#renderer/lib/code-words.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import {
   modelKeyOf,
   modelLabel,
@@ -50,6 +56,97 @@ export function LeadControls(props: LeadControlsProps): React.JSX.Element {
           const observed = options?.observed.find((entry) => entry.id === option.id);
           return observed?.isAvailable ? [{ option, observed }] : [];
         });
+  const standard = props.speedLevels?.[0];
+  const fast = props.speedLevels?.at(-1);
+  useBindComposerControls(
+    disabled
+      ? {}
+      : {
+          model: {
+            empty: "No models",
+            choices: () =>
+              modelGroups(props)?.flatMap(
+                ({ report, section }) =>
+                  report.models?.map((row) => ({
+                    name: modelLabel(row),
+                    aliases: [row.id],
+                    description: section.name,
+                    choose: () => props.onModel(report.providerName, row),
+                  })) ?? [],
+              ) ?? [],
+          },
+          effort: {
+            choices: () => {
+              if (onEffort === undefined) return [];
+              const levels: ControlChoice[] =
+                model?.effortLevels?.map((level) => ({
+                  name: effortWord(level),
+                  aliases: [level],
+                  choose: () => onEffort(level),
+                })) ?? [];
+              if (options !== undefined) {
+                for (const { option } of available) {
+                  if (option.control.control === "switch") {
+                    for (const value of [true, false]) {
+                      levels.push({
+                        name: option.label + (value ? " on" : " off"),
+                        choose: () => options.choose({ id: option.id, value }),
+                      });
+                    }
+                  } else {
+                    for (const row of option.control.options) {
+                      if (row.unavailableReason === undefined)
+                        levels.push({
+                          name: option.label + " " + row.label,
+                          choose: () => options.choose({ id: option.id, value: row.value }),
+                        });
+                    }
+                  }
+                }
+              }
+              return levels;
+            },
+          },
+          level: {
+            choices: () =>
+              PERMISSION_ORDER.filter(
+                (level) =>
+                  resolved?.modes.includes(level) &&
+                  !(level === "sandboxed" && resolved.sandboxUnavailableReason !== undefined),
+              ).map((level) => ({
+                name: LEVEL_WORDS[level],
+                aliases: [level],
+                choose: () => props.onPermission(level),
+              })),
+          },
+          plan: {
+            press: (argument) => {
+              if (argument !== "" || sessionMode === undefined) return false;
+              props.onMode(isPlan ? "build" : "plan");
+              return true;
+            },
+          },
+          fast: {
+            press: (argument) => {
+              if (
+                onEffort === undefined ||
+                !model?.fast ||
+                standard === undefined ||
+                fast === undefined ||
+                fast === standard
+              )
+                return false;
+              if (argument !== "" && argument !== "on" && argument !== "off") return false;
+              props.onSpeed(
+                argument === "on" || (argument === "" && props.outputSpeed !== fast)
+                  ? fast
+                  : standard,
+              );
+              return true;
+            },
+          },
+        },
+  );
   const effortLabel = [
     effortWord(effort),
     ...available.flatMap(({ option, observed }) => {
@@ -233,15 +330,20 @@ function EffortOption(props: {
   );
 }
 
-function ModelControl(props: LeadControlsProps): React.JSX.Element {
-  const { model, modelId, provider, catalog } = props;
-  const groups = catalog?.models.providers
+function modelGroups(props: LeadControlsProps) {
+  return props.catalog?.models.providers
     .map((report) => ({ report, section: props.sectionOf(report.providerName) }))
     .filter(({ section }) => !props.isDraft || section.availableForNewSessions)
     .sort(
       (a, b) =>
-        Number(b.report.providerName === provider) - Number(a.report.providerName === provider),
+        Number(b.report.providerName === props.provider) -
+        Number(a.report.providerName === props.provider),
     );
+}
+
+function ModelControl(props: LeadControlsProps): React.JSX.Element {
+  const { model, modelId, provider } = props;
+  const groups = modelGroups(props);
   const current = groups?.find(({ report }) => report.providerName === provider)?.report;
   const label =
     useModelLabel(
@@ -300,14 +402,9 @@ function ModelReadFailure(props: {
   readonly retry: (() => void) | undefined;
 }): React.JSX.Element {
   const { failure, retry } = props;
-  const cause =
-    failure.providerFailureDetail
-      ?.trim()
-      .replace(/\.$/, "")
-      .replace(/\.\s+|[\r\n]+/g, " · ") ?? refusalWords(failure.code);
   return (
     <div className="meridian-lead-controls__note">
-      {cause ? `Couldn't load models · ${cause}` : "Couldn't load models"}
+      {refusedActWords("load models", failure)}
       {retry === undefined ? null : (
         <Menu.Item className="meridian-clickable-word" onClick={retry} closeOnClick={false}>
           Try again
@@ -383,20 +480,6 @@ function Choice(props: {
     </HoverLabel>
   );
 }
-
-function effortWord(level: string): string {
-  return level === "xhigh" ? "extra high" : level;
-}
-
-const LEVEL_WORDS: Readonly<Record<PermissionLevel, string>> = {
-  readonly: "Read-only",
-  ask: "Ask",
-  reviewed: "Reviewed",
-  sandboxed: "Sandboxed",
-  yolo: "YOLO",
-};
-
-const PERMISSION_ORDER = Object.keys(LEVEL_WORDS) as readonly PermissionLevel[];
 
 function permissionNote(level: PermissionLevel, count: number): string {
   switch (level) {

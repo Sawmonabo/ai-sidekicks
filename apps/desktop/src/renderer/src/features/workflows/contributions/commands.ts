@@ -1,4 +1,5 @@
-// The workflows screen's two keyed acts for the command registry, `Next waiting` and `Answer
+import { EDITOR_ACTS } from "./editor.js";
+// The workflows screen's keyed acts for the command registry, `Next waiting` and `Answer
 // this run`. They are contributed at composition so they and their chords exist from the first
 // frame, and each presses whatever on screen offers it at that moment. Where nothing on screen can
 // take the act, the palette omits the row and the chord leaves the key unclaimed.
@@ -8,7 +9,7 @@ import { readCommandWindow } from "#renderer/registries/commands/command-window.
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
 import type { WorkflowCommandTargets } from "../command-target.js";
 import { WHEN_ON_WORKFLOWS, WORKFLOW_KEY_BINDINGS } from "./keybindings.js";
-import { WORKFLOWS_OWNER } from "./panes.js";
+import { WORKFLOWS_OWNER } from "./screens.js";
 
 /** The palette group the workflows commands sit under. */
 const WORKFLOWS_COMMAND_GROUP = "Workflows";
@@ -18,6 +19,18 @@ export function createWorkflowCommands(
   commandTargets: WorkflowCommandTargets,
 ): readonly CommandDefinition[] {
   return [
+    ...EDITOR_ACTS.map((act) => ({
+      id: `workflows.${act.id}`,
+      title: act.title,
+      group: WORKFLOWS_COMMAND_GROUP,
+      when: WHEN_ON_WORKFLOWS,
+      get isUnavailable() {
+        return commandTargets.editor[act.id].unavailable(readCommandWindow()) !== undefined;
+      },
+      run: () => {
+        commandTargets.editor[act.id].press(readCommandWindow());
+      },
+    })),
     {
       id: "workflows.nextWaiting",
       title: "Next waiting",

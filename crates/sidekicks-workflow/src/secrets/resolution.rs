@@ -35,13 +35,6 @@ use crate::secrets::store::WorkflowSecretStore;
 
 /// The statements [`find_step_secrets`] runs on a read connection: the live record of one
 /// reference.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the read pool the daemon opens for the engine's steps"
-    )
-)]
 pub(crate) const STEP_SECRET_STATEMENT_CAPACITY: usize = 1;
 
 // A record being deleted no longer resolves, so a value its delete is removing is never handed out.
@@ -65,16 +58,8 @@ struct FoundStepSecret {
 #[derive(Debug)]
 pub(crate) struct ResolvedStepSecret {
     /// The parameter's name.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the kinds' executors, which hand each secret to the param it resolved"
-        )
-    )]
     pub(crate) parameter: String,
     /// The secret's value.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the tick's step launch"))]
     pub(crate) value: SecretString,
 }
 
@@ -116,13 +101,6 @@ struct CodedSecretRefusal {
 /// `project` or in none: each string a param holds whole, nested ones included, that sits on a leaf
 /// `spec` marks sensitive is looked up, under its path's text. Reads nothing when no string is
 /// sensitive. Fails as [`find_step_secrets`] and [`resolve_step_secrets`] do.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tick's dispatch, which resolves a step's secrets when it launches"
-    )
-)]
 pub(crate) async fn resolve_node_secrets(
     pool: &DatabaseReadPool,
     store: &WorkflowSecretStore,
@@ -226,7 +204,6 @@ impl From<StepSecretRefusal> for WorkflowStepError {
 impl StepSecretRefusal {
     /// Whether a failure lies under the refusal: the keychain's, or a failed read's; a reference
     /// that did not resolve has none.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the tick's step launch"))]
     pub(crate) fn has_failure_underneath(&self) -> bool {
         !matches!(self, Self::NotFound { .. })
     }

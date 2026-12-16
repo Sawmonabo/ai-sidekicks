@@ -6,7 +6,6 @@ use std::io;
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
-use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
@@ -20,8 +19,6 @@ const AGENT_MEMORY_FOLDER_NAME: &str = "agent-memory";
 // The folder in the data folder that holds the service log files.
 const SERVICE_LOG_FOLDER_NAME: &str = "logs";
 
-// The folder in the data folder that holds each provider's plugin home.
-const PLUGINS_FOLDER_NAME: &str = "plugins";
 // The folder in the data folder that holds the links the daemon's modes run by.
 const PROGRAM_LINK_FOLDER_NAME: &str = "bin";
 
@@ -60,6 +57,11 @@ pub fn agent_memory_folder(data_folder: &Path) -> PathBuf {
     data_folder.join(AGENT_MEMORY_FOLDER_NAME)
 }
 
+/// The shared copies handed to the providers, separate from the original folders.
+pub fn session_packs_folder(data_folder: &Path) -> PathBuf {
+    data_folder.join("session-packs")
+}
+
 /// The folder in `data_folder` that holds the service log files.
 pub fn service_log_folder(data_folder: &Path) -> PathBuf {
     data_folder.join(SERVICE_LOG_FOLDER_NAME)
@@ -69,14 +71,6 @@ pub fn service_log_folder(data_folder: &Path) -> PathBuf {
 /// per program and, in it, one per version.
 pub fn tools_folder(data_folder: &Path) -> PathBuf {
     data_folder.join(TOOLS_FOLDER_NAME)
-}
-
-/// The daemon's plugin home for `provider_id` under `home`: the one folder per provider where the
-/// daemon keeps that provider's tool servers, plugins and skills.
-pub fn plugin_home(home: &Path, provider_id: &ProviderId) -> PathBuf {
-    data_folder(home)
-        .join(PLUGINS_FOLDER_NAME)
-        .join(provider_id.as_str())
 }
 
 /// The folder in `data_folder` that holds the links git, ssh and a provider run the daemon's modes
@@ -96,6 +90,13 @@ pub fn session_storage_folder(data_folder: &Path, session_id: &SessionId) -> Pat
     session_storage_root(data_folder).join(session_id.text().as_str())
 }
 
+/// The workflow's installed versions and the working folders of its runs.
+pub fn workflow_folder(data_folder: &Path, definition_id: &WorkflowDefinitionId) -> PathBuf {
+    data_folder
+        .join(WORKFLOWS_FOLDER_NAME)
+        .join(definition_id.text().as_str())
+}
+
 /// Workflow run `workflow_run_id`'s own folder in `data_folder`, under its workflow
 /// `definition_id`: where the run works when its session has no working folder.
 pub fn workflow_run_folder(
@@ -103,9 +104,7 @@ pub fn workflow_run_folder(
     definition_id: &WorkflowDefinitionId,
     workflow_run_id: &WorkflowRunId,
 ) -> PathBuf {
-    data_folder
-        .join(WORKFLOWS_FOLDER_NAME)
-        .join(definition_id.text().as_str())
+    workflow_folder(data_folder, definition_id)
         .join(WORKFLOW_RUNS_FOLDER_NAME)
         .join(workflow_run_id.text().as_str())
 }

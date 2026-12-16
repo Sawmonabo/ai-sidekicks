@@ -9,8 +9,11 @@ use futures::future::BoxFuture;
 use rusqlite::{Connection, params};
 use sidekicks_contracts::git::local::WorkflowRunSnapshotPoint;
 use sidekicks_contracts::question::QuestionId;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
@@ -263,6 +266,14 @@ impl RecordingSnapshotPoints {
 }
 
 impl RunSnapshotPoints for RecordingSnapshotPoints {
+    fn capture_wave(
+        &self,
+        _definition_id: WorkflowDefinitionId,
+        _workflow_run_id: WorkflowRunId,
+    ) -> BoxFuture<'_, Result<Option<GitObjectId>, PortError>> {
+        Box::pin(async { Ok(GitObjectId::new("a".repeat(40))) })
+    }
+
     fn take(
         &self,
         request: WorkflowRunSnapshotPointRequest,

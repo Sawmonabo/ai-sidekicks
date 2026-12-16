@@ -10,9 +10,9 @@ use std::collections::BTreeMap;
 use std::error::Error;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::settings::CompactPercent;
-use sidekicks_provider::driver::context_window::share_percent;
+use sidekicks_provider::driver::context_window::{CompactionSetting, share_percent};
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
+use sidekicks_std::mutex_lock::lock;
 
 use crate::session::context_reading::read_claude_compaction_figures;
 use crate::session::errors::record_unheard_claude_failure;
@@ -41,7 +41,18 @@ pub(crate) struct ClaudeCompactionProcess<'a> {
     pub(crate) legs: &'a ClaudeSpawnBoundLegs,
 }
 
+/// The chosen setting and the figures Claude Code reported before taking our window cap.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ClaudeCompaction {
+    /// What to apply on a fork or restart.
+    pub(crate) setting: Option<CompactionSetting>,
+    /// Uncapped model figures, valid until the process changes model.
+    pub(crate) figures: Option<ClaudeCompactionFigures>,
+    keys: ClaudeCompactionKeys,
+}
+
 /// The figures a bound is mapped on, each read from Claude Code for the session's model.
+#[derive(Clone, Copy, Debug)]
 pub(crate) struct ClaudeCompactionFigures {
     /// The model's whole window, in tokens.
     pub(crate) window_tokens: u64,
@@ -59,6 +70,7 @@ pub(crate) struct ClaudeCompactionFigures {
 }
 
 /// The values of Claude Code's two compaction keys for one bound; a key left `None` is not set.
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct ClaudeCompactionKeys {
     /// The window key, in tokens.
     pub(crate) window_tokens: Option<u64>,
@@ -154,20 +166,51 @@ impl ClaudeCompactionKeys {
     }
 }
 
-/// Sets the person's compaction `percent` on `process`, running `running_model` on
-/// `provider_account_id`'s account, as Claude Code's own keys. They win over any the person's own
-/// settings set, since the flag layer outranks those, and are mapped on a context read taken before
-/// the app sets either key, with the model's reply reserve. A report with no compaction point
-/// leaves the process never compacting, as Claude Code's settings keep it. Fails as the reserve,
-/// the read or the send fails, the report names no window, or a key falls outside Claude Code's
-/// range.
+/// Maps the setting on the original model window. A later move reuses those figures because
+/// a fresh report would already include the previous cap. Fails if the process cannot report
+/// or take a compaction point.
 pub(crate) async fn apply_claude_compaction_bound(
     figures: &ClaudeHeldFigures,
     process: &ClaudeCompactionProcess<'_>,
     running_model: &str,
     provider_account_id: &ProviderAccountId,
-    percent: CompactPercent,
-) -> Result<(), Box<dyn Error + Send + Sync>> {
+    setting: CompactionSetting,
+    previous: ClaudeCompaction,
+) -> Result<ClaudeCompaction, Box<dyn Error + Send + Sync>> {
+    let model = match previous.figures {
+        Some(model) => model,
+        None => read_uncapped_figures(figures, process, running_model, provider_account_id).await?,
+    };
+    let keys = map_claude_compaction_bound(setting.percent(), &model)?;
+    if keys != previous.keys {
+        let values = keys.environment();
+        // The flag patch replaces the document's entire env. An empty value releases a key
+        // that the previous point needed and the next one no longer uses.
+        let mut pairs: Vec<_> = values
+            .iter()
+            .map(|(key, value)| (*key, value.as_str()))
+            .collect();
+        if previous.keys.percent.is_some() && keys.percent.is_none() {
+            pairs.push((CLAUDE_AUTO_COMPACT_PERCENT_KEY, ""));
+        }
+        if previous.keys.window_tokens.is_some() && keys.window_tokens.is_none() {
+            pairs.push((CLAUDE_AUTO_COMPACT_WINDOW_KEY, ""));
+        }
+        send_environment(process, &pairs).await?;
+    }
+    Ok(ClaudeCompaction {
+        setting: Some(setting),
+        figures: Some(model),
+        keys,
+    })
+}
+
+async fn read_uncapped_figures(
+    figures: &ClaudeHeldFigures,
+    process: &ClaudeCompactionProcess<'_>,
+    running_model: &str,
+    provider_account_id: &ProviderAccountId,
+) -> Result<ClaudeCompactionFigures, Box<dyn Error + Send + Sync>> {
     let reserve = figures
         .read_reply_reserve_for(process.legs, running_model, provider_account_id)
         .await?;
@@ -185,59 +228,107 @@ pub(crate) async fn apply_claude_compaction_bound(
             detail: ClaudeContextUsageDetail::Summary,
         })
         .await?;
-    let figures = read_claude_compaction_figures(
+    read_claude_compaction_figures(
         usage.response.as_deref(),
         reply_reserve_tokens,
         constant_tokens,
-    )?;
-    let Some(figures) = figures else {
-        return Ok(());
-    };
-    let keys = map_claude_compaction_bound(f64::from(percent.get()), &figures)?.environment();
-    if keys.is_empty() {
-        return Ok(());
-    }
-    let pairs: Vec<(&str, &str)> = keys
-        .iter()
-        .map(|(key, value)| (*key, value.as_str()))
-        .collect();
-    send_environment(process, &pairs).await
+    )?
+    .ok_or_else(|| "Claude Code reported no automatic compaction point.".into())
 }
 
-/// Sets the person's compaction `percent` again on `live`'s process once it moved to
-/// `running_model`: the pair is taken off, so the context read shows Claude Code's own point for
-/// that model, then mapped and sent again. A failure leaves the process at Claude Code's own point
-/// and is reported as a diagnostic.
+/// Applies a slider change to the running process. Only a successful send changes the setting
+/// a fork or restart inherits.
+pub(crate) async fn change_claude_compaction_bound(
+    figures: &ClaudeHeldFigures,
+    live: &LiveClaudeSession,
+    setting: Option<CompactionSetting>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let _turn = live.compaction_changes.lock().await;
+    let (current, model) = {
+        let settings = lock(&live.settings);
+        (settings.compaction, settings.running_model.clone())
+    };
+    let process = ClaudeCompactionProcess::from(live);
+    let applied = if let Some(setting) = setting {
+        let account = live.admitted_provider_account_id();
+        apply_claude_compaction_bound(figures, &process, &model, &account, setting, current).await?
+    } else {
+        clear_keys(&process).await?;
+        ClaudeCompaction::default()
+    };
+    lock(&live.settings).compaction = applied;
+    Ok(())
+}
+
+impl<'live> From<&'live LiveClaudeSession> for ClaudeCompactionProcess<'live> {
+    fn from(live: &'live LiveClaudeSession) -> Self {
+        Self {
+            channel: &*live.channel,
+            document_environment: &live.document_environment,
+            legs: &live.spawn_bound_legs,
+        }
+    }
+}
+
+/// Takes the old cap off before reading the new model's own point. A failure leaves the
+/// uncapped reading visible and is reported through the driver's diagnostics.
 pub(crate) async fn reapply_claude_compaction_bound(
     figures: &ClaudeHeldFigures,
     live: &LiveClaudeSession,
-    running_model: &str,
-    percent: CompactPercent,
 ) {
-    let process = ClaudeCompactionProcess {
-        channel: &*live.channel,
-        document_environment: &live.document_environment,
-        legs: &live.spawn_bound_legs,
+    let _turn = live.compaction_changes.lock().await;
+    let (Some(setting), model) = ({
+        let settings = lock(&live.settings);
+        (settings.compaction.setting, settings.running_model.clone())
+    }) else {
+        return;
     };
+    let process = ClaudeCompactionProcess::from(live);
     let account = live.admitted_provider_account_id();
-    let reapplied = match send_environment(&process, &[]).await {
+    let reapplied = match clear_keys(&process).await {
         Ok(()) => {
-            apply_claude_compaction_bound(figures, &process, running_model, &account, percent).await
+            {
+                let mut settings = lock(&live.settings);
+                settings.compaction.figures = None;
+                settings.compaction.keys = ClaudeCompactionKeys::default();
+            }
+            apply_claude_compaction_bound(
+                figures,
+                &process,
+                &model,
+                &account,
+                setting,
+                ClaudeCompaction::default(),
+            )
+            .await
         }
         Err(error) => Err(error),
     };
-    if let Err(error) = reapplied {
-        record_unheard_claude_failure(
+    match reapplied {
+        Ok(applied) => lock(&live.settings).compaction = applied,
+        Err(error) => record_unheard_claude_failure(
             DriverDiagnosticKind::CompactionBoundApplyFailed,
             live.session_id,
             "setting the compaction bound again after a model move",
             &*error,
-        );
+        ),
     }
 }
 
-// Sends the settings document's `env` with `pairs` over it; with none, the document's alone, which
-// takes the pair off.
+async fn clear_keys(
+    process: &ClaudeCompactionProcess<'_>,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    send_environment(
+        process,
+        &[
+            (CLAUDE_AUTO_COMPACT_WINDOW_KEY, ""),
+            (CLAUDE_AUTO_COMPACT_PERCENT_KEY, ""),
+        ],
+    )
+    .await
+}
+
+// Sends the settings document's `env` with the updated keys.
 async fn send_environment(
     process: &ClaudeCompactionProcess<'_>,
     pairs: &[(&str, &str)],

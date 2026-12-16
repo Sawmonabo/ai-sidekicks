@@ -66,6 +66,7 @@ use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
 use sidekicks_store::database::stored_column::place_column;
+use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
@@ -83,18 +84,25 @@ use crate::create::hand_off::HandOffSeeding;
 use crate::create::provisioning::{SessionFinishFailure, SessionToFinish};
 
 use crate::create::record::RECORD_CREATE_REQUEST_SQL;
+use sidekicks_contracts::agent::definition::AgentDefinitionId;
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 
+mod definition;
+pub mod fork;
 pub mod hand_off;
+pub mod import;
 mod provisioning;
 mod record;
+mod workflow;
 
 /// The statements the creation's reads keep prepared on each read connection: a recorded create,
 /// the current account, a project's target, the sessions left provisioning, a session's mount,
 /// whether a project clones, the unborn chats, whether one chat is unborn, a session's state, a
 /// session's state with whether a hand-off names it, the key a session's create was recorded
 /// under, for a hand-off's birth its record, the planning session's working folder and its
-/// project, and for the start pass every hand-off and its seed's queue item.
-pub const SESSION_CREATION_STATEMENT_CAPACITY: usize = 16;
+/// project, and for the start pass every hand-off and its seed's queue item. Forks also read
+/// their saved result, the parent's source and its name. Unattended runs look up a workflow session.
+pub const SESSION_CREATION_STATEMENT_CAPACITY: usize = 20;
 
 // Each statement's position in `session.created`'s write: the request's record, then the account
 // guard; a project session's project and folder guards and its group guard follow.
@@ -150,6 +158,8 @@ const GROUP_GUARD_SQL: &str =
 
 /// What creating a session reads, appends and binds through.
 pub struct SessionCreationDeps {
+    /// Records the keys of additional requests that reuse a scratch chat.
+    pub writer: Arc<DatabaseWriter>,
     /// The read pool, sized with [`SESSION_CREATION_STATEMENT_CAPACITY`].
     pub reads: Arc<DatabaseReadPool>,
     /// Appends the session's `session.created` and `session.activated`.
@@ -167,6 +177,9 @@ pub struct SessionCreationDeps {
 /// Creates sessions as the person asks for them, one create at a time for each idempotency key.
 /// See the module doc.
 pub struct SessionCreation {
+    writer: Arc<DatabaseWriter>,
+    scratch_sessions: KeyedLock<AgentDefinitionId>,
+    workflow_sessions: KeyedLock<WorkflowDefinitionId>,
     reads: Arc<DatabaseReadPool>,
     appender: Arc<SessionEventAppender>,
     providers: Arc<ProviderRegistry>,
@@ -199,6 +212,9 @@ pub enum SessionCreateError {
     /// lead's provider has no account: `provider.account.notRegistered`.
     #[error(transparent)]
     Driver(#[from] DriverError),
+    /// The current account changed before the saved lead was written. Resolve it again.
+    #[error("the sidekick's account changed during creation")]
+    LeadAccountChanged,
     /// The bind of the session to its mount was refused or failed.
     #[error(transparent)]
     Workspace(#[from] WorkspaceServiceError),
@@ -214,6 +230,9 @@ pub enum SessionCreateError {
     /// The database could not be read.
     #[error("the session's create could not be read")]
     Read(#[from] DatabaseReadError),
+    /// A new request key could not be recorded for the open scratch chat.
+    #[error("the scratch session's create key could not be recorded")]
+    Write(#[from] WriteError),
     /// A stored row could not be read into its typed facts.
     #[error("a row the session's create reads could not be read")]
     Row(#[from] rusqlite::Error),
@@ -250,9 +269,11 @@ impl From<SessionCreateError> for HandlerError {
             SessionCreateError::Driver(driver) => driver.into(),
             SessionCreateError::Workspace(workspace) => workspace.into(),
             fault @ (SessionCreateError::ManagedWorkspace(_)
+            | SessionCreateError::LeadAccountChanged
             | SessionCreateError::WorkspaceNotRemoved(_)
             | SessionCreateError::Settings(_)
             | SessionCreateError::Read(_)
+            | SessionCreateError::Write(_)
             | SessionCreateError::Row(_)
             | SessionCreateError::Draft(_)
             | SessionCreateError::Append(_)
@@ -290,8 +311,8 @@ struct CreateTarget<'request> {
 struct NewSession<'request> {
     session_id: SessionId,
     target: CreateTarget<'request>,
-    agent_id: AgentId,
-    agent_name: &'static str,
+    agent: AgentSubscribeEntry,
+    scratch_for: Option<AgentDefinitionId>,
     place: Option<Place>,
     #[expect(
         clippy::option_option,
@@ -307,6 +328,9 @@ impl SessionCreation {
     pub fn new(deps: SessionCreationDeps) -> Self {
         Self {
             reads: deps.reads,
+            writer: deps.writer,
+            scratch_sessions: KeyedLock::new(),
+            workflow_sessions: KeyedLock::new(),
             appender: deps.appender,
             providers: deps.providers,
             workspaces: deps.workspaces,
@@ -338,12 +362,18 @@ impl SessionCreation {
         self: &Arc<Self>,
         request: SessionCreateRequest,
     ) -> Result<SessionCreateResponse, SessionCreateError> {
-        let key = target_of(&request).key.clone();
+        let key = match &request {
+            SessionCreateRequest::Project(project) => &project.client_idempotency_key,
+            SessionCreateRequest::Chat(chat) => &chat.client_idempotency_key,
+            SessionCreateRequest::Definition(definition) => &definition.client_idempotency_key,
+        }
+        .clone();
+        let original_key = key.clone();
         let creation = Arc::clone(self);
         self.key_lock
             .run_held(
                 key.clone(),
-                async move { creation.create_held(&request).await },
+                async move { creation.create_held(&original_key, &request).await },
                 move |answer: &Result<SessionCreateResponse, SessionCreateError>| match answer {
                     Ok(created) => tracing::info!(
                         session_id = %created.session_id,
@@ -363,16 +393,59 @@ impl SessionCreation {
     // The create `create` describes, run while its key is held.
     async fn create_held(
         &self,
+        key: &ClientUuid,
         request: &SessionCreateRequest,
     ) -> Result<SessionCreateResponse, SessionCreateError> {
-        let target = target_of(request);
-        if let Some(recorded) = self.read_recorded(target.key.clone()).await? {
+        if let Some(recorded) = self.read_recorded(key.clone()).await? {
             return self.answer_recorded(recorded).await;
         }
+        match request {
+            SessionCreateRequest::Chat(chat) => {
+                self.start_session(
+                    CreateTarget::chat(key, &chat.lead, chat.permission_level, chat.session_mode),
+                    None,
+                    None,
+                )
+                .await
+            }
+            SessionCreateRequest::Project(project) => {
+                self.start_session(
+                    CreateTarget {
+                        key,
+                        lead: &project.lead,
+                        permission_level: project.permission_level,
+                        session_mode: project.session_mode,
+                        shape: SessionShape::Project,
+                        project_id: Some(project.binding.project_id),
+                        execution_mode: project.binding.execution_mode,
+                        group_id: project.group_id,
+                        directory: None,
+                    },
+                    None,
+                    None,
+                )
+                .await
+            }
+            SessionCreateRequest::Definition(request) => self.start_definition(request).await,
+        }
+    }
+
+    async fn start_session(
+        &self,
+        target: CreateTarget<'_>,
+        agent: Option<AgentSubscribeEntry>,
+        scratch_for: Option<AgentDefinitionId>,
+    ) -> Result<SessionCreateResponse, SessionCreateError> {
         let session_id =
             SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
-        let (mut new_session, account) = self.prepare_birth(target, session_id).await?;
-        let agent_id = new_session.agent_id;
+        let (mut new_session, account) = self.prepare_birth(target, session_id, agent).await?;
+        if scratch_for.is_some() {
+            let title = format!("Try {}", new_session.agent.name.as_str());
+            new_session.name = crate::changes::session_name_of(&title)
+                .expect("a saved name contains no NUL and the title is cut to its bound");
+            new_session.scratch_for = scratch_for;
+        }
+        let agent_id = new_session.agent.agent_id;
         let (lead_binding, provider_account_id) = match new_session.target.project_id {
             None => self.create_chat(&mut new_session, account).await?,
             Some(project_id) => {
@@ -405,9 +478,13 @@ impl SessionCreation {
         &self,
         target: CreateTarget<'request>,
         session_id: SessionId,
+        resolved: Option<AgentSubscribeEntry>,
     ) -> Result<(NewSession<'request>, ResolvedAccount), SessionCreateError> {
         let lead = target.lead;
-        let agent_id = AgentId::try_from(mint_uuid_v7()).expect("a minted UUID is an agent id");
+        let agent_id = resolved.as_ref().map_or_else(
+            || AgentId::try_from(mint_uuid_v7()).expect("a minted UUID is an agent id"),
+            |agent| agent.agent_id,
+        );
         let driver = self.lead_driver(agent_id, &lead.provider_name)?;
         let settings = self
             .settings
@@ -425,8 +502,15 @@ impl SessionCreation {
             agent_id,
             options: lead.options.clone(),
         })?;
-        let agent_name = self.providers.descriptor(&lead.provider_name)?.name;
-        let account = self.resolve_account(&lead.provider_name).await?;
+        let agent = match resolved {
+            Some(agent) => agent,
+            None => default_lead(
+                agent_id,
+                self.providers.descriptor(&lead.provider_name)?.name,
+                lead,
+            ),
+        };
+        let account = self.lead_account(&agent).await?;
         let app_values = settings
             .provider_settings
             .as_map()
@@ -437,8 +521,8 @@ impl SessionCreation {
         let new_session = NewSession {
             session_id,
             target,
-            agent_id,
-            agent_name,
+            agent,
+            scratch_for: None,
             place: None,
             advisor_pick,
             name: None,
@@ -495,75 +579,10 @@ impl SessionCreation {
         new_session: &NewSession<'_>,
         mut account: ResolvedAccount,
     ) -> Result<(AgentProviderBinding, ProviderAccountId), SessionCreateError> {
-        let session_id = new_session.session_id;
         let target = &new_session.target;
         let lead = target.lead;
         loop {
-            let created_at = WireInstant::now();
-            let lead_binding = AgentProviderBinding {
-                provider_name: lead.provider_name.clone(),
-                model_id: lead.model_id.clone(),
-                // Nothing a create asks for pins an account, so the lead follows the current one.
-                provider_account_id: None,
-                effort: lead.effort.clone(),
-                output_speed: lead.output_speed.clone(),
-                options: lead.options.clone(),
-                larger_window: lead.larger_window,
-            };
-            let payload = SessionCreatedPayload {
-                session_id,
-                shape: target.shape,
-                main_agent: AgentSubscribeEntry {
-                    agent_id: new_session.agent_id,
-                    name: FreeFormText::new(new_session.agent_name.to_owned())
-                        .expect("a provider's name is short, visible text"),
-                    binding: lead_binding.clone(),
-                    observed_effort: None,
-                    observed_output_speed: None,
-                    observed_options: None,
-                    pending_switch: None,
-                    resolved_configuration: None,
-                    ancestry: Vec::new(),
-                    created_at: created_at.clone(),
-                },
-                parent: None,
-                scratch_for_definition_id: None,
-                actor: None,
-                place: new_session.place.clone(),
-            };
-            let created = SessionEventDraft::of_session(
-                session_id,
-                &SessionEvent::SessionCreated(Box::new(payload)),
-            )?;
-            let transactional_prelude = created_prelude(new_session, &account, &created_at);
-            let (draft, linkage) = match &new_session.name {
-                None => (
-                    created,
-                    SessionEventLinkage {
-                        occurred_at: Some(created_at),
-                        transactional_prelude,
-                        ..SessionEventLinkage::default()
-                    },
-                ),
-                // The name is the write's main event, after `session.created`; a preceding event
-                // is stamped at the append, so the name takes the clock's instant after it.
-                Some(name) => (
-                    SessionEventDraft::of_session(
-                        session_id,
-                        &renamed_event(
-                            session_id,
-                            Some(name.clone()),
-                            None,
-                            SessionRenameOrigin::Auto,
-                        ),
-                    )?,
-                    SessionEventLinkage {
-                        transactional_prelude,
-                        preceding_events: vec![created],
-                        ..SessionEventLinkage::default()
-                    },
-                ),
-            };
+            let (lead_binding, draft, linkage) = created_event(new_session, &account)?;
             #[cfg(test)]
             self.created_append_pause.pass().await;
             let appended = self.appender.append(draft, linkage).await;
@@ -574,6 +593,16 @@ impl SessionCreation {
             let project_id = target.project_id;
             return Err(match (refused_index, project_id, target.group_id) {
                 (Some(ACCOUNT_GUARD_INDEX), _, _) => {
+                    if new_session.agent.binding.provider_account_id.is_some() {
+                        return Err(DomainError::new(
+                            "The sidekick's account is no longer registered.",
+                            RefusalCode::ProviderAccountNotRegistered,
+                        )
+                        .into());
+                    }
+                    if new_session.agent.resolved_configuration.is_some() {
+                        return Err(SessionCreateError::LeadAccountChanged);
+                    }
                     account = self.resolve_account(&lead.provider_name).await?;
                     continue;
                 }
@@ -669,31 +698,104 @@ impl Drop for ChatBeingCreated<'_> {
     }
 }
 
-fn target_of(request: &SessionCreateRequest) -> CreateTarget<'_> {
-    match request {
-        SessionCreateRequest::Project(project) => CreateTarget {
-            key: &project.client_idempotency_key,
-            lead: &project.lead,
-            permission_level: project.permission_level,
-            session_mode: project.session_mode,
-            shape: SessionShape::Project,
-            project_id: Some(project.binding.project_id),
-            execution_mode: project.binding.execution_mode,
-            group_id: project.group_id,
-            directory: None,
-        },
-        SessionCreateRequest::Chat(chat) => CreateTarget {
-            key: &chat.client_idempotency_key,
-            lead: &chat.lead,
-            permission_level: chat.permission_level,
-            session_mode: chat.session_mode,
+impl<'a> CreateTarget<'a> {
+    fn chat(
+        key: &'a ClientUuid,
+        lead: &'a SessionLead,
+        permission_level: Option<PermissionLevel>,
+        session_mode: Option<SessionMode>,
+    ) -> Self {
+        Self {
+            key,
+            lead,
+            permission_level,
+            session_mode,
             shape: SessionShape::Chat,
             project_id: None,
             execution_mode: ExecutionMode::BoundRoot,
             group_id: None,
             directory: None,
-        },
+        }
     }
+}
+
+fn default_lead(agent_id: AgentId, name: &str, lead: &SessionLead) -> AgentSubscribeEntry {
+    AgentSubscribeEntry {
+        agent_id,
+        name: FreeFormText::new(name.to_owned()).expect("a provider's name is short visible text"),
+        binding: AgentProviderBinding {
+            provider_name: lead.provider_name.clone(),
+            model_id: lead.model_id.clone(),
+            provider_account_id: None,
+            effort: lead.effort.clone(),
+            output_speed: lead.output_speed.clone(),
+            options: lead.options.clone(),
+            larger_window: lead.larger_window,
+        },
+        observed_effort: None,
+        observed_output_speed: None,
+        observed_options: None,
+        pending_switch: None,
+        resolved_configuration: None,
+        ancestry: Vec::new(),
+        created_at: WireInstant::now(),
+    }
+}
+
+fn created_event(
+    new_session: &NewSession<'_>,
+    account: &ResolvedAccount,
+) -> Result<(AgentProviderBinding, SessionEventDraft, SessionEventLinkage), SessionCreateError> {
+    let session_id = new_session.session_id;
+    let target = &new_session.target;
+    let created_at = WireInstant::now();
+    let mut agent = new_session.agent.clone();
+    agent.created_at = created_at.clone();
+    let lead_binding = agent.binding.clone();
+    let payload = SessionCreatedPayload {
+        session_id,
+        shape: target.shape,
+        main_agent: Some(agent),
+        workflow_definition_id: None,
+        parent: None,
+        scratch_for_definition_id: new_session.scratch_for,
+        actor: None,
+        place: new_session.place.clone(),
+    };
+    let created = SessionEventDraft::of_session(
+        session_id,
+        &SessionEvent::SessionCreated(Box::new(payload)),
+    )?;
+    let transactional_prelude = created_prelude(new_session, account, &created_at);
+    let (draft, linkage) = match &new_session.name {
+        None => (
+            created,
+            SessionEventLinkage {
+                occurred_at: Some(created_at),
+                transactional_prelude,
+                ..SessionEventLinkage::default()
+            },
+        ),
+        // The name is the write's main event, after `session.created`; a preceding event
+        // is stamped at the append, so the name takes the clock's instant after it.
+        Some(name) => (
+            SessionEventDraft::of_session(
+                session_id,
+                &renamed_event(
+                    session_id,
+                    Some(name.clone()),
+                    None,
+                    SessionRenameOrigin::Auto,
+                ),
+            )?,
+            SessionEventLinkage {
+                transactional_prelude,
+                preceding_events: vec![created],
+                ..SessionEventLinkage::default()
+            },
+        ),
+    };
+    Ok((lead_binding, draft, linkage))
 }
 
 // `session.created`'s prelude, in the order the guard indexes name: the request's record, the

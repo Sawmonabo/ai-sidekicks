@@ -1,0 +1,186 @@
+import { useContext, useState } from "react";
+import type { CloudTaskLink, CloudWork } from "@ai-sidekicks/contracts/cloud";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { RestorePrompt } from "#renderer/components/RestorePrompt/RestorePrompt.js";
+import { refusalCause } from "#renderer/lib/code-words.js";
+import { formatCount } from "#renderer/lib/wire/figures.js";
+import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { useRestorePrompt } from "#renderer/services/daemon/session/hooks/useRestorePrompt.js";
+import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
+import { useSharedFeedsState } from "#renderer/store/hooks/useSharedFeedsState.js";
+import { CloudTasksContext, cloudTaskFeeds } from "./CloudTasksProvider.js";
+import "./CloudTaskRow.css";
+
+const STATE: Readonly<Record<CloudWork["state"], string>> = {
+  pending: "Pending",
+  ready: "Ready",
+  applied: "Applied",
+  error: "Failed",
+  submitted: "Submitted",
+};
+
+/** Provider state and actions stay below the message that started this work across restarts. */
+export function CloudTaskRow({
+  link,
+  session,
+  messageCursor,
+}: {
+  readonly link: CloudTaskLink;
+  readonly messageCursor: string;
+  readonly session: SessionStore;
+}): React.JSX.Element {
+  const bridge = usePlatformBridge();
+  const destinations = useSessionDestinations();
+  const context = useContext(CloudTasksContext);
+  const { taskId } = link;
+  if (context === undefined) {
+    throw new Error("A cloud task needs its transcript to open the diff.");
+  }
+  const { tasks, refusal } = useSharedFeedsState(cloudTaskFeeds, context.feed);
+  const task = tasks.get(taskId);
+  const location = `bringBack:${taskId}`;
+  const prompt = useRestorePrompt(session, location);
+  const [attempt, setAttempt] = useState(1);
+  const [busy, setBusy] = useState(false);
+  const [failure, setFailure] = useState<string>();
+  const applied = task?.kind === "task" ? task.bringBack : null;
+  const checkpoint =
+    applied === null || applied.outcome === "error" ? undefined : applied.snapshotId;
+  const canApply =
+    task?.kind === "session" || (task?.state === "ready" && checkpoint === undefined);
+  const ready = task?.state === "ready";
+  const url = task?.url ?? link.submission?.url;
+  const unavailable =
+    refusal === undefined ? undefined : refusalCause(refusal.code, undefined, refusal.detail);
+  const words =
+    applied?.outcome === "partial"
+      ? `Brought back in part · ${formatCount(applied.skippedPaths.length)} skipped · ${formatCount(applied.conflictingPaths.length)} in conflict`
+      : task === undefined
+        ? "Cloud task"
+        : `Cloud task · ${applied?.outcome === "applied" ? STATE.applied : STATE[task.state]}`;
+
+  async function apply(): Promise<void> {
+    if (!canApply || busy) {
+      return;
+    }
+    setBusy(true);
+    setFailure(undefined);
+    const reply = await callDaemon(bridge, "cloud.task.apply", {
+      taskId,
+      ...(task?.kind === "task" ? { attempt } : {}),
+    });
+    setBusy(false);
+    if (reply.status === "refused") {
+      const { code, reason, detail } = reply.refusal;
+      setFailure(refusalCause(code, reason, detail));
+    } else if (reply.value.kind === "session") {
+      destinations.openSession(reply.value.sessionId);
+    } else if (reply.value.bringBack.outcome === "error") {
+      setFailure(reply.value.bringBack.message);
+    }
+  }
+
+  const error =
+    failure ??
+    unavailable ??
+    (applied?.outcome === "error"
+      ? applied.message
+      : task?.state === "error"
+        ? task.errorMessage
+        : undefined);
+  return (
+    <div className="meridian-cloud-task" aria-busy={busy}>
+      <div className="meridian-cloud-task__line">
+        <AnnouncedLine element="span" words={words} politeness="polite" />
+        {url === undefined ? null : (
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            onClick={() => {
+              void bridge.native
+                .openExternal(url)
+                .catch(() => setFailure("Couldn't open the task page"));
+            }}
+          >
+            Open on {new URL(url).hostname}
+          </button>
+        )}
+      </div>
+      {applied?.outcome !== "partial" ? null : (
+        <ul>
+          {applied.skippedPaths.map((path) => (
+            <li key={path}>{path} · Skipped</li>
+          ))}
+          {applied.conflictingPaths.map((path) => (
+            <li key={path}>{path} · In conflict</li>
+          ))}
+        </ul>
+      )}
+      {error == null ? null : <AnnouncedLine element="div" words={error} politeness="assertive" />}
+      <div className="meridian-cloud-task__line">
+        {ready && task.attempts > 1 ? (
+          <select
+            aria-label="Attempt"
+            value={attempt}
+            disabled={busy}
+            onChange={(event) => setAttempt(Number(event.currentTarget.value))}
+          >
+            {Array.from({ length: task.attempts }, (_, index) => (
+              <option key={index + 1} value={index + 1}>
+                Attempt {formatCount(index + 1)} of {formatCount(task.attempts)}
+              </option>
+            ))}
+          </select>
+        ) : null}
+        {ready ? (
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            onClick={() =>
+              context.window.paneOpenRequests.request({
+                sessionId: session.sessionId,
+                address: {
+                  kind: "diff",
+                  entity: { kind: "cloud-task", id: messageCursor, attempt },
+                },
+              })
+            }
+          >
+            Show diff
+          </button>
+        ) : null}
+        {canApply ? (
+          <button
+            type="button"
+            disabled={busy}
+            className="meridian-clickable-word"
+            onClick={() => {
+              void apply();
+            }}
+          >
+            Bring back
+          </button>
+        ) : null}
+        {checkpoint === undefined ? null : (
+          <button
+            type="button"
+            className="meridian-clickable-word"
+            onClick={() => {
+              void sessionRestore(session, bridge).begin({
+                location,
+                target: { kind: "bringBack", snapshotId: checkpoint },
+                scope: "files",
+              });
+            }}
+          >
+            Undo bring back
+          </button>
+        )}
+      </div>
+      {prompt === undefined ? null : <RestorePrompt {...prompt} />}
+    </div>
+  );
+}

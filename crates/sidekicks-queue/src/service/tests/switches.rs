@@ -64,7 +64,7 @@ impl AgentSwitchBoundary for Move {
             target.lead.binding = serde_json::from_value(json!({
                 "providerName": target.lead.binding.provider_name,
                 "providerAccountId":null, "modelId":"next", "effort":"high",
-                "outputSpeed":"fast", "largerWindow":200000,
+                "outputSpeed":"fast", "largerWindow":200_000,
                 "options":[{"id":"targetOption","value":true}]
             }))
             .expect("a target binding");
@@ -142,7 +142,7 @@ async fn the_first_message_carries_the_brief_or_returns_to_the_draft(
         .await
         .expect("the opening settles");
     if fails_before_open {
-        assert!(driver.starts().is_empty());
+        assert_eq!(driver.starts(), []);
         assert!(lock(&boundary.settlements).is_empty());
         assert_eq!(fixture.run_state(run_id), "failed");
         return;
@@ -164,7 +164,7 @@ async fn the_first_message_carries_the_brief_or_returns_to_the_draft(
         start.effort,
         Some(RequestedEffort::Level(test_token("high")))
     );
-    assert_eq!(start.larger_window.expect("window").get(), 200000);
+    assert_eq!(start.larger_window.expect("window").get(), 200_000);
     assert_eq!(start.output_speed.as_ref().expect("speed").as_str(), "fast");
     assert_eq!(start.options[0].id.as_str(), "targetOption");
     if is_refused {
@@ -185,6 +185,7 @@ async fn an_immediate_move_opens_one_daemon_turn_without_a_persons_message() {
         .pop()
         .expect("the lead");
     let target = RunTarget {
+        is_fresh: false,
         lead: SessionLead {
             agent_id: agent.agent_id,
             binding: agent.binding,

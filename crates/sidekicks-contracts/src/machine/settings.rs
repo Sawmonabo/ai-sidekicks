@@ -843,6 +843,18 @@ methods! {
     ];
 }
 
+/// The unit a filled value's or an environment's bound counts in.
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, VariantArray,
+)]
+#[serde(rename_all = "camelCase")]
+pub enum EnvironmentValueMeasure {
+    /// Bytes, as macOS and Linux count a program's arguments and environment.
+    Bytes,
+    /// UTF-16 code units, as Windows counts an environment variable.
+    Utf16Units,
+}
+
 /// The TypeScript module of the machine's settings.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "machine/settings",
@@ -853,6 +865,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProjectEnvironmentNameRefusedDetails>(),
         Definition::read::<ProjectBranchPatternRefusedDetails>(),
         Definition::read::<EnvironmentRow>(),
+        Definition::read::<EnvironmentValueMeasure>(),
         Definition::read::<NotificationKindSwitches>(),
         Definition::read::<EmailDigestPeriod>(),
         Definition::read::<EmailAddress>(),

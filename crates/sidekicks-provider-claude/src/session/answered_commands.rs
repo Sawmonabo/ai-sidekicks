@@ -9,14 +9,11 @@
 use std::collections::HashMap;
 
 use serde_json::Value;
+use sidekicks_contracts::session::controls::methods::{SessionCommandAnswer, SessionCommandChoice};
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 
 use crate::session::transport::control::ClaudeSettingsReply;
 use crate::session::transport::readings::{ClaudeCommandChoicesReading, ClaudeLocalCommandReply};
-
-/// The `/config` keys a console control owns, as Claude Code's parser names them, matched as it
-/// matches them, ignoring case.
-const CLAUDE_CONSOLE_OWNED_CONFIG_KEYS: [&str; 3] = ["model", "permissionmode", "autocompact"];
 
 /// The words that turn the advisor off, as Claude Code's own `/advisor` reads them.
 const CLAUDE_ADVISOR_OFF_WORDS: [&str; 2] = ["off", "unset"];
@@ -30,12 +27,6 @@ const CLAUDE_UNAVAILABLE_HEADLESS_OUTCOME: &str = "unavailable_headless";
 
 /// The mark Claude Code puts after the style in force in its `/output-style` listing.
 const CLAUDE_CURRENT_STYLE_MARK: &str = " (current)";
-
-/// The words Claude Code's own commands read as asking what the session holds, not as a value.
-const CLAUDE_SHOW_WORDS: [&str; 16] = [
-    "list", "show", "display", "current", "view", "get", "check", "describe", "print", "version",
-    "about", "status", "?", "help", "-h", "--help",
-];
 
 /// The descriptions Claude Code printed for its output styles, by name, or why it printed none.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -111,7 +102,12 @@ pub(crate) enum ClaudeAnsweredCommand {
         argument: String,
     },
     /// `/config` naming a key a console control owns.
-    Config,
+    Config {
+        /// The control owning the key.
+        word: &'static str,
+        /// The value the person supplied.
+        value: String,
+    },
 }
 
 /// What a command comes to: a listing to show or a value to apply. It is never sent as typed,
@@ -119,10 +115,7 @@ pub(crate) enum ClaudeAnsweredCommand {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum ClaudeCommandOutcome<V> {
     /// The listing to show, laid out as Claude Code's own.
-    Listing {
-        /// Its text.
-        line: String,
-    },
+    Listing(SessionCommandAnswer),
     /// The value to apply.
     Apply(V),
 }
@@ -199,32 +192,41 @@ pub(crate) fn read_claude_answered_command(text: &str) -> Option<ClaudeAnsweredC
         "advisor" => Some(ClaudeAnsweredCommand::Advisor {
             argument: words.collect::<Vec<_>>().join(" "),
         }),
-        // `key=value` pairs; a `/config` naming none of the owned keys goes as typed.
-        "config" => words
-            .any(|pair| {
-                let key = pair.split('=').next().unwrap_or_default().to_lowercase();
-                CLAUDE_CONSOLE_OWNED_CONFIG_KEYS.contains(&key.as_str())
+        "config" => {
+            let (key, value) = words.next()?.split_once('=')?;
+            if words.next().is_some() || value.is_empty() {
+                return None;
+            }
+            let word = match key.to_lowercase().as_str() {
+                "model" => "model",
+                "permissionmode" => "level",
+                "autocompact" => "autocompact",
+                _ => return None,
+            };
+            Some(ClaudeAnsweredCommand::Config {
+                word,
+                value: value.to_owned(),
             })
-            .then_some(ClaudeAnsweredCommand::Config),
+        }
         _ => None,
     }
 }
 
-/// What `/output-style <argument>` does on a session offering `styles` with `current` in force: a
-/// style named in any case applies by its own name; anything else, nothing or a word asking to
-/// show included, is the listing laid out as Claude Code's own with the descriptions it printed.
+/// Known output styles apply only to this session. An empty argument lists its styles and every other
+/// argument is left to Claude Code.
 pub(crate) fn answer_claude_output_style(
     argument: &str,
     styles: &[String],
     current: Option<&str>,
     descriptions: &ClaudeOutputStyleDescriptions,
-) -> ClaudeCommandOutcome<String> {
-    let requested = argument.to_lowercase();
-    // A word asking what the session holds lists it, as Claude Code's own command reads it.
-    if !CLAUDE_SHOW_WORDS.contains(&requested.as_str())
-        && let Some(style) = styles.iter().find(|name| name.to_lowercase() == requested)
-    {
-        return ClaudeCommandOutcome::Apply(style.clone());
+) -> Option<ClaudeCommandOutcome<String>> {
+    if !argument.is_empty() {
+        let requested = argument.to_lowercase();
+        return styles
+            .iter()
+            .find(|name| name.to_lowercase() == requested)
+            .cloned()
+            .map(ClaudeCommandOutcome::Apply);
     }
     let mut lines = Vec::with_capacity(styles.len() + 7);
     if let Some(current) = current {
@@ -251,17 +253,14 @@ pub(crate) fn answer_claude_output_style(
         lines.extend([line.clone(), String::new()]);
     }
     lines.push("Usage: /output-style <style>".to_owned());
-    ClaudeCommandOutcome::Listing {
-        line: lines.join("\n"),
-    }
+    Some(ClaudeCommandOutcome::Listing(
+        SessionCommandAnswer::Answered {
+            line: Some(lines.join("\n")),
+        },
+    ))
 }
 
-/// What `/advisor <argument>` does on a session whose Claude Code attaches `attached` and offers
-/// `advisors`: `off` applies `None`; an offered advisor applies; anything else, nothing included,
-/// is the listing in Claude Code's own layout naming only an advisor that attaches, or, where it
-/// offers none here, its own line as sent. `current` is the session's own value, shown where the
-/// build does not report what attaches; `display_name_of` names a model as Claude Code's own lines
-/// name it.
+/// Apply an exact advisor name or show the available choices, marking the model that attaches.
 pub(crate) fn answer_claude_advisor(
     argument: &str,
     current: Option<&str>,
@@ -274,33 +273,38 @@ pub(crate) fn answer_claude_advisor(
         return ClaudeCommandOutcome::Apply(None);
     }
     let choices = match advisors {
-        ClaudeAdvisorChoices::Listed(choices) if choices.contains(&requested) => {
-            return ClaudeCommandOutcome::Apply(Some(requested));
+        ClaudeAdvisorChoices::Listed(choices) => choices,
+        ClaudeAdvisorChoices::Unoffered { line } | ClaudeAdvisorChoices::Unlisted { line } => {
+            return ClaudeCommandOutcome::Listing(SessionCommandAnswer::Answered {
+                line: Some(line.clone()),
+            });
         }
-        ClaudeAdvisorChoices::Unoffered { line } => {
-            return ClaudeCommandOutcome::Listing { line: line.clone() };
-        }
-        ClaudeAdvisorChoices::Listed(choices) => {
-            let mut offered = choices.clone();
-            offered.push("off".to_owned());
-            format!(
-                "{}{}{}",
-                CLAUDE_ADVISOR_USAGE.0,
-                offered.join("|"),
-                CLAUDE_ADVISOR_USAGE.1
-            )
-        }
-        ClaudeAdvisorChoices::Unlisted { line } => line.clone(),
     };
+    if let Some(choice) = choices
+        .iter()
+        .find(|choice| choice.to_lowercase() == requested)
+    {
+        return ClaudeCommandOutcome::Apply(Some(choice.clone()));
+    }
     let shown = match attached {
         ClaudeAttachedAdvisor::Attached { model } => Some(model.as_str()),
         ClaudeAttachedAdvisor::Detached => None,
         ClaudeAttachedAdvisor::Unreported => current,
     };
-    let header = shown.map_or_else(|| "off".to_owned(), display_name_of);
-    ClaudeCommandOutcome::Listing {
-        line: format!("Advisor: {header}\n{choices}"),
-    }
+    let mut rows: Vec<_> = choices
+        .iter()
+        .map(|choice| SessionCommandChoice {
+            label: display_name_of(choice),
+            command: format!("/advisor {choice}"),
+            selected: shown == Some(choice.as_str()),
+        })
+        .collect();
+    rows.push(SessionCommandChoice {
+        label: "No advisor".to_owned(),
+        command: "/advisor off".to_owned(),
+        selected: shown.is_none(),
+    });
+    ClaudeCommandOutcome::Listing(SessionCommandAnswer::Choose { choices: rows })
 }
 
 // Each style's description from what `/output-style` printed, one `- <name>[ (current)][:

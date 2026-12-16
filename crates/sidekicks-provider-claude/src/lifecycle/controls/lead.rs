@@ -5,7 +5,7 @@ use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::{LeadReadParams, LeadReading};
+use sidekicks_provider::driver::contract::params_and_results::LeadReadParams;
 use sidekicks_provider::driver::error_causes::ModelCatalogUnreadable;
 use strum::VariantArray as _;
 
@@ -25,7 +25,7 @@ impl ClaudeDriver {
     pub(crate) async fn read_lead(
         &self,
         params: LeadReadParams,
-    ) -> Result<LeadReading, DriverError> {
+    ) -> Result<ProviderLeadReadResponse, DriverError> {
         let environment = self
             .sources
             .account_environment(&params.provider_account_id)
@@ -58,10 +58,15 @@ impl ClaudeDriver {
         let model = context
             .as_ref()
             .and_then(|value| value.model.as_deref())
-            .or_else(|| params.model_id.as_ref().map(|model| model.as_str()))
+            .or_else(|| {
+                params
+                    .model_id
+                    .as_ref()
+                    .map(sidekicks_contracts::wire::text::FreeFormText::as_str)
+            })
             .ok_or_else(|| unreadable("get_context_usage", "no running model"))?;
         let model_id = ProviderToken::new(claude_full_model_id(&declaration, model))
-            .map_err(|_| unreadable("get_context_usage", "unreadable model id"))?;
+            .map_err(|_invalid| unreadable("get_context_usage", "unreadable model id"))?;
         // Claude Code can report the base id even when the requested id carried a window mark.
         let marked = has_larger_window_mark(model_id.as_str())
             || params
@@ -80,7 +85,7 @@ impl ClaudeDriver {
             .applied_effort()
             .map(ProviderToken::new)
             .transpose()
-            .map_err(|_| unreadable("get_settings", "unreadable applied effort"))?;
+            .map_err(|_invalid| unreadable("get_settings", "unreadable applied effort"))?;
         let figures = self.figures.current();
         figures.record_context_reads(
             &environment,
@@ -115,22 +120,18 @@ impl ClaudeDriver {
             .map(|added| added.folder.path)
             .collect();
         let bound = context.and_then(|value| value.compaction);
-        Ok(LeadReading {
-            top_stop_percent: bound.as_ref().map(|value| value.top_stop_percent),
-            bottom_stop_percent: bound.as_ref().and_then(|value| value.bottom_stop_percent),
-            lead: ProviderLeadReadResponse {
-                model_id,
-                larger_window,
-                effort,
-                permission_level: starting.level,
-                session_mode: starting.session_mode,
-                modes,
-                provider_warning: None,
-                waiting_changes: None,
-                sandbox_unavailable_reason: offered.sandbox_unavailable_reason,
-                bound_percent: bound.map(|value| value.bound_percent),
-                additional_writable_folders,
-            },
+        Ok(ProviderLeadReadResponse {
+            model_id,
+            larger_window,
+            effort,
+            permission_level: starting.level,
+            session_mode: starting.session_mode,
+            modes,
+            provider_warning: None,
+            waiting_changes: None,
+            sandbox_unavailable_reason: offered.sandbox_unavailable_reason,
+            compaction: bound,
+            additional_writable_folders,
         })
     }
 }

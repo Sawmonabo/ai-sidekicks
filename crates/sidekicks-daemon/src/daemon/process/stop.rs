@@ -214,6 +214,9 @@ pub(crate) async fn stop_work(
     {
         failures.push(failure);
     }
+    if let Some(workflows) = process.workflows.take() {
+        failures.extend(end_start_tasks(workflows.tasks(), remaining()).await);
+    }
     // Its listener closed at the cancel, so no call comes past a cut wait.
     if let Some(gateway) = process.gateway.take() {
         process

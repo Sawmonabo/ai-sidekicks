@@ -39,8 +39,9 @@ import { screenRegistry } from "#renderer/registries/screens/registry.js";
 import { AppShell } from "#renderer/layout/AppShell/AppShell.js";
 import { BootCover } from "#renderer/layout/AppShell/BootCover.js";
 import { useBootCover } from "#renderer/layout/AppShell/hooks/useBootCover.js";
+import { SessionDestinationsProvider } from "#renderer/features/sessions/index.js";
 import { AlignmentWorkerProvider } from "#renderer/features/repos/index.js";
-import { useActiveSessionStore } from "./hooks/useActiveSessionStore.js";
+import { useActiveSessionStore } from "#renderer/store/session/hooks/useActiveSessionStore.js";
 import { useGoneSessionReturn } from "./hooks/useGoneSessionReturn.js";
 import { useHashRouteBinding } from "./hooks/useHashRouteBinding.js";
 import { useHeldPaste } from "./hooks/useHeldPaste.js";
@@ -181,25 +182,27 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
       sessionDirectoryFeed={sessionDirectoryFeedFor(bridge)}
       clock={clock}
     >
-      <AppShell
-        context={screenContext}
-        screenRegistry={screenRegistry}
-        lastSettingsPage={appStores.lastSettingsPage}
-        palette={palette}
-        readBoundChord={readBoundChord}
-        onCycleColorScheme={cycleColorScheme}
-        isUpdateStaged={isUpdateStaged(updateReading.reading)}
-        isUnderBootCover={!hasServiceAnswered}
-        onWindowFloorChange={(floor) => {
-          bridge.window
-            .setMinimumSize(props.openWindow.windowId, floor)
-            .catch((failure: unknown) => {
-              recordRejectedRequest("app/AppWindow", "minimum-size-not-set", failure);
-            });
-        }}
-      >
-        <AppRouter context={screenContext} />
-      </AppShell>
+      <SessionDestinationsProvider context={screenContext}>
+        <AppShell
+          context={screenContext}
+          screenRegistry={screenRegistry}
+          lastSettingsPage={appStores.lastSettingsPage}
+          palette={palette}
+          readBoundChord={readBoundChord}
+          onCycleColorScheme={cycleColorScheme}
+          isUpdateStaged={isUpdateStaged(updateReading.reading)}
+          isUnderBootCover={!hasServiceAnswered}
+          onWindowFloorChange={(floor) => {
+            bridge.window
+              .setMinimumSize(props.openWindow.windowId, floor)
+              .catch((failure: unknown) => {
+                recordRejectedRequest("app/AppWindow", "minimum-size-not-set", failure);
+              });
+          }}
+        >
+          <AppRouter context={screenContext} />
+        </AppShell>
+      </SessionDestinationsProvider>
     </AttentionProvider>
   );
 }

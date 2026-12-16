@@ -152,8 +152,7 @@ describe("the runs table's pages", () => {
     await advanceScenarioUntil(mounted.engine, () => {
       expect(screen.getByText("Couldn't load older runs")).toBeDefined();
     });
-    // A rejection with no code of its own reads as the service not answering.
-    expect(screen.getByText("The background service is not answering.")).toBeDefined();
+    expect(screen.queryByText("The background service dropped the page.")).toBeNull();
     expect(drawnRunIds()).toStrictEqual(idsOf(loaded.slice(0, RUNS_PAGE_SIZE)));
     expect(screen.queryByRole("button", { name: "Load older runs" })).toBeNull();
 

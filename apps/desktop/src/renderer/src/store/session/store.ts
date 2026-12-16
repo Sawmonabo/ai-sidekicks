@@ -177,6 +177,13 @@ export class SessionStore {
     return this.#store.getState();
   }
 
+  /** Keep the service's saved step bound through an inspector remount or an ongoing repair. */
+  public setMaxStepsPerTurn(maxStepsPerTurn: number | undefined): void {
+    const current = this.#store.getState();
+    if (this.#replay) this.#replay.advance({ ...this.#replay.state, maxStepsPerTurn });
+    this.#store.setState({ ...current, maxStepsPerTurn, revision: current.revision + 1 });
+  }
+
   /** The session's hue wheel. Only the reads, `applyBatch` and the pages allocate on it. */
   public get hueAllocator(): AgentHueAllocator {
     return this.#hueAllocator;
@@ -284,6 +291,8 @@ export class SessionStore {
     const window = {
       ...withStandingEvents(unseeded, baseState.standingEvents ?? []),
       shape: baseState.shape,
+      workflowDefinitionId: baseState.workflowDefinitionId,
+      maxStepsPerTurn: baseState.maxStepsPerTurn,
       pendingWorkingFolderRead: baseState.pendingWorkingFolderRead,
     };
     if (reopening.from === "head") {
@@ -304,6 +313,8 @@ export class SessionStore {
       replay.advance({
         ...withStandingEvents(replay.state, window.standingEvents),
         shape: window.shape,
+        workflowDefinitionId: window.workflowDefinitionId,
+        maxStepsPerTurn: window.maxStepsPerTurn,
         pendingWorkingFolderRead: window.pendingWorkingFolderRead,
         degradedCause: undefined,
         lastReadFailed: false,
@@ -681,6 +692,8 @@ export class SessionStore {
       ...source,
       ...REPLAY_START,
       shape: window.shape,
+      workflowDefinitionId: window.workflowDefinitionId,
+      maxStepsPerTurn: window.maxStepsPerTurn,
       pendingWorkingFolderRead: window.pendingWorkingFolderRead,
       partitions: admitKeptRunFacts(point.partitions, window.partitions),
       // A replay under way lacks what the window took since it started and what the read carried.

@@ -8,11 +8,8 @@ import { randomUUID } from "node:crypto";
 
 import type { FilePathRef } from "#shared/preload-api.js";
 
-/**
- * What a token was minted for: a file to attach, a file to import, a folder picked, or a path a
- * daemon reply offers to open.
- */
-export type FilePathPurpose = "attach" | "import" | "folder" | "open";
+/** The operation a token grants. A clone preview grants only a clone into that parent. */
+export type FilePathPurpose = "attach" | "import" | "export" | "folder" | "clone" | "open";
 
 /**
  * The page a token was minted for: its id, whether it has gone, and a way to hear that it goes or

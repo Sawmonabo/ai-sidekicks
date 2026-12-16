@@ -158,21 +158,31 @@ impl ScriptedAccounts {
 impl SessionSpawnContextResolver for FolderContexts {
     fn resolve_spawn_context(
         &self,
-        _session_id: SessionId,
+        session_id: SessionId,
         provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn std::error::Error + Send + Sync>>> {
-        let working_directory = self.work.clone();
+        self.resolve_agent_spawn_context(session_id, provider_account_id, self.work.clone(), None)
+    }
+
+    fn resolve_agent_spawn_context(
+        &self,
+        _session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+        working_directory: PathBuf,
+        git_common_folder: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn std::error::Error + Send + Sync>>> {
         let account_folders = self.folders_of(&provider_account_id);
         async move {
             Ok(SessionSpawnContext {
                 working_directory,
-                git_common_folder: None,
+                git_common_folder,
                 every_project_rows: Vec::new(),
                 project_rows: Vec::new(),
                 account_folders,
                 step_bound: None,
                 advisor_model: None,
                 auto_memory: None,
+                dictation_language: None,
             })
         }
         .boxed()
@@ -588,6 +598,8 @@ pub(crate) fn create_params(session_id: SessionId) -> CreateSessionParams {
         subagent_policy: None,
         auto_compact_percent: None,
         tool_servers: None,
+        agent_pack: Vec::new(),
+        agent_settings: None,
         output_schema: None,
         provider_account_id: test_provider_account_id(),
         account_pin: SessionAccountPin::Pinned,
@@ -616,6 +628,8 @@ pub(crate) fn resume_params(session_id: SessionId) -> ResumeSessionParams {
         subagent_policy: None,
         auto_compact_percent: None,
         tool_servers: None,
+        agent_pack: Vec::new(),
+        agent_settings: None,
         output_schema: None,
         provider_account_id: test_provider_account_id(),
         on_mcp_server_status: None,

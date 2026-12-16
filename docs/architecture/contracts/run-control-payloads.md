@@ -58,7 +58,7 @@ interface AgentQueueItemCreateRequest {
   // question on every device. Absent on a send that answers no question.
   answersQuestionId?: QuestionId;
   // A message sent to the provider's cloud is no send here: `cloud.task.start` writes its
-  // `user.message.sent` row carrying `cloudTask` (`{taskId, providerAccountId}`), the one link
+  // `user.message.sent` row carrying `cloudTask` (`{taskId, providerAccountId, submission?}`), the one link
   // between the message and its task and the start's one record of the account the task runs
   // under, and the agent never receives that message.
   // The output-speed level this send's turn alone runs at, the agent's own level unchanged: `Use
@@ -244,12 +244,11 @@ type QueueItemByState<Members> = Members & {
   );
 
 // `agent.queueItem.cancel`: `Remove`. Removes a waiting message or compaction, after which nothing
-// reaches the provider, or a lead item that reads not delivered; removing the last message of a
+// reaches the provider, or an item that reads not delivered; removing the last message of a
 // queued run ends that run `stopped` with the trigger `messagesRemoved`. Refused for an item the
 // queue does not hold (`agent.queueItem.notFound`), one the agent has taken or a compaction
 // already running (`agent.queueItem.changeRefused`, `alreadyTaken`), one Claude Code does not
-// give back, which then reads not delivered (`notDelivered`), a helper's message that reads not
-// delivered (`notDelivered`), and a hand-off's seed (`handOffSeed`).
+// give back, which then reads not delivered (`notDelivered`), and a hand-off's seed (`handOffSeed`).
 interface AgentQueueItemCancelRequest {
   queueItemId: QueueItemId;
   childHandle?: ChildHandle; // the child whose queue holds the item

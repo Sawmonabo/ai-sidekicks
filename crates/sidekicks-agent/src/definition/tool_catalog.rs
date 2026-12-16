@@ -4,11 +4,10 @@
 //! refuses it with the catalog's names beside it.
 
 use sidekicks_contracts::agent::definition::ToolName;
+use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::ProviderDescriptor;
-
-use crate::tools::group::{AgentTool, AgentToolGroup};
 
 /// The allowlisted names no source of the catalog lists, and every name the catalog does list,
 /// which the `allowlistUnrealizable` refusal carries.
@@ -29,12 +28,11 @@ pub struct UnlistedTools {
 pub fn find_unlisted_tools(
     allowlist: &[ToolName],
     descriptor: &ProviderDescriptor,
-    callback_tools: &[AgentTool],
+    callback_tools: &[SessionCallbackTool],
     tool_server_names: &[ToolName],
 ) -> Option<UnlistedTools> {
-    let offered = AgentToolGroup::session(callback_tools, descriptor.own_wake_up_tool);
     let built_in_names = descriptor.built_in_tools.iter().map(|&(name, _)| name);
-    let callback_names = offered.tools.iter().map(|tool| tool.description.name);
+    let callback_names = callback_tools.iter().map(|tool| tool.name.as_str());
     let own_names: Vec<&str> = built_in_names.chain(callback_names).collect();
     let is_listed =
         |name: &ToolName| own_names.contains(&name.as_str()) || tool_server_names.contains(name);

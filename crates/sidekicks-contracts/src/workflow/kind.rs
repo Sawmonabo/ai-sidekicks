@@ -3,8 +3,8 @@
 //! and the daemon's check at save, and an agent reads the same list before it writes a workflow.
 //!
 //! A kind's two computed parts, the handle set derived from its params and the one-line summary of
-//! a configured node, are functions and do not cross the wire: `outputsDeriveFromParams` says the
-//! listed outputs are the base case, and whatever holds the kind's code composes the summary.
+//! a configured node, are functions. The input and output flags say which handles the shared
+//! graph code derives from the configured node.
 
 use std::collections::BTreeMap;
 
@@ -459,6 +459,9 @@ pub struct WorkflowNodeKindSpec {
     /// The output handles, each id once.
     #[garde(dive)]
     pub outputs: UniqueList<WorkflowOutputHandleSpec, 0, { usize::MAX }>,
+    /// Whether the listed inputs are the base case of a set the node's params derive.
+    #[serde(default)]
+    pub inputs_derive_from_params: bool,
     /// Whether the listed outputs are the base case of a set the node's params derive.
     pub outputs_derive_from_params: bool,
     /// The parameters.

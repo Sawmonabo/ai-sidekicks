@@ -126,7 +126,8 @@ impl From<CodexPurgeFailed> for DriverError {
     }
 }
 
-async fn delete_conversation(
+/// Unloads and deletes a conversation. Fails on a service error or a refusal from Codex.
+pub(super) async fn delete_conversation(
     service: &CodexService,
     start_bound: Duration,
     thread_id: &str,

@@ -15,6 +15,8 @@ use crate::queue_store::{
 /// A message carrying only `text`.
 pub fn words(text: &str) -> QueueMessageBody {
     QueueMessageBody {
+        followup: None,
+        bridge_task: None,
         content: MessageText::new(text.to_owned()).expect("a test message"),
         attachments: None,
         skills: None,
@@ -32,6 +34,7 @@ pub fn test_queue_item(session_id: SessionId, run_id: RunId, body: QueueItemBody
         id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id"),
         session_id,
         body,
+        child_handle: None,
         target_run_id: run_id,
         device_id: None,
         client_idempotency_key: Some(

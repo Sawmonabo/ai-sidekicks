@@ -17,10 +17,10 @@ use crate::provider::id::ProviderId;
 use crate::session::controls::events::SessionWaitingChange;
 use crate::session::controls::methods::{PermissionLevel, SessionMode};
 use crate::session::id::SessionId;
+use crate::session::inspector::SessionCompactionBound;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
 use crate::wire::integer::SafeInt;
-use crate::wire::number::Percent;
 use crate::wire::text::FreeFormText;
 
 ts_constants! {
@@ -130,10 +130,10 @@ pub struct ProviderLeadReadResponse {
     #[schemars(with = "Vec<SessionWaitingChange>")]
     #[garde(dive)]
     pub waiting_changes: Option<Vec<SessionWaitingChange>>,
-    /// The compaction threshold, in percent of the window, or `null` until the provider reports it.
+    /// The model's window, threshold and known stops, or `null` until the provider reports them.
     #[serde(deserialize_with = "crate::wire::nullable")]
-    #[schemars(with = "crate::wire::NullableSchema<Percent>")]
-    pub bound_percent: Option<Percent>,
+    #[schemars(with = "crate::wire::NullableSchema<SessionCompactionBound>")]
+    pub compaction: Option<SessionCompactionBound>,
     /// The extra folders the person's own settings make writable in the sandbox.
     pub additional_writable_folders: Vec<FilesystemPath>,
 }

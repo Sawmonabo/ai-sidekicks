@@ -14,13 +14,17 @@ import {
   OPEN_DAEMON_PORT_CHANNEL,
   OPEN_DAEMON_SUBSCRIPTION_CHANNEL,
   type InvokedBridgeChannel,
-  type UpdaterBridgeChannel,
 } from "#shared/bridge-channels.js";
 import type { DaemonSubscriptionOpening } from "#shared/daemon/forwarding.js";
 import { MACHINE_SETTINGS_STREAM } from "#shared/daemon/streams.js";
 import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
 import { describeFailure } from "#shared/failure-message.js";
-import type { OpenDialogPurpose, OpenDialogResults } from "#shared/preload-api.js";
+import type {
+  OpenDialogPurpose,
+  OpenDialogResults,
+  SaveDialogResult,
+  UpdateState,
+} from "#shared/preload-api.js";
 import { classifyNavigation, inWindowOrigins, openExternalUrl } from "../windows/navigation.js";
 import type { MainOperatingSystem } from "../operating-system/contract.js";
 import type { ClientHelperProcess } from "../services/daemon/client/process.js";
@@ -44,9 +48,6 @@ import { pageSafeFailure, pageSafeMessage } from "./page-safe-message.js";
 import { parseWindowDiagnosticReports } from "./window-diagnostics.js";
 import { type ChannelAnswer, windowAnswers, type WindowHandlerContext } from "./window.js";
 
-/** The channels main answers: every channel the preload invokes but the updater's. */
-type AnsweredChannel = Exclude<InvokedBridgeChannel, UpdaterBridgeChannel>;
-
 /** What main's bridge answers are built over. */
 export interface BridgeHandlerServices {
   /** Main's own folder under the profile, `app.getPath("userData")`. */
@@ -67,6 +68,7 @@ export interface BridgeHandlerServices {
   readonly windowContext: WindowHandlerContext;
   readonly operatingSystem: Pick<
     MainOperatingSystem,
+    | "microphoneSettings"
     | "installedEditors"
     | "flushesFolderAfterRename"
     | "clipboardHost"
@@ -141,7 +143,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     event.returnValue = opening;
   });
   // Keyed by every answered channel, so one with no answer fails the build.
-  const answers: Readonly<Record<AnsweredChannel, ChannelAnswer>> = {
+  const answers: Readonly<Record<InvokedBridgeChannel, ChannelAnswer>> = {
     [BRIDGE_CHANNELS.closeDaemonSubscription]: (event, subscriptionId) => {
       topics.close(event.sender, subscriptionId);
     },
@@ -166,6 +168,33 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
         event.sender,
         options,
       ),
+    [BRIDGE_CHANNELS.showSaveDialog]: async (event, options): Promise<SaveDialogResult> => {
+      if (
+        typeof options !== "object" ||
+        options === null ||
+        !("suggestedName" in options) ||
+        typeof options.suggestedName !== "string"
+      ) {
+        throw new TypeError("A save dialog needs a file name.");
+      }
+      // Workflow names may include slashes. Only a name can reach the chooser as a suggestion.
+      const defaultPath = options.suggestedName.replace(/[\\/:*?"<>|]/gu, "-").trim();
+      if (
+        !defaultPath ||
+        defaultPath === "." ||
+        defaultPath === ".." ||
+        defaultPath.includes("\0")
+      ) {
+        throw new TypeError("A save dialog needs a file name.");
+      }
+      const owner = windowContext.openWindows.windowUsedLast();
+      const chosen = await (owner === undefined
+        ? dialog.showSaveDialog({ defaultPath })
+        : dialog.showSaveDialog(owner, { defaultPath }));
+      return chosen.canceled
+        ? null
+        : { ref: filePathRefs.mint(event.sender, "export", chosen.filePath) };
+    },
     [BRIDGE_CHANNELS.getDroppedFileRef]: (event, droppedPath) =>
       refForDroppedFile(filePathRefs, event.sender, droppedPath),
     [BRIDGE_CHANNELS.savePastedImage]: (event, bytes) => pastedImages.save(event.sender, bytes),
@@ -173,7 +202,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       if (typeof url !== "string") {
         throw new TypeError("An outside address is a string.");
       }
-      return openExternalUrl(url);
+      return openExternalUrl(url, operatingSystem);
     },
     [BRIDGE_CHANNELS.openInEditor]: async (event, request) => {
       const { ref, line } = parseEditorOpenRequest(request);
@@ -214,6 +243,13 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     [BRIDGE_CHANNELS.revealInFileExplorer]: (event, ref) => {
       shell.showItemInFolder(filePathRefs.requirePath(event.sender, ref, "open"));
     },
+    [BRIDGE_CHANNELS.readUpdateState]: (): UpdateState => ({
+      status: "unavailable",
+      cannotUpdateItself: { kind: "noUpdater" },
+    }),
+    [BRIDGE_CHANNELS.requestUpdateCheck]: refuseUnavailableUpdate,
+    [BRIDGE_CHANNELS.requestUpdateDownload]: refuseUnavailableUpdate,
+    [BRIDGE_CHANNELS.requestUpdateRestart]: refuseUnavailableUpdate,
     [BRIDGE_CHANNELS.readKeyboardMap]: () => keyboardMapFile.read(),
     [BRIDGE_CHANNELS.writeKeyboardMap]: (_event, map) =>
       keyboardMapFile.write(parseKeyboardMap(map)),
@@ -223,9 +259,14 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     ...machineSettingsAnswers(daemonLink),
     ...windowAnswers(windowContext, operatingSystem),
   };
-  for (const channel of Object.keys(answers) as AnsweredChannel[]) {
+  for (const channel of Object.keys(answers) as InvokedBridgeChannel[]) {
     handleFromAppRenderer(channel, answers[channel], log);
   }
+}
+
+// Local builds have no installer. Never report success for a requested update action.
+function refuseUnavailableUpdate(): never {
+  throw new Error("This install cannot update itself.");
 }
 
 /**
@@ -241,7 +282,7 @@ function isAppRendererFrame(event: Pick<IpcMainInvokeEvent, "senderFrame">): boo
 
 // A failure is logged whole and crosses with no path, program or code in its message.
 function handleFromAppRenderer(
-  channel: AnsweredChannel,
+  channel: InvokedBridgeChannel,
   answer: ChannelAnswer,
   log: BridgeHandlerServices["log"],
 ): void {

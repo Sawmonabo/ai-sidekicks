@@ -5,23 +5,27 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
 
+use crate::agent::definition::AgentId;
 use crate::agent::definition::binding::ProviderToken;
-use crate::agent::definition::{AgentId, AgentResolvedConfiguration};
-use crate::agent::methods::agent_entry;
+use crate::agent::methods::AgentSubscribeEntry;
 use crate::agent::tree::ChildHandle;
+use crate::free_form_string::FilesystemPath;
 use crate::orchestration::OrchestrationRunConfig;
 use crate::provider::account::record::ProviderAccountId;
 use crate::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use crate::provider::id::ProviderId;
 use crate::provider::tool_call::ToolCallId;
 use crate::run::id::RunId;
-use crate::run::queue::MessageContent;
+use crate::run::queue::{MessageContent, QueueItemId};
 use crate::run::subagent::SubagentId;
+use crate::session::controls::methods::PermissionLevel;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::integer::SafeInt;
+use crate::wire::record::JsonRecord;
 use crate::wire::text::FreeFormText;
 use crate::wire::{Never, literal};
+use crate::workflow::run::step::record::WorkflowStepKey;
 
 /// How a child run was reached: a provider's own subagent, a run another agent asked for through
 /// the bridge, or a workflow step. Internal to the agent index; the screen never shows it.
@@ -54,14 +58,34 @@ literal! {
     pub enum AgentRunQueuedNewState = "queued";
 }
 
-agent_entry! {
-    /// An agent minted from a saved definition with the run that creates it: the one shape
-    /// `agent.subscribe` describes an agent in, with the configuration it was resolved from always
-    /// named.
-    ResolvedAgent {
-        /// The configuration it was resolved from, whose definition it names.
-        pub resolved_configuration: AgentResolvedConfiguration,
-    }
+/// A workflow step's run, including the settings a restart must take from its creation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowAgentOpening {
+    /// The node's precise execution and attempt in the parent workflow.
+    pub step: WorkflowStepKey,
+    /// The run's own opening, reused when a spent account can take its turn again.
+    pub message_id: QueueItemId,
+    /// The workflow's working directory, including for a run with no checkout.
+    pub working_folder: FilesystemPath,
+    /// The level the provider runs at after any fallback.
+    pub permission_level: PermissionLevel,
+    /// The schema the step asks its provider to answer in.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "JsonRecord")]
+    pub output_schema: Option<JsonRecord>,
+    /// The time allowed after the run starts, in milliseconds.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub timeout_ms: Option<SafeInt<1>>,
 }
 
 /// A provider's own helper as the run it starts names it: the handle the daemon minted for it, the
@@ -214,7 +238,7 @@ run_queued_payload! {
     RunQueuedSessionAgentPayload {
         /// The agent.
         pub agent_id: AgentId,
-        /// Only a run for an agent resolved from a definition carries it.
+        /// Only a run for an agent minted with this run carries it.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -235,11 +259,15 @@ run_queued_payload! {
 }
 
 run_queued_payload! {
-    /// A run created for an agent minted from a saved definition with this run.
+    /// A run created for an agent minted with this run.
     RunQueuedResolvedAgentPayload {
         /// The agent the run mints.
         #[garde(dive)]
-        pub resolved_agent: ResolvedAgent,
+        pub resolved_agent: AgentSubscribeEntry,
+        /// How to resume the step when a workflow created this run.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[schemars(with = "WorkflowAgentOpening")]
+        pub workflow: Option<WorkflowAgentOpening>,
         /// Only a run for an agent already in the session names it by id.
         #[serde(
             default,
@@ -260,13 +288,13 @@ run_queued_payload! {
 }
 
 /// A run created and placed in the queue. It names its agent exactly once: by id for an agent
-/// already in the session, or as the agent minted from a saved definition with this run.
+/// already in the session, or as the agent minted with this run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(untagged)]
 pub enum AgentRunQueuedPayload {
     /// For an agent already in the session.
     SessionAgent(#[garde(dive)] RunQueuedSessionAgentPayload),
-    /// For an agent resolved from a definition.
+    /// For an agent minted with this run.
     ResolvedAgent(#[garde(dive)] Box<RunQueuedResolvedAgentPayload>),
 }
 
@@ -311,7 +339,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           came to be.",
     definitions: &[
         Definition::read::<ChildRunProvenance>(),
-        Definition::read::<ResolvedAgent>(),
+        Definition::read::<WorkflowAgentOpening>(),
         Definition::read::<ProviderChildStart>(),
         Definition::read::<AgentRunQueuedPayload>().checked(),
     ],

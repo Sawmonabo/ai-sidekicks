@@ -39,9 +39,9 @@ sidekicks-provider.workspace = true
 sidekicks-session.workspace = true
 sidekicks-std.workspace = true
 sidekicks-store.workspace = true
+sidekicks-workflow.workspace = true
 sidekicks-workspace.workspace = true
-# The folder of the artifact test store other crates' tests open.
-tempfile = { workspace = true, optional = true }
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
@@ -61,7 +61,6 @@ sidekicks-std = { workspace = true, features = ["test-support"] }
 sidekicks-store = { workspace = true, features = ["test-support"] }
 # The chat's managed folder and its hold the tests admit.
 sidekicks-workspace = { workspace = true, features = ["test-support"] }
-tempfile.workspace = true
 # The paused clock the admission's and the ingest service's tests drive.
 tokio = { workspace = true, features = ["test-util"] }
 
@@ -71,7 +70,7 @@ webp.workspace = true
 
 [features]
 # Helpers other crates' tests use: the artifact test store and the plans service's fixtures.
-test-support = ["dep:tempfile", "sidekicks-store/test-support"]
+test-support = ["sidekicks-store/test-support"]
 
 [lints]
 workspace = true

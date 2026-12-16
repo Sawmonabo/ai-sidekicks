@@ -6,13 +6,16 @@
 
 use std::sync::Arc;
 
+use crate::delivery::run_end::failed_delivery;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemDeliveryFailureCause;
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_session::queue_store::{CurrentLeadRun, QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::agent::RunAgentReader;
-use sidekicks_session::run::read::read_run_through;
+use sidekicks_session::run::read::RunStateReader;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
@@ -29,11 +32,62 @@ impl QueueRunLifecycle {
         run_id: RunId,
     ) -> Result<(), QueueError> {
         let session_id = *hold.key();
-        let Some(run) = read_run_through::<QueueError>(&self.deps.pool, run_id).await? else {
+        let Some(run) = self
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, QueueError>(RunStateReader::new(reader).read_run_parentage(&run_id)?)
+            })
+            .await?
+        else {
             return Ok(());
         };
         // A run continued since is handed its messages as it runs.
         if !run.state.is_terminal() {
+            return Ok(());
+        }
+        // A child owns its opening even across a restart. It never becomes a lead send.
+        if let Some(parent) = run.parent_run_id {
+            let delivery = &self.deps.delivery;
+            delivery.settle(session_id).await;
+            delivery.end_run(session_id, run_id);
+            self.deps.admission.settle_opening(run_id).await?;
+            let waiting: Vec<_> = self
+                .read_waiting(run_id)
+                .await?
+                .into_iter()
+                .filter(|item| !item.goes_to_lead())
+                .collect();
+            if run.reached_by == Some(ChildRunProvenance::BridgeRun) {
+                self.deps.admission.close_child(run_id).await?;
+                if !waiting.is_empty() && run.state == RunState::Interrupted {
+                    self.deps
+                        .admission
+                        .start_child(session_id, run_id, parent, None);
+                    return Ok(());
+                }
+            } else if !waiting.is_empty()
+                && run.state == RunState::Interrupted
+                && run.reached_by == Some(ChildRunProvenance::ProviderSubagent)
+                && self.deps.admission.has_held_helper(run_id).await?
+            {
+                self.deps
+                    .engine
+                    .continue_run_with_kept_messages(run_id)
+                    .await?;
+                return Ok(());
+            }
+            for item in waiting {
+                delivery.forget(&[item.id]);
+                self.deps
+                    .recorder
+                    .record_outcome(
+                        &item,
+                        failed_delivery(QueueItemDeliveryFailureCause::RunStopped, None),
+                        &WireInstant::now(),
+                    )
+                    .await?;
+            }
             return Ok(());
         }
         {
@@ -88,7 +142,7 @@ impl QueueRunLifecycle {
             .read_waiting(run_id)
             .await?
             .into_iter()
-            .filter(|item| item.child_handle.is_none() && !delivery.is_handed(&item.id))
+            .filter(|item| item.goes_to_lead() && !delivery.is_handed(&item.id))
             .collect();
         self.move_leftovers(hold, run_id, current, waiting).await
     }

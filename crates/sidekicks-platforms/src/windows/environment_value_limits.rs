@@ -3,7 +3,7 @@
 use std::io;
 
 use sidekicks_contracts::machine::settings::ENVIRONMENT_ENTRY_MAX_UNITS;
-use sidekicks_contracts::workflow::run::failures::WorkflowStepValueMeasure;
+use sidekicks_contracts::machine::settings::EnvironmentValueMeasure;
 
 use crate::environment_value_limits::EnvironmentValueLimits;
 
@@ -16,7 +16,7 @@ pub fn read_environment_value_limits() -> io::Result<EnvironmentValueLimits> {
     Ok(EnvironmentValueLimits {
         per_value: ENVIRONMENT_ENTRY_MAX_UNITS,
         total: None,
-        measure: WorkflowStepValueMeasure::Utf16Units,
+        measure: EnvironmentValueMeasure::Utf16Units,
     })
 }
 

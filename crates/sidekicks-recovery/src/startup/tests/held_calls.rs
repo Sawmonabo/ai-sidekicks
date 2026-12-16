@@ -49,6 +49,7 @@ async fn a_held_call_settles_before_its_sessions_resume_and_a_closed_sessions_af
     let settled: Arc<Mutex<Settles>> = Arc::default();
     let resumes: ResumesAfterSettles = Arc::default();
     let mut driver = MockProviderDriver::new();
+    crate::test_pass::expect_agreement(&mut driver);
     driver.expect_settle_held_tool_calls().times(4).returning({
         let settled = Arc::clone(&settled);
         move |params| {
@@ -143,6 +144,7 @@ async fn the_pass_settles_held_calls_by_its_intent(
 ) {
     let settled: Arc<Mutex<Settles>> = Arc::default();
     let mut driver = MockProviderDriver::new();
+    crate::test_pass::expect_agreement(&mut driver);
     driver.expect_settle_held_tool_calls().times(1).returning({
         let settled = Arc::clone(&settled);
         move |params| {

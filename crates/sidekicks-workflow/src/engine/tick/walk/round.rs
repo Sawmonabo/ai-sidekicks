@@ -8,7 +8,6 @@ use sidekicks_contracts::workflow::run::step::record::WorkflowStepSource;
 use super::lineage::StepLineage;
 
 /// One main input slot of an open round.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(super) enum RoundSlot {
     /// Nothing has fed the slot yet.
     Unfilled,
@@ -22,7 +21,6 @@ pub(super) enum RoundSlot {
 }
 
 /// One round of a node: the slots one execution of it reads, filled as feeds arrive.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(super) struct Round {
     /// The slots, slot k at index k.
     pub(super) slots: Vec<RoundSlot>,
@@ -38,7 +36,6 @@ pub(super) struct Round {
 
 /// For one wired slot of a node, the open rounds a feed may enter, by run index.
 #[derive(Default)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(super) struct SlotOpenings {
     /// The rounds whose slot nothing has fed.
     pub(super) unfilled: BTreeSet<u64>,
@@ -48,7 +45,6 @@ pub(super) struct SlotOpenings {
 
 /// One node's rounds: the open ones by run index and the run index the next one takes.
 #[derive(Default)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(super) struct NodeRounds {
     /// The open rounds by run index.
     pub(super) open: BTreeMap<u64, Round>,
@@ -59,7 +55,6 @@ pub(super) struct NodeRounds {
 }
 impl Round {
     /// Whether a first-to-arrive node's step already ran on the round.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) fn is_won(&self) -> bool {
         self.won.is_some()
     }
@@ -67,7 +62,6 @@ impl Round {
     /// Whether a feed of `lineage` may enter the round: only one on the round's pass of each loop,
     /// and of those, into a won round only one its win overtook, and into any other only one no
     /// win of this node overtook, which `is_claimed` tells.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) fn admits(&self, lineage: &StepLineage, is_claimed: bool) -> bool {
         self.lineage.passes.is_same_as(&lineage.passes)
             && match self.won {
@@ -77,7 +71,6 @@ impl Round {
     }
 
     /// The lowest slot whose feed carries items, `None` when no slot's does.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) fn first_slot_with_items(&self) -> Option<usize> {
         self.slots
             .iter()
@@ -85,7 +78,6 @@ impl Round {
     }
 
     /// Whether every slot is filled and at least one holds items.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) fn is_full_with_items(&self) -> bool {
         let mut has_items = false;
         for slot in &self.slots {
@@ -99,7 +91,6 @@ impl Round {
 
     /// Settles every slot nothing fed as empty with no source, as a round decided without waiting
     /// any longer reads it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) fn settle_unfilled(&mut self) {
         for slot in &mut self.slots {
             if matches!(slot, RoundSlot::Unfilled) {
@@ -112,7 +103,6 @@ impl Round {
     }
 
     /// Each slot's feed, `None` for one no feed filled.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) fn sources(&self) -> Vec<Option<WorkflowStepSource>> {
         self.slots
             .iter()

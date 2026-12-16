@@ -10,7 +10,9 @@ use std::collections::HashMap;
 use wasm_bindgen::JsError;
 use wasm_bindgen::prelude::wasm_bindgen;
 
-use crate::workflow::definition::document::WorkflowNode;
+use crate::wire::record::JsonRecord;
+use crate::workflow::definition::document::{WorkflowNode, WorkflowNodeOnError};
+use crate::workflow::definition::layout::{WorkflowDrawing, node_box_size};
 use crate::workflow::definition::params::{
     WorkflowConditionCheckInput, WorkflowNodeParamsCheckInput, check_workflow_node_params,
     is_condition_met,
@@ -19,6 +21,36 @@ use crate::workflow::definition::refusals::{
     WorkflowConnectionCheckInput, WorkflowGraphCheckInput, check_workflow_connection,
     check_workflow_graph,
 };
+use crate::workflow::kind::WorkflowNodeKindSpec;
+
+/// The width and height of a node in canvas units.
+#[wasm_bindgen]
+pub fn workflow_node_box(
+    kind_width: f64,
+    count_width: f64,
+    handles: u32,
+    extra_line: bool,
+) -> Box<[f64]> {
+    Box::new(node_box_size(kind_width, count_width, handles, extra_line))
+}
+
+/// Places nodes from their ids, kinds and edges. Throws if the graph cannot be placed.
+#[wasm_bindgen]
+pub fn layout_workflow_json(input: &str, count_width: Option<f64>) -> Result<String, JsError> {
+    let drawing: WorkflowDrawing = serde_json::from_str(input)?;
+    Ok(serde_json::to_string(&drawing.layout(count_width)?)?)
+}
+
+/// Resolves the configured node's ports from its catalog entry, parameters and error setting.
+#[wasm_bindgen]
+pub fn workflow_handles_json(input: &str) -> Result<String, JsError> {
+    let (spec, params, on_error): (
+        WorkflowNodeKindSpec,
+        JsonRecord,
+        Option<WorkflowNodeOnError>,
+    ) = serde_json::from_str(input)?;
+    Ok(serde_json::to_string(&spec.handles(&params, on_error))?)
+}
 
 /// Runs the graph check over `{trigger?, nodes, edges, nodeHandles}` and answers its findings as a
 /// JSON array, empty when the graph is accepted; throws when the input does not read.

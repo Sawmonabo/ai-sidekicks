@@ -4,14 +4,30 @@
 
 import { createElement } from "react";
 
-import { draftConversation, registerComposer } from "#renderer/registries/composer/registry.js";
+import {
+  draftConversation,
+  registerComposer,
+  scratchControls,
+} from "#renderer/registries/composer/registry.js";
+import { ApprovalProvider } from "../approval/components/PendingApprovals.js";
+import { childControls } from "#renderer/registries/transcript/child.js";
+import { ChildControls } from "../steer/components/ChildControls.js";
 import { firstComposition, promoteDraft } from "../draft-line/send/first.js";
 import { DraftComposer, MessageComposer } from "../Composer.js";
 import { ComposerRestingSpace } from "../components/ComposerRestingSpace.js";
 
 /** Fill the composer registry. The owner string appears in duplicate-claim errors. */
 export function registerComposerView(): void {
+  scratchControls.register({
+    owner: "composer",
+    render: (props) => createElement(MessageComposer, { ...props, scratch: props }),
+  });
+  childControls.register({
+    owner: "composer",
+    render: (props) => createElement(ChildControls, props),
+  });
   registerComposer("composer", {
+    approvals: ApprovalProvider,
     open: (props) => createElement(MessageComposer, props),
     promote: promoteDraft,
     draft: (props) => createElement(DraftComposer, props),

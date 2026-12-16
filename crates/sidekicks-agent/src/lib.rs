@@ -6,5 +6,6 @@
 pub mod definition;
 pub mod errors;
 pub mod plugin;
+pub mod session_pack;
 pub mod skill;
 pub mod tools;

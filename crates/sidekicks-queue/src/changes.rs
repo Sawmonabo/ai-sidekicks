@@ -25,7 +25,7 @@ use sidekicks_session::queue_store::summary::{
     QueueItemSummaryReadError, read_queue_item_summaries,
 };
 use sidekicks_session::queue_store::{
-    COLUMN_COUNT, COLUMNS, QUEUE_ORDER, QueueItemRecord, record_of,
+    COLUMN_COUNT, COLUMNS, QUEUE_ORDER, QUEUE_TARGET_SQL, QueueItemRecord, record_of,
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::sql_list::sql_list_of;
@@ -74,10 +74,10 @@ static CHANGED_AFTER_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT {COLUMNS}, changed.sequence
   FROM ({}) AS changed
   JOIN queue_items ON queue_items.id = changed.queue_item_id
-  WHERE queue_items.session_id = @session_id AND queue_items.child_handle IS @child_handle
+  WHERE queue_items.session_id = @session_id AND {}
   ORDER BY changed.sequence
   LIMIT @limit",
-        *CHANGED_ITEMS_SQL
+        *CHANGED_ITEMS_SQL, *QUEUE_TARGET_SQL
     )
 });
 
@@ -87,9 +87,10 @@ static WAITING_UNCHANGED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {COLUMNS} FROM queue_items
   LEFT JOIN ({}) AS changed ON changed.queue_item_id = queue_items.id
-  WHERE queue_items.session_id = @session_id AND queue_items.child_handle IS @child_handle
+  WHERE queue_items.session_id = @session_id AND {}
     AND queue_items.state = '{}' AND changed.queue_item_id IS NULL",
         *CHANGED_ITEMS_SQL,
+        *QUEUE_TARGET_SQL,
         <&'static str>::from(QueueItemState::Queued)
     )
 });

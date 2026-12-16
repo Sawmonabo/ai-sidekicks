@@ -58,15 +58,15 @@ export function sessionReadThroughDaemon(bridge: PlatformBridge): SessionBaseSta
     if (opening.opensAt === "repair") {
       return repairBaseStateOf(record, opening.reopening, opening.refusedCursors);
     }
-    const page = readTranscriptPage(
-      unwrapDaemonReply(
-        await transcriptPageReadThroughDaemon(bridge)({
-          sessionId: wireSessionId,
-          beforeCursor: record.transcriptCursors.latest,
-          limit: opening.pageLimit,
-        }),
-      ),
-    );
+    const reply = await transcriptPageReadThroughDaemon(bridge)({
+      sessionId: wireSessionId,
+      beforeCursor: record.transcriptCursors.latest,
+      limit: opening.pageLimit,
+    });
+    if (reply.status === "refused") {
+      throw new RefusalError(reply.refusal);
+    }
+    const page = readTranscriptPage(reply);
     return windowBaseStateOf(record, page, opening.refusedCursors);
   };
 }
@@ -89,6 +89,8 @@ function windowBaseStateOf(
   return {
     ...(newest === undefined ? {} : { cursor: newest.sequence }),
     shape: record.session.shape,
+    workflowDefinitionId: record.session.workflowDefinitionId,
+    maxStepsPerTurn: record.session.maxStepsPerTurn,
     pendingWorkingFolderRead: pendingWorkingFolderReadOf(record),
     entities: liveRunEntitiesOf(record),
     runs: page.runs,
@@ -115,6 +117,8 @@ function repairBaseStateOf(
       : (reopening.headCursor ?? record.transcriptCursors.earliest);
   return {
     shape: record.session.shape,
+    workflowDefinitionId: record.session.workflowDefinitionId,
+    maxStepsPerTurn: record.session.maxStepsPerTurn,
     pendingWorkingFolderRead: pendingWorkingFolderReadOf(record),
     entities: liveRunEntitiesOf(record),
     standingEvents: standingEventsOf(record),

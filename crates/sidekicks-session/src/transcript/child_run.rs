@@ -17,6 +17,7 @@ use sidekicks_contracts::jsonrpc::page::{PAGE_MAX_BYTES, count_entries_fitting_o
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::event_cursor::{EventCursor, encode_event_cursor};
 use sidekicks_contracts::session::id::SessionId;
@@ -39,6 +40,7 @@ use sidekicks_store::events::session::read::{
 };
 use sidekicks_store::transcript::rejoin::{row_condition_sql, stored_patch_part_sql};
 
+use crate::run::agent::queued_run_agent_sql;
 use crate::run::read::{FailureCauseRead, RUN_FAILURE_CAUSE_SQL, RunStateReader};
 use crate::run::refusals::RunRefusal;
 use crate::service::ProviderDriverLookup;
@@ -52,8 +54,15 @@ use crate::transcript::window::{
 const PARENT_RUN_ID_PAYLOAD_KEY: &str = "parentRunId";
 
 // A run's rows: its own events, the events filed under it, and its children's creation rows, each
-// a search of its own index, merged in log order.
+// a search of its own index, merged in log order. A settings report names its agent alone.
+// File it with that agent's newest run at the report, skipping helpers that share its process.
 static RUN_ROWS_AFTER_SQL: LazyLock<String> = LazyLock::new(|| {
+    let queued = SessionEventType::AgentRunQueued.as_str();
+    let notice = SessionEventType::SessionNoticePosted.as_str();
+    let helper = <&'static str>::from(ChildRunProvenance::ProviderSubagent);
+    let agent = queued_run_agent_sql("start");
+    let readable_start = readable_event_sql("start");
+    let readable_report = readable_event_sql("report");
     format!(
         "SELECT {SELECTED_COLUMNS} FROM (
          SELECT * FROM session_events
@@ -64,13 +73,26 @@ static RUN_ROWS_AFTER_SQL: LazyLock<String> = LazyLock::new(|| {
             AND sequence > @after_position
          UNION ALL
          SELECT * FROM session_events
-          WHERE session_id = @session_id AND type = '{}' AND sequence > @after_position
+          WHERE session_id = @session_id AND type = '{queued}' AND sequence > @after_position
             AND run_id IN (SELECT run_id FROM runs WHERE parent_run_id = @run_id)
+         UNION ALL
+         SELECT * FROM session_events AS report
+          WHERE report.session_id = @session_id AND report.type = '{notice}'
+            AND report.sequence > @after_position AND {readable_report}
+            AND report.run_id IS NULL AND report.target_run_id IS NULL
+            AND json_extract(report.payload, '$.kind') = 'settingsIgnored'
+            AND @run_id = (
+               SELECT start.run_id FROM session_events AS start
+               JOIN runs ON runs.run_id = start.run_id
+                WHERE start.session_id = @session_id AND start.type = '{queued}'
+                  AND start.sequence <= report.sequence AND {readable_start}
+                  AND runs.reached_by IS NOT '{helper}'
+                  AND {agent} = json_extract(report.payload, '$.agentId')
+                ORDER BY start.sequence DESC LIMIT 1)
        ) AS event
       WHERE {} AND {}
       ORDER BY event.sequence ASC
       LIMIT @limit",
-        SessionEventType::AgentRunQueued.as_str(),
         readable_event_sql("event"),
         row_condition_sql("event"),
     )

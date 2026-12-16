@@ -39,7 +39,7 @@ pub(crate) async fn list_codex_mcp_server_statuses(
     let mut emissions = Vec::new();
     list_codex_mcp_server_status_pages(
         connection,
-        thread_id,
+        Some(thread_id),
         server_name,
         McpServerStatusDetail::ToolsAndAuthOnly,
         |rows| {
@@ -54,14 +54,14 @@ pub(crate) async fn list_codex_mcp_server_statuses(
     Ok(emissions)
 }
 
-/// Reads each page Codex lists for the conversation `thread_id` on `connection` at `detail`, or
+/// Reads each page for a conversation or for the whole service with no conversation, or
 /// `server_name` alone where given, handing `read_rows` each page's rows in order; answers
 /// whether every page was read, `false` where the page cap stopped the read. Fails as a request
 /// fails, and with `CodexError::Transport` for a page that cannot be read or names the cursor it
 /// was sent again.
 pub(crate) async fn list_codex_mcp_server_status_pages(
     connection: &CodexAppServerConnection,
-    thread_id: &str,
+    thread_id: Option<&str>,
     server_name: Option<&str>,
     detail: McpServerStatusDetail,
     mut read_rows: impl FnMut(&Value),
@@ -74,7 +74,7 @@ pub(crate) async fn list_codex_mcp_server_status_pages(
                 MCP_SERVER_STATUS_LIST_METHOD,
                 &ListMcpServerStatusParams {
                     cursor: cursor.clone(),
-                    thread_id: Some(thread_id.to_owned()),
+                    thread_id: thread_id.map(str::to_owned),
                     server_name: server_name.map(str::to_owned),
                     detail: Some(detail),
                     ..ListMcpServerStatusParams::default()

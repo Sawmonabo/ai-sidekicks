@@ -41,6 +41,12 @@ const TURN_HOLDINGS_KEPT: usize = 256;
 /// the daemon refused the run, and whether the helper's reported effort is recorded on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClaudeChildRunRoute {
+    /// The role that supplies the helper's saved hooks.
+    pub(crate) role: Option<String>,
+    /// The saved helper's model rounds per turn.
+    pub(crate) turn_cap: Option<sidekicks_contracts::wire::integer::SafeInt<1>>,
+    /// The open turn when this helper has a cap.
+    pub(crate) turn_number: Option<sidekicks_contracts::wire::integer::SafeInt<1>>,
     /// The session.
     pub(crate) session_id: SessionId,
     /// The helper's agent id, as Claude Code gave it.

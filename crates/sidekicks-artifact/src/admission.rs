@@ -68,6 +68,35 @@ impl UploadAdmission {
         file_name: Option<&str>,
     ) -> Result<AdmittedUpload, ArtifactError> {
         let _ledger_hold = self.ledger.acquire(()).await;
+        self.check_room(declared_size_bytes, file_name, true)
+            .await?;
+        let remaining_bytes = Arc::new(AtomicU64::new(declared_size_bytes));
+        lock_open_uploads(&self.open_uploads).push(Arc::clone(&remaining_bytes));
+        Ok(AdmittedUpload {
+            remaining_bytes,
+            open_uploads: Arc::clone(&self.open_uploads),
+        })
+    }
+
+    /// Reserves the next chunk of an open stream whose final length is unknown.
+    pub(crate) async fn reserve_chunk(
+        &self,
+        upload: &AdmittedUpload,
+        bytes: u64,
+        file_name: &str,
+    ) -> Result<(), ArtifactError> {
+        let _ledger_hold = self.ledger.acquire(()).await;
+        self.check_room(bytes, Some(file_name), false).await?;
+        upload.set_remaining_bytes(bytes);
+        Ok(())
+    }
+
+    async fn check_room(
+        &self,
+        declared_size_bytes: u64,
+        file_name: Option<&str>,
+        is_new: bool,
+    ) -> Result<(), ArtifactError> {
         let spool_folder = self.spool_folder.clone();
         let read_volume_free_bytes = self.read_volume_free_bytes;
         let available_bytes = tokio::task::spawn_blocking(move || {
@@ -91,15 +120,10 @@ impl UploadAdmission {
         let has_room = available_bytes
             .checked_sub(reserved_bytes)
             .is_some_and(|room| declared_size_bytes <= room);
-        if open_count >= MAX_ACTIVE_INGEST_STREAMS || !has_room {
+        if (is_new && open_count >= MAX_ACTIVE_INGEST_STREAMS) || !has_room {
             return Err(ingest_capacity_exhausted().into());
         }
-        let remaining_bytes = Arc::new(AtomicU64::new(declared_size_bytes));
-        lock_open_uploads(&self.open_uploads).push(Arc::clone(&remaining_bytes));
-        Ok(AdmittedUpload {
-            remaining_bytes,
-            open_uploads: Arc::clone(&self.open_uploads),
-        })
+        Ok(())
     }
 
     /// Holds the ledger, so no admission runs until the hold drops: for a pass that must see the

@@ -23,14 +23,76 @@ use crate::app_server_protocol::{
     IMAGE_GENERATION_ITEM_TYPE, IMAGE_VIEW_ITEM_TYPE, SLEEP_ITEM_TYPE, WEB_SEARCH_ITEM_TYPE,
 };
 
+/// The shell tool's model-facing name. At its hooks Codex calls it `Bash`.
+pub(crate) const CODEX_COMMAND_TOOL: &str = "exec_command";
+
+/// The patch tool's name at the model and at its hooks.
+pub(crate) const CODEX_PATCH_TOOL: &str = "apply_patch";
+
+/// The hosted search tool and its config key.
+pub(crate) const CODEX_WEB_SEARCH_TOOL: &str = "web_search";
+
 /// Codex's own model-facing tools, in the names a person picks for an agent's allowlist, each with
 /// the shared word for the tool that the picker draws: the command tool the model calls as
 /// `exec_command`, the patch tool, which reads as an edit whatever kinds of change it mixes, and
 /// the hosted web search.
 pub(super) const CODEX_BUILT_IN_TOOLS: [(&str, &str); 3] = [
-    ("exec_command", "Command"),
-    ("apply_patch", "Edit"),
-    ("web_search", "WebSearch"),
+    (CODEX_COMMAND_TOOL, "Command"),
+    (CODEX_PATCH_TOOL, "Edit"),
+    (CODEX_WEB_SEARCH_TOOL, "WebSearch"),
+];
+
+/// The saved agent's grant of the built-ins whose calls can reach a hook.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct CodexBuiltInAccess([bool; CODEX_BUILT_IN_TOOLS.len()]);
+
+impl CodexBuiltInAccess {
+    /// Resolves a run's picks once. Callback tools and server tools have their own grants.
+    pub(crate) fn from_list(includes: impl Fn(&str) -> bool) -> Self {
+        Self(CODEX_BUILT_IN_TOOLS.map(|(name, _)| includes(name)))
+    }
+
+    /// The grants shared by the helper's role and its hook checks.
+    pub(crate) fn for_helper(
+        definition: &sidekicks_provider::driver::session_control::SubagentDefinition,
+    ) -> Option<Self> {
+        let tools = definition.tools.as_ref()?;
+        Some(Self::from_list(|name| {
+            tools.iter().any(|tool| tool == name)
+        }))
+    }
+
+    /// Tells the model which built-ins are unavailable, including tools Codex still advertises.
+    pub(crate) fn add_to_instructions(self, instructions: &mut String) {
+        let missing = CODEX_BUILT_IN_TOOLS
+            .into_iter()
+            .filter_map(|(name, _)| self.denies(name).then_some(name))
+            .collect::<Vec<_>>();
+        if !missing.is_empty() {
+            if !instructions.is_empty() {
+                instructions.push_str("\n\n");
+            }
+            instructions.push_str("Do not call these tools, which are unavailable to this agent: ");
+            instructions.push_str(&missing.join(", "));
+            instructions.push('.');
+        }
+    }
+
+    /// Whether this agent was denied the named built-in.
+    pub(crate) fn denies(self, name: &str) -> bool {
+        CODEX_BUILT_IN_TOOLS
+            .iter()
+            .position(|(tool, _)| *tool == name)
+            .is_some_and(|index| !self.0[index])
+    }
+}
+
+/// The shared word of each tool handled instead by a different built-in.
+pub(super) const TOOL_STAND_INS: &[(&str, &str)] = &[
+    ("Read", "Command"),
+    ("Write", "Edit"),
+    ("ListFiles", "Command"),
+    ("Search", "Command"),
 ];
 
 /// The declared tools, in the order the catalog lists them.

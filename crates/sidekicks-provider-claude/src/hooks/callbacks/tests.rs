@@ -3,6 +3,7 @@ use std::sync::Mutex;
 use serde_json::value::RawValue;
 use serde_json::{Value, json};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::test_registry::fixed_session_id;
 use sidekicks_std::mutex_lock::lock;
 
@@ -27,8 +28,10 @@ fn route_hook_input(
         hook_event(hook, input, request_id),
         &fixed_session_id(),
         Some(PermissionLevel::Sandboxed),
+        None,
         &mut lock(pauses),
         &mut ClaudeHelperSteers::default(),
+        |_| false,
     )
     .0
 }
@@ -57,8 +60,10 @@ fn a_helpers_own_hook_reports_the_level_it_runs_at_and_the_leads_reports_none() 
             hook_event(RegisteredHook::PauseBeforeTool, input, "r1"),
             &fixed_session_id(),
             Some(PermissionLevel::Sandboxed),
+            None,
             &mut ClaudeRunPauses::default(),
             &mut ClaudeHelperSteers::default(),
+            |_| false,
         )
     };
     let (route, helper_effort) = route_pre_tool(&json!({
@@ -71,14 +76,14 @@ fn a_helpers_own_hook_reports_the_level_it_runs_at_and_the_leads_reports_none() 
     let helper_effort = helper_effort.expect("a helper's hook reports its effort");
     assert_eq!(helper_effort.agent_id, "helper-1");
     assert_eq!(
-        helper_effort.effort.as_ref().map(|effort| effort.as_str()),
+        helper_effort.effort.as_ref().map(FreeFormText::as_str),
         Some("medium")
     );
     let ClaudeRequestRoute::CheckHelperStart { helper_call, .. } = route else {
         panic!("a helper's start routes to its start check");
     };
     let asked = helper_call.and_then(|call| call.effort);
-    assert_eq!(asked.as_ref().map(|effort| effort.as_str()), Some("high"));
+    assert_eq!(asked.as_ref().map(FreeFormText::as_str), Some("high"));
 
     let (_, levelless) = route_pre_tool(&json!({
         "agent_id": "helper-2",

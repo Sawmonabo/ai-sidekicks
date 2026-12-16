@@ -13,7 +13,7 @@ import {
   type TokenRegistrationOutcome,
 } from "../../sign-in/flow.js";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
-import { takeWriteOnlyValue } from "#renderer/features/settings/write-only-field.js";
+import { takeWriteOnlyValue } from "#renderer/lib/write-only-field.js";
 import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
 
 /**

@@ -1,0 +1,192 @@
+//! The saved agents a session offers through native helpers and the bridge.
+
+use super::resolver::INHERIT_MODEL;
+use super::store::DefinitionOrigin;
+use sidekicks_contracts::agent::definition::AgentDefinitionCallForm;
+use sidekicks_contracts::agent::definition::binding::AgentListedProviderBinding;
+use sidekicks_provider::driver::session_control::SubagentDefinition;
+use std::collections::BTreeMap;
+use std::error::Error;
+use std::path::Path;
+
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::native_helpers::PackAgent;
+use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+
+use super::store::{AgentDefinitionStore, StoredDefinition};
+use crate::session_pack::{OWN_PLUGIN, packed_name};
+use sidekicks_contracts::wire::record::Record;
+use sidekicks_contracts::wire::text::NonEmptyText;
+
+/// The identifier to use in a provider's pack and when addressing a saved agent.
+pub fn qualified_name(provider: &ProviderId, name: &str) -> String {
+    packed_name(OWN_PLUGIN, &format!("{provider}-{}", identifier(name)))
+}
+
+fn identifier(name: &str) -> String {
+    let parts = name
+        .split(|letter: char| !letter.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect::<Vec<_>>();
+    if parts.is_empty() {
+        // A name with no ASCII word still needs a distinct role.
+        return blake3::hash(name.as_bytes()).to_hex().to_string();
+    }
+    parts.join("-").to_ascii_lowercase()
+}
+
+/// The role's name in the native agent list and the source of its memory folder name.
+pub(super) fn native_name(origin: &DefinitionOrigin, name: &str) -> String {
+    match origin {
+        DefinitionOrigin::Ours => packed_name(OWN_PLUGIN, &identifier(name)),
+        DefinitionOrigin::Provider(_) => name.to_owned(),
+        DefinitionOrigin::Plugin(plugin) => packed_name(plugin.as_str(), name),
+    }
+}
+
+/// Computes each mention from the same identifier the running agent's pack will contain.
+pub(super) fn call_forms(
+    providers: &ProviderRegistry,
+    row: &StoredDefinition,
+) -> Record<ProviderId, AgentDefinitionCallForm> {
+    let Some(target) = row.fields.bindings.default.provider_name() else {
+        return Record::default();
+    };
+    if providers.descriptor(target).is_err() {
+        return Record::default();
+    }
+    let name = row.fields.name.as_str();
+    let forms = providers
+        .drivers()
+        .map(|(provider, _)| {
+            let identifier = if provider == target {
+                native_name(&row.place.origin, name)
+            } else {
+                qualified_name(target, name)
+            };
+            let descriptor = providers
+                .descriptor(provider)
+                .expect("a registered provider");
+            let mention = format!("{}{identifier}", descriptor.agent_call_prefix);
+            (
+                provider.clone(),
+                AgentDefinitionCallForm {
+                    identifier: NonEmptyText::new(identifier).expect("agent names are nonempty"),
+                    text: NonEmptyText::new(mention).expect("agent names are nonempty"),
+                },
+            )
+        })
+        .collect();
+    Record::new(forms).expect("provider ids are safe record keys")
+}
+
+/// Lists the session's active agents on other providers in identifier order, with project names
+/// shadowing global names. Propagates a failed read of the registry.
+pub async fn other_agents(
+    pool: &DatabaseReadPool,
+    session_id: SessionId,
+    provider: &ProviderId,
+    providers: &ProviderRegistry,
+) -> Result<Vec<PackAgent>, Box<dyn Error + Send + Sync>> {
+    let definitions = AgentDefinitionStore::list(pool, Some(session_id)).await?;
+    let mut agents = BTreeMap::new();
+    for definition in definitions {
+        let Some(target) = definition.fields.bindings.default.provider_name() else {
+            continue;
+        };
+        if target == provider {
+            continue;
+        }
+        let name = qualified_name(target, definition.fields.name.as_str());
+        if definition.place.project_id.is_none() && agents.contains_key(&name) {
+            continue;
+        }
+        let Ok(descriptor) = providers.descriptor(target) else {
+            // A stored binding may name a provider no longer installed on this computer.
+            continue;
+        };
+        agents.insert(
+            name.clone(),
+            PackAgent {
+                name,
+                display_name: definition.fields.name.as_str().to_owned(),
+                description: definition.fields.description,
+                definition_id: definition.definition_id,
+                provider: target.clone(),
+                provider_display_name: descriptor.name.to_owned(),
+            },
+        );
+    }
+    Ok(agents.into_values().collect())
+}
+
+/// Names and launch settings for native helpers. A project's definition wins over a global
+/// definition of the same name. Propagates provider, registry and memory read failures.
+pub async fn native_agents(
+    pool: &DatabaseReadPool,
+    session_id: SessionId,
+    provider: &ProviderId,
+    providers: &ProviderRegistry,
+    data_folder: &Path,
+    working_folder: &Path,
+    auto_memory: bool,
+) -> Result<Vec<SubagentDefinition>, Box<dyn Error + Send + Sync>> {
+    let driver = providers.lookup(provider)?;
+    let definitions = AgentDefinitionStore::list(pool, Some(session_id)).await?;
+    let mut agents = BTreeMap::new();
+    for definition in definitions {
+        let fields = definition.fields;
+        let AgentListedProviderBinding::Supported(binding) = fields.bindings.default else {
+            continue;
+        };
+        if binding.provider_name != *provider {
+            continue;
+        }
+        let name = native_name(&definition.place.origin, fields.name.as_str());
+        if definition.place.project_id.is_none() && agents.contains_key(&name) {
+            continue;
+        }
+        let memory = fields.memory_scope.filter(|_| auto_memory);
+        let memory_name = super::memory::memory_name(&definition.place.origin, &fields.name);
+        let native_memory = memory.is_some()
+            && memory_name.as_str() == name
+            && driver.uses_native_helper_memory(fields.tool_allowlist.as_deref());
+        let (prompt, memory_folder) = super::memory::instructions(
+            data_folder,
+            working_folder,
+            &fields.name,
+            &memory_name,
+            fields.instructions,
+            memory,
+            native_memory,
+        )
+        .await?;
+        let tools = fields.tool_allowlist.map(|tools| {
+            tools
+                .into_iter()
+                .map(sidekicks_contracts::wire::text::FreeFormText::into_string)
+                .collect()
+        });
+        let model = (binding.model_id.as_str() != INHERIT_MODEL
+            || matches!(definition.place.origin, DefinitionOrigin::Ours))
+        .then_some(binding.model_id);
+        agents.insert(
+            name.clone(),
+            SubagentDefinition {
+                name,
+                prompt,
+                description: fields.description,
+                model,
+                tools,
+                effort: binding.effort,
+                turn_cap: fields.turn_cap,
+                hooks: fields.hooks,
+                memory: memory.filter(|_| native_memory),
+                memory_folder,
+            },
+        );
+    }
+    Ok(agents.into_values().collect())
+}

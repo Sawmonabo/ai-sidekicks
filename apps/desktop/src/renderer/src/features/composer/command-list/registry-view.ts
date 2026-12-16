@@ -8,6 +8,8 @@ import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { type CommandInvocationOutcome } from "#renderer/registries/commands/registry.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
+import { CONSOLE_WORDS } from "./console/words.js";
+import type { ComposerCommandLineHandlers } from "./line-handlers.js";
 import { readCanMoveToBackground } from "../background-requests.js";
 
 /**
@@ -17,7 +19,7 @@ import { readCanMoveToBackground } from "../background-requests.js";
  */
 export interface ComposerCommands {
   /** Every command offered where this composer is and not closed, ordered by group then title. */
-  readonly runnableCommands: readonly CommandDefinition[];
+  readonly runnableCommands: readonly Pick<CommandDefinition, "id" | "title" | "name">[];
   /** The ids of `runnableCommands`, which a typed name is recognized against. */
   readonly runnableCommandIds: readonly string[];
   /** Run one by id, fail-closed on visibility. Never awaits the command itself. */
@@ -28,9 +30,21 @@ export interface ComposerCommands {
  * Read the console's commands as this composer's route sees them. Built per call, not memoized:
  * the frame registers commands after a child mounts, so a list captured at mount would stay empty.
  */
-export function readComposerCommands(route: AppRoute): ComposerCommands {
+export function readComposerCommands(
+  route: AppRoute,
+  handlers?: ComposerCommandLineHandlers,
+): ComposerCommands {
   const whenContext = composerWhenContext(route);
-  const runnableCommands = commandRegistry.commandsFor(whenContext);
+  const registered = commandRegistry.commandsFor(whenContext);
+  const runnableCommands = [
+    ...CONSOLE_WORDS.filter(([id]) => id !== "daybreak" || handlers?.has(id) === true).map(
+      ([id, title]) => ({ id, title }),
+    ),
+    ...Array.from(handlers?.keys() ?? [])
+      .filter((id) => !CONSOLE_WORDS.some(([word]) => word === id))
+      .map((id) => ({ id, title: "/" + id })),
+    ...registered,
+  ];
   return {
     runnableCommands,
     runnableCommandIds: runnableCommands.map((command) => command.id),

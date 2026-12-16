@@ -13,7 +13,7 @@ import { TextBox } from "#renderer/components/TextBox/TextBox.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
-import { takeWriteOnlyValue } from "#renderer/features/settings/write-only-field.js";
+import { takeWriteOnlyValue } from "#renderer/lib/write-only-field.js";
 import { HeldPairValues } from "../held-pair-values.js";
 import { addServerRefusalLine, type McpMutationOutcome } from "../mutation.js";
 import {

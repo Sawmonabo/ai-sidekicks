@@ -217,6 +217,14 @@ interface SessionNoticeSteeredWordsBlocked {
   words?: string; // the hook's own answer as the provider reports it, absent when it gave none
 }
 
+// A move or re-attach that leaves the old undo points behind writes one session.notice.posted
+// on each session in that project. New undo points start with the new folder.
+interface SessionNoticeCapturesLeftBehind {
+  sessionId: SessionId;
+  kind: "capturesLeftBehind";
+  path: string; // the previous project root, for example ~/work/old after shortening for display
+}
+
 // session.notice.posted of kind `worktreeRebuilt`: a run's setup rebuilt the session's own worktree
 // folder, deleted outside the app, from its branch at the same place before the run started
 // (Spec-008 §Fallback Behavior). One quiet row at the message that started the run,

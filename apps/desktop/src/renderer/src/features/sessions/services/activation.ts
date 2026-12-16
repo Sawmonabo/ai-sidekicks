@@ -32,16 +32,14 @@ export async function readAfterClone(
   if (clone.state === "failed" && clone.step === "clone") {
     return { status: "refused", refusal: refuse("sessions", "clone-failed", "Clone failed") };
   }
+  if (clone.state === "canceled" && clone.step === "clone") {
+    return { status: "refused", refusal: refuse("sessions", "clone-canceled", "Clone canceled") };
+  }
   // Attachment finishes every waiting session before publishing its outcome. A failure at
   // the sessions step can belong to a different session, so read this one's committed state.
   const read = await callDaemon(bridge, "session.read", { sessionId }, { signal });
   if (read.status === "refused") {
     return read;
-  }
-  // Canceling a later large-file pull emits the same status as canceling the clone. An
-  // already attached session is still usable after the pull stops.
-  if (clone.state === "canceled" && read.value.session.state === "provisioning") {
-    return { status: "refused", refusal: refuse("sessions", "clone-canceled", "Clone canceled") };
   }
   return { status: "served", value: read.value.session };
 }

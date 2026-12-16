@@ -4,19 +4,29 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::git::local::WorkflowRunSnapshotPoint;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_contracts::workflow::kind::WorkflowNodeKindSpec;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::status::WorkflowStepStatus;
 
-use super::EngineTick;
+use sidekicks_std::error_description::describe_error;
+
+use super::reports::stop_steps;
+use super::{EngineTick, RunTurn};
 use crate::engine::event_record::RunEngineRecord;
+use crate::engine::ports::WorkflowRunSnapshotPointRequest;
 use crate::engine::start::{StartedNodeRun, StartedReusedStep, StartedRun, StartedTrigger};
+use crate::engine::tick::commit::RunEnding;
 use crate::engine::tick::live_runs::{LiveRun, LiveStep};
 use crate::engine::tick::node_settings::main_inputs;
+use crate::engine::tick::step_failure::RunStop;
 use crate::engine::tick::walk::{RunGraph, RunWalk, WalkTurn};
 use crate::engine::tick::{ReadyStep, RunScope};
 use crate::engine::under_way::RunUnderWay;
+use crate::kinds::uncoded_step_error;
+use crate::runs::creation::trigger_step_key;
 
 /// How a run the tick took opens.
 pub(super) enum RunOpening {
@@ -27,6 +37,30 @@ pub(super) enum RunOpening {
 }
 
 impl EngineTick {
+    /// Records the checkout before dispatching the first step of each execution. A failure ends
+    /// the run at its trigger, including a node run that would have reused the trigger.
+    pub(super) async fn capture_start(&self, live: &mut LiveRun, turn: &mut RunTurn) {
+        if !std::mem::take(&mut live.needs_start_point) {
+            return;
+        }
+        let request = WorkflowRunSnapshotPointRequest {
+            definition_id: live.scope.workflow_id,
+            workflow_run_id: live.scope.run_id,
+            point: WorkflowRunSnapshotPoint::Start { epoch: live.epoch },
+        };
+        if let Err(error) = self.snapshot_points.take(request).await {
+            let at = WireInstant::now();
+            turn.commit.capture_failed(&error);
+            let failure = RunEnding::Failed {
+                step: trigger_step_key(live.scope.run_id, &live.scope.trigger),
+                error: uncoded_step_error(describe_error(&*error)),
+            };
+            live.decide_ending(failure, &mut turn.commit, &at);
+            stop_steps(&self.dispatch, live, turn, None, &at, RunStop::End).await;
+            self.apply_follow_ups(live, turn).await;
+        }
+    }
+
     /// Takes `run` into the live set on its walk, a node run's seeded with the steps it reuses,
     /// each carrying its outputs until the walk replays it, and kept to the places it covers.
     /// Answers its trigger step, readied by the start's own write, on the start's items, or, where
@@ -71,6 +105,7 @@ impl EngineTick {
                 inputs: inputs.clone(),
                 input_ref: input_ref.clone(),
                 is_taken_back: false,
+                is_continuing: false,
             };
             live.counts.moved(None, (WorkflowStepStatus::Pending, None));
             live.steps.insert(

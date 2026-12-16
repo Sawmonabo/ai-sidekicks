@@ -1,0 +1,483 @@
+//! Starts from the socket. A command holds its key through the receipt lookup, the run's
+//! transaction and delivery to the tick, even when the connection closes during the transaction.
+
+use std::error::Error;
+use std::sync::Arc;
+
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
+use rusqlite::{Connection, OptionalExtension as _};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::method::Method;
+use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::workflow::definition::document::{
+    WorkflowContentHash, WorkflowDefinitionId, WorkflowName, WorkflowNode, WorkflowNodeId,
+    WorkflowTriggerNode, WorkflowVersionId,
+};
+use sidekicks_contracts::workflow::run::control::{
+    WorkflowNodeExecute, WorkflowNodeExecuteRequest, WorkflowNodeExecuteResponse,
+    WorkflowRequestableRunMode, WorkflowRunIdempotencyConflictDetails, WorkflowRunRerun,
+    WorkflowRunRetry as Retry, WorkflowRunRetryResponse, WorkflowRunStart as Start,
+    WorkflowRunStartRequest, WorkflowRunStartResponse, WorkflowRunStartStatus,
+};
+use sidekicks_contracts::workflow::run::events::WorkflowNodeRun;
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_contracts::workflow::run::trigger::{
+    WorkflowRunChainPlace, WorkflowStartedBy, WorkflowTriggerKind,
+};
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::{
+    HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
+};
+use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
+use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+
+use super::start::{
+    WorkflowRunRetry, WorkflowRunStart, WorkflowRunStartError, WorkflowStartArrival,
+    WorkflowStartOutcome,
+};
+use super::{WorkflowEngine, submit};
+use crate::definitions::content_hash::hash_canonical_json;
+use crate::not_found::{WorkflowNotFound, WorkflowVersionAddress};
+
+const ROUTE_SQL: &str = "SELECT definition.id, definition.name,
+    json_extract(version.definition_body, '$.trigger')
+  FROM workflow_versions AS version
+  JOIN workflow_definitions AS definition ON definition.id = version.definition_id
+  WHERE version.id = ?1";
+
+const RECEIPT_SQL: &str =
+    "SELECT request_hash, workflow_run_id, source_workflow_run_id, response_json
+  FROM workflow_run_receipts WHERE client_idempotency_key = ?1";
+
+/// Resolves the session holding runs a chat did not request.
+pub type SessionForWorkflow = Arc<
+    dyn Fn(
+            WorkflowDefinitionId,
+            WorkflowName,
+        ) -> BoxFuture<'static, Result<SessionId, HandlerError>>
+        + Send
+        + Sync,
+>;
+
+struct RunCommands {
+    engine: Arc<WorkflowEngine>,
+    sessions: SessionForWorkflow,
+    keys: Arc<KeyedLock<ClientUuid>>,
+}
+
+struct Route {
+    definition_id: WorkflowDefinitionId,
+    name: WorkflowName,
+    trigger: WorkflowTriggerNode,
+}
+
+/// The answer written with a run. The hash covers the method as well as the request.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct RunReceipt {
+    key: ClientUuid,
+    hash: WorkflowContentHash,
+    source: Option<WorkflowRunId>,
+    retry: bool,
+    /// Whether the run works in a folder of its own, independent of its session's checkout.
+    pub(super) own_folder: bool,
+    /// The exact nodes the engine selected, so a resend never has to plan the node run again.
+    pub(super) node_plan: Option<(Vec<WorkflowNodeId>, Vec<WorkflowNodeId>)>,
+}
+
+impl WorkflowEngine {
+    /// Registers the four keyed starts. The daemon supplies the workflow's own session when
+    /// nobody asked from a chat. Fails when a method is already registered.
+    pub fn register_starts(
+        self: &Arc<Self>,
+        builder: &mut MethodRegistryBuilder,
+        sessions: SessionForWorkflow,
+    ) -> Result<(), RegistrationError> {
+        let commands = Arc::new(RunCommands {
+            engine: Arc::clone(self),
+            keys: Arc::default(),
+            sessions,
+        });
+        let starts = Arc::clone(&commands);
+        builder.register::<Start, _>(move |request, context| {
+            starts.issue::<Start, _>(
+                request.client_idempotency_key.clone(),
+                None,
+                request,
+                context,
+                |commands, request, device, receipt| async move {
+                    let start = commands.route(request, device, receipt, false).await?;
+                    let permit = commands.engine.reserve().await?;
+                    submit(permit, commands.engine.starter.start(start).await?)
+                },
+            )
+        })?;
+        let nodes = Arc::clone(&commands);
+        builder.register::<WorkflowNodeExecute, _>(move |request, context| {
+            nodes.issue::<WorkflowNodeExecute, _>(
+                request.client_idempotency_key.clone(),
+                None,
+                request,
+                context,
+                |commands, request, device, receipt| async move {
+                    commands.execute(request, device, receipt).await
+                },
+            )
+        })?;
+        let retries = Arc::clone(&commands);
+        builder.register::<Retry, _>(move |request, context| {
+            retries.issue::<Retry, _>(
+                request.client_idempotency_key.clone(),
+                Some(request.workflow_run_id),
+                request,
+                context,
+                |commands, request, device_id, receipt| async move {
+                    let permit = commands.engine.reserve().await?;
+                    let source_run_id = request.workflow_run_id;
+                    let run = commands
+                        .engine
+                        .starter
+                        .retry(WorkflowRunRetry {
+                            receipt: Some(receipt),
+                            source_run_id,
+                            from_node_id: request.from_node_id,
+                            started_by: WorkflowStartedBy::User { device_id },
+                        })
+                        .await?;
+                    let response = submit(permit, WorkflowStartOutcome::Started(run))?;
+                    Ok(retry_response(response.workflow_run_id, source_run_id))
+                },
+            )
+        })?;
+        builder.register::<WorkflowRunRerun, _>(move |request, context| {
+            commands.issue::<WorkflowRunRerun, _>(
+                request.client_idempotency_key.clone(),
+                Some(request.workflow_run_id),
+                request,
+                context,
+                |commands, request, device_id, receipt| async move {
+                    let permit = commands.engine.reserve().await?;
+                    let run = commands
+                        .engine
+                        .starter
+                        .rerun(
+                            request.workflow_run_id,
+                            WorkflowStartedBy::User { device_id },
+                            receipt,
+                        )
+                        .await?;
+                    submit(permit, run)
+                },
+            )
+        })
+    }
+}
+
+impl RunCommands {
+    fn issue<M, Work>(
+        self: &Arc<Self>,
+        key: ClientUuid,
+        source: Option<WorkflowRunId>,
+        request: M::Params,
+        context: HandlerContext,
+        start: impl FnOnce(Arc<Self>, M::Params, DeviceId, RunReceipt) -> Work + Send + 'static,
+    ) -> BoxFuture<'static, Result<M::Result, HandlerError>>
+    where
+        M: Method + 'static,
+        M::Params: Send + 'static,
+        M::Result: Send + 'static,
+        Work: Future<Output = Result<M::Result, HandlerError>> + Send + 'static,
+    {
+        let commands = Arc::clone(self);
+        let keys = Arc::clone(&self.keys);
+        async move {
+            let method = M::DESCRIPTOR.method;
+            let device = context.calling_device(method)?;
+            keys.run_held(
+                key.clone(),
+                async move {
+                    let hash = hash_canonical_json(&serde_json::json!([method, &request]))
+                        .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+                    let receipt = RunReceipt {
+                        key,
+                        hash,
+                        source,
+                        retry: method == Retry::DESCRIPTOR.method,
+                        own_folder: false,
+                        node_plan: None,
+                    };
+                    let (receipt, prior) = commands
+                        .engine
+                        .reloader
+                        .pool
+                        .read(ReadLength::Short, move |connection| {
+                            let prior = receipt.prior::<M>(connection)?;
+                            Ok::<_, WorkflowRunStartError>((receipt, prior))
+                        })
+                        .await?;
+                    match prior {
+                        Some(response) => Ok(response),
+                        None => start(commands, request, device, receipt).await,
+                    }
+                },
+                move |answer| {
+                    if let Err(error) = answer {
+                        tracing::error!(
+                            method,
+                            error = error as &(dyn Error + 'static),
+                            "a workflow start failed after its caller disconnected"
+                        );
+                    }
+                },
+            )
+            .await
+            .map_err(|error| HandlerError::Internal(Box::new(error)))?
+        }
+        .boxed()
+    }
+
+    async fn execute(
+        &self,
+        request: WorkflowNodeExecuteRequest,
+        device_id: DeviceId,
+        receipt: RunReceipt,
+    ) -> Result<WorkflowNodeExecuteResponse, HandlerError> {
+        let start = self
+            .route(
+                WorkflowRunStartRequest {
+                    client_idempotency_key: request.client_idempotency_key,
+                    workflow_version_id: request.workflow_version_id,
+                    session_id: request.session_id,
+                    project_id: request.project_id,
+                    input: request.input,
+                    mode: Some(WorkflowRequestableRunMode::Manual),
+                },
+                device_id,
+                receipt,
+                true,
+            )
+            .await?;
+        let node_run = WorkflowNodeRun {
+            node_id: request.node_id,
+            scope: request.scope,
+        };
+        let permit = self.engine.reserve().await?;
+        let started = self.engine.starter.start_node_run(start, node_run).await?;
+        let run = submit(permit, started.outcome)?;
+        Ok(WorkflowNodeExecuteResponse {
+            workflow_run_id: run.workflow_run_id,
+            executed_node_ids: started.executed_node_ids,
+            reused_node_ids: started.reused_node_ids,
+        })
+    }
+
+    async fn route(
+        &self,
+        request: WorkflowRunStartRequest,
+        device_id: DeviceId,
+        mut receipt: RunReceipt,
+        is_node_run: bool,
+    ) -> Result<WorkflowRunStart, HandlerError> {
+        let workflow_version_id = request.workflow_version_id;
+        let route = self
+            .engine
+            .reloader
+            .pool
+            .read(ReadLength::Short, move |connection| {
+                read_route(connection, workflow_version_id)
+            })
+            .await?;
+        let trigger_kind: WorkflowTriggerKind =
+            closed_word(route.trigger.kind.0.as_str().to_owned()).map_err(|_unknown_trigger| {
+                DomainError::new(
+                    "The saved trigger is unavailable.",
+                    RefusalCode::WorkflowRunNodeKindUnavailable,
+                )
+                .with_detail(serde_json::json!({"nodeIds": [&route.trigger.id]}))
+            })?;
+        let mut project_id = request.project_id;
+        if is_node_run
+            && request.session_id.is_none()
+            && let Some(repository) = self
+                .engine
+                .reloader
+                .kinds
+                .kind_of(&WorkflowNode::from(&route.trigger))
+                .and_then(|kind| kind.spec.repository_param())
+        {
+            project_id = route
+                .trigger
+                .params
+                .as_map()
+                .get(repository.0.as_str())
+                .map(|value| serde_json::from_value::<ProjectId>(value.0.clone()))
+                .transpose()
+                .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+        }
+        receipt.own_folder = request.session_id.is_none() && project_id.is_none();
+        let session_id = match request.session_id {
+            Some(session) => session,
+            None => (self.sessions)(route.definition_id, route.name).await?,
+        };
+        let mode = request.mode.unwrap_or(WorkflowRequestableRunMode::Manual);
+        let started_by = match mode {
+            WorkflowRequestableRunMode::Chat => WorkflowStartedBy::Chat {
+                session_id,
+                message_anchor_cursor: None,
+            },
+            WorkflowRequestableRunMode::Webhook => WorkflowStartedBy::Webhook {},
+            WorkflowRequestableRunMode::Trigger
+                if trigger_kind == WorkflowTriggerKind::Schedule =>
+            {
+                WorkflowStartedBy::Schedule {}
+            }
+            WorkflowRequestableRunMode::Trigger
+                if trigger_kind == WorkflowTriggerKind::FileWatch =>
+            {
+                WorkflowStartedBy::FileEvent {}
+            }
+            WorkflowRequestableRunMode::Manual
+            | WorkflowRequestableRunMode::Trigger
+            | WorkflowRequestableRunMode::Agent => WorkflowStartedBy::User { device_id },
+        };
+        // An agent tool has passed its own check. A socket request has no such proof.
+        let arrival = match mode {
+            WorkflowRequestableRunMode::Manual | WorkflowRequestableRunMode::Chat => {
+                WorkflowStartArrival::Person
+            }
+            WorkflowRequestableRunMode::Trigger
+            | WorkflowRequestableRunMode::Webhook
+            | WorkflowRequestableRunMode::Agent => WorkflowStartArrival::Trigger,
+        };
+        Ok(WorkflowRunStart {
+            receipt: Some(receipt),
+            parent_step: None,
+            workflow_version_id,
+            session_id,
+            project_id,
+            mode: mode.into(),
+            trigger_kind,
+            arrival,
+            started_by,
+            chain: WorkflowRunChainPlace::Starts {},
+            input: request.input,
+        })
+    }
+}
+
+fn read_route(
+    connection: &Connection,
+    workflow_version_id: WorkflowVersionId,
+) -> Result<Route, WorkflowRunStartError> {
+    let route = connection
+        .prepare_cached(ROUTE_SQL)?
+        .query_row([workflow_version_id.text().as_str()], |row| {
+            Ok(Route {
+                definition_id: text_column(row, 0, |id| WorkflowDefinitionId::new(&id))?,
+                name: text_column(row, 1, closed_word)?,
+                trigger: text_column(row, 2, |json| serde_json::from_str(&json))?,
+            })
+        })
+        .optional()?;
+    route.ok_or_else(|| {
+        DomainError::from(WorkflowNotFound::Version(WorkflowVersionAddress::Id {
+            workflow_version_id,
+        }))
+        .into()
+    })
+}
+
+impl RunReceipt {
+    fn prior<M: Method>(
+        &self,
+        connection: &Connection,
+    ) -> Result<Option<M::Result>, WorkflowRunStartError> {
+        let mut query = connection.prepare_cached(RECEIPT_SQL)?;
+        let mut rows = query.query([self.key.as_str()])?;
+        let Some(row) = rows.next()? else {
+            return Ok(None);
+        };
+        if row.get::<_, String>(0)? != self.hash.0.as_str() {
+            return Err(DomainError::new(
+                "This key already started another workflow run.",
+                RefusalCode::WorkflowRunIdempotencyConflict,
+            )
+            .with_detail(WorkflowRunIdempotencyConflictDetails {
+                workflow_run_id: text_column(row, 1, |id| WorkflowRunId::new(&id))?,
+                source_workflow_run_id: optional_text_column(row, 2, |id| WorkflowRunId::new(&id))?,
+            })
+            .into());
+        }
+        Ok(Some(text_column(row, 3, |json| {
+            serde_json::from_str(&json)
+        })?))
+    }
+
+    /// Writes this command's answer alongside the run and its starting event.
+    pub(super) fn statement(
+        self,
+        workflow_run_id: WorkflowRunId,
+        session_id: SessionId,
+    ) -> WriteStatement {
+        let response = if let Some((executed_node_ids, reused_node_ids)) = self.node_plan {
+            serde_json::to_string(&WorkflowNodeExecuteResponse {
+                workflow_run_id,
+                executed_node_ids,
+                reused_node_ids,
+            })
+        } else if self.retry {
+            serde_json::to_string(&retry_response(
+                workflow_run_id,
+                self.source.expect("a retry names its source"),
+            ))
+        } else {
+            serde_json::to_string(&WorkflowRunStartResponse {
+                workflow_run_id,
+                session_id,
+                status: WorkflowRunStartStatus::New,
+            })
+        }
+        .expect("the run's answer holds only ids and its status");
+        let source = self.source.map(|id| id.text());
+        WriteStatement {
+            sql: "INSERT INTO workflow_run_receipts (
+                client_idempotency_key, request_hash, workflow_run_id, session_id,
+                source_workflow_run_id, own_folder, response_json)
+                VALUES (@key, @hash, @run, @session, @source, @own, @response)"
+                .into(),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@key", self.key.as_str()),
+                text_binding("@hash", self.hash.0.as_str()),
+                text_binding("@run", workflow_run_id.text().as_str()),
+                text_binding("@session", session_id.text().as_str()),
+                nullable_text_binding(
+                    "@source",
+                    source
+                        .as_ref()
+                        .map(sidekicks_contracts::wire::id::UuidText::as_str),
+                ),
+                ("@own".into(), i64::from(self.own_folder).into()),
+                text_binding("@response", &response),
+            ]),
+            expected_row_count: Some(1),
+        }
+    }
+}
+
+fn retry_response(
+    workflow_run_id: WorkflowRunId,
+    source_workflow_run_id: WorkflowRunId,
+) -> WorkflowRunRetryResponse {
+    WorkflowRunRetryResponse {
+        workflow_run_id,
+        source_workflow_run_id,
+        status: WorkflowRunStartStatus::New,
+    }
+}

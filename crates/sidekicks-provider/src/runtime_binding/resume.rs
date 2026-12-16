@@ -8,14 +8,16 @@ use sidekicks_contracts::provider::declaration::ProviderOptionSetting;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
-use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 
+use crate::driver::agent_run::AgentSettings;
+use crate::driver::context_window::CompactionSetting;
 use crate::driver::idle_sleep::KeptSchedule;
 use crate::driver::mcp_server::status::McpServerStatusProducer;
+use crate::driver::native_helpers::PackAgent;
 use crate::driver::session_control::{
     LiveRunResume, RequestedEffort, ResumeSessionParams, SubagentPolicy,
 };
@@ -64,8 +66,10 @@ pub fn compose_resume_session_params(
     options: Vec<ProviderOptionSetting>,
     row_values: ProviderRowValues,
     callback_tools: Option<Vec<SessionCallbackTool>>,
+    agent_pack: Vec<PackAgent>,
+    agent_settings: Option<AgentSettings>,
     subagent_policy: Option<SubagentPolicy>,
-    auto_compact_percent: Option<CompactPercent>,
+    auto_compact_percent: Option<CompactionSetting>,
     kept_schedules: Vec<KeptSchedule>,
     live_runs: Vec<LiveRunResume>,
 ) -> Result<ResumeSessionParams, RuntimeBindingNotResumable> {
@@ -92,6 +96,8 @@ pub fn compose_resume_session_params(
         options,
         row_values,
         callback_tools,
+        agent_pack,
+        agent_settings,
         subagent_policy,
         auto_compact_percent,
         tool_servers: spawn_config.tool_servers,

@@ -1,7 +1,7 @@
 // The progress half of a provider import, as a reading.
 //
 // `session.import.start` is a write that settles once with an import id; `session.import.subscribe`
-// is a stream, which can be open and silent, open and speaking, or closed. The two are held
+// is a stream, which can be open and silent, open and speaking, or refused. The two are held
 // apart. What the stream carries, and why it is keyed by provider, is in the contract's
 // `provider/import.ts`. Nothing is computed from the messages: the counts and the outcome
 // are the service's own words.
@@ -14,16 +14,14 @@ import type {
 } from "@ai-sidekicks/contracts/provider/import";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 
-/** An open progress subscription: the messages, and the way to let go of it. */
-export interface ImportProgressStream {
-  readonly events: AsyncIterable<ProviderImportProgress>;
-  readonly close: () => void;
-}
+import type { Unsubscribe } from "#shared/preload-api.js";
 
-/** The call that subscribes to one provider's import stream. */
+/** Follow a provider's import until the view releases its subscription. */
 export type ImportProgressSubscribeCall = (
   request: SessionImportRequest,
-) => Promise<ImportProgressStream>;
+  receive: (progress: ProviderImportProgress) => void,
+  onRefusal: (refusal: ExtendedRefusal | undefined) => void,
+) => Unsubscribe;
 
 /** The call that stops one running import; its stopped outcome arrives on the stream. */
 export type ImportStopCall = (request: SessionImportStopRequest) => Promise<void>;
@@ -38,11 +36,6 @@ export type ImportStopCall = (request: SessionImportStopRequest) => Promise<void
 export type ImportProgressReading =
   | {
       readonly status: "open";
-      readonly newest: ProviderImportProgress | undefined;
-      readonly replayed: ProviderImportProgress | undefined;
-    }
-  | {
-      readonly status: "closed";
       readonly newest: ProviderImportProgress | undefined;
       readonly replayed: ProviderImportProgress | undefined;
     }
@@ -62,7 +55,7 @@ export type ImportProgressReading =
  *
  * Before the stream has spoken, including the frame between the start settling and the
  * stream opening, the running import is the one this screen started; a stream opened again
- * after it already delivered that import's settled message knows it ended. A closed or failed
+ * after it already delivered that import's settled message knows it ended. A failed
  * stream reads nothing further, so it ends the reading.
  */
 export function runningImportIdOf(

@@ -194,17 +194,6 @@ enum BirthConflict {
     Refresh,
 }
 
-// An agent's birth, as the event that brings it in carries it.
-struct AgentBirth<'event> {
-    agent_id: &'event AgentId,
-    session_id: SessionId,
-    name: &'event ToolName,
-    binding: &'event AgentProviderBinding,
-    resolved_configuration: Option<&'event AgentResolvedConfiguration>,
-    ancestry: &'event [AgentTreeMember],
-    created_at: &'event str,
-}
-
 /// The statements that keep the agents in step with an append, run in the append's own write for
 /// each event it stores. Fails when the event's payload does not read as its type's, which refuses
 /// the append.
@@ -361,29 +350,14 @@ fn event_statements(
     occurred_at: &str,
     mut conflict_of: impl FnMut(&AgentId) -> BirthConflict,
 ) -> Vec<WriteStatement> {
-    let birth = if let SessionEvent::SessionCreated(created) = event {
-        let lead = &created.main_agent;
-        AgentBirth {
-            agent_id: &lead.agent_id,
-            session_id: created.session_id,
-            name: &lead.name,
-            binding: &lead.binding,
-            resolved_configuration: lead.resolved_configuration.as_ref(),
-            ancestry: &lead.ancestry,
-            created_at: lead.created_at.as_str(),
-        }
+    let (session_id, agent) = if let SessionEvent::SessionCreated(created) = event {
+        let Some(lead) = &created.main_agent else {
+            return Vec::new();
+        };
+        (created.session_id, lead)
     } else if let SessionEvent::AgentRunQueued(AgentRunQueuedPayload::ResolvedAgent(queued)) = event
     {
-        let agent = &queued.resolved_agent;
-        AgentBirth {
-            agent_id: &agent.agent_id,
-            session_id: queued.session_id,
-            name: &agent.name,
-            binding: &agent.binding,
-            resolved_configuration: Some(&agent.resolved_configuration),
-            ancestry: &agent.ancestry,
-            created_at: agent.created_at.as_str(),
-        }
+        (queued.session_id, &queued.resolved_agent)
     } else if let SessionEvent::AgentProviderBindingChanged(changed) = event {
         return vec![land_binding_statement(changed, occurred_at)];
     } else if let SessionEvent::AgentProviderBindingChangeFailed(failed) = event {
@@ -395,18 +369,19 @@ fn event_statements(
     } else {
         return Vec::new();
     };
-    let sql = match conflict_of(birth.agent_id) {
+    let sql = match conflict_of(&agent.agent_id) {
         BirthConflict::Keep => INSERT_NEW_AGENT_SQL.as_str(),
         BirthConflict::Refresh => REFRESH_AGENT_SQL.as_str(),
     };
     let mut bindings = vec![
-        text_binding("@agentId", birth.agent_id.text().as_str()),
-        text_binding("@sessionId", birth.session_id.text().as_str()),
-        text_binding("@name", birth.name.as_str()),
+        text_binding("@agentId", agent.agent_id.text().as_str()),
+        text_binding("@sessionId", session_id.text().as_str()),
+        text_binding("@name", agent.name.as_str()),
         nullable_text_binding(
             "@resolvedConfiguration",
-            birth
+            agent
                 .resolved_configuration
+                .as_ref()
                 .map(serde_json::to_string)
                 .transpose()
                 .expect("the resolved agent configuration writes as JSON")
@@ -414,12 +389,12 @@ fn event_statements(
         ),
         text_binding(
             "@ancestry",
-            &serde_json::to_string(birth.ancestry).expect("the agent's ancestry writes as JSON"),
+            &serde_json::to_string(&agent.ancestry).expect("the agent's ancestry writes as JSON"),
         ),
-        text_binding("@createdAt", birth.created_at),
+        text_binding("@createdAt", agent.created_at.as_str()),
         text_binding("@updatedAt", occurred_at),
     ];
-    bindings.extend(binding_columns(birth.binding));
+    bindings.extend(binding_columns(&agent.binding));
     vec![WriteStatement {
         sql: Cow::Borrowed(sql),
         bindings: StatementBindings::Named(bindings),

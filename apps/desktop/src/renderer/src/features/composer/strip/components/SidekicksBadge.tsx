@@ -2,6 +2,8 @@
 // off the session's child-run links read the Sidekicks pane shares. Pressing it opens the
 // Sidekicks pane on its list.
 
+import { useEffect, useState } from "react";
+import type { ChildRunCounts } from "@ai-sidekicks/contracts/orchestration";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import {
   createChildRunLinks,
@@ -29,7 +31,21 @@ export function SidekicksBadge(props: SidekicksBadgeProps): React.JSX.Element | 
     createChildRunLinks(props.bridge, props.sessionStore, clock, readChildRunLinks),
   );
   const reading = usePushDrivenRead(links);
-  const badge = readSidekicksBadge(reading.kind === "loaded" ? reading.value.counts : undefined);
+  const [last, setLast] = useState<{
+    readonly owner: SessionStore;
+    readonly counts: ChildRunCounts;
+  }>();
+  const owner = props.sessionStore;
+  useEffect(() => {
+    if (reading.kind === "loaded") setLast({ owner, counts: reading.value.counts });
+  }, [owner, reading]);
+  const badge = readSidekicksBadge(
+    reading.kind === "loaded"
+      ? reading.value.counts
+      : last?.owner === owner
+        ? last.counts
+        : undefined,
+  );
   if (badge.kind === "hidden") {
     return null;
   }

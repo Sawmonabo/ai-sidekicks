@@ -8,7 +8,6 @@ use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
 
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::workflow::definition::document::{WorkflowNode, WorkflowVersionId};
@@ -24,7 +23,6 @@ use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
-use sidekicks_workspace::run_setup_gates::execution_root::context::SessionRunBinder;
 use tokio::sync::mpsc::error::TryRecvError;
 use tokio::sync::{mpsc, oneshot};
 use tokio::task::{Id, JoinError, JoinSet};
@@ -37,8 +35,9 @@ use super::walk::{WalkReady, WalkTurn};
 use super::{ParkedAgentRun, ReadyStep, StepReport, StepReportKind, StepSettlement};
 use crate::engine::chain::KeepGoingIntake;
 use crate::engine::deadlines::EngineDeadlines;
-use crate::engine::event_record::{EngineFault, EngineRecorder, RunEngineRecord};
+use crate::engine::event_record::EngineRecorder;
 use crate::engine::ports::{PortError, RunSnapshotPoints, StepAdmission, StepPayloadArtifacts};
+use crate::engine::release::RunRelease;
 use crate::engine::start::{ReloadedRun, StartedRun};
 use crate::engine::under_way::RunsUnderWay;
 use crate::engine::waits::answers::PersonWaitIntake;
@@ -47,6 +46,7 @@ use crate::kinds::{NodeKindTable, StepFailure, uncoded_step_error};
 
 use self::starting::RunOpening;
 
+mod chain;
 mod committing;
 mod dispatching;
 mod ending;
@@ -57,23 +57,22 @@ mod restart;
 mod resuming;
 mod retries;
 mod starting;
+mod timers;
 
 pub(crate) use ending::{RunCancelIntake, RunCancelRefusal, RunCancelReply};
 pub(crate) use resuming::{RepinReadError, RepinRefusal, RunResumeIntake, RunResumeRefusal};
 
 /// The most reports one turn takes, and the most inputs from its inbox, so a turn stays bounded.
-const TURN_REPORT_LIMIT: usize = 256;
+pub(in crate::engine) const TURN_REPORT_LIMIT: usize = 256;
 
 /// The statements the tick prepares on a read connection: the workflow's level, a chain's held
 /// steps and its question, which Keep going reads, and a re-pin's reads.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) const ENGINE_TICK_STATEMENT_CAPACITY: usize = 3 + resuming::REPIN_STATEMENT_CAPACITY;
 
 // Why the kinds table lists every node of a live run.
 const KIND_CHECKED: &str = "the start checked that the table lists every node's kind";
 
 /// What reaches the tick from outside its own steps.
-#[expect(dead_code, reason = "the daemon's workflow engine")]
 pub(crate) enum EngineTickInput {
     /// A run the start wrote, which the tick walks from its trigger step, or a node run from the
     /// earlier steps it reuses.
@@ -95,7 +94,6 @@ pub(crate) enum EngineTickInput {
 }
 
 /// What an [`EngineTick`] drives runs through, reads, writes and is woken by.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct EngineTickDependencies {
     /// The one dispatch every run's steps go through.
     pub(crate) dispatch: StepDispatch,
@@ -126,11 +124,10 @@ pub(crate) struct EngineTickDependencies {
     /// The snapshot points a run takes, each on its own task.
     pub(crate) snapshot_points: Arc<dyn RunSnapshotPoints>,
     /// Told once a run's ending, which releases its execution context, commits.
-    pub(crate) binder: Arc<dyn SessionRunBinder>,
+    pub(crate) release: RunRelease,
 }
 
 /// The engine's tick: the live runs and the one loop that drives them.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct EngineTick {
     dispatch: StepDispatch,
     appender: SessionEventAppender,
@@ -146,7 +143,7 @@ pub(crate) struct EngineTick {
     person_waits: PersonWaitPorts,
     deadlines: Arc<EngineDeadlines>,
     snapshot_points: Arc<dyn RunSnapshotPoints>,
-    binder: Arc<dyn SessionRunBinder>,
+    release: RunRelease,
     /// Whether this turn's writes armed or cleared a person wait's deadline, a parked step's resume
     /// or a run's cap, took a late answer, dropped a run or the run limit changed, so the deadline
     /// clock is read again at the turn's end.
@@ -237,7 +234,6 @@ enum ReadiedNext {
     Canceled,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 impl EngineTick {
     /// The tick over `dependencies`, with no live run.
     pub(crate) fn new(dependencies: EngineTickDependencies) -> Self {
@@ -256,7 +252,7 @@ impl EngineTick {
             person_waits,
             deadlines,
             snapshot_points,
-            binder,
+            release,
         } = dependencies;
         Self {
             dispatch,
@@ -273,7 +269,7 @@ impl EngineTick {
             person_waits,
             deadlines,
             snapshot_points,
-            binder,
+            release,
             needs_deadline_read: false,
             dropped_waits: HashSet::new(),
             runs: HashMap::new(),
@@ -290,15 +286,19 @@ impl EngineTick {
     /// every retry come due and every point ended, reaps each ended run's sweep, and runs the turn.
     /// Once the inbox closes, it waits for every pending point to end, raising no card, so no
     /// capture is cut short, and for every run's sweep under way.
-    pub(crate) async fn run(mut self) {
+    pub(crate) async fn run(mut self, stop: tokio_util::sync::CancellationToken) {
         let mut reports = Vec::with_capacity(TURN_REPORT_LIMIT);
         let mut inputs = Vec::new();
         let mut due = Vec::new();
         let mut ended = Vec::new();
         'turns: loop {
+            if stop.is_cancelled() {
+                break;
+            }
             // A pinned step or an at-once failure has no driver to wake the loop.
             if self.batched.is_empty() {
                 tokio::select! {
+                    () = stop.cancelled() => break 'turns,
                     _ = self.reports.recv_many(&mut reports, TURN_REPORT_LIMIT) => {}
                     Some(timer) = self.retries.join_next(), if !self.retries.is_empty() => {
                         due.extend(retry_due(timer));
@@ -343,6 +343,9 @@ impl EngineTick {
                 taken,
             )
             .await;
+        }
+        for live in self.runs.values() {
+            live.scope.cancel.cancel();
         }
         for point in ended {
             self.pause_point_taken(point);
@@ -407,7 +410,12 @@ impl EngineTick {
         for input in inputs {
             match input {
                 EngineTickInput::Started(run) => match self.start_run(run) {
-                    (run_id, RunOpening::Readied(ready)) => dispatching.push((run_id, vec![ready])),
+                    (run_id, RunOpening::Readied(ready)) => {
+                        if self.runs[&run_id].needs_start_point {
+                            order.push(run_id);
+                        }
+                        dispatching.push((run_id, vec![ready]));
+                    }
                     (run_id, RunOpening::Seeded(seed)) => {
                         order.push(run_id);
                         seeds.insert(run_id, seed);
@@ -575,29 +583,12 @@ fn failed_at_once(step: &WorkflowStepKey, failure: StepFailure) -> Vec<StepRepor
     ]
 }
 
-/// Sweeps `session_id` out of a tree removed while its ended run worked there, on a task of its
-/// own in `sweeps` so no turn waits on it, a failure recorded on the run's `record` as a fault.
-fn sweep_released_run(
-    sweeps: &mut JoinSet<()>,
-    binder: Arc<dyn SessionRunBinder>,
-    session_id: SessionId,
-    record: RunEngineRecord,
-) {
-    sweeps.spawn(async move {
-        if let Err(error) = binder.sweep_released_run(session_id).await {
-            record
-                .fault(None, EngineFault::RemovedTreeSweepFailed, &error)
-                .await;
-        }
-    });
-}
-
 /// Logs at warn a run's sweep whose task panicked; its own failure is on the run's record.
 fn released_run_swept(swept: Result<(), JoinError>) {
     if let Err(error) = swept {
         tracing::warn!(
             error = &error as &(dyn Error + 'static),
-            "an ended workflow run's tree sweep did not finish"
+            "an ended workflow run's sweep did not finish"
         );
     }
 }
@@ -631,6 +622,7 @@ fn still_ready(live: &LiveRun, step: WorkflowStepKey) -> Option<ReadyStep> {
         inputs: live_step.inputs.clone(),
         input_ref: live_step.input_ref.clone(),
         is_taken_back: live.taken_back.contains(&index),
+        is_continuing: live_step.status == WorkflowStepStatus::Running,
     })
 }
 
@@ -639,7 +631,9 @@ fn still_ready(live: &LiveRun, step: WorkflowStepKey) -> Option<ReadyStep> {
 fn is_undispatched(live_step: &LiveStep) -> bool {
     matches!(
         live_step.status,
-        WorkflowStepStatus::Pending | WorkflowStepStatus::WaitingMemory
+        WorkflowStepStatus::Pending
+            | WorkflowStepStatus::WaitingMemory
+            | WorkflowStepStatus::Running
     ) && live_step.cancel.is_none()
 }
 

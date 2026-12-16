@@ -1,0 +1,292 @@
+//! A spoken call belongs to the exact service and thread that answer its offer. The peer is
+//! the window. Neither audio nor an account credential travels with the peer descriptions.
+
+use std::sync::{Arc, Mutex};
+
+use futures::future::BoxFuture;
+use serde_json::{Value, json};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::voice::{VoiceCallStartResponse, VoiceListResponse};
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::error_causes::provider_failure_refusal;
+use sidekicks_provider::driver::read_current_account;
+use sidekicks_provider::voice::call::{Call, CallRequest, End};
+use sidekicks_provider::voice::{VoiceCallLeg, VoiceProvider};
+use sidekicks_std::mutex_lock::lock;
+use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
+
+use crate::DESCRIPTOR;
+use crate::app_server_protocol::{
+    THREAD_REALTIME_START_METHOD, THREAD_REALTIME_STOP_METHOD, ThreadRealtimeStartParams,
+    ThreadRealtimeStopParams,
+};
+use crate::auth_status::{CODEX_ACCOUNT_READ_TIMEOUT, CodexAccountReading, read_codex_account};
+use crate::lifecycle::{CodexDriver, internal};
+use crate::service::supervisor::CodexService;
+use crate::session::errors::{CodexError, read_codex_failure_words};
+use crate::session::slots::no_live_session_refusal;
+use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
+use crate::usage_limit_signal::classify_codex_usage_limit_signal;
+use spoken_turns::SpokenTurns;
+use voices::settings;
+
+mod frames;
+mod spoken_turns;
+mod voices;
+
+type Answer = Result<VoiceCallStartResponse, DriverError>;
+
+/// The live route, installed before the request is sent and removed when its service ends.
+#[derive(Default)]
+pub(crate) struct Calls(Mutex<Option<Arc<Active>>>);
+
+struct Active {
+    call: Arc<Call>,
+    thread: String,
+    service: Arc<CodexService>,
+    connection: Arc<CodexAppServerConnection>,
+    model: String,
+    id: String,
+    answer: Mutex<Option<oneshot::Sender<Answer>>>,
+    turns: Mutex<SpokenTurns>,
+    stopping: CancellationToken,
+    closed: CancellationToken,
+}
+
+impl VoiceProvider for CodexDriver {
+    fn voice_call(&self) -> Option<&dyn VoiceCallLeg> {
+        Some(self)
+    }
+}
+
+impl VoiceCallLeg for CodexDriver {
+    fn list_voices(&self) -> BoxFuture<'_, Result<VoiceListResponse, DriverError>> {
+        Box::pin(async move {
+            let parts = self.parts()?;
+            let account =
+                read_current_account(&parts.ports.provider_accounts, DESCRIPTOR.provider_id())
+                    .await?;
+            self.registry
+                .read_on_account_home(&account, |service| async move {
+                    let connection = service.connection()?;
+                    Ok::<_, CodexError>(settings(&connection, None).await?.list)
+                })
+                .await
+                .map_err(|error| refusal(error, RefusalCode::ProviderUnavailable))
+        })
+    }
+
+    fn start_call(&self, request: CallRequest) -> BoxFuture<'_, Answer> {
+        Box::pin(async move {
+            let parts = self.parts()?;
+            let view = self
+                .sessions
+                .views
+                .conversation(request.session)
+                .ok_or_else(|| no_live_session_refusal(request.session))?;
+            let connection = view.service.connection()?;
+            if matches!(
+                read_codex_account(&connection, CODEX_ACCOUNT_READ_TIMEOUT).await?,
+                CodexAccountReading::SignedOut
+            ) {
+                return Err(DomainError::new(
+                    "Sign in to start a call.",
+                    RefusalCode::ProviderAccountNotAuthenticated,
+                )
+                .into());
+            }
+            let account = view.provider_account_id;
+            let observed = view.service.rate_limit_observation_of(&account);
+            let generation = parts
+                .ports
+                .provider_accounts
+                .require_port()
+                .map_err(internal)?
+                .read_credential_generation(account.clone())
+                .await
+                .map_err(DriverError::Internal)?;
+            if let Some(signal) = classify_codex_usage_limit_signal(&observed, account, generation)
+                && let Some(boundary) = signal.reset_boundary
+                && boundary.resets_at.as_str() > WireInstant::now().as_str()
+            {
+                return Err(DomainError::new(
+                    "The account's allowance is spent.",
+                    RefusalCode::ProviderAccountAllowanceExhausted,
+                )
+                .into());
+            }
+            let choices = settings(&connection, Some(&view.working_directory))
+                .await
+                .map_err(|error| refusal(error, RefusalCode::VoiceCallStartFailed))?;
+            let voice = request
+                .voice
+                .as_deref()
+                .unwrap_or_else(|| choices.list.default_voice.as_str());
+            let initial = request
+                .initial
+                .into_iter()
+                .map(|item| {
+                    let role = if item.assistant { "assistant" } else { "user" };
+                    json!({"role":role,"text":item.text})
+                })
+                .collect::<Vec<_>>();
+            let id = mint_uuid_v7().to_string();
+            let params: ThreadRealtimeStartParams = serde_json::from_value(json!({
+                "threadId":view.thread_id,"outputModality":"audio","version":"v3",
+                "transport":{"type":"webrtc","sdp":request.offer.as_str()},
+                "voice":voice,"initialItems":initial,"realtimeSessionId":id,
+            }))
+            .map_err(|error| start_failed(error.to_string()))?;
+            let (answer, waiter) = oneshot::channel();
+            let active = Arc::new(Active {
+                call: request.call,
+                thread: view.thread_id,
+                service: view.service,
+                connection,
+                model: choices.model,
+                id,
+                answer: Mutex::new(Some(answer)),
+                turns: Mutex::default(),
+                stopping: CancellationToken::new(),
+                closed: CancellationToken::new(),
+            });
+            *lock(&parts.voice_calls.0) = Some(Arc::clone(&active));
+            let started = async {
+                active
+                    .connection
+                    .request(THREAD_REALTIME_START_METHOD, &params)
+                    .await
+                    .map_err(|error| refusal(error, RefusalCode::VoiceCallStartFailed))?;
+                waiter
+                    .await
+                    .map_err(|_closed| start_failed("The call closed before it could start."))?
+            };
+            let result = tokio::time::timeout(CODEX_REQUEST_TIMEOUT, started)
+                .await
+                .unwrap_or_else(|_| Err(timeout()));
+            if result.is_err() {
+                parts.voice_calls.remove(&active);
+                if !active.closed.is_cancelled()
+                    && let Err(error) = active.send_stop().await
+                {
+                    tracing::warn!(%error,"could not close a failed voice start");
+                }
+            }
+            result
+        })
+    }
+
+    fn stop_call(&self, session: SessionId) -> BoxFuture<'_, Result<(), DriverError>> {
+        Box::pin(async move {
+            let calls = &self.parts()?.voice_calls;
+            let active = lock(&calls.0)
+                .clone()
+                .filter(|active| active.call.session == session);
+            let Some(active) = active else { return Ok(()) };
+            active.stopping.cancel();
+            let result = active.send_stop().await;
+            if result.is_ok()
+                && tokio::time::timeout(CODEX_REQUEST_TIMEOUT, active.closed.cancelled())
+                    .await
+                    .is_err()
+            {
+                calls.remove(&active);
+                return Err(timeout());
+            }
+            calls.remove(&active);
+            if active.closed.is_cancelled() {
+                Ok(())
+            } else {
+                result.map_err(DriverError::from)
+            }
+        })
+    }
+}
+
+impl Active {
+    async fn send_stop(&self) -> Result<(), CodexError> {
+        self.connection
+            .request(
+                THREAD_REALTIME_STOP_METHOD,
+                &ThreadRealtimeStopParams {
+                    thread_id: self.thread.clone(),
+                },
+            )
+            .await?;
+        Ok(())
+    }
+
+    fn answer(&self, result: Answer) {
+        if let Some(waiter) = lock(&self.answer).take() {
+            let _disconnected = waiter.send(result);
+        }
+    }
+
+    async fn finish(&self, end: End) {
+        let message = match &end {
+            End::Error(message) => message.as_str(),
+            End::Closed(Some(reason)) => reason,
+            End::Stopped | End::Closed(None) => {
+                "The voice service closed before the call could start."
+            }
+        };
+        self.answer(Err(start_failed(message)));
+        if let Err(error) = self.call.end(end).await {
+            tracing::error!(%error,"could not record a voice call's time");
+        }
+        self.closed.cancel();
+    }
+}
+
+impl Calls {
+    fn remove(&self, active: &Arc<Active>) {
+        lock(&self.0).take_if(|held| Arc::ptr_eq(held, active));
+    }
+}
+
+fn start_failed(message: impl Into<String>) -> DriverError {
+    DomainError::new(message, RefusalCode::VoiceCallStartFailed).into()
+}
+
+fn timeout() -> DriverError {
+    DomainError::new(
+        "The voice service did not answer in time.",
+        RefusalCode::ProviderTimeout,
+    )
+    .into()
+}
+
+fn refusal(error: CodexError, code: RefusalCode) -> DriverError {
+    if matches!(error, CodexError::Unanswered { .. }) {
+        return error.into();
+    }
+    let words = read_codex_failure_words(&error);
+    let code = if let CodexError::ProviderRequest { data, .. } = &error {
+        match data
+            .as_deref()
+            .and_then(|data| data.get("codexErrorInfo"))
+            .and_then(Value::as_str)
+        {
+            Some("usageLimitExceeded") => RefusalCode::ProviderAccountAllowanceExhausted,
+            Some("unauthorized") => RefusalCode::ProviderAccountNotAuthenticated,
+            _ => code,
+        }
+    } else {
+        code
+    };
+    provider_failure_refusal(
+        &DESCRIPTOR.provider_id(),
+        "The voice service could not answer.",
+        code,
+        words
+            .as_ref()
+            .map(sidekicks_contracts::wire::text::FreeFormText::as_str),
+        error,
+    )
+    .into()
+}

@@ -13,6 +13,7 @@
     "build": "node bundle.mjs"
   },
   "dependencies": {
+    "@anthropic-ai/sandbox-runtime": "0.0.83",
     "@shikijs/langs": "4.5.0",
     "@simplewebauthn/server": "catalog:",
     "jsonata": "2.2.2",

@@ -9,14 +9,14 @@ use std::sync::Arc;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
-use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::SessionSpawnContext;
+use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::{
-    RequestedEffort, ResumeSessionParams, SessionToolServer, SubagentDefinition, SubagentPolicy,
+    RequestedEffort, ResumeSessionParams, SessionToolServer, SubagentPolicy,
 };
 use sidekicks_provider::spawn_environment::{
     ProviderEnvironmentRequest, SessionEnvironment, build_conversation_command_environment,
@@ -36,19 +36,18 @@ use crate::service::supervisor::CodexService;
 use crate::session::context_reading::read_codex_kept_context;
 use crate::session::errors::CodexError;
 use crate::session::establishment::CodexSessionEstablishment;
-use crate::session::helper_roles::{
-    read_codex_role_file_withheld_fields, write_codex_helper_roles,
-};
+use crate::session::helper_roles::write_codex_helper_roles;
 use crate::session::starting_level::CodexSessionConfig;
 use crate::thread::settings::CodexThreadSettings;
-use crate::transport::diagnostics::CodexTransportDiagnostic;
 
 /// What a start or a resume composes the conversation's settings from.
 pub(super) struct CodexSettingsRequest<'params> {
     pub(super) session_id: SessionId,
+    pub(super) agent_settings:
+        Option<&'params sidekicks_provider::driver::agent_run::AgentSettings>,
     pub(super) model: &'params str,
     pub(super) larger_window: Option<SafeInt<1>>,
-    pub(super) auto_compact_percent: Option<CompactPercent>,
+    pub(super) auto_compact_percent: Option<CompactionSetting>,
     pub(super) fixed_start_tokens: Option<u64>,
     pub(super) effort: Option<&'params RequestedEffort>,
     pub(super) execution_posture: Option<&'params ExecutionPosture>,
@@ -73,15 +72,23 @@ impl CodexSessionEstablishment {
         provider_account_id: &ProviderAccountId,
     ) -> Result<SessionSpawnContext, CodexError> {
         let spawn_contexts = &self.dependencies.spawn_contexts;
-        spawn_contexts
+        let resolver = spawn_contexts
             .require_port()
-            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?
-            .resolve_spawn_context(session_id, provider_account_id.clone())
-            .await
-            .map_err(|cause| CodexError::PortFailed {
-                port: spawn_contexts.port_name(),
-                cause,
-            })
+            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+        match &self.dependencies.agent {
+            Some(agent) => resolver.resolve_agent_spawn_context(
+                session_id,
+                provider_account_id.clone(),
+                agent.working_folder.clone(),
+                agent.git_common_folder.clone(),
+            ),
+            None => resolver.resolve_spawn_context(session_id, provider_account_id.clone()),
+        }
+        .await
+        .map_err(|cause| CodexError::PortFailed {
+            port: spawn_contexts.port_name(),
+            cause,
+        })
     }
 
     /// The settings a session's conversation runs with and its step bound, resolved afresh at
@@ -160,8 +167,17 @@ impl CodexSessionEstablishment {
         )
         .await
         .map_err(CodexError::Driver)?;
-        report_withheld_definition_fields(definitions, request.provider_account_id);
+        let mut agent_settings = request.agent_settings.cloned();
+        if let Some(agent) = &mut agent_settings {
+            agent
+                .apply_memory_switch(context.auto_memory != Some(false))
+                .await
+                .map_err(|error| config_error("memory", "the agent's memory", error))?;
+        }
         let thread_settings = CodexThreadSettings {
+            skill_pack: Arc::default(),
+            agent: dependencies.agent.clone(),
+            agent_hooks: None,
             working_directory: context.working_directory.clone(),
             model: request.model.to_owned(),
             // A resume sends the recorded figure whatever the catalog offers now; Codex refuses
@@ -183,12 +199,18 @@ impl CodexSessionEstablishment {
                     .collect(),
                 personal_denies: permissions.denies,
                 additional_writable_folders: permissions.writable_roots,
+                memory_folders: crate::agent_list::memory_folders(
+                    agent_settings.as_ref(),
+                    definitions,
+                    context.auto_memory,
+                ),
                 command_channel_folder: compose_codex_command_channel_folder(
                     &dependencies.command_channel_root,
                     request.session_id,
                 ),
             },
-            command_environment,
+            agent_settings,
+            command_environment: command_environment.into(),
             subagent_policy: request.subagent_policy.cloned(),
             helper_roles,
             tool_servers: request.tool_servers.map_or_default(<[_]>::to_vec),
@@ -298,6 +320,7 @@ pub(super) fn compose_resume_settings_request(
         fixed_start_tokens: read_codex_kept_context(&params.runtime_metadata).fixed_start_tokens,
         effort: params.effort.as_ref(),
         execution_posture: params.execution_posture.as_ref(),
+        agent_settings: params.agent_settings.as_ref(),
         subagent_policy: params.subagent_policy.as_ref(),
         tool_servers: params.tool_servers.as_deref(),
         provider_account_id: &params.provider_account_id,
@@ -327,23 +350,5 @@ fn config_error(
         field: field.to_owned(),
         detail: format!("{what} could not be composed"),
         cause: Some(Box::new(error)),
-    }
-}
-
-// Reports each field of a helper definition its role file cannot carry, so the helper is known
-// to run without it.
-fn report_withheld_definition_fields(
-    definitions: &[SubagentDefinition],
-    provider_account_id: &ProviderAccountId,
-) {
-    for definition in definitions {
-        for field in read_codex_role_file_withheld_fields(definition) {
-            CodexTransportDiagnostic::SubagentDefinitionFieldWithheld {
-                provider_account_id: Some(provider_account_id.clone()),
-                definition_name: definition.name.clone(),
-                field,
-            }
-            .report();
-        }
     }
 }

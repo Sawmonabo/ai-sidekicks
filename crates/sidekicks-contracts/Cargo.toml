@@ -19,6 +19,7 @@ ignored = [
 base16ct.workspace = true
 base64.workspace = true
 bytes.workspace = true
+dugong = { workspace = true, optional = true }
 ed25519-dalek.workspace = true
 garde.workspace = true
 icu_casemap.workspace = true
@@ -56,8 +57,9 @@ uuid = { workspace = true, features = ["js"] }
 [features]
 # What other crates' tests build: environment rows, instants spelled out and a WSL place.
 test-support = []
-# The workflow checks' WebAssembly exports, which the builder runs in the page.
-workflow-check-wasm = ["dep:wasm-bindgen"]
+workflow-check-wasm = ["dep:wasm-bindgen", "workflow-layout"]
+# Both the daemon and the renderer lay out a graph the author left unplaced.
+workflow-layout = ["dep:dugong"]
 
 [lints]
 workspace = true

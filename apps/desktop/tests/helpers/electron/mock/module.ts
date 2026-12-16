@@ -410,6 +410,12 @@ class ElectronMockImpl implements ElectronMock {
       },
       // A US region with no 24-Hour Time switch set either way, as on a Mac left at its region's
       // clock, whose locale settings never change.
+      session: {
+        defaultSession: {
+          setPermissionCheckHandler: vi.fn(),
+          setPermissionRequestHandler: vi.fn(),
+        },
+      },
       systemPreferences: {
         getUserDefault: vi.fn((key: string, type: "string" | "boolean") =>
           type === "string" ? (key === "AppleLocale" ? "en_US" : "") : false,

@@ -13,13 +13,14 @@ import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useReadScope } from "#renderer/hooks/useReadScope.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { readWorkflowPayloadItems } from "#renderer/services/artifacts/workflow-payload-items.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
-import { costWithPayer, type PayerReading } from "#renderer/features/workflows/runs/cost.js";
+import { costWithPayer } from "#renderer/features/workflows/runs/cost.js";
+import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
 import { restartLabel, STEP_STATUS_WORDS } from "#renderer/features/workflows/words.js";
 import {
   retryAvailability,
@@ -42,6 +43,7 @@ import type {
 } from "#renderer/features/workflows/open-session.js";
 import type { ReviewOpener } from "../../components/OpenInReview.js";
 import { StepBlocker } from "./StepBlocker.js";
+import { OpenTabArtifact } from "./OpenTabArtifact.js";
 import { StepError } from "./StepError.js";
 import type { StepPayloadView } from "./StepPayload.js";
 import { StepPayloadTab } from "./StepPayloadTab.js";
@@ -79,6 +81,7 @@ export interface StepPanelProps {
   readonly answers: ReadonlyMap<string, HeldStepAnswer>;
   /** Called with the step and its answer once the daemon has taken it. */
   readonly onAnswered: (step: StepAddress, answer: HeldStepAnswer) => void;
+  readonly onCopyRun: (run: WorkflowRunReadResponse) => void;
   readonly onOpenRun: (workflowRunId: string) => void;
   readonly onOpenReview: ReviewOpener;
   /** Open a session, unless the background service answers it no longer exists. */
@@ -203,7 +206,10 @@ function StepBody(props: StepPanelProps & { readonly step: WorkflowStep }): Reac
           ))}
         </Tabs.List>
         <Tabs.Panel value={tab} className="meridian-workflow-step__tab-body">
-          <ViewToggle view={view} onChange={setView} />
+          <div className="meridian-workflow-step__views">
+            <ViewToggle view={view} onChange={setView} />
+            <OpenTabArtifact key={tab} bridge={bridge} step={step} which={tab} label={label} />
+          </div>
           {tab === "output" && step.advisories !== undefined && step.advisories.length > 0 ? (
             <ul className="meridian-workflow-step__advisories" aria-label="Advisories">
               {step.advisories.map((advisory, index) => (
@@ -314,7 +320,9 @@ function StepActs(props: StepPanelProps & { readonly step: WorkflowStep | undefi
           />
           Keep
         </label>
-        {keep.state.kind === "refused" ? <InlineRefusal {...keep.state.refusal} /> : null}
+        {keep.state.kind === "refused" ? (
+          <WorkflowRefusal action="change Keep" refusal={keep.state.refusal} />
+        ) : null}
       </span>
       <RunControl
         label="Pin this output as builder test data"
@@ -326,6 +334,9 @@ function StepActs(props: StepPanelProps & { readonly step: WorkflowStep | undefi
           }
         }}
       />
+      <ActionButton onClick={() => props.onCopyRun(run)}>
+        Copy this run into the builder
+      </ActionButton>
       {step?.status === "failed" ? (
         <RunControl
           label="Fix in a fresh session"

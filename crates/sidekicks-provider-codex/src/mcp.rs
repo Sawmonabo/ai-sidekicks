@@ -1,5 +1,5 @@
 //! Codex's MCP servers as the driver reads them: the person's own config, as Codex layers it, and
-//! the servers of the plugins in the daemon's plugin home, bounded by the allow list of Codex's
+//! the servers of the plugins in the terminal's Codex folder, bounded by the allow list of Codex's
 //! requirements; when a read asks for one, the machine probe of the servers it names; the sign-in
 //! to one server through Codex's own client; the names a person may give a server; and the table
 //! of servers each start, resume and fork sends, against what that call's own read loads; the
@@ -10,10 +10,7 @@ use std::path::{Path, PathBuf};
 use sidekicks_provider::driver::mcp_server::read::{
     McpServersReadRequest, ProviderMcpServersReading,
 };
-use sidekicks_store::data_folder::plugin_home;
 
-use crate::DESCRIPTOR;
-use crate::mcp::config::plugins::read_plugin_server_entries;
 use crate::mcp::config::{CodexMcpRoot, read_codex_mcp_config};
 use crate::mcp::machine_probe::{
     codex_probe_targets, plan_codex_mcp_probe, probe_codex_mcp_servers,
@@ -55,7 +52,7 @@ pub(crate) async fn read_codex_mcp_servers(
     requirements: CodexRequirementsSources<'_>,
     request: &McpServersReadRequest,
 ) -> Result<ProviderMcpServersReading, CodexError> {
-    let plugin_home = plugin_home(home, &DESCRIPTOR.provider_id());
+    let plugin_home = registry.personal_home();
     let roots: Vec<CodexMcpRoot> = request
         .attached_roots
         .iter()
@@ -71,7 +68,8 @@ pub(crate) async fn read_codex_mcp_servers(
     let (reading, probe_readings) = registry
         .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
             let connection = service.connection()?;
-            let mut reading = read_codex_mcp_config(&connection, home, plugin_home, roots).await?;
+            let (mut reading, plugin_servers) =
+                read_codex_mcp_config(&connection, home, plugin_home, roots).await?;
             if let Some(requirements) = requirements {
                 requirements.apply(&mut reading);
             }
@@ -79,7 +77,6 @@ pub(crate) async fn read_codex_mcp_servers(
             if probe_targets.is_empty() {
                 return Ok((reading, Vec::new()));
             }
-            let plugin_servers = read_plugin_server_entries(plugin_home).await;
             let sites =
                 plan_codex_mcp_probe(&probe_targets, &reading, roots, home, &plugin_servers);
             // A target no place loads and no plugin declares starts nothing.

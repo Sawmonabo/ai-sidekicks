@@ -6,6 +6,7 @@
 import type { ApprovalDecision } from "../../../approval.js";
 import type { WireInstant } from "../../../internal/wire-scalars.js";
 import type { ProviderAccountId } from "../../../provider/account/record.js";
+import type { GitObjectId } from "../../../repo/git-reads.js";
 import type { PermissionLevel } from "../../../session/controls/methods.js";
 import type { SessionId } from "../../../session/id.js";
 import type { DeviceId } from "../../../trust-statement.js";
@@ -22,6 +23,7 @@ import type {
   WorkflowCost,
   WorkflowPayloadRef,
   WorkflowStepKey,
+  WorkflowStepProcessExit,
   WorkflowStepSource,
 } from "./record.js";
 
@@ -29,11 +31,29 @@ import type {
 export const WORKFLOW_STEP_SKIP_REASONS = ["noItems", "disabled", "reused"] as const;
 
 /**
+ * What an output step publishes in the same write that completes it.
+ */
+export type WorkflowStepPublication =
+  | {
+      kind: "notify";
+      /**
+       * The title and optional body as displayed together.
+       */
+      notice: string;
+    }
+  | {
+      kind: "summary";
+      /**
+       * The summary line.
+       */
+      text: string;
+    };
+/**
  * `workflow.phase.suspended`: a step started waiting: its `waitCause` and, for an
  * `account` wait, the spent account the attention read groups it under and the
  * durable resume instant where the wait armed one; absent, only the person resumes
- * it, with the log and run variables its step recorded before it waited. A wait on
- * anything else names neither. A wait on a person's approval, form or reply carries
+ * it, with the log and run variables its step recorded before it waited. A timer
+ * carries only its resume instant. A wait on a person's approval, form or reply carries
  * the deadline its node's `Timeout` arms, the `waitId` its answer names, the `logRef`
  * the step wrote before it waited and what it asks, a form's fields among it; a wait
  * on an account carries none of them but the log, and a chain's question none.
@@ -121,7 +141,7 @@ export type WorkflowPhaseSuspendedPayload =
        */
       providerAccountId?: never;
       /**
-       * Never present: only an account wait resumes itself.
+       * Never present: only account waits and timers resume themselves.
        */
       resumeAt?: never;
       /**
@@ -177,7 +197,7 @@ export type WorkflowPhaseSuspendedPayload =
        */
       providerAccountId?: never;
       /**
-       * Never present: only an account wait resumes itself.
+       * Never present: only account waits and timers resume themselves.
        */
       resumeAt?: never;
       /**
@@ -235,7 +255,7 @@ export type WorkflowPhaseSuspendedPayload =
        */
       providerAccountId?: never;
       /**
-       * Never present: only an account wait resumes itself.
+       * Never present: only account waits and timers resume themselves.
        */
       resumeAt?: never;
       /**
@@ -291,9 +311,65 @@ export type WorkflowPhaseSuspendedPayload =
        */
       providerAccountId?: never;
       /**
-       * Never present: only an account wait resumes itself.
+       * Never present: only account waits and timers resume themselves.
        */
       resumeAt?: never;
+      /**
+       * Never present: only a wait on a person gives up.
+       */
+      waitDeadlineAt?: never;
+      /**
+       * Never present: only a wait on a person carries a wait id.
+       */
+      waitId?: never;
+      /**
+       * Never present: only a wait on a person writes a log before it waits.
+       */
+      logRef?: never;
+      /**
+       * Never present: only an account wait keeps the run variables its step set before it
+       * waited.
+       */
+      runVariablesRef?: never;
+      /**
+       * Never present: only a wait on a person asks.
+       */
+      prompt?: never;
+      /**
+       * Never present: only a form asks for fields.
+       */
+      inputSchema?: never;
+    }
+  | {
+      waitCause: "timer";
+      /**
+       * The session the run lives in.
+       */
+      sessionId: SessionId;
+      /**
+       * The run.
+       */
+      workflowRunId: WorkflowRunId;
+      /**
+       * The node.
+       */
+      nodeId: WorkflowNodeId;
+      /**
+       * Which attempt at the step, counted from 1: each retry is a new attempt.
+       */
+      attempt: number;
+      /**
+       * Which execution of the node, increasing through the run.
+       */
+      executionIndex: number;
+      /**
+       * Never present: only an account wait names an account.
+       */
+      providerAccountId?: never;
+      /**
+       * When the timer fires.
+       */
+      resumeAt: WireInstant;
       /**
        * Never present: only a wait on a person gives up.
        */
@@ -515,6 +591,10 @@ export interface WorkflowStepCompletedPayload {
    */
   runVariablesRef?: WorkflowPayloadRef;
   /**
+   * The evaluated, scrubbed message, when this completion publishes one.
+   */
+  publication?: WorkflowStepPublication;
+  /**
    * The steps this event's write readied, each with what its `pending` row stores; empty
    * where it readied none.
    */
@@ -574,6 +654,14 @@ export interface WorkflowStepFailedPayload {
    * and they typed words on its `why not` line: those words.
    */
   declineReason?: string;
+  /**
+   * When the person declined this action, with or without a reason.
+   */
+  declinedAt?: WireInstant;
+  /**
+   * The exit of a process that failed on its own, with its scrubbed output tail.
+   */
+  processExit?: WorkflowStepProcessExit;
   /**
    * The log.
    */
@@ -886,6 +974,10 @@ export interface WorkflowParallelJoinBranchesCanceledPayload {
    * The session the run lives in.
    */
   sessionId: SessionId;
+  /**
+   * The checkout after the final branch stopped. Absent without a checkout or on a fault.
+   */
+  tree?: GitObjectId;
 }
 /**
  * The step whose data a reused skip carries, and the version that step's run executed, which
@@ -1024,6 +1116,7 @@ export {
   validateWorkflowStepCanceledPayload,
   validateWorkflowStepCompletedPayload,
   validateWorkflowStepFailedPayload,
+  validateWorkflowStepPublication,
   validateWorkflowStepSkipReason,
   validateWorkflowStepSkippedPayload,
   validateWorkflowStepStartedPayload,

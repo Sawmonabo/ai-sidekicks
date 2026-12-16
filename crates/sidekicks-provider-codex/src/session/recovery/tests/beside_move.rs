@@ -9,7 +9,6 @@ use std::time::Duration;
 
 use serde_json::json;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::{CAN_BIND_A_SOCKET_LISTENER, short_socket_folder};
 use sidekicks_provider::driver::ports::SessionRelaunchListener;
@@ -256,6 +255,7 @@ async fn run_a_busy_session(
         match item {
             CodexSessionInbound::Call(CodexSessionCall::ReadSession { reply, .. }) => {
                 let _unheard = reply.send(CodexSessionReading {
+                    hook_target: None,
                     service: Arc::clone(&reading.service),
                     connection: reading.service.connection(),
                     thread_id: BUSY_THREAD.to_owned(),
@@ -283,7 +283,6 @@ async fn run_a_busy_session(
                 let _unheard = reply.send(CodexInPlaceOutcome {
                     result: DriverResumeResult::Resumed {
                         binding_id: resume.binding_id,
-                        session_position: SafeInt::from_usize(0),
                         resume_handle: NonEmptyText::new(BUSY_THREAD.to_owned())
                             .expect("the conversation's id is text"),
                         spawned_version: spawned_build("0.165.0", "/opt/codex/bin/codex"),

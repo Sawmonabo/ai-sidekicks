@@ -43,6 +43,8 @@ pub struct HandlerContext {
     /// The process the system names at the client's end of the connection, pinned at the
     /// connect; `None` where the system could not name it.
     pub caller_process: Option<PinnedProcess>,
+    /// The provider identified by the pinned caller chain for a hook-only connection.
+    pub hook_provider: Option<&'static str>,
     /// Canceled when the client sends `$/cancelRequest` for this call, or when its connection
     /// closes.
     pub cancellation: CancellationToken,

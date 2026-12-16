@@ -126,9 +126,7 @@
         // The app updating itself to a new release.
         "electron-updater",
         // The strokes a person draws to mark up the Preview page.
-        "perfect-freehand",
-        // A Codex voice hold played into the call faster with its pitch kept.
-        "signalsmith-stretch"
+        "perfect-freehand"
       ],
 
       // Whole files kept for a consumer that is not built yet, each with what will consume it.
@@ -136,22 +134,6 @@
         // Scripted diff patches kept as the fixtures' test data, read by no module until Review's
         // diff read of a session's changes lands.
         "fixtures/data/repos-diff-patches.ts",
-        // The provider, model and effort pickers of the agent definition editor and of the
-        // workflow node inspector.
-        "src/renderer/src/components/AxisField/AxisCombobox.tsx",
-        // The daemon's callback tools on an agent definition's tool allowlist.
-        "src/renderer/src/features/agents/definitions/callback-tools/registry.ts",
-        "src/renderer/src/features/agents/definitions/callback-tools/arguments.ts",
-        "src/renderer/src/features/agents/definitions/callback-tools/components/CallbackToolRows.tsx",
-        "src/renderer/src/features/agents/definitions/callback-tools/components/CallbackTools.tsx",
-        // The agent library's chunk, mounted by the Sidekicks screen's registration.
-        "src/renderer/src/features/agents/library/body.ts",
-        // Opening a child in the Sidekicks pane, which fetches that child's own rows once.
-        "src/renderer/src/features/agents/pane/hooks/useChildRunDisclosure.ts",
-        // The definitions a `/workflow run` name autocompletes over.
-        "src/renderer/src/features/composer/command-list/workflow/components/WorkflowStartCandidates.tsx",
-        // The composer's announcement and focus handoff when an approval arrives.
-        "src/renderer/src/features/composer/approval/hooks/useApprovalArrivalAnnouncement.ts",
         // An agent's question card.
         "src/renderer/src/features/composer/question-card/SessionQuestionCard.tsx",
         // The inspector's Artifacts section and its rows.
@@ -174,17 +156,11 @@
         // What the git host reports about a pull request, for the Pull request tab's header,
         // check rows and review list.
         "src/renderer/src/features/repos/mounts/hosting-status.ts",
-        // A saved workflow's row in the Workflows tab's table of definitions.
-        "src/renderer/src/features/workflows/definitions/components/DefinitionListItem.tsx",
-        "src/renderer/src/features/workflows/definitions/rows.ts",
         // The Notifications page's notice when the system denies notifications.
         "src/renderer/src/features/settings/pages/notifications/components/NotificationPermissionNotice.tsx",
         // The operating-system notification permission fold, which moves to main beside the
         // notification poster.
         "src/renderer/src/features/settings/pages/notifications/os/delivery.ts",
-        // A provider section's session import, mounted from its own chunk.
-        "src/renderer/src/features/settings/pages/providers/import/panel/body.ts",
-        "src/renderer/src/features/settings/pages/providers/import/panel/mount.ts",
         // A footnote's definition at the foot of its reply.
         "src/renderer/src/features/transcript/rows/markdown/footnotes/DefinitionBody.tsx"
       ]
@@ -218,6 +194,8 @@
       "entry": ["passkey.mjs"]
     },
     "crates/sidekicks-daemon/js": {
+      // Each top-level engine is discovered by bundle.mjs and embedded in the daemon.
+      "entry": ["src/*.{js,mjs}"],
       // Libraries installed ahead of the engine module that imports each, with what will import it.
       "ignoreDependencies": [
         // A workflow's expressions checked against the reference evaluator, and the
@@ -225,9 +203,7 @@
         "jsonata",
         "re2js",
         // The machine's own check of a passkey's signature on a trust statement.
-        "@simplewebauthn/server",
-        // The file-watch trigger's glob patterns.
-        "picomatch"
+        "@simplewebauthn/server"
       ]
     }
   }

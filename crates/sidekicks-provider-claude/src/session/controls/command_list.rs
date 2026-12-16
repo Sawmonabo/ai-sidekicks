@@ -64,7 +64,7 @@ impl ClaudeSessionControls {
 
     /// Gives every follower of the session the list its live process now declares, each marked
     /// under the tables' lock as holding a live list before it is sent.
-    pub(super) fn send_live_list(&self, session_id: SessionId) {
+    pub(crate) fn send_live_list(&self, session_id: SessionId) {
         // Read only for a session someone follows, since each read checks every entry again.
         if !self.lock().followers.by_session.contains_key(&session_id) {
             return;

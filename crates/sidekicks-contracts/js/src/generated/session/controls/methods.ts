@@ -6,7 +6,10 @@
 import type { SubscribeAcknowledgmentResponse } from "../../jsonrpc/streaming.js";
 import type { McpServerStatus } from "../../mcp/server.js";
 import type { EmptyPayload } from "../../method-descriptor.js";
-import type { ProviderCommandEntry } from "../../provider/driver/commands.js";
+import type {
+  ProviderCommandEntry,
+  ProviderPromptArgument,
+} from "../../provider/driver/commands.js";
 import type { SessionContextCompactResponse } from "../../provider/driver/compaction.js";
 import type { ProviderId } from "../../provider/id.js";
 import type { AgentQueueItemCreateResponse } from "../../run/queue.js";
@@ -28,6 +31,38 @@ export type SessionMode = "build" | "plan";
  * every later session of it starting with the switch, as the session's provider keeps it.
  */
 export type McpServerSwitchScope = "session" | "project";
+/**
+ * Whether the provider handled this line without starting a conversation turn.
+ */
+export type SessionCommandAnswer =
+  | {
+      status: "notAnswered";
+    }
+  | {
+      status: "choose";
+      /**
+       * The choices to show.
+       */
+      choices: SessionCommandChoice[];
+    }
+  | {
+      status: "applyControl";
+      /**
+       * The control’s primary slash word.
+       */
+      word: string;
+      /**
+       * The exact argument supplied by the person.
+       */
+      value: string;
+    }
+  | {
+      status: "answered";
+      /**
+       * The driver's answer for display beside the draft, absent if there is nothing to show.
+       */
+      line?: string;
+    };
 /**
  * The daemon-minted id of one side question, echoed on its answer.
  */
@@ -302,9 +337,49 @@ export interface McpResourceListResponse {
   complete: boolean;
 }
 /**
+ * Reads a published prompt on the session's existing server connection.
+ */
+export interface SessionMcpPromptReadRequest {
+  /**
+   * The session the composer is in.
+   */
+  sessionId: SessionId;
+  /**
+   * The server that published the prompt.
+   */
+  serverName: string;
+  /**
+   * Its prompt's name.
+   */
+  name: string;
+  /**
+   * Named arguments as declared by the server.
+   */
+  arguments: {
+    [k: string]: string | undefined;
+  };
+}
+/**
+ * The returned text for the person to edit before sending.
+ */
+export interface SessionMcpPromptReadResponse {
+  /**
+   * The prompt's text blocks, in order.
+   */
+  text: string;
+}
+/**
  * One prompt a working tool server publishes, listed under the server's name.
  */
 export interface SessionServerPrompt {
+  /**
+   * What to insert directly, absent when the app reads the server's prompt text.
+   */
+  callForm?: string;
+  /**
+   * The named inputs to a prompt read.
+   */
+  arguments: ProviderPromptArgument[];
   /**
    * The server.
    */
@@ -341,6 +416,36 @@ export interface SessionProviderCommandList {
    * The working servers' prompts.
    */
   serverPrompts: SessionServerPrompt[];
+}
+/**
+ * A typed command the session's provider can apply without a turn.
+ */
+export interface SessionProviderCommandRequest {
+  /**
+   * The session to change.
+   */
+  sessionId: SessionId;
+  /**
+   * The whole command, including the slash.
+   */
+  text: string;
+}
+/**
+ * A value offered for a provider command, in the order supplied by the provider.
+ */
+export interface SessionCommandChoice {
+  /**
+   * What to display.
+   */
+  label: string;
+  /**
+   * The complete command to submit on selection.
+   */
+  command: string;
+  /**
+   * Whether this is the session’s current choice.
+   */
+  selected: boolean;
 }
 /**
  * Asks a side question in a throwaway copy of the conversation.
@@ -564,10 +669,20 @@ export interface SessionControlMethodDescriptors {
     readonly procedureType: "mutation";
     readonly mutating: true;
   };
+  readonly "session.mcpPrompt.read": {
+    readonly method: "session.mcpPrompt.read";
+    readonly procedureType: "query";
+    readonly mutating: false;
+  };
   readonly "mcp.resource.list": {
     readonly method: "mcp.resource.list";
     readonly procedureType: "query";
     readonly mutating: false;
+  };
+  readonly "session.providerCommand.answer": {
+    readonly method: "session.providerCommand.answer";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
   };
   readonly "session.providerCommand.subscribe": {
     readonly method: "session.providerCommand.subscribe";
@@ -638,9 +753,17 @@ export interface SessionControlMethodTypes {
     readonly params: SessionMcpServerEnabledUpdateRequest;
     readonly result: SessionMcpServerEnabledUpdateResponse;
   };
+  readonly "session.mcpPrompt.read": {
+    readonly params: SessionMcpPromptReadRequest;
+    readonly result: SessionMcpPromptReadResponse;
+  };
   readonly "mcp.resource.list": {
     readonly params: McpResourceListRequest;
     readonly result: McpResourceListResponse;
+  };
+  readonly "session.providerCommand.answer": {
+    readonly params: SessionProviderCommandRequest;
+    readonly result: SessionCommandAnswer;
   };
   readonly "session.providerCommand.subscribe": {
     readonly params: SessionAddressedRequest;
@@ -708,10 +831,20 @@ export const SESSION_CONTROL_METHOD_DESCRIPTORS: SessionControlMethodDescriptors
       procedureType: "mutation",
       mutating: true,
     }),
+    "session.mcpPrompt.read": /* @__PURE__ */ Object.freeze({
+      method: "session.mcpPrompt.read",
+      procedureType: "query",
+      mutating: false,
+    }),
     "mcp.resource.list": /* @__PURE__ */ Object.freeze({
       method: "mcp.resource.list",
       procedureType: "query",
       mutating: false,
+    }),
+    "session.providerCommand.answer": /* @__PURE__ */ Object.freeze({
+      method: "session.providerCommand.answer",
+      procedureType: "mutation",
+      mutating: true,
     }),
     "session.providerCommand.subscribe": /* @__PURE__ */ Object.freeze({
       method: "session.providerCommand.subscribe",

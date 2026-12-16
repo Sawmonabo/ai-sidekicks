@@ -24,6 +24,7 @@ import {
 } from "#renderer/registries/keybindings/overrides/effective-bindings.js";
 import { KeybindingTable } from "#renderer/registries/keybindings/table.js";
 import {
+  focusChildBackground,
   moveToBackground,
   publishCanMoveToBackground,
   readCanMoveToBackground,
@@ -70,6 +71,8 @@ function helper(
 ): ChildRunLink {
   return {
     kind: "providerChild",
+    runVersion: 1,
+    childRunId: "4c4d5e6f-7a8b-4c2d-8e3f-5a6b7c8d9e1f" as RunId,
     runId,
     childHandle: childHandle as ChildHandle,
     ...(parentChildHandle === undefined
@@ -84,6 +87,8 @@ function helper(
 /** A running child's head with the lead as its whole ancestry; the move reads none of it. */
 function headUnderLead(): ChildRunHead {
   return {
+    providerName: "claude" as ChildRunHead["providerName"],
+    canSteer: true,
     agentName: null,
     ask: null,
     modelId: "claude-opus",
@@ -104,6 +109,8 @@ const LEAD_AGENT_ID = "5e6f7a8b-9c0d-4e4f-8a5b-7c8d9e0f1a2b" as AgentId;
 /** A child run of the lead, whose own helpers are its own and never the lead's. */
 const CHILD_RUN: ChildRunLink = {
   kind: "run",
+  runVersion: 1,
+  childHandle: "docs" as ChildHandle,
   childRunId: CHILD_RUN_ID,
   parentRunId: LEAD_RUN_ID,
   agentId: "4d5e6f7a-8b9c-4d3e-9f4a-6b7c8d9e0f1a" as AgentId,
@@ -239,6 +246,16 @@ describe("Ctrl+B — move to background", () => {
     expect(send).toHaveBeenCalledWith({
       sessionId: SESSION_ID,
       target: { kind: "helper", runId: LEAD_RUN_ID, childHandle: "toolu_explore" },
+    });
+
+    send.mockClear();
+    const link = helper(LEAD_RUN_ID, "child", "running", false, "parent");
+    stopListening.push(focusChildBackground(link, true, send));
+    expect(pressInLine(COMMANDS_ONLY, send).defaultPrevented).toBe(true);
+    expect(send).toHaveBeenCalledExactlyOnceWith({
+      kind: "helper",
+      runId: LEAD_RUN_ID,
+      childHandle: "child",
     });
   });
 

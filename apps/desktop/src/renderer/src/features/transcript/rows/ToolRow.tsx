@@ -6,13 +6,19 @@
 
 import "./ToolRow.css";
 
-import { useId } from "react";
+import { useContext, useId } from "react";
+import { RunningCommandRow } from "#renderer/components/RunningCommandRow/RunningCommandRow.js";
+import type { LiveCommand } from "#renderer/lib/running-command.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import { opensCommand, RunningCommandsContext } from "#renderer/store/session/commands.js";
 
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import {
   TranscriptRowLayout,
+  type TranscriptRowLayoutProps,
   hueStepOf,
 } from "../components/TranscriptRowLayout/TranscriptRowLayout.js";
 import { describeRowKind, isFoldableCall } from "./kind.js";
@@ -46,6 +52,19 @@ export function ToolRow(props: ToolRowProps): React.JSX.Element {
   const onDensityToggle = props.onDensityToggle;
   // The chevron carries no words of its own: it is named by the tool's name beside it.
   const nameId = useId();
+  const running = useContext(RunningCommandsContext)?.rows.find(
+    ({ command }) => props.row.commandEnd === undefined && opensCommand(props.row, command),
+  );
+  if (running !== undefined) {
+    return (
+      <RunningTool
+        command={running}
+        agentHueStep={hueStepOf(props.agentHue)}
+        occurredAtIso={props.row.timestamp}
+        authorLabel={props.row.actor ?? kind.label}
+      />
+    );
+  }
 
   return (
     <TranscriptRowLayout
@@ -66,7 +85,7 @@ export function ToolRow(props: ToolRowProps): React.JSX.Element {
               {ABSENT_TOOL_NAME_LABEL}
             </span>
           ) : (
-            <span id={nameId} className="meridian-tool-card__name">
+            <span id={nameId} className="meridian-tool-card__name" title={toolName}>
               {toolName}
             </span>
           )}
@@ -118,6 +137,22 @@ export function ToolRow(props: ToolRowProps): React.JSX.Element {
           holdRowInPlace={props.holdRowInPlace}
         />
       ) : null}
+    </TranscriptRowLayout>
+  );
+}
+
+// Only a tool that is still running needs a clock for its elapsed time.
+function RunningTool(
+  props: Pick<TranscriptRowLayoutProps, "agentHueStep" | "occurredAtIso" | "authorLabel"> & {
+    readonly command: LiveCommand;
+  },
+): React.JSX.Element {
+  const { command, ...layout } = props;
+  const clock = useClock();
+  const locale = useClockLocale();
+  return (
+    <TranscriptRowLayout {...layout}>
+      <RunningCommandRow row={command} clock={clock} locale={locale} />
     </TranscriptRowLayout>
   );
 }

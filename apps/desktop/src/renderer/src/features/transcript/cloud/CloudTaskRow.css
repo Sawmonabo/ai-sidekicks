@@ -1,0 +1,18 @@
+.meridian-cloud-task {
+  display: grid;
+  gap: var(--meridian-space-1);
+  font-size: var(--meridian-text-sm);
+  color: var(--meridian-text-muted);
+  overflow-wrap: anywhere;
+}
+
+.meridian-cloud-task__line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--meridian-space-2);
+}
+
+.meridian-cloud-task__line:empty {
+  display: none;
+}

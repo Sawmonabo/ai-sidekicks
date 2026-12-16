@@ -17,20 +17,18 @@ use sidekicks_provider::driver::mcp_server::write::{
     McpServerWriteRefusal, McpWriteFailureWords,
 };
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
-use sidekicks_store::data_folder::plugin_home;
 use tokio::time::Instant;
 
 use super::edit::{ClaudeEditTarget, edit_claude_mcp_entry, refused_by_daemon};
 use super::observe::observe_claude_mcp_server;
 use super::project_key::resolve_claude_config_project_key;
 use super::{ClaudePersonConfigFiles, SERVERS_FILE, is_refused};
-use crate::DESCRIPTOR;
 use crate::lifecycle::ClaudeDriver;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::settings_file::ClaudeSettingsReadError;
 use crate::spawn::launch::installed_build::resolve_claude_build;
 use crate::spawn::one_shot_command::{
-    CLAUDE_MCP_WRITE_TIMEOUT, ClaudeOneShotError, run_claude_one_shot,
+    CLAUDE_MCP_WRITE_TIMEOUT, ClaudeCommandInput, ClaudeOneShotError, run_claude_one_shot,
 };
 
 /// Claude Code's command group for its MCP servers.
@@ -81,18 +79,18 @@ struct ClaudeMcpCommand<'write> {
 }
 
 impl ClaudeDriver {
-    /// The person's own Claude Code config files and the daemon's plugin home for Claude Code,
+    /// The person's own Claude Code config files and the person's config folder for Claude Code,
     /// where every binding's entry is read.
     pub(crate) async fn resolve_mcp_entry_places(&self) -> (ClaudePersonConfigFiles, PathBuf) {
         let sources = &self.sources;
         let person =
             ClaudePersonConfigFiles::resolve(&sources.base_environment, &sources.home_folder).await;
-        let plugin_home = plugin_home(&sources.home_folder, &DESCRIPTOR.provider_id());
+        let plugin_home = sources.plugin_folder();
         (person, plugin_home)
     }
 
     /// What Claude Code's config holds for `binding`, read from the person's own files and the
-    /// plugins in the daemon's plugin home. Refuses `mcp.server.configUnreadable` where the system
+    /// plugins in the person's config folder. Refuses `mcp.server.configUnreadable` where the system
     /// refused access to the file that holds its entry; fails as the config read fails otherwise.
     pub(crate) async fn observe_mcp_server(
         &self,
@@ -272,7 +270,7 @@ impl ClaudeMcpCommand<'_> {
                 None,
                 self.working_folder,
                 None,
-                true,
+                ClaudeCommandInput::KeepErrors,
             ),
         )
         .await;

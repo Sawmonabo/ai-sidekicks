@@ -497,6 +497,7 @@ mod tests {
                 conversation: ToolServerConversation::of_session(session_id),
                 provider: first_provider(),
                 dispatcher: Arc::clone(fixture.spawns[0].0.dispatcher()),
+                bridge: sidekicks_provider::driver::native_helpers::BridgeListing::default(),
                 hook_tools: None,
             })
             .expect("the system's random source reads");
@@ -553,6 +554,7 @@ mod tests {
             conversation: ToolServerConversation::of_session(session_id),
             provider: first_provider(),
             dispatcher: Arc::clone(fixture.spawns[0].0.dispatcher()),
+            bridge: sidekicks_provider::driver::native_helpers::BridgeListing::default(),
             hook_tools: None,
         };
         let first = servers

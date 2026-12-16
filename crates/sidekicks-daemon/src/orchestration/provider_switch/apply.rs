@@ -13,6 +13,7 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_provider::driver::binding_switch::{check_binding_switch, moved_options};
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -116,8 +117,9 @@ impl ProviderSwitches {
             let window = to
                 .larger_window
                 .or(checked.context_window)
-                .map_or(0, |window| window.get());
+                .map_or(0, SafeInt::get);
             let target = RunTarget {
+                is_fresh: false,
                 lead: SessionLead {
                     agent_id,
                     binding: to,
@@ -153,6 +155,7 @@ impl ProviderSwitches {
         }
         Ok(SwitchSettlement::Settled {
             target: Some(Box::new(RunTarget {
+                is_fresh: false,
                 lead: SessionLead {
                     agent_id,
                     binding: to,

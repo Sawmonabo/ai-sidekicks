@@ -117,7 +117,7 @@ async fn read_lead(
         model_id = Some(binding.model_id.clone());
         larger_window = binding.larger_window;
     }
-    let reading = driver
+    let mut lead = driver
         .read_lead(LeadReadParams {
             provider_account_id,
             working_folder,
@@ -126,10 +126,13 @@ async fn read_lead(
             auto_compact_percent: knobs.auto_compact_percent,
         })
         .await?;
-    if let Some(top) = reading.top_stop_percent {
-        readings.record_provider_stops(request.provider, reading.bottom_stop_percent, top);
+    if let Some(bound) = &lead.compaction {
+        readings.record_provider_stops(
+            request.provider,
+            bound.bottom_stop_percent,
+            bound.top_stop_percent,
+        );
     }
-    let mut lead = reading.lead;
     if let Some((binding, record)) = current {
         lead.permission_level = record.permission_level;
         lead.session_mode = record.session_mode;
@@ -141,7 +144,7 @@ async fn read_lead(
                 .effort
                 .or(binding.effort)
                 .or(lead.effort);
-            lead.bound_percent = readings.bound_percent(&record.id).or(lead.bound_percent);
+            lead.compaction = readings.compaction(&record.id).or(lead.compaction);
         }
     }
     Ok(lead)

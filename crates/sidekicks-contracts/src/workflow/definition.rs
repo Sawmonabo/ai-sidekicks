@@ -11,6 +11,8 @@ pub mod events;
 pub mod expression_template;
 pub mod handle;
 pub mod item;
+#[cfg(feature = "workflow-layout")]
+pub mod layout;
 pub mod methods;
 pub mod params;
 pub mod refusals;

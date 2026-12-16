@@ -42,7 +42,7 @@ import { type RunWindowInputs } from "../feed/run-group-fold.js";
 import { FindMatchList, type FindResult } from "../find/matcher.js";
 import { ChangingRowIndex } from "./changing-rows.js";
 import { TranscriptWindowDerivation, type TranscriptWindowModel } from "./transcript-window.js";
-import { fixtureProviderNameOf } from "../system-messages/provider-names.test-support.js";
+import { fixtureMessageContext } from "../system-messages/kinds.test-support.js";
 
 /**
  * The run the script streams long past its window, rewinds, and folds. It is a child run, so each
@@ -103,7 +103,7 @@ class HeldWindows {
     foldedRunIds: ReadonlySet<string>,
     waitingOnPerson: WaitingOnPersonRecords,
   ): Windows {
-    const unfurled = this.#derivation.derive(transcript, runEntities, fixtureProviderNameOf);
+    const unfurled = this.#derivation.derive(transcript, runEntities, fixtureMessageContext);
     // A person folds every group of a run, as `Fold every run` does, so a run's new stretch is
     // folded too.
     const foldedRunGroupKeys = [...unfurled.runGroupByHeaderKey.values()]
@@ -422,7 +422,7 @@ function expectStretchesAsInWholeLog(
   const whole = new TranscriptWindowDerivation().derive(
     wholeLog.toSorted((left, right) => left.sequence - right.sequence),
     runEntities,
-    fixtureProviderNameOf,
+    fixtureMessageContext,
   );
   const stretchOf = (model: TranscriptWindowModel, rowId: string) => {
     const runGroupKey = model.runGroupKeyByRowId.get(rowId);

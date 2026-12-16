@@ -1,6 +1,6 @@
 //! `workflow.phase.suspended`, the payload of a step's wait: its cause, and with each cause what
 //! the wait keeps, the deadline, the wait id and what a person's wait asks, the account and the
-//! resume an account's wait arms, or nothing for a chain's question.
+//! resume an account's wait arms, a timer's resume instant or nothing for a chain's question.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -24,8 +24,8 @@ macro_rules! phase_suspended_payload {
             /// `workflow.phase.suspended`: a step started waiting: its `waitCause` and, for an
             /// `account` wait, the spent account the attention read groups it under and the
             /// durable resume instant where the wait armed one; absent, only the person resumes
-            /// it, with the log and run variables its step recorded before it waited. A wait on
-            /// anything else names neither. A wait on a person's approval, form or reply carries
+            /// it, with the log and run variables its step recorded before it waited. A timer
+            /// carries only its resume instant. A wait on a person's approval, form or reply carries
             /// the deadline its node's `Timeout` arms, the `waitId` its answer names, the `logRef`
             /// the step wrote before it waited and what it asks, a form's fields among it; a wait
             /// on an account carries none of them but the log, and a chain's question none.
@@ -120,7 +120,7 @@ phase_suspended_payload! {
         )]
         #[schemars(with = "Never")]
         provider_account_id: Option<Never>,
-        /// Never present: only an account wait resumes itself.
+        /// Never present: only account waits and timers resume themselves.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -172,7 +172,7 @@ phase_suspended_payload! {
         )]
         #[schemars(with = "Never")]
         provider_account_id: Option<Never>,
-        /// Never present: only an account wait resumes itself.
+        /// Never present: only account waits and timers resume themselves.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -218,7 +218,7 @@ phase_suspended_payload! {
         )]
         #[schemars(with = "Never")]
         provider_account_id: Option<Never>,
-        /// Never present: only an account wait resumes itself.
+        /// Never present: only account waits and timers resume themselves.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -270,7 +270,7 @@ phase_suspended_payload! {
         )]
         #[schemars(with = "Never")]
         provider_account_id: Option<Never>,
-        /// Never present: only an account wait resumes itself.
+        /// Never present: only account waits and timers resume themselves.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -278,6 +278,70 @@ phase_suspended_payload! {
         )]
         #[schemars(with = "Never")]
         resume_at: Option<Never>,
+        /// Never present: only a wait on a person gives up.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        wait_deadline_at: Option<Never>,
+        /// Never present: only a wait on a person carries a wait id.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        wait_id: Option<Never>,
+        /// Never present: only a wait on a person writes a log before it waits.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        log_ref: Option<Never>,
+        /// Never present: only an account wait keeps the run variables its step set before it
+        /// waited.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        run_variables_ref: Option<Never>,
+        /// Never present: only a wait on a person asks.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        prompt: Option<Never>,
+        /// Never present: only a form asks for fields.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        input_schema: Option<Never>,
+    }
+
+    /// A timer resumes itself at the specified instant.
+    Timer {
+        /// Never present: only an account wait names an account.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        provider_account_id: Option<Never>,
+        /// When the timer fires.
+        #[garde(dive)]
+        resume_at: WireInstant,
         /// Never present: only a wait on a person gives up.
         #[serde(
             default,

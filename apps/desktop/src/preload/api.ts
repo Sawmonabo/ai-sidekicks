@@ -16,6 +16,7 @@ import {
   type OpenDialogPurpose,
   type OpenDialogResults,
   type PreloadApi,
+  type SaveDialogResult,
 } from "#shared/preload-api.js";
 import { createAppBridge } from "./app.js";
 import { createDaemonPreload, DaemonSubscriptions, type PagePortTarget } from "./daemon.js";
@@ -42,6 +43,8 @@ export function createPreloadApi(argv: readonly string[]): PreloadApi {
           BRIDGE_CHANNELS.showOpenDialog,
           options,
         )) as OpenDialogResults[Purpose],
+      showSaveDialog: async (options): Promise<SaveDialogResult> =>
+        (await ipcRenderer.invoke(BRIDGE_CHANNELS.showSaveDialog, options)) as SaveDialogResult,
       // Only the preload can read a dropped file's path; main checks it and mints the token.
       getDroppedFileRef: async (file): Promise<FilePathRef> =>
         (await ipcRenderer.invoke(

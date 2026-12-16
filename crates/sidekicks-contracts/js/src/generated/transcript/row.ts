@@ -185,6 +185,10 @@ export type TranscriptReadRow =
        */
       superseded?: SupersededMarker;
       /**
+       * Present on rows the provider no longer has in its context.
+       */
+      unseen?: UnseenMarker;
+      /**
        * The rollback, which names the row's run, session and position.
        */
       payload: AgentRunRolledBackEvent;
@@ -255,6 +259,10 @@ export type TranscriptReadRow =
        * Present exactly when the row's turn is superseded.
        */
       superseded?: SupersededMarker;
+      /**
+       * Present on rows the provider no longer has in its context.
+       */
+      unseen?: UnseenMarker;
       /**
        * The event's payload, an open record whose echoed attribution agrees with the row's.
        */
@@ -340,6 +348,15 @@ export interface SupersededMarker {
   targetPosition: SourcePosition;
 }
 /**
+ * A range the provider's conversation lacks, ending before the event that recorded the range.
+ */
+export interface UnseenMarker {
+  /**
+   * First event of this run outside the agent's context.
+   */
+  fromSequence: number;
+}
+/**
  * One file whose patch a tool call's row left out, and the patch's size in bytes;
  * `transcript.patch.list` fetches every left-out patch of the call in one read.
  */
@@ -380,6 +397,10 @@ export interface TranscriptRunStamp {
    * Present when the turn was rolled back.
    */
   superseded?: SupersededMarker;
+  /**
+   * Present on rows the provider no longer has in its context.
+   */
+  unseen?: UnseenMarker;
 }
 
 export {
@@ -389,4 +410,5 @@ export {
   validateTranscriptReadRow,
   validateTranscriptRowContent,
   validateTranscriptRunStamp,
+  validateUnseenMarker,
 } from "../checks/transcript/row.js";

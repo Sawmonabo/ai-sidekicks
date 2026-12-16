@@ -11,6 +11,13 @@
   border-top: 1px solid var(--meridian-edge);
 }
 
+.meridian-composer__discard {
+  display: flex;
+  gap: var(--meridian-space-2);
+  align-items: center;
+  font-size: var(--meridian-text-sm);
+}
+
 /* The only place a person types, so it gets the room and the raised ground. */
 .meridian-composer__send {
   display: flex;
@@ -91,4 +98,15 @@
   --meridian-refusal-inline-message-text-overflow: ellipsis;
   --meridian-refusal-inline-message-white-space: nowrap;
   min-inline-size: 0;
+}
+
+.meridian-composer__hearing {
+  color: var(--meridian-text-faint);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.meridian-composer__line-row > .meridian-composer__hearing {
+  flex-basis: 100%;
+  margin-inline: var(--meridian-space-2);
+  font-size: var(--meridian-text-sm);
 }

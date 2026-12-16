@@ -130,6 +130,15 @@ pub struct ProjectAttachment {
     pub mount: RepoMountAttachResponse,
 }
 
+/// The project a folder would find or the exact resolved folder a person needs to trust.
+#[derive(Clone, Debug)]
+pub enum AttachmentPreview {
+    /// This folder is already attached.
+    Existing(ProjectAttachment),
+    /// Attaching this folder creates a project.
+    New(ResolvedFolder),
+}
+
 /// One forgotten project's session that could not be archived.
 #[derive(Debug, thiserror::Error)]
 #[error("session {session_id} of a forgotten project could not be archived")]
@@ -233,6 +242,22 @@ impl ProjectService {
             worktrees_folder,
             list_feed,
             record_lock: KeyedLock::new(),
+        }
+    }
+
+    /// Resolve a folder as attach would, leaving every project unchanged. Fails on the same
+    /// unreadable folders, broken repositories and managed chat folders as attach.
+    pub async fn preview_attachment(
+        &self,
+        request: &RepoMountAttachRequest,
+    ) -> Result<AttachmentPreview, ProjectServiceError> {
+        let resolved = self.mounts.resolve_folder(request).await?;
+        match self.mounts.attach_target_of(&resolved).await {
+            Ok(_) => Ok(AttachmentPreview::New(resolved)),
+            Err(error) => self
+                .found_or_fail(error)
+                .await
+                .map(AttachmentPreview::Existing),
         }
     }
 

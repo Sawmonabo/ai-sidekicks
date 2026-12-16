@@ -224,6 +224,32 @@ pub(crate) fn split_figure(figure: UsdMicros, weights: &[u64]) -> Vec<UsdMicros>
     shares
 }
 
+/// The cost of one completed voice call. A duration rate on the exact model wins over the
+/// bundled rate. A model with only token rates has no duration figure.
+pub fn quote_call(
+    per_second: Option<ExactDecimal>,
+    micros_per_minute: Option<u64>,
+    elapsed_ms: u64,
+) -> Result<Option<UsdMicros>, QuoteRefusal> {
+    if let Some(rate) = per_second {
+        let mut amount = ScaledAmount::from(rate).times_count(elapsed_ms)?;
+        amount.scale += 3;
+        return amount.to_usd_micros().map(Some);
+    }
+    let Some(rate) = micros_per_minute else {
+        return Ok(None);
+    };
+    let cost = u128::from(rate) * u128::from(elapsed_ms);
+    let quotient = cost / 60_000;
+    let remainder = cost % 60_000;
+    let round_up = remainder > 30_000 || remainder == 30_000 && !quotient.is_multiple_of(2);
+    u64::try_from(quotient + u128::from(round_up))
+        .ok()
+        .and_then(SafeInt::new)
+        .map(|value| Some(UsdMicros(value)))
+        .ok_or(QuoteRefusal::Overflow)
+}
+
 impl ScaledAmount {
     const ZERO: Self = Self {
         significand: 0,

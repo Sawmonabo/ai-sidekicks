@@ -59,7 +59,7 @@ export function useLeadRunControls(
 }
 
 /** The four control calls over the daemon; a refused call rejects with the daemon's refusal. */
-function runControlCallsOver(bridge: PlatformBridge): RunControlCalls {
+export function runControlCallsOver(bridge: PlatformBridge): RunControlCalls {
   return {
     pause: async (request) =>
       unwrapDaemonReply(await callDaemon(bridge, "agent.run.pause", request)),

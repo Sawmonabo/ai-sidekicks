@@ -54,9 +54,11 @@ impl ClaudeRestingListingReads {
                 let run_folder =
                     require_run_folder(&sources.ports.spawn_contexts, session_id).await?;
                 let environment = sources.account_environment(&account).await?;
+                let pack = crate::session_pack::load_pack(&sources.ports.session_packs, session_id)
+                    .await?;
                 Ok::<_, DriverError>(
                     starts
-                        .read_session_listing(environment, run_folder, account, helpers)
+                        .read_session_listing(environment, run_folder, account, helpers, pack)
                         .await?,
                 )
             }

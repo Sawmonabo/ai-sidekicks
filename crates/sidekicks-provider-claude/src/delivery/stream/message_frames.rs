@@ -37,6 +37,15 @@ impl ClaudeDeliveryStream {
         frame: &mut ClaudeMessageFrame,
         usage: Option<&ClaudeMessageUsageObservation>,
     ) {
+        if usage.is_some()
+            && let Some(cap) = session.turn_cap
+        {
+            self.dependencies.engine.count_agent_round(
+                lead.run_id,
+                cap,
+                frame.provider_message_id(),
+            );
+        }
         self.dependencies
             .dialogs
             .observe_assistant_error(lead.run_id, frame.error())
@@ -60,7 +69,7 @@ impl ClaudeDeliveryStream {
                 session.session_id,
                 lead,
                 &mut readings.open_tool_calls,
-                &session.tool_call_arguments,
+                Some(&session.tool_call_arguments),
                 Timestamp::now(),
             );
             // A goal line draws the goal row alone, never a message in the agent's own words.
@@ -136,8 +145,7 @@ impl ClaudeDeliveryStream {
                 frame,
                 session.session_id,
                 &mut readings.open_tool_calls,
-                &readings.tool_server_tasks,
-                &session.file_tool_writes,
+                Some((&readings.tool_server_tasks, &session.file_tool_writes)),
                 Timestamp::now(),
                 is_tracing,
             );

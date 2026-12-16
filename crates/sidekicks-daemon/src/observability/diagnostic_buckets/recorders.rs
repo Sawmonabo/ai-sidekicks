@@ -73,10 +73,6 @@ pub(crate) fn provider_messages_folder(data_folder: &Path) -> PathBuf {
 }
 
 /// The workflow engine's event record, written whatever the switches say.
-#[expect(
-    dead_code,
-    reason = "the workflow engine's event log is given the bucket it appends each record to"
-)]
 pub(crate) fn workflow_engine_events_bucket(data_folder: &Path) -> DailyFileBucket {
     DailyFileBucket::new(workflow_engine_events_folder(data_folder))
 }

@@ -13,6 +13,7 @@ import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { PaneFrame } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
+import { CloudAttemptReview } from "./CloudAttemptReview.js";
 import { DiffChangeSet } from "./DiffChangeSet.js";
 import { RUN_DIFF_LOADING_TITLE, WorkflowRunReview } from "./WorkflowRunReview.js";
 import { type DiffModel } from "../model.js";
@@ -28,7 +29,7 @@ type DiffPaneContext = PaneContextOf<"diff">;
  * `routing/panes/address.ts` fails to compile in the table below until its copy exists. A
  * workflow run is drawn by its own body and never reaches this copy.
  */
-type DiffCheckoutKind = Exclude<DiffPaneContext["entity"]["kind"], "workflow-run">;
+type DiffCheckoutKind = Exclude<DiffPaneContext["entity"]["kind"], "workflow-run" | "cloud-task">;
 
 /** What the pane says when no diff has been asked for, per subject kind; never blank. */
 const EMPTY_STATE_COPY: Readonly<
@@ -69,16 +70,20 @@ export function DiffPane(props: DiffPaneProps): React.JSX.Element {
     <PaneFrame
       kind="diff"
       sessionId={sessionId}
-      // The trail renders the id wire-verbatim and never shortened: ids that differ only in
-      // their tail read identically once abbreviated.
-      entity={entity}
+      entity={entity.kind === "cloud-task" ? undefined : entity}
     >
-      {entity.kind === "workflow-run" ? (
-        sessionId === undefined ? (
+      {entity.kind === "cloud-task" || entity.kind === "workflow-run" ? (
+        context.sessionStore === undefined ? (
           // The session's store is still opening; the read names the session it asks about.
           <div className="meridian-diff-pane__empty-state">
             <LoadingNotice clock={clock} placement="block" title={RUN_DIFF_LOADING_TITLE} />
           </div>
+        ) : entity.kind === "cloud-task" ? (
+          <CloudAttemptReview
+            session={context.sessionStore}
+            bridge={context.bridge}
+            task={entity}
+          />
         ) : (
           <WorkflowRunReview
             bridge={context.bridge}

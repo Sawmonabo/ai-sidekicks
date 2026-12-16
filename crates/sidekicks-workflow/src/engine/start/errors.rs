@@ -29,7 +29,8 @@ pub(crate) enum WorkflowRunStartError {
     /// The start was refused: `workflow.run.startDenied`, `workflow.run.projectOnProjectSession`,
     /// `project.notFound`, `workflow.run.inputRequired`, `workflow.run.repositoryRequired`,
     /// `workflow.run.providerRequired`, `workflow.run.nodeKindUnavailable` or
-    /// `workflow.run.handleUndeclared`; a retry also `workflow.run.notFound`,
+    /// `workflow.run.handleUndeclared` or `workflow.code.packagesNotLocked`; a retry also
+    /// `workflow.run.notFound`,
     /// `workflow.run.stillRunning`, `workflow.step.notFound` or `workflow.invalidTransition`; a
     /// node run also `workflow.node.notFound`.
     #[error(transparent)]
@@ -70,91 +71,44 @@ pub(crate) enum WorkflowRunStartError {
     /// a workspace bind refuses before that workspace is made and so after; or a failure in the
     /// daemon, such as a session that never held a workspace.
     #[error(transparent)]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     Binding(RunSetupGateError),
     /// The run's own folder could not be made.
     #[error("the run's own folder could not be made")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     Folder(#[source] io::Error),
     /// The run a retry retries, its named node's latest step, its trigger's first input or its
     /// nodes' steps did not read.
     #[error("the run the retry retries did not read")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the workflow.run.retry handler")
-    )]
     SourceRun(#[source] rusqlite::Error),
     /// A step output, or the trigger input, that a retry or a node run reuses did not read back or
     /// split by its stored counts.
     #[error("an output the run reuses did not read back")]
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the workflow.run.retry and workflow.node.execute handlers"
-        )
-    )]
     ReusedOutput(#[source] StepPayloadReadError),
     /// A node run's plan did not read.
     #[error(transparent)]
     Plan(#[from] PartialRunPlanError),
     /// An output a node run reuses from another session could not be stored in the run's session.
     #[error("a reused output could not be stored in the run's session")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the workflow.node.execute handler")
-    )]
     ReusedOutputStore(#[source] StepPayloadWriteError),
     /// The trigger step's input does not write as JSON.
     #[error("the trigger step's input does not write as JSON")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     InputJson(#[source] serde_json::Error),
     /// The payload store did not keep the trigger step's input.
     #[error("the trigger step's input could not be stored")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     Payload(#[source] PortError),
     /// A payload of the start could not be reserved under its run, so nothing was stored.
     #[error("a payload of the start could not be reserved under its run")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     PayloadReservation(#[source] WriteError),
     /// The pins the retried run's start stored as a payload did not read back.
     #[error("the pins the retried run started on did not read back")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the workflow.run.retry handler")
-    )]
     SourcePins(#[source] StepPayloadReadError),
     /// The started event broke one of its type's checks.
     #[error("the run's started event could not be drafted")]
     Draft(#[from] SessionEventDraftError),
     /// The event log did not keep the start's write.
     #[error("the run's start was not kept")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     Append(#[source] SessionEventAppendError),
     /// The chain the run joins has no stored first run at `chain_root_run_id`.
     #[error("the chain the run joins has no stored first run {chain_root_run_id}")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     ChainRootMissing {
         /// The first run the start named.
         chain_root_run_id: WorkflowRunId,
@@ -162,10 +116,6 @@ pub(crate) enum WorkflowRunStartError {
     /// The start failed and the run's own folder it made could not be removed; `ended` is how it
     /// failed.
     #[error("the run's own folder at {} was left behind", .folder.display())]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     FolderLeft {
         /// The folder.
         folder: PathBuf,
@@ -178,10 +128,6 @@ pub(crate) enum WorkflowRunStartError {
     /// The start failed and a payload it stored, the trigger step's input or a reused output, could
     /// not be deleted; `ended` is how it failed.
     #[error("the start's stored payload {artifact_id} was left behind")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     PayloadLeft {
         /// The stored payload.
         artifact_id: ArtifactId,
@@ -194,10 +140,6 @@ pub(crate) enum WorkflowRunStartError {
     /// The start failed and the workspace a named project's binding made for its run could not
     /// be deleted; `ended` is how it failed.
     #[error("the workspace made for run {workflow_run_id} was left behind")]
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     WorkspaceLeft {
         /// The run the workspace was made for, which was not started.
         workflow_run_id: WorkflowRunId,

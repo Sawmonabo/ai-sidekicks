@@ -48,6 +48,17 @@ use crate::run::engine::turns::guards::{open_turns_sql, turn_holds_no_end_sql};
 use crate::run::restart::read_is_run_stopping;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
 
+// A late turn end must leave the question in control of the run until its answer commits.
+static HAS_RECOVERY_QUESTION: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT event.type = @requested FROM session_events AS event
+         WHERE event.session_id = @session_id AND event.run_id = @run_id
+           AND event.type IN (@requested, @resolved) AND {readable}
+         ORDER BY event.sequence DESC LIMIT 1",
+        readable = readable_event_sql("event"),
+    )
+});
+
 /// The cause on the newest readable `agent.run.failed` of the run in `runs` while it reads
 /// `failed`, as a column of a statement binding `@session_id` and `@read_bound`, found on the
 /// index of one session's events by type.
@@ -91,6 +102,8 @@ pub struct RunParentage {
     pub session_id: SessionId,
     /// The run it was started beneath, `None` for a lead run.
     pub parent_run_id: Option<RunId>,
+    /// How its parent started it, absent on a lead run.
+    pub reached_by: Option<ChildRunProvenance>,
     /// Its current state.
     pub state: RunState,
 }
@@ -139,7 +152,7 @@ const SELECT_RUN_BOUND_WORKSPACE_SQL: &str =
     "SELECT workspace_id FROM run_execution_contexts WHERE run_id = ?";
 
 const SELECT_RUN_PARENTAGE_SQL: &str =
-    "SELECT session_id, parent_run_id, state FROM runs WHERE run_id = ?";
+    "SELECT session_id, parent_run_id, state, reached_by FROM runs WHERE run_id = ?";
 
 // The run a provider's helper was dispatched beneath; no row for a run reached any other way.
 static SELECT_HELPER_LEAD_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -313,6 +326,8 @@ static SELECT_SESSION_LIVE_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
     let readable_queued = readable_event_sql("queued");
     let agent = queued_run_agent_sql("queued");
     let readable_lifecycle = readable_event_sql("lifecycle");
+    let readable_turn = readable_event_sql("turn");
+    let started = SessionEventType::AgentTurnStarted.as_str();
     format!(
         "SELECT run_id, parent_run_id, state, run_version,
     (SELECT {agent}
@@ -330,7 +345,14 @@ static SELECT_SESSION_LIVE_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
            WHERE lifecycle.session_id = runs.session_id
              AND lifecycle.type IN ({lifecycle_types})
              AND lifecycle.run_id = +runs.run_id
-             AND {readable_lifecycle})) AS touched_at
+             AND {readable_lifecycle})) AS touched_at,
+    (SELECT turn.occurred_at
+       FROM session_events AS turn
+      WHERE turn.session_id = runs.session_id
+        AND turn.type = '{started}'
+        AND turn.run_id = +runs.run_id
+        AND {readable_turn}
+      ORDER BY turn.sequence DESC LIMIT 1) AS turn_started_at
   FROM runs
   WHERE session_id = @session_id
     AND state NOT IN ({terminal_states})
@@ -386,6 +408,30 @@ impl<'connection> RunStateReader<'connection> {
             .optional()
     }
 
+    /// Whether the last readable recovery event still asks the person for a decision.
+    pub(crate) fn has_recovery_question(
+        &self,
+        session_id: &SessionId,
+        run_id: &RunId,
+        read_bound: i64,
+    ) -> rusqlite::Result<bool> {
+        Ok(self
+            .reader
+            .prepare_cached(&HAS_RECOVERY_QUESTION)?
+            .query_row(
+                named_params! {
+                    "@session_id": session_id.text().as_str(),
+                    "@run_id": run_id.text().as_str(),
+                    "@requested": SessionEventType::AgentRunRecoveryRequested.as_str(),
+                    "@resolved": SessionEventType::AgentRunRecoveryResolved.as_str(),
+                    "@read_bound": read_bound,
+                },
+                |row| row.get::<_, bool>(0),
+            )
+            .optional()?
+            .unwrap_or(false))
+    }
+
     /// The run's session, parent and state, or `None` for a run the daemon has no row for.
     pub fn read_run_parentage(&self, run_id: &RunId) -> rusqlite::Result<Option<RunParentage>> {
         self.reader
@@ -395,6 +441,7 @@ impl<'connection> RunStateReader<'connection> {
                     session_id: text_column(row, 0, |text| SessionId::new(&text))?,
                     parent_run_id: optional_text_column(row, 1, |text| RunId::new(&text))?,
                     state: text_column(row, 2, closed_word)?,
+                    reached_by: optional_text_column(row, 3, closed_word)?,
                 })
             })
             .optional()
@@ -604,6 +651,8 @@ pub(crate) struct SessionLiveRunRow {
     pub(crate) agent_id: Option<AgentId>,
     /// When its newest readable lifecycle event happened.
     pub(crate) touched_at: Option<WireInstant>,
+    /// Start of the last turn visible within the same read bound.
+    pub(crate) turn_started_at: Option<WireInstant>,
 }
 
 /// The live runs of `session_id` in the order they were written, read on `reader` with the log
@@ -629,6 +678,7 @@ pub(crate) fn read_session_live_runs(
                     run_version: safe_int_column(row, 3)?,
                     agent_id: optional_text_column(row, 4, |text| AgentId::new(&text))?,
                     touched_at: optional_text_column(row, 5, WireInstant::try_from)?,
+                    turn_started_at: optional_text_column(row, 6, WireInstant::try_from)?,
                 })
             },
         )?

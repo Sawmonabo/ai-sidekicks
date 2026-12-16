@@ -207,9 +207,25 @@ impl ClaudeDeliveryStream {
             }
         };
         if let Some(run_id) = run_id {
+            let role = signal
+                .and_then(|signal| signal.subagent_type.clone())
+                .or_else(|| resume.and_then(|resume| resume.role.clone()));
+            let turn_cap = role
+                .as_ref()
+                .and_then(|name| session.helper_caps.get(name))
+                .copied();
+            let turn_number = sidekicks_provider::port::run_host::AgentRounds::open_helper(
+                self.dependencies.engine.as_ref(),
+                run_id,
+                turn_cap.filter(|_| refusal.is_none()),
+            )
+            .await;
             routes.bind_child_run(
                 run_id,
                 ClaudeChildRunRoute {
+                    role: role.clone(),
+                    turn_cap,
+                    turn_number,
                     session_id: session.session_id,
                     agent_id: subagent_id.clone(),
                     parent_run_id: carrier.run_id,
@@ -227,6 +243,7 @@ impl ClaudeDeliveryStream {
                 parent_tool_call_id,
                 run_id,
                 carrier.clone(),
+                role,
             );
         }
         let is_refused = refusal.is_some();
@@ -330,15 +347,20 @@ impl ClaudeDeliveryStream {
             return;
         };
         // A refused run ended failed at its setup, whatever Claude Code reports of the helper.
-        let is_interrupted =
-            !route.is_refused && matches!(change.entry, RunStateEntry::Interrupted { .. });
+        let is_interrupted = !route.is_refused
+            && (matches!(change.entry, RunStateEntry::Interrupted { .. })
+                || (matches!(change.entry, RunStateEntry::Completed { .. })
+                    && self.dependencies.engine.has_reached_turn_cap(child_run_id)));
         let delivery = InboundDelivery::RunLifecycle {
             binding: bound(&ClaudeBoundRun {
                 run_id: child_run_id,
                 binding_id: route.binding_id,
             }),
+            turn_end: sidekicks_provider::run::turn_end::ProviderTurnEnd::for_helper(
+                route.turn_number,
+                &change.entry,
+            ),
             change,
-            turn_end: None,
             is_daemon_interrupt_end,
         };
         self.send(session, delivery, Some("system/task_notification"))
@@ -356,6 +378,10 @@ impl ClaudeDeliveryStream {
             None,
         );
         routes.retire_child_run(child_run_id);
+        drop(
+            lock(&self.dependencies.helper_steers)
+                .take(session.session_id, route.agent_id.as_str()),
+        );
     }
 
     // The child run of the helper `agent_id` with its binding, while it is bound and the daemon did

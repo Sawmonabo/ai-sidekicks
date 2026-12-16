@@ -66,3 +66,9 @@ declare module "*.css" {}
 // The one Sass import, `components/Markdown/typesetter/sheet.scss`, KaTeX's sheet built from its
 // source, which Vite compiles to a stylesheet; like a `.css` import it has no exports.
 declare module "*.scss" {}
+
+// An audio worklet needs the bundled script's same-origin address, not a Worker constructor.
+declare module "*?worker&url" {
+  const workletUrl: string;
+  export default workletUrl;
+}

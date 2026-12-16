@@ -10,10 +10,6 @@
 //!   (`repoMount.health.changed`), `healthy` when the log says nothing, so a change while the
 //!   daemon was down still reaches it. A send that fails leaves that session's verdict where it
 //!   was, so the next pass sends it again.
-//! - A verdict also says what holds a moved repository's captures while its carry cannot be made,
-//!   so the hold and its end reach each session on the mount as a health change; a cause or folder
-//!   an opener's ask finds changed is told at once with the health the last pass read (see
-//!   `hold_change`).
 //! - A mount a re-attach or a move made owes its first verdict, naming the mount it replaced, to
 //!   each session on it until every one has it (see `first_verdict`).
 //! - Mounts are probed as many at once as the machine has processors, one pass per mount at a
@@ -43,7 +39,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::repo::folders::RepoMountRootResolutionReason;
 use sidekicks_contracts::repo::mount::{
-    CapturesHeld, RepoMountHealth, RepoMountId, RepoMountState, VcsType, WorkspaceState,
+    RepoMountHealth, RepoMountId, RepoMountState, VcsType, WorkspaceState,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -65,10 +61,9 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 
 use self::first_verdict::REPLACED_REPO_MOUNT_METADATA_PATH;
-use self::verdict::{MountVerdict, read_logged_verdicts};
+use self::verdict::{RootVerdict, read_logged_verdicts};
 use crate::event_emitter::WorkspaceEventEmitter;
 use crate::git::process::GIT_COMMAND_TIMEOUT;
-use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::projector::{
     FilesystemPathProbe, HealthProjectionError, RepoMountHealthRow, RepoMountIdentityObservation,
     compute_repo_mount_health,
@@ -83,7 +78,6 @@ use crate::trust_envelope::{components_equal, is_contained_within};
 
 pub(crate) mod current_verdict;
 pub(crate) mod first_verdict;
-mod hold_change;
 mod initialize;
 pub use initialize::GitInitializationError;
 mod project_folder;
@@ -128,7 +122,8 @@ static SELECT_MOUNT_CHECKOUTS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-static SELECT_SESSIONS_ON_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
+/// Sessions whose own workspace follows the mount, once each, in id order.
+pub(super) static SELECT_SESSIONS_ON_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT DISTINCT session_id
    FROM workspaces
@@ -337,8 +332,8 @@ type ProbeTask = JoinHandle<Result<RepoMountHealth, MountHealthProbeError>>;
 #[derive(Default)]
 struct MountMemory {
     // The verdict each session on the mount last heard, from a send or from its log.
-    heard: HashMap<SessionId, MountVerdict>,
-    // The health the mount's last pass read, which a hold changed between passes is told with.
+    heard: HashMap<SessionId, RootVerdict>,
+    // The health the mount's last pass read.
     health: Option<RepoMountHealth>,
     // Every pass request numbered below this was served by a pass that started after it.
     served_below: u64,
@@ -359,7 +354,6 @@ pub struct RepoMountHealthReprobe {
     writer: Arc<DatabaseWriter>,
     events: Arc<WorkspaceEventEmitter>,
     resolver: RepoRootResolver,
-    packing: Arc<CapturePacking>,
     stop: CancellationToken,
     passes: KeyedLock<RepoMountId>,
     pass_requests: AtomicU64,
@@ -371,15 +365,13 @@ pub struct RepoMountHealthReprobe {
 
 impl RepoMountHealthReprobe {
     /// The re-probe reading rows through `reads` and recording a healthy mount's first commit
-    /// through `writer`, asking `resolver` for each root's repository and `packing` whether a
-    /// moved repository's captures are held, and sending each change through `events`; canceling
-    /// `stop` ends every pass and every send.
+    /// through `writer`, asking `resolver` for each root's repository and sending changes through
+    /// `events`. Canceling `stop` ends every pass and send.
     pub fn new(
         reads: Arc<DatabaseReadPool>,
         writer: Arc<DatabaseWriter>,
         events: Arc<WorkspaceEventEmitter>,
         resolver: RepoRootResolver,
-        packing: Arc<CapturePacking>,
         stop: CancellationToken,
     ) -> Self {
         Self {
@@ -387,7 +379,6 @@ impl RepoMountHealthReprobe {
             writer,
             events,
             resolver,
-            packing,
             stop,
             passes: KeyedLock::new(),
             pass_requests: AtomicU64::new(0),
@@ -525,8 +516,7 @@ impl RepoMountHealthReprobe {
         let Some(health) = self.probe_within_bound(&mount, on_timeout).await? else {
             return self.answer_no_verdict(&mount);
         };
-        let captures_held = self.packing.carries().captures_held(repo_mount_id);
-        let verdict = MountVerdict::of(&health, captures_held.clone());
+        let verdict = RootVerdict::of(&health);
         // Kept before the sessions are read, so the projects list hears of a gone folder even when
         // a session read below fails.
         let earlier = self
@@ -541,6 +531,7 @@ impl RepoMountHealthReprobe {
             .reads
             .read(ReadLength::Short, move |connection| {
                 read_sessions_on_mount(connection, repo_mount_id)
+                    .map_err(MountHealthReadError::from)
             })
             .await
             .map_err(read_failure)?;
@@ -576,8 +567,7 @@ impl RepoMountHealthReprobe {
         let told = Told {
             repo_mount_id,
             health: &health,
-            captures_held: captures_held.as_ref(),
-            verdict: &verdict,
+            verdict,
         };
         let mut sends = Vec::new();
         let mut is_cut_short = false;
@@ -590,8 +580,8 @@ impl RepoMountHealthReprobe {
             let heard = self
                 .lock_mounts()
                 .get(&repo_mount_id)
-                .and_then(|memory| memory.heard.get(&session_id).cloned())
-                .unwrap_or(MountVerdict::ASSUMED);
+                .and_then(|memory| memory.heard.get(&session_id).copied())
+                .unwrap_or(RootVerdict::Healthy);
             // A session owed the first verdict is sent it whatever it holds, naming the replaced
             // mount it heard of when it was on that mount's chain.
             let owed_verdict = owed.get(&session_id).copied();
@@ -607,11 +597,11 @@ impl RepoMountHealthReprobe {
         } else {
             Ok(())
         };
-        let recorded = if verdict.is_root_healthy() && mount.vcs_type == VcsType::None {
+        let recorded = if verdict == RootVerdict::Healthy && mount.vcs_type == VcsType::None {
             self.adopt_git_if_present(&mount)
                 .await
                 .map_err(MountPassFailure::from)
-        } else if verdict.is_root_healthy() {
+        } else if verdict == RootVerdict::Healthy {
             self.record_root_commit(&mount).await
         } else {
             Ok(())
@@ -635,7 +625,6 @@ impl RepoMountHealthReprobe {
                 session_id,
                 repo_mount_id,
                 told.health.clone(),
-                told.captures_held.cloned(),
                 replaced,
                 SessionEventLinkage::default(),
             )
@@ -643,7 +632,7 @@ impl RepoMountHealthReprobe {
         match sent {
             Ok(_receipt) => {
                 if let Some(memory) = self.lock_mounts().get_mut(&repo_mount_id) {
-                    memory.heard.insert(session_id, told.verdict.clone());
+                    memory.heard.insert(session_id, told.verdict);
                 }
                 Ok(())
             }
@@ -776,8 +765,7 @@ impl RepoMountHealthReprobe {
 struct Told<'a> {
     repo_mount_id: RepoMountId,
     health: &'a RepoMountHealth,
-    captures_held: Option<&'a CapturesHeld>,
-    verdict: &'a MountVerdict,
+    verdict: RootVerdict,
 }
 
 // The mount's sends settled together, every one that failed answered.
@@ -842,16 +830,16 @@ fn read_mount_checkouts(
         .collect::<rusqlite::Result<_>>()?)
 }
 
-// The sessions with a live workspace on the mount, each once, in id order.
-fn read_sessions_on_mount(
+/// The sessions with a live workspace on the mount, each once, in id order.
+pub(super) fn read_sessions_on_mount(
     connection: &Connection,
     repo_mount_id: RepoMountId,
-) -> Result<Vec<SessionId>, MountHealthReadError> {
-    Ok(connection
+) -> rusqlite::Result<Vec<SessionId>> {
+    connection
         .prepare_cached(&SELECT_SESSIONS_ON_MOUNT_SQL)?
         .query_map(
             named_params! { "@repo_mount_id": repo_mount_id.text().as_str() },
             |row| text_column(row, 0, |text| SessionId::new(&text)),
         )?
-        .collect::<rusqlite::Result<_>>()?)
+        .collect()
 }

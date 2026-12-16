@@ -11,7 +11,7 @@ import type { FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import { costFigure } from "../cost.js";
 import { restartLabel, spentAccountWords, stepSubject, WAIT_CAUSE_WORDS } from "../../words.js";
-import { isAwaitingAnswer, isGoing } from "../controls.js";
+import { hasQuietWait, isGoing } from "../controls.js";
 import { isPersonWaitCause, latestStepWith } from "../steps.js";
 import { isPersonWaitKind } from "./step/receipts.js";
 
@@ -62,9 +62,9 @@ export function runHeaderLines(
     case "running":
       return { happened: [`${runName} is running`], needs: "Nothing · it is still going" };
     case "waiting":
-      return isAwaitingAnswer(run)
+      return hasQuietWait(run)
         ? runWaitingStepLine(run, names.nodeName, runName)
-        : waitingLines(run, names, runName);
+        : waitingLines(run, names);
     case "stopped": {
       const step = latestStepWith(run.steps, "stopped");
       const kind = step === undefined ? undefined : names.nodeKind(step.nodeId);
@@ -148,7 +148,7 @@ function runWaitingStepLine(
           { wire: formatCount(run.liveStep.total) },
           " · ",
         ];
-  const deadlineAt = step.waitDeadlineAt;
+  const deadlineAt = step.waitCause === "timer" ? step.resumeAt : step.waitDeadlineAt;
   const name = nodeName(step.nodeId);
   return deadlineAt === undefined
     ? { name: runName, step: [...place, name] }
@@ -159,63 +159,18 @@ function runWaitingStepLine(
  * The lines of a waiting run, read from the step that waits. The run read refuses a waiting run
  * with no waiting step, so a missing one here is a broken contract and throws.
  */
-function waitingLines(
-  run: WorkflowRunReadResponse,
-  names: RunHeaderNames,
-  runName: string,
-): RunHeaderLines {
-  const step = latestStepWith(run.steps, "waiting");
-  if (step?.waitCause === undefined) {
-    throw new Error(`The waiting run ${run.workflowRunId} carries no step that waits.`);
+function waitingLines(run: WorkflowRunReadResponse, names: RunHeaderNames): RunHeaderLines {
+  const step = run.steps.findLast((candidate) => candidate.waitCause === "account");
+  if (step?.waitCause !== "account") {
+    throw new Error(`The waiting run ${run.workflowRunId} carries no account that waits.`);
   }
-  switch (step.waitCause) {
-    case "account": {
-      const account = step.waitAccount;
-      // The window's reset is named only where the wait armed the instant it resumes.
-      const until = step.resumeAt === undefined ? "" : " until the window resets";
-      return {
-        happened: [`The ${spentAccountWords(account, names.providerSections)} is spent${until}`],
-        needs: "Nothing until the account can run again",
-      };
-    }
-    case "approval": {
-      // The approval asks about what the step before it did, so that step is named.
-      const feeder = step.source.find((source) => source !== null);
-      const asker = feeder === undefined ? runName : names.nodeName(feeder.nodeId);
-      return {
-        happened: [`${asker} finished and asked for an approval`],
-        needs: "Approve it or reject it in the step that is waiting",
-      };
-    }
-    case "chain":
-      // The chain's question stands on its first run's page and nowhere else.
-      return run.chainRoot.runId === run.workflowRunId
-        ? {
-            happened: [
-              "This run has started ",
-              { wire: formatCount(run.chainRoot.runCount) },
-              " runs, itself included, and the next one is waiting",
-            ],
-            needs: "Answer the question below: keep going, or stop them all",
-          }
-        : {
-            happened: [
-              `${names.nodeName(step.nodeId)} is holding its next run behind the chain's question`,
-            ],
-            needs: "Answer it on the first run's page",
-          };
-    case "form":
-    case "reply": {
-      const subject = stepSubject(names.nodeKind(step.nodeId));
-      return {
-        happened: [`${subject} is waiting on ${WAIT_CAUSE_WORDS[step.waitCause]}`],
-        needs:
-          step.waitCause === "form"
-            ? "Fill in its form in the step that is waiting"
-            : "Answer it in the step that is waiting, or on its question in the session",
-      };
-    }
-  }
+  const until = step.resumeAt === undefined ? "" : " until the window resets";
+  return {
+    happened: [
+      `The ${spentAccountWords(step.waitAccount, names.providerSections)} is spent${until}`,
+    ],
+    needs: "Nothing until the account can run again",
+  };
 }
 
 function failedLines(
@@ -268,13 +223,13 @@ function waitingParts(
   step: WorkflowStep,
   cause: WorkflowWaitCause,
 ): RunLiveLinePart[] {
-  const deadlineAt = step.waitDeadlineAt;
+  const deadlineAt = step.waitCause === "timer" ? step.resumeAt : step.waitDeadlineAt;
   const blocker: RunLiveLinePart = {
     words: [`waiting on ${WAIT_CAUSE_WORDS[cause]}${deadlineAt === undefined ? "" : " until"}`],
     at: deadlineAt,
     isAttention: isPersonWaitCause(cause),
   };
-  if (cause === "chain") {
+  if (cause === "chain" && run.chainRoot !== undefined) {
     return [blocker, plain(chainRunsWords(run.chainRoot.runCount))];
   }
   if (cause !== "account") {

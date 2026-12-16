@@ -1,128 +1,293 @@
-// The command list: a discovery autocomplete of what the bound provider offers, what this console
-// can do and the skills the addressed provider runs. A provider row writes `/<name> ` at the head
-// of the line and starts no turn; a console row the composer runs from its own line writes its
-// word there and is sent through Send, as the word typed whole and Enter are, and a press on any
-// other console row and the Enter and Space keys run the console-command executor; a skill row
-// puts the skill's call form at the head of the line and adds the pick to what rides with the
-// draft. The list is drawn only while a row matches what is typed, and only the addressed run's
-// binding group renders. The skills are read only while the list is open. What it says out loud
-// goes through the app's announcer.
-
-import { useCallback, useMemo, useRef } from "react";
-import { type ComposerProps } from "#renderer/registries/composer/registry.js";
+import type {
+  SessionCommandChoice,
+  SessionServerPrompt,
+} from "@ai-sidekicks/contracts/session/controls/methods";
+import { useCallback, useRef, useState } from "react";
+import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { useControlChoices } from "#renderer/hooks/useComposerControls.js";
+import { consoleWord } from "../console/words.js";
+import { REVIEW_TARGETS } from "../console/session.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import type { ComposerProps, DraftComposerProps } from "#renderer/registries/composer/registry.js";
+import { agentDefinitionFeedFor } from "#renderer/services/daemon/definitions.js";
+import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { skillListFeedFor } from "#renderer/services/daemon/skills.js";
+import { useAgentDefinitions } from "#renderer/store/agents/hooks/useAgentDefinitions.js";
+import { listedSessionOf } from "#renderer/store/session/directory/state.js";
+import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 import { useSkillListState } from "#renderer/store/skills/hooks/useSkillListState.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
-import { splitFirstWord } from "../../slash-command-syntax.js";
+import { readSlashCommandName, splitFirstWord } from "../../slash-command-syntax.js";
 import { useComposerAddress } from "../../hooks/useComposerAddress.js";
+import type { ComposerTarget } from "../../target.js";
+import { draftLineIn } from "../../draft-line/caret.js";
 import { composerDraftKey } from "../../draft-line/draft-key.js";
 import { readComposerCommands } from "../registry-view.js";
 import { useCommandListTrigger } from "../hooks/useCommandListTrigger.js";
-import {
-  addressedProviderBinding,
-  type ConsoleCommandEntry,
-  type ProviderCommandEntry,
-  type SkillCommandEntry,
-} from "../entries.js";
+import { composeCommandList, filterCommandList, type CommandListEntry } from "../entries.js";
 import { useProviderCommandEnumeration } from "../hooks/useProviderCommandEnumeration.js";
-import { isPickSentAsLine, type ComposerCommandLineHandlers } from "../line-handlers.js";
+import type { ComposerCommandLineHandlers } from "../line-handlers.js";
 import { type ProviderCommandEnumeration } from "../provider/enumeration.js";
+import { readWorkflowCommandLine, WORKFLOW_RUN_COMMAND_PREFILL } from "../workflow/grammar.js";
+import { WorkflowStartCandidates } from "../workflow/components/WorkflowStartCandidates.js";
 import { CommandListPopover } from "./CommandListPopover.js";
-
+import { AccountCommand } from "./AccountCommand.js";
+import { ServerPrompt } from "./ServerPrompt.js";
+import { EnumerationState } from "./EnumerationState.js";
 import "./CommandList.css";
 
-/** Props for the command list. */
-export type CommandListProps = ComposerProps & {
-  /** The composer region whose line this list watches. It writes to none of it. */
-  readonly region: React.RefObject<HTMLElement | null>;
-  /**
-   * The composer's one enumeration reading. This list opens it when the line starts with a
-   * slash, and the send path observes the same holder rather than reading the wire again.
-   */
-  readonly commandEnumeration: ProviderCommandEnumeration;
-  /** What rides with the draft, which a picked skill joins. */
-  readonly heldDraft: ComposerHeldDraft;
-  /** The commands the composer runs from its own line, whose picked rows are sent as that line. */
-  readonly commandLineHandlers: ComposerCommandLineHandlers;
-  /** Sends the line as Send does, which a picked row's line goes through. */
-  readonly sendLine: () => Promise<void>;
-};
-
-/** Renders the discovery popover while the line starts with a slash, otherwise nothing. */
-export function CommandList(props: CommandListProps): React.JSX.Element | null {
-  const { region, bridge, route, commandEnumeration, draftStore, heldDraft } = props;
-  const { commandLineHandlers, sendLine } = props;
-  // Resolved here, as the toolbar and Send do, rather than handed down.
+/** Resolve the lead from the open session, including when its last run is at rest. */
+export function CommandList(props: PickerProps & ComposerProps): React.JSX.Element {
   const target = useComposerAddress(props.sessionStore);
-  const draftKey = composerDraftKey(props.sessionStore.sessionId);
-  // The same store and key the send bar reads its line from, so both see one reading.
-  // The open popover answers the line's Enter through this, so Enter chooses its active row.
-  const lineEnterChoiceRef = useRef<(() => boolean) | undefined>(undefined);
-  const discovery = useCommandListTrigger(region, { draftStore, draftKey }, lineEnterChoiceRef);
-  const isOpen = discovery.prefix !== undefined;
-  const enumeration = useProviderCommandEnumeration({
+  return (
+    <>
+      <AccountCommand
+        {...props}
+        draftKey={composerDraftKey(props.sessionStore.sessionId)}
+        provider={target.providerName}
+      />
+      <CommandChoices
+        {...props}
+        draftKey={composerDraftKey(props.sessionStore.sessionId)}
+        target={target}
+        providerName={target.providerName}
+        projectId={undefined}
+      />
+    </>
+  );
+}
+
+/** One picker for a session and for the selected lead before the first message. */
+export function CommandChoices(
+  props: PickerProps &
+    Pick<DraftComposerProps, "projectId" | "providerName"> & {
+      readonly draftKey: string;
+      readonly target: ComposerTarget | undefined;
+    },
+): React.JSX.Element | null {
+  const {
+    region,
+    bridge,
+    target,
+    commandEnumeration,
+    draftStore,
+    draftKey,
+    heldDraft,
+    commandLineHandlers,
+    route,
+    sendLine,
+  } = props;
+  const lineChoice = useRef<((event: KeyboardEvent) => boolean) | undefined>(undefined);
+  const { prefix, text, dismiss } = useCommandListTrigger(
+    region,
+    draftStore,
+    draftKey,
+    lineChoice,
+    props.choices === undefined ? undefined : props.dismissAnswer,
+  );
+  const [selected, setSelected] = useState<{ prompt: SessionServerPrompt; line: string }>();
+  const isOpen = prefix !== undefined;
+  const { rest } = splitFirstWord(text);
+  const argumentWord = prefix === undefined || rest === "" ? undefined : consoleWord(prefix);
+  const control = useControlChoices(argumentWord);
+  const reading = useProviderCommandEnumeration({
     enumeration: commandEnumeration,
     bridge,
     target,
-    isOpen,
+    isOpen: isOpen || readSlashCommandName(text) !== undefined,
   });
-  const readCommands = useCallback(() => readComposerCommands(route), [route]);
-  const addressed = useMemo(() => addressedProviderBinding(target), [target]);
-  const skills = useSkillListState(isOpen ? skillListFeedFor(bridge) : undefined);
-  const { dismiss } = discovery;
-  // A picked word replaces the typed one and the rest of the line stays; a line with no rest ends
-  // in `ending`, a space where the person goes on typing after the word.
-  const writeLineHead = useCallback(
-    (head: string, ending: string) => {
-      const { rest } = splitFirstWord(draftStore.read(draftKey)?.text ?? "");
-      draftStore.write(draftKey, `${head}${rest.length === 0 ? ending : rest}`);
-    },
-    [draftStore, draftKey],
+  const skills = useSkillListState(skillListFeedFor(bridge), isOpen);
+  const agents = useAgentDefinitions(agentDefinitionFeedFor(bridge), isOpen);
+  const directory = useSessionDirectory(
+    sessionDirectoryFeedFor(bridge),
+    isOpen && target !== undefined,
   );
-  const pickProviderCommand = useCallback(
-    (entry: ProviderCommandEntry) => {
-      writeLineHead(`/${entry.name}`, " ");
+  const insert = useCallback(
+    (value: string) => {
+      if (draftStore.read(draftKey)?.text !== text) return;
+      draftStore.write(draftKey, value);
+      setSelected(undefined);
       dismiss();
+      if (region.current !== null) draftLineIn(region.current)?.focus();
     },
-    [writeLineHead, dismiss],
+    [draftStore, draftKey, dismiss, region, text],
   );
-  // A skill's pick rides with the draft, so the send names the folder picked.
-  const pickSkill = useCallback(
-    (entry: SkillCommandEntry) => {
-      writeLineHead(entry.callForm, " ");
-      heldDraft.addSkillPick(entry.pick, entry.callForm);
-      dismiss();
-    },
-    [writeLineHead, heldDraft, dismiss],
-  );
-  // A console row the line runs goes through Send, so it clears and answers as the typed word does.
-  const pickLineCommand = useCallback(
-    (entry: ConsoleCommandEntry): boolean => {
-      if (!isPickSentAsLine(entry.commandId, commandLineHandlers)) {
-        return false;
+  if (props.choices !== undefined) {
+    const rows = props.choices.map((choice) => ({
+      source: "argument" as const,
+      name: choice.label,
+      text: choice.command,
+      key: choice.command,
+      description: choice.selected ? "Current" : undefined,
+    }));
+    return (
+      <CommandListPopover
+        region={region}
+        lineChoice={lineChoice}
+        entries={rows}
+        text={text}
+        onPick={(entry, completeOnly) => {
+          if (entry.source !== "argument") return;
+          insert(entry.text);
+          if (!completeOnly) void sendLine();
+        }}
+      >
+        {null}
+      </CommandListPopover>
+    );
+  }
+  if (prefix === undefined) return null;
+  const list = reading.phase === "served" ? reading.list : undefined;
+  if (selected?.line === text && list !== undefined) {
+    return (
+      <ServerPrompt
+        bridge={bridge}
+        sessionId={list.sessionId}
+        prompt={selected.prompt}
+        insert={insert}
+        cancel={() => {
+          setSelected(undefined);
+          dismiss();
+          if (region.current !== null) draftLineIn(region.current)?.focus();
+        }}
+      />
+    );
+  }
+  const session = target === undefined ? undefined : listedSessionOf(directory, target.sessionId);
+  const projectId = session?.shape === "project" ? session.projectId : props.projectId;
+  const pick = (entry: CommandListEntry, completeOnly: boolean): void => {
+    switch (entry.source) {
+      case "skill":
+        insert(entry.callForm + " ");
+        heldDraft.addSkillPick(entry.pick, entry.callForm);
+        return;
+      case "agent":
+        insert(entry.callForm + " ");
+        return;
+      case "argument":
+        insert(entry.text);
+        return;
+      case "provider":
+        insert("/" + entry.name + " ");
+        return;
+      case "prompt":
+        if (entry.prompt.callForm !== undefined) insert(entry.prompt.callForm + " ");
+        else setSelected({ prompt: entry.prompt, line: text });
+        return;
+      case "console": {
+        if (entry.name === "workflow") {
+          draftStore.write(draftKey, WORKFLOW_RUN_COMMAND_PREFILL);
+          return;
+        }
+        if (entry.name === "help" || entry.name === "skills") {
+          draftStore.write(draftKey, entry.name === "skills" ? "/skills " : "/");
+          return;
+        }
+        if (
+          completeOnly ||
+          [
+            "rename",
+            "goal",
+            "btw",
+            "model",
+            "effort",
+            "level",
+            "account",
+            "worktree",
+            "review",
+          ].includes(entry.name)
+        ) {
+          draftStore.write(draftKey, "/" + entry.name + " ");
+          return;
+        }
+        draftStore.write(draftKey, "/" + entry.name);
+        dismiss();
+        void sendLine();
       }
-      // No space after the word: the line is sent as it stands.
-      writeLineHead(`/${entry.commandId}`, "");
-      dismiss();
-      void sendLine();
-      return true;
-    },
-    [sendLine, commandLineHandlers, writeLineHead, dismiss],
+    }
+  };
+  const navigation = { region, lineChoice, text, onPick: pick };
+  const workflow = readWorkflowCommandLine(text);
+  if (workflow?.status === "run") {
+    return (
+      <WorkflowStartCandidates
+        {...navigation}
+        bridge={bridge}
+        typedPrefix={workflow.definitionName}
+      />
+    );
+  }
+  if (argumentWord !== undefined && (control?.choices !== undefined || argumentWord === "review")) {
+    const typed = rest.trim().toLowerCase();
+    const choices =
+      argumentWord === "review"
+        ? REVIEW_TARGETS.map((name) => ({ name, description: undefined, aliases: undefined }))
+        : (control?.choices?.() ?? []);
+    const rows = choices
+      .filter((choice) =>
+        [choice.name, ...(choice.aliases ?? [])].some((word) =>
+          word.toLowerCase().startsWith(typed),
+        ),
+      )
+      .map((choice, index) => ({
+        source: "argument" as const,
+        key: choice.name + String(index),
+        name: choice.name,
+        description: choice.description,
+        text: "/" + prefix + " " + choice.name,
+      }));
+    return (
+      <CommandListPopover {...navigation} entries={rows}>
+        {choices.length === 0 && control?.empty !== undefined ? (
+          <Nothing kind="empty" title={control.empty} />
+        ) : null}
+      </CommandListPopover>
+    );
+  }
+  const onlySkills = text.startsWith("/skills ");
+  if (rest.length > 0 && !onlySkills) return null;
+  const entries = composeCommandList({
+    runnableCommands: readComposerCommands(route, commandLineHandlers).runnableCommands,
+    list,
+    skills: skills.state.status === "served" ? skills.state.skills : [],
+    definitions: agents.state.status === "served" ? agents.state.definitions : [],
+    projectId,
+    providerName: props.providerName,
+  });
+  const matches = onlySkills
+    ? filterCommandList(
+        entries.filter((entry) => entry.source === "skill"),
+        rest.trimStart(),
+      )
+    : filterCommandList(entries, prefix);
+  const hasErrors =
+    reading.phase === "not-loaded" ||
+    reading.phase === "refused" ||
+    agents.state.status === "failed" ||
+    skills.state.status === "failed";
+  return (
+    <CommandListPopover {...navigation} entries={matches}>
+      {hasErrors ? (
+        <>
+          <EnumerationState enumeration={reading} />
+          {skills.state.status === "failed" ? (
+            <InlineRefusal {...skills.state.refusal} onTryAgain={skills.readAgain} />
+          ) : null}
+          {agents.state.status === "failed" ? (
+            <InlineRefusal {...agents.state.refusal} onTryAgain={agents.readAgain} />
+          ) : null}
+        </>
+      ) : null}
+    </CommandListPopover>
   );
-  return isOpen ? (
-    <CommandListPopover
-      prefix={discovery.prefix ?? ""}
-      readCommands={readCommands}
-      enumeration={enumeration}
-      skills={skills.state}
-      onReadSkillsAgain={skills.readAgain}
-      onPickProviderCommand={pickProviderCommand}
-      onPickSkill={pickSkill}
-      onPickLineCommand={pickLineCommand}
-      addressed={addressed}
-      stepIntoListToken={discovery.stepIntoListToken}
-      lineEnterChoiceRef={lineEnterChoiceRef}
-      onDismiss={discovery.dismiss}
-    />
-  ) : null;
+}
+
+interface PickerProps extends Pick<ComposerProps, "bridge" | "draftStore" | "route"> {
+  readonly region: React.RefObject<HTMLElement | null>;
+  readonly commandEnumeration: ProviderCommandEnumeration;
+  readonly heldDraft: ComposerHeldDraft;
+  readonly commandLineHandlers: ComposerCommandLineHandlers | undefined;
+  readonly sendLine: () => Promise<void>;
+  readonly choices?: readonly SessionCommandChoice[] | undefined;
+  readonly dismissAnswer?: () => void;
 }

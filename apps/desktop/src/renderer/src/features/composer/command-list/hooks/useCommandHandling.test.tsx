@@ -9,9 +9,10 @@ import { afterEach, describe, expect, it } from "vitest";
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { DEFAULT_ROUTE } from "#renderer/routing/routes.js";
 import type { CommandExecutor } from "../../types.js";
+import { ProviderCommandEnumeration } from "../provider/enumeration.js";
 import { useCommandHandling } from "./useCommandHandling.js";
 import type { WorkflowStartOperations } from "../workflow/start-from-line.js";
-import { useWorkflowStartHandlers } from "../workflow/hooks/useWorkflowStartHandlers.js";
+import { composerLineHandlers } from "../line-handlers.js";
 import { WORKFLOW_START_COMMAND_GROUP } from "../workflow/hooks/useWorkflowStartPrefill.js";
 import { WORKFLOW_COMMAND_ROOT, WORKFLOW_RUN_COMMAND_PREFILL } from "../workflow/grammar.js";
 import {
@@ -33,7 +34,8 @@ function ComposerCommandZoneHarness(props: {
 }): React.JSX.Element {
   const zone = useCommandHandling({
     route: DEFAULT_ROUTE,
-    commandLineHandlers: useWorkflowStartHandlers({
+    commandEnumeration: new ProviderCommandEnumeration(),
+    commandLineHandlers: composerLineHandlers({
       operations: props.operations,
       sessionId: props.sessionId,
     }),

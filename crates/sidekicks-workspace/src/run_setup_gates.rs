@@ -30,16 +30,17 @@ pub struct RunSetupContext {
     pub opening_words: Option<MessageContent>,
     /// The workspace the send that started the run bound it to; absent where none was named.
     pub workspace_id: Option<WorkspaceId>,
-    /// The run a helper the provider started beneath it works beside: the helper works in its
-    /// parent's folder and is no run boundary. Absent on every other run.
+    /// A helper or workflow step inherits its parent's folder without starting a new checkout.
     pub parent_run: Option<ParentRun>,
     /// The posture the run runs at: the one it was requested at, or a daemon turn's session's.
     pub execution_posture: ExecutionPosture,
 }
 
-/// The live run a helper the provider started was started beneath.
+/// The live run whose execution root a child inherits.
 #[derive(Clone, Copy, Debug)]
 pub struct ParentRun {
+    /// The workflow whose level and checkout are pinned, absent for a provider helper.
+    pub workflow_run_id: Option<sidekicks_contracts::workflow::run::id::WorkflowRunId>,
     /// The parent run.
     pub run_id: RunId,
     /// The workspace the parent is bound in; absent where it was bound in none.

@@ -3,7 +3,7 @@ import { useState } from "react";
 import { AttachConfirm } from "#renderer/components/AttachConfirm/AttachConfirm.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { codeWords, refusalCause } from "#renderer/lib/code-words.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { projectDestinationOf } from "#renderer/services/daemon/folder.js";
 import { useOpenFolder } from "#renderer/services/daemon/hooks/useOpenFolder.js";
@@ -31,7 +31,7 @@ export function NewSessionControl(props: NewSessionControlProps): React.JSX.Elem
   );
 }
 
-// Each opening owns its chooser and its answer. Closing drops any outstanding reply.
+// The chooser belongs to this opening. Submitted clones belong to the window.
 function Picker(
   props: NewSessionControlProps & { readonly firstRowRef: React.Ref<HTMLButtonElement> },
 ): React.JSX.Element {
@@ -109,7 +109,7 @@ function Picker(
       {refusal === undefined ? null : (
         <InlineRefusal
           code="attach-refused"
-          detail={`Couldn't attach · ${attachCause(refusal)}`}
+          detail={attachFailure(refusal)}
           attempt={refusal}
           isQuiet
         />
@@ -129,8 +129,9 @@ function Picker(
       {isCloning ? (
         <CloneRepositoryForm
           bridge={props.bridge}
+          frameStore={props.frameStore}
           onCloned={destinations.openClone}
-          onCancel={() => {
+          onClose={() => {
             setCloning(false);
           }}
         />
@@ -139,7 +140,10 @@ function Picker(
   );
 }
 
-function attachCause(refusal: ExtendedRefusal): string {
-  const { code, reason, cause } = refusal;
-  return refusalCause(code, reason, codeWords(code), cause);
+function attachFailure(refusal: ExtendedRefusal): string {
+  if (refusal.code === "repoMount.rootResolutionFailed" && refusal.cause !== undefined) {
+    const cause = refusal.cause.replace(/ \(os error \d+\)$/u, "");
+    return `Couldn't attach · ${cause}`;
+  }
+  return refusedActWords("attach", refusal);
 }

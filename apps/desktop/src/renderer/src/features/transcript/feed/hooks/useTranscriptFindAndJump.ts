@@ -2,8 +2,10 @@
 // the walk that jumps to each match, and the close that hands focus back to the log. The find
 // state itself is `useTranscriptFind.ts`; this holds only the wiring.
 
-import { useCallback, useLayoutEffect, useRef } from "react";
+import { useContext, useCallback, useLayoutEffect, useRef } from "react";
 
+import type { CommandId } from "@ai-sidekicks/contracts/command";
+import { opensCommand, RunningCommandsContext } from "#renderer/store/session/commands.js";
 import { type FindStepDirection } from "../../find/matcher.js";
 import { type SystemMessageReading } from "../../system-messages/classifier.js";
 import { type TranscriptFindState, useTranscriptFind } from "../../find/hooks/useTranscriptFind.js";
@@ -23,6 +25,8 @@ export interface TranscriptFindAndJump {
 
 /** Wire the find field to the rows it searches and the scroll writer it jumps through. */
 export function useTranscriptFindAndJump(inputs: {
+  readonly childRunId?: string | undefined;
+  readonly locate: (id: CommandId | undefined) => void;
   /** The unfurled window's system messages, whose line a match in one reads. */
   readonly systemMessageByRowId: ReadonlyMap<string, SystemMessageReading>;
   /** The system messages whose summary is open, which a match reads too. */
@@ -57,19 +61,39 @@ export function useTranscriptFindAndJump(inputs: {
     }
   });
 
+  const showRow = useCallback(
+    (rowId: string) => {
+      if (unfoldRow(rowId)) {
+        unfoldedMatchRowId.current = rowId;
+      } else {
+        jumpToRow(rowId);
+      }
+    },
+    [unfoldRow, jumpToRow],
+  );
+
+  const { childRunId, rows, locate } = inputs;
+  const showCommand = useContext(RunningCommandsContext)?.show;
+  useLayoutEffect(
+    () =>
+      showCommand?.subscribe((request) => {
+        if (request.childRunId !== childRunId) return;
+        const row = rows.find((candidate) => opensCommand(candidate, request.command));
+        locate(row === undefined ? request.command.commandId : undefined);
+        if (row !== undefined) {
+          showRow(row.id);
+          focusTranscriptViewport();
+        }
+      }),
+    [showCommand, childRunId, rows, showRow, focusTranscriptViewport, locate],
+  );
+
   const onStep = useCallback(
     (direction: FindStepDirection) => {
       const step = find.step(direction);
-      if (step === undefined) {
-        return;
-      }
-      if (unfoldRow(step.match.rowId)) {
-        unfoldedMatchRowId.current = step.match.rowId;
-      } else {
-        jumpToRow(step.match.rowId);
-      }
+      if (step !== undefined) showRow(step.match.rowId);
     },
-    [find, unfoldRow, jumpToRow],
+    [find, showRow],
   );
 
   const closeFind = find.close;

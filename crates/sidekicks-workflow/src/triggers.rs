@@ -1,0 +1,500 @@
+//! Per-workflow triggers. One worker serializes arms, deliveries, token rotation and disarms.
+//! Only committed writes move a cursor or install a new watcher.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use futures::FutureExt as _;
+use serde::de::DeserializeOwned;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::integer::{Port, SafeInt};
+use sidekicks_contracts::wire::record::JsonRecord;
+use sidekicks_contracts::workflow::definition::builder::{
+    WorkflowEnabledUpdateRequest, WorkflowEnabledUpdateResponse,
+    WorkflowWebhookListenerReadResponse, WorkflowWebhookTokenRotateResponse,
+};
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use sidekicks_contracts::workflow::definition::methods::{
+    WorkflowEnabledUpdate, WorkflowWebhookListenerRead, WorkflowWebhookTokenRotate,
+};
+use sidekicks_contracts::workflow::run::trigger::WorkflowTriggerKind;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
+use sidekicks_policy::authorizer::{Authorizer, PolicyDecision};
+use sidekicks_policy::workflow_start::{WorkflowStart, check_workflow_author};
+use sidekicks_std::scheduler::{JobCondition, ScheduledJobHandle, Scheduler};
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::events::session::appender::{SessionEventAppender, SessionEventDraft};
+use sidekicks_store::events::session::followers::SessionEventFollowers;
+use sidekicks_store::machine::registry::MachineRegistry;
+use tokio::sync::{Notify, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio_util::sync::CancellationToken;
+
+use self::store::Definition;
+use crate::engine::{SessionForWorkflow, WorkflowEngine};
+use crate::not_found::WorkflowNotFound;
+
+mod chains;
+mod delivery;
+mod events;
+mod files;
+pub(crate) mod schedule;
+mod store;
+mod webhook;
+pub(crate) use store::disarm_statements;
+
+/// Cached reads of a definition, an active run, a log page, held fires, a token and a result.
+pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 7;
+
+/// Services a trigger uses after recovery, shared with the workflow engine.
+pub struct TriggerServices {
+    /// The engine owning this daemon's run admission and start policy.
+    pub engine: Arc<WorkflowEngine>,
+    /// The durable definitions, cursors and event log.
+    pub pool: Arc<DatabaseReadPool>,
+    /// Writes that carry no event.
+    pub writer: Arc<DatabaseWriter>,
+    /// Arms and starts are judged as the owner.
+    pub machines: Arc<MachineRegistry>,
+    /// The policy for arming.
+    pub authorizer: Arc<Authorizer>,
+    /// The daemon's wall clock and wake handling.
+    pub scheduler: Arc<Scheduler>,
+    /// Committed events only.
+    pub followers: Arc<SessionEventFollowers>,
+    /// Appends an arming together with the trigger row.
+    pub appender: Arc<SessionEventAppender>,
+}
+
+/// The fired event and cursor updates committed with a run's start.
+pub(crate) struct FireReceipt {
+    /// A fired occurrence, ordered immediately before its started run.
+    pub(crate) event: SessionEventDraft,
+    /// Cursor changes and any pending fire dropped when the run starts.
+    pub(crate) statements: Vec<WriteStatement>,
+}
+
+/// Controls handed to the method registry and daemon startup.
+#[derive(Clone)]
+pub struct WorkflowTriggers {
+    commands: mpsc::Sender<Command>,
+    listener: watch::Receiver<Option<WorkflowWebhookListenerReadResponse>>,
+    configured_port: Arc<dyn Fn() -> Port + Send + Sync>,
+    ready: Arc<Notify>,
+    sessions: watch::Sender<Option<SessionForWorkflow>>,
+}
+
+enum Command {
+    Enable(
+        WorkflowEnabledUpdateRequest,
+        oneshot::Sender<Result<WorkflowEnabledUpdateResponse, HandlerError>>,
+    ),
+    Rotate(
+        WorkflowDefinitionId,
+        oneshot::Sender<Result<WorkflowWebhookTokenRotateResponse, HandlerError>>,
+    ),
+    Hook(webhook::Call),
+}
+
+struct Worker {
+    services: TriggerServices,
+    sessions: SessionForWorkflow,
+    armed: HashMap<WorkflowDefinitionId, Armed>,
+    changes: mpsc::Sender<files::Change>,
+    due: Arc<Notify>,
+    events: Arc<Notify>,
+    chains: Arc<Notify>,
+    timer: Option<(jiff::Timestamp, ScheduledJobHandle)>,
+    stop: CancellationToken,
+}
+
+struct Armed {
+    definition: Definition,
+    session: SessionId,
+    schedule: Option<schedule::Schedule>,
+    watch: Option<files::Watch>,
+    filter: Option<events::Filter>,
+    options: delivery::Options,
+}
+
+fn parameters<T: DeserializeOwned>(params: &JsonRecord) -> Result<T, String> {
+    serde_json::to_value(params)
+        .and_then(serde_json::from_value)
+        .map_err(|error| error.to_string())
+}
+
+/// Checks an authored schedule, including whether its next date can be represented.
+pub fn validate_schedule(params: &JsonRecord) -> Result<(), String> {
+    if schedule::is_off(params) {
+        return Ok(());
+    }
+    let now = jiff::Timestamp::now();
+    schedule::Schedule::read(params)?.next(now, now)?;
+    Ok(())
+}
+
+fn unarmable(reason: impl Into<String>) -> HandlerError {
+    DomainError::new(reason.into(), RefusalCode::WorkflowTriggerUnarmable).into()
+}
+
+impl WorkflowTriggers {
+    /// Creates a bounded inbox. The worker opens the configured loopback port and restores
+    /// trigger rows only after startup releases it.
+    pub fn launch<Configuration: Send + Sync + 'static>(
+        services: TriggerServices,
+        port: watch::Receiver<Configuration>,
+        port_of: fn(&Configuration) -> Port,
+        stop: CancellationToken,
+    ) -> (Self, JoinHandle<()>) {
+        let (commands, receiver) = mpsc::channel(64);
+        let (status, listener) = watch::channel(None);
+        let configured = port.clone();
+        let ready = Arc::new(Notify::new());
+        let (sessions, mut attached) = watch::channel(None);
+        let handle = Self {
+            commands: commands.clone(),
+            listener,
+            configured_port: Arc::new(move || port_of(&configured.borrow())),
+            ready: Arc::clone(&ready),
+            sessions,
+        };
+        let task = tokio::spawn(async move {
+            tokio::select! {
+                () = stop.cancelled() => return,
+                () = ready.notified() => {}
+            }
+            let Some(sessions) = attached.borrow_and_update().clone() else {
+                tracing::error!("workflow triggers started before session creation was available");
+                return;
+            };
+            let (changes, paths) = mpsc::channel(1024);
+            let worker = Worker {
+                services,
+                sessions,
+                armed: HashMap::new(),
+                changes,
+                due: Arc::default(),
+                events: Arc::default(),
+                chains: Arc::default(),
+                timer: None,
+                stop: stop.clone(),
+            };
+            let (finished, results) = watch::channel(());
+            let endpoint = webhook::Endpoint::new(&worker.services, commands, results, stop);
+            let listener = webhook::listen(port, port_of, status, endpoint);
+            tokio::join!(listener, worker.run(receiver, paths, finished));
+        });
+        (handle, task)
+    }
+
+    /// Releases arming after the daemon has rebuilt its projections.
+    pub fn start(&self) {
+        self.ready.notify_one();
+    }
+
+    /// Applies an explicit enabled switch through the same serialized path as the socket.
+    pub async fn enable(
+        &self,
+        request: WorkflowEnabledUpdateRequest,
+    ) -> Result<WorkflowEnabledUpdateResponse, HandlerError> {
+        let (send, answer) = oneshot::channel();
+        self.commands
+            .send(Command::Enable(request, send))
+            .await
+            .map_err(|_stopped| HandlerError::Canceled)?;
+        answer.await.map_err(|_stopped| HandlerError::Canceled)?
+    }
+
+    /// Registers the enabled switch, token rotation and listener status.
+    pub fn register(
+        &self,
+        builder: &mut MethodRegistryBuilder,
+        sessions: SessionForWorkflow,
+    ) -> Result<(), RegistrationError> {
+        self.sessions.send_replace(Some(sessions));
+        let triggers = self.clone();
+        builder.register::<WorkflowEnabledUpdate, _>(move |request, _| {
+            let triggers = triggers.clone();
+            async move { triggers.enable(request).await }.boxed()
+        })?;
+        let commands = self.commands.clone();
+        builder.register::<WorkflowWebhookTokenRotate, _>(move |request, _| {
+            let commands = commands.clone();
+            async move {
+                let (send, answer) = oneshot::channel();
+                commands
+                    .send(Command::Rotate(request.definition_id, send))
+                    .await
+                    .map_err(|_stopped| HandlerError::Canceled)?;
+                answer.await.map_err(|_stopped| HandlerError::Canceled)?
+            }
+            .boxed()
+        })?;
+        let listener = self.listener.clone();
+        let configured = Arc::clone(&self.configured_port);
+        builder.register::<WorkflowWebhookListenerRead, _>(move |_, _| {
+            let mut listener = listener.clone();
+            let configured = Arc::clone(&configured);
+            async move {
+                // A read immediately after Save must describe the new port's actual bind.
+                let state = listener
+                    .wait_for(|state| {
+                        state
+                            .as_ref()
+                            .is_some_and(|state| state.port == configured())
+                    })
+                    .await
+                    .map_err(|_stopped| HandlerError::Canceled)?;
+                Ok(state
+                    .as_ref()
+                    .expect("the requested listener has an answer")
+                    .clone())
+            }
+            .boxed()
+        })
+    }
+}
+
+impl Worker {
+    async fn run(
+        mut self,
+        mut commands: mpsc::Receiver<Command>,
+        mut paths: mpsc::Receiver<files::Change>,
+        finished: watch::Sender<()>,
+    ) {
+        let mut definitions = self.services.engine.watch_definition_changes();
+        let _events = events::attach(
+            &self.services.followers,
+            Arc::clone(&self.events),
+            Arc::clone(&self.chains),
+            finished,
+        );
+        self.reconcile().await;
+        self.events.notify_one();
+        self.chains.notify_one();
+        let mut comparisons = tokio::task::JoinSet::new();
+        loop {
+            tokio::select! {
+                () = self.stop.cancelled() => break,
+                command = commands.recv() => match command {
+                    Some(Command::Enable(request,reply)) => {
+                        let answer = self.enable(request).await;
+                        let _unheard = reply.send(answer);
+                    }
+                    Some(Command::Rotate(id,reply)) => {
+                        let _unheard = reply.send(webhook::rotate(&self.services,id).await);
+                    }
+                    Some(Command::Hook(call)) => self.webhook(call).await,
+                    None => break,
+                },
+                changed = definitions.changed() => {
+                    if changed.is_err() { break; }
+                    self.reconcile().await;
+                }
+                () = self.due.notified() => {
+                    self.timer=None;
+                    self.schedules().await;
+                },
+                () = self.chains.notified()=>self.resume_chains().await,
+                () = self.events.notified() => self.deliver_events().await,
+                Some(change) = paths.recv() => self.observe(change),
+                () = files::debounce(self.file_deadline()) => self.compare_paths(&mut comparisons),
+                Some(result) = comparisons.join_next_with_id(), if !comparisons.is_empty() => {
+                    self.deliver_paths(result).await;
+                }
+            }
+        }
+        if let Some((_, timer)) = self.timer.take() {
+            timer.cancel();
+        }
+    }
+
+    async fn enable(
+        &mut self,
+        request: WorkflowEnabledUpdateRequest,
+    ) -> Result<WorkflowEnabledUpdateResponse, HandlerError> {
+        let WorkflowEnabledUpdateRequest {
+            definition_id,
+            enabled,
+        } = request;
+        let definition = self
+            .services
+            .definition(definition_id)
+            .await
+            .map_err(HandlerError::Internal)?
+            .ok_or_else(|| DomainError::from(WorkflowNotFound::Definition { definition_id }))?;
+        if enabled {
+            self.arm(definition).await?;
+        } else {
+            self.services
+                .disarm(definition_id)
+                .await
+                .map_err(HandlerError::Internal)?;
+            self.armed.remove(&definition_id);
+        }
+        self.reschedule();
+        Ok(WorkflowEnabledUpdateResponse {
+            definition_id,
+            enabled,
+            armed_trigger_count: SafeInt::from_usize(usize::from(enabled)),
+        })
+    }
+
+    async fn reconcile(&mut self) {
+        let definitions = match self.services.enabled().await {
+            Ok(definitions) => definitions,
+            Err(error) => {
+                tracing::error!(%error,"could not recover enabled workflow triggers");
+                return;
+            }
+        };
+        self.armed.retain(|id, _| definitions.contains_key(id));
+        for (id, definition) in definitions {
+            if self.stop.is_cancelled() {
+                break;
+            }
+            if definition.kind == WorkflowTriggerKind::Schedule
+                && schedule::is_off(&definition.node.params)
+            {
+                self.armed.remove(&id);
+                if let Err(error) = self.services.disarm(id).await {
+                    tracing::error!(%id,%error,"a schedule could not turn off");
+                }
+                continue;
+            }
+            if let Err(error) = self.arm(definition).await {
+                self.armed.remove(&id);
+                tracing::error!(%id,%error,"a workflow could not rearm");
+                if let Err(error) = self.services.disarm(id).await {
+                    tracing::error!(%id,%error,"a workflow could not disarm");
+                }
+            }
+        }
+        self.reschedule();
+    }
+
+    async fn arm(&mut self, mut definition: Definition) -> Result<(), HandlerError> {
+        let id = definition.id;
+        if let Some(armed) = self.armed.get_mut(&id)
+            && armed.definition.same_trigger(&definition)
+        {
+            armed.definition = definition;
+            return Ok(());
+        }
+        let owner = self
+            .services
+            .machines
+            .read_owner()
+            .await
+            .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+        if let PolicyDecision::Deny { errors } = check_workflow_author(
+            &self.services.authorizer,
+            WorkflowStart {
+                owner: owner.as_ref(),
+                workflow_id: &id,
+                posture: None,
+            },
+        ) {
+            return Err(unarmable(if errors.is_empty() {
+                "A rule prevents this workflow from arming.".to_owned()
+            } else {
+                errors.join(" ")
+            }));
+        }
+        let node = &definition.node;
+        if node.disabled == Some(true) || node.kind_version.get() != 1 {
+            return Err(unarmable("This workflow has no trigger that can arm."));
+        }
+        let options = delivery::Options::read(&node.params).map_err(unarmable)?;
+        let mut schedule = None;
+        let mut watch = None;
+        let mut filter = None;
+        match definition.kind {
+            WorkflowTriggerKind::Schedule => {
+                if schedule::is_off(&node.params) {
+                    return Err(unarmable("Set a schedule before enabling this workflow."));
+                }
+                let clock = schedule::Schedule::read(&node.params).map_err(unarmable)?;
+                let now = jiff::Timestamp::now();
+                let previous = definition
+                    .next
+                    .as_ref()
+                    .and_then(sidekicks_contracts::wire::instant::WireInstant::timestamp);
+                if previous.is_none() || (!clock.catch_up && previous.is_some_and(|at| at < now)) {
+                    definition.next = Some(
+                        clock
+                            .next(previous.unwrap_or(now), now)
+                            .map_err(unarmable)?,
+                    );
+                }
+                schedule = Some(clock);
+            }
+            WorkflowTriggerKind::FileWatch => {
+                watch = Some(
+                    files::Watch::start(&definition, self.changes.clone())
+                        .await
+                        .map_err(unarmable)?,
+                );
+            }
+            WorkflowTriggerKind::SessionEvent | WorkflowTriggerKind::Error => {
+                filter = Some(events::Filter::read(&definition).map_err(unarmable)?);
+            }
+            WorkflowTriggerKind::Manual
+            | WorkflowTriggerKind::Chat
+            | WorkflowTriggerKind::Webhook
+            | WorkflowTriggerKind::SubWorkflow => {}
+        }
+        let session = (self.sessions)(id, definition.name.clone()).await?;
+        self.services
+            .save_arm(&definition, session)
+            .await
+            .map_err(HandlerError::Internal)?;
+        self.armed.insert(
+            id,
+            Armed {
+                definition,
+                session,
+                schedule,
+                watch,
+                filter,
+                options,
+            },
+        );
+        self.events.notify_one();
+        Ok(())
+    }
+
+    fn reschedule(&mut self) {
+        let next = self
+            .armed
+            .values()
+            .filter_map(|armed| armed.definition.next.as_ref()?.timestamp())
+            .min();
+        if self.timer.as_ref().map(|(at, _)| *at) == next {
+            return;
+        }
+        if let Some((_, timer)) = self.timer.take() {
+            timer.cancel();
+        }
+        let Some(next) = next else {
+            return;
+        };
+        let due = Arc::clone(&self.due);
+        match self.services.scheduler.schedule_at(
+            "workflow schedule",
+            JobCondition::Always,
+            next.into(),
+            move |_| {
+                due.notify_one();
+                async { Ok(()) }.boxed()
+            },
+        ) {
+            Ok(timer) => self.timer = Some((next, timer)),
+            Err(error) => tracing::error!(%error,"the next workflow schedule could not be set"),
+        }
+    }
+}

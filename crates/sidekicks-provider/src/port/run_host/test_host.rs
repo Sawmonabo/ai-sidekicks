@@ -109,6 +109,7 @@ pub enum EngineCall {
 /// test asked it refused, every turn opened and numbered within its run.
 #[derive(Default)]
 pub struct RecordingRunEngine {
+    agent_rounds: Mutex<HashMap<RunId, super::AgentRounds>>,
     calls: Mutex<Vec<EngineCall>>,
     delivery_holds: Mutex<VecDeque<oneshot::Receiver<()>>>,
     ask_holds: Mutex<VecDeque<oneshot::Receiver<()>>>,
@@ -339,6 +340,7 @@ impl RunHost for RecordingRunEngine {
         _step_bound: Option<SafeInt<1>>,
         opening: Option<QueueItemId>,
     ) -> BoxFuture<'_, Result<Option<StartedTurn>, RunHostError>> {
+        lock(&self.agent_rounds).remove(&run_id);
         self.record(EngineCall::StartTurn(run_id, opening));
         // Numbered within its run, as the engine numbers a run's turns; an unnumbered turn takes
         // no number.
@@ -458,6 +460,19 @@ impl RunHost for RecordingRunEngine {
     ) -> BoxFuture<'_, Result<Option<RuntimeBinding>, RunHostError>> {
         let leg = lock(&self.session_legs).get(&session_id).cloned();
         async move { Ok(leg) }.boxed()
+    }
+
+    fn count_agent_round(&self, run_id: RunId, cap: SafeInt<1>, response_id: Option<&str>) {
+        lock(&self.agent_rounds)
+            .entry(run_id)
+            .or_insert_with(|| super::AgentRounds::new(cap))
+            .count(response_id);
+    }
+
+    fn has_reached_turn_cap(&self, run_id: RunId) -> bool {
+        lock(&self.agent_rounds)
+            .get(&run_id)
+            .is_some_and(super::AgentRounds::is_at_cap)
     }
 
     fn has_reached_token_limit(&self, run_id: RunId) -> bool {

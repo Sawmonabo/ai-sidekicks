@@ -28,6 +28,7 @@ import { formatCount } from "#renderer/lib/wire/figures.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import {
+  reportedMessages,
   type FailedSend,
   type SentMessage,
   type SentMessageEntry,
@@ -46,6 +47,8 @@ export interface WaitingRow {
 
 /** What the queue reading reports that the placement reads. */
 export interface PlacedQueue {
+  /** Replies lost while the transcript was away have no visible failure line to match. */
+  readonly hasUnanswered?: boolean;
   readonly leadProvider?: string | undefined;
   /** The items, in queue order. */
   readonly items: readonly QueueItemSummary[];
@@ -55,6 +58,8 @@ export interface PlacedQueue {
 
 /** The log as the transcript derives it, the rows waiting after it, and what the sends learned. */
 export interface PlacedLog {
+  /** Accepted requests, keyed by the press even where an edit keeps its original row key. */
+  readonly confirmed: ReadonlyMap<string, string>;
   /** The log with each message where it stands; no waiting row is among them. */
   readonly events: readonly ProjectedSessionEvent[];
   /** The waiting rows, in the order drawn, after every event of `events`. */
@@ -103,6 +108,7 @@ export class SentMessagePlacement {
     if (
       last !== undefined &&
       last.entries === entries &&
+      last.hasUnanswered === queue.hasUnanswered &&
       last.leadProvider === queue.leadProvider &&
       last.items === items &&
       last.retriedItemFrom === retriedItemFrom &&
@@ -127,6 +133,7 @@ export class SentMessagePlacement {
           retriedItemFrom,
           isTailLive,
           placed,
+          hasUnanswered: queue.hasUnanswered,
           leadProvider: queue.leadProvider,
         };
         return placed;
@@ -140,6 +147,7 @@ export class SentMessagePlacement {
       retriedItemFrom,
       isTailLive,
       placed,
+      hasUnanswered: queue.hasUnanswered,
       leadProvider: queue.leadProvider,
     };
     return placed;
@@ -153,13 +161,33 @@ export class SentMessagePlacement {
   ): PlacedLog {
     const { items, retriedItemFrom } = queue;
     const handedBack = handedBackLinesOf(events, queue.leadProvider);
-    if (entries.length === 0 && items.length === 0 && handedBack.size === 0) {
+    const removed = new Set<string>();
+    for (const event of events) {
+      if (removesMessage(event)) {
+        const id = readWireString(event.payload?.["queueItemId"]);
+        if (id !== undefined) {
+          removed.add(id);
+        }
+      }
+    }
+    if (
+      !queue.hasUnanswered &&
+      entries.length === 0 &&
+      items.length === 0 &&
+      handedBack.size === 0 &&
+      removed.size === 0
+    ) {
       this.#madeEvents = new Map();
       return nothingPlacedIn(events);
     }
     const itemById = new Map(items.map((item) => [item.id as string, item]));
     const retries = retryChainsOf(retriedItemFrom);
-    const sends = tieUnansweredSends(entries, events, items).map((send) => {
+    const reports =
+      queue.hasUnanswered === true ||
+      entries.some((entry) => entry.kind === "failed" || entry.queueItemId === undefined)
+        ? reportedMessages(events, items)
+        : NO_ROW_KEYS;
+    const sends = tieUnansweredSends(entries, reports).map((send) => {
       const queueItemId =
         send.queueItemId === undefined ? undefined : retries.newest(send.queueItemId);
       return queueItemId === undefined || queueItemId === send.queueItemId
@@ -173,7 +201,10 @@ export class SentMessagePlacement {
       }
     }
     const isKnown = (queueItemId: string): boolean =>
-      sendKeyByItemId.has(queueItemId) || itemById.has(queueItemId) || handedBack.has(queueItemId);
+      sendKeyByItemId.has(queueItemId) ||
+      itemById.has(queueItemId) ||
+      handedBack.has(queueItemId) ||
+      removed.has(queueItemId);
     const admittedItemIds = new Set<string>();
     for (const event of events) {
       const queueItemId = queueItemIdOf(event, ADMITTED_EVENT_TYPE);
@@ -185,7 +216,7 @@ export class SentMessagePlacement {
     const eventById = new Map(events.map((event) => [event.id, event]));
     const failedAfter = new Map<string | undefined, ProjectedSessionEvent[]>();
     for (const entry of entries) {
-      if (entry.kind === "failed") {
+      if (entry.kind === "failed" && !reports.has(entry.key)) {
         const anchor =
           entry.afterEventId === undefined ? events[0] : eventById.get(entry.afterEventId);
         const line = this.#madeEvent(
@@ -219,28 +250,28 @@ export class SentMessagePlacement {
         const state = itemById.get(sentItemId)?.state;
         const line = handedBack.get(sentItemId);
         if (line !== undefined) {
-          // Handed back: the line stands where the message stood, and the message is out.
-          placed.push(this.#copied(line.event, undefined, line.label));
+          if (message.runStamp?.superseded !== undefined && line.label === HANDED_BACK_LABEL) {
+            // The rollback can arrive after the hand-back. Keep the message behind its line.
+            placed.push(this.#copied(line.event, undefined, line.label, message.runStamp), message);
+          } else {
+            placed.push(this.#copied(line.event, undefined, line.label));
+          }
           handedBackDrawn.add(sentItemId);
-          continue;
-        }
-        if (state === "canceled" || state === "superseded") {
-          // Taken back before the agent read it: nothing of it reaches the agent or the flow.
-          continue;
-        }
-        if (sendKey !== undefined) {
-          rowKeyByEventId.set(event.id, sendKey);
-        }
-        drawnFromLogItemIds.add(sentItemId);
-        if (state === "queued" || state === "notDelivered") {
-          waitingByItemId.set(sentItemId, message);
-        } else if (admittedItemIds.has(sentItemId)) {
-          takenAt.set(sentItemId, message);
-        } else if (state === undefined && sendKeyByItemId.has(sentItemId)) {
-          // Sent from here and not taken yet, though the reading has not read it.
-          waitingByItemId.set(sentItemId, message);
-        } else {
-          placed.push(message);
+        } else if (!removed.has(sentItemId) && state !== "canceled" && state !== "superseded") {
+          if (sendKey !== undefined) {
+            rowKeyByEventId.set(event.id, sendKey);
+          }
+          drawnFromLogItemIds.add(sentItemId);
+          if (state === "queued" || state === "notDelivered") {
+            waitingByItemId.set(sentItemId, message);
+          } else if (admittedItemIds.has(sentItemId)) {
+            takenAt.set(sentItemId, message);
+          } else if (state === undefined && sendKeyByItemId.has(sentItemId)) {
+            // Sent from here and not taken yet, though the reading has not read it.
+            waitingByItemId.set(sentItemId, message);
+          } else {
+            placed.push(message);
+          }
         }
       } else if (handedBackItemId !== undefined) {
         const line = handedBack.get(handedBackItemId);
@@ -274,12 +305,13 @@ export class SentMessagePlacement {
       }
       if (queueItemId !== undefined) {
         sentItemIds.add(queueItemId);
-        const isReportedNow = itemById.has(queueItemId) || loggedItemIds.has(queueItemId);
+        const isReportedNow =
+          removed.has(queueItemId) || itemById.has(queueItemId) || loggedItemIds.has(queueItemId);
         if (isReportedNow && send.isReported !== true) {
           reportedKeys.set(send.key, queueItemId);
         }
         const isWaiting = isSendWaiting({
-          state: itemById.get(queueItemId)?.state,
+          state: removed.has(queueItemId) ? "canceled" : itemById.get(queueItemId)?.state,
           isHandedBack: handedBack.has(queueItemId),
           isTaken: admittedItemIds.has(queueItemId),
           isLogged: loggedItemIds.has(queueItemId),
@@ -318,7 +350,7 @@ export class SentMessagePlacement {
     });
     if (isTailLive) {
       for (const item of items) {
-        if (sentItemIds.has(item.id) || !drawsWaitingRow(item)) {
+        if (removed.has(item.id) || sentItemIds.has(item.id) || !drawsWaitingRow(item)) {
           continue;
         }
         if (item.state !== "queued" && item.state !== "notDelivered") {
@@ -373,6 +405,7 @@ export class SentMessagePlacement {
         last !== undefined && sameEntries(last.rowKeyByEventId, rowKeyByEventId)
           ? last.rowKeyByEventId
           : rowKeyByEventId,
+      confirmed: reports.size === 0 ? NO_ROW_KEYS : reports,
       reportedKeys: reportedKeys.size === 0 ? NO_ROW_KEYS : reportedKeys,
       releasableKeys: releasableKeys.size === 0 ? NO_KEYS : releasableKeys,
     };
@@ -386,6 +419,7 @@ export class SentMessagePlacement {
     event: ProjectedSessionEvent,
     key: string | undefined,
     label?: string,
+    runStamp = event.runStamp,
   ): ProjectedSessionEvent {
     if (key === undefined && label === undefined) {
       return event;
@@ -394,6 +428,7 @@ export class SentMessagePlacement {
     if (
       held !== undefined &&
       held.id === (key ?? event.id) &&
+      held.runStamp === runStamp &&
       (label === undefined || label === held.payload?.["label"])
     ) {
       return held;
@@ -401,7 +436,12 @@ export class SentMessagePlacement {
     const copy =
       label === undefined
         ? { ...event, id: key ?? event.id }
-        : { ...event, kind: SEND_FAILED_ROW_TYPE, payload: { label } };
+        : {
+            ...event,
+            ...(runStamp === undefined ? {} : { runStamp }),
+            kind: SEND_FAILED_ROW_TYPE,
+            payload: { label },
+          };
     this.#copies.set(event, copy);
     return copy;
   }
@@ -437,6 +477,7 @@ function handedBackItemIdOf(event: ProjectedSessionEvent): string | undefined {
 
 /** What one pass was handed, and what it answered. */
 interface PlacementPass {
+  readonly hasUnanswered: boolean | undefined;
   readonly leadProvider: string | undefined;
   readonly events: readonly ProjectedSessionEvent[];
   readonly entries: readonly SentMessageEntry[];
@@ -509,6 +550,7 @@ function movesAMessage(event: ProjectedSessionEvent): boolean {
   return (
     event.kind === USER_MESSAGE_EVENT_TYPE ||
     event.kind === ADMITTED_EVENT_TYPE ||
+    removesMessage(event) ||
     handedBackItemIdOf(event) !== undefined
   );
 }
@@ -551,29 +593,16 @@ interface WaitingTailRow {
   readonly waitingRow: WaitingRow;
 }
 
+function removesMessage(event: ProjectedSessionEvent): boolean {
+  return event.kind === "agent.queueItem.canceled" || event.kind === "agent.queueItem.superseded";
+}
+
 // Identical words, including two file-only messages, are distinct presses.
 function tieUnansweredSends(
   entries: readonly SentMessageEntry[],
-  events: readonly ProjectedSessionEvent[],
-  items: readonly QueueItemSummary[],
+  byKey: ReadonlyMap<string, string>,
 ): readonly SentMessage[] {
   const sends = entries.filter((entry): entry is SentMessage => entry.kind === "sent");
-  if (sends.every((send) => send.queueItemId !== undefined)) {
-    return sends;
-  }
-  const byKey = new Map<string, string>();
-  for (const event of events) {
-    const id = queueItemIdOf(event, USER_MESSAGE_EVENT_TYPE);
-    const key = event.payload?.["clientIdempotencyKey"];
-    if (id !== undefined && typeof key === "string") {
-      byKey.set(key, id);
-    }
-  }
-  for (const item of items) {
-    if (item.kind === "message" && item.clientIdempotencyKey !== undefined) {
-      byKey.set(item.clientIdempotencyKey, item.id);
-    }
-  }
   return sends.map((send) => {
     const queueItemId = byKey.get(send.clientIdempotencyKey ?? send.key);
     return send.queueItemId !== undefined || queueItemId === undefined
@@ -634,6 +663,7 @@ function nothingPlacedIn(events: readonly ProjectedSessionEvent[]): PlacedLog {
     waitingEvents: NO_EVENTS,
     waitingRowByKey: NO_WAITING_ROWS,
     rowKeyByEventId: NO_ROW_KEYS,
+    confirmed: NO_ROW_KEYS,
     reportedKeys: NO_ROW_KEYS,
     releasableKeys: NO_KEYS,
   };
@@ -641,7 +671,8 @@ function nothingPlacedIn(events: readonly ProjectedSessionEvent[]): PlacedLog {
 
 /** The line a message the service hands back leaves where it stood. */
 const HANDED_BACK_EVENT_TYPE = "agent.queueItem.handedBack" satisfies SessionEventType;
-const HANDED_BACK_LABEL = "Send failed · Too long for this session's context window";
+/** The failure that also heads the cut rows when a too-long turn is rolled back. */
+export const HANDED_BACK_LABEL = "Send failed · Too long for this session's context window";
 
 /** The provider's own limit belongs to a single-message refusal only. */
 export function handBackLabel(

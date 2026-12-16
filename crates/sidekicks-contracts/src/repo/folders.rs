@@ -13,9 +13,7 @@ use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
 use crate::machine::id::MachineId;
 use crate::place::{Place, WslPlace};
 use crate::project::{ProjectId, ProjectName};
-use crate::repo::mount::{
-    CapturesHeld, RepoMountHealth, RepoMountId, RepoMountState, VcsType, WorkspaceId,
-};
+use crate::repo::mount::{RepoMountHealth, RepoMountId, RepoMountState, VcsType, WorkspaceId};
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
@@ -390,14 +388,6 @@ pub struct RepoMountReadResponse {
     /// Its health, probed for this read.
     #[garde(dive)]
     pub health: RepoMountHealth,
-    /// Its moved repository's captures, present while they cannot be carried to its new folder.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "CapturesHeld")]
-    pub captures_held: Option<CapturesHeld>,
     /// When it was attached.
     #[garde(dive)]
     pub attached_at: WireInstant,
@@ -515,9 +505,8 @@ pub struct RepoMountAlreadyAttachedDetails {
     pub conflicting_project_id: Option<ProjectId>,
 }
 
-/// `repoMount.move`: a lost mount and the folder picked for it, which takes the mount's place where
-/// it holds the same repository. The path comes as `repoMount.attach` takes it, with its WSL 2
-/// distribution where the path alone does not say which one holds it.
+/// `repoMount.move` takes a lost mount and the folder picked for it, in the same form as
+/// `repoMount.attach`. When the mount recorded a first commit, the folder must hold it.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -564,8 +553,8 @@ pub struct RepoMountReattachRefusedDetails {
     pub reason: RepoMountReattachRefusedReason,
 }
 
-/// The details of a `repoMount.reattachConflict` refusal: the run live in the project and its
-/// session.
+/// The details of a `repoMount.reattachConflict` refusal, naming the project's newest live
+/// run and its session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct RepoMountReattachConflictDetails {

@@ -11,10 +11,13 @@ import type { SubscribeAcknowledgmentResponse } from "./jsonrpc/streaming.js";
 import type { NullPayload } from "./method-descriptor.js";
 import type { ToolCallId } from "./provider/tool-call.js";
 import type { RunId } from "./run/id.js";
-import type { SessionId } from "./session/id.js";
+import type { EventCursor, SessionId } from "./session/id.js";
 
 /** The longest command id the daemon accepts. */
 export const COMMAND_ID_MAX_LEN = 256 as const;
+
+/** The most bytes a command's live tail keeps. The whole output lands as the tool result. */
+export const COMMAND_OUTPUT_TAIL_BYTES = 65536 as const;
 
 /**
  * The daemon's id for one running command, opaque to every client.
@@ -102,6 +105,10 @@ export interface RunningCommand {
    */
   runId: RunId;
   /**
+   * The tool call that started the command, when the provider reports the association.
+   */
+  toolCallId?: ToolCallId;
+  /**
    * The command as the agent ran it.
    */
   name: string;
@@ -147,10 +154,9 @@ export interface AgentCommandSubscribeRequest {
   sessionId: SessionId;
 }
 /**
- * `agent.command.stop`: stops one running command. The agent receives one short message naming it,
- * never a bare failure; `Stop all commands` sends this once per running command.
+ * The running command to locate in the transcript or to stop.
  */
-export interface AgentCommandStopRequest {
+export interface AgentCommandRequest {
   /**
    * The session.
    */
@@ -159,6 +165,19 @@ export interface AgentCommandStopRequest {
    * The command.
    */
   commandId: CommandId;
+}
+/**
+ * The opening of a command, for a session window or a child run's forward page.
+ */
+export interface AgentCommandLocation {
+  /**
+   * The row's own cursor, for a read around the row.
+   */
+  cursor: EventCursor;
+  /**
+   * The cursor directly before it, for a forward read that includes the row.
+   */
+  afterCursor: EventCursor;
 }
 /**
  * The provider acknowledged the command's stop.
@@ -291,6 +310,11 @@ export interface CommandMethodDescriptors {
     readonly procedureType: "subscription";
     readonly mutating: false;
   };
+  readonly "agent.command.locate": {
+    readonly method: "agent.command.locate";
+    readonly procedureType: "query";
+    readonly mutating: false;
+  };
   readonly "agent.command.stop": {
     readonly method: "agent.command.stop";
     readonly procedureType: "mutation";
@@ -314,8 +338,12 @@ export interface CommandMethodTypes {
     readonly result: SubscribeAcknowledgmentResponse;
     readonly emission: AgentCommandSubscribeFrame;
   };
+  readonly "agent.command.locate": {
+    readonly params: AgentCommandRequest;
+    readonly result: AgentCommandLocation;
+  };
   readonly "agent.command.stop": {
-    readonly params: AgentCommandStopRequest;
+    readonly params: AgentCommandRequest;
     readonly result: AgentCommandStopResponse;
   };
   readonly "agent.command.background": {
@@ -332,6 +360,11 @@ export const COMMAND_METHOD_DESCRIPTORS: CommandMethodDescriptors = /* @__PURE__
   "agent.command.subscribe": /* @__PURE__ */ Object.freeze({
     method: "agent.command.subscribe",
     procedureType: "subscription",
+    mutating: false,
+  }),
+  "agent.command.locate": /* @__PURE__ */ Object.freeze({
+    method: "agent.command.locate",
+    procedureType: "query",
     mutating: false,
   }),
   "agent.command.stop": /* @__PURE__ */ Object.freeze({

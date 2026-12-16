@@ -10,11 +10,7 @@ import { publishCommandRefusalSink } from "#renderer/registries/commands/refusal
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { DEFAULT_ROUTE } from "#renderer/routing/routes.js";
 import { createConsoleCommandExecutor } from "./executor.js";
-import {
-  LINE_READING_COMMAND_IDS,
-  type ComposerCommandLineHandlers,
-  noComposerCommandLineHandlers,
-} from "../line-handlers.js";
+import { LINE_READING_COMMAND_IDS, type ComposerCommandLineHandlers } from "../line-handlers.js";
 import { readComposerCommands } from "../registry-view.js";
 
 const FAILING_COMMAND_ID = "composer-executor-test.failing";
@@ -48,9 +44,7 @@ function toastSink(): Refusal[] {
 
 const withdrawals: (() => void)[] = [];
 
-function executorOverConsoleRegistry(
-  handlers: ComposerCommandLineHandlers = noComposerCommandLineHandlers(),
-) {
+function executorOverConsoleRegistry(handlers: ComposerCommandLineHandlers = new Map()) {
   return createConsoleCommandExecutor({
     readCommands: () => readComposerCommands(DEFAULT_ROUTE),
     readCommandLineHandlers: () => handlers,

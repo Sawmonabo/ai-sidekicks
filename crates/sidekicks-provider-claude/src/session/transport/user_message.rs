@@ -192,10 +192,13 @@ pub(crate) fn compose_claude_user_frame(
 /// first token, ending at the text's end or at whitespace, is a reset word. Leading whitespace,
 /// another case or a longer word reaches the model as written, as does narration, whose composed
 /// mark stops a command from running, so a caller skips the check for narration.
-pub(crate) fn is_reset_request(text: &str) -> bool {
+pub(crate) fn is_reset_request(text: &str, has_new_command: impl FnOnce() -> bool) -> bool {
     text.split(char::is_whitespace)
         .next()
-        .is_some_and(|first_token| CLAUDE_RESET_WORDS.contains(&first_token))
+        .is_some_and(|first_token| {
+            CLAUDE_RESET_WORDS.contains(&first_token)
+                && !(first_token == "/new" && has_new_command())
+        })
 }
 
 /// The `session.message.resetRefused` refusal of a message that would reset the session, which

@@ -78,6 +78,7 @@ async fn summarize_on_copy(
         &copy.thread_id,
         &copy.environment.environment_id,
         &copy.working_directory,
+        &copy.skill_pack,
         HANDOVER_SUMMARY_TEMPLATE,
     )
     .await?;

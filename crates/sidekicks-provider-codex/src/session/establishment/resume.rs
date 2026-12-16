@@ -15,9 +15,7 @@ use super::resumed_thread::{
 use super::{
     CodexInPlaceOutcome, CodexInPlaceResume, CodexSessionEstablishment, compose_failed_resume,
 };
-use crate::exec_relay::session_environments::{
-    SessionEnvironment, SessionEnvironmentKind, add_codex_session_environment,
-};
+use crate::exec_relay::session_environments::{SessionEnvironment, add_codex_session_environment};
 use crate::notification_routing::CodexRoutedFrames;
 use crate::service::supervisor::CodexService;
 use crate::session::calls::CodexSessionTask;
@@ -58,15 +56,24 @@ impl CodexSessionEstablishment {
     {
         // Stage both once for all writer retries. Frames wait on the session's task until adoption.
         let resumed = async {
-            let settings = task
+            let mut settings = task
                 .record
                 .fresh_thread_settings(&self.dependencies.services)
                 .await?;
+            settings.skill_pack = service.load_skill_pack(task.record.session_id).await?;
             let tool_servers = self.open_tool_servers(
                 &service,
                 task.record.session_id,
                 task.record.callback_tools(),
             )?;
+            crate::hooks::agents::prepare(
+                &mut settings,
+                &service,
+                task.record.session_id,
+                &task.record.provider_account_id,
+                tool_servers.as_ref(),
+            )
+            .await?;
             loop {
                 match self
                     .resume_thread(task.record, &settings, &service, tool_servers.as_ref())
@@ -170,6 +177,11 @@ impl CodexSessionEstablishment {
             }
         };
         let record = &mut *task.record;
+        if fork.is_none()
+            && let Some(hooks) = &settings.agent_hooks
+        {
+            hooks.bind_lead(&record.thread_id);
+        }
         record.thread_settings = settings;
         record.service = service;
         record.daemon_tool_servers = tool_servers;
@@ -186,6 +198,7 @@ impl CodexSessionEstablishment {
             .iter()
             .map(|listed| listed.id.clone())
             .collect();
+        record.daybreak_enabled = resumed.daybreak_enabled;
         record.declared_output_speed = resumed.declared_output_speed;
         record.reasoning_effort = resumed.reasoning_effort;
         record.note_resumed_profile(resumed.profile_fallback.take(), resumed.was_held);
@@ -233,10 +246,10 @@ impl CodexSessionEstablishment {
         add_codex_session_environment(
             service,
             &connection,
-            SessionEnvironment {
-                session_id: record.session_id,
-                kind: SessionEnvironmentKind::Conversation,
-            },
+            SessionEnvironment::conversation(
+                record.session_id,
+                record.thread_settings.agent.as_deref(),
+            ),
         )
         .await?;
         let _claim = service.begin_thread_claim();

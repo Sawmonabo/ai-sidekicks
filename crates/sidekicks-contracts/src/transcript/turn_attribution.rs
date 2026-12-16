@@ -131,6 +131,7 @@ pub fn transcript_run_stamp_at(
         position: source.position,
         epoch: source.epoch,
         superseded,
+        unseen: None,
     }
 }
 

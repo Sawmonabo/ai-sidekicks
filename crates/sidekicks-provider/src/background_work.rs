@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_policy::destructive_git::read_git_run_settings;
 use sidekicks_policy::shell_commands::{ShellLineReader, ShellLineReading, WordText, is_option};
 
@@ -19,12 +20,32 @@ pub struct BackgroundWorkForms {
 }
 
 // One provider's background work and the program names that run it.
+#[derive(Clone)]
 struct ProviderBackgroundWork {
+    provider: &'static str,
     command_names: Vec<&'static str>,
     work: &'static BackgroundWork,
 }
 
 impl BackgroundWorkForms {
+    /// Uses the selected provider's own refusal first where command names overlap. A command
+    /// starting another provider's background work is still refused.
+    pub fn for_provider(self: &Arc<Self>, provider: Option<&ProviderId>) -> Arc<Self> {
+        let Some(index) = provider.and_then(|id| {
+            self.providers
+                .iter()
+                .position(|forms| forms.provider == id.as_str())
+        }) else {
+            return Arc::clone(self);
+        };
+        if index == 0 {
+            return Arc::clone(self);
+        }
+        let mut providers = self.providers.clone();
+        providers[..=index].rotate_right(1);
+        Arc::new(Self { providers })
+    }
+
     /// The background work of each of `descriptors` that has any, in their order.
     pub fn of_providers(descriptors: &[&'static ProviderDescriptor]) -> Self {
         Self {
@@ -32,6 +53,7 @@ impl BackgroundWorkForms {
                 .iter()
                 .filter_map(|descriptor| {
                     Some(ProviderBackgroundWork {
+                        provider: descriptor.id,
                         command_names: descriptor.command_names().collect(),
                         work: descriptor.background_work.as_ref()?,
                     })
@@ -41,23 +63,24 @@ impl BackgroundWorkForms {
     }
 }
 
-/// The reason the agent reads when the line `reading` holds starts background work of one of
-/// `forms`' providers, or `None` when it starts none. The lines its listed programs hand a shell,
+/// The reason a command starts forbidden background work or runs one of the agent's
+/// `denied_programs`, or `None` if it does neither. The lines its listed programs hand a shell,
 /// the here-document or here-string a shell reads as its input on its own statement and the lines
 /// its git settings hand a shell are reread on `reader` and judged as the line is; a shell fed by
 /// a pipe or a file is not read; a line not read whole is also judged by the words it shows.
-pub fn refuse_background_work(
+pub fn refuse_shell_command(
     forms: &BackgroundWorkForms,
+    denied_programs: &[(&str, &'static str)],
     reader: &mut ShellLineReader,
     reading: &ShellLineReading,
 ) -> Option<&'static str> {
     // The strings still to judge, so a nesting depth costs a list entry and never a stack frame.
     let mut rereads: Vec<Arc<ShellLineReading>> = Vec::new();
-    if let Some(refusal) = refusal_in(forms, reader, reading, &mut rereads) {
+    if let Some(refusal) = refusal_in(forms, denied_programs, reader, reading, &mut rereads) {
         return Some(refusal);
     }
     while let Some(reread) = rereads.pop() {
-        if let Some(refusal) = refusal_in(forms, reader, &reread, &mut rereads) {
+        if let Some(refusal) = refusal_in(forms, denied_programs, reader, &reread, &mut rereads) {
             return Some(refusal);
         }
     }
@@ -66,7 +89,7 @@ pub fn refuse_background_work(
 
 /// Each of `forms`' background-work forms written plainly, `<program> <subcommand or flag>`, once
 /// each, for a provider's own deny rules at the levels that never ask; every other spelling is
-/// read by [`refuse_background_work`] in the provider's pre-tool hook.
+/// read by [`refuse_shell_command`] in the provider's pre-tool hook.
 pub fn plain_background_work_forms(forms: &BackgroundWorkForms) -> Vec<String> {
     let mut plain: Vec<String> = Vec::new();
     for provider in &forms.providers {
@@ -91,6 +114,7 @@ pub fn plain_background_work_forms(forms: &BackgroundWorkForms) -> Vec<String> {
 // words alone.
 fn refusal_in(
     forms: &BackgroundWorkForms,
+    denied_programs: &[(&str, &'static str)],
     reader: &mut ShellLineReader,
     reading: &ShellLineReading,
     rereads: &mut Vec<Arc<ShellLineReading>>,
@@ -101,10 +125,7 @@ fn refusal_in(
             for (index, word) in run.iter().enumerate() {
                 let program = word.rsplit('/').next().unwrap_or(word);
                 let arguments = run[index + 1..].iter().map(String::as_str);
-                if let Some(refusal) = forms
-                    .providers
-                    .iter()
-                    .find_map(|provider| background_work_refusal(provider, program, &arguments))
+                if let Some(refusal) = command_refusal(forms, denied_programs, program, &arguments)
                 {
                     return Some(refusal);
                 }
@@ -116,15 +137,28 @@ fn refusal_in(
         let settings = read_git_run_settings(reading, command);
         rereads.extend(settings.shell_lines().map(|line| reader.read(line)));
         let arguments = command.argument_words();
-        if let Some(refusal) = forms
-            .providers
-            .iter()
-            .find_map(|provider| background_work_refusal(provider, command.program(), &arguments))
+        if let Some(refusal) =
+            command_refusal(forms, denied_programs, command.program(), &arguments)
         {
             return Some(refusal);
         }
     }
     None
+}
+
+fn command_refusal<W: WordText>(
+    forms: &BackgroundWorkForms,
+    denied_programs: &[(&str, &'static str)],
+    program: impl WordText,
+    arguments: &(impl Iterator<Item = W> + Clone),
+) -> Option<&'static str> {
+    if let Some((_, reason)) = denied_programs.iter().find(|(name, _)| program.is(name)) {
+        return Some(*reason);
+    }
+    forms
+        .providers
+        .iter()
+        .find_map(|provider| background_work_refusal(provider, program, arguments))
 }
 
 // The provider's refusal when `program` with `arguments` is its own program in a background-work
@@ -179,7 +213,7 @@ fn names_background_subcommand<W: WordText>(
 mod tests {
     use sidekicks_policy::shell_commands::ShellLineReader;
 
-    use super::{BackgroundWorkForms, refuse_background_work};
+    use super::{BackgroundWorkForms, refuse_shell_command};
     use crate::driver::stand_in_providers::STAND_IN_PROVIDERS;
 
     #[test]
@@ -188,6 +222,8 @@ mod tests {
         let mut reader = ShellLineReader::new(4096);
         for (line, is_refused) in [
             ("stand-in-a --model opus agents", true),
+            ("sh -c 'env /bin/forbidden --run'", true),
+            ("echo forbidden", false),
             ("stand-in-a --background=yes x", true),
             (r#"stand-in-a "list the agents""#, false),
             (r#"sh -c "bash -c 'stand-in-a agents'""#, true),
@@ -200,7 +236,13 @@ mod tests {
         ] {
             let reading = reader.read(line);
             assert_eq!(
-                refuse_background_work(&forms, &mut reader, &reading).is_some(),
+                refuse_shell_command(
+                    &forms,
+                    &[("forbidden", "not available")],
+                    &mut reader,
+                    &reading
+                )
+                .is_some(),
                 is_refused,
                 "{line}"
             );

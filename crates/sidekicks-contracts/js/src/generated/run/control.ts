@@ -712,13 +712,14 @@ export type RunStateChangeEvent =
       timestamp: WireInstant;
     };
 /**
- * One delivery on `agent.run.subscribe`: a state change, a rollback, or the provider's safety hold
- * on the run's turn. The hold is a live detail only this stream carries, never written to the
- * session's history. None carries a tag; their closed members keep them apart.
+ * The run stream carries changes of state, rollbacks, recovery questions and answers, and live
+ * safety holds. Their closed members keep the deliveries apart.
  */
 export type RunStateStreamEvent =
   | RunStateChangeEvent
   | AgentRunRolledBackEvent
+  | AgentRunRecoveryRequestedPayload
+  | AgentRunRecoveryResolvedPayload
   | RunSafetyBufferingUpdatedPayload;
 /**
  * The value of each `agent.run.subscribe` notify: the changes since the previous frame, or
@@ -741,6 +742,28 @@ export type RunStateStreamFrame =
        * The head the stream carries on from.
        */
       headCursor: EventCursor;
+    };
+/**
+ * What the service found when it compared the resumed conversation with the session's record.
+ */
+export type RunRecoveryQuestion =
+  | {
+      kind: "providerAhead";
+      /**
+       * Opening message of the last agreed turn, or the start of the log before any agreement.
+       */
+      anchorCursor: EventCursor;
+      /**
+       * When the discrepancy is within a recorded turn, cut before its opening instead.
+       */
+      cutBeforeCursor?: EventCursor;
+    }
+  | {
+      kind: "daemonAhead";
+      /**
+       * How many turns are missing from the provider's context.
+       */
+      missingTurns: number;
     };
 /**
  * The person's answer when a resumed conversation and the service's record disagree. Provider
@@ -835,6 +858,48 @@ export interface AgentRunControlResponse {
   runVersion: number;
 }
 /**
+ * The question a resumed run is waiting for a person to answer.
+ */
+export interface AgentRunRecoveryRequestedPayload {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The halted run.
+   */
+  runId: RunId;
+  /**
+   * The provider whose record differs.
+   */
+  provider: ProviderId;
+  /**
+   * Which record is ahead and where.
+   */
+  question: RunRecoveryQuestion;
+}
+/**
+ * A range the provider's record lacks, up to this event, exclusive.
+ */
+export interface AgentRunRecoveryStepsUnseenPayload {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The run the rows belong to.
+   */
+  runId: RunId;
+  /**
+   * The provider whose record lacks these steps.
+   */
+  provider: ProviderId;
+  /**
+   * First event outside the agent's context, inclusive.
+   */
+  fromSequence: number;
+}
+/**
  * Answers the recovery question a restart left a run halted on (`agent.run.recovery.resolve`).
  */
 export interface AgentRunRecoveryResolveRequest {
@@ -903,12 +968,15 @@ export interface AgentRunSubscribeRequest {
 }
 
 export {
+  validateAgentRunRecoveryRequestedPayload,
   validateAgentRunRecoveryResolvedPayload,
   validateAgentRunRecoveryStepsAddedPayload,
+  validateAgentRunRecoveryStepsUnseenPayload,
   validateAgentRunRolledBackEvent,
   validateProcessExit,
   validateRunFailureCategory,
   validateRunRecoveryChoice,
+  validateRunRecoveryQuestion,
   validateRunStateChangeEvent,
   validateStopTrigger,
 } from "../checks/run/control.js";

@@ -9,6 +9,13 @@
 // reads its key. Held with the session store, so a transcript mounted again draws the sends as
 // they were, and none is written anywhere.
 
+import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
+import type { ProjectedSessionEvent } from "./entities/vocabulary.js";
+import { readWireString } from "#renderer/lib/wire/strings.js";
+import type {
+  AgentQueueItemCreateRequest,
+  QueueItemSummary,
+} from "@ai-sidekicks/contracts/run/queue";
 import type { RefusalFolder } from "#renderer/lib/refusal/extensions.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 
@@ -71,10 +78,20 @@ export interface FailedSend {
 /** What one session's store holds of this window's sends, in the order they were pressed. */
 export type SentMessageEntry = SentMessage | FailedSend;
 
+/** A lost reply follows only the draft revision restored from that press. */
+export interface UnansweredSend {
+  readonly rowKey: string;
+  readonly request: AgentQueueItemCreateRequest;
+  readonly forget: () => void;
+  confirmed: boolean;
+  onConfirmation?: () => void;
+}
+
 /** One session's sent messages and failed sends, published to the transcript that draws them. */
 export class SentMessages {
   readonly #changes = new Emitter<void>("sent messages");
   #entries: readonly SentMessageEntry[] = [];
+  readonly #unanswered = new Map<string, UnansweredSend>();
   #hasViewClosed = false;
 
   /** The entries as they stand, one array between changes. */
@@ -82,6 +99,43 @@ export class SentMessages {
 
   /** Watch the entries. */
   public subscribe = (listener: () => void): (() => void) => this.#changes.subscribe(listener);
+
+  /** Track a possible acceptance through reconnect, even while its failure line is hidden. */
+  public awaitConfirmation(request: AgentQueueItemCreateRequest, rowKey: string): UnansweredSend {
+    const key = request.clientIdempotencyKey;
+    const send: UnansweredSend = {
+      rowKey,
+      request,
+      confirmed: false,
+      forget: () => {
+        if (this.#unanswered.get(key) === send) {
+          this.#unanswered.delete(key);
+        }
+      },
+    };
+    this.#unanswered.set(key, send);
+    return send;
+  }
+
+  /** Whether there is a lost reply to match against a fresh queue or transcript. */
+  public get hasUnanswered(): boolean {
+    return this.#unanswered.size > 0;
+  }
+
+  /** A late acknowledgment withdraws its failure and only that press's untouched hand-back. */
+  public confirm(keys: ReadonlyMap<string, string>): void {
+    for (const [key, send] of this.#unanswered) {
+      if (keys.has(key)) {
+        send.confirmed = true;
+        send.forget();
+        send.onConfirmation?.();
+      }
+    }
+    const kept = this.#entries.filter((entry) => entry.kind !== "failed" || !keys.has(entry.key));
+    if (kept.length !== this.#entries.length) {
+      this.#publish(kept);
+    }
+  }
 
   /** A message left at the press: it is drawn under `message.key` from now on. */
   public press(message: Omit<SentMessage, "kind" | "queueItemId">): void {
@@ -116,10 +170,14 @@ export class SentMessages {
   }
 
   /** The service has the message pressed under `key`, as the queue item `queueItemId`. */
-  public settle(key: string, queueItemId: string): void {
+  public settle(key: string, queueItemId: string, requestKey?: string): void {
     this.#publish(
       this.#entries.map((entry) =>
-        entry.kind === "sent" && entry.key === key ? { ...entry, queueItemId } : entry,
+        entry.kind === "sent" &&
+        entry.key === key &&
+        (requestKey === undefined || (entry.clientIdempotencyKey ?? entry.key) === requestKey)
+          ? { ...entry, queueItemId }
+          : entry,
       ),
     );
   }
@@ -136,7 +194,7 @@ export class SentMessages {
     editOf: string,
     clientIdempotencyKey?: string,
   ): () => void {
-    const before = this.#entries;
+    const restored = this.#entries.find((entry) => entry.key === key);
     const edited: SentMessage = {
       kind: "sent",
       key,
@@ -146,12 +204,15 @@ export class SentMessages {
       ...(clientIdempotencyKey === undefined ? {} : { clientIdempotencyKey }),
     };
     this.#publish(
-      before.some((entry) => entry.key === key)
-        ? before.map((entry) => (entry.key === key ? edited : entry))
-        : [...before, edited],
+      restored === undefined
+        ? [...this.#entries, edited]
+        : this.#entries.map((entry) => (entry.key === key ? edited : entry)),
     );
     return () => {
-      const restored = before.find((entry) => entry.key === key);
+      const current = this.#entries.find((entry) => entry.key === key);
+      if (current?.kind !== "sent" || current.clientIdempotencyKey !== clientIdempotencyKey) {
+        return;
+      }
       this.#publish(
         restored === undefined
           ? this.#entries.filter((entry) => entry.key !== key)
@@ -186,10 +247,11 @@ export class SentMessages {
       this.#publish(this.#entries.filter((entry) => entry.key !== failed.key));
       return;
     }
+    const failure: FailedSend = { kind: "failed", ...failed };
     this.#publish(
-      this.#entries.map((entry) =>
-        entry.kind === "sent" && entry.key === failed.key ? { kind: "failed", ...failed } : entry,
-      ),
+      this.#entries.some((entry) => entry.key === failed.key)
+        ? this.#entries.map((entry) => (entry.key === failed.key ? failure : entry))
+        : [...this.#entries, failure],
     );
   }
 
@@ -225,4 +287,28 @@ export class SentMessages {
     this.#entries = entries;
     this.#changes.emit();
   }
+}
+
+/** An acknowledgment can arrive on either stream, even before the create reply. */
+export function reportedMessages(
+  events: readonly ProjectedSessionEvent[],
+  items: readonly QueueItemSummary[],
+): ReadonlyMap<string, string> {
+  const byKey = new Map<string, string>();
+  for (const event of events) {
+    if (event.kind !== USER_MESSAGE_EVENT_TYPE) {
+      continue;
+    }
+    const id = readWireString(event.payload?.["queueItemId"]);
+    const key = event.payload?.["clientIdempotencyKey"];
+    if (id !== undefined && typeof key === "string") {
+      byKey.set(key, id);
+    }
+  }
+  for (const item of items) {
+    if (item.kind === "message" && item.clientIdempotencyKey !== undefined) {
+      byKey.set(item.clientIdempotencyKey, item.id);
+    }
+  }
+  return byKey;
 }

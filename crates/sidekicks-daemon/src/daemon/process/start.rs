@@ -43,6 +43,7 @@ use tokio::runtime::Handle;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
 
+use crate::agent_tools::bridge::{AgentBridge, Callers};
 use crate::agent_tools::session::list::SessionLineReads;
 use crate::bootstrap::{SecureDefaults, SecureDefaultsConfig};
 use crate::daemon::artifact_methods::{ArtifactMethodsDeps, register_artifact_methods};
@@ -410,7 +411,7 @@ impl DaemonProcess {
         );
         let backups = Backups::new(BackupDeps {
             writer: Arc::clone(&writer),
-            event_log,
+            event_log: Arc::clone(&event_log),
             reads: Arc::clone(&reads),
             truncation,
             settings: Arc::clone(&settings),
@@ -530,6 +531,7 @@ impl DaemonProcess {
             },
         )
         .await?;
+        self.workflows = Some(inputs.workflows);
         // Before the recovery pass and any session start, so every held request reaches it.
         let pricing = build_pricing(PricingStart {
             providers: &providers,
@@ -594,12 +596,33 @@ impl DaemonProcess {
         let offered_session_tools = Arc::clone(&inputs.offered_session_tools);
         // Before the socket and the recovery pass, whose resumes are the first spawns.
         self.tool_server = register_tool_server(ToolServerStart {
+            bridge: Arc::new(AgentBridge {
+                queue: Arc::downgrade(&session.queue),
+                interventions: Arc::downgrade(&session.interventions),
+                providers: Arc::downgrade(&providers.registry),
+                reads: Arc::clone(&reads),
+                writer: Arc::clone(&writer),
+                log: event_log,
+                damage: Arc::clone(&session_directory.read_damaged_from_sequence),
+                scheduler: Arc::clone(&scheduler),
+                stop: self.work_stop.clone(),
+                callers: Callers::default(),
+            }),
             ports: &providers.ports,
             providers: Arc::clone(&providers.registry),
             listener: tool_server_listener,
             listener_stop: tool_server_stop,
             key: tool_server_key.expect("the tool-server key's read does not panic"),
             offered: inputs.offered_session_tools,
+            workflows: crate::agent_tools::workflow::WorkflowExecutor {
+                device_id: machine_device_id.clone(),
+                tools: self
+                    .workflows
+                    .as_ref()
+                    .expect("workflows start before the tool server")
+                    .tools(&providers),
+                approvals: Arc::clone(&session.approvals.callbacks),
+            },
             directory: session_directory,
             pool: Arc::clone(&reads),
             line_reads: SessionLineReads::new(Arc::clone(&reads), &StoredPlanHolds),
@@ -613,7 +636,7 @@ impl DaemonProcess {
                     .branches,
             ),
             sessions: Arc::clone(&session.sessions),
-            check: Arc::clone(&session.approvals.check),
+            approvals: Arc::clone(&session.approvals.callbacks),
         })
         .map_err(DaemonStartError::ToolServer)?;
         let offered_session_tools = offered_session_tools
@@ -733,6 +756,7 @@ impl DaemonProcess {
         // After the pass, so no read or window start meets a run the last stop left live.
         provider_accounts.start(&followers).await?;
         self.provider_accounts = Some(provider_accounts);
+        inputs.cloud.resume().await;
         // After the pass too, so the repricing's start pass meets no run the last stop left live.
         self.pricing = Some(pricing.start(&self.work_stop, !is_isolated));
         // After the sweep, so a delivery the stop left pending is decided before it is sent.
@@ -794,13 +818,11 @@ impl DaemonProcess {
         // After the first reads, so each provider's read joins what its start runs.
         self.mcp_attribution_fills = Some(McpAttributionFills::start(
             mcp_inventory,
-            Arc::clone(
-                self.repo
-                    .as_ref()
-                    .expect("the repository services are built before their work begins")
-                    .mounts
-                    .attach_notice(),
-            ),
+            self.repo
+                .as_ref()
+                .expect("the repository services are built before their work begins")
+                .mounts
+                .attach_notice(),
             self.work_stop.clone(),
         ));
         // Recovery has settled the interrupted runs and the catalogs can now recheck each move.
@@ -820,6 +842,21 @@ impl DaemonProcess {
                 "a session's waiting runs could not be recovered, so they wait for its next send"
             );
         }
+        if has_recovery_run {
+            let status = &self.database.as_ref().expect("the database is open").status;
+            self.workflows
+                .as_ref()
+                .expect("workflows start before recovery")
+                .engine
+                .recover(|session_id| status.read_session_write_refusal(session_id).is_none())
+                .await
+                .map_err(DaemonStartError::WorkflowRecovery)?;
+        }
+        self.workflows
+            .as_ref()
+            .expect("workflows start before recovery")
+            .triggers
+            .start();
         self.process_state.mark_ready();
         tracing::info!(
             process_id = std::process::id(),

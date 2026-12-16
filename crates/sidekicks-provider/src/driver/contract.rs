@@ -18,7 +18,9 @@ use sidekicks_contracts::provider::declaration::{ProviderRow, ProviderSessionOpt
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
+use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
+use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_contracts::session::controls::methods::TerminalProviderSession;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -28,13 +30,14 @@ use crate::command::channel::stop::StoppedCommandParties;
 use crate::command::helper_background::HelperBackgroundParams;
 use crate::driver::agent_tools::AgentToolCaller;
 use crate::driver::attachments::PictureRefusal;
+use crate::driver::context_window::CompactionSetting;
 use crate::driver::contract::account::ProviderAccountLegs;
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
 use crate::driver::contract::params_and_results::{
     ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, LeadBindingCheckParams,
-    LeadReadParams, LeadReading, ListModelsParams, ListModesParams, ListProviderCommandsParams,
-    ObservedBinding, ProviderCommandsSubscription, ProviderReportedLevel, RespondToRequestParams,
+    LeadReadParams, ListModelsParams, ListModesParams, ListProviderCommandsParams, ObservedBinding,
+    ProviderCommandsSubscription, ProviderReportedLevel, RespondToRequestParams,
     SessionProcessState, StandaloneTerminalSession, StartRunParams,
 };
 use crate::driver::contract::plan_verdict::{AnswerPlanParams, PlanVerdictAnswer};
@@ -52,6 +55,7 @@ use crate::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
 };
 use crate::driver::message_handing::MessageHanding;
+use crate::driver::record_reading::{ReadRecordParams, RecordReading};
 use crate::driver::rewind::{
     RewindConversationParams, RewindConversationResult, RewindTargetAsk, RewindTargetPresence,
 };
@@ -65,10 +69,10 @@ use crate::driver::run_control::{
 use crate::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, ClearSessionGoalParams, CloseSessionParams,
     CreateSessionParams, DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult,
-    EndKeptTurnsParams, ExportHandoverBriefParams, KeptTurnsEnding, MoveSessionToForkParams,
-    MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
-    ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
-    SessionCommandAnswer, SetSessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
+    EndKeptTurnsParams, ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding,
+    MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildChange,
+    ProviderCommandsListener, ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams,
+    RevokeRuleParams, SetSessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
     StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
     UpdateSessionModeParams,
 };
@@ -95,7 +99,21 @@ pub mod sign_in;
 /// [`DriverError::Refused`]; an operation gated on a capability flag the driver does not declare
 /// is refused as `provider.capability.unsupported` before it reaches the driver.
 #[cfg_attr(any(test, feature = "test-support"), mockall::automock)]
-pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
+pub trait ProviderDriver:
+    hook_command::HookCommandAnswering
+    + super::command_sandbox::StepCommands
+    + super::native_helpers::NativeHelpers
+    + super::agent_run::AgentRunDriver
+    + super::plugin::ProviderPluginAccess
+    + super::import::ProviderConversationAccess
+    + super::skill::SkillInventory
+    + crate::voice::VoiceProvider
+    + Send
+    + Sync
+{
+    /// The provider's own cloud actions, absent when it offers none.
+    fn cloud_tasks(&self) -> Option<crate::cloud::ProviderCloudTasks>;
+
     /// Opens a provider session and binds its spawn-time legs.
     fn create_session(
         &self,
@@ -109,10 +127,8 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
         params: ResumeSessionParams,
     ) -> BoxFuture<'_, Result<DriverResumeResult, DriverError>>;
 
-    /// Ends on the provider each turn a restart kept running in a session the start does not
-    /// resume. Answers once the driver holds the session for the work, which then runs on the
-    /// driver's own tasks under `params.stop`, each turn's outcome logged; the ending answered
-    /// resolves once that work has ended.
+    /// Ends kept turns the daemon will not resume. The returned handle settles when the
+    /// driver's cleanup under `params.stop` finishes.
     fn end_kept_turns(
         &self,
         params: EndKeptTurnsParams,
@@ -137,44 +153,44 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
         params: ApplyInterventionParams,
     ) -> BoxFuture<'_, Result<ApplyInterventionResponse, DriverError>>;
 
-    /// Forks the provider conversation at a recorded position and moves the session onto the
-    /// fork, touching no files (gated on `sessionFork`); `Degraded` reports the fallback a driver
-    /// took instead.
+    /// Copies through the selected message into an independent session at rest. A refusal
+    /// leaves the source unchanged and no copy to close (gated on `sessionFork`).
+    fn fork_session(
+        &self,
+        params: ForkSessionParams,
+    ) -> BoxFuture<'_, Result<ProviderSessionHandle, DriverError>>;
+
+    /// Whether agents stopped by a conversation cut can resume.
+    fn can_resume_agents_after_cut(&self) -> bool {
+        true
+    }
+
+    /// Moves the session onto a fork at a recorded position (gated on `sessionFork`).
     fn move_session_to_fork(
         &self,
         params: MoveSessionToForkParams,
     ) -> BoxFuture<'_, Result<MoveSessionToForkResult, DriverError>>;
 
-    /// Cuts the bound conversation in place, never touching files; a running turn is stopped
-    /// first (gated on `rollback`).
+    /// Cuts the bound conversation in place or restarts it on a fork after agreement.
+    /// Stops a running turn and never touches workspace files (gated on `rollback`).
     fn rewind_conversation(
         &self,
         params: RewindConversationParams,
     ) -> BoxFuture<'_, Result<RewindConversationResult, DriverError>>;
 
-    /// Reads from the provider's own record whether the bound conversation still holds the
-    /// person's message `params.target_message_id` or already ends before it, so a retried undo
-    /// never cuts twice (gated on `rollback`). Answers `CutAway` only where the record shows the
-    /// message once held and no longer in the conversation, `UnconfirmedCut` where only the
-    /// provider's own cut can confirm it gone, and `Held` wherever it cannot tell; fails as the
-    /// read fails. With its own record empty, as after a restart, a driver reads the provider's
-    /// stored history. Asked when [`rewind_target_ask`](Self::rewind_target_ask) says.
+    /// Checks the target before stopping work and again when the provider refuses a cut.
+    /// The provider's record distinguishes an earlier cut from a missing source or a message
+    /// that might require a restart. Fails if the record cannot be read.
     fn read_rewind_target(
         &self,
         params: RewindConversationParams,
     ) -> BoxFuture<'_, Result<RewindTargetPresence, DriverError>>;
 
-    /// When an undo asks [`read_rewind_target`](Self::read_rewind_target): before its cut, or once
-    /// the cut came back refused for a message the provider does not hold. A fixed fact of the
-    /// driver, like [`message_handing`](Self::message_handing).
+    /// Whether the driver's cut needs a second read of the target after refusal.
     fn rewind_target_ask(&self) -> RewindTargetAsk;
 
-    /// Brings the driver's own record of the bound conversation to a cut before the person's
-    /// message `params.target_message_id` that the provider already made, as a landed
-    /// `rewind_conversation` leaves it, asking the provider for no cut (gated on `rollback`);
-    /// called once `read_rewind_target` answered `CutAway`, so the next act reads the conversation
-    /// as it is. A driver whose record already holds the cut, as Codex's does, does nothing. Fails
-    /// as a read of the provider's record fails.
+    /// Updates the driver's record after `CutAway`, without asking the provider to cut
+    /// again (gated on `rollback`). Fails if the record cannot be read.
     fn adopt_conversation_rewind(
         &self,
         params: RewindConversationParams,
@@ -217,12 +233,21 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
         params: ResumeRunParams,
     ) -> BoxFuture<'_, Result<ResumeRunOutcome, DriverError>>;
 
-    /// Looks messages a resume sent with no answer back up in the provider's own record of the
-    /// conversation by their ids, answering the ones it holds; called only once no live provider
-    /// process still holds them for a turn of its own, at the run's end for a provider whose
-    /// process keeps nothing past it and at the process's end otherwise. Fails when the record is
-    /// unreadable, or with [`DriverError::Unanswered`] when the read got no answer back, which the
-    /// next settle retries.
+    /// Reads the active provider record beyond the last matching message or tool call.
+    fn read_record_after(
+        &self,
+        params: ReadRecordParams,
+    ) -> BoxFuture<'_, Result<RecordReading, DriverError>>;
+
+    /// Releases live notifications held for the resumed record, omitting starts already written.
+    fn release_resumed_deliveries(
+        &self,
+        session_id: SessionId,
+        written_item_ids: std::collections::BTreeSet<String>,
+    ) -> BoxFuture<'_, Result<(), DriverError>>;
+
+    /// Finds handed messages in the provider's conversation once no live process holds them.
+    /// An unreadable record fails the lookup. An unanswered request waits for the next settle.
     fn find_taken_messages(
         &self,
         params: FindTakenMessagesParams,
@@ -274,10 +299,7 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
         None
     }
 
-    /// The advisor a new session is born with, as the app's own row values `app_values` pick it:
-    /// a fixed fact of the driver, like [`message_handing`](Self::message_handing). `None` on a
-    /// provider that offers no advisor or where the app never set one, so the provider's own
-    /// setting holds; `Some(None)` for no advisor; `Some(model)` for one.
+    /// The app's advisor pick, including an explicit off, or none to keep the provider's setting.
     #[expect(
         unused_variables,
         reason = "only a driver whose provider offers an advisor reads the app's values"
@@ -286,21 +308,14 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
         None
     }
 
-    /// Whether a run started on `session_id` now brings a provider process up, which the memory
-    /// gate weighs before the start; `false` when one already serves the session. A session with
-    /// no live process is weighed on `provider_account_id`, the account the run is admitted
-    /// against, since it may not have run yet.
+    /// Whether a run here starts a process against this account for the memory gate.
     fn starts_process(
         &self,
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, bool>;
 
-    /// The skills `picks` names as the provider loads them for `session_id`, in the order picked,
-    /// read on `provider_account_id`'s account (as [`starts_process`](Self::starts_process) takes
-    /// it) where no live process serves the session; a provider that takes a pick as its text
-    /// answers each by its name and folder. Fails with [`DriverError::SkillNotListed`] for a pick
-    /// the provider's own list does not name in that folder.
+    /// Resolves picks in order or refuses an unlisted pick with [`DriverError::SkillNotListed`].
     fn resolve_skill_picks(
         &self,
         session_id: SessionId,
@@ -379,44 +394,34 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
     /// Closes one session.
     fn close_session(&self, params: CloseSessionParams) -> BoxFuture<'_, Result<(), DriverError>>;
 
-    /// Settles the tool calls a session held in the background. At rest after a restart or the
-    /// person's Stop of the daemon, while no process of it runs: each ends as the provider kept it
-    /// or as the restart or Stop ended it, one its record keeps under a Stop waits for the next
-    /// resume, and every one of a closed session ends, a task still running on its server stopped
-    /// first. For an undo, the calls it names end stopped on the session's live process, each close
-    /// recorded before the settle answers; fails `NoLiveSession` for an undo with no live process.
+    /// Settles background calls on stop, recovery or undo. Undo needs a live process and
+    /// records each close before it answers.
     fn settle_held_tool_calls(
         &self,
         params: SettleHeldToolCallsParams,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 
-    /// Names a session from its first exchange in one short pass of the provider's own: through
-    /// the provider's naming verb on the session's live leg when it has one and the verb answers
-    /// with a name, else, when no leg is live or the verb fails or returns no name, in a one-shot
-    /// pass of the provider's program on the account the session's leg runs on. `None` only when
-    /// both returned no name, or the session never ran. A pass whose `cancel` fires ends at once
-    /// and returns `None`, and so does one that runs past the driver's own bound on the whole pass,
-    /// which stops what it started as a cancel does. The pass's spend is recorded on
-    /// `params.binding_id` as the session's own, counted toward no run.
+    /// Names a session from its first exchange on the live leg or its account, recording spend
+    /// against its binding. A cancellation, timeout or missing name answers `None`.
     fn name_session(
         &self,
         params: NameSessionParams,
     ) -> BoxFuture<'_, Result<Option<String>, DriverError>>;
 
-    /// Tells the provider the name the session now goes by, so its own session list shows that
-    /// name: through the provider's rename verb on the session's live leg when it has one, else
-    /// on the provider's stored session, on the account its stored leg ran on, where the provider
-    /// renames one at rest; a session that never ran has nothing to rename and answers `Ok`.
-    /// Fails with the driver's error when the provider did not take it, a session it cannot
-    /// rename at rest among them.
+    /// Renames a live or stored session on its account, failing if the provider refuses.
+    /// A session that never ran has no name to change.
     fn tell_session_name(
         &self,
         session_id: SessionId,
         name: String,
+        is_automatic: bool,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 
     /// Resolves the lead for a draft without a turn. Fails when the provider cannot be read.
-    fn read_lead(&self, params: LeadReadParams) -> BoxFuture<'_, Result<LeadReading, DriverError>>;
+    fn read_lead(
+        &self,
+        params: LeadReadParams,
+    ) -> BoxFuture<'_, Result<ProviderLeadReadResponse, DriverError>>;
 
     /// The provider's models for a session's model control, read against the account the params
     /// name, or the provider's current account where they name none.
@@ -429,9 +434,7 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
     /// process. A refused option answers `agent.providerAxisInvalid`.
     fn check_lead_binding(&self, params: LeadBindingCheckParams) -> Result<(), DriverError>;
 
-    /// The levels the provider runs for a session's level control, as modes: read against the
-    /// model the params name on their account, or the current account where they name none; with
-    /// no model, the levels this system runs.
+    /// The modes for this account and model, defaulting to the current account and system.
     fn list_modes(
         &self,
         params: ListModesParams,
@@ -440,26 +443,18 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
     /// The driver's capability flags, tool declarations and provider version, read live.
     fn get_capabilities(&self) -> BoxFuture<'_, Result<GetCapabilitiesResult, DriverError>>;
 
-    /// Reads the provider's MCP servers for `request`: what its config, its project roots, its
-    /// plugins and its accounts declare, and what each root's sessions load. A refresh reads again
-    /// what the driver keeps between reads; the request's probe scope names the bindings the driver
-    /// probes, each started as the driver's own declaration of it says.
+    /// Reads declared and loaded tool servers for the requested roots, accounts and bindings.
     fn read_mcp_servers(
         &self,
         request: McpServersReadRequest,
     ) -> BoxFuture<'_, Result<ProviderMcpServersReading, DriverError>>;
 
-    /// Asks each live session of the provider to report its MCP servers' status again, which the
-    /// inventory calls once a refresh's reading has replaced what reported names resolve to; a
-    /// provider whose sessions report again on their own asks nothing.
+    /// Requests fresh tool server status where sessions need a prompt to send it.
     fn reread_live_mcp_statuses(&self) -> BoxFuture<'_, ()> {
         Box::pin(async {})
     }
 
-    /// What the provider's own config holds for `binding`, with the version and files a write
-    /// after it is checked against; a provider whose config keeps no switch never answers one.
-    /// Refuses `mcp.server.configUnreadable` where the system refused access to the file that
-    /// holds the binding's entry, and fails as the provider's config cannot otherwise be read.
+    /// Reads a server's config and version for a later write. Refuses unreadable config.
     fn observe_mcp_server(
         &self,
         binding: McpServerBindingRef,
@@ -696,6 +691,13 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
     /// request, which the daemon reads under the session's transition lock.
     fn session_process_state(&self, session_id: &SessionId) -> SessionProcessState;
 
+    /// Applies the live session's compaction setting from its next turn. Fails on refusal.
+    fn update_auto_compact(
+        &self,
+        session_id: SessionId,
+        setting: Option<CompactionSetting>,
+    ) -> BoxFuture<'_, Result<(), DriverError>>;
+
     /// Moves the session between Build and Plan from its next turn.
     fn update_session_mode(
         &self,
@@ -803,10 +805,8 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// The sessions a person typed in a terminal that run on their own, outside any service the
-    /// daemon runs, read as they are now; the sessions the daemon hosts are never among them.
-    /// Empty for a provider whose terminal sessions run only inside its shared service. Fails when
-    /// the provider's record of them cannot be read.
+    /// Lists terminal sessions outside any shared service, excluding sessions the daemon hosts.
+    /// Fails when the provider's record cannot be read.
     fn list_standalone_terminal_sessions(
         &self,
     ) -> BoxFuture<'_, Result<Vec<StandaloneTerminalSession>, DriverError>> {
@@ -840,36 +840,23 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    /// Reads the whole address each of `requests`' server entries declares, the one the provider
-    /// connects to, answering one reading per request in their order: its user name and query kept
-    /// and its variables filled as the provider fills them, each config the requests share read
-    /// once. The addresses are held only in memory. A reading fails with
-    /// [`DriverError::NoPersonServerEntry`] for a connector and for a binding whose entry declares
-    /// no remote server, and as its read fails.
+    /// Resolves addresses as the provider does, in request order, keeping them only in memory.
+    /// Fails for a connector, an unreadable entry or one without a remote server.
     fn read_mcp_server_addresses(
         &self,
         requests: Vec<McpServerAddressRead>,
     ) -> BoxFuture<'_, Vec<Result<McpServerAddressReading, DriverError>>>;
 
-    /// The secret of the client the server's owner issued, read for `request`'s entry where the
-    /// provider's own client reads it at a sign-in; `None` where the entry names no client id or
-    /// the provider keeps no secret for it. The secret is held only in memory. Fails with
-    /// [`DriverError::NoPersonServerEntry`] as the address read does, and as the entry, the
-    /// provider's credential store or the program that prints the secret fails, so an unreadable
-    /// secret never reads as none.
+    /// Reads the owner secret, kept only in memory. Returns none for a secretless client
+    /// and fails when a configured secret or its source cannot be read.
     fn read_mcp_owner_client_secret(
         &self,
         request: McpServerAddressRead,
     ) -> BoxFuture<'_, Result<Option<SecretString>, DriverError>>;
 
-    /// What a sign-in to `request`'s server reads from its entry, each config the reads share read
-    /// once: the whole address, as [`ProviderDriver::read_mcp_server_addresses`] reads it; the
-    /// redirect the provider's own client sends, where the provider's rule sets one an owner may
-    /// have registered, `None` where the entry's declared callback is the whole of it or the
-    /// provider listens on a free port at a path it registers itself; and, where
-    /// `is_owner_client_secret_read`, the secret as
-    /// [`ProviderDriver::read_mcp_owner_client_secret`] reads it. Fails as those reads fail, the
-    /// address's `NoPersonServerEntry` included.
+    /// Reads the address, any provider-specified redirect and, when requested, the owner client
+    /// secret from the server's sign-in entry in one pass. Fails as the address or secret read
+    /// does, including `NoPersonServerEntry`.
     fn read_mcp_sign_in_entry(
         &self,
         request: McpServerAddressRead,

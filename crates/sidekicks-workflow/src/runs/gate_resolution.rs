@@ -33,7 +33,10 @@ const INSERT_GATE_RESOLUTION_SQL: &str = "INSERT INTO workflow_gate_resolutions 
     (SELECT COALESCE(MAX(sequence), 0) + 1 FROM workflow_gate_resolutions
       WHERE workflow_run_id = @workflow_run_id),
     @node_id, @gate_kind, @approval_category, @approval_request_id, @outcome, @device_id,
-    @resolved_at, @decision_context
+    @resolved_at, CASE WHEN @node_id IS NULL THEN
+      json_set(@decision_context, '$.runCount',
+        (SELECT chain_run_count FROM workflow_runs WHERE id = @workflow_run_id))
+    ELSE @decision_context END
   )";
 
 /// One answer to a gate of a run, as the approval side hands it over: every member of its row but
@@ -123,10 +126,6 @@ pub fn gate_resolution_statement(answer: &WorkflowGateAnswer) -> WriteStatement 
 
 /// The `workflow.gate.resolved` event of `answer` in the run `keys` names, written in the same
 /// write as the answer's row.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the approval side's gate answers and Keep going")
-)]
 pub(crate) fn gate_resolved_payload(
     answer: &WorkflowGateAnswer,
     keys: RunEventKeys,

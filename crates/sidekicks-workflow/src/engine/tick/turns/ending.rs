@@ -3,6 +3,7 @@
 //! over writing its ending, a run a stop ended once none of its steps runs, is held, pending or
 //! waiting, and a run no stop touched once every step settled.
 
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
@@ -14,6 +15,7 @@ use tokio::sync::oneshot;
 
 use super::reports::stop_steps;
 use super::{EngineTick, ReadiedNext, RunTurn};
+use crate::engine::event_record::EngineDecision;
 use crate::engine::results::run_posts_results;
 use crate::engine::tick::commit::RunEnding;
 use crate::engine::tick::commit::SessionEventId;
@@ -27,10 +29,6 @@ use crate::engine::tick::{StepReport, StepReportKind, StepSettlement};
 pub(crate) type RunCancelReply = oneshot::Sender<Result<SessionEventId, RunCancelRefusal>>;
 
 /// A person's cancel of a run, as it reaches the tick.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the run cancel handler, which sends it")
-)]
 pub(crate) struct RunCancelIntake {
     /// The run.
     pub(crate) run_id: WorkflowRunId,
@@ -77,6 +75,12 @@ impl EngineTick {
                 return;
             }
             Some(RunEnding::Completed | RunEnding::Failed { .. } | RunEnding::Crashed { .. }) => {
+                live.record
+                    .decision(
+                        None,
+                        EngineDecision::Refused(RefusalCode::WorkflowRunNotCancelable),
+                    )
+                    .await;
                 let _unheard = reply.send(Err(RunCancelRefusal::Ending));
                 return;
             }
@@ -87,6 +91,12 @@ impl EngineTick {
         }
         // The run is over and completes in this turn's write.
         if live.steps.is_empty() && turn.readied.is_empty() {
+            live.record
+                .decision(
+                    None,
+                    EngineDecision::Refused(RefusalCode::WorkflowRunNotCancelable),
+                )
+                .await;
             let _unheard = reply.send(Err(RunCancelRefusal::Ending));
             return;
         }
@@ -191,7 +201,7 @@ impl EngineTick {
 }
 
 /// The step of `live` the run cap cuts: the earliest of its steps running, parked on a failure or
-/// a stop, or parked on a spent account that is not already winding down, else its earliest live
+/// a stop, a spent account or a timer that is not already winding down, else its earliest live
 /// step; `None` with no step live.
 fn capped_step(live: &LiveRun) -> Option<&LiveStep> {
     let is_running_or_parked = |live_step: &&LiveStep| {
@@ -201,7 +211,10 @@ fn capped_step(live: &LiveRun) -> Option<&LiveStep> {
                 | WorkflowStepStatus::Failed
                 | WorkflowStepStatus::Stopped => true,
                 WorkflowStepStatus::Waiting => {
-                    live_step.wait_cause == Some(WorkflowWaitCause::Account)
+                    matches!(
+                        live_step.wait_cause,
+                        Some(WorkflowWaitCause::Account | WorkflowWaitCause::Timer)
+                    )
                 }
                 WorkflowStepStatus::Pending
                 | WorkflowStepStatus::WaitingMemory

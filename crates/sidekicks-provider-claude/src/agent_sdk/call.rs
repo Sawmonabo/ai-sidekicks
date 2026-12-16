@@ -11,8 +11,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use semver::Version;
-use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::{PathRules, Spawner};
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_platforms::{PathRules, Spawner, create_private_folder};
 use sidekicks_provider::driver::DriverServices;
 use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
 use sidekicks_provider::port::bun_program::{BunProgram, BunUnavailable};
@@ -22,11 +22,12 @@ use sidekicks_std::child_run::ChildRunError;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_store::data_folder::tools_folder;
-use tokio::sync::{OnceCell, watch};
+use tokio::sync::watch;
 use tokio::time::{Instant, timeout_at};
 use tokio_util::task::TaskTracker;
 
 use super::{AgentSdkFetchError, AgentSdkModule, ClaudeAgentSdk, SDK_FILE_NAME};
+use crate::spawn::settings::private_file::compose_claude_private_files_folder;
 
 /// A call's constant script: `body` runs with `sdk`, the SDK's module, and `inputs`, the call's
 /// arguments after the SDK's file and the config folder, so no input is ever read as code. The
@@ -72,9 +73,6 @@ const WITHHELD_PREFIXES: &[&str] = &["BUN_", "NODE_"];
 const TRANSPILER_CACHE_VARIABLE: &str = "BUN_RUNTIME_TRANSPILER_CACHE_PATH";
 const TRANSPILER_CACHE_OFF: &str = "0";
 
-// The folder of the daemon's data folder that holds each fork's own config folder while it runs.
-const FORKS_FOLDER_NAME: &str = "claude-forks";
-
 /// The Agent SDK as the driver calls it: the SDK's file fetched for the installed Claude Code
 /// version the driver's own reads report, and the daemon's bun.
 pub(crate) struct ClaudeAgentSdkCalls {
@@ -84,10 +82,8 @@ pub(crate) struct ClaudeAgentSdkCalls {
     bun_program: Arc<PortRegistration<Arc<dyn BunProgram>>>,
     // How the installed build's last version read ended: `None` before any read has.
     installed_version: watch::Sender<Option<InstalledVersion>>,
-    // The folder each fork makes its own config folder in.
-    forks_folder: PathBuf,
-    // Set once the folders a stopped daemon's forks left there are removed.
-    left_forks_removed: OnceCell<()>,
+    // The driver's private files are denied to agents and swept before startup.
+    private_files_folder: PathBuf,
 }
 
 // How a read of the installed build's version ended: the version, its text where it holds no
@@ -190,27 +186,20 @@ impl ClaudeAgentSdkCalls {
             sdk: ClaudeAgentSdk::for_registry(&tools_folder(&services.data_folder)),
             bun_program: Arc::clone(&services.ports.bun_program),
             installed_version: watch::Sender::new(None),
-            forks_folder: services.data_folder.join(FORKS_FOLDER_NAME),
-            left_forks_removed: OnceCell::new(),
+            private_files_folder: compose_claude_private_files_folder(&services.data_folder),
         }
     }
 
-    /// The path of the own config folder of a fork of `session_id`'s conversation, one at a time
-    /// per session, in a folder of the daemon's that holds only forks' folders, free of any folder
-    /// an earlier fork of the session left. The first call removes every folder a daemon stopped
-    /// mid-fork left there, each a whole copy of a conversation, before any fork runs. Fails as a
-    /// folder cannot be cleared or made.
-    pub(crate) async fn fork_work_folder(&self, session_id: SessionId) -> io::Result<PathBuf> {
-        let forks_folder = &self.forks_folder;
-        self.left_forks_removed
-            .get_or_try_init(|| async {
-                remove_left_folder(forks_folder).await?;
-                tokio::fs::create_dir_all(forks_folder).await
-            })
-            .await?;
-        let work_folder = forks_folder.join(session_id.to_string());
-        remove_left_folder(&work_folder).await?;
-        Ok(work_folder)
+    /// Reserves a fresh path for each fork so delayed cleanup cannot touch a later copy.
+    /// Fails if the parent directory cannot be made private.
+    pub(crate) async fn fork_work_folder(&self) -> io::Result<PathBuf> {
+        let folder = self.private_files_folder.clone();
+        tokio::task::spawn_blocking(move || {
+            create_private_folder(&folder)?;
+            Ok(folder.join(format!("fork-{}", mint_uuid_v7())))
+        })
+        .await
+        .map_err(io::Error::other)?
     }
 
     /// Notes the version the installed build reported to one of the driver's reads, and starts the
@@ -410,13 +399,5 @@ pub(super) fn agent_sdk_run_request(
         arguments,
         environment,
         working_folder: Some(module.folder.clone()),
-    }
-}
-
-// Removes `folder` and all it holds, where a fork left it; an absent folder is no failure.
-async fn remove_left_folder(folder: &Path) -> io::Result<()> {
-    match tokio::fs::remove_dir_all(folder).await {
-        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
-        Ok(()) | Err(_) => Ok(()),
     }
 }

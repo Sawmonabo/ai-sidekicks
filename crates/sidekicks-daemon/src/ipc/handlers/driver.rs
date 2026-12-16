@@ -124,10 +124,22 @@ pub(crate) fn register_driver_methods(
         async move { list_provider_commands(&sources, request).await }.boxed()
     })?;
     let hook_providers = Arc::clone(&sources.providers);
-    registry.register::<ProviderHookCall, _>(move |request, context: HandlerContext| {
-        let providers = Arc::clone(&hook_providers);
-        async move { answer_hook_call(&providers, request, context.cancellation).await }.boxed()
-    })?;
+    registry.register::<ProviderHookCall, _>(
+        move |request: ProviderHookCallParams, context: HandlerContext| {
+            let providers = Arc::clone(&hook_providers);
+            async move {
+                if context.hook_provider != Some(request.provider.as_str()) {
+                    return Err(DomainError::new(
+                        "The caller does not belong to the provider whose hook it named.",
+                        RefusalCode::AuthCallerRefused,
+                    )
+                    .into());
+                }
+                answer_hook_call(&providers, request, context.cancellation).await
+            }
+            .boxed()
+        },
+    )?;
     let directory = Arc::clone(&sources.directory);
     let terminal_providers = Arc::clone(&sources.providers);
     registry.register::<ProviderTerminalSessionList, _>(

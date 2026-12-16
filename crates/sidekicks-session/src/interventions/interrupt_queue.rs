@@ -95,6 +95,10 @@ pub enum SendNowOutcome {
 
 /// The run queue as an interrupt uses it.
 pub trait InterruptQueue: Send + Sync {
+    /// Cancels a queued child and its waiting messages in one write for a stop of the tree.
+    /// Answers false if the run has already started and needs a provider interrupt.
+    fn stop_queued_child(&self, run_id: RunId) -> BoxFuture<'_, Result<bool, InterruptQueueError>>;
+
     /// Hands `send.item_id` to its run ahead of what the provider holds, with every waiting row
     /// taken back first and handed again after it, the request's key recorded on the message; a
     /// run that takes no message now keeps it first in the queue, marked, for its next hand. No

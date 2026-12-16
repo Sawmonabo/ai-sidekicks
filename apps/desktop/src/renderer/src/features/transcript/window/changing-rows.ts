@@ -109,7 +109,10 @@ export class ChangingRowIndex {
     if (questionRunId !== undefined) {
       this.#newestQuestionRowIdByRunId.set(questionRunId, row.id);
     }
-    if (row.kind !== "run" || classifyTranscriptRow(row)?.kind !== "tool-call") {
+    if (
+      row.kind !== "run" ||
+      (!row.hasCommandOpening && classifyTranscriptRow(row)?.kind !== "tool-call")
+    ) {
       return;
     }
     let toolCalls = this.#toolCallsByRunId.get(row.runId);

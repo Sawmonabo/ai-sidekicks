@@ -85,8 +85,6 @@ pub enum DriverDiagnosticKind {
     /// Recording an invocation that was already answered failed; the answer stands and only the
     /// activity row is missing.
     CallbackToolActivityRecordFailed,
-    /// A subagent definition the daemon cannot boundary-mediate is disabled at spawn.
-    SubagentDefinitionFieldWithheld,
     /// A rewind or resume superseded a run's turn and reporting the run's end failed; the
     /// supersession stands, but the failure the person sees may not have landed.
     SupersededRunReportFailed,
@@ -209,7 +207,6 @@ impl DriverDiagnosticKind {
                 "driver.callbackTool.registryReleaseIgnored"
             }
             Self::CallbackToolActivityRecordFailed => "driver.callbackTool.activityRecordFailed",
-            Self::SubagentDefinitionFieldWithheld => "driver.subagent.definitionFieldWithheld",
             Self::SupersededRunReportFailed => "driver.session.supersededRunReportFailed",
             Self::CompactionWaitTerminal => "driver.compaction.waitTerminal",
             Self::CompactionBoundApplyFailed => "driver.compaction.boundApplyFailed",

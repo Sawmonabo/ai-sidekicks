@@ -47,7 +47,7 @@ impl CodexDriver {
         session_id: SessionId,
         server_name: McpServerName,
     ) -> Result<McpResourceSource, DriverError> {
-        let inbound = self.slots.require_live(session_id)?;
+        let inbound = self.sessions.slots.require_live(session_id)?;
         let conversation = call_codex_lifecycle(&inbound, |reply| {
             CodexLifecycleCall::ReadConversation { reply }
         })
@@ -58,7 +58,7 @@ impl CodexDriver {
         let mut is_page_unread = false;
         let is_every_page_read = list_codex_mcp_server_status_pages(
             &connection,
-            &conversation.thread_id,
+            Some(&conversation.thread_id),
             Some(server_name.as_str()),
             McpServerStatusDetail::Full,
             |rows| match Vec::<ResourceRow>::deserialize(rows) {
@@ -104,7 +104,7 @@ impl CodexDriver {
         server_name: McpServerName,
         uri: String,
     ) -> Result<McpResourceReadSource, DriverError> {
-        let inbound = self.slots.require_live(session_id)?;
+        let inbound = self.sessions.slots.require_live(session_id)?;
         let conversation = call_codex_lifecycle(&inbound, |reply| {
             CodexLifecycleCall::ReadConversation { reply }
         })
@@ -116,7 +116,7 @@ impl CodexDriver {
         let mut is_page_unread = false;
         list_codex_mcp_server_status_pages(
             &connection,
-            &conversation.thread_id,
+            Some(&conversation.thread_id),
             Some(server_name.as_str()),
             McpServerStatusDetail::ToolsAndAuthOnly,
             |rows| match Vec::<ResourceRow>::deserialize(rows) {

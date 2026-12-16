@@ -63,6 +63,15 @@ export function useDependentReadFailedPassCount(store: SessionStore): number {
   return useStore(store.failedDependentReads.readable, readFailedPassCount);
 }
 
+/** Whether automatic retries still own the next attempt on the session's catch-up line. */
+export function useSessionReadRetrying(store: SessionStore): boolean {
+  return useStore(store.failedDependentReads.readable, readIsRetrying);
+}
+
+function readIsRetrying(state: FailedDependentReadsState): boolean {
+  return state.isRetrying;
+}
+
 function readInitialized(state: SessionStoreState): boolean {
   return state.initialized;
 }

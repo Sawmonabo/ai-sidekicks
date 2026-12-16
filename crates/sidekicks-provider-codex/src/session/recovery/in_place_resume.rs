@@ -143,6 +143,12 @@ pub(crate) async fn resume_codex_session_in_place(
             writer_left,
         )
         .await;
+    if matches!(&resumed.outcome.result, DriverResumeResult::Resumed { runs, .. } if !runs.is_empty())
+    {
+        task.routing
+            .resumed_delivery_hold
+            .open(tokio::time::Instant::now());
+    }
     let mut routed = resumed.routed;
     routed.extend(
         end_owed_codex_turns(

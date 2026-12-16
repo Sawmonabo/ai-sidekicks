@@ -74,7 +74,7 @@ const WRONG_TOKEN: Option<&str> = Some("a-wrong-token");
 // A provider's hook is admitted whatever token its client reads, and served its hook method and
 // the ping alone: killed by a gate that lets another call through, or that refuses the hook method
 // or the ping.
-#[case::provider_hook_with_the_token(true, CallerAdmission::ProviderHook, &[
+#[case::provider_hook_with_the_token(true, CallerAdmission::ProviderHook("test"), &[
     (Call::Handshake(TOKEN, CURRENT_PROTOCOL_VERSION), Answer::Ack(true, None)),
     (Call::Read, Answer::Refused(RefusalCode::AuthCallerRefused)),
     (Call::Write, Answer::Refused(RefusalCode::AuthCallerRefused)),
@@ -83,7 +83,7 @@ const WRONG_TOKEN: Option<&str> = Some("a-wrong-token");
     (Call::Hook, Answer::Served),
     (Call::Ping, Answer::Served),
 ])]
-#[case::provider_hook_without_a_token(true, CallerAdmission::ProviderHook, &[
+#[case::provider_hook_without_a_token(true, CallerAdmission::ProviderHook("test"), &[
     (Call::Handshake(None, CURRENT_PROTOCOL_VERSION), Answer::Ack(true, None)),
     (Call::Read, Answer::Refused(RefusalCode::AuthCallerRefused)),
     (Call::Hook, Answer::Served),
@@ -355,7 +355,13 @@ fn gate_over(admit_caller: CallerAdmissionCheck, is_repairing: bool) -> Negotiat
         .register::<Probe<true>, _>(|nothing, _context| async move { Ok(nothing) }.boxed())
         .expect("the write registers");
     builder
-        .register::<HookProbe, _>(|nothing, _context| async move { Ok(nothing) }.boxed())
+        .register::<HookProbe, _>(|nothing, context| {
+            async move {
+                assert_eq!(context.hook_provider, Some("test"));
+                Ok(nothing)
+            }
+            .boxed()
+        })
         .expect("the hook method registers");
     builder
         .register::<PingProbe, _>(|nothing, _context| async move { Ok(nothing) }.boxed())

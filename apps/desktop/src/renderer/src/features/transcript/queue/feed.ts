@@ -40,7 +40,8 @@ class SessionQueueReadings {
       forBridge = new Map<string, SessionQueueReading>();
       this.#bySession.set(bridge, forBridge);
     }
-    const held = forBridge.get(sessionId);
+    const key = calls.childHandle === undefined ? sessionId : `${sessionId}/${calls.childHandle}`;
+    const held = forBridge.get(key);
     if (held !== undefined) {
       return held;
     }
@@ -48,11 +49,11 @@ class SessionQueueReadings {
     const created = new SessionQueueReading(clock, sessionId, calls, () => {
       // Identity-checked, not `delete(sessionId)`: the key may already hold a successor reading
       // with watchers of its own. A retiring reading may only remove itself.
-      if (forThisBridge.get(sessionId) === created) {
-        forThisBridge.delete(sessionId);
+      if (forThisBridge.get(key) === created) {
+        forThisBridge.delete(key);
       }
     });
-    forBridge.set(sessionId, created);
+    forBridge.set(key, created);
     return created;
   }
 
@@ -155,12 +156,13 @@ function useForwardedCalls(calls: QueueCalls): QueueCalls {
   const latest = useLatestRef(calls);
   return useMemo<QueueCalls>(
     () => ({
+      ...(calls.childHandle === undefined ? {} : { childHandle: calls.childHandle }),
       list: (sessionId) => latest.current.list(sessionId),
       tail: (sessionId, onFrame) => latest.current.tail(sessionId, onFrame),
       cancel: (queueItemId) => latest.current.cancel(queueItemId),
       retry: (request) => latest.current.retry(request),
       reorder: (request) => latest.current.reorder(request),
     }),
-    [latest],
+    [latest, calls.childHandle],
   );
 }

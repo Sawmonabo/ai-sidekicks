@@ -252,6 +252,7 @@ file-format.features = [
 fixedbitset = "0.5.7"
 # A GIF's header read with its metadata bounded: `image`'s GIF decoder passes no memory limit.
 gif = "0.14.2"
+gix-config = { version = "0.63.0", features = ["sha1", "sha256"] }
 icu_casemap = "2.3.0"
 icu_collator = "2.3.1"
 icu_datetime = "2.3.0"
@@ -291,7 +292,7 @@ regex = "1.13.1"
 # Codex's requirements patterns, compiled with the engine Codex compiles them with.
 regex-lite = "0.1.9"
 satteri-pulldown-cmark = { version = "0.6.7", default-features = false, features = ["std"] }
-serde-saphyr = "1.3.0"
+serde-saphyr = "3.1.0"
 # 2.0 kept 1.3's `split`, `try_join` and quoting byte for byte and dropped only the deprecated
 # `join` and `quote`, so a line joined by 1.3 reads back exactly, and the build holds one copy.
 shlex = "2.0.1"

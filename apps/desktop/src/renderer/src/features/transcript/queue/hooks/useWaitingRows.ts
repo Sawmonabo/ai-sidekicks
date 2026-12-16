@@ -5,13 +5,13 @@
 // says nothing, since the row catches up. A message the service hands back after taking it goes
 // back to the draft, its line said as it arrives.
 
+import { TRANSCRIPT_READ_LIMIT_MAX } from "@ai-sidekicks/contracts/transcript/limits";
 import { useCallback, useEffect, useMemo, useRef, useState, useSyncExternalStore } from "react";
 
 import {
   AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE,
   type AgentQueueItemChangeRefusedReason,
 } from "@ai-sidekicks/contracts/run/queue";
-import { useLeadProviderName } from "#renderer/services/daemon/session/hooks/useLeadProviderName.js";
 
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useReorderDrag } from "#renderer/hooks/useReorderDrag.js";
@@ -32,6 +32,7 @@ export interface WaitingRowsInput {
   readonly queue: QueueFeed;
   readonly waitingRowByKey: ReadonlyMap<string, WaitingRow>;
   readonly hasActiveTurn: boolean;
+  readonly queueProvider: string | undefined;
   readonly isServiceUnreachable: boolean;
   readonly clock: Clock;
 }
@@ -145,7 +146,7 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
       setRefusal(undefined);
     }
   }, [isServiceUnreachable]);
-  useHandedBackSendsReturned(sessionStore, queue);
+  useHandedBackSendsReturned(sessionStore, queue, input.queueProvider);
   useAnnounceSendFailures(sessionStore, queue);
 
   return useMemo<WaitingRows>(
@@ -205,19 +206,28 @@ function refusedAct(
 
 // A too-long steer can be handed back before admission. The queue summary carries all of its
 // files even when the transcript has no message. A feed can have more than one mounted view.
-const RETURNED_MESSAGES = new HeldValueKey<WeakSet<object>>();
+const RETURNED_MESSAGES = new HeldValueKey<Set<string>>();
 
-function useHandedBackSendsReturned(sessionStore: SessionStore, queue: QueueFeed): void {
+function useHandedBackSendsReturned(
+  sessionStore: SessionStore,
+  queue: QueueFeed,
+  provider: string | undefined,
+): void {
   const announce = useAnnounce();
-  const provider = useLeadProviderName(sessionStore);
   const { items } = queue;
   useEffect(() => {
-    const seen = sessionStore.heldValues.valueOf(RETURNED_MESSAGES, () => new WeakSet());
+    const seen = sessionStore.heldValues.valueOf(RETURNED_MESSAGES, () => new Set<string>());
     for (const item of items) {
-      if (item.kind !== "message" || item.state !== "handedBack" || seen.has(item)) {
+      if (item.kind !== "message" || item.state !== "handedBack" || seen.has(item.id)) {
         continue;
       }
-      seen.add(item);
+      seen.add(item.id);
+      if (seen.size > TRANSCRIPT_READ_LIMIT_MAX) {
+        const oldest = seen.values().next().value;
+        if (oldest !== undefined) {
+          seen.delete(oldest);
+        }
+      }
       announce(handBackLabel(item.handedBackReason, provider), "assertive");
       void sessionStore.composerRequests.returnToDraft(handBackOf(item));
     }

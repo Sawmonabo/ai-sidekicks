@@ -1,7 +1,9 @@
+import type { VoiceKind } from "@ai-sidekicks/contracts/voice";
 // What a caller asks of a route once it has one. `routes.ts` owns the grammar; this module owns
 // the questions, so a caller never narrows the union's arms by hand and two callers cannot
 // disagree about the same route.
 
+import { SKILL_ENTRY_PATH } from "#renderer/lib/skill-entry.js";
 import type { AppRoute } from "./routes.js";
 
 /**
@@ -106,7 +108,7 @@ export function routeSkillId(route: AppRoute): string | undefined {
  * round trip depends on.
  */
 export function skillRoute(skillId: string, filePath: string | undefined): AppRoute {
-  return filePath === undefined
+  return filePath === undefined || filePath === SKILL_ENTRY_PATH
     ? { kind: "skills", folder: "existing", skillId }
     : { kind: "skills", folder: "existing", skillId, filePath };
 }
@@ -178,7 +180,9 @@ export function routesAreEqual(left: AppRoute, right: AppRoute): boolean {
       return (
         right.kind === "workflows" &&
         left.tab === right.tab &&
-        workflowsRunId(left) === workflowsRunId(right)
+        workflowsRunId(left) === workflowsRunId(right) &&
+        (left.tab !== "builder" ||
+          (right.tab === "builder" && left.definitionId === right.definitionId))
       );
     case "draft":
       return right.kind === "draft" && left.draftId === right.draftId;
@@ -203,6 +207,11 @@ export function routesAreEqual(left: AppRoute, right: AppRoute): boolean {
     case "not-found":
       return right.kind === "not-found" && left.attempted === right.attempted;
   }
+}
+
+/** The Providers row that configures this kind of speech. */
+export function voiceControlId(kind: VoiceKind): string {
+  return kind === "call" ? "call-voice" : "dictation-language";
 }
 
 // The file a skill folder's address opens, relative to the folder, or `undefined` where the

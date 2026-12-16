@@ -1,16 +1,10 @@
-//! A turn's frames: its start, which opens its execution and its numbered turn on the run; its
-//! end, which ends a live turn's run through the session's terminal gate, a turn too long for the
-//! model's window cut out of the conversation first, a held continuation's or held helper's as the
-//! daemon's with its run left live, and empties an interrupted turn's task list; its errors, which
-//! the end's failure reads and whose retries file a retried request's row; the safety hold Codex
-//! keeps on it until its answer starts; the hook runs that block its prompt; the asks it held,
-//! which its end or Codex's own settle withdraws; the commands it started that still run unchecked,
-//! which its end moves to the background; and the person's compaction, whose turn no run takes,
-//! and whose proven turn's end ends it.
+//! Turns, their streamed errors, prompt hooks, holds and end reports. An oversized turn waits
+//! for its conversation cut before the run receives its failure.
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::event::usage::{ApiRetryErrorKind, UsageApiRequestRetriedPayload};
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::events::{CutGroupStart, TurnEndCause};
 use sidekicks_contracts::session::controls::events::RunSafetyBufferingUpdatedPayload;
 use sidekicks_contracts::turn::{ProviderTurnId, TurnTasksUpdate};
@@ -33,7 +27,7 @@ use crate::app_server_protocol::{
 };
 use crate::delivery::failure_cause::{
     CODEX_CONTEXT_WINDOW_EXCEEDED_ERROR, CODEX_RATE_LIMIT_EXCEEDED_ERROR,
-    CODEX_USAGE_LIMIT_EXCEEDED_ERROR, cut_too_long_codex_turn, read_codex_turn_failure_cause,
+    CODEX_USAGE_LIMIT_EXCEEDED_ERROR, CodexWindowCut, read_codex_turn_failure_cause,
 };
 use crate::delivery::frames::{
     CodexFrameDelivery, CodexFrameDispatch, CodexPromptHookRun, CodexRunMove, CodexTurnEnding,
@@ -49,7 +43,9 @@ use crate::run::routes::CodexRunBinding;
 use crate::run::start::record::add_run_turn;
 use crate::session::state::CodexSessionRecord;
 use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
-use crate::turn_evidence::{CodexTurnStatus, CodexTurnTerminalInput, compose_codex_turn_terminal};
+use crate::turn_evidence::{
+    CodexTurnStatus, CodexTurnTerminal, CodexTurnTerminalInput, compose_codex_turn_terminal,
+};
 
 /// The hook event whose blocked or stopped run keeps the person's prompt from its turn.
 const CODEX_USER_PROMPT_SUBMIT_HOOK: &str = "userPromptSubmit";
@@ -639,8 +635,7 @@ impl CodexFrameDelivery {
             failure_cause,
             fallback_detail: final_error.and_then(|error| read_provider_words(&error.message)),
         };
-        let Some(mut terminal) =
-            compose_codex_turn_terminal(input, gate, &mut self.lock_diagnostics())
+        let Some(terminal) = compose_codex_turn_terminal(input, gate, &mut self.lock_diagnostics())
         else {
             return;
         };
@@ -648,9 +643,7 @@ impl CodexFrameDelivery {
         // failure is sent, and the failure says whether the cut landed. The refusal is written
         // first, so a run that ends any other way, a restart's settle among them, still has the
         // turn cut and handed back.
-        if is_too_long
-            && let RunStateEntry::Failed { failure_cause, .. } = &mut terminal.change.entry
-        {
+        if is_too_long && matches!(&terminal.change.entry, RunStateEntry::Failed { .. }) {
             let refusal = InboundDelivery::RunMarker {
                 binding: DeliveryBinding {
                     binding_id: turn_run.binding.binding_id.clone(),
@@ -662,12 +655,43 @@ impl CodexFrameDelivery {
                 },
             };
             self.send(record, refusal, TURN_COMPLETED_METHOD).await;
-            *failure_cause = Some(cut_too_long_codex_turn(record, turn_id).await);
+            dispatch.window_cut = Some(Box::new(CodexWindowCut {
+                thread_id: record.thread_id.clone(),
+                turn_id: turn_id.to_owned(),
+                binding_id: turn_run.binding.binding_id.clone(),
+                opening: record
+                    .delivery
+                    .turn_opening_by_turn_id
+                    .get(turn_id)
+                    .map(|turn| turn.opening),
+                terminal,
+            }));
+            return;
         }
+        self.send_terminal(
+            record,
+            turn_id,
+            turn_run.binding.binding_id.clone(),
+            terminal,
+            dispatch,
+        )
+        .await;
+    }
+
+    /// Sends a run's end once the conversation has settled, then retires its route.
+    pub(crate) async fn send_terminal(
+        &self,
+        record: &CodexSessionRecord,
+        turn_id: &str,
+        binding_id: RuntimeBindingId,
+        terminal: CodexTurnTerminal,
+        dispatch: &mut CodexFrameDispatch,
+    ) {
+        let run_id = terminal.change.run_id;
         let to = terminal.change.entry.state();
         let lifecycle = InboundDelivery::RunLifecycle {
             binding: DeliveryBinding {
-                binding_id: turn_run.binding.binding_id.clone(),
+                binding_id,
                 operation: Some(DeliveryOperation {
                     correlation_key: turn_id,
                     is_opening: false,
@@ -678,11 +702,8 @@ impl CodexFrameDelivery {
             is_daemon_interrupt_end: false,
         };
         self.send(record, lifecycle, TURN_COMPLETED_METHOD).await;
-        dispatch.run_moves.push(CodexRunMove {
-            run_id: turn_run.run_id,
-            to,
-        });
-        self.dependencies.run_routes.forget_run(turn_run.run_id);
+        dispatch.run_moves.push(CodexRunMove { run_id, to });
+        self.dependencies.run_routes.forget_run(run_id);
     }
 
     async fn send_safety_hold(

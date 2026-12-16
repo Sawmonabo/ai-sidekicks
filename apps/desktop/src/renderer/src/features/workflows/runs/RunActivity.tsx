@@ -1,0 +1,220 @@
+import "./RunActivity.css";
+
+import { useCallback, useMemo } from "react";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { WorkflowSessionProps } from "#renderer/registries/workflows.js";
+import type { WorkflowMessage } from "#renderer/store/session/entities/vocabulary.js";
+import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
+import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
+import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
+import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
+import { parseInstant } from "#renderer/lib/instant.js";
+import { formatUnitDuration } from "#renderer/lib/wire/figures.js";
+import { workflowRunsRoute } from "#renderer/routing/readers.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { RunStatusChip } from "../components/RunStatusChip.js";
+import { ArtifactViewer } from "../components/ArtifactViewer.js";
+import { useWorkflowNoticeFeed } from "../hooks/useWorkflowNoticeFeed.js";
+import { useRunTimesNow } from "../hooks/useRunTimesNow.js";
+import { useRunList } from "./hooks/useRunList.js";
+import { AttachmentChip } from "#renderer/components/AttachmentChip/AttachmentChip.js";
+import { useRunDocument } from "./page/hooks/useRunDocument.js";
+import { NO_RUN_FILTERS } from "./filters.js";
+import { liveStepWords, rowDuration } from "./row.js";
+import { OlderRuns } from "./components/OlderRuns.js";
+import { latestStepWith } from "./steps.js";
+import { runDurationWords } from "./duration.js";
+import { isGoing } from "./controls.js";
+
+/** A workflow's own history, or the one run a person or sidekick asked for in a conversation. */
+export function RunActivity({ activity, frameStore }: WorkflowSessionProps): React.JSX.Element {
+  const openRun = (id: string): void => frameStore.navigate(workflowRunsRoute(id));
+  if (activity.kind === "history") {
+    return <SessionRuns key={activity.sessionId} sessionId={activity.sessionId} onOpen={openRun} />;
+  }
+  const runId =
+    activity.kind === "progress" ? activity.start.workflowRunId : activity.posted.workflowRunId;
+  return (
+    <article className="meridian-workflow-activity">
+      <div className="meridian-workflow-activity__facts">
+        <Glyph name="workflow" size={GLYPH_SIZE_ROW} />
+        {activity.kind === "progress" ? (
+          <RunProgress {...activity} />
+        ) : (
+          <>
+            <strong>{activity.posted.name}</strong>
+            <RunStatusChip status={activity.posted.status} />
+            <WireFigure value={formatUnitDuration(activity.posted.durationMs)} />
+          </>
+        )}
+        <button type="button" className="meridian-link-button" onClick={() => openRun(runId)}>
+          Open run
+        </button>
+      </div>
+      {activity.kind === "result" ? (
+        <>
+          {activity.posted.summary === undefined ? null : (
+            <p className="meridian-workflow-activity__summary">{activity.posted.summary}</p>
+          )}
+          {activity.posted.files.map((file, index) => (
+            <ArtifactViewer key={`${file.artifactId}:${index}`} file={file}>
+              <AttachmentChip name={file.fileName} sizeBytes={file.size} />
+            </ArtifactViewer>
+          ))}
+        </>
+      ) : null}
+    </article>
+  );
+}
+
+// The session's stream moves the start row's sequence whenever its run advances. Only a drawn
+// progress row reads the record, never a settled result.
+function RunProgress({
+  start,
+  sequence,
+}: Extract<WorkflowMessage, { kind: "progress" }>): React.JSX.Element {
+  const bridge = usePlatformBridge();
+  const clock = useClock();
+  const load = useCallback(
+    (signal: AbortSignal) =>
+      callDaemon(bridge, "workflow.run.read", { workflowRunId: start.workflowRunId }, { signal }),
+    [bridge, start.workflowRunId],
+  );
+  const { reply: read, retry } = useDaemonRead(load, sequence);
+  const run = read?.status === "served" ? read.value : undefined;
+  const document = useRunDocument(
+    bridge,
+    start.definitionId,
+    run?.workflowVersionId ?? start.workflowVersionId,
+  );
+  const nowMs = useRunTimesNow({
+    drawn: [read],
+    isTicking: run !== undefined && isGoing(run.status),
+    namesDays: false,
+    isPartOfDayShown: false,
+  });
+  if (read?.status === "refused")
+    return (
+      <Nothing
+        placement="block"
+        kind="error"
+        title={refusedActWords("load run", read.refusal)}
+        action={<TryAgainButton onPress={retry} />}
+        attempt={read.refusal}
+      />
+    );
+  if (document.read.kind === "failed")
+    return (
+      <Nothing
+        placement="block"
+        kind="error"
+        title={refusedActWords("load workflow", document.read.refusal)}
+        action={<TryAgainButton onPress={document.readAgain} />}
+        attempt={document.read.refusal}
+      />
+    );
+  if (run === undefined || document.read.kind === "reading")
+    return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
+  const end = run.finishedAt === undefined ? undefined : parseInstant(run.finishedAt);
+  const time =
+    end?.kind === "instant" ? end.epochMilliseconds : isGoing(run.status) ? nowMs : undefined;
+  return (
+    <>
+      <strong>{document.read.document.name}</strong>
+      <RunStatusChip
+        status={run.status}
+        waitCause={latestStepWith(run.steps, "waiting")?.waitCause}
+      />
+      {run.liveStep === undefined ? null : <FigureSentence parts={liveStepWords(run.liveStep)} />}
+      {time === undefined ? null : <WireFigure value={runDurationWords(run.startedAt, time)} />}
+    </>
+  );
+}
+
+function SessionRuns({
+  sessionId,
+  onOpen,
+}: {
+  readonly sessionId: SessionId;
+  readonly onOpen: (id: string) => void;
+}): React.JSX.Element {
+  const bridge = usePlatformBridge();
+  const clock = useClock();
+  const locale = useClockLocale();
+  const { feed, state: feedState } = useWorkflowNoticeFeed(bridge, clock, true);
+  const sources = useMemo(() => ({ bridge, clock, feed }), [bridge, clock, feed]);
+  const {
+    listRead,
+    listAsk,
+    listState: state,
+    loadEarlier,
+  } = useRunList(sources, NO_RUN_FILTERS, sessionId);
+  const answer = state.kind === "loaded" ? state.value : undefined;
+  const nowMs = useRunTimesNow({
+    drawn: [state],
+    isTicking: answer?.response.runs.some((run) => isGoing(run.status)) ?? false,
+    namesDays: true,
+    isPartOfDayShown: false,
+  });
+  const refresh = (): void => {
+    listRead.refresh("user-request");
+  };
+  if (state.kind === "failed")
+    return (
+      <Nothing
+        kind="error"
+        title={refusedActWords("load runs", state.refusal)}
+        placement="block"
+        action={<TryAgainButton onPress={refresh} />}
+        attempt={state.refusal}
+      />
+    );
+  if (answer === undefined)
+    return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
+  return (
+    <section className="meridian-workflow-history" aria-label="Workflow runs">
+      {feedState.kind === "failed" ? (
+        <WorkflowRefusal action="follow runs" refusal={feedState.refusal} />
+      ) : null}
+      {answer.response.runs.length === 0 ? (
+        <Nothing kind="empty" title="No runs yet" placement="block" />
+      ) : null}
+      {answer.response.runs.map((run) => (
+        <article key={run.workflowRunId} className="meridian-workflow-activity">
+          <div className="meridian-workflow-activity__facts">
+            <strong>{run.definitionName}</strong>
+            <RunStatusChip status={run.status} waitCause={run.waitCause} />
+            <DayClockFigure at={run.startedAt} nowMs={nowMs} locale={locale} />
+            <FigureSentence parts={rowDuration(run, nowMs)} />
+            <button
+              type="button"
+              className="meridian-link-button"
+              onClick={() => onOpen(run.workflowRunId)}
+            >
+              Open run
+            </button>
+          </div>
+          {run.liveStep === undefined ? null : (
+            <FigureSentence parts={liveStepWords(run.liveStep)} />
+          )}
+        </article>
+      ))}
+      <OlderRuns
+        answer={answer}
+        isLoading={answer.ask.pageCount < listAsk.pageCount}
+        onLoadEarlier={loadEarlier}
+        onRetry={refresh}
+      />
+    </section>
+  );
+}

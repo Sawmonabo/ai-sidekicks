@@ -1,3 +1,5 @@
+import { accountIdentity } from "#renderer/lib/provider-accounts/listing.js";
+import type { SessionCompactionBound } from "@ai-sidekicks/contracts/session/inspector";
 import { createElement, useSyncExternalStore, type ReactNode } from "react";
 
 import type { ProviderAccountListResponse } from "@ai-sidekicks/contracts/provider/account/record";
@@ -135,7 +137,7 @@ export function useDraftLead(input: DraftLeadInput): DraftLead {
       ...(chosen.sessionMode === undefined ? {} : { sessionMode: chosen.sessionMode }),
     },
     defaultCheckout: settings?.defaultCheckout,
-    boundPercent: controls.boundPercent,
+    compaction: controls.resolved?.compaction ?? undefined,
     notice:
       failure !== undefined
         ? createElement(InlineRefusal, { ...failure, isQuiet: true })
@@ -202,19 +204,9 @@ interface DraftLead {
     readonly sessionMode?: SessionMode;
   };
   readonly defaultCheckout: ExecutionMode | undefined;
-  readonly boundPercent: number | undefined;
+  readonly compaction: SessionCompactionBound | undefined;
   readonly chips: ReactNode;
   readonly notice: ReactNode;
-}
-
-function accountIdentity(registry: ProviderAccountListResponse): string {
-  return JSON.stringify(
-    registry.readiness.map(({ provider, resolvedAccountId, state }) => [
-      provider,
-      resolvedAccountId,
-      state,
-    ]),
-  );
 }
 
 // Readiness chooses the initial provider. A stored observation never vetoes a manual pick.

@@ -56,7 +56,7 @@ impl StoredRunStateChange {
     }
 
     /// The state the run entered.
-    pub(crate) fn new_state(&self) -> RunStateChangeState {
+    pub fn new_state(&self) -> RunStateChangeState {
         match self {
             Self::Starting(_) => RunStateChangeState::Starting,
             Self::Running(_) => RunStateChangeState::Running,

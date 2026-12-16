@@ -1,9 +1,12 @@
+import type { AgentQueueItemCreateResponse } from "@ai-sidekicks/contracts/run/queue";
 // The session screen mounts the composer and the composer feature fills it; neither imports
 // the other. An empty registry renders nothing. The props are a typed contract because the send
 // router needs the addressed target and run state from the session store and the route. Until the
 // session's store opens, the screen mounts the composer's resting space instead, which needs no
 // session, so the conversation above it is already at the height it keeps.
 
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+import type { SessionCompactionBound } from "@ai-sidekicks/contracts/session/inspector";
 import type { Clock } from "#renderer/lib/clock.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
@@ -13,6 +16,9 @@ import { type SessionStore } from "#renderer/store/session/store.js";
 import { type DraftStore } from "#renderer/store/drafts.js";
 import { type AppRoute } from "#renderer/routing/routes.js";
 import { SingleEntryRegistry } from "#renderer/lib/single-entry-registry.js";
+
+/** The command the session menu opens and the palette lists to send one cloud message. */
+export const CLOUD_SEND_COMMAND_ID = "session.sendToCloud";
 
 /** What the session screen hands the composer on every render. */
 export interface ComposerProps {
@@ -44,8 +50,12 @@ export interface DraftView {
 export interface DraftComposerProps
   extends DraftView, Omit<ComposerProps, "sessionStore" | "draftStore" | "waitForProject"> {
   readonly projectName: string | undefined;
+  readonly projectId: string | undefined;
+  readonly providerName: ProviderId | undefined;
+  /** An explicit clone may start while its first message is still being written. */
+  readonly isStartingSession?: boolean;
   readonly controls: React.ReactNode;
-  readonly boundPercent: number | undefined;
+  readonly compaction: SessionCompactionBound | undefined;
   /** Promote the message into the store before navigating. Only a served start permits delivery. */
   readonly start:
     | ((promote: (store: SessionStore) => void) => Promise<DaemonReply<void>>)
@@ -54,6 +64,12 @@ export interface DraftComposerProps
 
 /** What the composer feature fills the registry with. */
 export interface ComposerRenderers {
+  /** Mount the one session-wide approval reading around the lead and child composers. */
+  readonly approvals: (
+    props: Pick<ComposerProps, "bridge" | "sessionStore"> & {
+      readonly children: React.ReactNode;
+    },
+  ) => React.JSX.Element;
   /** The composer over an open session. */
   readonly open: ComposerRenderer;
   /** The editable box before the session exists. */
@@ -90,3 +106,16 @@ export function findComposerRenderers(): ComposerRenderers | undefined {
 /** The transcript owns the conversation above an unsent session's composer. */
 export const draftConversation: SingleEntryRegistry<(messages: SentMessages) => React.ReactNode> =
   new SingleEntryRegistry("draft conversation", "one transcript draws the first press");
+
+/** The editor hands the scratch conversation to the lead's approval and run controls. */
+export interface ScratchControlProps extends ComposerProps {
+  readonly interrupt: React.RefObject<(() => void) | undefined>;
+  readonly item: AgentQueueItemCreateResponse | undefined;
+  readonly renderAction: (running: boolean) => React.ReactNode;
+  readonly prompt: React.ReactNode;
+  readonly conversation: React.ReactNode;
+}
+
+/** One composer owns the controls for a scratch session. */
+export const scratchControls: SingleEntryRegistry<(props: ScratchControlProps) => React.ReactNode> =
+  new SingleEntryRegistry("scratch controls", "one composer controls a scratch turn");

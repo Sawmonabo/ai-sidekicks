@@ -10,7 +10,7 @@ use sidekicks_platforms::{
     SHELL_FOLDER_PROBES, ShellFolderProbe, default_shell, real_path, run_test_as_own_root,
 };
 use sidekicks_shell::spawn_cwd_translator::{SpawnCwdStrategy, translate_spawn_cwd};
-use sidekicks_terminal::test_support::{KeepAllOutput, NoListener};
+use sidekicks_terminal::raw::{KeepAllOutput, NoListener};
 use sidekicks_terminal::{
     CommandLine, ShellCommand, SpawnRequest, TerminalEvent, TerminalOutput, Terminals,
 };

@@ -126,6 +126,41 @@ pub(crate) fn compose_codex_sandbox_wrap(
     }))
 }
 
+/// The native sandbox invocation up to the protected program, passing names and no values.
+pub(crate) fn sandbox_arguments(
+    native_command: &CodexNativeCommand,
+    profile_name: &str,
+    profile: Value,
+    working_folder: &std::path::Path,
+    names: &BTreeSet<&str>,
+) -> Vec<String> {
+    let mut wrapped_arguments = native_command.leading_arguments.clone();
+    wrapped_arguments.extend(write_exec_overrides(vec![
+        (format!("permissions.{profile_name}"), profile),
+        // The child sees the names it may read and no others: Codex's own patterns, which drop
+        // a declared `*TOKEN*` name, and any the person set are cleared.
+        ("shell_environment_policy.inherit".to_owned(), json!("all")),
+        (
+            "shell_environment_policy.ignore_default_excludes".to_owned(),
+            json!(true),
+        ),
+        ("shell_environment_policy.exclude".to_owned(), json!([])),
+        (
+            "shell_environment_policy.include_only".to_owned(),
+            json!(names),
+        ),
+    ]));
+    wrapped_arguments.extend([
+        "sandbox".to_owned(),
+        "-P".to_owned(),
+        profile_name.to_owned(),
+        "-C".to_owned(),
+        working_folder.to_string_lossy().into_owned(),
+        "--".to_owned(),
+    ]);
+    wrapped_arguments
+}
+
 /// `entry`, a stdio server's, run inside `wrap`'s sandbox: its `command` Codex's native program,
 /// its `args` the native command's leading arguments, the switches that select the level's
 /// profile and pin the server's environment to the names it may read, then `sandbox` with the
@@ -162,34 +197,14 @@ pub(crate) fn wrap_codex_stdio_server(
         COMMAND_MEMBER.to_owned(),
         Value::String(wrap.native_command.program.to_string_lossy().into_owned()),
     );
-    let mut wrapped_arguments = wrap.native_command.leading_arguments.clone();
-    wrapped_arguments.extend(write_exec_overrides(vec![
-        (
-            format!("permissions.{}", wrap.profile_name),
-            wrap.profile.clone(),
-        ),
-        // The server sees the names it may read and no others: Codex's own patterns, which drop
-        // a declared `*TOKEN*` name, and any the person set are cleared.
-        ("shell_environment_policy.inherit".to_owned(), json!("all")),
-        (
-            "shell_environment_policy.ignore_default_excludes".to_owned(),
-            json!(true),
-        ),
-        ("shell_environment_policy.exclude".to_owned(), json!([])),
-        (
-            "shell_environment_policy.include_only".to_owned(),
-            json!(server_variable_names(&declared_names)),
-        ),
-    ]));
-    wrapped_arguments.extend([
-        "sandbox".to_owned(),
-        "-P".to_owned(),
-        wrap.profile_name.clone(),
-        "-C".to_owned(),
-        wrap.worktree.to_string_lossy().into_owned(),
-        "--".to_owned(),
-        command.clone(),
-    ]);
+    let mut wrapped_arguments = sandbox_arguments(
+        &wrap.native_command,
+        &wrap.profile_name,
+        wrap.profile.clone(),
+        &wrap.worktree,
+        &server_variable_names(&declared_names),
+    );
+    wrapped_arguments.push(command.clone());
     wrapped_arguments.extend(arguments);
     wrapped.insert(ARGS_MEMBER.to_owned(), json!(wrapped_arguments));
     let mut environment = match entry.get(ENV_MEMBER) {
@@ -222,6 +237,7 @@ fn server_variable_names(declared: &[String]) -> BTreeSet<&str> {
 #[cfg(test)]
 mod tests {
     use std::path::PathBuf;
+    use std::sync::Arc;
 
     use serde_json::{Map, Value, json};
     use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -354,9 +370,14 @@ mod tests {
             deny_paths: vec![PathBuf::from("/home/person/.ssh")],
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),
+            memory_folders: Vec::new(),
             command_channel_folder: PathBuf::from("/data/command-channels/session"),
         };
         CodexThreadSettings {
+            skill_pack: Arc::default(),
+            agent: None,
+            agent_hooks: None,
+            agent_settings: None,
             working_directory: folders.working_directory.clone(),
             model: "gpt-5".to_owned(),
             model_context_window: None,
@@ -364,7 +385,7 @@ mod tests {
             effort: None,
             level,
             profile_folders: folders,
-            command_environment: Vec::new(),
+            command_environment: Arc::default(),
             subagent_policy: None,
             helper_roles: Vec::new(),
             tool_servers: Vec::new(),

@@ -72,6 +72,7 @@ mod tests {
 
     use rstest::rstest;
     use sidekicks_agent::definition::tool_catalog::find_unlisted_tools;
+    use sidekicks_agent::tools::group::{AgentTool, AgentToolGroup};
     use sidekicks_agent::tools::session::{self, remind};
     use sidekicks_contracts::agent::definition::ToolName;
     use sidekicks_provider::background_work::BackgroundWorkForms;
@@ -113,8 +114,12 @@ mod tests {
             .first()
             .expect("the driver has built-in tools");
         let name = |text: &str| ToolName::new(text.to_owned()).expect("the name fits");
-        let callback_tools = session::TOOLS;
-        let callback_name = callback_tools[0].description.name;
+        let callback_tools = AgentToolGroup::session(&session::TOOLS, descriptor.own_wake_up_tool)
+            .tools
+            .iter()
+            .map(AgentTool::callback_tool)
+            .collect::<Vec<_>>();
+        let callback_name = session::TOOLS[0].description.name;
         let reminder = remind::DESCRIPTION.name;
         let servers = [name("docs")];
 
@@ -144,7 +149,7 @@ mod tests {
             .map(ToolName::as_str)
             .collect();
         let built_ins = descriptor.built_in_tools.iter().map(|&(tool, _)| tool);
-        let offered_callbacks = callback_tools
+        let offered_callbacks = session::TOOLS
             .iter()
             .map(|tool| tool.description.name)
             .filter(|&tool| is_reminder_offered || tool != reminder);

@@ -3,8 +3,8 @@
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
-use crate::agent::definition::AgentId;
 use crate::agent::definition::binding::{AgentProviderBinding, provider_binding};
+use crate::agent::definition::{AgentDefinitionId, AgentId, AgentResolvedConfiguration};
 use crate::method::KeyedRequest;
 use crate::place::Place;
 use crate::project::ProjectId;
@@ -14,7 +14,7 @@ use crate::session::groups::SessionGroupId;
 use crate::session::id::SessionId;
 use crate::session::methods::{SessionShape, SessionState};
 use crate::wire::id::ClientUuid;
-use crate::wire::{Never, literal};
+use crate::wire::{Never, True, literal};
 
 literal! {
     /// The `chat` word of a binding.
@@ -136,6 +136,69 @@ pub struct SessionCreateChatRequest {
     pub group_id: Option<Never>,
 }
 
+/// Start under a saved definition, optionally overriding its provider settings.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(inline)]
+#[garde(allow_unvalidated)]
+#[garde(custom(|request: &Self, (): &()| {
+    match request.binding {
+        SessionBinding::Chat(_) if request.group_id.is_some() =>
+            Err(garde::Error::new("A chat cannot belong to a project group.")),
+        SessionBinding::Project(_) if request.scratch.is_some() =>
+            Err(garde::Error::new("Try a sidekick in a chat without a project.")),
+        SessionBinding::Chat(_) | SessionBinding::Project(_) => Ok(()),
+    }
+}))]
+pub struct SessionCreateDefinitionRequest {
+    /// The key that makes a repeated create one session.
+    pub client_idempotency_key: ClientUuid,
+    /// Where the session works.
+    pub binding: SessionBinding,
+    /// The saved sidekick to run as the lead.
+    pub lead_definition_id: AgentDefinitionId,
+    /// Reuse the sidekick's open scratch chat.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "True")]
+    pub scratch: Option<True>,
+    /// Use this binding in place of the saved default.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionLead")]
+    pub lead: Option<SessionLead>,
+    /// The draft's chosen access.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "PermissionLevel")]
+    pub permission_level: Option<PermissionLevel>,
+    /// The draft's chosen mode.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionMode")]
+    pub session_mode: Option<SessionMode>,
+    /// The project group in which to file this session.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionGroupId")]
+    pub group_id: Option<SessionGroupId>,
+}
+
 /// What `session.create` takes: where the session works and who leads it. Only a project session
 /// is filed in a group.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -146,6 +209,8 @@ pub enum SessionCreateRequest {
     Project(SessionCreateProjectRequest),
     /// A chat.
     Chat(SessionCreateChatRequest),
+    /// A saved sidekick leads this session.
+    Definition(#[garde(dive)] SessionCreateDefinitionRequest),
 }
 
 impl KeyedRequest for SessionCreateRequest {}
@@ -197,6 +262,14 @@ pub struct SessionCreateResponse {
     pub agent_id: AgentId,
     /// The lead's resolved binding.
     pub lead: AgentProviderBinding,
+    /// The saved settings the lead started with, present when the lead came from a definition.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "AgentResolvedConfiguration")]
+    pub resolved_configuration: Option<AgentResolvedConfiguration>,
     /// The session's access at this read. A provisioning session cannot run yet.
     pub permission_level: PermissionLevel,
     /// The session's current Build or Plan mode.

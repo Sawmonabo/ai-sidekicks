@@ -32,7 +32,8 @@ type OrchestrationRunTarget =
   | { targetDefinitionId: AgentDefinitionId }; // resolved at the queue insert (agent.definition.notFound / agent.definition.resolutionRefused)
 type AgentRunCreateRequest = OrchestrationRunTarget & {
   sessionId: SessionId;
-  parentRunId?: RunId; // present = child run; a child may create a child of its own to any depth, and no level is ever refused for being deep
+  content: string; // opening instruction recorded with the helper's run and queue item
+  parentRunId?: RunId; // defaults to the session's current lead run; a child may create a child of its own to any depth, and no level is ever refused for being deep
   config?: OrchestrationRunConfig; // per-run override; admission resolves against session defaults and persists the merged result durably on agent.run.queued (effectiveRunConfig — D-013-5 rebuild-stable enforcement)
   clientIdempotencyKey: string; // a UUID: a resend under the same key after a reconnect answers the first run, never a second (return-or-conflict on the call's own record)
 };
@@ -69,6 +70,8 @@ type AgentTreeMember =
 // provider's own start of it. Tool calls, activity, end, result and failure are the child's own run's
 // (a helper's newest own run's). Whether it waits on an approval is its link's state.
 interface ChildRunHead {
+  providerName: ProviderId;
+  canSteer: boolean; // false after a provider has stopped this helper for good
   agentName: string | null; // a run's agent's name, or for a helper the role its provider started it in as the provider wrote it (`general-purpose`, `explorer`), never its nickname; null where neither is stored
   nickname?: string; // the nickname a provider gave its helper (Codex's `Euler`); absent on a run and where the provider named none
   ask: string | null; // the ask it was dispatched with, whole: a run's first admitted send, or for a send of files alone its `firstWords`, a helper's start's prompt, or for a Codex helper spawned through the v2 tool, whose start carries no ask, the task name it was spawned under in words (`fix_parser` reads `Fix parser`)
@@ -99,6 +102,8 @@ type ChildRunLink =
   | {
       kind: "run";
       childRunId: RunId;
+      childHandle: string; // opaque queue address within the session
+      runVersion: number; // child run version for control requests
       parentRunId: RunId;
       agentId: AgentId;
       state: RunState;
@@ -107,6 +112,8 @@ type ChildRunLink =
   | {
       kind: "providerChild"; // steered, interrupted and paused through the run-control child verbs by `childHandle`
       runId: RunId;
+      childRunId: RunId;
+      runVersion: number; // parent run version for child control requests
       childHandle: string;
       parentChildHandle?: string; // present when its parent is itself a provider helper
       state: RunState;

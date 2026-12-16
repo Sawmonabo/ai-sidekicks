@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::native_helpers::side_question_denial;
 use sidekicks_provider::driver::run_control::HelperStopReason;
 use sidekicks_provider::driver::session_messages::target_unread_reason;
 use sidekicks_provider::port::agent_tree_lookup::AgentTreeLookup;
@@ -53,6 +54,7 @@ impl ClaudeMessageChecks {
             session_id,
             hook_agent_id(input.as_ref()).as_deref(),
             &to,
+            true,
         )
         .await
     }
@@ -98,6 +100,7 @@ async fn check_message_target(
     session_id: &SessionId,
     agent_id: Option<&str>,
     to: &str,
+    is_side_question: bool,
 ) -> Option<ClaudeHookAnswer> {
     if let Some(answer) = lock(pauses).answer_aimed_call(session_id, agent_id, to) {
         return Some(answer);
@@ -112,6 +115,9 @@ async fn check_message_target(
                 reason: HelperStopReason::StopAll.sentence(),
             })
         }
+        Ok(Some(helper)) if is_side_question => side_question_denial(&helper)
+            .map(|reason| ClaudeHookAnswer::Deny { reason })
+            .or_else(|| lock(pauses).answer_aimed_call(session_id, agent_id, to)),
         Ok(_) => lock(pauses).answer_aimed_call(session_id, agent_id, to),
         Err(error) => Some(ClaudeHookAnswer::Deny {
             reason: target_unread_reason(&describe_error(&*error)),
@@ -128,7 +134,7 @@ pub(crate) async fn route_message_target(
     agent_id: Option<String>,
     to: String,
 ) -> ClaudeRequestRoute {
-    match check_message_target(lookup, pauses, session_id, agent_id.as_deref(), &to).await {
+    match check_message_target(lookup, pauses, session_id, agent_id.as_deref(), &to, false).await {
         Some(answer) => ClaudeRequestRoute::Answer { request_id, answer },
         None => route_before_tool(&mut lock(pauses), session_id, request_id, agent_id, None),
     }

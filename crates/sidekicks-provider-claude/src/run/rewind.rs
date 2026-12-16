@@ -9,7 +9,6 @@
 //! whether the conversation still holds the turn.
 
 use std::io;
-use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use serde::Deserialize;
@@ -18,10 +17,10 @@ use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::failure_cause::{TooLongTurnCutFailure, TooLongTurnCutFailureCause};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::rewind::{
-    RewindConversationParams, RewindConversationResult, RewindTargetPresence,
+    RewindBoundary, RewindConversationParams, RewindConversationResult, RewindTargetPresence,
 };
 use sidekicks_provider::lenient_json::{LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
@@ -29,10 +28,12 @@ use sidekicks_provider::port::reviewer_denial::ReviewerDenialPort;
 use sidekicks_provider::run::delivery::{DeliveryBinding, InboundDelivery, InboundOutcome};
 use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
+use sidekicks_std::missing_entry::MissingEntry;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use strum::EnumString;
 
+use crate::agent_sdk::call::ClaudeAgentSdkCalls;
 use crate::delivery::dialogs::ClaudeProviderDialogs;
 use crate::delivery::stream::daemon_ends::ClaudeStreamDialogPorts;
 use crate::delivery::stream::{ClaudeSessionStream, ClaudeSessionStreams};
@@ -41,9 +42,11 @@ use crate::run::controls::{ClaudeChoiceSettling, settle_claude_choice};
 use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoutes};
 use crate::session::context_reading::ClaudeContextReadings;
-use crate::session::conversation_file::cut_rows::read_claude_cut_rows;
+use crate::session::conversation_file::cut_rows::{
+    FILE_GONE, MESSAGE_MISSING, read_claude_cut_rows,
+};
 use crate::session::conversation_file::forks::{is_claude_fork, resolve_claude_message};
-use crate::session::conversation_file::{conversation_file_of, find_claude_command_holding};
+use crate::session::conversation_file::{conversation_file_of, read_claude_conversation_outline};
 use crate::session::errors::ClaudeSessionError;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
@@ -61,8 +64,6 @@ struct RewindReply {
     rewound: Option<bool>,
     #[serde(default, deserialize_with = "read_lenient")]
     reason: Option<String>,
-    #[serde(default, deserialize_with = "read_lenient")]
-    prefill_text: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     removed_user_message_uuids: Option<LenientList<String>>,
     // Spelled in snake_case on the wire, unlike the reply's other members.
@@ -111,12 +112,8 @@ enum ClaudeRewindRefusal {
 
 // What one `rewind_conversation` answered.
 enum ClaudeCutAnswer {
-    // The cut landed, with the text of the message it went back to where Claude Code returned it
-    // and the uuids of every message it removed.
-    Applied {
-        cut_message_text: Option<String>,
-        removed_message_ids: Vec<String>,
-    },
+    // The cut landed. A too-long turn's failure names every message it removed.
+    Applied { removed_message_ids: Vec<String> },
     Refused(ClaudeCutRefusal),
 }
 
@@ -155,6 +152,77 @@ pub(crate) struct ClaudeConversationCuts {
     pub(crate) reviewer_denials: Arc<PortRegistration<Arc<dyn ReviewerDenialPort>>>,
 }
 
+/// The first prompt to remove, including turns Claude Code started outside the daemon.
+pub(crate) enum ClaudeRewindTarget {
+    /// A prompt still in the conversation.
+    Before(String),
+    /// There are no later turns.
+    Aligned,
+    /// The agreed turn is no longer in the conversation.
+    Missing,
+    /// The conversation is gone.
+    FileGone,
+}
+
+impl ClaudeRewindTarget {
+    /// Resolves a recovery boundary on the chain Claude Code resumes, skipping abandoned turns.
+    /// Fails if the provider cannot read its history.
+    pub(crate) async fn resolve(
+        live: &LiveClaudeSession,
+        params: &RewindConversationParams,
+        spawner: &Spawner,
+        agent_sdk: &ClaudeAgentSdkCalls,
+    ) -> Result<Self, DriverError> {
+        if params.boundary == RewindBoundary::BeforeMessage {
+            return Ok(Self::Before(params.target_message_id.clone()));
+        }
+        let environment = &live.spawn_bound_legs.spawn_environment;
+        let Some(outline) = read_claude_conversation_outline(
+            spawner,
+            agent_sdk,
+            environment,
+            &live.provider_session_id,
+        )
+        .await
+        .map_err(crate::lifecycle::internal)?
+        else {
+            return Ok(Self::FileGone);
+        };
+        let index = if params.boundary == RewindBoundary::Start {
+            0
+        } else {
+            let prompt = params.target_turn_id.as_ref().map_or(
+                params.target_message_id.as_str(),
+                sidekicks_contracts::turn::ProviderTurnId::as_str,
+            );
+            let mapped = find_missing_target_entry(live, prompt).await?;
+            let prompt = mapped.as_deref().unwrap_or(prompt);
+            let Some(position) = outline.prompt_uuids.iter().position(|uuid| uuid == prompt) else {
+                return Ok(Self::Missing);
+            };
+            position + 1
+        };
+        Ok(outline
+            .prompt_uuids
+            .into_iter()
+            .nth(index)
+            .map_or(Self::Aligned, Self::Before))
+    }
+
+    /// A missing agreed turn cannot be treated as a cut that already landed.
+    pub(crate) async fn presence(
+        self,
+        live: &LiveClaudeSession,
+    ) -> Result<RewindTargetPresence, DriverError> {
+        match self {
+            Self::Before(message_id) => read_claude_rewind_target(live, &message_id).await,
+            Self::Aligned => Ok(RewindTargetPresence::CutAway),
+            Self::Missing => Ok(RewindTargetPresence::MessageMissing(MESSAGE_MISSING)),
+            Self::FileGone => Ok(RewindTargetPresence::FileGone(FILE_GONE)),
+        }
+    }
+}
+
 impl ClaudeConversationCuts {
     /// Cuts the live conversation back to before the person's message `target_message_id`. A
     /// choice the running turn is held on is settled as an interrupt's is, and the run whose turn
@@ -176,7 +244,20 @@ impl ClaudeConversationCuts {
         params: &RewindConversationParams,
         restart: ClaudeForkRestart<'_>,
     ) -> Result<RewindConversationResult, DriverError> {
-        let target_message_id = params.target_message_id.as_str();
+        let target =
+            ClaudeRewindTarget::resolve(live, params, restart.spawner, restart.agent_sdk).await?;
+        let target_message_id = match &target {
+            ClaudeRewindTarget::Before(message_id) => message_id.as_str(),
+            ClaudeRewindTarget::Aligned => {
+                return Ok(RewindConversationResult::Applied { fork: None });
+            }
+            ClaudeRewindTarget::Missing => {
+                return Ok(RewindConversationResult::MessageMissing(MESSAGE_MISSING));
+            }
+            ClaudeRewindTarget::FileGone => {
+                return Ok(RewindConversationResult::FileGone(FILE_GONE));
+            }
+        };
         let settled_run = self.settle_lead_choice(live).await?;
         let stream = self.streams.get(live.session_id);
         let stream = stream.as_deref();
@@ -184,25 +265,35 @@ impl ClaudeConversationCuts {
         let (answer, held_lead, was_sent_again) = self
             .cut_in_place(live, target_message_id, stream, hold)
             .await?;
-        let cut_message_text = match answer {
-            ClaudeCutAnswer::Applied {
-                cut_message_text, ..
-            } => cut_message_text,
-            ClaudeCutAnswer::Refused(refusal) => {
-                let can_restart = refusal.can_restart_at_message(was_sent_again);
-                if can_restart && params.is_restart_agreed {
+        if let ClaudeCutAnswer::Refused(refusal) = answer {
+            if refusal.can_restart_at_message(was_sent_again) {
+                match read_claude_rewind_target(live, target_message_id).await? {
+                    RewindTargetPresence::MessageMissing(reason) => {
+                        return Ok(RewindConversationResult::MessageMissing(reason));
+                    }
+                    RewindTargetPresence::FileGone(reason) => {
+                        return Ok(RewindConversationResult::FileGone(reason));
+                    }
+                    RewindTargetPresence::CutAway => {
+                        return Ok(RewindConversationResult::TargetNotHeld {
+                            can_restart_at_message: false,
+                            fallback_action: None,
+                        });
+                    }
+                    RewindTargetPresence::Held
+                    | RewindTargetPresence::BeforeCompaction
+                    | RewindTargetPresence::UnconfirmedCut => {}
+                }
+                if let Some(fence) = &params.restart {
                     return Ok(self
-                        .cut_by_fork(live, target_message_id, stream, settled_run, restart)
+                        .cut_by_fork(live, target_message_id, stream, settled_run, restart, fence)
                         .await);
                 }
-                return Ok(refusal.into_result(was_sent_again));
             }
-        };
+            return Ok(refusal.into_result(was_sent_again));
+        }
         self.settle_landed_cut(live, stream, held_lead).await;
-        Ok(RewindConversationResult::Applied {
-            fork: None,
-            cut_message_text,
-        })
+        Ok(RewindConversationResult::Applied { fork: None })
     }
 
     /// Brings the session to a cut before one of the person's messages that Claude Code already
@@ -252,7 +343,6 @@ impl ClaudeConversationCuts {
                 Ok((
                     ClaudeCutAnswer::Applied {
                         removed_message_ids,
-                        ..
                     },
                     _,
                     _,
@@ -419,6 +509,7 @@ impl ClaudeConversationCuts {
         }
         if let ClaudeCutAnswer::Refused(refusal) = &answer
             && refusal.is_target_missing()
+            && refusal.refusal != Some(ClaudeRewindRefusal::UsageLimited)
             && let Some(entry_uuid) = find_missing_target_entry(live, target_message_id).await?
         {
             (answer, held_lead) = self
@@ -637,7 +728,6 @@ async fn cut_claude_conversation(
         }));
     }
     Ok(ClaudeCutAnswer::Applied {
-        cut_message_text: reply.prefill_text.filter(|text| !text.is_empty()),
         removed_message_ids: reply
             .removed_user_message_uuids
             .map_or_else(Vec::new, |uuids| uuids.0),
@@ -663,7 +753,13 @@ async fn read_refused_cut(
     }
     match read_claude_rewind_target(live, target_message_id).await {
         Ok(RewindTargetPresence::CutAway) => None,
-        Ok(RewindTargetPresence::Held | RewindTargetPresence::UnconfirmedCut) => Some(refused()),
+        Ok(
+            RewindTargetPresence::Held
+            | RewindTargetPresence::BeforeCompaction
+            | RewindTargetPresence::FileGone(_)
+            | RewindTargetPresence::MessageMissing(_)
+            | RewindTargetPresence::UnconfirmedCut,
+        ) => Some(refused()),
         Err(error) => {
             tracing::warn!(
                 session_id = %live.session_id,
@@ -678,41 +774,11 @@ async fn read_refused_cut(
     }
 }
 
-// The entry a cut Claude Code refused for a missing target `message_id` goes once more before:
-// the live conversation's own copy of the message, where it was forked after the message, else
-// the command Claude Code merged the message into with others. The copy is tried first, since it
-// is the message's own entry, where the command's cut takes its other members too; a command's
-// earlier members have no entry of their own, so at most one of the two is found. `None` where
-// neither is or no file is found. Fails as a conversation's file cannot be found or read.
+// A fork's copy or the command that holds a merged message can be cut by its own id.
 async fn find_missing_target_entry(
     live: &LiveClaudeSession,
     message_id: &str,
 ) -> Result<Option<String>, DriverError> {
-    let Some(file) = find_live_conversation_file(live).await? else {
-        return Ok(None);
-    };
-    if let Some(copy_uuid) = find_fork_copy_of(live, &file, message_id).await? {
-        return Ok(Some(copy_uuid));
-    }
-    find_claude_command_holding(&file, message_id)
-        .await
-        .map_err(read_failure)
-}
-
-// The uuid of the copy a fork made of the person's message `message_id`, where the live
-// conversation, whose `file` this is, was forked after it: traced through the conversations it
-// was forked from. `None` where the conversation is no fork, it holds the message under the
-// message's own id, no copy is found or no home is known. Fails as a conversation's file cannot be
-// found or read.
-async fn find_fork_copy_of(
-    live: &LiveClaudeSession,
-    file: &Path,
-    message_id: &str,
-) -> Result<Option<String>, DriverError> {
-    // Read from the head only, so a conversation never forked is traced through no file.
-    if !is_claude_fork(file).await.map_err(read_failure)? {
-        return Ok(None);
-    }
     let Some(config_folder) =
         claude_config_folder(&live.spawn_bound_legs.spawn_environment, PathRules::NATIVE)
     else {
@@ -720,50 +786,46 @@ async fn find_fork_copy_of(
     };
     let entry = resolve_claude_message(&config_folder, &live.provider_session_id, message_id)
         .await
-        .map_err(read_failure)?;
+        .none_if_missing()
+        .map_err(read_failure)?
+        .flatten();
     Ok(entry
-        .filter(|entry| entry.is_fork_copy)
+        .filter(|entry| entry.needs_resend && entry.uuid != message_id)
         .map(|entry| entry.uuid))
 }
 
-// The live conversation's file; `None` where its home names no folder or holds no such file.
-// Fails as the home cannot be listed.
-async fn find_live_conversation_file(
-    live: &LiveClaudeSession,
-) -> Result<Option<PathBuf>, DriverError> {
-    conversation_file_of(
-        &live.spawn_bound_legs.spawn_environment,
-        &live.provider_session_id,
-    )
-    .await
-    .map_err(read_failure)
-}
-
-/// Whether a cut Claude Code made took the person's message `message_id`, read from the live
-/// conversation's file once Claude Code refused a cut for it: `CutAway` only where a cut's own row,
-/// written after the last turn and never taken back, names the entry holding the message, or the
-/// copy a fork made of it where the conversation was forked after it, and `Held` otherwise, no
-/// file included. Fails as a conversation's file cannot be found or read.
+/// Checks the live record before any work stops and after a refusal. Missing files and missing
+/// messages refuse a restart. Other read errors propagate.
 pub(crate) async fn read_claude_rewind_target(
     live: &LiveClaudeSession,
     message_id: &str,
 ) -> Result<RewindTargetPresence, DriverError> {
-    let Some(file) = find_live_conversation_file(live).await? else {
-        return Ok(RewindTargetPresence::Held);
-    };
-    let presence = read_claude_cut_rows(&file, message_id)
+    Ok(read_target_rows(live, message_id)
         .await
-        .map_err(read_failure)?;
-    if !matches!(presence, RewindTargetPresence::Held) {
-        return Ok(presence);
+        .none_if_missing()
+        .map_err(read_failure)?
+        .unwrap_or(RewindTargetPresence::FileGone(FILE_GONE)))
+}
+
+async fn read_target_rows(
+    live: &LiveClaudeSession,
+    message_id: &str,
+) -> io::Result<RewindTargetPresence> {
+    let environment = &live.spawn_bound_legs.spawn_environment;
+    let Some(file) = conversation_file_of(environment, &live.provider_session_id).await? else {
+        return Ok(RewindTargetPresence::FileGone(FILE_GONE));
+    };
+    let presence = read_claude_cut_rows(&file, message_id).await?;
+    // A fork's standing cut names its own copy, whose uuid can differ from the original.
+    if matches!(presence, RewindTargetPresence::MessageMissing(_))
+        && is_claude_fork(&file).await?
+        && let Some(home) = claude_config_folder(environment, PathRules::NATIVE)
+        && let Some(entry) =
+            resolve_claude_message(&home, &live.provider_session_id, message_id).await?
+    {
+        return read_claude_cut_rows(&file, &entry.uuid).await;
     }
-    // A cut in a fork begins at the fork's copy, whose uuid alone its row names.
-    match find_fork_copy_of(live, &file, message_id).await? {
-        Some(copy_uuid) => read_claude_cut_rows(&file, &copy_uuid)
-            .await
-            .map_err(read_failure),
-        None => Ok(presence),
-    }
+    Ok(presence)
 }
 
 // A conversation file that could not be found or read fails the driver's call.

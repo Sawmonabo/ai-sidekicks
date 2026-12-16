@@ -406,7 +406,7 @@ methods! {
             mutating: true,
             params: WorkflowSecretDeleteRequest,
             result: WorkflowSecretActResponse,
-            refusals: [WorkflowSecretNotFound],
+            refusals: [WorkflowSecretNotFound, WorkflowSecretStoreUnavailable],
         },
         /// Lists every secret by name, never a value.
         WorkflowSecretList = query "workflow.secret.list" {

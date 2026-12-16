@@ -36,7 +36,7 @@ import { deriveTranscriptWindow, type TranscriptWindowModel } from "../window/tr
 import { PreparedRowGate, type FeedRowSources } from "./prepared-rows.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
 import { projectedContentOf } from "#renderer/store/session/entities/projected-content.js";
-import { fixtureProviderNameOf } from "../system-messages/provider-names.test-support.js";
+import { fixtureMessageContext } from "../system-messages/kinds.test-support.js";
 
 /** The gate never reads these: the stand-in preparation below decides every row itself. */
 const SOURCES: FeedRowSources = {
@@ -118,7 +118,7 @@ function windowOf(row: ProjectedTranscriptRow): TranscriptWindowModel {
   const model = deriveTranscriptWindow(
     snapshot.transcript,
     snapshot.partitions.run,
-    fixtureProviderNameOf,
+    fixtureMessageContext,
   );
   expect(keysOf(model.viewportRows)).toEqual([row.id]);
   return { ...model, rows: [row] };
@@ -146,7 +146,7 @@ describe("PreparedRowGate", () => {
     const model = deriveTranscriptWindow(
       store.snapshot().transcript,
       store.snapshot().partitions.run,
-      fixtureProviderNameOf,
+      fixtureMessageContext,
     );
     const heldRowId = transcriptFixtureEventId(2);
     const preparations = new HeldPreparations([heldRowId]);
@@ -200,7 +200,7 @@ describe("PreparedRowGate", () => {
     const tail = deriveTranscriptWindow(
       tailSnapshot.transcript,
       tailSnapshot.partitions.run,
-      fixtureProviderNameOf,
+      fixtureMessageContext,
     );
     const heldRowId = transcriptFixtureEventId(2);
     const preparations = new HeldPreparations([heldRowId]);
@@ -211,7 +211,7 @@ describe("PreparedRowGate", () => {
     const withPage = deriveTranscriptWindow(
       pagedSnapshot.transcript,
       pagedSnapshot.partitions.run,
-      fixtureProviderNameOf,
+      fixtureMessageContext,
     );
     const held = gate.filter(withPage, preparations.prepareRow, SOURCES);
     expect(keysOf(held.preparingRows)).toEqual(
@@ -232,7 +232,7 @@ describe("PreparedRowGate", () => {
     const model = deriveTranscriptWindow(
       store.snapshot().transcript,
       store.snapshot().partitions.run,
-      fixtureProviderNameOf,
+      fixtureMessageContext,
     );
     const heldRowId = transcriptFixtureEventId(1);
     const preparations = new HeldPreparations([heldRowId]);
@@ -257,7 +257,7 @@ describe("PreparedRowGate", () => {
     const unfurledWindow = deriveTranscriptWindow(
       store.snapshot().transcript,
       store.snapshot().partitions.run,
-      fixtureProviderNameOf,
+      fixtureMessageContext,
     );
     const heldPage = [0, 1, 2].map((index) => transcriptFixtureEventId(index));
     const prepared = new PreparedRowGate().filter(

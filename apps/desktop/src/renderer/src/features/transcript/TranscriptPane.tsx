@@ -16,6 +16,10 @@ import { goneSessionRaiseOfThisMove } from "#renderer/store/window/store.js";
 import { PaneFrame } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { findTranscriptRowRenderer, type TranscriptRowRenderer } from "./rows/renderer.js";
 import { type PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
+import type { ChildConversationProps } from "#renderer/registries/transcript/child.js";
+import { TranscriptFeed } from "./feed/components/TranscriptFeed.js";
+import { WorkflowWindow } from "./rows/WorkflowRow.js";
+import { CloudTasksProvider } from "./cloud/CloudTasksProvider.js";
 import { TranscriptPaneBody } from "./feed/components/TranscriptPaneBody.js";
 
 /** The pane context narrowed to the transcript arm, using the pane registry's own narrowing. */
@@ -57,17 +61,45 @@ export function TranscriptPane(props: TranscriptPaneProps): React.JSX.Element {
       // sheet's neutral fallback applies.
       {...(props.onClose === undefined ? {} : { onClose: props.onClose })}
     >
-      <TranscriptPaneBody
-        rowRenderer={registeredTranscriptRowRenderer()}
-        sessionStore={context.sessionStore}
-        messageAnchorCursor={sessionMessageAnchorCursor(route)}
-        routeWriteCount={routeWriteCount}
-        goneSessionTarget={goneSessionTarget}
-        readTranscriptPage={readTranscriptPage}
-        readTranscriptBody={readTranscriptBody}
-        isServiceUnreachable={isServiceUnreachable}
-      />
+      <WorkflowWindow value={context.frameStore}>
+        <CloudTasksProvider session={context.sessionStore} frameStore={context.frameStore}>
+          <TranscriptPaneBody
+            rowRenderer={registeredTranscriptRowRenderer()}
+            sessionStore={context.sessionStore}
+            messageAnchorCursor={sessionMessageAnchorCursor(route)}
+            routeWriteCount={routeWriteCount}
+            goneSessionTarget={goneSessionTarget}
+            readTranscriptPage={readTranscriptPage}
+            readTranscriptBody={readTranscriptBody}
+            isServiceUnreachable={isServiceUnreachable}
+          />
+        </CloudTasksProvider>
+      </WorkflowWindow>
     </PaneFrame>
+  );
+}
+
+/** The same feed at pane scale. Only the child expansion can page this log. */
+export function ChildTranscript(props: ChildConversationProps): React.JSX.Element {
+  const { frameStore, bridge } = props.context;
+  const { connection } = useMainProcessState(frameStore);
+  const readTranscriptBody = useMemo(() => transcriptBodyReadThroughDaemon(bridge), [bridge]);
+  return (
+    <WorkflowWindow value={frameStore}>
+      <TranscriptFeed
+        child={props.child}
+        isActive={props.isFocused}
+        rowRenderer={registeredTranscriptRowRenderer()}
+        feedLabel={props.child.head.agentName ?? "Sidekick"}
+        sessionStore={props.sessionStore}
+        messageAnchorCursor={props.messageAnchorCursor}
+        readChildPage={props.readChildPage}
+        readTranscriptBody={readTranscriptBody}
+        isServiceUnreachable={
+          connection.kind !== "unreported" && serviceBootStageOf(connection) !== "answered"
+        }
+      />
+    </WorkflowWindow>
   );
 }
 

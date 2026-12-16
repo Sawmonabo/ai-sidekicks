@@ -15,6 +15,8 @@ base16ct.workspace = true
 bytes.workspace = true
 futures.workspace = true
 getrandom.workspace = true
+# Read repository remotes without launching git when a person opens the session menu.
+gix-config.workspace = true
 icu_collator.workspace = true
 ignore.workspace = true
 interprocess.workspace = true
@@ -33,8 +35,8 @@ sidekicks-platforms.workspace = true
 sidekicks-std.workspace = true
 sidekicks-store.workspace = true
 strum.workspace = true
-# The scratch folder the execution roots' test fixture makes its repository in.
-tempfile = { workspace = true, optional = true }
+# Private index for three-way patch application.
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
@@ -53,7 +55,6 @@ sidekicks-platforms = { workspace = true, features = ["test-support"] }
 sidekicks-std = { workspace = true, features = ["test-support"] }
 # The test database and the session rows the tests build on.
 sidekicks-store = { workspace = true, features = ["test-support"] }
-tempfile.workspace = true
 # The paused clock the clone and copy progress gates' and the worktree setup's tests drive.
 tokio = { workspace = true, features = ["test-util"] }
 
@@ -61,7 +62,7 @@ tokio = { workspace = true, features = ["test-util"] }
 # Helpers other crates' tests use: the workspace and worktree rows other tables build on, the git
 # runner a test scripts, the link it writes through git, the background fetch's counts, and the
 # execution roots over a test database with the stand-ins their worktree creator reads.
-test-support = ["dep:tempfile", "sidekicks-store/test-support"]
+test-support = ["sidekicks-store/test-support"]
 
 [lints]
 workspace = true

@@ -168,11 +168,10 @@ type WorkflowRunStatus =
   | "stopped" // parked on a step the daemon's stop cut, with no failed step beside it
   | "canceled"
   | "crashed";
-// What a `waiting` step waits on: an approval, a form or a chat reply when it waits on a person,
-// `chain` when an Execute workflow step's child is held behind its chain's question, and `account`
-// when it is parked on a spent provider account. A run's step, its runs-table row and the attention
-// read all use this one list.
-type WorkflowWaitCause = "approval" | "form" | "reply" | "chain" | "account";
+// An approval, form or reply waits for the person's answer. A chain holds a child run behind
+// its question, an account wait parks a step on a spent provider account, and a timer waits for
+// its stored instant. Timers stay out of the attention list.
+type WorkflowWaitCause = "approval" | "form" | "reply" | "chain" | "account" | "timer";
 // How the run was started, which is a different question from who started it.
 type WorkflowRunMode =
   | "manual"
@@ -256,8 +255,7 @@ interface WorkflowStep {
   // `The <Provider> account <label> is spent until <time>.`, or
   // `The <Provider> account <label> is spent.` where the provider gives no reset.
   waitAccount?: WorkflowSpentAccount;
-  // Only on a `waiting` step, and only where the wait armed one: the instant it resumes itself. Where
-  // none is armed, no instant is invented.
+  // When a timer or an account wait resumes itself. Every timer carries its instant.
   resumeAt?: string; // RFC 3339 UTC
   // Only on a `waiting` step that waits on a person and whose node sets a `Timeout`: the instant
   // the wait gives up. An answer after it is refused with `workflow.step.notWaiting`, and at it the

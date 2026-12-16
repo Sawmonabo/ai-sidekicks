@@ -83,7 +83,7 @@ use sidekicks_shell::table::ShellTable;
 use sidekicks_std::file::remove_tree_awaited;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::scheduler::budget::run_blocking;
-use sidekicks_store::data_folder::session_storage_folder;
+use sidekicks_store::data_folder::{session_storage_folder, workflow_run_folder};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -98,6 +98,7 @@ use sidekicks_store::events::session::appender::{
     SessionEventDraft, SessionEventDraftError, UnsequencedEventEnvelope,
 };
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
+use sidekicks_workflow::runs::deletion::remove_captured_run_folder;
 use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
 use sidekicks_workspace::managed::service::{ManagedWorkspaceError, ManagedWorkspaceService};
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
@@ -349,6 +350,14 @@ impl SessionPurge {
                     .await?;
             }
         }
+        let mut workflow_run_ids = Vec::with_capacity(targets.workflow_runs.len());
+        for (run_id, definition_id) in targets.workflow_runs {
+            let folder = workflow_run_folder(&deps.data_folder, &definition_id, &run_id);
+            remove_captured_run_folder(&deps.packing, folder)
+                .await
+                .map_err(|(_, error)| SessionPurgeError::CaptureFolders(error))?;
+            workflow_run_ids.push(run_id);
+        }
         let storage_folder = session_storage_folder(&deps.data_folder, &session_id);
         // Held through the removal, so a pass, a pack or a fold queued on a capture folder finds
         // it gone once the hold drops.
@@ -377,7 +386,7 @@ impl SessionPurge {
             .delete_rows(
                 session_id,
                 row,
-                &targets.workflow_run_ids,
+                &workflow_run_ids,
                 &targets.held_folders,
                 &owed_folders,
                 operation_id,

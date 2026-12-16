@@ -7,17 +7,11 @@ description = "Saved agent definitions, skills, plugins and the shared tool serv
 license.workspace = true
 publish.workspace = true
 
-[package.metadata.cargo-shear]
-ignored-paths = [
-  # Each module's doc names what it will hold, for the saved agents and their tool server.
-  "src/plugin.rs",
-  "src/skill.rs",
-]
-
 [lib]
 doctest = false
 
 [dependencies]
+aho-corasick.workspace = true
 axum = { workspace = true, features = ["http1", "tokio"] }
 blake3.workspace = true
 futures.workspace = true
@@ -31,6 +25,7 @@ schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 sidekicks-contracts.workspace = true
+sidekicks-ipc.workspace = true
 sidekicks-platforms.workspace = true
 sidekicks-provider.workspace = true
 sidekicks-std.workspace = true
@@ -41,6 +36,9 @@ tokio.workspace = true
 tokio-util.workspace = true
 toml_edit.workspace = true
 tracing.workspace = true
+unicode-normalization.workspace = true
+uuid.workspace = true
+walkdir.workspace = true
 
 [dev-dependencies]
 # The HTTP client the listener's tests reach it with on loopback.

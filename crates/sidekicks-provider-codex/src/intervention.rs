@@ -10,9 +10,7 @@
 //! Codex dropped as `canceled`. No shape check is made: the wire is additive, and a new member
 //! must not degrade every interrupt.
 
-use std::sync::Arc;
-
-use futures::future::BoxFuture;
+use crate::run::control::CodexRunControl;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::run::id::RunId;
@@ -21,8 +19,8 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
 use sidekicks_provider::driver::run_control::{
-    ApplyInterventionParams, ApplyInterventionResponse, InterruptRunRequest,
-    InterventionResultStatus, PickedSkill,
+    ApplyInterventionParams, ApplyInterventionResponse, InterventionResultStatus, PickedSkill,
+    WaitingMessage,
 };
 
 /// One steer, as handed to the runtime.
@@ -51,33 +49,7 @@ pub(crate) struct CodexSteerAcknowledgment {
     pub(crate) acknowledged_turn_id: Option<String>,
 }
 
-/// The provider operations the dispatcher routes onto. Each fails with the driver's error on a
-/// transport, run-state or file-binding failure.
-pub(crate) trait CodexInterventionRuntime: Send + Sync {
-    /// Sends one steer into the running turn and answers what Codex acknowledged.
-    fn steer_run(
-        &self,
-        request: CodexSteerRunRequest,
-    ) -> BoxFuture<'_, Result<CodexSteerAcknowledgment, DriverError>>;
-
-    /// Interrupts one run's turn and answers the steers Codex dropped unechoed, in send order.
-    fn interrupt_run(
-        &self,
-        params: InterruptRunRequest,
-    ) -> BoxFuture<'_, Result<Vec<QueueItemId>, DriverError>>;
-}
-
-/// Routes normalized interventions onto Codex's native operations.
-pub(crate) struct CodexInterventionDispatcher {
-    runtime: Arc<dyn CodexInterventionRuntime>,
-}
-
-impl CodexInterventionDispatcher {
-    /// A dispatcher over `runtime`.
-    pub(crate) fn new(runtime: Arc<dyn CodexInterventionRuntime>) -> Self {
-        Self { runtime }
-    }
-
+impl CodexRunControl {
     /// Routes one intervention onto its native operation and answers `applied`, or `degraded` for
     /// a steer Codex acknowledged on another turn or none. A transport, run-state or file-binding
     /// failure returns the runtime's error.
@@ -107,39 +79,43 @@ impl CodexInterventionDispatcher {
                     )
                     .into());
                 };
-                let acknowledgment = self
-                    .runtime
-                    .steer_run(CodexSteerRunRequest {
-                        run_id: target_run_id,
+                if let Some(route) = self.dependencies.run_routes.helper_route(target_run_id) {
+                    let message = WaitingMessage {
+                        id: client_idempotency_key,
                         content,
-                        skills,
                         attachments,
-                        expected_turn_id: payload.expected_turn_id,
-                        client_idempotency_key,
-                    })
-                    .await?;
-                // Another turn or none degrades: neither shows the targeted turn was steered.
-                if acknowledgment.acknowledged_turn_id.as_ref()
-                    == Some(&acknowledgment.targeted_turn_id)
-                {
+                        skills,
+                    };
+                    self.send_helper_messages(target_run_id, route, vec![message], payload.rank)
+                        .await?;
                     InterventionResultStatus::Applied
                 } else {
-                    InterventionResultStatus::Degraded
+                    let acknowledgment = self
+                        .steer_run(CodexSteerRunRequest {
+                            run_id: target_run_id,
+                            content,
+                            skills,
+                            attachments,
+                            expected_turn_id: payload.expected_turn_id,
+                            client_idempotency_key,
+                        })
+                        .await?;
+                    // Another turn or none degrades: neither shows the targeted turn was steered.
+                    if acknowledgment.acknowledged_turn_id.as_ref()
+                        == Some(&acknowledgment.targeted_turn_id)
+                    {
+                        InterventionResultStatus::Applied
+                    } else {
+                        InterventionResultStatus::Degraded
+                    }
                 }
             }
-            ApplyInterventionParams::Interrupt {
-                target_run_id,
-                payload,
-                expected_run_version: _,
-                client_idempotency_key: _,
-            } => {
-                canceled = self
-                    .runtime
-                    .interrupt_run(InterruptRunRequest {
-                        run_id: target_run_id,
-                        reason: payload.reason,
-                    })
-                    .await?;
+            ApplyInterventionParams::Interrupt { target_run_id, .. } => {
+                if let Some(route) = self.dependencies.run_routes.helper_route(target_run_id) {
+                    self.hold_interrupted_helper(target_run_id, &route).await?;
+                } else {
+                    canceled = self.interrupt_run(target_run_id).await?;
+                }
                 InterventionResultStatus::Applied
             }
         };

@@ -85,6 +85,30 @@ struct OpenTurnSteps {
 }
 
 impl RunEngine {
+    /// Prepares guarded cancellations for the questions, plans and provider choices the
+    /// interrupted or vanished turn left behind, in the recovery question's own transaction.
+    pub async fn recovery_wait_write(
+        &self,
+        run_id: RunId,
+        interrupted: bool,
+    ) -> Result<RunWriteCompanions, RunEngineError> {
+        let mut write = RunWriteCompanions::default();
+        crate::questions::run_end::settle_held_requests(
+            &self.pool,
+            &self.plan_holds,
+            &self.held_choice_answers,
+            run_id,
+            if interrupted {
+                RunState::Interrupted
+            } else {
+                RunState::Failed
+            },
+            &mut write,
+        )
+        .await?;
+        Ok(write)
+    }
+
     /// Re-arms `run`, a live run a restart left, from its log before its conversation is resumed,
     /// as the engine held it before the restart: its newest open turn's step count rebuilt from
     /// the steps since the turn's start against the session's step bound, the limit its log still

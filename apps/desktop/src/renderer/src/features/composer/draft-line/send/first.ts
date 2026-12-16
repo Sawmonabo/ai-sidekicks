@@ -7,6 +7,7 @@ import { CALL_REJECTED_FALLBACK, type DaemonReply } from "#renderer/services/dae
 import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { ComposerStaging } from "../../attachments/staging.js";
+import { firstLineCommand } from "../../command-list/console/executor.js";
 import { ComposerHeldDraft } from "../../held-draft/holder.js";
 import { sessionComposition } from "../../hooks/useHeldDraft.js";
 import { readComposerTarget } from "../../target.js";
@@ -57,7 +58,9 @@ export function promoteDraft(
     returnWordsToDraft(draftStore, composerDraftKey(sessionStore.sessionId), newer);
   }
   const session = sessionComposition(bridge, sessionStore, draftStore, clock);
-  session.staging?.restore(composition.staging.takePending());
+  if (session.staging !== undefined) {
+    composition.staging.transferTo(session.staging);
+  }
   draftStore.discardNewSession(draftId);
 }
 
@@ -71,6 +74,9 @@ export async function sendFirstMessage(
 ): Promise<void> {
   const { start, draftStore, draftId, bridge } = props;
   const { heldDraft, staging, messages } = composition;
+  if (staging.picking !== undefined && !(await staging.picking)) {
+    return;
+  }
   if (
     start === undefined ||
     messages.snapshot().some((entry) => entry.kind === "sent") ||
@@ -114,6 +120,12 @@ export async function sendFirstMessage(
       router,
       staging: session.staging,
       ready: () => ready,
+      command: firstLineCommand(
+        bridge,
+        resolved.request.sessionId,
+        content,
+        () => readComposerTarget(sessionStore).agentId,
+      ),
       providerName,
     });
   }).catch((rejection: unknown) => ({
@@ -135,9 +147,8 @@ export async function sendFirstMessage(
       afterEventId: undefined,
       ...(refusal.folder === undefined ? {} : { folder: refusal.folder }),
     });
-    returnWordsToDraft(draftStore, draftId, content);
     staging.restore(copies);
-    await heldDraft.restoreSent(taken);
+    await heldDraft.restoreMessage({ words: content, sent: taken });
     if (caret !== undefined) {
       lineCaret.place(caret);
     }

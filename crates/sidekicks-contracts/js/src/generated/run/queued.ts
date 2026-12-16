@@ -3,22 +3,18 @@
 
 // The `agent.run.queued` payload: a run's creation, and the one durable record of how it came to be.
 
-import type {
-  AgentId,
-  AgentProviderBinding,
-  AgentResolvedConfiguration,
-} from "../agent/definition.js";
-import type { AgentBindingSwitchPending } from "../agent/provider-binding.js";
-import type { AgentTreeMember, ChildHandle } from "../agent/tree.js";
-import type { WireInstant } from "../internal/wire-scalars.js";
+import type { AgentId } from "../agent/definition.js";
+import type { AgentSubscribeEntry } from "../agent/methods.js";
+import type { ChildHandle } from "../agent/tree.js";
 import type { OrchestrationRunConfig } from "../orchestration.js";
 import type { ProviderAccountId } from "../provider/account/record.js";
-import type { ObservedProviderOption } from "../provider/declaration.js";
-import type { ProviderOutputSpeedState } from "../provider/driver/output-speed.js";
 import type { ProviderId } from "../provider/id.js";
 import type { ToolCallId } from "../provider/tool-call.js";
+import type { PermissionLevel } from "../session/controls/methods.js";
 import type { SessionId } from "../session/id.js";
+import type { WorkflowStepKey } from "../workflow/run/step/record.js";
 import type { RunId } from "./id.js";
+import type { QueueItemId } from "./queue.js";
 import type { SubagentId } from "./subagent.js";
 
 /**
@@ -28,7 +24,7 @@ import type { SubagentId } from "./subagent.js";
 export type ChildRunProvenance = "providerSubagent" | "bridgeRun" | "workflowStep";
 /**
  * A run created and placed in the queue. It names its agent exactly once: by id for an agent
- * already in the session, or as the agent minted from a saved definition with this run.
+ * already in the session, or as the agent minted with this run.
  */
 export type AgentRunQueuedPayload =
   | {
@@ -53,7 +49,7 @@ export type AgentRunQueuedPayload =
        */
       agentId: AgentId;
       /**
-       * Only a run for an agent resolved from a definition carries it.
+       * Only a run for an agent minted with this run carries it.
        */
       resolvedAgent?: never;
       /**
@@ -103,7 +99,11 @@ export type AgentRunQueuedPayload =
       /**
        * The agent the run mints.
        */
-      resolvedAgent: ResolvedAgent;
+      resolvedAgent: AgentSubscribeEntry;
+      /**
+       * How to resume the step when a workflow created this run.
+       */
+      workflow?: WorkflowAgentOpening;
       /**
        * Only a run for an agent already in the session names it by id.
        */
@@ -136,55 +136,35 @@ export type AgentRunQueuedPayload =
     };
 
 /**
- * An agent minted from a saved definition with the run that creates it: the one shape
- * `agent.subscribe` describes an agent in, with the configuration it was resolved from always
- * named.
+ * A workflow step's run, including the settings a restart must take from its creation.
  */
-export interface ResolvedAgent {
+export interface WorkflowAgentOpening {
   /**
-   * The agent.
+   * The node's precise execution and attempt in the parent workflow.
    */
-  agentId: AgentId;
+  step: WorkflowStepKey;
   /**
-   * Its name.
+   * The run's own opening, reused when a spent account can take its turn again.
    */
-  name: string;
+  messageId: QueueItemId;
   /**
-   * The binding it runs under now, never the pending one.
+   * The workflow's working directory, including for a run with no checkout.
    */
-  binding: AgentProviderBinding;
+  workingFolder: string;
   /**
-   * The effort the live provider reports applying, absent until it names a level.
+   * The level the provider runs at after any fallback.
    */
-  observedEffort?: string;
+  permissionLevel: PermissionLevel;
   /**
-   * The speed the provider declared on the live binding; absent until it declares one.
+   * The schema the step asks its provider to answer in.
    */
-  observedOutputSpeed?: ProviderOutputSpeedState;
+  outputSchema?: {
+    [k: string]: unknown | undefined;
+  };
   /**
-   * The session options as the provider reports them on the live binding; absent where
-   * no binding is live or its driver declares none, never read as off.
-   *
-   * @minItems 1
+   * The time allowed after the run starts, in milliseconds.
    */
-  observedOptions?: [ObservedProviderOption, ...ObservedProviderOption[]];
-  /**
-   * Present exactly while a switch waits, so every client learns of it, after a
-   * restart too.
-   */
-  pendingSwitch?: AgentBindingSwitchPending;
-  /**
-   * The configuration it was resolved from, whose definition it names.
-   */
-  resolvedConfiguration: AgentResolvedConfiguration;
-  /**
-   * From the lead down to this agent's parent; empty for the lead.
-   */
-  ancestry: AgentTreeMember[];
-  /**
-   * When it joined the session.
-   */
-  createdAt: WireInstant;
+  timeoutMs?: number;
 }
 /**
  * A provider's own helper as the run it starts names it: the handle the daemon minted for it, the
@@ -247,5 +227,5 @@ export {
   validateAgentRunQueuedPayload,
   validateChildRunProvenance,
   validateProviderChildStart,
-  validateResolvedAgent,
+  validateWorkflowAgentOpening,
 } from "../checks/run/queued.js";

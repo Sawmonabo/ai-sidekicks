@@ -46,18 +46,24 @@ const RUN_IN_PROJECT_PREDICATE: &str = "run_context.released_at IS NULL
          OR project_mount.project_id = (
               SELECT project_id FROM repo_mounts WHERE id = @repo_mount_id))";
 
-/// The oldest unreleased run in the project `@repo_mount_id` serves, its session then its run: the
-/// one a detach's or a re-attach's refusal names. `run_id` breaks ties between runs started in the
-/// same tick. Bound to `@repo_mount_id` alone.
-pub(crate) static SELECT_RUNNING_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
+// Detach names the oldest session. A move names the newest run, including a sidekick that
+// started in the same tick as its waiting lead.
+static SELECT_RUNNING_RUN_SQL: LazyLock<String> =
+    LazyLock::new(|| running_run_sql("run_context.created_at ASC, run_context.run_id ASC"));
+
+/// The newest live run for a move or re-attach, with insertion order breaking ties.
+pub(crate) static SELECT_NEWEST_RUN_SQL: LazyLock<String> =
+    LazyLock::new(|| running_run_sql("run_context.created_at DESC, run_context.rowid DESC"));
+
+fn running_run_sql(order: &str) -> String {
     format!(
         "SELECT run_context.session_id, run_context.run_id
      FROM run_execution_contexts AS run_context
     WHERE {RUN_IN_PROJECT_PREDICATE}
-    ORDER BY run_context.created_at ASC, run_context.run_id ASC
+    ORDER BY {order}
     LIMIT 1"
     )
-});
+}
 
 // The dependents the archive moves, in event order; read in the same write, so the list and the
 // archive agree.
@@ -276,7 +282,7 @@ impl RepoMountService {
                 let running = self
                     .reads
                     .read(ReadLength::Short, move |connection| {
-                        read_running_run(connection, repo_mount_id)
+                        read_running_run(connection, repo_mount_id, &SELECT_RUNNING_RUN_SQL)
                             .map_err(RepoMountServiceError::from)
                     })
                     .await?;
@@ -340,14 +346,15 @@ fn conversion_failure(
     rusqlite::Error::FromSqlConversionFailure(index, rusqlite::types::Type::Text, Box::new(failure))
 }
 
-/// The run [`SELECT_RUNNING_RUN_SQL`] finds in the project `repo_mount_id` serves, `None` when no
+/// The run `selection` finds in the project `repo_mount_id` serves, `None` when no
 /// run is live there. Fails as the read fails, and for a stored id the contracts refuse.
 pub(crate) fn read_running_run(
     connection: &Connection,
     repo_mount_id: RepoMountId,
+    selection: &str,
 ) -> rusqlite::Result<Option<RunningRun>> {
     connection
-        .prepare_cached(&SELECT_RUNNING_RUN_SQL)?
+        .prepare_cached(selection)?
         .query_row(
             named_params! { "@repo_mount_id": repo_mount_id.text().as_str() },
             |row| {

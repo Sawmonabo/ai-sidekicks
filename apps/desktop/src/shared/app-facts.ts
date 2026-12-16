@@ -9,7 +9,7 @@
 import type { Arch, SupportedPlatform } from "@ai-sidekicks/contracts/platform";
 import { supportedPlatform } from "@ai-sidekicks/contracts/platform/check";
 
-import { readRequiredSwitchValue } from "./renderer-switch.js";
+import { readRequiredSwitchValue, readSwitchValue } from "./renderer-switch.js";
 
 /** The processor architectures a build runs on. */
 const SUPPORTED_ARCHES: readonly Arch[] = ["arm64", "x64"];
@@ -24,6 +24,8 @@ export type HourCycle = (typeof HOUR_CYCLES)[number];
 export interface AppFacts {
   readonly version: string;
   readonly platform: SupportedPlatform;
+  /** The microphone privacy pane main offers to open. */
+  readonly microphoneSettings?: string;
   readonly arch: Arch;
   /**
    * Whether the system keeps a primary selection, the text a middle-click pastes, beside its
@@ -44,6 +46,7 @@ export interface AppFacts {
 export type MachineClock = Pick<AppFacts, "regionLocale" | "hourCycle">;
 
 const VERSION_SWITCH = "--sidekicks-app-version=";
+const MICROPHONE_SWITCH = "--sidekicks-microphone-settings=";
 const PLATFORM_SWITCH = "--sidekicks-app-platform=";
 const ARCH_SWITCH = "--sidekicks-app-arch=";
 const PRIMARY_SELECTION_SWITCH = "--sidekicks-app-primary-selection=";
@@ -92,6 +95,9 @@ export function appFactsSwitches(facts: AppFacts): string[] {
   return [
     `${VERSION_SWITCH}${encodeURIComponent(facts.version)}`,
     `${PLATFORM_SWITCH}${facts.platform}`,
+    ...(facts.microphoneSettings === undefined
+      ? []
+      : [`${MICROPHONE_SWITCH}${encodeURIComponent(facts.microphoneSettings)}`]),
     `${ARCH_SWITCH}${facts.arch}`,
     `${PRIMARY_SELECTION_SWITCH}${String(facts.hasPrimarySelection)}`,
     `${LOCALE_SWITCH}${encodeURIComponent(facts.locale)}`,
@@ -103,15 +109,17 @@ export function appFactsSwitches(facts: AppFacts): string[] {
 
 /**
  * The facts a window's switches carry. Throws when one is missing or out of range: main always
- * passes all eight, and a made-up value would be a fact nobody read.
+ * passes all required facts, and a made-up value would be a fact nobody read.
  */
 export function readAppFactsSwitches(argv: readonly string[]): AppFacts {
+  const microphoneSettings = readSwitchValue(argv, MICROPHONE_SWITCH);
   const physicalMemoryBytes = Number(readRequiredSwitchValue(argv, PHYSICAL_MEMORY_SWITCH));
   if (!Number.isSafeInteger(physicalMemoryBytes) || physicalMemoryBytes <= 0) {
     throw new RangeError("The physical memory switch is not a positive whole number of bytes.");
   }
   return {
     version: readRequiredSwitchValue(argv, VERSION_SWITCH),
+    ...(microphoneSettings === undefined ? {} : { microphoneSettings }),
     platform: supportedPlatform(readRequiredSwitchValue(argv, PLATFORM_SWITCH)),
     arch: supportedArch(readRequiredSwitchValue(argv, ARCH_SWITCH)),
     hasPrimarySelection: switchBoolean(readRequiredSwitchValue(argv, PRIMARY_SELECTION_SWITCH)),

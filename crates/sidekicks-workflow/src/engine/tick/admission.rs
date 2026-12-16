@@ -11,16 +11,14 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{Notify, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
-use crate::engine::ports::StepAdmissionOutcome;
+use crate::engine::ports::AdmissionOutcome;
 use crate::engine::tick::{StepReport, StepReportKind};
 
 /// How often a held step repeats its `workflow.phase.waitingOnMemory` report while the hold lasts.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) const MEMORY_WAIT_REPEAT: Duration = Duration::from_secs(30);
 
 /// How a step's wait at the memory gate ended.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) enum GateWaitEnd {
     /// The gate admitted the step, and its `Admitted` report was sent.
     Admitted,
@@ -41,16 +39,15 @@ pub(crate) enum GateWaitEnd {
 /// Waits for the gate's answer on `admission` for `step`, reporting the hold on `reports`: a
 /// `WaitingOnMemory` when it starts and every [`MEMORY_WAIT_REPEAT`] after, each carrying the
 /// first's instant, then `Admitted`. A step the gate already decided reports no hold.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) async fn wait_at_gate(
     step: WorkflowStepKey,
-    mut admission: watch::Receiver<Option<StepAdmissionOutcome>>,
+    mut admission: watch::Receiver<Option<AdmissionOutcome>>,
     cancel: &CancellationToken,
     reports: &mpsc::Sender<StepReport>,
 ) -> GateWaitEnd {
     let decided = *admission.borrow_and_update();
     match decided {
-        Some(StepAdmissionOutcome::Admitted) => {
+        Some(AdmissionOutcome::Admitted) => {
             let admitted = StepReportKind::Admitted {
                 hold_started_at: None,
             };
@@ -59,7 +56,7 @@ pub(crate) async fn wait_at_gate(
                 Err(ReportsClosed) => GateWaitEnd::ReportsClosed,
             };
         }
-        Some(StepAdmissionOutcome::Withdrawn) => {
+        Some(AdmissionOutcome::Withdrawn) => {
             return GateWaitEnd::Withdrawn {
                 hold_started_at: None,
             };
@@ -93,7 +90,7 @@ pub(crate) async fn wait_at_gate(
                 }
                 let outcome = *admission.borrow_and_update();
                 match outcome {
-                    Some(StepAdmissionOutcome::Admitted) => {
+                    Some(AdmissionOutcome::Admitted) => {
                         let admitted = StepReportKind::Admitted {
                             hold_started_at: Some(hold_started_at),
                         };
@@ -102,7 +99,7 @@ pub(crate) async fn wait_at_gate(
                             Err(ReportsClosed) => GateWaitEnd::ReportsClosed,
                         };
                     }
-                    Some(StepAdmissionOutcome::Withdrawn) => {
+                    Some(AdmissionOutcome::Withdrawn) => {
                         return GateWaitEnd::Withdrawn { hold_started_at: Some(hold_started_at) };
                     }
                     None => {}
@@ -124,7 +121,6 @@ pub(crate) async fn wait_at_gate(
 // Sends `step`'s hold report made at `at`, unless `cancel` fires first, so a full channel never
 // keeps a canceled step waiting; `Some` is how the wait ends. A cancel carries the hold's start
 // only when `is_hold_reported`, an earlier hold report having gone out.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 async fn send_hold(
     reports: &mpsc::Sender<StepReport>,
     step: &WorkflowStepKey,
@@ -148,11 +144,9 @@ async fn send_hold(
 }
 
 /// The tick's report channel is closed.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(super) struct ReportsClosed;
 
 /// Sends `kind` for `step`, made at `at`, on `reports`.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(super) async fn send(
     reports: &mpsc::Sender<StepReport>,
     step: &WorkflowStepKey,
@@ -169,7 +163,6 @@ pub(super) async fn send(
 
 /// Where the line of entries to the gate stands.
 #[derive(Debug, Default)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 struct GateEntryPlaces {
     /// The place the next turn takes.
     next: u64,
@@ -181,7 +174,6 @@ struct GateEntryPlaces {
 
 /// The line state and the signal that it moved, shared by the order and its turns.
 #[derive(Debug, Default)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 struct GateEntryLine {
     /// The places.
     places: Mutex<GateEntryPlaces>,
@@ -194,7 +186,6 @@ struct GateEntryLine {
 /// line keeps that order exactly; siblings readied in one turn take theirs in the order they were
 /// readied, through their [`SiblingEntry`]. Clones share one line.
 #[derive(Clone, Debug, Default)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct GateEntryOrder {
     /// The line its turns share.
     line: Arc<GateEntryLine>,
@@ -202,7 +193,6 @@ pub(crate) struct GateEntryOrder {
 
 impl GateEntryOrder {
     /// The next turn in the line, behind every turn taken before it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn take_turn(&self) -> GateEntryTurn {
         let mut places = lock(&self.line.places);
         let place = places.next;
@@ -215,7 +205,6 @@ impl GateEntryOrder {
 
     /// The entries of `count` steps of one run readied in one turn, in the order the walk readied
     /// them, which is their nodes' order.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn sibling_entries(&self, count: usize) -> Vec<SiblingEntry> {
         let mut previous: Option<CancellationToken> = None;
         (0..count)
@@ -235,7 +224,6 @@ impl GateEntryOrder {
 /// only once the sibling before it has taken its own or given its place up, so the siblings enter
 /// in the order they were readied whichever evaluation ends first, while a step readied in another
 /// turn still enters as soon as its own evaluation ends. Dropping it gives its place up.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct SiblingEntry {
     /// The line it takes its turn in.
     order: GateEntryOrder,
@@ -250,7 +238,6 @@ impl SiblingEntry {
     /// Waits for the sibling before it, takes the step's turn, which releases the sibling after
     /// it, and waits for that turn in the line, answering it; `None`, with no turn held, when
     /// `cancel` comes first.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) async fn wait_for_turn(self, cancel: &CancellationToken) -> Option<GateEntryTurn> {
         if let Some(previous) = &self.previous {
             tokio::select! {
@@ -278,7 +265,6 @@ impl Drop for SiblingEntry {
 /// One step's turn to enter the gate. Dropping it marks the place done, whether the step entered
 /// the gate or was abandoned, which releases the turn behind it.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct GateEntryTurn {
     /// The line it belongs to.
     line: Arc<GateEntryLine>,
@@ -288,7 +274,6 @@ pub(crate) struct GateEntryTurn {
 
 impl GateEntryTurn {
     /// Returns once every turn taken before this one has been dropped.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) async fn wait(&self) {
         loop {
             let moved = self.line.moved.notified();

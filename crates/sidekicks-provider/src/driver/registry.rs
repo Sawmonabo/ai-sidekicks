@@ -44,6 +44,10 @@ struct RegisteredDriver {
 /// Holds the registered drivers in the table's order and gates capability-bound calls on their
 /// recorded flags.
 pub struct ProviderRegistry {
+    /// Executes saved hook handlers the provider does not run on its own.
+    pub agent_hooks: crate::port::agent_hook::AgentHookPort,
+    /// The same pack reader the drivers use, for checking picks before a process starts.
+    pub session_packs: crate::driver::session_pack::SessionPacks,
     /// The drivers in table order; a short list, scanned.
     drivers: Vec<RegisteredDriver>,
     // A refresh may change the command version even when all the same flags are on.
@@ -55,6 +59,8 @@ impl ProviderRegistry {
     /// build does no I/O and starts no process, so it cannot fail.
     pub fn register_from(table: &[ProviderRegistration], services: &DriverServices) -> Self {
         Self {
+            agent_hooks: Arc::clone(&services.ports.agent_hooks),
+            session_packs: Arc::clone(&services.ports.session_packs),
             capability_changes: watch::Sender::new(()),
             drivers: table
                 .iter()

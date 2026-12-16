@@ -467,13 +467,9 @@ pub(crate) fn compose_claude_tool_server_name(server_name: &str) -> String {
     trimmed.strip_suffix('_').unwrap_or(trimmed).to_owned()
 }
 
-// Whether a rule names the tool server Claude Code calls `server_name`, split as Claude Code splits
-// a rule at each `__` (the server the piece after `mcp`, the tool the rest): its wildcard
-// `mcp__<server>__*`, its whole-server `mcp__<server>`, read as that server's only while the name
-// holds no `__`, and a tool's `mcp__<server>__<tool>`. A tool piece holding `__` or starting `_` is
-// a longer name's rule, `mcp__<server>__v2__*` or `mcp__<server>___*`, the one Claude Code's
-// documentation has a name ending in `_` write, so it stays with the server that name names.
-fn is_claude_tool_server_rule(entry: &str, server_name: &str) -> bool {
+/// Whether a tool name or permission rule belongs to the given folded server name. A tool piece
+/// containing `__` or starting with `_` belongs to a longer server name.
+pub(crate) fn is_claude_tool_server_rule(entry: &str, server_name: &str) -> bool {
     let Some(rest) = entry
         .strip_prefix(TOOL_SERVER_TOOL_PREFIX)
         .and_then(|rest| rest.strip_prefix(server_name))

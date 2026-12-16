@@ -61,8 +61,20 @@ export function createChildRunLinks(
   return new PushDrivenRead<AgentChildRunLinkListResponse>({
     clock,
     origin: CHILD_RUN_LINKS_ORIGIN,
-    read: async (signal) =>
-      await readLinks(bridge, { sessionId: heldIdAsWireId(sessionStore.sessionId) }, signal),
+    shouldRetryFailedReads: true,
+    read: async (signal) => {
+      const links = await readLinks(
+        bridge,
+        { sessionId: heldIdAsWireId(sessionStore.sessionId) },
+        signal,
+      );
+      if (!signal.aborted) {
+        for (const child of links.children) {
+          sessionStore.hueAllocator.admit(child.kind === "run" ? child.agentId : child.childHandle);
+        }
+      }
+      return links;
+    },
     subscribe: (onChangeSignal) =>
       subscribeToSessionEventKinds(sessionStore, CHILD_RUN_LINK_EVENT_KINDS, onChangeSignal),
   });
@@ -75,6 +87,13 @@ export function createChildRunLinks(
  */
 const CHILD_RUN_LINK_EVENT_KINDS: readonly SessionEventType[] = [
   ...RUN_STATE_EVENT_TYPES,
+  "agent.toolCall.invoked",
+  "agent.toolCall.completed",
+  "agent.toolCall.failed",
+  "agent.run.effortReported",
+  "agent.turn.completed",
+  "usage.tokenCount.recorded",
+  "usage.cost.updated",
   "agent.subagent.started",
   "agent.subagent.completed",
   "agent.subagent.stopped",

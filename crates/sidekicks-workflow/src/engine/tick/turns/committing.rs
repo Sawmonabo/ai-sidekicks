@@ -11,10 +11,7 @@ use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 
 use super::retries::arm_retry;
-use super::{
-    EngineTick, ReadiedNext, RunArrivals, RunTurn, TurnReadied, ending, still_ready,
-    sweep_released_run,
-};
+use super::{EngineTick, ReadiedNext, RunArrivals, RunTurn, TurnReadied, ending, still_ready};
 use crate::definitions::kept_values::remove_dropped;
 use crate::engine::event_record::EngineFault;
 use crate::engine::payload_reservations::forget_payloads;
@@ -84,7 +81,7 @@ impl EngineTick {
         let reports = held_first(&mut live.held.reports, reports);
         let resumes = held_first(&mut live.held.resumes, resumes);
         let cancels = held_first(&mut live.held.cancels, cancels);
-        let held_dispatches = std::mem::take(&mut live.held.dispatches);
+        let mut held_dispatches = std::mem::take(&mut live.held.dispatches);
         let asks = std::mem::take(&mut live.pausing);
         let mut turn = RunTurn {
             commit: RunTurnCommit::new(
@@ -104,7 +101,10 @@ impl EngineTick {
             resume_replies: Vec::new(),
             last_readying_event: None,
         };
-        if let Some(seed) = seed {
+        self.capture_start(&mut live, &mut turn).await;
+        if let Some(seed) = seed
+            && live.ending.is_none()
+        {
             // The trigger's reused skip is the seed's first event, which every step it readies
             // follows.
             self.take_walk(&mut live, &mut turn, seed, (0, WireInstant::now()))
@@ -124,16 +124,26 @@ impl EngineTick {
         }
         for intake in resumes {
             self.apply_resume(&mut live, &mut turn, intake).await;
+            self.capture_start(&mut live, &mut turn).await;
             self.apply_follow_ups(&mut live, &mut turn).await;
         }
         for intake in cancels {
             self.apply_cancel(&mut live, &mut turn, intake).await;
             self.apply_follow_ups(&mut live, &mut turn).await;
         }
-        if live.steps.is_empty() {
+        let ask_chain = if std::mem::take(&mut live.needs_chain_check) {
+            self.check_chain(&mut live, &mut turn, &mut held_dispatches)
+                .await
+        } else {
+            None
+        };
+        if live.steps.is_empty() && live.ending.is_none() {
             self.flush(&mut live, &mut turn).await;
         }
         ending::end_when_over(&mut live, &mut turn);
+        if live.scope.is_bound {
+            turn.commit.capture_ending(&*self.snapshot_points).await;
+        }
         let RunTurn {
             commit,
             readied,
@@ -144,7 +154,7 @@ impl EngineTick {
             ..
         } = turn;
         match commit
-            .append(&self.appender, &live.record, live.live_steps())
+            .append(&self.appender, &self.pool, &live.record, live.live_steps())
             .await
         {
             Ok(committed) => {
@@ -182,6 +192,7 @@ impl EngineTick {
                             inputs: inputs.clone(),
                             input_ref: input_ref.clone(),
                             is_taken_back: false,
+                            is_continuing: false,
                         }),
                         ReadiedNext::Retry(wait) => arm_retry(
                             &mut self.retries,
@@ -209,17 +220,18 @@ impl EngineTick {
                 }
                 self.resume_parked(&live, resumes);
                 self.ask_people(&mut live, asks).await;
+                if let Some(root) = ask_chain {
+                    self.ask_chain(&mut live, root).await;
+                }
                 self.needs_deadline_read |= std::mem::take(&mut live.needs_deadline_read);
                 if let Some(ending_event_id) = ending_event_id {
-                    self.binder.note_context_changed(live.scope.session_id);
-                    if live.scope.is_bound {
-                        sweep_released_run(
-                            &mut self.released_sweeps,
-                            Arc::clone(&self.binder),
-                            live.scope.session_id,
-                            live.record.clone(),
-                        );
-                    }
+                    self.released_sweeps.spawn(self.release.sweep(
+                        Arc::clone(&self.pool),
+                        live.scope.session_id,
+                        live.scope.workflow_id,
+                        live.scope.is_bound,
+                        live.record.clone(),
+                    ));
                     for reply in live.cancel_replies.drain(..) {
                         let _unheard = reply.send(Ok(ending_event_id.clone()));
                     }
@@ -250,7 +262,7 @@ impl EngineTick {
     }
 
     /// Applies the reports the turn's last report queued, in order, each queuing its own after it.
-    async fn apply_follow_ups(&self, live: &mut LiveRun, turn: &mut RunTurn) {
+    pub(super) async fn apply_follow_ups(&self, live: &mut LiveRun, turn: &mut RunTurn) {
         while let Some(follow_up) = turn.follow_ups.pop_front() {
             self.apply_report(live, turn, follow_up).await;
         }
@@ -319,7 +331,7 @@ impl EngineTick {
                 .await;
         }
         live.record
-            .fault(None, EngineFault::TurnWriteFailed, &error)
+            .fault(None, EngineFault::TurnWriteFailed, error.as_ref())
             .await;
         self.recorder.end_run(live.scope.run_id);
     }

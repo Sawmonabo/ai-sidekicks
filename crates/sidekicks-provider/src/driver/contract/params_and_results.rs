@@ -15,7 +15,6 @@ use sidekicks_contracts::provider::declaration::{
 };
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
-use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::ProviderToolMetadata;
@@ -27,7 +26,6 @@ use sidekicks_contracts::session::controls::methods::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::number::Percent;
 
 use crate::driver::capabilities::{DriverCapabilities, DriverCapabilityFlag};
 use crate::driver::run_control::PickedSkill;
@@ -287,16 +285,6 @@ pub struct LeadReadParams {
     pub larger_window: Option<SafeInt<1>>,
     /// The app's compaction threshold for the provider, when set.
     pub auto_compact_percent: Option<CompactPercent>,
-}
-
-/// The draft's provider choices and the reported limits on its model's compaction threshold.
-pub struct LeadReading {
-    /// Choices the draft shows.
-    pub lead: ProviderLeadReadResponse,
-    /// Lowest stop, absent until the provider reports the fixed start.
-    pub bottom_stop_percent: Option<Percent>,
-    /// Highest stop, absent until the provider reports a compaction point.
-    pub top_stop_percent: Option<Percent>,
 }
 
 /// Params of `list_models`: the session whose model control reads the catalog, and the account

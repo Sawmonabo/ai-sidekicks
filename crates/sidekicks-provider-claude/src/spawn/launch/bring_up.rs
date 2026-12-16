@@ -9,10 +9,10 @@ use std::sync::Arc;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
+use sidekicks_provider::driver::native_helpers::PackAgent;
 use sidekicks_provider::driver::session_control::{RequestedEffort, SubagentPolicy};
 use sidekicks_provider::port::in_process_tool_servers::{
     InProcessToolServers, SpawnInProcessToolServers, ToolServerSecretError,
@@ -57,11 +57,14 @@ use crate::spawn::settings::{
     ClaudeLaunchSettings, ClaudePermissionsRequest, ClaudePreApprovals, ClaudeSessionAdvisor,
     compose_claude_spawn_settings, compose_claude_start_permissions,
 };
+use crate::tools::ClaudeAgentTools;
 
 /// What every process of one session is spawned from.
 pub(crate) struct ClaudeSessionSpawn<'a> {
     /// The legs the process starts with.
     pub(crate) legs: &'a ClaudeSpawnBoundLegs,
+    /// The helpers this process can reach on another provider.
+    pub(crate) agent_pack: &'a [PackAgent],
     /// The session's own standing rules, sent right after its `initialize`.
     pub(crate) session_rules: &'a [ProviderAskRule],
     /// The session's step bound, `None` where it sets none.
@@ -175,6 +178,11 @@ pub(crate) async fn bring_up_claude_process(
         // Claude Code loads only the administrator's servers and the daemon's, so nothing of the
         // person's is read or kept out.
         _ if has_managed_mcp_file => ClaudeToolServerSources::Managed,
+        _ if ClaudeAgentTools::of(legs)
+            .is_some_and(|tools| tools.server_names().next().is_none()) =>
+        {
+            ClaudeToolServerSources::NoneOfThePersons
+        }
         None => ClaudeToolServerSources::NoneOfThePersons,
         Some(sources) => {
             let homes = list_claude_session_config_homes(sources, &legs.spawn_environment).await;
@@ -194,7 +202,8 @@ pub(crate) async fn bring_up_claude_process(
     // binds the channel then, so a fork that fails leaves it on the predecessor's process.
     let binds_command_channel =
         !matches!(request.conversation, ClaudeConversationStart::Fork { .. });
-    let arguments = compose_claude_arguments(&ClaudeArgumentsRequest {
+    let mut arguments = compose_claude_arguments(&ClaudeArgumentsRequest {
+        agent: legs.agent_settings.as_ref(),
         model: &legs.model,
         effort: legs.effort.as_ref(),
         permission_mode: claude_spawn_permission_mode(
@@ -215,6 +224,19 @@ pub(crate) async fn bring_up_claude_process(
             }
         ),
     });
+    crate::agent_list::restrict_lead(&mut arguments, legs);
+    if !matches!(
+        request.visibility,
+        ClaudeRunVisibility::Hidden {
+            offers_tools: false
+        }
+    ) {
+        crate::session_pack::apply_pack(
+            &sidekicks_std::mutex_lock::lock(&legs.skill_pack),
+            &mut arguments,
+            &mut settings,
+        );
+    }
     // Under an administrator's MCP file only the daemon's own server is fronted, and Claude Code
     // loads the organization's servers itself.
     let in_process_servers = spawn.in_process_servers.map_or_else(Vec::new, |servers| {
@@ -252,6 +274,7 @@ pub(crate) async fn bring_up_claude_process(
         &process,
         legs.effort.as_ref(),
         legs.subagent_policy.as_ref(),
+        spawn.agent_pack,
         in_process_servers,
         &ClaudeAddedFolderPlaces::of(&legs.working_folders, &legs.spawn_environment),
         |added_folders| {
@@ -309,6 +332,7 @@ async fn configure(
     process: &ClaudeCodeProcess,
     effort: Option<&RequestedEffort>,
     subagent_policy: Option<&SubagentPolicy>,
+    agent_pack: &[PackAgent],
     in_process_servers: Vec<String>,
     places: &ClaudeAddedFolderPlaces<'_>,
     compose_start_permissions: impl FnOnce(
@@ -318,6 +342,7 @@ async fn configure(
     let initialize = process
         .send_initialize(compose_claude_initialize_request(
             subagent_policy,
+            agent_pack,
             in_process_servers,
         ))
         .await?;
@@ -372,18 +397,19 @@ fn read_settings_readback(
 }
 
 /// Opens `servers`, the daemon's in-process tool servers once registered, for one spawn of
-/// `session_id`'s `conversation`, its calls answered by `dispatcher`; `None` while none are
+/// the session's `conversation`, its calls answered by `dispatcher`; `None` while none are
 /// registered. Fails when the spawn's secret cannot be minted.
 pub(crate) fn open_claude_tool_servers(
     servers: Option<&Arc<dyn InProcessToolServers>>,
-    session_id: SessionId,
+    legs: &ClaudeSpawnBoundLegs,
     conversation: ToolServerConversation,
     dispatcher: &CallbackToolDispatcher,
 ) -> Result<Option<Arc<dyn SpawnInProcessToolServers>>, ToolServerSecretError> {
     servers
         .map(|servers| {
             servers.open(ToolServerSpawn {
-                session_id,
+                session_id: legs.session_id,
+                bridge: crate::agent_list::bridge_listing(legs),
                 conversation,
                 provider: DESCRIPTOR.provider_id(),
                 dispatcher: Arc::clone(dispatcher),
@@ -544,6 +570,9 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
             environment: Vec::new(),
         };
         let legs = ClaudeSpawnBoundLegs {
+            skill_pack: Arc::default(),
+            agent: None,
+            agent_settings: None,
             session_id,
             model: "opus".to_owned(),
             effort: None,
@@ -553,6 +582,7 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
             callback_tools: None,
             subagent_policy: None,
             auto_compact_percent: None,
+            language: None,
             tool_servers: Vec::new(),
             output_schema: None,
             on_callback_tool_call: None,
@@ -584,6 +614,7 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
             &executable,
             ClaudeBringUpRequest {
                 spawn: ClaudeSessionSpawn {
+                    agent_pack: &[],
                     legs: &legs,
                     session_rules: &[],
                     step_bound: None,
@@ -738,6 +769,9 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
             ],
         };
         let legs = ClaudeSpawnBoundLegs {
+            skill_pack: Arc::default(),
+            agent: None,
+            agent_settings: None,
             session_id: new_session_id(),
             model: "opus".to_owned(),
             effort: None,
@@ -747,6 +781,7 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
             callback_tools: None,
             subagent_policy: None,
             auto_compact_percent: None,
+            language: None,
             tool_servers: Vec::new(),
             output_schema: None,
             on_callback_tool_call: None,
@@ -779,6 +814,7 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
             &executable,
             ClaudeBringUpRequest {
                 spawn: ClaudeSessionSpawn {
+                    agent_pack: &[],
                     legs: &legs,
                     session_rules: &[],
                     step_bound: None,

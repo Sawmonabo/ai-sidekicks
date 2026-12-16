@@ -48,6 +48,40 @@ impl QueueAdmission {
         self.end_queued_run(hold, end, outcomes, statements).await
     }
 
+    /// Stops a queued helper in the same write as its canceled opening. A start that got there
+    /// first must instead be interrupted by its driver.
+    pub(crate) async fn stop_queued_child(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        run_id: RunId,
+    ) -> Result<bool, QueueError> {
+        let stopped = RunStateEntry::Stopped {
+            intended_close: None,
+            trigger: Some(StopTrigger::StopAll),
+        };
+        let outcomes = self
+            .read_waiting(run_id)
+            .await?
+            .into_iter()
+            .map(|item| (item, QueueItemOutcome::Canceled))
+            .collect();
+        match self
+            .end_queued_run(
+                hold,
+                RunStateChange::new(run_id, stopped),
+                outcomes,
+                Vec::new(),
+            )
+            .await
+        {
+            Ok(()) => Ok(true),
+            Err(QueueError::Engine(RunEngineError::Refused(
+                RunRefusal::InvalidTransition { .. } | RunRefusal::AlreadyEnded { .. },
+            ))) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     /// Ends the queued run `run_id` `stopped`, quietly, for a newer lead run, a turn its provider
     /// started, that took the session's turn: what waits for it goes on at that end as any ended
     /// run's leftovers do, into that run while it lives. Called under `hold`; a run an interrupt

@@ -19,7 +19,6 @@ use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::session::restore::SnapshotId;
 use sidekicks_platforms::file_facts;
 use sidekicks_provider::port::command_capture::{
@@ -40,7 +39,8 @@ use sidekicks_workspace::git::turn_snapshot::command_capture::{
 };
 use sidekicks_workspace::git::turn_snapshot::repack::{CapturePacking, CapturedCommit};
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
-use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
+use sidekicks_workspace::working_folder::WorkingFolderReadError;
+use tokio::sync::Notify;
 use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
@@ -58,9 +58,11 @@ use crate::checkpoints::store::{
     CommandWindowClosing, CommandWindowId, CommandWindowOpening, close_command_window_statement,
     newest_checkpoint, open_command_window_statement, open_windows,
 };
-use crate::run::checkout::{RunCheckout, read_run_checkout};
+use crate::run::checkout::{RunCheckout, read_command_checkout};
 
 mod close;
+mod comparison;
+mod recovery;
 pub mod versions;
 
 #[cfg(test)]
@@ -74,6 +76,8 @@ pub const COMMAND_WINDOWS_STATEMENT_CAPACITY: usize = 9;
 
 /// What [`CommandWindows`] is built from.
 pub struct CommandWindowsDeps {
+    /// The short-lived paths a file trigger matches to the agent step that wrote them.
+    pub file_writes: sidekicks_workflow::engine::files::WorkflowFileWrites,
     /// The daemon's read pool, sized with [`COMMAND_WINDOWS_STATEMENT_CAPACITY`].
     pub pool: Arc<DatabaseReadPool>,
     /// The daemon's writer.
@@ -107,6 +111,7 @@ pub struct CommandWindows {
 
 /// What every window's work shares.
 struct WindowRecorder {
+    file_writes: sidekicks_workflow::engine::files::WorkflowFileWrites,
     pool: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
     captures: Arc<CommandCaptureService>,
@@ -120,6 +125,8 @@ struct WindowRecorder {
     shadow_places: Mutex<HashMap<SessionId, Arc<Mutex<ShadowPlaces>>>>,
     /// The windows open in this daemon run.
     open_windows: Mutex<HashMap<CommandWindowId, OpenWindow>>,
+    /// Wakes an undo waiting for the capture of a stopped command.
+    closed: Notify,
     /// The sessions whose last capture could not even record its command uncovered.
     failed_sessions: Mutex<HashSet<SessionId>>,
     /// Every call's work under way, so the stop waits for each.
@@ -130,6 +137,7 @@ struct WindowRecorder {
 
 /// One open window, as its close reads it.
 struct OpenWindow {
+    writes: sidekicks_workflow::engine::files::CommandWrites,
     session_id: SessionId,
     checkpoint_id: SnapshotId,
     checkout: RunCheckout,
@@ -144,6 +152,7 @@ struct OpenWindow {
 /// What a close needs of a before-capture.
 struct BeforeCapture {
     tree: GitObjectId,
+    head: Option<GitObjectId>,
     objects: CapturedCommit,
     checkout_real_path: PathBuf,
 }
@@ -151,6 +160,7 @@ struct BeforeCapture {
 /// Where a window's command runs, or why no window opens.
 enum WindowPlace {
     Found {
+        run_id: RunId,
         checkpoint_id: SnapshotId,
         checkout: RunCheckout,
     },
@@ -191,6 +201,7 @@ impl CommandWindows {
     /// The windows over `deps`, with no window open and no session failed.
     pub fn new(deps: CommandWindowsDeps) -> Self {
         let CommandWindowsDeps {
+            file_writes,
             pool,
             writer,
             captures,
@@ -199,6 +210,7 @@ impl CommandWindows {
         } = deps;
         Self {
             recorder: Arc::new(WindowRecorder {
+                file_writes,
                 pool,
                 writer,
                 captures,
@@ -207,10 +219,35 @@ impl CommandWindows {
                 shadow_lock: KeyedLock::new(),
                 shadow_places: Mutex::new(HashMap::new()),
                 open_windows: Mutex::new(HashMap::new()),
+                closed: Notify::new(),
                 failed_sessions: Mutex::new(HashSet::new()),
                 tasks: TaskTracker::new(),
                 cut: CancellationToken::new(),
             }),
+        }
+    }
+
+    /// Waits for the after-captures the undo stopped, including a close already writing its rows.
+    pub(super) async fn wait_for_closes(
+        &self,
+        point: &super::store::Checkpoint,
+    ) -> Result<(), CommandWindowSettleError> {
+        loop {
+            let closed = self.recorder.closed.notified();
+            let point = point.clone();
+            let pending = self
+                .recorder
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, CommandWindowSettleError>(super::store::files::has_open_windows(
+                        reader, &point,
+                    )?)
+                })
+                .await?;
+            if !pending {
+                return Ok(());
+            }
+            closed.await;
         }
     }
 
@@ -323,7 +360,11 @@ impl CommandCapture for CommandWindows {
                     "a command window closed past the stop; the next start settles it uncovered"
                 );
             } else {
-                recorder.spawn_until_cut(Arc::clone(recorder).close(window_id, end));
+                let closing = Arc::clone(recorder);
+                recorder.spawn_until_cut(async move {
+                    Arc::clone(&closing).close(window_id, end).await;
+                    closing.closed.notify_waiters();
+                });
             }
         }
         async {}.boxed()
@@ -347,6 +388,17 @@ impl CommandCapture for CommandWindows {
 }
 
 impl WindowRecorder {
+    fn capture_input(&self, session_id: SessionId, checkout: &RunCheckout) -> CheckoutCaptureInput {
+        CheckoutCaptureInput {
+            owner_folder: session_storage_folder(&self.data_folder, &session_id),
+            is_plain: checkout.is_plain,
+            execution_root: checkout.execution_root.clone(),
+            checkout_root: checkout.checkout_root.clone(),
+            lineage_id: checkout.lineage_id,
+            captured_at: Timestamp::now(),
+        }
+    }
+
     // Opens a window for `start`: refused with no row where the session has no checkpoint or the
     // run no checkout; otherwise written covered or with a failed before-capture, or, where that
     // write fails, opened and closed uncovered before it fails.
@@ -362,11 +414,12 @@ impl WindowRecorder {
                 read_window_place(reader, session_id, apart_run)
             })
             .await;
-        let (checkpoint_id, checkout) = match found {
+        let (checkpoint_id, checkout, run_id) = match found {
             Ok(WindowPlace::Found {
                 checkpoint_id,
                 checkout,
-            }) => (checkpoint_id, checkout),
+                run_id,
+            }) => (checkpoint_id, checkout, run_id),
             Ok(WindowPlace::Refused(refusal)) => {
                 return Err(CommandWindowOpenError::Refused(refusal));
             }
@@ -378,14 +431,7 @@ impl WindowRecorder {
         };
         let window_id = CommandWindowId::mint();
         let opening = bare_opening(window_id, checkpoint_id.clone(), start);
-        let input = CheckoutCaptureInput {
-            owner_folder: session_storage_folder(&self.data_folder, &session_id),
-            is_plain: checkout.is_plain,
-            execution_root: checkout.execution_root.clone(),
-            checkout_root: checkout.checkout_root.clone(),
-            lineage_id: checkout.lineage_id,
-            captured_at: Timestamp::now(),
-        };
+        let input = self.capture_input(session_id, &checkout);
         // The service logs a failed capture with its step.
         let captured = self
             .captures
@@ -428,6 +474,7 @@ impl WindowRecorder {
             });
             BeforeCapture {
                 tree: capture.tree,
+                head: capture.head,
                 objects: capture.objects,
                 checkout_real_path: capture.checkout_real_path,
             }
@@ -435,6 +482,9 @@ impl WindowRecorder {
         lock(&self.open_windows).insert(
             window_id,
             OpenWindow {
+                writes: self
+                    .file_writes
+                    .agent_command(run_id, checkout.checkout_root.clone()),
                 session_id,
                 checkpoint_id,
                 checkout,
@@ -704,29 +754,14 @@ fn read_window_place(
     };
     let checkpoint = newest.checkpoint;
     let run_id = apart_run.unwrap_or(checkpoint.run_id);
-    if let Some(checkout) = read_run_checkout(reader, RunContextKey::from(run_id))? {
-        return Ok(WindowPlace::Found {
-            checkpoint_id: checkpoint.checkpoint_id,
-            checkout,
-        });
-    }
-    // A chat's run writes no execution context; its managed workspace is its checkout. A working
-    // folder's workspace is ready, so its mount is attached and the repository is read with it.
-    let folder = read_working_folder(reader, &session_id)?;
     Ok(
-        match (folder.shape, folder.working_folder, folder.repository) {
-            (SessionShape::Chat, Some(working_folder), Some(repository)) => WindowPlace::Found {
+        match read_command_checkout(reader, session_id, RunContextKey::from(run_id))? {
+            Some(checkout) => WindowPlace::Found {
+                run_id,
                 checkpoint_id: checkpoint.checkpoint_id,
-                checkout: RunCheckout {
-                    is_plain: false,
-                    execution_root: working_folder.clone(),
-                    checkout_root: working_folder,
-                    place: folder.place,
-                    repo_mount_id: repository.repo_mount_id,
-                    lineage_id: repository.lineage_id,
-                },
+                checkout,
             },
-            _ => WindowPlace::Refused(CommandWindowRefusal::NoCheckout),
+            None => WindowPlace::Refused(CommandWindowRefusal::NoCheckout),
         },
     )
 }

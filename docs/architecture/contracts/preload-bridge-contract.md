@@ -87,7 +87,7 @@ interface PlatformBridge {
     // the platform's chooser for one of its purposes (attach files, pick a folder, import one file); returns tokens, never a path
     showOpenDialog(options: OpenDialogOptions): Promise<OpenDialogResult>;
     // the platform's save chooser for an export's destination; returns a token
-    showSaveDialog(options: SaveDialogOptions): Promise<SaveDialogResult>;
+    showSaveDialog(options: { suggestedName: string }): Promise<{ ref: FilePathRef } | null>;
     // a file dropped on the composer: the preload reads its path and hands it to main, which mints the token
     getDroppedFileRef(file: File): Promise<FilePathRef>;
     // a pasted picture: main writes the bytes to a temporary file and mints its token

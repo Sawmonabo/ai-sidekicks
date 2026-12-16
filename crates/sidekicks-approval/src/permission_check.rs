@@ -23,6 +23,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use serde_json::{Map, Value};
+use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::approval::{
     ApprovalCategory, ApprovalScope, ApprovalState, RememberedRuleSense,
 };
@@ -35,13 +36,13 @@ use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_policy::authorizer::{Authorizer, PolicyDecision};
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
-use sidekicks_policy::workflow_start::{WorkflowStart, check_workflow_start};
-use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_background_work};
+use sidekicks_policy::workflow_start::WorkflowAction;
+use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
 use sidekicks_provider::callback_tools::host::{
     CallbackToolApprovalBasis, CallbackToolApprovalOutcome,
 };
@@ -118,12 +119,12 @@ pub(crate) enum ToolCallVerdict {
     CardRaised(RaisedCard),
 }
 
-/// How the check settled a workflow start.
+/// The workflow policy decision on a resolved workflow or run.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum WorkflowStartVerdict {
-    /// The start may begin.
+pub(crate) enum WorkflowActionVerdict {
+    /// The action may proceed.
     Allowed,
-    /// The start is refused.
+    /// The action is refused.
     Denied {
         /// What the agent reads.
         refusal: &'static str,
@@ -192,7 +193,7 @@ pub struct PermissionCheck {
 // One ask the daemon raises its own card for, on the session and run the card names.
 struct DaemonCardAsk {
     session_id: SessionId,
-    run_id: RunId,
+    holder: ApprovalHolder,
     category: ApprovalCategory,
     action: ProviderAskAction,
     // The words the card shows.
@@ -240,7 +241,7 @@ impl PermissionCheck {
             read_command_line(&self.deps.shell_lines, &ask.action, move |reader, line| {
                 AskReading {
                     command_refusal: line
-                        .and_then(|line| refuse_background_work(&background_work, reader, line)),
+                        .and_then(|line| refuse_shell_command(&background_work, &[], reader, line)),
                     subject: derive_ask_rule_subject(line, &read_ask),
                     may_allow_stand: may_allow_stand(reader, line, &read_ask),
                     description: describe_provider_ask(reader, line, &read_ask),
@@ -305,7 +306,7 @@ impl PermissionCheck {
             .create(
                 ApprovalRequestCreateRequest {
                     session_id: ask.session_id,
-                    run_id: ask.run_id,
+                    holder: ApprovalHolder::Run { run_id: ask.run_id },
                     requested_by: self.read_run_agent(ask.session_id, ask.run_id).await?,
                     category: description.category,
                     scope: description.scope,
@@ -366,7 +367,9 @@ impl PermissionCheck {
         let tool_name = invocation.tool_name.as_str();
         self.ask_by_daemon_card(DaemonCardAsk {
             session_id,
-            run_id: invocation.run_id,
+            holder: ApprovalHolder::Run {
+                run_id: invocation.run_id,
+            },
             category: ApprovalCategory::ToolExecution,
             action: ProviderAskAction::Tool {
                 tool_name: tool_name.to_owned(),
@@ -379,6 +382,11 @@ impl PermissionCheck {
             input_digest: digest_call_input(tool_name, Value::Object(invocation.arguments.clone())),
         })
         .await
+    }
+
+    /// The service that owns a card this check raised and withdraws it on cancellation.
+    pub(crate) fn approvals(&self) -> &ApprovalService {
+        &self.deps.approvals
     }
 
     /// Decides one action of a workflow step the daemon runs itself, as `check` names it: a command
@@ -394,7 +402,11 @@ impl PermissionCheck {
     ) -> Result<ToolCallVerdict, PermissionCheckError> {
         let action = &check.action;
         let reading = action
-            .read(&self.deps.shell_lines, &self.deps.background_work)
+            .read(
+                &self.deps.shell_lines,
+                &self.deps.background_work,
+                check.provider.as_ref(),
+            )
             .await?;
         if let Some(refusal) = reading.background_work_refusal {
             return Ok(ToolCallVerdict::Settled(
@@ -419,7 +431,11 @@ impl PermissionCheck {
             StepGate::Card => {
                 self.ask_by_daemon_card(DaemonCardAsk {
                     session_id: check.session_id,
-                    run_id: check.run_id,
+                    holder: ApprovalHolder::Wait {
+                        workflow_run_id: check.step.workflow_run_id,
+                        node_id: Some(check.step.node_id),
+                        wait_id: mint_uuid_v7().into(),
+                    },
                     category: reading.category,
                     action: action.ask_action(),
                     card_words: action.subject(),
@@ -501,7 +517,13 @@ impl PermissionCheck {
         };
         let requested_by = match ask.requested_by {
             Some(requested_by) => requested_by,
-            None => self.read_run_agent(ask.session_id, ask.run_id).await?,
+            None => {
+                self.read_run_agent(
+                    ask.session_id,
+                    ask.holder.run_id().expect("workflow cards name their step"),
+                )
+                .await?
+            }
         };
         let card = self
             .deps
@@ -509,7 +531,7 @@ impl PermissionCheck {
             .create(
                 ApprovalRequestCreateRequest {
                     session_id: ask.session_id,
-                    run_id: ask.run_id,
+                    holder: ask.holder,
                     requested_by,
                     category: ask.category,
                     scope: scope.clone(),
@@ -544,6 +566,9 @@ impl PermissionCheck {
         &self,
         ask: &DaemonCardAsk,
     ) -> Result<Option<ToolCallVerdict>, PermissionCheckError> {
+        let Some(run_id) = ask.holder.run_id() else {
+            return Ok(None);
+        };
         if ask.tool_call_id.is_none() && ask.input_digest.is_none() {
             return Ok(None);
         }
@@ -552,15 +577,11 @@ impl PermissionCheck {
             card.ask_id.is_none() && card.resource_descriptor.action.as_ref() == Some(&ask.action)
         };
         let pending = approvals
-            .read_pending_call_requests(
-                ask.run_id,
-                ask.tool_call_id.clone(),
-                ask.input_digest.clone(),
-            )
+            .read_pending_call_requests(run_id, ask.tool_call_id.clone(), ask.input_digest.clone())
             .await?;
         let unawaited = pending.into_iter().filter(is_same_call).find_map(|card| {
             approvals
-                .arm_unawaited_card(ask.run_id, card.approval_request_id)
+                .arm_unawaited_card(run_id, card.approval_request_id)
                 .map(|settled| (card.approval_request_id, settled))
         });
         if let Some((approval_request_id, settled)) = unawaited {
@@ -591,7 +612,7 @@ impl PermissionCheck {
         };
         let orphaned_answers = approvals.orphaned_answers();
         for card in orphaned_answers
-            .read_call_requests(ask.run_id, input_digest)
+            .read_call_requests(run_id, input_digest)
             .await?
         {
             if is_same_call(&card)
@@ -611,36 +632,38 @@ impl PermissionCheck {
         Ok(None)
     }
 
-    /// Decides one workflow start an agent's tool asks for under the machine's workflow rules, as
-    /// its owner, under the posture of `asking_run_id`, the run whose agent asked. Refused when the
-    /// asking run is not running. Fails when the owner cannot be read.
-    pub(crate) async fn check_workflow_start(
+    /// Checks the resolved workflow or run under the live asking agent's posture.
+    pub(crate) async fn check_workflow_action(
         &self,
-        workflow_id: &WorkflowDefinitionId,
+        action: WorkflowAction,
         asking_run_id: RunId,
-    ) -> Result<WorkflowStartVerdict, PermissionCheckError> {
+    ) -> Result<WorkflowActionVerdict, PermissionCheckError> {
         let Some(posture) = self.deps.postures.resolved_posture_for(&asking_run_id) else {
-            return Ok(WorkflowStartVerdict::Denied {
+            return Ok(WorkflowActionVerdict::Denied {
                 refusal: NO_LEVEL_REFUSAL,
             });
         };
         let owner = self.deps.machine.read_owner().await?;
-        let decision = check_workflow_start(
-            &self.deps.authorizer,
-            WorkflowStart {
-                owner: owner.as_ref(),
-                workflow_id,
-                posture: Some(&posture),
-            },
-        );
+        let decision = action.check(&self.deps.authorizer, owner.as_ref(), Some(&posture));
         Ok(match decision {
-            PolicyDecision::Allow => WorkflowStartVerdict::Allowed,
+            PolicyDecision::Allow => WorkflowActionVerdict::Allowed,
             PolicyDecision::Deny { errors } => {
                 if !errors.is_empty() {
-                    tracing::warn!(?errors, "workflow_start_refused_with_errors");
+                    tracing::warn!(?errors, ?action, "workflow action refused with errors");
                 }
-                WorkflowStartVerdict::Denied {
-                    refusal: WORKFLOW_START_REFUSAL,
+                WorkflowActionVerdict::Denied {
+                    refusal: match action {
+                        WorkflowAction::Start(_) => WORKFLOW_START_REFUSAL,
+                        WorkflowAction::Author(_) => {
+                            "Denied: needs permission to author workflows."
+                        }
+                        WorkflowAction::Cancel(_) => {
+                            "Denied: needs permission to cancel workflow runs."
+                        }
+                        WorkflowAction::Resume(_) => {
+                            "Denied: needs permission to resume workflow runs."
+                        }
+                    },
                 }
             }
         })

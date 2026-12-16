@@ -21,6 +21,8 @@ import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { useStopObservingRemovedItems } from "#renderer/hooks/useStopObservingRemovedItems.js";
 import { type Clock } from "#renderer/lib/clock.js";
 import { rootFontSizePx } from "#renderer/lib/root-font-size.js";
+import { HeldValueKey, type HeldValues } from "#renderer/store/session/held-values.js";
+import type { ReadingAnchorPoint } from "../reading-anchor.js";
 import { type RememberedRowHeights } from "#renderer/store/session/remembered-row-heights.js";
 import { type ScrollController } from "#renderer/lib/scroll/chokepoint.js";
 import { type TranscriptWindowReading } from "#renderer/lib/transcript-window-diagnostics.js";
@@ -144,6 +146,8 @@ export interface TranscriptViewportBinding {
  * mints a new controller.
  */
 export interface UseTranscriptViewportOptions extends ViewportConditions {
+  /** A child holds its place when the pane turns to a sibling. */
+  readonly childValues?: HeldValues | undefined;
   /** The clock every timer in this frame is minted through; fixed for the mount. */
   readonly clock: Clock;
   /**
@@ -222,6 +226,9 @@ export function useTranscriptViewport(
   // The attached element, for the one act that needs the node. A ref because nothing renders
   // from it.
   const scrollContainerRef = useRef<HTMLElement | null>(null);
+  const kept = options.childValues?.valueOf(CHILD_PLACE, () => ({ point: undefined }));
+  const [saved] = useState(() => kept?.point);
+  const restored = useRef<ViewportController | undefined>(undefined);
   const latestOptions = useLatestRef(options);
   const ownerWindow = useOwnerWindow();
   const [controller, setController] = useState<ViewportController>(() =>
@@ -264,7 +271,21 @@ export function useTranscriptViewport(
   // row work here, so this relies on the render never being thrown away, which holds while no
   // transition or deferred value reaches the feed: a second render of the same rows and link
   // runs nothing.
-  controller.reconcile({ rows, isChangingRow }, { landingRowKey, readBack: messageReadBack });
+  const savedRow =
+    saved !== undefined && rows.some((row) => row.key === saved.rowKey) ? saved : undefined;
+  controller.reconcile(
+    { rows, isChangingRow },
+    { landingRowKey: savedRow?.rowKey ?? landingRowKey, readBack: messageReadBack },
+  );
+  useLayoutEffect(
+    () => () => {
+      if (kept !== undefined) {
+        const { mode, anchorPoint } = controller.anchor.state;
+        kept.point = mode === "following" ? undefined : anchorPoint;
+      }
+    },
+    [controller, kept],
+  );
 
   const snapshot = useSyncExternalStore(
     useCallback((onChange: () => void) => controller.subscribe(onChange), [controller]),
@@ -338,6 +359,16 @@ export function useTranscriptViewport(
       return;
     }
     controller.commitPendingPositionHold(drawnRows);
+    if (
+      savedRow !== undefined &&
+      restored.current !== controller &&
+      !controller.landing.isPending &&
+      controller.rowStartPx(savedRow.rowKey) !== undefined
+    ) {
+      restored.current = controller;
+      controller.anchor.readFrom(savedRow.rowKey, savedRow.offsetWithinViewportPx);
+      controller.holdReadingPosition();
+    }
   });
 
   // A press's hold is window state, not React state; the count only re-renders the tree, so the
@@ -540,3 +571,5 @@ function mintViewportController(
 
 /** What a waiting landing stops hearing when the feed told it of no work. */
 const NO_UNSUBSCRIBE: Unsubscribe = () => undefined;
+
+const CHILD_PLACE = new HeldValueKey<{ point: ReadingAnchorPoint | undefined }>();

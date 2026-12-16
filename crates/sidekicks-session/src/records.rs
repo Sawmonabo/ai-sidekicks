@@ -7,6 +7,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::directory::SessionActivity;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{SessionShape, SessionState};
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 
 /// The event-derived columns of a session's `sessions` row, exactly as a rebuild from the log
 /// produces them. Times are RFC 3339 UTC with milliseconds.
@@ -30,6 +31,8 @@ pub(crate) struct SessionDirectoryRow {
     pub(crate) muted_at: Option<String>,
     /// The agent definition a scratch session tries.
     pub(crate) scratch_for_definition_id: Option<AgentDefinitionId>,
+    /// Workflow that owns this session.
+    pub(crate) workflow_definition_id: Option<WorkflowDefinitionId>,
     /// The session it was started from.
     pub(crate) parent_session_id: Option<SessionId>,
     /// Where it runs, written at creation and never changed; `None` on macOS and Linux.

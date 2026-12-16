@@ -9,8 +9,9 @@ use crate::project::{
     ProjectList, ProjectRenameRequest, ProjectSetupUpdateRequest, ProjectStateChangeRequest,
 };
 use crate::repo::clone::{
-    ProjectCloneAnswerRequest, ProjectCloneFolderReadRequest, ProjectCloneFolderReadResponse,
-    ProjectCloneRequest, ProjectCloneStartRequest, ProjectCloneStartResponse, ProjectCloneStatus,
+    ProjectCloneAnswerRequest, ProjectCloneCancelRequest, ProjectCloneFolderReadRequest,
+    ProjectCloneFolderReadResponse, ProjectCloneRequest, ProjectCloneStartRequest,
+    ProjectCloneStartResponse, ProjectCloneStatus,
 };
 use crate::repo::folders::{
     MachineFolderListRequest, MachineFolderListResponse, RepoMountAttachRequest,
@@ -229,10 +230,10 @@ methods! {
             result: EmptyPayload,
             refusals: [ProjectNotFound, ProjectCloneUnavailable],
         },
-        /// Cancels a clone.
+        /// Cancels one clone submission or one large-file pull.
         ProjectCloneCancel = mutation "project.clone.cancel" {
             mutating: true,
-            params: ProjectCloneRequest,
+            params: ProjectCloneCancelRequest,
             result: EmptyPayload,
             refusals: [ProjectNotFound, ProjectCloneUnavailable],
         },

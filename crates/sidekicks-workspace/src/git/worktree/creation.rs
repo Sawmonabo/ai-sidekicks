@@ -70,6 +70,7 @@ use crate::git::worktree::tree_records::read_tree_git_id;
 use crate::trust_envelope::is_contained_within;
 
 mod creating_row;
+pub mod fork;
 mod free_name;
 pub mod interrupted;
 pub mod rebuild;
@@ -316,25 +317,10 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                 .await?;
         }
 
-        // Opened before git runs, so the card the tree's `worktree.created` names is already open.
         let worktree_id = input.worktree_id;
-        self.deps.setup.begin(worktree_id);
-        let mut row = CreatingRow::new(&self.deps.writer, &self.deps.events, &input, &base_ref);
-        // The walk undid what git left, so the row is marked `failed` and the card goes.
-        let tree = match self.make_tree(&input, &mount, &base_ref, &mut row).await {
-            Ok(tree) => tree,
-            Err(failure) => {
-                self.deps.setup.forget(&worktree_id);
-                let mark_failures: Vec<Box<dyn Error + Send + Sync>> = row
-                    .mark_failed()
-                    .await
-                    .err()
-                    .into_iter()
-                    .map(|mark_failure| Box::new(mark_failure) as Box<dyn Error + Send + Sync>)
-                    .collect();
-                return Err(with_undo_failures(failure, mark_failures));
-            }
-        };
+        let tree = self
+            .begin_tree(&input, &mount, &base_ref, Some(&self.deps.events))
+            .await?;
         let carried = match &input.carry_uncommitted_from {
             None => None,
             Some(carry_from) => {
@@ -379,16 +365,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             return Err(failure);
         }
         // A failed step stands on the card for its retry; a setup that could not run fails.
-        self.deps
-            .setup
-            .tree_made(MadeWorktree {
-                worktree_id,
-                tree_path: tree.name.folder_path.clone(),
-                repository_root: PathBuf::from(mount.canonical_root.as_str()),
-                repo_mount_id: input.repo_mount_id,
-                place: mount.place.clone(),
-                hook_output: tree.hook_output,
-            })
+        self.setup_tree(&input, &mount, &tree)
             .await
             .map_err(|failure| keep_stash_named(carried.as_ref(), failure.into()))?;
         Ok(CreatedWorktree {
@@ -479,6 +456,54 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
 
     // The tree at the first free name of the plan the input asks for, `row` naming each name
     // before git runs there.
+    async fn begin_tree(
+        &self,
+        input: &CreateWorktreeInput,
+        mount: &AttachedMountRow,
+        base_ref: &GitRefName,
+        events: Option<&WorktreeEventEmitter>,
+    ) -> Result<MadeTree, WorktreeCreationError> {
+        // Opened before git runs, so the card the tree's `worktree.created` names is already open.
+        let worktree_id = input.worktree_id;
+        self.deps.setup.begin(worktree_id);
+        let mut row = CreatingRow::new(&self.deps.writer, events, input, base_ref);
+        // The walk undid what git left, so the row is marked `failed` and the card goes.
+        match self.make_tree(input, mount, base_ref, &mut row).await {
+            Ok(tree) => Ok(tree),
+            Err(failure) => {
+                self.deps.setup.forget(&worktree_id);
+                let mark_failures: Vec<Box<dyn Error + Send + Sync>> = row
+                    .mark_failed()
+                    .await
+                    .err()
+                    .into_iter()
+                    .map(|mark_failure| Box::new(mark_failure) as Box<dyn Error + Send + Sync>)
+                    .collect();
+                Err(with_undo_failures(failure, mark_failures))
+            }
+        }
+    }
+
+    async fn setup_tree(
+        &self,
+        input: &CreateWorktreeInput,
+        mount: &AttachedMountRow,
+        tree: &MadeTree,
+    ) -> Result<(), WorktreeSetupError> {
+        self.deps
+            .setup
+            .tree_made(MadeWorktree {
+                worktree_id: input.worktree_id,
+                tree_path: tree.name.folder_path.clone(),
+                repository_root: PathBuf::from(mount.canonical_root.as_str()),
+                repo_mount_id: input.repo_mount_id,
+                place: mount.place.clone(),
+                hook_output: tree.hook_output.clone(),
+            })
+            .await
+            .map(drop)
+    }
+
     async fn make_tree(
         &self,
         input: &CreateWorktreeInput,
@@ -668,6 +693,33 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             mount,
         }
     }
+    async fn free_name_plan(
+        &self,
+        repo_mount_id: &RepoMountId,
+        session_id: &SessionId,
+        tail: String,
+    ) -> Result<(WorktreeNamePlan, u32), WorktreeCreationError> {
+        let mount = self
+            .deps
+            .worktrees
+            .require_attached_mount(repo_mount_id)
+            .await
+            .map_err(WorktreeCreationError::Mount)?;
+        let base = self
+            .deps
+            .naming
+            .base_for(repo_mount_id, session_id)
+            .await
+            .map_err(WorktreeCreationError::Naming)?;
+        let plan = WorktreeNamePlan::for_tail(base, tail);
+        // An untitled session's suggestion carries no tail, so there is no name to walk.
+        let ordinal = if plan.name_at(1).tail.is_empty() {
+            1
+        } else {
+            self.name_walk(&mount).first_free_ordinal(&plan).await?
+        };
+        Ok((plan, ordinal))
+    }
 }
 
 impl<W: Watcher + Send + 'static> NewWorktreeSuggestionSource for WorktreeCreator<W> {
@@ -680,31 +732,13 @@ impl<W: Watcher + Send + 'static> NewWorktreeSuggestionSource for WorktreeCreato
         session_id: &'a SessionId,
     ) -> BoxFuture<'a, Result<NewWorktreeSuggestion, Box<dyn Error + Send + Sync>>> {
         Box::pin(async move {
-            let mount = self
-                .deps
-                .worktrees
-                .require_attached_mount(repo_mount_id)
-                .await
-                .map_err(WorktreeCreationError::Mount)?;
             let tail = self
                 .deps
                 .naming
                 .read_suggested_tail(session_id, None)
                 .await
                 .map_err(WorktreeCreationError::Naming)?;
-            let base = self
-                .deps
-                .naming
-                .base_for(repo_mount_id, session_id)
-                .await
-                .map_err(WorktreeCreationError::Naming)?;
-            let plan = WorktreeNamePlan::for_tail(base, tail);
-            // An untitled session's suggestion carries no tail, so there is no name to walk.
-            let ordinal = if plan.name_at(1).tail.is_empty() {
-                1
-            } else {
-                self.name_walk(&mount).first_free_ordinal(&plan).await?
-            };
+            let (plan, ordinal) = self.free_name_plan(repo_mount_id, session_id, tail).await?;
             Ok(plan
                 .describe_at(ordinal)
                 .map_err(WorktreeCreationError::SuggestionText)?)

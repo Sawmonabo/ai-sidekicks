@@ -7,7 +7,9 @@ use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_contracts::command::{AgentCommandSubscribeFrame, CommandId};
+use sidekicks_contracts::command::{
+    AgentCommandSubscribeFrame, COMMAND_OUTPUT_TAIL_BYTES, CommandId,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_ipc::registry::HandlerError;
@@ -16,10 +18,6 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 
 use super::SessionCommands;
-
-/// The most output bytes a command's live tail keeps: 64 KiB, a terminal's recent scrollback for a
-/// reader that joins late; the whole output lands as the tool call's result.
-const OUTPUT_TAIL_BYTES: usize = 64 * 1024;
 
 /// A command's live tail: its newest output, cut only at a character boundary, with the offset
 /// of its first byte in everything the command printed.
@@ -130,8 +128,8 @@ pub(crate) async fn next_sent_set_where(
 impl OutputRing {
     pub(super) fn push(&mut self, data: &str) {
         self.tail.push_str(data);
-        if self.tail.len() > OUTPUT_TAIL_BYTES {
-            let mut cut = self.tail.len() - OUTPUT_TAIL_BYTES;
+        if self.tail.len() > COMMAND_OUTPUT_TAIL_BYTES {
+            let mut cut = self.tail.len() - COMMAND_OUTPUT_TAIL_BYTES;
             while !self.tail.is_char_boundary(cut) {
                 cut += 1;
             }

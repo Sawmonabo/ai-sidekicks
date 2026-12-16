@@ -1,20 +1,28 @@
-// The composer's answer to what the transcript and a failed send ask of it, for as long as it is
-// mounted: words handed back go into the draft with what the send took back beside them, through
-// the session's live held draft, a waiting message goes into the draft to edit with what the draft
-// held set aside, and `Send now` goes through the run controls' one dispatcher.
+// A waiting or historical edit owns a temporary composer. The session's original draft keeps
+// receiving hand-backs, copies and service updates while the person edits another row.
 
-import { useEffect } from "react";
+import { useEffect, useSyncExternalStore } from "react";
 
-import type { DraftLineCaret } from "../draft-line/send/controller-contract.js";
-import type { DraftStore } from "#renderer/store/drafts.js";
-import type { SessionStore } from "#renderer/store/session/store.js";
+import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
+
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
-import { returnWordsToDraft } from "../draft-line/returned-words.js";
-import { composerDraftKey } from "../draft-line/draft-key.js";
+import { DraftStore } from "#renderer/store/drafts.js";
+import type { MessageEdit } from "#renderer/store/session/composer-requests.js";
+import { HeldValueKey, HeldValues } from "#renderer/store/session/held-values.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import type { ComposerStaging } from "../attachments/staging.js";
-import type { ComposerHeldDraft } from "../held-draft/holder.js";
+import { composerDraftKey } from "../draft-line/draft-key.js";
+import type { DraftLineCaret } from "../draft-line/send/controller-contract.js";
+import { ComposerHeldDraft } from "../held-draft/holder.js";
+import type { SessionComposition } from "./useHeldDraft.js";
 
-/** Serve the session's composer requests while the composer is mounted. */
+interface EditComposition extends SessionComposition {
+  readonly draftStore: DraftStore;
+}
+
+const EDIT = new HeldValueKey<EditComposition>();
+
+/** Serve requests against the regular draft and expose a separate editor while a row is open. */
 export function useServeComposerRequests(
   sessionStore: SessionStore,
   draftStore: DraftStore,
@@ -22,37 +30,92 @@ export function useServeComposerRequests(
   sendNow: (queueItemId: string) => Promise<void>,
   lineCaret?: DraftLineCaret,
   staging?: ComposerStaging,
-): void {
+  draftKey: string = composerDraftKey(sessionStore.sessionId),
+): EditComposition | undefined {
   const latestSendNow = useLatestRef(sendNow);
+  const { composerRequests } = sessionStore;
+  const current = useSyncExternalStore(composerRequests.subscribe, composerRequests.editSnapshot);
   useEffect(() => {
-    const draftKey = composerDraftKey(sessionStore.sessionId);
-    const { composerRequests } = sessionStore;
     return composerRequests.serve({
+      hasDraft: () =>
+        draftStore.read(draftKey) !== undefined ||
+        Object.keys(heldDraft.snapshot().extras).length > 0 ||
+        (staging?.snapshot().pending.length ?? 0) > 0 ||
+        staging?.picking !== undefined,
       returnToDraft: async (handBack) => {
-        returnWordsToDraft(draftStore, draftKey, handBack.words);
-        if (handBack.caret !== undefined) {
+        if (handBack.unanswered?.confirmed === true) {
+          return undefined;
+        }
+        const saved = heldDraft.restoreMessage(handBack);
+        if (handBack.caret !== undefined && composerRequests.editSnapshot() === undefined) {
           lineCaret?.place(handBack.caret);
         }
-        return handBack.sent === undefined ? undefined : await heldDraft.restoreSent(handBack.sent);
+        return await saved;
       },
       beginEdit: (edit) => {
-        // A second edit puts the first row back and keeps what the draft held before the first.
-        const previous = composerRequests.editSnapshot();
-        const draftBefore = previous?.draftBefore ?? draftStore.read(draftKey)?.text ?? "";
-        const before = heldDraft.snapshot().files;
-        const copies = staging?.takePending() ?? [];
-        const restoreFiles =
-          previous?.restoreFiles ??
-          (() => {
-            staging?.takePending();
-            heldDraft.replaceFiles(before);
-            staging?.restore(copies);
-          });
-        draftStore.write(draftKey, edit.content);
-        heldDraft.replaceFiles(edit.attachments);
-        composerRequests.publishEdit({ ...edit, draftBefore, restoreFiles });
+        const held = new HeldValues();
+        const editor = editComposition(held, draftKey, edit, staging);
+        const original = { content: edit.content, ...editor.heldDraft.snapshot().extras };
+        const pending = (): boolean =>
+          (editor.staging?.snapshot().pending.length ?? 0) > 0 ||
+          editor.staging?.picking !== undefined;
+        let sent = false;
+        composerRequests.publishEdit({
+          ...edit,
+          held,
+          hasChanges: () => pending() || !editor.heldDraft.matches(original),
+          sent: (message) => {
+            sent = !pending() && editor.heldDraft.matches(message);
+          },
+          finish: (discard) => {
+            if (discard) {
+              if (staging !== undefined) {
+                editor.staging?.discardEdit(new Set(original.attachments), staging);
+              }
+              return;
+            }
+            if (staging !== undefined) {
+              editor.staging?.transferTo(staging, edit.resend !== undefined && !sent);
+            }
+            // A failed resend or a switch of sessions keeps what was typed in the real draft.
+            if (edit.resend !== undefined && !sent) {
+              const words = editor.draftStore.read(draftKey)?.text ?? "";
+              const extras = editor.heldDraft.extrasFor(words);
+              void heldDraft.restoreMessage({ words, sent: editor.heldDraft.clearSent(extras) });
+            }
+          },
+        });
+        const end = edit.content.length;
+        lineCaret?.place({ selectionStart: end, selectionEnd: end, textLength: end });
       },
       sendNow: (queueItemId) => latestSendNow.current(queueItemId),
     });
-  }, [sessionStore, draftStore, heldDraft, latestSendNow, lineCaret, staging]);
+  }, [composerRequests, draftStore, draftKey, heldDraft, latestSendNow, lineCaret, staging]);
+  return current === undefined
+    ? undefined
+    : editComposition(current.held, draftKey, current, staging);
+}
+
+function editComposition(
+  held: HeldValues,
+  draftKey: string,
+  edit: MessageEdit,
+  staging: ComposerStaging | undefined,
+): EditComposition {
+  return held.valueOf(EDIT, () => {
+    const draftStore = new DraftStore({ maximumDraftCount: 1 });
+    const heldDraft = new ComposerHeldDraft({ draftKey, draftStore });
+    const { skills, outputSpeedForTurn } = edit.original;
+    const workspaceId = edit.queueItemId === undefined ? undefined : edit.original.workspaceId;
+    const attachments = edit.attachments.map((file) => file.artifactId);
+    const extras: SessionDraftExtras = {
+      ...(attachments.length === 0 ? {} : { attachments }),
+      ...(workspaceId === undefined ? {} : { workspaceId }),
+      ...(skills === undefined ? {} : { skills }),
+      ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
+    };
+    draftStore.write(draftKey, edit.content);
+    heldDraft.replaceExtras(extras, edit.attachments);
+    return { draftStore, heldDraft, staging: staging?.forEdit(heldDraft) };
+  });
 }

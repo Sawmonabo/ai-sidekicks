@@ -185,17 +185,13 @@ impl CodexDriver {
         &self,
         params: HelperStopParams,
     ) -> Result<(), DriverError> {
-        self.stopped_helpers.stop(
+        let parts = self.run_parts(params.run_id)?;
+        parts.stopped_helpers.stop(
             params.session_id,
             params.subagent_id.as_str(),
             HelperStopReason::TokenLimit,
         );
-        let Some(connection) = self
-            .parts()?
-            .run_control
-            .live_connection(params.session_id)
-            .await?
-        else {
+        let Some(connection) = parts.run_control.live_connection(params.session_id).await? else {
             return Ok(());
         };
         interrupt_codex_running_turn(&connection, params.subagent_id.as_str(), None).await?;

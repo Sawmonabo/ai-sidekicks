@@ -15,7 +15,13 @@ export function leadRunOf(
   target: ComposerTarget,
   runs: Readonly<Record<string, StoredEntity>>,
 ): RunControlCommandRun | undefined {
-  const addressedRun = target.kind === "run" ? runs[target.targetRunId] : undefined;
+  return runForControls(target.kind === "run" ? runs[target.targetRunId] : undefined);
+}
+
+/** Project one known run, even after its lead stopped addressing it. */
+export function runForControls(
+  addressedRun: StoredEntity | undefined,
+): RunControlCommandRun | undefined {
   const state = addressedRun?.state === undefined ? undefined : readRunState(addressedRun.state);
   const runVersion: unknown = addressedRun?.body?.["runVersion"];
   return addressedRun === undefined || state === undefined || typeof runVersion !== "number"

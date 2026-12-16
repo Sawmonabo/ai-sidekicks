@@ -107,6 +107,8 @@ session_event_types! {
         AgentRunStepLimitReached = "agent.run.stepLimit.reached",
         AgentRunTokenLimitReached = "agent.run.tokenLimit.reached",
         AgentRunRecoveryStepsAdded = "agent.run.recoverySteps.added",
+        AgentRunRecoveryStepsUnseen = "agent.run.recoverySteps.unseen",
+        AgentRunRecoveryRequested = "agent.run.recovery.requested",
         AgentRunRecoveryResolved = "agent.run.recovery.resolved",
         AgentRunRefusalChoiceRequested = "agent.run.refusalChoice.requested",
         AgentRunRefusalChoiceResolved = "agent.run.refusalChoice.resolved",
@@ -204,6 +206,7 @@ session_event_types! {
         SessionWaitingChangesChanged = "session.waitingChanges.changed",
         SessionAddedFoldersChanged = "session.addedFolders.changed",
         TerminalControlChanged = "terminal.control.changed",
+        CloudTaskCheckpointed = "cloud.task.checkpointed",
         CloudTaskUpdated = "cloud.task.updated",
     ]
     /// The event types of the `approvalFlow` category.

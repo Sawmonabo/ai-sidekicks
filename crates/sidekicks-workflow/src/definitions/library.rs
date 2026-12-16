@@ -5,26 +5,25 @@
 
 use std::borrow::Cow;
 
-use rusqlite::{Connection, Row, named_params};
+use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use sidekicks_contracts::name_fold::fold_name;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::tag::TagList;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::workflow::definition::document::{
-    WORKFLOW_NAME_MAX_LEN, WorkflowContentHash, WorkflowDefinitionId, WorkflowName,
-    WorkflowNodeKindId, WorkflowVersionId,
+    WORKFLOW_NAME_MAX_LEN, WorkflowDefinitionId, WorkflowName, WorkflowVersionId,
 };
 use sidekicks_contracts::workflow::definition::methods::{
     WorkflowDefinitionLastRun, WorkflowDefinitionListCursor, WorkflowDefinitionListRequest,
-    WorkflowDefinitionReadRequest, WorkflowDefinitionReadResponse,
+    WorkflowDefinitionListResponse, WorkflowDefinitionReadRequest, WorkflowDefinitionReadResponse,
     WorkflowDefinitionReadWithWebhookToken, WorkflowDefinitionReadWithoutWebhookToken,
-    WorkflowWebhookLastFire,
+    WorkflowDefinitionSummary, WorkflowSkippedFire, WorkflowWebhookLastFire,
 };
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::text_cut::cut_to_code_points;
+use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, safe_int_column, text_column,
@@ -34,6 +33,7 @@ use crate::definitions::stored_document::{
     StoredDocumentError, StoredWorkflowDocumentColumns, read_stored_workflow_document,
 };
 use crate::not_found::{WorkflowNotFound, WorkflowVersionAddress};
+use crate::packages::locks::CodeLocks;
 use crate::runs::invalid_cursor::{UnresolvableCursorReason, WorkflowCursorUnresolvable};
 use crate::runs::record::column;
 
@@ -62,7 +62,7 @@ const READ_DEFINITION_SQL: &str = "SELECT definition.name,
     definition.permission_level, definition.background_browser, definition.provider,
     definition.webhook_last_fire_at, definition.webhook_last_fire_outcome,
     definition.created_at, definition.deleted_at,
-    version.id AS version_id, version.version_number, version.content_hash,
+    version.id AS version_id, version.version_number, version.content_hash, version.code_locks_json,
     version.schema_version, version.definition_body, version.layout_json AS version_layout_json,
     version.version_number = (
       SELECT MAX(version_number) FROM workflow_versions WHERE definition_id = definition.id
@@ -82,6 +82,10 @@ const LIST_DEFINITIONS_SQL: &str = "SELECT definition.id, definition.name,
     json_extract(definition.definition_body, '$.trigger.kind') AS trigger_kind,
     latest.id AS latest_version_id, latest.version_number AS latest_version_number,
     definition.updated_at,
+    COALESCE(armed.enabled, 0) AS enabled,
+    CASE WHEN json_extract(definition.definition_body, '$.trigger.kind') = 'trigger.schedule'
+      THEN json_extract(definition.definition_body, '$.trigger.params') END AS schedule_params,
+    armed.next_fire_at, armed.last_skipped_at, armed.running_since,
     (SELECT COUNT(*) FROM workflow_runs run
       JOIN workflow_versions run_version ON run_version.id = run.workflow_version_id
       WHERE run_version.definition_id = definition.id) AS run_count,
@@ -92,6 +96,8 @@ const LIST_DEFINITIONS_SQL: &str = "SELECT definition.id, definition.name,
     SELECT id FROM workflow_versions WHERE definition_id = definition.id
     ORDER BY version_number DESC LIMIT 1
   )
+  LEFT JOIN workflow_triggers armed ON armed.definition_id = definition.id
+    AND armed.node_id = json_extract(definition.definition_body, '$.trigger.id')
   LEFT JOIN workflow_runs last_run ON last_run.id = (
     SELECT run.id FROM workflow_runs run
       JOIN workflow_versions run_version ON run_version.id = run.workflow_version_id
@@ -104,46 +110,6 @@ const LIST_DEFINITIONS_SQL: &str = "SELECT definition.id, definition.name,
 
 // SQLite reads a negative limit as no limit.
 const NO_ROW_LIMIT: i64 = -1;
-
-/// One workflow in the library list, as its rows store it: a catalog row without whether the
-/// workflow is enabled, its schedule and its last skipped fire, which the trigger scheduler holds.
-/// `updated_at` is the last change to the workflow's row.
-#[expect(dead_code, reason = "the workflow definition handlers")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WorkflowLibraryEntry {
-    /// The workflow.
-    pub(crate) id: WorkflowDefinitionId,
-    /// Its name.
-    pub(crate) name: NonEmptyText,
-    /// The latest version's number.
-    pub(crate) latest_version_number: SafeInt<1>,
-    /// The latest version's id.
-    pub(crate) latest_workflow_version_id: WorkflowVersionId,
-    /// The hash of the latest version's hashed body.
-    pub(crate) content_hash: WorkflowContentHash,
-    /// The kind of the document's one trigger.
-    pub(crate) trigger_kind: WorkflowNodeKindId,
-    /// The run started last; absent where the workflow never ran.
-    pub(crate) last_run: Option<WorkflowDefinitionLastRun>,
-    /// Its tags.
-    pub(crate) tags: TagList,
-    /// How many runs it has.
-    pub(crate) run_count: SafeInt<0>,
-    /// When it was made.
-    pub(crate) created_at: WireInstant,
-    /// When its row last changed.
-    pub(crate) updated_at: WireInstant,
-}
-
-/// One page of the library in id order, each workflow listed once across pages.
-#[expect(dead_code, reason = "the workflow definition handlers")]
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct WorkflowLibraryPage {
-    /// The page's workflows.
-    pub(crate) definitions: Vec<WorkflowLibraryEntry>,
-    /// Where the next page starts; absent on the last.
-    pub(crate) next_cursor: Option<WorkflowDefinitionListCursor>,
-}
 
 /// Why a library read failed.
 #[derive(Debug, thiserror::Error)]
@@ -159,9 +125,28 @@ pub(crate) enum WorkflowLibraryError {
     /// The stored document did not read as its contract type.
     #[error("the stored workflow document does not read")]
     StoredDocument(#[from] StoredDocumentError),
+    /// A stored document could not be encoded for export.
+    #[error("the stored workflow cannot be exported")]
+    Export(#[from] sidekicks_contracts::canonical_json::CanonicalizationRefusal),
+    /// The pool could not provide a read connection.
+    #[error(transparent)]
+    Pool(#[from] DatabaseReadError),
     /// SQLite failed the read, or a stored value did not read as its type.
     #[error("reading the workflow library failed")]
     Database(#[from] rusqlite::Error),
+}
+
+impl From<WorkflowLibraryError> for HandlerError {
+    fn from(error: WorkflowLibraryError) -> Self {
+        match error {
+            WorkflowLibraryError::NotFound(missing) => Self::Refused(missing.into()),
+            WorkflowLibraryError::CursorUnresolvable(cursor) => Self::Refused(cursor.into()),
+            fault @ (WorkflowLibraryError::Export(_)
+            | WorkflowLibraryError::Pool(_)
+            | WorkflowLibraryError::StoredDocument(_)
+            | WorkflowLibraryError::Database(_)) => Self::Internal(Box::new(fault)),
+        }
+    }
 }
 
 /// The statement a save runs first, inside its own write, to refuse a name another workflow in the
@@ -215,6 +200,16 @@ pub(crate) fn created_definition_statement(definition_id: WorkflowDefinitionId) 
     }
 }
 
+/// True for every workflow that ever existed, even after deletion.
+pub(super) fn definition_was_created(
+    reader: &Connection,
+    definition_id: WorkflowDefinitionId,
+) -> rusqlite::Result<bool> {
+    reader
+        .prepare_cached(CREATED_DEFINITION_SQL)?
+        .exists(named_params! { "@definition_id": definition_id.text().as_str() })
+}
+
 /// Reads the one workflow library on one of the daemon's read connections, which sees each write
 /// once it has committed.
 pub(crate) struct WorkflowLibrary<'connection> {
@@ -228,21 +223,25 @@ impl<'connection> WorkflowLibrary<'connection> {
         Self { reader }
     }
 
-    /// Whether a workflow in the library other than `except_definition_id` holds `name`, in any
-    /// letter case. Fails only when SQLite fails the read.
-    pub(crate) fn is_name_held(
+    /// The workflow holding `name`, compared by its case fold, excluding the one being edited.
+    pub(crate) fn name_holder(
         &self,
         name: &str,
         except_definition_id: Option<WorkflowDefinitionId>,
-    ) -> rusqlite::Result<bool> {
+    ) -> rusqlite::Result<Option<WorkflowDefinitionId>> {
         let except_text = except_definition_id.map(|id| id.text());
         let mut statement = self.reader.prepare_cached(NAME_HOLDER_SQL)?;
-        statement.exists(named_params! {
-            "@name_folded": fold_name(name),
-            "@except_definition_id": except_text
-                .as_ref()
-                .map_or(NO_DEFINITION_EXCLUDED, |text| text.as_str()),
-        })
+        statement
+            .query_row(
+                named_params! {
+                    "@name_folded": fold_name(name),
+                    "@except_definition_id": except_text
+                        .as_ref()
+                        .map_or(NO_DEFINITION_EXCLUDED, |text| text.as_str()),
+                },
+                |row| text_column(row, 0, |text| WorkflowDefinitionId::new(&text)),
+            )
+            .optional()
     }
 
     /// The first of `<name> copy`, `<name> copy 2`, `<name> copy 3` and on that no workflow holds,
@@ -255,7 +254,7 @@ impl<'connection> WorkflowLibrary<'connection> {
             // The suffix is ASCII, so its byte length is its count of code points.
             let base = cut_to_code_points(name, WORKFLOW_NAME_MAX_LEN - suffix.len());
             let candidate = format!("{base}{suffix}");
-            if !self.is_name_held(&candidate, None)? {
+            if self.name_holder(&candidate, None)?.is_none() {
                 return Ok(WorkflowName::new(candidate)
                     .expect("a cut name and its suffix fit a workflow name's bound"));
             }
@@ -270,11 +269,21 @@ impl<'connection> WorkflowLibrary<'connection> {
     /// workflow or version exists, [`WorkflowLibraryError::StoredDocument`] when the stored
     /// document does not read, and [`WorkflowLibraryError::Database`] when SQLite fails or a
     /// stored value does not read.
-    #[expect(dead_code, reason = "the workflow definition handlers")]
     pub(crate) fn read(
         &self,
         request: &WorkflowDefinitionReadRequest,
     ) -> Result<WorkflowDefinitionReadResponse, WorkflowLibraryError> {
+        self.with_version(request, |row| {
+            read_definition_from_row(request.definition_id, row)
+        })
+    }
+
+    /// Reads the requested version with its current or historical layout from one snapshot.
+    pub(super) fn with_version<T>(
+        &self,
+        request: &WorkflowDefinitionReadRequest,
+        read: impl FnOnce(&Row<'_>) -> Result<T, WorkflowLibraryError>,
+    ) -> Result<T, WorkflowLibraryError> {
         let definition_id = request.definition_id;
         let definition_text = definition_id.text();
         let mut statement = self.reader.prepare_cached(READ_DEFINITION_SQL)?;
@@ -292,7 +301,7 @@ impl<'connection> WorkflowLibrary<'connection> {
             }
             .into());
         };
-        read_definition_from_row(definition_id, row)
+        read(row)
     }
 
     /// One page of every workflow not deleted, in id order, after the workflow the request's cursor
@@ -300,11 +309,10 @@ impl<'connection> WorkflowLibrary<'connection> {
     /// [`WorkflowLibraryError::CursorUnresolvable`] for a cursor that is not a workflow id in the
     /// form this library writes, or one no workflow row holds, and with
     /// [`WorkflowLibraryError::Database`] when SQLite fails or a stored value does not read.
-    #[expect(dead_code, reason = "the workflow definition handlers")]
     pub(crate) fn list(
         &self,
         request: &WorkflowDefinitionListRequest,
-    ) -> Result<WorkflowLibraryPage, WorkflowLibraryError> {
+    ) -> Result<WorkflowDefinitionListResponse, WorkflowLibraryError> {
         let after = request
             .cursor
             .as_ref()
@@ -335,11 +343,11 @@ impl<'connection> WorkflowLibrary<'connection> {
         let next_cursor = if has_more {
             definitions
                 .last()
-                .map(|last: &WorkflowLibraryEntry| encode_list_cursor(last.id))
+                .map(|last: &WorkflowDefinitionSummary| encode_list_cursor(last.id))
         } else {
             None
         };
-        Ok(WorkflowLibraryPage {
+        Ok(WorkflowDefinitionListResponse {
             definitions,
             next_cursor,
         })
@@ -357,8 +365,7 @@ impl<'connection> WorkflowLibrary<'connection> {
         if encode_list_cursor(definition_id).as_str() != cursor.as_str() {
             return Err(refuse(UnresolvableCursorReason::NotWritten).into());
         }
-        let mut statement = self.reader.prepare_cached(CREATED_DEFINITION_SQL)?;
-        if statement.exists(named_params! { "@definition_id": cursor.as_str() })? {
+        if definition_was_created(self.reader, definition_id)? {
             Ok(definition_id)
         } else {
             Err(refuse(UnresolvableCursorReason::NoDefinition).into())
@@ -372,17 +379,22 @@ fn encode_list_cursor(definition_id: WorkflowDefinitionId) -> WorkflowDefinition
         .expect("a workflow id's 36 characters lie inside the cursor's bound")
 }
 
-fn read_definition_from_row(
-    definition_id: WorkflowDefinitionId,
-    row: &Row<'_>,
-) -> Result<WorkflowDefinitionReadResponse, WorkflowLibraryError> {
+/// The latest canvas includes layout-only edits. Older versions retain their snapshots.
+pub(super) fn layout_column(row: &Row<'_>) -> rusqlite::Result<usize> {
     let is_latest: bool = row.get(column(row, "is_latest")?)?;
-    let layout_alias = if is_latest {
+    let alias = if is_latest {
         "definition_layout_json"
     } else {
         "version_layout_json"
     };
-    let layout_json: Option<String> = row.get(column(row, layout_alias)?)?;
+    column(row, alias)
+}
+
+fn read_definition_from_row(
+    definition_id: WorkflowDefinitionId,
+    row: &Row<'_>,
+) -> Result<WorkflowDefinitionReadResponse, WorkflowLibraryError> {
+    let layout_json: Option<String> = row.get(layout_column(row)?)?;
     let pin_data_json: Option<String> = row.get(column(row, "pin_data_json")?)?;
     let tags_json: String = row.get(column(row, "tags")?)?;
     let schema_version: String = row.get(column(row, "schema_version")?)?;
@@ -406,7 +418,11 @@ fn read_definition_from_row(
             outcome: text_column(row, column(row, "webhook_last_fire_outcome")?, closed_word)?,
         }),
     };
+    let locks: CodeLocks = text_column(row, column(row, "code_locks_json")?, |text| {
+        serde_json::from_str(&text)
+    })?;
     let read = WorkflowDefinitionReadWithoutWebhookToken {
+        package_warnings: locks.warnings(&document.nodes),
         id: definition_id,
         name: text_column(row, column(row, "name")?, closed_word)?,
         version_number: safe_int_column(row, column(row, "version_number")?)?,
@@ -445,6 +461,7 @@ fn read_definition_from_row(
                     workflow_version_id: read.workflow_version_id,
                     content_hash: read.content_hash,
                     document: read.document,
+                    package_warnings: read.package_warnings,
                     permission_level: read.permission_level,
                     background_browser: read.background_browser,
                     provider: read.provider,
@@ -459,7 +476,7 @@ fn read_definition_from_row(
     })
 }
 
-fn library_entry_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowLibraryEntry> {
+fn library_entry_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowDefinitionSummary> {
     // A run's status and start are never null, so a run found reads all three.
     let last_run = match optional_text_column(row, column(row, "last_run_id")?, |text| {
         WorkflowRunId::new(&text)
@@ -475,7 +492,29 @@ fn library_entry_from_row(row: &Row<'_>) -> rusqlite::Result<WorkflowLibraryEntr
             )?,
         }),
     };
-    Ok(WorkflowLibraryEntry {
+    let schedule_params = optional_text_column(row, column(row, "schedule_params")?, |text| {
+        serde_json::from_str::<JsonRecord>(&text)
+    })?;
+    let next_fire_at =
+        optional_text_column(row, column(row, "next_fire_at")?, WireInstant::try_from)?;
+    let schedule = schedule_params
+        .and_then(|params| crate::triggers::schedule::describe(&params, next_fire_at));
+    let last_skipped_fire =
+        match optional_text_column(row, column(row, "last_skipped_at")?, WireInstant::try_from)? {
+            None => None,
+            Some(scheduled_at) => Some(WorkflowSkippedFire {
+                scheduled_at,
+                running_since: text_column(
+                    row,
+                    column(row, "running_since")?,
+                    WireInstant::try_from,
+                )?,
+            }),
+        };
+    Ok(WorkflowDefinitionSummary {
+        enabled: row.get(column(row, "enabled")?)?,
+        schedule,
+        last_skipped_fire,
         id: text_column(row, column(row, "id")?, |text| {
             WorkflowDefinitionId::new(&text)
         })?,

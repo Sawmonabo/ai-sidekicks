@@ -1,24 +1,31 @@
-//! A Codex helper stopped alone, its lead going on: the person's interrupt of the helper's run, and
-//! its stop from the console. Both stop the running turn of the helper's own conversation, read as
-//! its newest turn, and end the commands that turn left running. Also a session's helpers
-//! reopened after a restart, with the moves to the background the store holds for them.
+//! Native helper runs. An individual interrupt holds the helper at a tool call when hooks are
+//! available. Stopping every agent interrupts each helper's turn. The lead can wake it again.
 
 use std::error::Error;
 use std::sync::Arc;
 
+use futures::future::try_join_all;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queue::{MessageContent, QueueItemId};
+use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::native_helpers::{
+    HelperMessage, NativeHelpers, compose_helper_followup,
+};
 use sidekicks_provider::driver::prior_usage::read_prior_emitted;
 use sidekicks_provider::driver::run_control::{
-    HelperStopOutcome, HelperStopParams, ReattachHelpersParams,
+    HelperStopOutcome, HelperStopParams, ReattachHelpersParams, ResumeRunOutcome, SteerRank,
+    SteerTurnEndedError, WaitingMessage, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
 };
 use sidekicks_provider::port::usage_sink::UsageSink;
 use sidekicks_std::port_registration::PortRegistration;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::TURN_INTERRUPT_METHOD;
+use crate::hooks::pause::CodexHookPause;
 use crate::run::control::CodexRunControl;
+use crate::run::routes::CodexHelperRoute;
 use crate::run::turn_interrupt::{
     CodexRunningTurnInterrupt, CodexTurnInterrupt, interrupt_codex_running_turn,
 };
@@ -31,7 +38,122 @@ use crate::session::inbound::CodexSessionCall;
 use crate::transport::connection::CodexAppServerConnection;
 use crate::turn_evidence::CodexTurnStatus;
 
+use crate::CodexDriver;
+use crate::session::establishment::continuation::ask_codex_helper_again;
+
+impl NativeHelpers for CodexDriver {
+    fn has_held_helper(&self, run_id: RunId) -> bool {
+        self.run_parts(run_id).is_ok_and(|parts| {
+            parts
+                .run_control
+                .dependencies
+                .helper_pauses
+                .thread_paused_for(&run_id)
+                .is_some()
+        })
+    }
+
+    fn needs_helper_followup(&self, run_id: RunId) -> bool {
+        self.run_parts(run_id).is_ok_and(|parts| {
+            parts
+                .run_routes
+                .helper_route(run_id)
+                .is_some_and(|route| !route.has_hooks)
+        })
+    }
+
+    fn helper_followup(
+        &self,
+        subagent_id: &SubagentId,
+        provider_path: Option<&str>,
+        content: &MessageContent,
+    ) -> MessageContent {
+        let target = provider_path.unwrap_or_else(|| subagent_id.as_str());
+        compose_helper_followup(&ask_codex_helper_again(target), content)
+    }
+}
+
 impl CodexRunControl {
+    /// A native helper cannot take direct turn input. Its next hook delivers a steer, or the
+    /// pending call takes it as a denial. A bare resume just releases the pending calls.
+    pub(crate) async fn send_helper_messages(
+        &self,
+        run_id: RunId,
+        route: CodexHelperRoute,
+        messages: Vec<WaitingMessage>,
+        rank: SteerRank,
+    ) -> Result<ResumeRunOutcome, DriverError> {
+        let session_id = route.session_id;
+        let messages = try_join_all(messages.into_iter().map(|message| {
+            HelperMessage::resolve(&*self.dependencies.attachments, &session_id, message)
+        }))
+        .await?;
+        let ended = self.dependencies.helper_pauses.resume(
+            &route.thread_id,
+            &CodexHookPause { session_id, run_id },
+            messages,
+            rank,
+        )?;
+        if route.is_interrupted_by_daemon {
+            self.dependencies.run_routes.end_helper_interrupt(run_id);
+        }
+        Ok(ResumeRunOutcome {
+            is_hold_lost: ended.had_lost_hold,
+        })
+    }
+
+    /// Only a helper's unsent hook messages can be withdrawn. Lead steers go directly to Codex.
+    pub(crate) fn withdraw_message(
+        &self,
+        params: &WithdrawQueuedMessageParams,
+    ) -> WithdrawQueuedMessageResult {
+        if self
+            .dependencies
+            .helper_pauses
+            .withdraw(params.run_id, &params.client_idempotency_key)
+        {
+            WithdrawQueuedMessageResult::Withdrawn {}
+        } else {
+            WithdrawQueuedMessageResult::AlreadyDelivered {}
+        }
+    }
+
+    /// Interrupts one helper without closing its turn. Its next message releases the hold.
+    pub(crate) async fn hold_interrupted_helper(
+        &self,
+        run_id: RunId,
+        route: &CodexHelperRoute,
+    ) -> Result<(), DriverError> {
+        if !route.has_hooks {
+            self.interrupt_helper_run(run_id).await?;
+            return Ok(());
+        }
+        let Some((connection, hook_target)) = self
+            .helper_connection(route.session_id, Some(&route.thread_id))
+            .await?
+        else {
+            return Err(SteerTurnEndedError { run_id }.into());
+        };
+        let Some(previous) = self.dependencies.run_routes.begin_helper_interrupt(run_id) else {
+            return Err(SteerTurnEndedError { run_id }.into());
+        };
+        if previous.is_interrupted_by_daemon {
+            return Ok(());
+        }
+        self.dependencies.helper_pauses.hold_interrupted(
+            &route.thread_id,
+            CodexHookPause {
+                session_id: route.session_id,
+                run_id,
+            },
+        );
+        end_codex_running_commands(&connection, &route.thread_id, false).await;
+        if let Some(hook) = hook_target {
+            hook.notify("Interrupt", serde_json::json!({"reason":"user"}));
+        }
+        Ok(())
+    }
+
     /// Interrupts a helper's running turn on its own conversation and ends the commands it left
     /// running; the route is marked first, so the helper's end reads as this interrupt's however
     /// soon it arrives, and cleared unless Codex stopped a running turn, so any other end reads as
@@ -45,7 +167,11 @@ impl CodexRunControl {
             return Ok(Vec::new());
         };
         let stopped = self
-            .stop_helper_turn(route.session_id, &route.thread_id)
+            .stop_helper_turn(
+                route.session_id,
+                &route.thread_id,
+                !route.is_interrupted_by_daemon,
+            )
             .await;
         self.settle_helper_interrupt(run_id, &stopped);
         stopped.map(|_| Vec::new())
@@ -54,20 +180,26 @@ impl CodexRunControl {
     /// Stops the helper `params.subagent_id` names from the console, its lead going on: its running
     /// turn is interrupted, which Codex can continue, and its commands ended; how each newest turn
     /// answers is the shared body's table. A bound route is marked first, as an interrupt marks it,
-    /// and cleared unless Codex stopped a running turn. Codex holds no helper's hook call here, so
-    /// no pausing or paused helper is stopped differently. Fails as a request fails, and with
+    /// and cleared unless Codex stopped a running turn. A stop denies parked calls once the
+    /// interrupt is sent. Fails as a request fails, and with
     /// `CodexError::Unanswered` past [`CODEX_DETACHED_INTERRUPT_DEADLINE`].
     pub(crate) async fn stop_child_run(
         &self,
         params: &HelperStopParams,
     ) -> Result<HelperStopOutcome, CodexError> {
         // A helper with no route bound is stopped all the same.
-        self.dependencies
+        let already_interrupted = self
+            .dependencies
             .run_routes
-            .begin_helper_interrupt(params.run_id);
+            .begin_helper_interrupt(params.run_id)
+            .is_some_and(|route| route.is_interrupted_by_daemon);
         // A Codex helper's id is its own conversation's.
         let stopped = self
-            .stop_helper_turn(params.session_id, params.subagent_id.as_str())
+            .stop_helper_turn(
+                params.session_id,
+                params.subagent_id.as_str(),
+                !already_interrupted,
+            )
             .await;
         self.settle_helper_interrupt(params.run_id, &stopped);
         stopped
@@ -80,15 +212,32 @@ impl CodexRunControl {
         &self,
         session_id: SessionId,
     ) -> Result<Option<Arc<CodexAppServerConnection>>, CodexError> {
+        Ok(self
+            .helper_connection(session_id, None)
+            .await?
+            .map(|(connection, _)| connection))
+    }
+
+    async fn helper_connection(
+        &self,
+        session_id: SessionId,
+        thread_id: Option<&str>,
+    ) -> Result<
+        Option<(
+            Arc<CodexAppServerConnection>,
+            Option<crate::hooks::agents::AgentHookTarget>,
+        )>,
+        CodexError,
+    > {
         let Ok(inbound) = self.dependencies.slots.require_live(session_id) else {
             return Ok(None);
         };
         let reading = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
-            thread_id: None,
+            thread_id: thread_id.map(str::to_owned),
             reply,
         })
         .await?;
-        reading.connection.map(Some)
+        Ok(Some((reading.connection?, reading.hook_target)))
     }
 
     /// Reopens each of `params.helpers` that holds no helper route, in the order given, parents
@@ -161,6 +310,7 @@ impl CodexRunControl {
                 helper: Box::new(helper.clone()),
                 prior_emitted,
                 model,
+                role: reopened.role,
                 multi_agent_version: reopened.multi_agent_version,
                 reply,
             })
@@ -196,7 +346,11 @@ impl CodexRunControl {
         run_id: RunId,
         stopped: &Result<HelperStopOutcome, CodexError>,
     ) {
-        if !matches!(stopped, Ok(HelperStopOutcome::Interrupted)) {
+        if matches!(stopped, Ok(HelperStopOutcome::Interrupted)) {
+            if let Some(thread_id) = self.dependencies.helper_pauses.thread_paused_for(&run_id) {
+                self.dependencies.helper_pauses.interrupt_sent(&thread_id);
+            }
+        } else {
             self.dependencies.run_routes.end_helper_interrupt(run_id);
         }
     }
@@ -217,10 +371,13 @@ impl CodexRunControl {
         &self,
         session_id: SessionId,
         thread_id: &str,
+        should_notify: bool,
     ) -> Result<HelperStopOutcome, CodexError> {
         tokio::time::timeout(CODEX_DETACHED_INTERRUPT_DEADLINE, async {
             // Its helpers end with the session, as Claude Code's end with its process.
-            let Some(connection) = self.live_connection(session_id).await? else {
+            let Some((connection, hook_target)) =
+                self.helper_connection(session_id, Some(thread_id)).await?
+            else {
                 return Ok(HelperStopOutcome::AlreadyEnded);
             };
             let stopped = match interrupt_codex_running_turn(&connection, thread_id, None).await {
@@ -269,6 +426,12 @@ impl CodexRunControl {
             // Ending an ended turn's commands again is harmless, and ends one whose end the
             // daemon missed.
             end_codex_running_commands(&connection, thread_id, false).await;
+            if should_notify
+                && matches!(stopped, HelperStopOutcome::Interrupted)
+                && let Some(hook) = hook_target
+            {
+                hook.notify("Interrupt", serde_json::json!({"reason":"user"}));
+            }
             Ok(stopped)
         })
         .await
@@ -414,7 +577,18 @@ mod tests {
             params.session_id = new_session_id();
         }
         let run_routes = Arc::clone(&session.task.run_routes);
-        run_routes.bind_helper_run(helper_run, params.session_id, HELPER_THREAD);
+        run_routes.bind_helper_run(
+            helper_run,
+            crate::run::routes::CodexHelperRoute {
+                session_id: params.session_id,
+                thread_id: HELPER_THREAD.to_owned(),
+                binding_id: session.record_binding().await,
+                provider_account_id: session.task.record.provider_account_id.clone(),
+                tools: None,
+                has_hooks: false,
+                is_interrupted_by_daemon: false,
+            },
+        );
         let control = Arc::clone(&session.task.run_control);
         let task = &mut session.task;
         let script = &mut session.scripted.script;

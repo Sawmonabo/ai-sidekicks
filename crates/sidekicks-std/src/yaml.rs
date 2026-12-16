@@ -7,11 +7,14 @@ use std::ops::Range;
 use std::str::FromStr;
 
 use serde::de::DeserializeOwned;
-use serde_saphyr::{Budget, DuplicateKeyPolicy, MergeKeyPolicy, Options};
+use serde_saphyr::{Budget, DuplicateKeyPolicy, MergeKeyPolicy, NonFiniteFloatPolicy, Options};
 use yaml_edit::{ScalarValue, YamlFile, YamlValue};
 
 /// The line that opens and closes a Markdown file's front matter.
 const FENCE: &str = "---";
+
+/// The shared read budget for one document, in bytes.
+pub const YAML_INPUT_BYTES: usize = 4 * 1024 * 1024;
 
 /// Why a YAML text did not read into the asked-for shape.
 #[derive(Debug, thiserror::Error)]
@@ -80,15 +83,37 @@ pub enum FrontMatterEdit<'key> {
 /// Reads `text` as data the product owns: YAML 1.2 core booleans, unknown and language-native tags
 /// refused, `<<` an ordinary key and a repeated key refused, inside the shared budget.
 pub fn parse_strict_data<T: DeserializeOwned>(text: &str) -> Result<T, YamlReadError> {
-    let options = serde_saphyr::options! {
-        budget: Some(yaml_budget()),
+    read_with(text, strict_options(yaml_budget()))
+}
+
+/// Reads a stream of data documents under a shared byte limit. Empty and null documents
+/// contribute no values.
+pub fn parse_yaml_documents(
+    text: &str,
+    limit: usize,
+) -> Result<Vec<serde_json::Value>, YamlReadError> {
+    let mut budget = yaml_budget();
+    // Bulk data can hold many more short keys than a hand-written configuration. Keep the
+    // anchor and depth limits shared, and put a separate ceiling on the number of documents.
+    budget.max_documents = budget.max_nodes;
+    budget.max_nodes = budget.max_nodes.max(limit / 64);
+    budget.max_events = budget.max_nodes * 4;
+    budget.max_reader_input_bytes = Some(limit);
+    budget.max_total_scalar_bytes = limit;
+    serde_saphyr::from_multiple_with_options(text, strict_options(budget))
+        .map_err(|failure| YamlReadError { failure })
+}
+
+fn strict_options(budget: Budget) -> Options {
+    serde_saphyr::options! {
+        budget: Some(budget),
         duplicate_keys: DuplicateKeyPolicy::Error,
         merge_keys: MergeKeyPolicy::AsOrdinary,
         strict_booleans: true,
         reject_unsupported_tags: true,
+        non_finite_float_policy: NonFiniteFloatPolicy::AsString,
         with_snippet: false,
-    };
-    read_with(text, options)
+    }
 }
 
 /// Reads a front matter's YAML permissively, accepting what common front-matter loaders accept:
@@ -106,13 +131,46 @@ pub fn read_front_matter<T: DeserializeOwned>(yaml: &str) -> Result<T, YamlReadE
     read_with(yaml, options)
 }
 
+/// Reads typed front matter with tags left on scalars and no merge-key expansion. Duplicate
+/// fields belonging to the requested structure stay errors even if unrelated keys repeat.
+pub fn read_typed_front_matter<T: DeserializeOwned>(
+    yaml: &str,
+    fields: &[&str],
+) -> Result<T, YamlReadError> {
+    let parse = |duplicate_keys| {
+        read_with(
+            yaml,
+            serde_saphyr::options! {
+                budget: Some(yaml_budget()),
+                duplicate_keys: duplicate_keys,
+                merge_keys: MergeKeyPolicy::AsOrdinary,
+                strict_booleans: true,
+                reject_unsupported_tags: false,
+                ignore_binary_tag_for_string: true,
+                with_snippet: false,
+            },
+        )
+    };
+    let result = parse(DuplicateKeyPolicy::Error);
+    if let Err(YamlReadError {
+        failure: serde_saphyr::Error::DuplicateMappingKey { key: Some(key), .. },
+    }) = &result
+        && !fields.contains(&key.as_str())
+    {
+        return parse(DuplicateKeyPolicy::FirstWins);
+    }
+    result
+}
+
 /// Splits a Markdown file into its front matter and its body: `None` when its first line, past
 /// any byte-order mark, is not `---`. Fails when that line opens a front matter no `---` closes.
 pub fn split_front_matter(text: &str) -> Result<Option<FrontMatter<'_>>, FrontMatterError> {
-    Ok(locate_front_matter(text)?.map(|located| FrontMatter {
-        yaml: &text[located.yaml.clone()],
-        body: &text[located.body_start..],
-    }))
+    Ok(locate_front_matter(text, false)?.map(|located| located.parts(text)))
+}
+
+/// Splits a provider's Markdown that also accepts whitespace around the two fence lines.
+pub fn split_trimmed_front_matter(text: &str) -> Result<Option<FrontMatter<'_>>, FrontMatterError> {
+    Ok(locate_front_matter(text, true)?.map(|located| located.parts(text)))
 }
 
 /// Applies `edits` to a Markdown file's front matter and returns the whole file, every key,
@@ -123,7 +181,10 @@ pub fn edit_front_matter(
     edits: &[FrontMatterEdit<'_>],
     body: Option<&str>,
 ) -> Result<String, FrontMatterEditError> {
-    let located = locate_front_matter(text)?.ok_or(FrontMatterEditError::Missing)?;
+    let located = match locate_front_matter(text, false) {
+        Ok(Some(located)) => located,
+        _ => locate_front_matter(text, true)?.ok_or(FrontMatterEditError::Missing)?,
+    };
     let file = YamlFile::from_str(&text[located.yaml.clone()])
         .map_err(|failure| FrontMatterEditError::Parse { failure })?;
     let document = file.ensure_document();
@@ -161,7 +222,7 @@ pub fn edit_front_matter(
 // and caps on nodes, anchors and scalar bytes far past any hand-written file.
 fn yaml_budget() -> Budget {
     let mut budget = Budget::default();
-    budget.max_reader_input_bytes = Some(4 * 1024 * 1024);
+    budget.max_reader_input_bytes = Some(YAML_INPUT_BYTES);
     budget.max_documents = 1;
     budget.max_depth = 64;
     budget.max_nodes = 100_000;
@@ -169,7 +230,7 @@ fn yaml_budget() -> Budget {
     budget.max_aliases = 1_000;
     budget.max_anchors = 1_000;
     budget.max_merge_keys = 1_000;
-    budget.max_total_scalar_bytes = 4 * 1024 * 1024;
+    budget.max_total_scalar_bytes = YAML_INPUT_BYTES;
     budget
 }
 
@@ -183,20 +244,39 @@ struct FrontMatterBounds {
     body_start: usize,
 }
 
-fn locate_front_matter(text: &str) -> Result<Option<FrontMatterBounds>, FrontMatterError> {
+impl FrontMatterBounds {
+    fn parts(self, text: &str) -> FrontMatter<'_> {
+        FrontMatter {
+            yaml: &text[self.yaml],
+            body: &text[self.body_start..],
+        }
+    }
+}
+
+fn locate_front_matter(
+    text: &str,
+    trim: bool,
+) -> Result<Option<FrontMatterBounds>, FrontMatterError> {
+    let is_fence = |line: &str| {
+        if trim {
+            line.trim() == FENCE
+        } else {
+            line.trim_end_matches(['\r', '\n']) == FENCE
+        }
+    };
     let unmarked = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mark_length = text.len() - unmarked.len();
     let mut lines = unmarked.split_inclusive('\n');
     let Some(opening) = lines.next() else {
         return Ok(None);
     };
-    if opening.trim_end_matches(['\r', '\n']) != FENCE {
+    if !is_fence(opening) {
         return Ok(None);
     }
     let yaml_start = mark_length + opening.len();
     let mut offset = yaml_start;
     for line in lines {
-        if line.trim_end_matches(['\r', '\n']) == FENCE {
+        if is_fence(line) {
             return Ok(Some(FrontMatterBounds {
                 yaml: yaml_start..offset,
                 body_start: offset + line.len(),
@@ -264,13 +344,13 @@ mod tests {
     }
 
     #[test]
-    fn strict_data_reads_past_yaml_core_in_two_places() {
+    fn strict_data_keeps_non_core_booleans_and_prefixed_underscores_as_strings() {
         let read: Value =
             parse_strict_data("flag: tRuE\ncount: 0o_10\n").expect("the two forms read");
         assert_eq!(
             read,
-            json!({ "flag": true, "count": 8 }),
-            "a boolean in any letter case and an octal with an underscore both read"
+            json!({ "flag": "tRuE", "count": "0o_10" }),
+            "neither spelling is a YAML core boolean or an octal"
         );
     }
 

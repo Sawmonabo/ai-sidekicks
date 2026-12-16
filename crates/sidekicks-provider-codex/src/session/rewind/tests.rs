@@ -152,13 +152,14 @@ async fn a_cut_codex_made_before_a_restart_reads_cut_away_and_is_adopted() {
         }
     });
     let params = |message_id: &str, turn_id: Option<&str>| RewindConversationParams {
+        boundary: sidekicks_provider::driver::rewind::RewindBoundary::BeforeMessage,
         session_id,
         binding_id: binding_id.clone(),
         target_message_id: message_id.to_owned(),
         target_turn_opener_id: None,
         target_turn_id: turn_id
             .map(|turn_id| ProviderTurnId::new(turn_id.to_owned()).expect("a turn id")),
-        is_restart_agreed: false,
+        restart: None,
     };
     let task = &mut session.task;
     let take_asked = || std::mem::take(&mut *lock(&asked));
@@ -311,10 +312,7 @@ async fn a_cut_codex_made_before_a_restart_reads_cut_away_and_is_adopted() {
         .await;
     assert_eq!(
         applied.expect("the cut is answered"),
-        RewindConversationResult::Applied {
-            fork: None,
-            cut_message_text: None,
-        }
+        RewindConversationResult::Applied { fork: None }
     );
     assert_eq!(
         take_asked(),
@@ -389,10 +387,7 @@ async fn a_cut_codex_made_before_a_restart_reads_cut_away_and_is_adopted() {
     let applied = task.drive(rewind.rewind(&params(LAGGED, None))).await;
     assert_eq!(
         applied.expect("the cut is answered"),
-        RewindConversationResult::Applied {
-            fork: None,
-            cut_message_text: None,
-        }
+        RewindConversationResult::Applied { fork: None }
     );
     let current = || {
         let mut current = searched();
@@ -468,12 +463,13 @@ async fn a_turn_start_racing_a_rewind_waits_until_the_revert_is_done() {
         .insert("message-0".to_owned(), "turn-1".to_owned());
     let rewind = rewind_on(&session);
     let params = RewindConversationParams {
+        boundary: sidekicks_provider::driver::rewind::RewindBoundary::BeforeMessage,
         session_id,
         binding_id: binding_id.clone(),
         target_message_id: "message-0".to_owned(),
         target_turn_opener_id: None,
         target_turn_id: None,
-        is_restart_agreed: false,
+        restart: None,
     };
     // The service answers the revert and the turn's start, and keeps the order it was asked.
     let asked = Arc::new(Mutex::new(Vec::new()));
@@ -556,10 +552,7 @@ async fn a_turn_start_racing_a_rewind_waits_until_the_revert_is_done() {
 
     assert_eq!(
         rewound.expect("the rewind is answered"),
-        RewindConversationResult::Applied {
-            fork: None,
-            cut_message_text: None,
-        }
+        RewindConversationResult::Applied { fork: None }
     );
     started.expect("the run's turn starts once the revert is done");
     assert_eq!(

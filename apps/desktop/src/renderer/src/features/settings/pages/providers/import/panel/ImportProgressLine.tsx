@@ -42,19 +42,19 @@ export function ImportProgressLine(props: ImportProgressLineProps): React.JSX.El
   // running import is said once, without the count it redraws on every frame, which would
   // otherwise be read out frame by frame. What the stream replayed as it opened is not news; a
   // new press is, even where its words match the last press's.
-  const { isUnderway } = model;
+  const { isReading } = model;
   const { sentence, announcement } = useMemo(() => {
-    const rowWords = rowSentence(progress, isUnderway, providerLabel);
+    const rowWords = rowSentence(progress, isReading, providerLabel);
     return {
       sentence: rowWords,
       announcement:
-        isUnderway && progress.status !== "failed"
+        isReading && progress.status !== "failed"
           ? importingWords(providerLabel)
           : rowWords === undefined
             ? undefined
             : joinFigureSentence(rowWords),
     };
-  }, [isUnderway, progress, providerLabel]);
+  }, [isReading, progress, providerLabel]);
   useAnnounceWhenChanged(announcement, "polite", {
     attempt: model.startPressOrdinal,
     isStanding: model.isShowingReplay,
@@ -74,23 +74,21 @@ export function ImportProgressLine(props: ImportProgressLineProps): React.JSX.El
     );
   }
   const { newest } = progress;
-  if (model.isUnderway) {
+  if (model.isReading) {
     return (
       <div className={PROGRESS_CLASS}>
         <span>{sentence === undefined ? null : <FigureSentence parts={sentence} />}</span>
-        {model.isReading ? (
-          <button
-            type="button"
-            className={
-              "meridian-action-button meridian-action-button--small " +
-              "meridian-action-button--outline"
-            }
-            disabled={model.isStopping}
-            onClick={model.stop}
-          >
-            Stop
-          </button>
-        ) : null}
+        <button
+          type="button"
+          className={
+            "meridian-action-button meridian-action-button--small " +
+            "meridian-action-button--outline"
+          }
+          disabled={model.isStopping}
+          onClick={model.stop}
+        >
+          Stop
+        </button>
         {/* No value: the stream sends no total, so the bar is indeterminate. */}
         <progress
           className="meridian-provider-import__bar"
@@ -133,14 +131,14 @@ function importingWords(providerLabel: string): string {
  */
 function rowSentence(
   progress: ProviderImportModel["progress"],
-  isUnderway: boolean,
+  isReading: boolean,
   providerLabel: string,
 ): readonly FigureSentencePart[] | undefined {
   if (progress.status === "failed") {
     return undefined;
   }
   const { newest } = progress;
-  if (isUnderway) {
+  if (isReading) {
     const words = importingWords(providerLabel);
     return newest?.kind === "progress"
       ? [`${words} `, { wire: formatCount(newest.read) }, " read."]

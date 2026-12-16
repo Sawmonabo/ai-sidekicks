@@ -25,7 +25,7 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::folders::{RepoMountAttachRequest, RepoMountAttachResponse};
-use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, VcsType};
+use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId};
 use sidekicks_contracts::repo::workspace::WorkspaceBindRequest;
 use sidekicks_contracts::session::convert::{
     SessionConversionIncompleteDetails, SessionConversionRefusedDetails,
@@ -55,7 +55,7 @@ use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
 };
-use sidekicks_workspace::execution_root::PlainFolderCapture;
+use sidekicks_workspace::execution_root::SessionStartCapture;
 use sidekicks_workspace::project::service::{ProjectService, ProjectServiceError};
 use sidekicks_workspace::repo::mount::service::{RepoMountService, RepoMountServiceError};
 use sidekicks_workspace::service::{WorkspaceService, WorkspaceServiceError};
@@ -166,8 +166,8 @@ pub struct SessionConversionDeps {
     pub projects: Arc<ProjectService>,
     /// Binds the session to the working tree its files were copied into.
     pub workspaces: Arc<WorkspaceService>,
-    /// Records a plain project's starting files before copying anything into it.
-    pub captures: Arc<dyn PlainFolderCapture>,
+    /// Records a project's starting files before copying anything into it.
+    pub captures: Arc<dyn SessionStartCapture>,
 }
 
 /// Turns chats into projects in place and reads back the files a conversion did not copy. See the
@@ -180,7 +180,7 @@ pub struct SessionConversion {
     mounts: Arc<RepoMountService>,
     projects: Arc<ProjectService>,
     workspaces: Arc<WorkspaceService>,
-    captures: Arc<dyn PlainFolderCapture>,
+    captures: Arc<dyn SessionStartCapture>,
     // Serializes converts that carry one key across sessions; always taken before the session's
     // transition lock.
     key_lock: KeyedLock<ClientUuid>,
@@ -237,7 +237,7 @@ pub enum SessionConversionError {
         /// The session.
         session_id: SessionId,
     },
-    /// The plain project's files could not be saved before the copy.
+    /// The project's files could not be saved before the copy.
     #[error("the project folder could not be captured")]
     Capture(#[source] io::Error),
     /// A file or folder of the copy could not be read or written.
@@ -458,12 +458,15 @@ impl SessionConversion {
         );
         self.writer.write(vec![record]).await?;
         let dealt_with = self.read_files_dealt_with(session_id).await?;
-        if mount.vcs_type == VcsType::None {
-            self.captures
-                .capture_plain_start(session_id, repo_mount_id)
-                .await
-                .map_err(SessionConversionError::Capture)?;
-        }
+        self.captures
+            .capture_session_start(
+                session_id,
+                repo_mount_id,
+                &folders.working_tree,
+                &folders.working_tree,
+            )
+            .await
+            .map_err(SessionConversionError::Capture)?;
         copy_workspace_files(&folders, &dealt_with, &self.writer).await?;
         self.workspaces
             .bind(&WorkspaceBindRequest {

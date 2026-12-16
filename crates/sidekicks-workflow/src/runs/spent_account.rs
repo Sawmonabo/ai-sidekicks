@@ -75,10 +75,6 @@ impl SpentAccountColumns {
 
     /// The account's provider and its label, drawn with the provider's name and plan words from
     /// the provider read; fails when the stored account has no label it can be named by.
-    #[expect(
-        dead_code,
-        reason = "the workflow handlers name a spent account once they hold the provider read"
-    )]
     pub(crate) fn name(
         &self,
         provider_name: &str,
@@ -109,10 +105,6 @@ impl SpentAccountColumns {
 }
 
 /// A spent account's provider and the label every screen names it by.
-#[expect(
-    dead_code,
-    reason = "the workflow handlers name a spent account once they hold the provider read"
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct SpentAccountName {
     /// Its provider.
@@ -124,10 +116,6 @@ pub(crate) struct SpentAccountName {
 /// A stored spent account with no label it can be named by: none of the members a label is drawn
 /// from, or a label the label's text rules refuse, kept as the cause; it carries no value of the
 /// account. A provider account that has run a step always has a label.
-#[expect(
-    dead_code,
-    reason = "the workflow handlers name a spent account once they hold the provider read"
-)]
 #[derive(Debug, thiserror::Error)]
 #[error("A step waits on a {} account that has no label it can be named by", .provider.as_str())]
 pub(crate) struct UnlabeledSpentAccount {

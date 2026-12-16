@@ -3,6 +3,7 @@
 //! system's shells read one; and the shell programs a program that runs command lines looks for,
 //! where each is installed, and the ones it falls back to.
 
+use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
 
@@ -97,23 +98,48 @@ pub fn command_shell() -> io::Result<PathBuf> {
 /// Windows but its command interpreter, which takes `/d /s /c "<line>"` as written, so the line
 /// reaches it unquoted. Only the program and its arguments are set.
 pub fn shell_line_command(shell: &Path, line: &str) -> Command {
-    let mut command = Command::new(shell);
-    #[cfg(windows)]
+    command_from_argv(&shell_line_argv(shell, line, false))
+}
+
+/// The program and arguments for a shell line, enabling delayed expansion on cmd only for fills.
+pub fn shell_line_argv(shell: &Path, line: &str, has_fills: bool) -> Vec<OsString> {
+    let mut argv = vec![shell.as_os_str().to_owned()];
     if is_command_interpreter(shell) {
-        command
-            .args(["/d", "/s", "/c"])
-            .raw_arg(format!("\"{line}\""));
+        argv.extend(["/d".into(), "/s".into()]);
+        if has_fills {
+            argv.push("/v:on".into());
+        }
+        argv.push("/c".into());
+    } else {
+        argv.push("-c".into());
+    }
+    argv.push(line.into());
+    argv
+}
+
+/// A nonempty program and argument list, preserving cmd's raw command string after `/c`.
+pub fn command_from_argv(argv: &[OsString]) -> Command {
+    let mut command = Command::new(&argv[0]);
+    #[cfg(windows)]
+    if is_command_interpreter(Path::new(&argv[0]))
+        && argv.len() >= 3
+        && argv[argv.len() - 2].eq_ignore_ascii_case("/c")
+    {
+        let mut raw = OsString::from("\"");
+        raw.push(&argv[argv.len() - 1]);
+        raw.push("\"");
+        command.args(&argv[1..argv.len() - 1]).raw_arg(raw);
         return command;
     }
-    command.arg("-c").arg(line);
+    command.args(&argv[1..]);
     command
 }
 
 // Whether `shell` is Windows' command interpreter: a path whose last part is `cmd` or `cmd.exe`,
 // in any case.
-#[cfg(windows)]
 fn is_command_interpreter(shell: &Path) -> bool {
-    shell.file_name().is_some_and(|name| {
-        name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("cmd.exe")
-    })
+    cfg!(windows)
+        && shell.file_name().is_some_and(|name| {
+            name.eq_ignore_ascii_case("cmd") || name.eq_ignore_ascii_case("cmd.exe")
+        })
 }

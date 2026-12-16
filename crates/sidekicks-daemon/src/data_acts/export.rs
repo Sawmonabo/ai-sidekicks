@@ -49,6 +49,7 @@ use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, SessionEventReads, SessionLogReadError, UnloadedBodyEvent,
     malformed_body,
 };
+use sidekicks_workflow::definitions::file::export_library;
 use tokio::sync::watch;
 use tokio::task::JoinError;
 use tokio_util::sync::CancellationToken;
@@ -77,6 +78,8 @@ const README_LINES: &[&str] = &[
      interventions (\"intervention\") as the app kept them.",
     "files/  Each session's files: a folder per session, and in it a folder per file holding the \
      file under its own name.",
+    "workflows/  The latest version of each workflow as a JSON file, with its canvas and package \
+     locks. Import a file to open it in the workflow library.",
     "accounts.json  Each provider account's provider, name and plan. No sign-in, token or other \
      credential is in this folder.",
 ];
@@ -154,6 +157,8 @@ enum ExportError {
     Log(#[from] SessionLogReadError),
     #[error("a stored row is not what the app writes")]
     Stored(#[source] Box<dyn Error + Send + Sync>),
+    #[error("the workflow library could not be exported")]
+    Workflows(#[source] Box<dyn Error + Send + Sync>),
     #[error("the export's folder could not be written")]
     Write(#[from] io::Error),
     #[error("a record could not be written as JSON")]
@@ -402,7 +407,7 @@ async fn write_recorded_export(
     Ok(Some((sessions_exported, total_bytes)))
 }
 
-// Writes every session, the accounts and the README into `destination`, answering how many
+// Writes every session, the workflows, the accounts and the README into `destination`, answering how many
 // sessions it holds; a cancel stops it between sessions.
 async fn write_export(
     deps: &DataExportDeps,
@@ -444,6 +449,13 @@ async fn write_export(
             })
             .await?;
     }
+    let workflows = destination.join("workflows");
+    let canceled = stop.clone();
+    deps.reads
+        .read(ReadLength::Long, move |connection| {
+            export_library(connection, &workflows, &canceled).map_err(ExportError::Workflows)
+        })
+        .await?;
     let accounts = deps.reads.read(ReadLength::Short, read_accounts).await?;
     let mut accounts_json = serde_json::to_vec_pretty(&accounts)?;
     accounts_json.push(b'\n');

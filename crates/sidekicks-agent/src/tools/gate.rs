@@ -3,24 +3,15 @@
 
 use std::collections::HashMap;
 
-use serde_json::{Map, Value};
-use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
-
-use crate::tools::session;
+use crate::tools::{bridge, session};
 
 /// How one of the daemon's own agent tools is gated.
 #[derive(Clone, Copy, Debug)]
 pub enum CallbackToolGate {
     /// It only reads what the calling session may already read.
     Read,
-    /// It acts, gated by the session's level alone.
+    /// It acts, gated first by the calling session's level.
     Level,
-    /// It starts the workflow its arguments name, read by `workflow_id_of`, which answers `None`
-    /// for arguments that name none.
-    WorkflowStart {
-        /// Reads the workflow a call's arguments name.
-        workflow_id_of: fn(&Map<String, Value>) -> Option<WorkflowDefinitionId>,
-    },
 }
 
 /// Every agent tool's gate by the tool's name, collected from each tool's own declaration; a tool
@@ -28,6 +19,7 @@ pub enum CallbackToolGate {
 pub fn gates_by_tool() -> HashMap<String, CallbackToolGate> {
     session::TOOLS
         .iter()
+        .chain(&bridge::TOOLS)
         .map(|tool| (tool.description.name.to_owned(), tool.gate))
         .collect()
 }

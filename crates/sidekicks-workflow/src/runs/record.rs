@@ -5,8 +5,8 @@ use std::borrow::Cow;
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
+use sidekicks_contracts::agent::definition::AgentResolvedConfiguration;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -21,8 +21,11 @@ use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::status::{
     GOING_RUN_STATUSES, WorkflowRunStatus, WorkflowStepStatus, WorkflowWaitCause,
 };
+use sidekicks_contracts::workflow::run::step::events::WorkflowStepPublication;
 use sidekicks_contracts::workflow::run::step::record::{
-    WorkflowCost, WorkflowPayloadRef, WorkflowStepSource,
+    WorkflowCost, WorkflowPayloadRef, WorkflowStepProcessExit, WorkflowStepQuestion,
+    WorkflowStepResolution, WorkflowStepResolutionKind, WorkflowStepReviewPause,
+    WorkflowStepSource,
 };
 use sidekicks_contracts::workflow::run::trigger::{
     WorkflowRunMode, WorkflowStartedBy, WorkflowTriggerKind,
@@ -39,6 +42,13 @@ use sidekicks_workspace::run_setup_gates::execution_root::context::{
 };
 
 use crate::runs::spent_account::SpentAccountColumns;
+
+/// The current snapshot epoch of `workflow_runs AS run`, zero until its first resume.
+pub(crate) const RUN_EPOCH_SQL: &str = "COALESCE((
+    SELECT json_extract(payload, '$.epoch') FROM session_events
+    WHERE session_id = run.session_id AND workflow_run_id = run.id
+      AND type = 'workflow.run.resumed'
+    ORDER BY sequence DESC LIMIT 1), 0)";
 
 /// A scalar subquery answering how the run `@run_id`, or the first run before it that is not a
 /// retry, followed back through each retry's retried run, was started; `NULL` for a chain of
@@ -132,11 +142,22 @@ pub(crate) struct StoredWorkflowStep {
     pub(crate) resume_at: Option<WireInstant>,
     /// The instant a wait on a person gives up, where its `Timeout` set one.
     pub(crate) wait_deadline_at: Option<WireInstant>,
-    /// The level an agent step ran at in place of its run's, where its account could not run the
-    /// run's level.
-    pub(crate) permission_level: Option<PermissionLevel>,
-    /// The words typed with the Decline that failed a command step, where there were any.
-    pub(crate) decline_reason: Option<String>,
+    /// The number of items on each output, from the engine's settlement.
+    pub(crate) output_item_counts: Vec<SafeInt<0>>,
+    /// The configuration the queue admitted for this agent attempt.
+    pub(crate) resolved_configuration: Option<AgentResolvedConfiguration>,
+    /// The child started by this attempt.
+    pub(crate) child_workflow_run_id: Option<WorkflowRunId>,
+    /// How long memory admission held this step.
+    pub(crate) total_memory_wait_ms: SafeInt<0>,
+    /// The approval pause's snapshot or capture error.
+    pub(crate) review_pause: Option<WorkflowStepReviewPause>,
+    /// The failed command's exit, when a process ended on its own.
+    pub(crate) process_exit: Option<WorkflowStepProcessExit>,
+    /// The open reply card, once posted.
+    pub(crate) question: Option<WorkflowStepQuestion>,
+    /// The person's answer that settled the step.
+    pub(crate) resolution: Option<WorkflowStepResolution>,
 }
 
 /// The statuses of a run still going, as a SQL list for `status IN (...)`. Written out rather than
@@ -163,13 +184,32 @@ pub fn finished_run_condition(alias: &str) -> String {
 }
 
 /// The SQL condition that holds while the question of the chain whose first run's id is the SQL
-/// expression `root` waits: a run of that chain holds a step waiting on the chain.
+/// expression `root` waits. A held trigger has no run or step until the question is approved.
 pub fn chain_question_waiting_condition(root: &str) -> String {
     format!(
-        "EXISTS (SELECT 1 FROM workflow_runs AS chain_run
+        "(EXISTS (SELECT 1 FROM workflow_runs AS first_run
+    WHERE first_run.id = {root} AND first_run.chain_run_count IS NOT NULL
+      AND first_run.chain_kept_going = 0)
+    AND NOT EXISTS (SELECT 1 FROM workflow_gate_resolutions AS answer
+    WHERE answer.workflow_run_id = {root} AND answer.node_id IS NULL)
+    AND {})",
+        chain_starts_held_condition(root)
+    )
+}
+
+/// A start held by a step or by a trigger. The first such start blocks every later join,
+/// including one that arrives after the person raised the configured threshold.
+pub(crate) fn chain_starts_held_condition(root: &str) -> String {
+    format!(
+        "(EXISTS (SELECT 1 FROM workflow_runs AS chain_run
     JOIN workflow_steps AS chain_step ON chain_step.workflow_run_id = chain_run.id
     WHERE chain_run.chain_root_run_id = {root}
-      AND chain_step.status = '{waiting}' AND chain_step.wait_cause = '{chain}')",
+      AND chain_step.status = '{waiting}' AND chain_step.wait_cause = '{chain}')
+    OR EXISTS (SELECT 1 FROM workflow_node_state AS held
+      JOIN workflow_triggers AS trigger ON trigger.definition_id = held.definition_id
+        AND trigger.node_id = held.node_id AND trigger.enabled = 1
+      WHERE held.node_id <> '' AND held.key GLOB 'chain:*'
+        AND json_extract(held.value_json, '$.chain.chainRootRunId') = {root}))",
         waiting = <&'static str>::from(WorkflowStepStatus::Waiting),
         chain = <&'static str>::from(WorkflowWaitCause::Chain),
     )
@@ -190,6 +230,26 @@ static END_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
         finished = finished_run_condition("run"),
     )
 });
+
+/// Each completed summary replaces the preceding one, in event order, including during replay.
+pub(crate) fn summary_statement(
+    workflow_run_id: WorkflowRunId,
+    publication: Option<&WorkflowStepPublication>,
+) -> Option<WriteStatement> {
+    let WorkflowStepPublication::Summary { text } = publication? else {
+        return None;
+    };
+    Some(WriteStatement {
+        sql: Cow::Borrowed(
+            "UPDATE workflow_runs SET summary = @summary WHERE id = @workflow_run_id",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@summary", text.as_str()),
+            text_binding("@workflow_run_id", workflow_run_id.text().as_str()),
+        ]),
+        expected_row_count: Some(1),
+    })
+}
 
 /// The statements that end run `workflow_run_id`: first its row, `status`, ended at `finished_at`
 /// with `error`, its open wait on people closed into its total, expecting one row, so the write is
@@ -402,8 +462,8 @@ pub(crate) const STEP_COLUMNS: &str = "step.node_id AS step_node_id,
   step.input_ref AS step_input_ref, step.output_ref AS step_output_ref,
   step.log_ref AS step_log_ref, step.cost_usd_micros AS step_cost_usd_micros,
   step.cost_account_id AS step_cost_account_id, step.error_json AS step_error_json,
-  step.advisories_json AS step_advisories_json, step.permission_level AS step_permission_level,
-  step.decline_reason AS step_decline_reason";
+  step.advisories_json AS step_advisories_json, step.output_item_counts_json,
+  step.total_memory_wait_ms, step.process_exit_json, step.declined_at, step.decline_reason";
 
 /// The step of run `workflow_run_id` that [`STEP_COLUMNS`] and the spent account's columns read on
 /// `row`. Fails with `rusqlite::Error::FromSqlConversionFailure` for a stored value that does not
@@ -461,13 +521,36 @@ pub(crate) fn stored_step_from_row(
             column(row, "step_wait_deadline_at")?,
             WireInstant::try_from,
         )?,
-        permission_level: optional_text_column(
-            row,
-            column(row, "step_permission_level")?,
-            closed_word,
-        )?,
-        decline_reason: row.get(column(row, "step_decline_reason")?)?,
+        output_item_counts: json_column(row, "output_item_counts_json")?,
+        total_memory_wait_ms: safe_int_column(row, column(row, "total_memory_wait_ms")?)?,
+        resolved_configuration: optional_json_column(row, "resolved_configuration")?,
+        child_workflow_run_id: optional_text_column(row, column(row, "child_run_id")?, |text| {
+            WorkflowRunId::new(&text)
+        })?,
+        process_exit: optional_json_column(row, "process_exit_json")?,
+        review_pause: optional_json_column(row, "review_pause_json")?,
+        question: optional_json_column(row, "reply_question")?,
+        resolution: step_resolution(row)?,
     })
+}
+
+fn step_resolution(row: &Row<'_>) -> rusqlite::Result<Option<WorkflowStepResolution>> {
+    if let Some(at) = optional_text_column(row, column(row, "declined_at")?, WireInstant::try_from)?
+    {
+        return Ok(Some(WorkflowStepResolution {
+            kind: WorkflowStepResolutionKind::Declined,
+            at,
+            decline_reason: optional_text_column(row, column(row, "decline_reason")?, closed_word)?,
+        }));
+    }
+    let Some(kind) = optional_text_column(row, column(row, "answer_kind")?, closed_word)? else {
+        return Ok(None);
+    };
+    Ok(Some(WorkflowStepResolution {
+        kind,
+        at: text_column(row, column(row, "answer_at")?, WireInstant::try_from)?,
+        decline_reason: None,
+    }))
 }
 
 /// The index of the column a select-list names `alias`; fails with

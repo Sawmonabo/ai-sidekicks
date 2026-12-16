@@ -71,13 +71,15 @@ pub struct UnrecordedChildren;
 /// Starts `command` on `spawner`'s thread as a child of the daemon leading a process group of its
 /// own, so the sweep's kill and its end of survivors reach what the child started, while the
 /// daemon's own stop reaches the child alone, with `secret` handed on its pipe where given;
-/// recorded in `records` across the start. Fails with the record's error, the pipe's, the spawn's
+/// recorded in `records` across the start. The final `prepare` sees the nonce and may reject
+/// the launch before spawn. Fails with the record's error, the pipe's, the spawn's
 /// or the spawner's; a child that could not be recorded is killed and reaped first.
 pub async fn spawn_recorded_child(
     spawner: &Spawner,
     records: &Arc<dyn DaemonChildRecords>,
     mut command: Command,
     secret: Option<ChildSecret>,
+    prepare: impl FnOnce(&mut Command, &str) -> io::Result<()> + Send,
 ) -> io::Result<RecordedChild> {
     let nonce = records.prepare_spawn().await.map_err(io::Error::other)?;
     let record = ChildRecord {
@@ -86,6 +88,10 @@ pub async fn spawn_recorded_child(
     };
     // Set last, so no variable the command already carries replaces it.
     command.env(SPAWN_NONCE_ENVIRONMENT_NAME, &record.nonce);
+    if let Err(error) = prepare(&mut command, &record.nonce) {
+        record.retire().await;
+        return Err(error);
+    }
     let daemon_pid = std::process::id();
     let spawned = spawner
         .run(move || {

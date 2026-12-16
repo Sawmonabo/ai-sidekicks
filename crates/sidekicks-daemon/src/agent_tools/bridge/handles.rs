@@ -22,8 +22,8 @@ use sidekicks_store::database::stored_column::{
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use strum::{EnumString, IntoStaticStr, VariantArray};
 
-/// The statements the handles read through the read pool, for the pool's statement cache.
-pub(crate) const BRIDGE_HANDLES_STATEMENT_CAPACITY: usize = 2;
+/// A handle, the session's open handles, a person's steer and the run's output.
+pub(crate) const BRIDGE_HANDLES_STATEMENT_CAPACITY: usize = 4;
 
 // The session's next number is taken in the insert itself, so two mints never share one.
 const MINT_HANDLE_SQL: &str = "

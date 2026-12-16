@@ -7,7 +7,11 @@ use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::mcp::elicitation_form::read_elicitation_questions;
 use sidekicks_provider::record_readers::read_non_empty_string;
 
-use crate::server_requests::CodexRoutedMethod;
+use crate::hooks::agents::AgentHookTarget;
+use crate::server_requests::{CodexInboundServerRequest, CodexRoutedMethod};
+use crate::session::state::CodexSessionRecord;
+use sidekicks_contracts::session::id::SessionId;
+use tokio_util::sync::CancellationToken;
 
 /// One `item/tool/requestUserInput` question the card shows, with the id its answer goes under.
 pub(crate) struct CodexUserInputQuestion<'params> {
@@ -112,4 +116,59 @@ fn read_user_input_question(question: &Map<String, Value>) -> Option<QuestionPro
 fn read_text(members: &Map<String, Value>, key: &str) -> Option<NonEmptyText> {
     read_non_empty_string(members, key)
         .map(|text| NonEmptyText::new(text.to_owned()).expect("the text holds a character"))
+}
+
+/// A card's hold and the handler to tell once Codex has its answer.
+pub(super) struct PendingQuestion {
+    pub(super) pending_on_turn: Option<String>,
+    pub(super) let_go: CancellationToken,
+    pub(super) elicitation: Option<ElicitationHook>,
+}
+
+/// The tool server and agent that asked, retained only while the card is held.
+pub(super) struct ElicitationHook {
+    target: AgentHookTarget,
+    server: Option<String>,
+}
+
+impl ElicitationHook {
+    /// Only tool server forms and approval requests can have an elicitation result.
+    pub(super) fn of(
+        record: &CodexSessionRecord,
+        request: &CodexInboundServerRequest,
+        params: &Map<String, Value>,
+    ) -> Option<Self> {
+        if request.method != CodexRoutedMethod::ElicitationRequest {
+            return None;
+        }
+        Some(Self {
+            target: AgentHookTarget::on(record, read_non_empty_string(params, "threadId"))?,
+            server: read_non_empty_string(params, "serverName").map(str::to_owned),
+        })
+    }
+
+    /// Sends the answer exactly as Codex received it, including a decline or cancellation.
+    pub(super) fn answered(self, mut result: Value) {
+        if let Some(server) = self.server {
+            result["mcp_server_name"] = Value::from(server);
+        }
+        self.target.notify("ElicitationResult", result);
+    }
+}
+
+impl super::CodexAskState {
+    /// Removes the hold and cancels its card. An answerer uses the returned handler once.
+    pub(super) fn forget_question(
+        &mut self,
+        session_id: SessionId,
+        request_id: &str,
+    ) -> Option<ElicitationHook> {
+        let pending = self.pending_questions.get_mut(&session_id)?;
+        let question = pending.remove(request_id)?;
+        question.let_go.cancel();
+        if pending.is_empty() {
+            self.pending_questions.remove(&session_id);
+        }
+        question.elicitation
+    }
 }

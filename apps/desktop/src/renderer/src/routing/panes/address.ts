@@ -19,6 +19,14 @@ export interface WorkflowRunComparisonRef {
   readonly to: WorkflowRunSnapshotPoint;
 }
 
+/** A read-only comparison of one cloud task attempt, restored with the pane layout. */
+export interface CloudTaskComparisonRef {
+  readonly kind: "cloud-task";
+  /** The local message's cursor. Provider task IDs need not be valid layout identifiers. */
+  readonly id: string;
+  readonly attempt: number;
+}
+
 /** A `EntityRef` narrowed to the kinds one pane kind admits. */
 type ScopedEntityRef<TEntityKind extends EntityKind> = EntityRef & {
   readonly kind: TEntityKind;
@@ -47,6 +55,7 @@ const CHECKOUT_ADMITS_ENTITY_KIND = {
   question: false,
   "workflow-definition": false,
   "workflow-run": false,
+  "cloud-task": false,
   "browser-page": false,
   repo: false,
 } as const satisfies Record<EntityKind, boolean> &
@@ -99,9 +108,10 @@ interface PaneEntityScopeByKind {
    * Review: the changes of the checkout it was opened from, so the same kinds, or what one
    * workflow run changed between two of its snapshot points.
    */
-  readonly diff: ScopedEntityRef<CheckoutEntityKind> | WorkflowRunComparisonRef;
-  /** Bare from the workflows destination; over a definition once one is saved. */
-  readonly "workflow-builder": ScopedEntityRef<"workflow-definition"> | undefined;
+  readonly diff:
+    | ScopedEntityRef<CheckoutEntityKind>
+    | WorkflowRunComparisonRef
+    | CloudTaskComparisonRef;
   /**
    * Session-scoped: browser operations are keyed by the pane's own id and no page entity is
    * ever issued, so requiring one would refuse `parsePaneAddress("browser", undefined)`, the
@@ -110,8 +120,8 @@ interface PaneEntityScopeByKind {
   readonly browser: never;
   /** Session-scoped: a terminal address names no entity. */
   readonly terminal: never;
-  /** Bare is the picker arm: a session is chosen and no agent is named yet. */
-  readonly agents: ScopedEntityRef<"agent"> | undefined;
+  /** Bare opens the list, a run opens that exact child, an agent its latest child. */
+  readonly agents: ScopedEntityRef<"agent" | "run"> | undefined;
 }
 /** The entity kinds one pane kind admits, read off the declaration. */
 type AdmittedEntityKind<TKind extends PaneKind> = NonNullable<PaneEntityScopeByKind[TKind]>["kind"];
@@ -141,11 +151,13 @@ const PANE_ENTITY_SCOPES: {
 } = {
   transcript: { entityKinds: [], entityRequired: false },
   inspector: { entityKinds: CHECKOUT_ENTITY_KINDS, entityRequired: true },
-  diff: { entityKinds: [...CHECKOUT_ENTITY_KINDS, "workflow-run"], entityRequired: true },
-  "workflow-builder": { entityKinds: ["workflow-definition"], entityRequired: false },
+  diff: {
+    entityKinds: [...CHECKOUT_ENTITY_KINDS, "workflow-run", "cloud-task"],
+    entityRequired: true,
+  },
   browser: { entityKinds: [], entityRequired: false },
   terminal: { entityKinds: [], entityRequired: false },
-  agents: { entityKinds: ["agent"], entityRequired: false },
+  agents: { entityKinds: ["agent", "run"], entityRequired: false },
 };
 
 /** One pane kind's entity scope, as a caller deciding at runtime reads it. */

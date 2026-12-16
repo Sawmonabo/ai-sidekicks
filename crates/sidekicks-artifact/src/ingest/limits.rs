@@ -3,6 +3,9 @@
 
 use std::time::Duration;
 
+/// How many bytes one read copies from an input stream into a spool.
+pub(crate) const COPY_BUFFER_BYTES: usize = 64 * 1024;
+
 /// The most uploads open at once, ingest streams and client publishes together; an admission past
 /// it is refused as transient.
 pub(crate) const MAX_ACTIVE_INGEST_STREAMS: usize = 16;

@@ -194,11 +194,9 @@ pub(crate) enum ClaudeProcessHome<'a> {
         /// The account's folders.
         folders: &'a ClaudeAccountFolders,
     },
-    /// The daemon's plugin home for Claude Code, an absolute path, as both the configuration home
-    /// and the credential store, so a process on it signs in nowhere, with the scratch folder the
-    /// daemon keeps for that home: the home every `claude plugin` command the daemon runs reads.
-    PluginHome {
-        /// The plugin home.
+    /// The person's own config and secure storage for terminal plugin commands.
+    Plugins {
+        /// The config folder.
         folder: &'a Path,
     },
     /// A folder the daemon made for one read and removes after it, an absolute path: the
@@ -400,13 +398,18 @@ pub(crate) fn compose_claude_process_environment(
                 .into_owned(),
                 true,
             ),
-            ClaudeProcessHome::PluginHome { folder } => {
+            ClaudeProcessHome::Plugins { folder } => {
                 let scratch_folder =
                     compose_claude_scratch_folder(request.provider_scratch_folder, folder);
                 let folder = folder.to_string_lossy().into_owned();
                 (
                     folder.clone(),
-                    folder,
+                    request
+                        .session
+                        .rules
+                        .environment_value(request.session.base, SECURE_STORAGE_FOLDER_VARIABLE)
+                        .filter(|path| !path.is_empty())
+                        .map_or(folder, str::to_owned),
                     scratch_folder.to_string_lossy().into_owned(),
                     false,
                 )
@@ -436,6 +439,7 @@ pub(crate) fn compose_claude_process_environment(
             .iter()
             .copied()
             .chain(CLAUDE_SIGN_IN_AND_ROUTING_VARIABLES)
+            .chain(["CLAUDE_CODE_PLUGIN_CACHE_DIR"])
             .collect()
     } else {
         request.deny_env_vars.to_vec()
@@ -448,6 +452,10 @@ pub(crate) fn compose_claude_process_environment(
         ),
         ("CLAUDE_CODE_TMPDIR".to_owned(), scratch_folder),
     ];
+    let mut mandated_pairs = additional_mandated_pairs.to_vec();
+    if signs_in_as_account {
+        mandated_pairs.push(("CLAUDE_CODE_SYNC_PLUGIN_INSTALL".to_owned(), "1".to_owned()));
+    }
     build_provider_process_environment(
         &ProviderEnvironmentRequest {
             session: request.session,
@@ -455,7 +463,7 @@ pub(crate) fn compose_claude_process_environment(
             deny_env_vars: &deny_env_vars,
             credential_homes: &credential_homes,
         },
-        additional_mandated_pairs,
+        &mandated_pairs,
         CLAUDE_TELEMETRY_WITHHELD,
     )
 }

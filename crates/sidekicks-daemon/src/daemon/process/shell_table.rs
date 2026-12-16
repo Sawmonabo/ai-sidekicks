@@ -164,8 +164,8 @@ impl From<ShellSessionReadError> for HandlerError {
     }
 }
 
-// The daemon's `shell` mode of `daemon_program`, naming the daemon's own process.
-fn shell_mode(daemon_program: PathBuf) -> Result<CommandLine, ShellTableStartError> {
+/// Names the daemon's shell mode. Fails if the executable path is not text.
+pub(super) fn shell_mode(daemon_program: PathBuf) -> Result<CommandLine, ShellTableStartError> {
     let program = daemon_program
         .into_os_string()
         .into_string()

@@ -2,7 +2,7 @@ import { useId, useState } from "react";
 
 import type { WorkflowStepQuestion } from "@ai-sidekicks/contracts/workflow/run/step/record";
 
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
 import type { HeldStepAnswer } from "../step/held-answer.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -83,7 +83,9 @@ export function ReplyAnswer(props: {
       <ActionButton type="submit" tone="primary" disabled={isSending || text.trim() === ""}>
         Answer
       </ActionButton>
-      {answer.state.kind === "refused" ? <InlineRefusal {...answer.state.refusal} /> : null}
+      {answer.state.kind === "refused" ? (
+        <WorkflowRefusal action="send reply" refusal={answer.state.refusal} />
+      ) : null}
     </form>
   );
 }

@@ -70,7 +70,8 @@ async fn a_declaration_reads_names_only_and_no_value_reaches_debug() {
         .to_string(),
     )
     .expect("the MCP file is written");
-    let broken = plugin_home.path().join("plugins/cache/market/broken/local");
+    // A newer cache folder must never override the version the provider selected.
+    let broken = plugin_home.path().join("plugins/cache/market/tools/2.0.0");
     std::fs::create_dir_all(broken.join(".codex-plugin")).expect("the plugin folder is made");
     std::fs::write(broken.join(".codex-plugin/plugin.json"), "{not json")
         .expect("the manifest is written");
@@ -137,7 +138,7 @@ async fn a_declaration_reads_names_only_and_no_value_reaches_debug() {
     assert_eq!(
         reading.declarations.len(),
         3,
-        "the malformed entry and file declare nothing"
+        "only the selected plugin version contributes servers"
     );
     let printed = format!("{reading:?}");
     for secret in [
@@ -225,12 +226,28 @@ async fn read_scripted(
             );
             script.answer(&request, reply);
         }
+        let summary = json!({
+            "id":"tools@market","name":"tools","localVersion":"1.0.0","installed":true,"enabled":true,
+            "source":{"type":"local","path":plugin_home},
+        });
+        let request = script.next_sent().await;
+        script.answer(
+            &request,
+            &json!({"marketplaces":[{"name":"market","path":plugin_home,"plugins":[summary]}]}),
+        );
+        let request = script.next_sent().await;
+        script.answer(
+            &request,
+            &json!({"data":[{"name":"search","pluginId":"tools@market"}]}),
+        );
+        let request = script.next_sent().await;
+        script.answer(&request,&json!({"plugin":{"summary":summary,"skills":[],"hooks":[],"apps":[],"mcpServers":["search","outside"]}}));
     };
     let (reading, ()) = tokio::join!(
         read_codex_mcp_config(&connection, Path::new(HOME), plugin_home, roots),
         answering
     );
-    reading.expect("the scripted reads answer")
+    reading.expect("the scripted reads answer").0
 }
 
 fn attached_root() -> CodexMcpRoot {

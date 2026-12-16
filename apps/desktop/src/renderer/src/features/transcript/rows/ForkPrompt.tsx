@@ -1,0 +1,149 @@
+import { useEffect, useState } from "react";
+import type {
+  SessionForkPreviewRequest,
+  SessionForkPreviewResponse,
+} from "@ai-sidekicks/contracts/session/directory";
+import { RestoreCounts } from "#renderer/components/RestorePrompt/RestorePrompt.js";
+import { quantity, SKIP_REASON } from "#renderer/components/RestorePrompt/preview.js";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { refusalCause } from "#renderer/lib/code-words.js";
+import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+
+/** Fork from this message, naming the actual worktree and file changes before creating it. */
+export function ForkPrompt({
+  sessionId,
+  anchorCursor,
+  onCancel,
+}: SessionForkPreviewRequest & { readonly onCancel: () => void }): React.JSX.Element {
+  const bridge = usePlatformBridge();
+  const destinations = useSessionDestinations();
+  const [preview, setPreview] = useState<SessionForkPreviewResponse>();
+  const [failure, setFailure] = useState<string>();
+  const [forkId, setForkId] = useState<string>();
+  const [clientIdempotencyKey] = useState(() => crypto.randomUUID());
+  const [busy, setBusy] = useState(false);
+  useEffect(() => {
+    const controller = new AbortController();
+    void callDaemon(
+      bridge,
+      "session.fork.preview",
+      { sessionId, anchorCursor },
+      {
+        signal: controller.signal,
+      },
+    ).then((reply) => {
+      if (controller.signal.aborted) {
+        return;
+      }
+      if (reply.status === "refused") {
+        const { code, reason, detail } = reply.refusal;
+        setFailure(`Couldn't preview fork · ${refusalCause(code, reason, detail)}`);
+      } else {
+        setPreview(reply.value);
+      }
+    });
+    return () => controller.abort();
+  }, [bridge, sessionId, anchorCursor]);
+
+  async function fork(): Promise<void> {
+    if (busy) {
+      return;
+    }
+    if (forkId !== undefined) {
+      destinations.openSession(forkId);
+      onCancel();
+      return;
+    }
+    setBusy(true);
+    setFailure(undefined);
+    const reply = await callDaemon(bridge, "session.fork", {
+      sessionId,
+      anchorCursor,
+      clientIdempotencyKey,
+    });
+    setBusy(false);
+    if (reply.status === "refused") {
+      const { code, reason, detail } = reply.refusal;
+      setFailure(`Fork failed · ${refusalCause(code, reason, detail)}`);
+      return;
+    }
+    const result = reply.value;
+    if (result.shape === "project") {
+      const skipped =
+        result.files?.skipped.map(({ path, reason }) => `${path} · ${SKIP_REASON[reason]}`) ?? [];
+      if (result.failure !== undefined || skipped.length > 0) {
+        setForkId(result.sessionId);
+        setFailure(
+          ["Fork created", result.failure?.reason, ...skipped].filter(Boolean).join(" · "),
+        );
+        return;
+      }
+    }
+    destinations.openSession(result.sessionId);
+    onCancel();
+  }
+
+  return (
+    <div
+      className="meridian-restore"
+      aria-busy={busy}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !busy) {
+          event.stopPropagation();
+          onCancel();
+        }
+      }}
+    >
+      {preview === undefined || forkId !== undefined ? null : (
+        <>
+          <AnnouncedLine
+            element="div"
+            words={`Fork ${quantity(preview.turnCount, "turn")}?`}
+            politeness="polite"
+          />
+          {preview.workingFolder === undefined ? null : (
+            <div>
+              {["New worktree", preview.worktreeName, preview.workingFolder, preview.baseCommit]
+                .filter(Boolean)
+                .join(" · ")}
+            </div>
+          )}
+          <div>Level and tools carry over</div>
+          {preview.files === undefined ? null : <RestoreCounts preview={preview.files} />}
+        </>
+      )}
+      {failure === undefined ? null : (
+        <AnnouncedLine
+          element="div"
+          className="meridian-restore__failure"
+          words={failure}
+          politeness="assertive"
+        />
+      )}
+      <div className="meridian-restore__actions">
+        <button
+          type="button"
+          disabled={busy}
+          className="meridian-disclosure-trigger"
+          onClick={onCancel}
+        >
+          {forkId === undefined ? "Cancel" : "Close"}
+        </button>
+        {preview === undefined ? null : (
+          <button
+            type="button"
+            disabled={busy}
+            className="meridian-action-button meridian-action-button--compact meridian-action-button--raised"
+            onClick={() => {
+              void fork();
+            }}
+          >
+            {forkId === undefined ? "Fork" : "Open fork"}
+          </button>
+        )}
+      </div>
+    </div>
+  );
+}

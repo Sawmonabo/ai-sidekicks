@@ -152,6 +152,7 @@ pub(in crate::tools) fn fixture() -> Fixture {
                 conversation: path.conversation,
                 provider,
                 dispatcher: Arc::clone(binding.dispatcher()),
+                bridge: sidekicks_provider::driver::native_helpers::BridgeListing::default(),
                 hook_tools: None,
             };
             let guard = entries.insert(spawn, vec![(DAEMON_TOOL_SERVER_NAME, token)]);

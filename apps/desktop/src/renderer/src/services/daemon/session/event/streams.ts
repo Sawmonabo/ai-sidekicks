@@ -12,8 +12,10 @@
 
 import { readFrozenRecord } from "#renderer/lib/frozen-record.js";
 import {
+  AGENT_DEFINITION_STREAM,
   AGENT_LIST_STREAM,
   ATTENTION_STREAM,
+  CLOUD_TASK_STREAM,
   MCP_NOTICE_STREAM,
   PRESENCE_EVENT_STREAM,
   PROJECT_CLONE_STREAM,
@@ -23,11 +25,18 @@ import {
   RUN_QUEUE_EVENT_STREAM,
   RUN_STATE_EVENT_STREAM,
   RUNNING_COMMAND_STREAM,
+  TURN_TASK_STREAM,
+  TURN_USAGE_STREAM,
   SESSION_CONTEXT_STREAM,
   SESSION_DRAFT_STREAM,
   SESSION_EVENT_STREAM,
+  SESSION_IMPORT_STREAM,
   SESSION_MCP_SERVER_STREAM,
+  SESSION_PROVIDER_COMMAND_STREAM,
   SESSION_LIST_STREAM,
+  VOICE_STATE_STREAM,
+  VOICE_CALL_STREAM,
+  VOICE_DICTATION_STREAM,
   SKILL_LIST_STREAM,
   TERMINAL_LIST_STREAM,
   TERMINAL_OUTPUT_STREAM,
@@ -123,11 +132,13 @@ export type SessionEventStream =
   | SessionAgentsStream
   | SessionDraftStream
   | ComposerOfferStream
-  | SessionContextStream;
+  | SessionContextStream
+  | { readonly scope: "cloud-tasks" };
 
 /** A stream that delivers the machine's notices. */
 export type MachineNoticeStreamName =
   | typeof MCP_NOTICE_STREAM
+  | typeof SESSION_IMPORT_STREAM
   | typeof PROVIDER_ACCOUNT_NOTICE_STREAM
   | typeof PROVIDER_NOTICE_STREAM
   | typeof WORKFLOW_NOTICE_STREAM
@@ -160,6 +171,9 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
       scope: "machine-presence",
     } satisfies SessionEventStream),
     [MCP_NOTICE_STREAM]: Object.freeze({
+      scope: "machine-notices",
+    } satisfies SessionEventStream),
+    [SESSION_IMPORT_STREAM]: Object.freeze({
       scope: "machine-notices",
     } satisfies SessionEventStream),
     [PROVIDER_ACCOUNT_NOTICE_STREAM]: Object.freeze({
@@ -195,14 +209,30 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
     [SESSION_DRAFT_STREAM]: Object.freeze({
       scope: "session-draft",
     } satisfies SessionEventStream),
+    [AGENT_DEFINITION_STREAM]: Object.freeze({
+      scope: "composer-offers",
+    } satisfies SessionEventStream),
+    [VOICE_STATE_STREAM]: Object.freeze({ scope: "composer-offers" } satisfies SessionEventStream),
+    [VOICE_CALL_STREAM]: Object.freeze({ scope: "composer-offers" } satisfies SessionEventStream),
+    [VOICE_DICTATION_STREAM]: Object.freeze({
+      scope: "composer-offers",
+    } satisfies SessionEventStream),
     [SKILL_LIST_STREAM]: Object.freeze({
       scope: "composer-offers",
     } satisfies SessionEventStream),
+    [TURN_TASK_STREAM]: Object.freeze({ scope: "composer-offers" } satisfies SessionEventStream),
+    [TURN_USAGE_STREAM]: Object.freeze({ scope: "composer-offers" } satisfies SessionEventStream),
     [RUNNING_COMMAND_STREAM]: Object.freeze({
+      scope: "composer-offers",
+    } satisfies SessionEventStream),
+    [SESSION_PROVIDER_COMMAND_STREAM]: Object.freeze({
       scope: "composer-offers",
     } satisfies SessionEventStream),
     [SESSION_MCP_SERVER_STREAM]: Object.freeze({
       scope: "composer-offers",
+    } satisfies SessionEventStream),
+    [CLOUD_TASK_STREAM]: Object.freeze({
+      scope: "cloud-tasks",
     } satisfies SessionEventStream),
     [SESSION_CONTEXT_STREAM]: Object.freeze({
       scope: "session-context",

@@ -83,6 +83,12 @@ impl AgentToolServerRoute {
         if self.moved_from.is_some() {
             lock(&self.opened_sessions).insert(spawn.session_id);
         }
+        // A provider that shortens large schemas must leave the agent descriptions intact.
+        let listing_bytes = spawn.bridge.agents.as_ref().map_or(0, |listing| {
+            serde_json::to_string(&**listing)
+                .expect("agent descriptions are text")
+                .len()
+        });
         let mut entries = Vec::with_capacity(server_names.len());
         let mut servers = Vec::with_capacity(server_names.len());
         for server_name in server_names {
@@ -99,7 +105,7 @@ impl AgentToolServerRoute {
                     AUTHORIZATION_HEADER.to_owned(),
                     (*token.header_value()).clone(),
                 )],
-                tool_input_schema_max_bytes: self.schema_bound_bytes,
+                tool_input_schema_max_bytes: self.schema_bound_bytes + listing_bytes,
             });
             servers.push((*server_name, token));
         }
@@ -164,6 +170,7 @@ mod tests {
             conversation: ToolServerConversation::mint(),
             provider: second_provider(),
             dispatcher: dispatcher(),
+            bridge: sidekicks_provider::driver::native_helpers::BridgeListing::default(),
             hook_tools: None,
         }
     }

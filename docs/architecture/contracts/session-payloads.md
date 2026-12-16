@@ -80,25 +80,18 @@ interface SessionCreateResponse {
   resolvedConfiguration?: AgentResolvedConfiguration;
 }
 
-// session.created payload (Spec-005 §Session Lifecycle). A session has exactly one main agent and
-// that agent is born with the session rather than joined to it later, so this event is the creating
-// record of that agent's row in the agents projection (`AgentListEntry`, `agent.subscribe` in
-// orchestration-payloads.md §Plan-013) and no attach event exists.
-// It is also the one record of the session's shape at birth, of the session it was forked from, and
-// of the definition a scratch session tries, so the session's row is rebuilt from events alone.
+// session.created (Spec-005 §Session Lifecycle) creates the session and its only main agent,
+// including its AgentListEntry for agent.subscribe. Replay reads shape, fork and scratch here.
 interface SessionCreatedPayload {
   sessionId: SessionId;
   shape: SessionShape;
   mainAgent: AgentListEntry; // the agent as `agent.subscribe` describes it, one shape for one live agent
-  // Present exactly on a forked session: the session it was forked from and the message it was forked
-  // at. Parentage is recorded here and nowhere else (`session.fork` below).
+  // Only a fork records a parent session and the cursor of the message it forked at.
   parent?: { sessionId: SessionId; anchorCursor: EventCursor };
   // Present exactly on a Try-it scratch session (`scratch` on SessionCreateRequest).
   scratchForDefinitionId?: AgentDefinitionId;
   actor?: DeviceId; // the device of the connection that created it
-  // Where the session runs for its whole life, written here once and never changed: present on a
-  // Windows computer, absent on macOS and Linux. `Place` is
-  // `@ai-sidekicks/contracts/place`'s `"windows" | { distro: string }`.
+  // Fixed for life on Windows ("windows" or { distro: string }), absent on macOS and Linux.
   place?: Place;
 }
 
@@ -108,13 +101,10 @@ interface SessionReadRequest {
 }
 interface SessionReadResponse {
   session: SessionRecord;
-  // `earliest` is required: the position just before the oldest surviving row. A reader opens its
-  // window at `latest` with a `transcript.read` window and follows the stream after that window's
-  // newest row (Plan-004 T4.1, Plan-010 T2.4); where a device last read is its own, kept on the
-  // device, never in the contract.
+  // earliest precedes the oldest surviving row. Open transcript.read at latest, follow from
+  // the newest row of that window and keep the device's last-read cursor on that device.
   transcriptCursors: { earliest: EventCursor; latest: EventCursor };
-  // Every run of the session not yet ended, with its state now, so a window opened below a run's
-  // earlier events still knows whether the run is working or waiting.
+  // All active and waiting runs, including those started before the current window.
   liveRuns: Array<{
     runId: RunId;
     parentRunId?: RunId;
@@ -125,18 +115,13 @@ interface SessionReadResponse {
     admittedProviderAccountId: ProviderAccountId; // the account its `agent.run.queued` admitted it under
     touchedAt: string; // ISO 8601: when the run's newest `runLifecycle` event occurred
   }>;
-  // The newest event of each kind a reader keeps a standing fact from, whole, at the cursor the
-  // stream delivers it at, in sequence order, so a window opened below them still reads those
-  // facts: for each run not yet ended, its newest `usage.contextWindow.updated` that measures the
-  // window (both counts, a window above zero) and its newest `session.context.compacted`; the
-  // session's newest `session.context.compacted` no run held, such as one asked at rest; for each
-  // shell, its newest `terminal.control.changed`, and the newest naming no shell; every event that
-  // brought an agent into the session, `session.created` and each `agent.run.queued` carrying
-  // `resolvedAgent`; for each agent, its newest `agent.providerBinding.changed`; and each
-  // `session.notice.posted` that still stands: the newest build move until the next message is
-  // sent, and each distinct provider warning. A crash loop, a restart and an ignored settings file
-  // are rows of the conversation, read from the log like any row. A reader holds them apart from
-  // its window, advancing each by every newer event of its kind and subject it admits.
+  // Keep these events outside the window, in stream order, advancing by subject and kind.
+  // For live runs keep the latest measured usage.contextWindow.updated (both counts, positive
+  // window) and session.context.compacted. Also keep the newest compaction outside a run,
+  // terminal.control.changed per shell and without one, session.created, agent.run.queued with
+  // resolvedAgent and each agent's newest agent.providerBinding.changed. Standing notices are
+  // the latest build change until the next send and distinct provider warnings. Other notices
+  // such as session.notice.posted {kind: "capturesLeftBehind", sessionId, path} are log rows.
   standingEvents: Array<{ cursor: EventCursor; event: EventEnvelope }>;
 }
 
@@ -145,53 +130,29 @@ interface SessionEventSubscribeRequest {
   sessionId: SessionId;
   afterCursor?: EventCursor; // catch up from just after this position, then follow
 }
-// The reply is the subscription's acknowledgment and nothing else; the events then arrive as
-// `$/subscription/notify` frames keyed by `subscriptionId`. The daemon ends a stream with one
-// `$/subscription/end` frame (`completed`, or `refused` with its error); a client ends one with
-// `$/subscription/cancel`.
+// After acknowledgment $/subscription/notify carries events by id. Clients can cancel with
+// $/subscription/cancel. The daemon sends $/subscription/end with completed or refused and error.
 type SubscriptionId = string & { readonly __brand: "SubscriptionId" }; // allocated by the daemon per subscription
 interface SubscribeAcknowledgmentResponse {
   subscriptionId: SubscriptionId;
 }
-// Each notify's value, framed by the rule of Spec-006 §Required Behavior: the first event of a quiet
-// stream goes at once and what follows is coalesced into frames. A frame carries changes, never the
-// whole transcript, oldest first, and every change carries its cursor. The daemon never waits for a
-// subscriber and drops nothing for it: the subscription holds only the subscriber's cursor and reads
-// its next frame from the daemon's record when the subscriber can take it, so a subscriber that falls
-// behind receives every change late, in order, and never a hole. A subscriber further behind the
-// log's head than that rule's threshold when its next frame is read is sent one frame with no
-// changes, `kind: "behind"`, carrying the head cursor; it then takes a snapshot read
-// (`session.read`, then the `transcript.read` window at its latest cursor) instead of every change, and
-// the stream carries on from the head. A catch-up never moves the reader.
-// For a subscriber that asked for them, a frame also carries the code colors of each code line that
-// finished since the previous frame, as 32-bit runs. Colors never hold a text frame back: they ride the
-// next frame after the colorer answers. They are derived from the text and never stored, so a replay
-// from a cursor computes them again. `highlight.read` stays the read for files, diffs and history.
+// Send the first change immediately on a quiet stream, then coalesce in cursor order. Keep only
+// the subscriber's cursor and read from the log as it can receive frames, without blocking the
+// writer. Past the lag threshold (Spec-006 §Required Behavior) send a behind frame, take a
+// session.read and transcript.read snapshot at latest and follow from head without scrolling.
+// On request, 32-bit color runs for completed code lines ride the next frame once ready. They
+// never delay text and replay computes them again. Files, diffs and history use highlight.read.
 type SessionStreamFrame =
   | {
       kind: "changes";
-      // One to `STREAM_FRAME_MAX_CHANGES`. EventEnvelope: session-event-payloads.md §Plan-004 —
-      // Session Event Taxonomy. `runStamp` is present exactly on an event of a run: the daemon's
-      // turn position, execution epoch and superseded marker for it, the same stamp a
-      // `transcript.read` row of that event carries, because the daemon stamps a live change and a
-      // window row from one fold. A client marks the rows it already holds when an
-      // `agent.run.rolledBack` boundary arrives: a held row of that run at the rollback's epoch or
-      // an earlier one is superseded above the lowest cut of every rollback of the run at its epoch
-      // or later, the rule the daemon's fold applies (on clients `addSupersedingCut` in
-      // `crates/sidekicks-contracts/js/src/transcript/turn-attribution.ts`, hand-written TypeScript held to
-      // the daemon's Rust fold by one shared case table).
-      // `piece` is present on a piece of a reply or of reasoning: the row it joins (the id of the
-      // row's first event), where its text starts in the row's body as a UTF-8 byte offset, its
-      // text (its size alone past the inline cap) and the block starts it froze, or why its row's
-      // cut failed, so a client places a piece a read already gave it by its offset and never draws
-      // it twice. A tool completion carries no `piece`: it goes out once, whole, and the parts its
-      // patched files are stored in are never changes; `transcript.patch.list` reads the patches.
-      // `childRunSummary` is present on an event of a child run: the child's summary as of this
-      // event.
-      // `endedRows` names the rows the event ended (at its run's turn end or its rollback, the
-      // events after which no later piece joins them), each with the block starts it had not yet
-      // sent or why their cut failed. A frame is cut by bytes under the page budget as a page is,
-      // and the stream reads the next one at once.
+      // One to STREAM_FRAME_MAX_CHANGES under the page byte limit. Read the next frame at once.
+      // The transcript.read fold stamps run events with turn, epoch and supersession. At each
+      // agent.run.rolledBack, addSupersedingCut supersedes held rows above the lowest applicable
+      // cut at their epoch or later. Child runs include their summary as of this event.
+      // A reply or reasoning piece names its first event and UTF-8 byte offset to avoid repeats.
+      // It carries text (size only above the inline cap) and frozen block starts or cut failure.
+      // At turn end or rollback, endedRows finishes those blocks. Tool completions arrive whole
+      // once, with patches read separately through transcript.patch.list.
       changes: Array<{
         cursor: EventCursor;
         event: EventEnvelope;

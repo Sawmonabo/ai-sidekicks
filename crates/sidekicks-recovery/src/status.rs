@@ -185,6 +185,15 @@ impl RecoveryStatusTracker {
             .insert(run.run_id, run);
     }
 
+    /// Counts resumed runs still waiting for the person's recovery choice.
+    pub(crate) fn halted_count(&self, session_id: &SessionId, resumed: &BTreeSet<RunId>) -> u64 {
+        self.lock().halted_runs.get(session_id).map_or(0, |runs| {
+            runs.values()
+                .filter(|run| run.failure_category.is_none() && resumed.contains(&run.run_id))
+                .count() as u64
+        })
+    }
+
     /// Marks a run of the session as no longer needing the person; the session leaves the status
     /// read with its last such run, unless its history is damaged.
     pub fn mark_run_settled(&self, session_id: &SessionId, run_id: &RunId) {

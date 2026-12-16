@@ -5,7 +5,8 @@
 // unknown when a painted row's index outlives a pruned row count, so a reader is never told
 // "entry 4 001 of 3 950".
 
-import { memo, useCallback } from "react";
+import { memo, useCallback, useContext } from "react";
+import { DimmedRowsContext } from "../dimmed-rows.js";
 
 import { WindowedListRow } from "#renderer/components/WindowedListRow/WindowedListRow.js";
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
@@ -44,6 +45,7 @@ export const VirtualRow: React.MemoExoticComponent<(props: VirtualRowProps) => R
   memo((props: VirtualRowProps): React.JSX.Element => {
     // The virtualizer measures the row and the viewport's selection tracker keeps a reader's
     // highlight inside it; `WindowedListRow` takes one ref, so both are composed here.
+    const dimmed = useContext(DimmedRowsContext)?.has(props.row.key);
     const attachPreservedSelection = usePreservedRowSelection(props.row.key);
     const attachRow = props.attachRow;
     const attachRowElement = useCallback(
@@ -58,7 +60,11 @@ export const VirtualRow: React.MemoExoticComponent<(props: VirtualRowProps) => R
       <WindowedListRow
         as="div"
         role={TRANSCRIPT_ROW_ROLE}
-        className="meridian-transcript-viewport__row"
+        className={
+          dimmed
+            ? "meridian-transcript-viewport__row meridian-transcript-viewport__row--dimmed"
+            : "meridian-transcript-viewport__row"
+        }
         rowIndex={props.rowIndex}
         totalRowCount={props.totalRowCount}
         rowRef={attachRowElement}

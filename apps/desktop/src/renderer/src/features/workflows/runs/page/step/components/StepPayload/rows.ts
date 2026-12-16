@@ -46,7 +46,11 @@ export type PayloadTableRow =
       readonly row: MarkdownDocumentRow;
       readonly context: MarkdownRenderContext;
     }
-  | { readonly kind: "file"; readonly line: readonly FigureSentencePart[] };
+  | {
+      readonly kind: "file";
+      readonly file: WorkflowBinaryRef;
+      readonly line: readonly FigureSentencePart[];
+    };
 
 /**
  * The Table view's rows, drawn only as far as every string before them is read: a string's rows
@@ -89,7 +93,7 @@ export class PayloadTableRows {
       });
       // Parsed from JSON and checked, the map holds no absent member its type admits.
       for (const file of Object.values(item.binary ?? {}) as readonly WorkflowBinaryRef[]) {
-        this.#wait({ kind: "ready", row: { kind: "file", line: fileLine(file) } });
+        this.#wait({ kind: "ready", row: { kind: "file", file, line: fileLine(file) } });
       }
     });
     this.#drawWhatIsReady();
@@ -285,7 +289,7 @@ function sourceWords(source: WorkflowPairedItem): readonly FigureSentencePart[] 
     : [...item, " of input ", { wire: formatCount(source.input) }];
 }
 
-/** The file a binary field names, in place of its reference: `name · type · size`. */
+/** A file saved as an artifact, with its name, media type and byte size. */
 function fileLine(file: WorkflowBinaryRef): readonly FigureSentencePart[] {
   return [
     { wire: file.fileName },

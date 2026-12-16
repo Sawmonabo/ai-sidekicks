@@ -7,57 +7,54 @@ description = "Workflows: their definitions and versions, runs, secrets, the age
 license.workspace = true
 publish.workspace = true
 
-[package.metadata.cargo-shear]
-ignored = [
-  # A workflow schedule's next run in its time zone.
-  "croner",
-  # The workflow step that parses CSV.
-  "csv",
-  # Laying out a workflow an agent wrote with no layout of its own.
-  "dugong",
-  # The JavaScript engine of a workflow's quick code step and its file-watch trigger's path
-  # patterns.
-  "rquickjs",
-  # Fetching and unpacking the tools a workflow code step runs on.
-  "flate2",
-  "tar",
-  "zip",
-]
-
 [lib]
 doctest = false
 
 [dependencies]
 aho-corasick.workspace = true
+axum = { workspace = true, features = ["http1", "tokio"] }
+base16ct.workspace = true
 base64.workspace = true
 blake3.workspace = true
+croner.workspace = true
+csv.workspace = true
 fixedbitset.workspace = true
 flate2.workspace = true
 form_urlencoded.workspace = true
 futures.workspace = true
 garde.workspace = true
+getrandom.workspace = true
 jiff.workspace = true
 jsonata-core.workspace = true
 jsonschema.workspace = true
+notify.workspace = true
 percent-encoding.workspace = true
 petgraph.workspace = true
 reqwest.workspace = true
+rquickjs.workspace = true
 rusqlite.workspace = true
+satteri-pulldown-cmark.workspace = true
 schemars.workspace = true
 secrecy = { workspace = true, features = ["serde"] }
 serde.workspace = true
 serde_json.workspace = true
-sidekicks-contracts.workspace = true
+sidekicks-contracts = { workspace = true, features = ["workflow-layout"] }
 sidekicks-ipc.workspace = true
 sidekicks-platforms.workspace = true
 sidekicks-policy.workspace = true
 sidekicks-std.workspace = true
 sidekicks-store.workspace = true
 sidekicks-workspace.workspace = true
+subtle.workspace = true
+tar.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["io-util"] }
+toml.workspace = true
 tracing.workspace = true
+walkdir.workspace = true
+zip.workspace = true
 
 [dev-dependencies]
 proptest.workspace = true
@@ -73,15 +70,6 @@ sidekicks-workspace = { workspace = true, features = ["test-support"] }
 # The paused clock the tick's tests drive.
 tokio = { workspace = true, features = ["test-util"] }
 uuid.workspace = true
-
-# Resolve the planned scheduling, layout and workflow step dependencies until used.
-[target."cfg(false)".dependencies]
-croner.workspace = true
-csv.workspace = true
-dugong.workspace = true
-rquickjs.workspace = true
-tar.workspace = true
-zip.workspace = true
 
 [features]
 # Helpers other crates' tests use: the workflow rows other tables build on.

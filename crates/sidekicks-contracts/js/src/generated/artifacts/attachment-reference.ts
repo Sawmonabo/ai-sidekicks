@@ -50,6 +50,7 @@ export interface UnresolvedAttachmentMarker {
 }
 
 export {
+  validateAttachmentReferenceList,
   validateMessageAttachmentSummary,
   validateUnresolvedAttachmentCause,
   validateUnresolvedAttachmentMarker,

@@ -1,8 +1,6 @@
 //! Checks whether a parked run can resume on a different workflow version before writing
 //! anything. Builds the target graph and identifies which completed steps the run can keep.
 
-#![cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
-
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 

@@ -18,7 +18,7 @@ use crate::approval::events::{
     ApprovalRuleRevokedPayload,
 };
 use crate::artifacts::publication::ArtifactPublicationPayload;
-use crate::cloud::CloudTaskUpdatedPayload;
+use crate::cloud::{CloudTaskCheckpointedPayload, CloudTaskUpdatedPayload};
 use crate::command::AgentCommandEndedPayload;
 use crate::daemon::backup::{
     DaemonBackupCompletedPayload, DaemonBackupFailedPayload, DaemonBackupRestoredPayload,
@@ -51,7 +51,8 @@ use crate::question::{
 use crate::relay::RelayPinRefusedPayload;
 use crate::repo::mount::{RepoMountHealthChangedPayload, WorkspaceLifecyclePayload};
 use crate::run::control::{
-    AgentRunRecoveryResolvedPayload, AgentRunRecoveryStepsAddedPayload, AgentRunRolledBackEvent,
+    AgentRunRecoveryRequestedPayload, AgentRunRecoveryResolvedPayload,
+    AgentRunRecoveryStepsAddedPayload, AgentRunRecoveryStepsUnseenPayload, AgentRunRolledBackEvent,
 };
 use crate::run::events::{
     AgentChildrenStoppedPayload, AgentInterventionAcceptedPayload, AgentInterventionAppliedPayload,
@@ -123,9 +124,8 @@ use crate::worktree::events::{
 use crate::worktree::lifecycle::WorktreeLifecyclePayload;
 
 use self::run::{
-    EventRun, agent_output_run, approval_canceled_run, approval_requested_run,
-    approval_resolved_run, event_run, event_workflow_run, git_settled_run, phase_suspended_run,
-    question_asked_run, run_queued_run, session_notice_run,
+    EventRun, agent_output_run, event_run, event_workflow_run, git_settled_run,
+    phase_suspended_run, question_asked_run, run_queued_run, session_notice_run,
 };
 
 pub mod run;
@@ -335,14 +335,14 @@ session_events! {
         = "session.providerStatus.reported" => optional,
     /// Emitted when an approval request is refused, and by whom.
     ApprovalRejected(ApprovalResolvedPayload) = "approval.rejected"
-        => read(approval_resolved_run),
+        => held,
     /// Emitted when an ask ends unanswered and can no longer be answered.
     ApprovalCanceled(ApprovalCanceledPayload) = "approval.canceled"
-        => read(approval_canceled_run),
+        => held,
     /// Emitted when an approval rule is remembered; the payload is the whole rule.
-    ApprovalRuleRemembered(ApprovalRuleRememberedPayload) = "approval.rule.remembered" => required,
+    ApprovalRuleRemembered(ApprovalRuleRememberedPayload) = "approval.rule.remembered" => held,
     /// Emitted when a remembered approval rule is revoked.
-    ApprovalRuleRevoked(ApprovalRuleRevokedPayload) = "approval.rule.revoked" => optional,
+    ApprovalRuleRevoked(ApprovalRuleRevokedPayload) = "approval.rule.revoked" => held_if_present,
     /// Emitted when a provider's own reviewer flags an item with a warning or a required review.
     ApprovalReviewerFlagged(ApprovalReviewerFlaggedPayload) = "approval.reviewer.flagged"
         => required,
@@ -387,6 +387,8 @@ session_events! {
     AgentQueueItemHandedBack(AgentQueueItemHandedBackPayload) = "agent.queueItem.handedBack",
     /// Emitted when an MCP server sign-in ends, in success or failure.
     McpServerSignInCompleted(McpServerSignInCompletedPayload) = "mcp.server.signIn.completed",
+    /// Emitted when a file checkpoint is taken for a cloud task.
+    CloudTaskCheckpointed(CloudTaskCheckpointedPayload) = "cloud.task.checkpointed",
     /// Emitted when a cloud task is sent, changes state or is brought back.
     CloudTaskUpdated(CloudTaskUpdatedPayload) = "cloud.task.updated",
     /// Emitted when an undo finishes, with what applied and what did not.
@@ -470,10 +472,10 @@ session_events! {
         "agent.providerBinding.changeFailed",
     /// Emitted when an approval is requested, including a provider's permission ask.
     ApprovalRequested(ApprovalRequestedPayload) = "approval.requested"
-        => read(approval_requested_run),
+        => held,
     /// Emitted when an approval request is granted, and by whom.
     ApprovalApproved(ApprovalResolvedPayload) = "approval.approved"
-        => read(approval_resolved_run),
+        => held,
     /// Emitted when the provider's own reviewer blocks an action.
     ApprovalReviewerDenied(ApprovalReviewerDeniedPayload) = "approval.reviewer.denied"
         => required,
@@ -491,6 +493,12 @@ session_events! {
     /// Emitted when a run passes its token limit and ends.
     AgentRunTokenLimitReached(AgentRunTokenLimitReachedPayload) = "agent.run.tokenLimit.reached"
         => required,
+    /// The resumed conversation needs a decision before the run can proceed.
+    AgentRunRecoveryRequested(AgentRunRecoveryRequestedPayload) = "agent.run.recovery.requested"
+        => required,
+    /// The provider lacks a range of the session's history.
+    AgentRunRecoveryStepsUnseen(AgentRunRecoveryStepsUnseenPayload) =
+        "agent.run.recoverySteps.unseen" => required,
     /// Emitted when the person's choice settles a run's recovery question.
     AgentRunRecoveryResolved(AgentRunRecoveryResolvedPayload) = "agent.run.recovery.resolved"
         => required,

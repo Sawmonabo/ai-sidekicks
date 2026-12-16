@@ -70,6 +70,7 @@ impl Fixture {
     /// A checkpoint of the fixture's run before the prompt at `message_sequence`.
     pub(crate) fn checkpoint(&self, message_sequence: u64) -> Checkpoint {
         Checkpoint {
+            boundary: crate::checkpoints::store::CheckpointBoundary::BeforeMessage,
             checkpoint_id: SnapshotId::new(mint_uuid_v7().to_string()).expect("a snapshot id"),
             session_id: self.session_id,
             message_sequence: sequence(message_sequence),
@@ -102,7 +103,7 @@ impl Fixture {
     ) -> SnapshotId {
         let checkpoint = self.checkpoint(message_sequence);
         let mut statements = first;
-        statements.push(insert_checkpoint_statement(&checkpoint));
+        statements.push(insert_checkpoint_statement(&checkpoint, None));
         statements.extend(
             versions
                 .iter()
@@ -198,7 +199,7 @@ async fn a_path_keeps_one_current_shadow_and_an_open_window_the_one_it_linked() 
     fixture
         .writer
         .write(vec![
-            insert_checkpoint_statement(&checkpoint),
+            insert_checkpoint_statement(&checkpoint, None),
             open_command_window_statement(&CommandWindowOpening {
                 command: "make large.bin".to_owned(),
                 ..uncaptured_window(window_id, &checkpoint.checkpoint_id)
@@ -272,10 +273,11 @@ async fn a_retired_shadow_is_deleted_only_while_nothing_uses_it() {
         "/repo/versioned.bin",
         CheckpointVersionContent::Shadow {
             shadow_id: versioned.shadow_id,
+            line_count: Some(11),
         },
     );
     let mut statements = vec![
-        insert_checkpoint_statement(&checkpoint),
+        insert_checkpoint_statement(&checkpoint, None),
         open_command_window_statement(&uncaptured_window(window_id, &checkpoint.checkpoint_id)),
     ];
     statements.extend(
@@ -406,6 +408,7 @@ fn failed() -> ShadowContent {
 /// A copy whose hash is `digit` repeated, put back with `mode`.
 fn copy(digit: char, mode: CopyMode) -> CheckpointVersionContent {
     CheckpointVersionContent::Copy {
+        line_count: 1,
         hash: Sha256Hex::new(digit.to_string().repeat(64)).expect("a test hash"),
         mode,
     }

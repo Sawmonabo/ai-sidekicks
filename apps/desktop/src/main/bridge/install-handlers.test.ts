@@ -156,6 +156,10 @@ describe("the bridge's channels", () => {
   });
 
   it("negative control: answers the app's own document", async () => {
+    await expect(invokeFrom(INDEX_URL, BRIDGE_CHANNELS.readUpdateState)).resolves.toStrictEqual({
+      status: "unavailable",
+      cannotUpdateItself: { kind: "noUpdater" },
+    });
     await expect(invokeFrom(INDEX_URL, BRIDGE_CHANNELS.readKeyboardMap)).resolves.toStrictEqual({
       map: {},
     });

@@ -76,6 +76,7 @@ impl EngineTick {
             match &levels {
                 Ok(levels) => {
                     let snapshot = RunSnapshot {
+                        loop_passes: Arc::new(live.walk.loop_passes()),
                         outputs: Arc::new(live.outputs.clone()),
                         run_variables: Arc::clone(&live.run_variables),
                         permission_level: levels[&live.scope.workflow_id],

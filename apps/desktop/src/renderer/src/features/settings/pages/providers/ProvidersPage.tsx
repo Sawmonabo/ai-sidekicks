@@ -11,7 +11,10 @@
 
 import "./ProvidersPage.css";
 
-import type { ProviderReadiness } from "@ai-sidekicks/contracts/provider/account/record";
+import type {
+  ProviderReadiness,
+  ProviderAccountId,
+} from "@ai-sidekicks/contracts/provider/account/record";
 import {
   Fragment,
   useEffect,
@@ -20,6 +23,9 @@ import {
   useSyncExternalStore,
   type ReactNode,
 } from "react";
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import { signInRequests } from "#renderer/registries/screens/sign-in.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import type { ListedProviderAccount } from "#renderer/lib/provider-accounts/listing.js";
@@ -44,6 +50,7 @@ import {
 import { AccountCheckNow } from "./components/Account/AccountCheckNow.js";
 import { AccountDefaultControl } from "./components/Account/AccountDefaultControl.js";
 import { useAccountDefaultMove } from "./hooks/useAccountDefaultMove.js";
+import { ProviderImport } from "./import/ProviderImport.js";
 import { ProviderSignInCard } from "./components/ProviderSignInCard.js";
 import {
   ProviderSignInFlowTracker,
@@ -113,6 +120,16 @@ export function ProvidersPage(props: {
     },
     [providerSignInFlowTracker],
   );
+  const owner = useOwnerWindow();
+  const [requested, setRequested] = useState<ProviderAccountId>();
+  useEffect(() => {
+    if (registry.phase !== "read") return;
+    const account = signInRequests.take(owner);
+    if (account === undefined) return;
+    setRequested(account);
+    setSelectedAccountId(account);
+    providerSignInFlowTracker.start(account);
+  }, [owner, providerSignInFlowTracker, registry.phase]);
   const signIn = useSyncExternalStore(
     (onStoreChange: () => void) => providerSignInFlowTracker.subscribe(onStoreChange),
     () => providerSignInFlowTracker.snapshot(),
@@ -131,6 +148,8 @@ export function ProvidersPage(props: {
     requestRegistryRead,
   );
 
+  const signInFailure =
+    requested === undefined ? undefined : signIn.refusalByAccountId.get(requested);
   const providerSections = useProviderSections();
   if (registry.phase === "reading") {
     return (
@@ -179,6 +198,12 @@ export function ProvidersPage(props: {
             />
           ))}
         </ul>
+        {signInFailure &&
+        !registry.readiness.some(
+          (entry) => entry.resolvedAccountId === requested && entry.state !== "authenticated",
+        ) ? (
+          <InlineRefusal code={signInFailure.code} detail={signInFailure.detail} />
+        ) : null}
         <ProviderSignInCard
           flow={signIn.flow}
           onCancel={() => {
@@ -188,6 +213,12 @@ export function ProvidersPage(props: {
             providerSignInFlowTracker.signInAgain();
           }}
         />
+      </section>
+
+      <section className="meridian-settings-page__block">
+        {providerSections.map((section) => (
+          <ProviderImport key={section.provider} provider={section.provider} />
+        ))}
       </section>
 
       <section className="meridian-settings-page__block">

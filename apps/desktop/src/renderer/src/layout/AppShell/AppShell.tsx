@@ -35,7 +35,7 @@ import { useRailChords } from "./hooks/useRailChords.js";
 
 /** What the window hands `AppShell`: its store, screens, palette and chords, and the screen. */
 export interface AppShellProps {
-  readonly context: Pick<ScreenContext, "frameStore" | "draftStore" | "bridge">;
+  readonly context: Pick<ScreenContext, "frameStore" | "bridge">;
   /** The screen registry the window mounts through, for warming a destination on selection. */
   readonly screenRegistry: ScreenRegistry;
   /** The settings page last open, which the rail's Settings opens again. */

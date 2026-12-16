@@ -7,7 +7,7 @@
 // layout and leaves it as it was, and says so in a toast whose `Restore windows` reopens the kept
 // windows and ends the safe start.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 
 import { BlockCopyRendererContext } from "#renderer/components/Markdown/block-copy-offer.js";
 import {
@@ -21,6 +21,7 @@ import { providerSectionsFeedFor } from "#renderer/services/daemon/provider-sect
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { type OpenWindows } from "#renderer/services/window/open-windows.js";
 import { MAXIMUM_LIVE_DRAFT_COUNT } from "#renderer/store/persistence/caps.js";
+import { DefinitionOrderContext, definitionOrder } from "#renderer/store/agents/definitions.js";
 import { DraftStore } from "#renderer/store/drafts.js";
 import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useProviderSectionsState } from "#renderer/store/providers/hooks/useProviderSectionsState.js";
@@ -68,6 +69,11 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
 
   // Opening the database connection returns at once, so first paint waits on no storage.
   const uiStateStore = useUiStateStore();
+  const order = useMemo(() => definitionOrder(uiStateStore), [uiStateStore]);
+  useEffect(() => {
+    void order.hydrate();
+    return () => order.dispose();
+  }, [order]);
   const lastSettingsPage = useLastSettingsPage(uiStateStore);
 
   const [draftStore] = useState(
@@ -149,23 +155,25 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
   useSettingsFileToasts(windows, bridge, appearance);
 
   return (
-    <ProviderSectionsContext.Provider value={providerSections}>
-      <DiagramPicturesContext.Provider value={diagramPictures}>
-        <BlockCopyRendererContext.Provider value={renderBlockCopy}>
-          {windows.map(({ openWindow, store }) => (
-            <AppWindow
-              key={openWindow.windowId}
-              openWindow={openWindow}
-              frameStore={store}
-              bridge={bridge}
-              appStores={appStores}
-              appearance={appearance}
-              appTitle={consoleDocument.title}
-              hasServiceAnswered={hasAppAnswered}
-            />
-          ))}
-        </BlockCopyRendererContext.Provider>
-      </DiagramPicturesContext.Provider>
-    </ProviderSectionsContext.Provider>
+    <DefinitionOrderContext.Provider value={order}>
+      <ProviderSectionsContext.Provider value={providerSections}>
+        <DiagramPicturesContext.Provider value={diagramPictures}>
+          <BlockCopyRendererContext.Provider value={renderBlockCopy}>
+            {windows.map(({ openWindow, store }) => (
+              <AppWindow
+                key={openWindow.windowId}
+                openWindow={openWindow}
+                frameStore={store}
+                bridge={bridge}
+                appStores={appStores}
+                appearance={appearance}
+                appTitle={consoleDocument.title}
+                hasServiceAnswered={hasAppAnswered}
+              />
+            ))}
+          </BlockCopyRendererContext.Provider>
+        </DiagramPicturesContext.Provider>
+      </ProviderSectionsContext.Provider>
+    </DefinitionOrderContext.Provider>
   );
 }

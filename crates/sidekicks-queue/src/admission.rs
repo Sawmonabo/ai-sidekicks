@@ -39,9 +39,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{
-    MessageContent, QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason, read_message_words,
-};
+use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -76,7 +74,7 @@ use tracing::Instrument as _;
 
 use self::compactions::{CompactionsRun, QueuedCompactions};
 use self::gate::{Placed, provider_work};
-use self::opening::DriverOpening;
+use self::opening::{DriverOpening, opening_words};
 use self::refused_turn_cut::RefusedTurnCuts;
 use self::run_changes::SessionRunChanges;
 use crate::agent_switch::AgentSwitchBoundary;
@@ -90,6 +88,7 @@ use crate::recorder::QueueRecorder;
 use crate::run_token_limit::RunTokenLimitReader;
 use crate::session_lock::QueueSessionLock;
 
+pub(crate) mod agent;
 pub(crate) mod compactions;
 mod continues;
 mod gate;
@@ -99,7 +98,9 @@ mod queued_run_end;
 pub(crate) mod refused_turn_cut;
 mod run_changes;
 mod skill_picks;
+mod workflow;
 
+pub(crate) use self::agent::Dispatch;
 pub(crate) use self::opening::RunOpenings;
 
 /// How long a queued run waits for the memory gate before its messages are not delivered, and
@@ -174,6 +175,8 @@ struct AdmissionState {
     released_before_enqueue: HashSet<RunId>,
     // Runs whose own start brought up the provider process the gate learns their peak from.
     process_starting: HashSet<RunId>,
+    // Workflow turns report their state to the step that owns the run.
+    workflows: HashMap<RunId, Arc<workflow::WorkflowSignals>>,
 }
 
 /// Starts the runs sends queue and holds each one's place at the memory gate until it ends. A
@@ -337,23 +340,24 @@ impl QueueAdmission {
         session_id: SessionId,
         run_id: RunId,
     ) -> Result<(), QueueError> {
-        let place = {
-            let state = self.lock();
-            if !state.process_starting.contains(&run_id) {
-                return Ok(());
-            }
-            state.places.get(&run_id).cloned()
-        };
-        let Some(place) = place else {
-            return Ok(());
-        };
-        if place.state() == MemoryAdmissionState::Waiting {
-            return Ok(());
-        }
-        if let Some(process) = self.deps.processes.process_identity(&session_id) {
+        if let Some(place) = self.starting_place(run_id)
+            && let Some(process) = self.deps.processes.process_identity(&session_id)
+        {
             place.observe_process_peak(process.process_id).await?;
         }
         Ok(())
+    }
+
+    fn starting_place(&self, run_id: RunId) -> Option<Arc<MemoryAdmission>> {
+        let state = self.lock();
+        state
+            .places
+            .get(&run_id)
+            .filter(|place| {
+                state.process_starting.contains(&run_id)
+                    && place.state() != MemoryAdmissionState::Waiting
+            })
+            .cloned()
     }
 
     /// Ends the run's place at the gate: a run still waiting leaves the line and is never started.
@@ -449,7 +453,7 @@ impl QueueAdmission {
             let hold = self.deps.session_lock.hold_session(session_id).await;
             return self.yield_queued_run(&hold, run_id).await;
         }
-        let binding = self.settle_before_run(session_id, run_id).await?;
+        let (binding, goal) = self.settle_before_run(session_id, run_id).await?;
         let provider = binding.target.lead.binding.provider_name.clone();
         let provider_account_id = binding.target.account.clone();
         let driver = self.deps.providers.lookup(&provider)?;
@@ -615,6 +619,14 @@ impl QueueAdmission {
             }
             return Err(start_error.into());
         }
+        // The provider can steer this turn only once it has begun. Its durable running event
+        // also keeps a reconnect from applying the same goal again.
+        if let Some(goal) = goal {
+            self.deps
+                .provider_sessions
+                .set_initial_goal(session_id, driver.as_ref(), goal)
+                .await;
+        }
         // Kept as the opening until this write lands, so a failed write never hands it again.
         if let Some(opening) = opening {
             self.record_admitted(&opening, run_id).await?;
@@ -659,21 +671,7 @@ impl QueueAdmission {
         if state != Some(RunState::Queued) {
             return;
         }
-        self.release(run_id);
-        let detail = bound_failure_detail(&describe_error(&error), START_FAILED_FALLBACK.clone());
-        let hold = self.deps.session_lock.hold_session(session_id).await;
-        let ended = match self.read_waiting(run_id).await {
-            Ok(waiting) => {
-                let reason = failed_delivery_reason(
-                    QueueItemDeliveryFailureCause::StartFailed,
-                    Some(&error as &(dyn Error + 'static)),
-                );
-                self.end_waiting_undelivered(&hold, run_id, waiting, reason, detail)
-                    .await
-            }
-            Err(error) => Err(error),
-        };
-        if let Err(end_error) = ended {
+        if let Err(end_error) = self.fail_queued_start(session_id, run_id, &error).await {
             log_failure(
                 session_id,
                 run_id,
@@ -681,6 +679,22 @@ impl QueueAdmission {
                 "ending a run after its failed start failed",
             );
         }
+    }
+
+    async fn fail_queued_start(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+        error: &(dyn Error + Send + Sync + 'static),
+    ) -> Result<(), QueueError> {
+        self.release(run_id);
+        let detail = bound_failure_detail(&describe_error(error), START_FAILED_FALLBACK.clone());
+        let hold = self.deps.session_lock.hold_session(session_id).await;
+        let waiting = self.read_waiting(run_id).await?;
+        let reason =
+            failed_delivery_reason(QueueItemDeliveryFailureCause::StartFailed, Some(error));
+        self.end_waiting_undelivered(&hold, run_id, waiting, reason, detail)
+            .await
     }
 
     // Waits until the session's process no longer comes back on its own, within the delivery
@@ -709,9 +723,7 @@ impl QueueAdmission {
         reason: QueueItemNotDeliveredReason,
     ) -> Result<(), QueueError> {
         for item in self.read_waiting(run_id).await? {
-            if item.child_handle.is_none() {
-                self.record_not_delivered(&item, reason.clone()).await?;
-            }
+            self.record_not_delivered(&item, reason.clone()).await?;
         }
         Ok(())
     }
@@ -814,7 +826,11 @@ impl QueueAdmission {
         Ok((provider, provider_account_id, driver))
     }
 
-    async fn read_waiting(&self, run_id: RunId) -> Result<Vec<QueueItemRecord>, QueueError> {
+    /// Includes a workflow opening when checking if a queued run has any work left.
+    pub(crate) async fn read_waiting(
+        &self,
+        run_id: RunId,
+    ) -> Result<Vec<QueueItemRecord>, QueueError> {
         self.deps
             .pool
             .read(ReadLength::Short, move |reader| {
@@ -840,18 +856,6 @@ impl QueueAdmission {
     // lock still guards a whole state.
     fn lock(&self) -> MutexGuard<'_, AdmissionState> {
         lock(&self.state)
-    }
-}
-
-// The words an opening carries, which stand in for a first message the session has not recorded:
-// a message's or a plan message's. A review or a compaction has none, and a message of files alone
-// needs none: its own row, written with its item, already gave the session a first message reading
-// what it carries.
-fn opening_words(body: &QueueItemBody) -> Option<MessageContent> {
-    match body {
-        QueueItemBody::Message(message) => read_message_words(&message.content),
-        QueueItemBody::PlanMessage { text, .. } => Some(text.clone()),
-        QueueItemBody::Review { .. } | QueueItemBody::Compaction {} => None,
     }
 }
 

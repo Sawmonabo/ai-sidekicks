@@ -12,9 +12,7 @@ use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_provider::driver::reorder_buffer::NormalizedEventReorderBuffer;
-use sidekicks_provider::driver::session_control::DriverResumeResult;
 use tokio::time::Instant;
 
 use crate::app_server_protocol::ITEM_STARTED_METHOD;
@@ -35,13 +33,13 @@ type CodexResumedNotification = (String, Box<RawValue>);
 pub(crate) enum CodexResumedDeliveryHoldFailure {
     /// More notifications arrived than the hold keeps.
     #[error("Codex sent more after the resume than the hold keeps before the compare wrote")]
-    CountBoundPassed,
+    TooManyFrames,
     /// The held notifications' params passed the hold's byte bound.
     #[error("Codex sent more bytes after the resume than the hold keeps before the compare wrote")]
-    ByteBoundPassed,
+    ByteLimitExceeded,
     /// The compare did not write before the hold's release deadline.
     #[error("the compare did not write before the resumed conversation's hold ran out")]
-    DeadlinePassed,
+    DeadlineExpired,
 }
 
 /// A resumed conversation's hold on its live notifications, closed until a resume opens it. Closed,
@@ -102,13 +100,6 @@ impl CodexResumedDeliveryHold {
 
     /// Opens the hold at `now`, as `thread/resume` is sent, forgetting what an earlier release
     /// named.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the restart compare's hold release, which the driver contract calls"
-        )
-    )]
     pub(crate) fn open(&mut self, now: Instant) {
         self.deadline = Some(now + self.release_deadline);
         self.held_frames.clear();
@@ -134,15 +125,15 @@ impl CodexResumedDeliveryHold {
             return None;
         }
         if now >= deadline {
-            self.fail(CodexResumedDeliveryHoldFailure::DeadlinePassed);
+            self.fail(CodexResumedDeliveryHoldFailure::DeadlineExpired);
             return None;
         }
         self.held_bytes += params.get().len();
         self.held_frames.push_back((method, params));
         if self.held_frames.len() > self.max_held_frames {
-            self.fail(CodexResumedDeliveryHoldFailure::CountBoundPassed);
+            self.fail(CodexResumedDeliveryHoldFailure::TooManyFrames);
         } else if self.held_bytes > self.max_held_bytes {
-            self.fail(CodexResumedDeliveryHoldFailure::ByteBoundPassed);
+            self.fail(CodexResumedDeliveryHoldFailure::ByteLimitExceeded);
         }
         None
     }
@@ -151,13 +142,6 @@ impl CodexResumedDeliveryHold {
     /// `reorder_buffer`, so a live completion pairs, and their live starts are dropped, held or
     /// later. Answers the held notifications left to route, in arrival order. Fails with the bound
     /// the hold passed, or the deadline when `now` is past it.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the restart compare's hold release, which the driver contract calls"
-        )
-    )]
     pub(crate) fn release<Event>(
         &mut self,
         written_item_ids: BTreeSet<String>,
@@ -171,7 +155,7 @@ impl CodexResumedDeliveryHold {
             return Err(failure);
         }
         if deadline.is_some_and(|deadline| now >= deadline) {
-            return Err(CodexResumedDeliveryHoldFailure::DeadlinePassed);
+            return Err(CodexResumedDeliveryHoldFailure::DeadlineExpired);
         }
         for item_id in &written_item_ids {
             reorder_buffer.mark_initiation_seen(item_id);
@@ -201,30 +185,10 @@ impl CodexResumedDeliveryHold {
     }
 }
 
-impl CodexResumedDeliveryHoldFailure {
-    /// The resume's answer for this failure: failed, with the run left for the person to
-    /// reconcile.
-    #[expect(
-        dead_code,
-        reason = "the restart compare's hold release, which the driver contract calls"
-    )]
-    pub(crate) fn resume_result(self) -> DriverResumeResult {
-        DriverResumeResult::Failed {
-            recovery_condition: RecoveryCondition::RecoveryNeeded,
-            failure: self.to_string(),
-            provider_failure_detail: None,
-        }
-    }
-}
-
 impl CodexSessionRouting {
     /// Releases the session's resumed conversation once the restart compare wrote the items
     /// `written_item_ids` names, and routes what the hold kept. Fails as the hold failed, which
     /// fails the resume.
-    #[expect(
-        dead_code,
-        reason = "the restart compare's hold release, which the driver contract calls"
-    )]
     pub(crate) async fn release_resumed_deliveries(
         &mut self,
         delivery: &CodexFrameDelivery,

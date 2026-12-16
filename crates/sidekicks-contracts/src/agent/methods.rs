@@ -37,92 +37,68 @@ pub struct AgentSubscribeRequest {
     pub session_id: SessionId,
 }
 
-/// Declares a live agent's shape: the members every description of one carries, with its own
-/// `resolvedConfiguration` member between the pending switch and the ancestry.
-macro_rules! agent_entry {
-    ($(#[doc = $doc:literal])+ $name:ident { $($resolved_configuration:tt)* }) => {
-        $(#[doc = $doc])+
-        #[derive(
-            Clone,
-            Debug,
-            PartialEq,
-            Eq,
-            serde::Serialize,
-            serde::Deserialize,
-            schemars::JsonSchema,
-            garde::Validate,
-        )]
-        #[serde(rename_all = "camelCase", deny_unknown_fields)]
-        #[garde(allow_unvalidated)]
-        pub struct $name {
-            /// The agent.
-            pub agent_id: $crate::agent::definition::AgentId,
-            /// Its name.
-            pub name: $crate::agent::definition::ToolName,
-            /// The binding it runs under now, never the pending one.
-            pub binding: $crate::agent::definition::binding::AgentProviderBinding,
-            /// The effort the live provider reports applying, absent until it names a level.
-            #[serde(
-                default,
-                skip_serializing_if = "Option::is_none",
-                deserialize_with = "crate::wire::present"
-            )]
-            #[schemars(with = "crate::agent::definition::binding::ProviderToken")]
-            pub observed_effort: Option<$crate::agent::definition::binding::ProviderToken>,
-            /// The speed the provider declared on the live binding; absent until it declares one.
-            #[serde(
-                default,
-                skip_serializing_if = "Option::is_none",
-                deserialize_with = "crate::wire::present"
-            )]
-            #[schemars(with = "crate::provider::driver::output_speed::ProviderOutputSpeedState")]
-            pub observed_output_speed:
-                Option<$crate::provider::driver::output_speed::ProviderOutputSpeedState>,
-            /// The session options as the provider reports them on the live binding; absent where
-            /// no binding is live or its driver declares none, never read as off.
-            #[serde(
-                default,
-                skip_serializing_if = "Option::is_none",
-                deserialize_with = "crate::wire::present"
-            )]
-            #[schemars(with = "crate::provider::declaration::ObservedProviderOptions")]
-            #[garde(dive)]
-            pub observed_options: Option<$crate::provider::declaration::ObservedProviderOptions>,
-            /// Present exactly while a switch waits, so every client learns of it, after a
-            /// restart too.
-            #[serde(
-                default,
-                skip_serializing_if = "Option::is_none",
-                deserialize_with = "crate::wire::present"
-            )]
-            #[schemars(with = "crate::agent::provider_binding::AgentBindingSwitchPending")]
-            #[garde(dive)]
-            pub pending_switch: Option<$crate::agent::provider_binding::AgentBindingSwitchPending>,
-            $($resolved_configuration)*
-            /// From the lead down to this agent's parent; empty for the lead.
-            pub ancestry: Vec<$crate::agent::tree::AgentTreeMember>,
-            /// When it joined the session.
-            #[garde(dive)]
-            pub created_at: $crate::wire::instant::WireInstant,
-        }
-    };
-}
-
-pub(crate) use agent_entry;
-
-agent_entry! {
-    /// One agent in the session.
-    AgentSubscribeEntry {
-        /// Present exactly when the agent started from a saved definition, which names it on
-        /// screen.
-        #[serde(
-            default,
-            skip_serializing_if = "Option::is_none",
-            deserialize_with = "crate::wire::present"
-        )]
-        #[schemars(with = "AgentResolvedConfiguration")]
-        pub resolved_configuration: Option<AgentResolvedConfiguration>,
-    }
+/// One agent in the session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct AgentSubscribeEntry {
+    /// The agent.
+    pub agent_id: AgentId,
+    /// Its name.
+    pub name: crate::agent::definition::ToolName,
+    /// The binding it runs under now, never the pending one.
+    pub binding: crate::agent::definition::binding::AgentProviderBinding,
+    /// The effort the live provider reports applying, absent until it names a level.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderToken")]
+    pub observed_effort: Option<ProviderToken>,
+    /// The speed the provider declared on the live binding; absent until it declares one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "crate::provider::driver::output_speed::ProviderOutputSpeedState")]
+    pub observed_output_speed:
+        Option<crate::provider::driver::output_speed::ProviderOutputSpeedState>,
+    /// The session options as the provider reports them on the live binding; absent where
+    /// no binding is live or its driver declares none, never read as off.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "crate::provider::declaration::ObservedProviderOptions")]
+    #[garde(dive)]
+    pub observed_options: Option<crate::provider::declaration::ObservedProviderOptions>,
+    /// Present exactly while a switch waits, so every client learns of it, after a
+    /// restart too.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "crate::agent::provider_binding::AgentBindingSwitchPending")]
+    #[garde(dive)]
+    pub pending_switch: Option<crate::agent::provider_binding::AgentBindingSwitchPending>,
+    /// Present exactly when the agent started from a saved definition, which names it on
+    /// screen.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "AgentResolvedConfiguration")]
+    pub resolved_configuration: Option<AgentResolvedConfiguration>,
+    /// From the lead down to this agent's parent; empty for the lead.
+    pub ancestry: Vec<crate::agent::tree::AgentTreeMember>,
+    /// When it joined the session.
+    #[garde(dive)]
+    pub created_at: WireInstant,
 }
 
 /// `agent.subscribe`'s acknowledgment: the subscription and the session's agents as they stand.

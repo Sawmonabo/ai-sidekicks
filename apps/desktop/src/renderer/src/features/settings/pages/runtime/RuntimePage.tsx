@@ -24,6 +24,7 @@ import {
 } from "#renderer/store/window/main-process-state.js";
 import { SettingsFact } from "../../components/SettingsFact.js";
 import type { SettingsPageContext } from "../../types.js";
+import { WorkflowPort } from "./WorkflowPort.js";
 import { RUNTIME_CONTROLS } from "./controls.js";
 import { MountedFoldersBlock } from "./mounted-folders/MountedFoldersBlock.js";
 
@@ -50,6 +51,7 @@ export function RuntimePage(props: RuntimePageProps): ReactNode {
 
       {props.children}
 
+      <WorkflowPort connection={props.context.mainProcessState.connection} />
       <MountedFoldersBlock />
     </section>
   );

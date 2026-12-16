@@ -1,22 +1,24 @@
 import { useMemo } from "react";
 import type { Edge } from "@xyflow/react";
 
-import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
+import type {
+  WorkflowCanvasPoint,
+  WorkflowDocument,
+} from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import type { WorkflowEdgeItemCount } from "@ai-sidekicks/contracts/workflow/run/records";
 
 import {
-  NO_HANDLES,
   nodeHandleIds,
-  runGraphNodeBox,
   runGraphNodeCenter,
   toRunGraphFlowEdges,
   toRunGraphFlowNodes,
   type RunGraphFlowNode,
 } from "../elements.js";
-import { placeRunGraphNodes, type CanvasPoint } from "../layout.js";
+import { placeRunGraphNodes } from "../layout.js";
 import { flowingEdgeIds, liveNodeId, runGraphNodeViews } from "../node-views.js";
-import { deriveColumnGap } from "#renderer/features/workflows/canvas/column-gap.js";
+import { kindOf } from "#renderer/features/workflows/canvas/kinds.js";
 import { widestCompactCount } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 
@@ -29,7 +31,7 @@ export interface RunGraphElements {
   readonly nodes: RunGraphFlowNode[];
   readonly edges: Edge[];
   /** The live node's center; absent once nothing in the run is live. */
-  readonly liveCenter: CanvasPoint | undefined;
+  readonly liveCenter: WorkflowCanvasPoint | undefined;
 }
 
 /**
@@ -44,9 +46,18 @@ export function useRunGraphElements(
   edgeItemCounts: readonly WorkflowEdgeItemCount[],
   selectedNodeId: string | undefined,
   nowMs: number,
+  kinds: readonly WorkflowNodeKindSpec[],
 ): RunGraphElements {
   const clockLocale = useClockLocale();
-  const handles = useMemo(() => nodeHandleIds(document), [document]);
+  const catalog = useMemo(() => {
+    const byNode = new Map<string, WorkflowNodeKindSpec>();
+    for (const node of [document.trigger, ...document.nodes]) {
+      const kind = kindOf(kinds, node);
+      if (kind !== undefined) byNode.set(node.id, kind);
+    }
+    return byNode;
+  }, [document, kinds]);
+  const handles = useMemo(() => nodeHandleIds(document, catalog), [document, catalog]);
   const edges = useMemo(
     () => toRunGraphFlowEdges(document, edgeItemCounts, flowingEdgeIds(document, steps)),
     [document, edgeItemCounts, steps],
@@ -56,20 +67,14 @@ export function useRunGraphElements(
     [document, steps, edgeItemCounts, nowMs, clockLocale],
   );
   // Every box and gap keeps room for the widest compact count, so no count ever moves a node.
-  const countFigure = widestCompactCount();
-  const columnGap = deriveColumnGap(countFigure);
+  const countFigure = useMemo(() => widestCompactCount(), []);
   const positions = useMemo(
-    () =>
-      placeRunGraphNodes(
-        document,
-        (node) => runGraphNodeBox(node, handles.get(node.id) ?? NO_HANDLES, countFigure, false),
-        columnGap,
-      ),
-    [document, handles, countFigure, columnGap],
+    () => placeRunGraphNodes(document, countFigure, kinds, handles),
+    [document, countFigure, kinds, handles],
   );
   const nodes = useMemo(
-    () => toRunGraphFlowNodes(views, handles, positions, selectedNodeId, countFigure),
-    [views, handles, positions, selectedNodeId, countFigure],
+    () => toRunGraphFlowNodes(views, handles, positions, selectedNodeId, countFigure, catalog),
+    [views, handles, positions, selectedNodeId, countFigure, catalog],
   );
   const liveCenter = useMemo(() => {
     const liveId = liveNodeId(steps);

@@ -107,6 +107,7 @@ async fn start_figure_read(
         place.working_directory.clone(),
         Some(place.provider_account_id.clone()),
         None,
+        None,
     )
     .await
 }

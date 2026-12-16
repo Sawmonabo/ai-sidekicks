@@ -1,0 +1,231 @@
+//! Merges the file's own fields with the fields a particular format cannot store.
+
+use std::path::Path;
+
+use sidekicks_contracts::agent::definition::binding::{
+    AgentListedBindings, AgentListedProviderBinding, ProviderToken,
+};
+use sidekicks_contracts::agent::definition::{AgentDefinitionScope, ProviderLoadError, ToolName};
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_ipc::registry::HandlerError;
+use sidekicks_std::text_cut::cut_to_code_points;
+
+use super::{DefinitionRegistry, internal};
+use crate::definition::file::claude::{edit_claude_agent_file, read_claude_agent_file};
+use crate::definition::file::codex::{edit_codex_role_file, read_codex_role_file};
+use crate::definition::file::ours::{read_own_agent_file, write_own_agent_file};
+use crate::definition::file::{
+    AgentFileChange, AgentFileRecord, AgentFileWriteError, load_failure, native_binding,
+};
+use crate::definition::store::{DefinitionOrigin, DefinitionPlace};
+
+use super::super::resolver::INHERIT_MODEL;
+
+pub(super) fn without_accounts(bindings: &mut AgentListedBindings) {
+    for binding in std::iter::once(&mut bindings.default).chain(&mut bindings.overrides) {
+        match binding {
+            AgentListedProviderBinding::Supported(row) => row.provider_account_id = None,
+            AgentListedProviderBinding::Unsupported(row) => row.provider_account_id = None,
+        }
+    }
+}
+
+fn preserve_accounts(bindings: &mut AgentListedBindings, existing: Option<&AgentFileRecord>) {
+    without_accounts(bindings);
+    let Some(existing) = existing else {
+        return;
+    };
+    for binding in std::iter::once(&mut bindings.default).chain(&mut bindings.overrides) {
+        for old in std::iter::once(&existing.bindings.default).chain(&existing.bindings.overrides) {
+            match (&mut *binding, old) {
+                (
+                    AgentListedProviderBinding::Supported(row),
+                    AgentListedProviderBinding::Supported(saved),
+                ) if row.provider_name == saved.provider_name => row
+                    .provider_account_id
+                    .clone_from(&saved.provider_account_id),
+                (
+                    AgentListedProviderBinding::Unsupported(row),
+                    AgentListedProviderBinding::Unsupported(saved),
+                ) if row.unsupported_provider_name == saved.unsupported_provider_name => row
+                    .provider_account_id
+                    .clone_from(&saved.provider_account_id),
+                _ => {}
+            }
+        }
+    }
+}
+
+impl DefinitionRegistry {
+    pub(super) fn providers(&self) -> Vec<ProviderId> {
+        self.library
+            .providers()
+            .drivers()
+            .map(|(provider, _)| provider.clone())
+            .collect()
+    }
+
+    pub(super) async fn read_fields(
+        &self,
+        path: &Path,
+        place: &DefinitionPlace,
+        plugin_provider: Option<&ProviderId>,
+        previous: Option<&AgentFileRecord>,
+    ) -> Result<AgentFileRecord, Vec<ProviderLoadError>> {
+        let provider = match &place.origin {
+            DefinitionOrigin::Provider(provider) => Some(provider),
+            DefinitionOrigin::Ours => None,
+            DefinitionOrigin::Plugin(_) => plugin_provider,
+        };
+        let providers =
+            provider.map_or_else(|| self.providers(), |provider| vec![provider.clone()]);
+        let failures = |reason: &str| {
+            providers
+                .iter()
+                .map(|id| load_failure(id, reason))
+                .collect::<Vec<_>>()
+        };
+        let text = tokio::fs::read_to_string(path)
+            .await
+            .map_err(|error| failures(&error.to_string()))?;
+        let role = path.extension().is_some_and(|ext| ext == "toml");
+        let mut file = if let Some(provider) = provider {
+            if role {
+                let name = file_name(path).map_err(|error| failures(&error.to_string()))?;
+                read_codex_role_file(&text, &name, provider)
+            } else {
+                read_claude_agent_file(&text, provider)
+            }
+            .map_err(|failure| vec![failure])?
+        } else {
+            read_own_agent_file(&text, &providers)?
+        };
+        if provider.is_some() || place.project_id.is_some() {
+            preserve_accounts(&mut file.bindings, previous);
+        }
+        if let Some(provider) = provider
+            && let Some(previous) = previous
+        {
+            file.icon.clone_from(&previous.icon);
+            file.accent_hue = previous.accent_hue;
+            file.turn_cap = previous.turn_cap;
+            file.goal.clone_from(&previous.goal);
+            if role {
+                file.hooks.clone_from(&previous.hooks);
+                file.memory_scope = previous.memory_scope;
+                file.tool_allowlist.clone_from(&previous.tool_allowlist);
+            }
+            let mut merged = previous.bindings.clone();
+            if let Some(binding) = std::iter::once(&mut merged.default)
+                .chain(&mut merged.overrides)
+                .find(|b| b.provider_name() == Some(provider))
+            {
+                *binding = file.bindings.default;
+            } else {
+                merged.overrides.push(file.bindings.default);
+            }
+            file.bindings = merged;
+        }
+        Ok(file)
+    }
+
+    pub(super) fn failed_fields(
+        path: &Path,
+        provider: &ProviderId,
+    ) -> Result<AgentFileRecord, HandlerError> {
+        Ok(AgentFileRecord {
+            name: file_name(path).or_else(|_| {
+                let file = path.file_name().unwrap_or_default().to_string_lossy();
+                ToolName::new(
+                    cut_to_code_points(file.trim_start(), PROVIDER_TOOL_NAME_MAX_LEN).to_owned(),
+                )
+                .map_err(internal)
+            })?,
+            description: String::new(),
+            icon: None,
+            accent_hue: None,
+            bindings: native_binding(provider, None, None),
+            instructions: String::new(),
+            goal: None,
+            tool_allowlist: None,
+            turn_cap: None,
+            hooks: None,
+            memory_scope: None,
+        })
+    }
+}
+
+fn file_name(path: &Path) -> Result<ToolName, HandlerError> {
+    ToolName::new(
+        path.file_stem()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned(),
+    )
+    .map_err(internal)
+}
+
+pub(super) async fn write_file(
+    path: &Path,
+    place: &DefinitionPlace,
+    old: &AgentFileRecord,
+    new: &AgentFileRecord,
+) -> Result<(), AgentFileWriteError> {
+    let DefinitionOrigin::Provider(provider) = &place.origin else {
+        let scope = if place.project_id.is_some() {
+            AgentDefinitionScope::Project
+        } else {
+            AgentDefinitionScope::Global
+        };
+        return write_own_agent_file(path, new, scope).await;
+    };
+    let mut changes = AgentFileChange {
+        name: (old.name != new.name).then(|| new.name.clone()),
+        description: (old.description != new.description).then(|| new.description.clone()),
+        instructions: (old.instructions != new.instructions).then(|| new.instructions.clone()),
+        hooks: (old.hooks != new.hooks).then(|| new.hooks.clone()),
+        memory_scope: (old.memory_scope != new.memory_scope).then_some(new.memory_scope),
+        tool_allowlist: (old.tool_allowlist != new.tool_allowlist)
+            .then(|| new.tool_allowlist.clone()),
+        ..AgentFileChange::default()
+    };
+    let (old_model, old_effort) = native_settings(&old.bindings, provider);
+    let (model, effort) = native_settings(&new.bindings, provider);
+    changes.model = (model != old_model).then(|| model.cloned());
+    changes.effort = (effort != old_effort).then(|| effort.cloned());
+    let role = path.extension().is_some_and(|ext| ext == "toml");
+    if role {
+        changes.hooks = None;
+        changes.memory_scope = None;
+        changes.tool_allowlist = None;
+    }
+    if changes == AgentFileChange::default() {
+        return Ok(());
+    }
+    if role {
+        edit_codex_role_file(path, &changes).await
+    } else {
+        edit_claude_agent_file(path, &changes).await
+    }
+}
+
+fn native_settings<'record>(
+    bindings: &'record AgentListedBindings,
+    provider: &ProviderId,
+) -> (
+    Option<&'record ProviderToken>,
+    Option<&'record ProviderToken>,
+) {
+    std::iter::once(&bindings.default)
+        .chain(&bindings.overrides)
+        .find_map(|binding| match binding {
+            AgentListedProviderBinding::Supported(row) if row.provider_name == *provider => Some((
+                (row.model_id.as_str() != INHERIT_MODEL).then_some(&row.model_id),
+                row.effort.as_ref(),
+            )),
+            AgentListedProviderBinding::Supported(_)
+            | AgentListedProviderBinding::Unsupported(_) => None,
+        })
+        .unwrap_or_default()
+}

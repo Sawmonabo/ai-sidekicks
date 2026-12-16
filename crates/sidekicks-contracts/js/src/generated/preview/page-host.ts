@@ -10,6 +10,7 @@ import type {
   PreviewMenuEdit,
   PreviewMenuEditResponse,
   PreviewPageId,
+  PreviewPageRequest,
   PreviewPoint,
   PreviewSaveId,
 } from "./methods.js";
@@ -580,6 +581,16 @@ export const PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS: PreviewPageLinkMethodDescript
 
 /** The methods of {@link PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS}, each with its kind. */
 export interface PreviewPageHostMethodDescriptors {
+  readonly "preview.page.view.open": {
+    readonly method: "preview.page.view.open";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+  };
+  readonly "preview.page.view.close": {
+    readonly method: "preview.page.view.close";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+  };
   readonly "preview.page.debugger.send": {
     readonly method: "preview.page.debugger.send";
     readonly procedureType: "mutation";
@@ -618,6 +629,14 @@ export interface PreviewPageHostMethodDescriptors {
 }
 /** The params, result and emission types of each method of {@link PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS}. */
 export interface PreviewPageHostMethodTypes {
+  readonly "preview.page.view.open": {
+    readonly params: PreviewPageRequest;
+    readonly result: PreviewPageTargetReportRequest;
+  };
+  readonly "preview.page.view.close": {
+    readonly params: PreviewPageRequest;
+    readonly result: PreviewReceivedResponse;
+  };
   readonly "preview.page.debugger.send": {
     readonly params: PreviewPageDebuggerMessageRequest;
     readonly result: PreviewReceivedResponse;
@@ -653,6 +672,16 @@ export interface PreviewPageHostMethodTypes {
  */
 export const PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS: PreviewPageHostMethodDescriptors =
   /* @__PURE__ */ Object.freeze({
+    "preview.page.view.open": /* @__PURE__ */ Object.freeze({
+      method: "preview.page.view.open",
+      procedureType: "mutation",
+      mutating: true,
+    }),
+    "preview.page.view.close": /* @__PURE__ */ Object.freeze({
+      method: "preview.page.view.close",
+      procedureType: "mutation",
+      mutating: true,
+    }),
     "preview.page.debugger.send": /* @__PURE__ */ Object.freeze({
       method: "preview.page.debugger.send",
       procedureType: "mutation",

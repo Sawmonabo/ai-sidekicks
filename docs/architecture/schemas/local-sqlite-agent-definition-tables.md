@@ -32,7 +32,7 @@ CREATE TABLE agent_definitions (
   accent_hue             TEXT  -- NULL = no chosen hue, and the card draws the generic mark's own. One step of the console's twelve-step hue wheel, by its token name: the closed set `AGENT_ACCENT_HUES`
                          CHECK(accent_hue IS NULL OR accent_hue IN ('hue00', 'hue01', 'hue02', 'hue03', 'hue04', 'hue05', 'hue06', 'hue07', 'hue08', 'hue09', 'hue10', 'hue11')),
   origin                 TEXT NOT NULL DEFAULT 'ours'  -- which place the definition's file lives in
-                         CHECK(origin IN ('ours', 'claude', 'codex', 'plugin')),
+                         CHECK(length(origin) > 0),
   plugin_name            TEXT NOT NULL DEFAULT '',  -- the installing plugin's name on a plugin's agent, which is read-only; '' on every other origin
   scope                  TEXT NOT NULL DEFAULT 'global'  -- global, or one project's own
                          CHECK(scope IN ('global', 'project')),
@@ -40,6 +40,7 @@ CREATE TABLE agent_definitions (
   source_path            TEXT NOT NULL,  -- the file the definition lives in; on an orphaned row, the last path the file was known at
   orphaned               INTEGER NOT NULL DEFAULT 0  -- 1 while the file is renamed or deleted outside the app and the row is neither reattached nor discarded
                          CHECK(orphaned IN (0, 1)),
+  load_errors            TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(load_errors) AND json_type(load_errors) = 'array'),
   hooks                  TEXT   -- JSON in the form an agent file's `hooks` key holds ({ <Event>: [{ matcher?, hooks: [<handler>] }] }); NULL = none. The agent's own value on every origin
                          CHECK(hooks IS NULL OR (json_valid(hooks) AND json_type(hooks) = 'object')),
   memory_scope           TEXT  -- where the agent's own memory lives; NULL = none. The agent's own value on every origin
@@ -69,7 +70,7 @@ CREATE TABLE agent_definitions (
 -- so the guarantee is the full-Unicode one and not an ASCII subset of it. It is unique within one origin
 -- (and one plugin) and one scope (and one project), so a provider's own `reviewer` sits beside ours.
 CREATE UNIQUE INDEX idx_agent_definitions_name_folded
-  ON agent_definitions(origin, plugin_name, scope, scope_ref, name_folded);
+  ON agent_definitions(origin, plugin_name, scope, scope_ref, name_folded) WHERE orphaned = 0 AND load_errors = '[]';
 ```
 
 **Why a stored fold key rather than `COLLATE NOCASE`.** SQLite's built-in `NOCASE` collation folds only the 26 ASCII letters — [SQLite datatype documentation](https://sqlite.org/datatype3.html#collating_sequences) — so an index built on it collides `Reviewer` with `reviewer` but admits a pair differing only in a non-ASCII case mapping. A full-Unicode check in the definition store beside an ASCII index would not hold, because the layer performing the real fold is the layer that cannot be atomic: two concurrent creates of `Ärger` and `ärger` would each pass the service precheck, and the ASCII index would then accept both. Persisting the fold (`name_folded`, written by the store on every insert and update) moves the full-Unicode comparison into the unique index itself, so uniqueness is decided once, by the database, under the same folding the service uses. The store still performs the fold — it owns the Unicode algorithm — but it is not the correctness boundary, only the producer of the key. `name` continues to hold the person's original casing for display.

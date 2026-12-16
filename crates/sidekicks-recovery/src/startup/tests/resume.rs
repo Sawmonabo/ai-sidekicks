@@ -16,7 +16,6 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
 use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
@@ -559,7 +558,6 @@ pub(super) fn resumed_on(
 ) -> DriverResumeResult {
     DriverResumeResult::Resumed {
         binding_id,
-        session_position: SafeInt::ZERO,
         resume_handle: NonEmptyText::new(params.resume_handle.clone()).expect("a resume handle"),
         spawned_version: spawned_build("1.0.1", "/opt/provider/bin"),
         runs: params
@@ -584,6 +582,7 @@ pub(super) fn resuming_driver(
     answer: impl Fn(&ResumeSessionParams) -> DriverResumeResult + Send + Sync + 'static,
 ) -> MockProviderDriver {
     let mut driver = MockProviderDriver::new();
+    crate::test_pass::expect_agreement(&mut driver);
     driver
         .expect_resume_session()
         .times(resumes)

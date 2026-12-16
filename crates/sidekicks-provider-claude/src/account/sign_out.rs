@@ -15,7 +15,7 @@ use crate::session::settings_file::ClaudeSettingsReadError;
 use crate::spawn::environment::{
     ClaudeAccountFolders, ClaudeProcessHome, compose_claude_scratch_folder,
 };
-use crate::spawn::one_shot_command::{ClaudeOneShotError, run_claude_one_shot};
+use crate::spawn::one_shot_command::{ClaudeCommandInput, ClaudeOneShotError, run_claude_one_shot};
 
 /// The arguments after the Claude Code command that sign its home out.
 const CLAUDE_SIGN_OUT_ARGUMENTS: [&str; 2] = ["auth", "logout"];
@@ -98,7 +98,7 @@ async fn run_sign_out(
         Some(account_home),
         &working_folder,
         None,
-        false,
+        ClaudeCommandInput::Closed,
     )
     .await
     .map_err(|error| match error {

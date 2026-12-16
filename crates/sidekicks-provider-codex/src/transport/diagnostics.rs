@@ -15,7 +15,6 @@ use sidekicks_std::error_description::describe_error;
 use strum::IntoStaticStr;
 
 use crate::DESCRIPTOR;
-use crate::session::helper_roles::CodexRoleFileWithheldField;
 
 /// A failure a diagnostic carries, logged with every cause.
 type DiagnosticCause = Box<dyn Error + Send + Sync>;
@@ -308,16 +307,6 @@ pub(crate) enum CodexTransportDiagnostic {
         /// The turns the reply listed.
         confirmed_turn_count: usize,
     },
-    /// A helper definition's field its role file cannot carry; the helper runs without it.
-    SubagentDefinitionFieldWithheld {
-        /// The account the service runs on; `None` on a service no account owns, the terminal
-        /// service's.
-        provider_account_id: Option<ProviderAccountId>,
-        /// The helper's name.
-        definition_name: String,
-        /// The field withheld.
-        field: CodexRoleFileWithheldField,
-    },
     /// The session owed terminals to more interrupted runs than it remembers, so its
     /// conversation was ended rather than lose one silently.
     InterruptedRouteMemoryOverflowed {
@@ -570,20 +559,6 @@ impl CodexTransportDiagnostic {
                 expected_turn_count,
                 confirmed_turn_count,
                 "a Codex fork's turn list did not bear the fork out"
-            ),
-            Self::SubagentDefinitionFieldWithheld {
-                provider_account_id,
-                definition_name,
-                field,
-            } => emit_shared(
-                DriverDiagnosticKind::SubagentDefinitionFieldWithheld,
-                provider_account_id.as_ref(),
-                None,
-                "a Codex role file has no place for the field, so the helper runs without it",
-                [
-                    ("definitionName", json!(definition_name)),
-                    ("field", json!(field.as_str())),
-                ],
             ),
             Self::InterruptedRouteMemoryOverflowed {
                 retained_turn_count,

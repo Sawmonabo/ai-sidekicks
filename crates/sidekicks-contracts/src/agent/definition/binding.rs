@@ -125,19 +125,28 @@ pub struct AgentDefinitionBindings {
 #[garde(custom(|bindings: &Self, (): &()| binds_each_provider_once(
     std::iter::once(&bindings.default)
         .chain(bindings.overrides.iter().flatten())
-        .map(|binding| Some(&binding.provider_name)),
+        .map(AgentListedProviderBinding::provider_name),
 )))]
 pub struct AgentDefinitionBindingsDraft {
     /// The default binding.
-    pub default: AgentProviderBinding,
+    pub default: AgentListedProviderBinding,
     /// One binding per further provider.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "Vec<AgentProviderBinding>")]
-    pub overrides: Option<Vec<AgentProviderBinding>>,
+    #[schemars(with = "Vec<AgentListedProviderBinding>")]
+    pub overrides: Option<Vec<AgentListedProviderBinding>>,
+}
+
+impl From<AgentDefinitionBindingsDraft> for AgentListedBindings {
+    fn from(draft: AgentDefinitionBindingsDraft) -> Self {
+        Self {
+            default: draft.default,
+            overrides: draft.overrides.unwrap_or_default(),
+        }
+    }
 }
 
 /// Declares one arm of [`AgentListedProviderBinding`]: the provider member it names, then the

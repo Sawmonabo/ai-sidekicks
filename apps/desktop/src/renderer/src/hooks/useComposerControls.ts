@@ -1,0 +1,132 @@
+import { createContext, useContext, useLayoutEffect, useMemo, useSyncExternalStore } from "react";
+
+/** One value a composer control currently offers. */
+export interface ControlChoice {
+  readonly name: string;
+  readonly aliases?: readonly string[];
+  readonly description?: string;
+  readonly choose: () => void;
+}
+
+/** A control exposes only the values and actions its current rendering accepts. */
+export interface ComposerControl {
+  readonly choices?: () => readonly ControlChoice[];
+  readonly empty?: string;
+  readonly press?: (argument: string) => boolean;
+}
+
+/** Scoped to one composing line, including when that line precedes its session. */
+export class ComposerControls {
+  readonly #bindings = new Map<string, ComposerControl>();
+  readonly #listeners = new Set<() => void>();
+  #revision = 0;
+  #completing: string | undefined;
+
+  /** Which control is currently offering values. */
+  public completing = (): string | undefined => this.#completing;
+
+  /** Subscribe only the open list to chip changes. */
+  public subscribe = (listener: () => void): (() => void) => {
+    this.#listeners.add(listener);
+    return () => {
+      this.#listeners.delete(listener);
+    };
+  };
+
+  /** The latest set of rendered values. */
+  public revision = (): number => this.#revision;
+
+  /** Open a control’s data source only while the person completes that word. */
+  public complete(name: string): () => void {
+    this.#completing = name;
+    this.#publish();
+    return () => {
+      this.#completing = undefined;
+      this.#publish();
+    };
+  }
+
+  /** Install the actions the current chips will accept. */
+  public bind(controls: Readonly<Record<string, ComposerControl>>): () => void {
+    for (const [name, binding] of Object.entries(controls)) this.#bindings.set(name, binding);
+    this.#publish();
+    return () => {
+      for (const [name, binding] of Object.entries(controls)) {
+        if (this.#bindings.get(name) === binding) this.#bindings.delete(name);
+      }
+      this.#publish();
+    };
+  }
+
+  /** Find a mounted control without requiring a second catalog read. */
+  public read(name: string): ComposerControl | undefined {
+    return this.#bindings.get(name);
+  }
+
+  /** Exact matching only. A prefix can complete a value but cannot apply it. */
+  public apply(name: string, argument: string): boolean {
+    const control = this.read(name);
+    if (control?.press?.(argument)) return true;
+    if (argument === "") return false;
+    const wanted = argument.toLowerCase();
+    const choice = control
+      ?.choices?.()
+      .find((row) =>
+        [row.name, ...(row.aliases ?? [])].some((value) => value.toLowerCase() === wanted),
+      );
+    if (choice === undefined) return false;
+    choice.choose();
+    return true;
+  }
+
+  #publish(): void {
+    this.#revision += 1;
+    for (const listener of this.#listeners) listener();
+  }
+}
+
+/** The enclosing composer's currently mounted actions. */
+export const ComposerControlsContext: React.Context<ComposerControls | undefined> = createContext<
+  ComposerControls | undefined
+>(undefined);
+
+/** Register this render's chip actions for the lifetime of the chip. */
+export function useBindComposerControls(controls: Readonly<Record<string, ComposerControl>>): void {
+  const target = useContext(ComposerControlsContext);
+  useLayoutEffect(() => target?.bind(controls), [target, controls]);
+}
+
+/** The composer owns the registry for as long as this draft is mounted. */
+export function useComposerControls(): ComposerControls {
+  return useMemo(() => new ComposerControls(), []);
+}
+
+/** Follow this line's choices only while it can display arguments. */
+export function useControlChoices(name: string | undefined): ComposerControl | undefined {
+  const controls = useContext(ComposerControlsContext);
+  const active = name === undefined ? undefined : controls;
+  useLayoutEffect(() => (name === undefined ? undefined : active?.complete(name)), [active, name]);
+  useSyncExternalStore(active?.subscribe ?? ignoreChanges, active?.revision ?? emptyRevision);
+  return name === undefined ? undefined : controls?.read(name);
+}
+
+/** Activate the same read that opening the control would start. */
+export function useIsCompleting(name: string): boolean {
+  const controls = useContext(ComposerControlsContext);
+  return (
+    useSyncExternalStore(
+      controls?.subscribe ?? ignoreChanges,
+      controls?.completing ?? emptyControl,
+    ) === name
+  );
+}
+
+function emptyControl(): undefined {
+  return undefined;
+}
+function ignoreChanges(): () => void {
+  return () => undefined;
+}
+function emptyRevision(): number {
+  return 0;
+}

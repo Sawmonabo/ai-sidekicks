@@ -1,7 +1,7 @@
 // The log-derived row projection: this window's event log read as `ProjectedTranscriptRow`s. Rows
 // carry what the log supports (id, sequence, cursor, `type`, `actor`, `payload` and a read row's
-// `content`, its body packed as the store holds it) and a run's turn position, epoch and superseded
-// marker as the daemon stamped them. The stamps are the daemon's because the window holds a share
+// `content`, its body packed as the store holds it) and a run's turn position, epoch and history
+// markers as the daemon stamped them. The stamps are the daemon's because the window holds a share
 // of the log: an ordinal counted here would change with what was loaded. The id is the daemon's
 // opaque one, carried not composed: the hydrated-event read keys on {sessionId, eventId} and a row
 // jump finds a row by it, so a `session:sequence` key would resolve for no caller.
@@ -10,7 +10,6 @@ import { SESSION_EVENT_CATEGORY_BY_TYPE } from "@ai-sidekicks/contracts/event/ca
 import {
   TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE,
   TRANSCRIPT_RUN_LIFECYCLE_CATEGORY,
-  type SupersededMarker,
   type TranscriptRunStamp,
 } from "@ai-sidekicks/contracts/transcript/row";
 import type { EventCategory } from "@ai-sidekicks/contracts/event/envelope";
@@ -20,7 +19,6 @@ import type { EventCursor, SessionId } from "@ai-sidekicks/contracts/session/id"
 
 import {
   payloadOf,
-  type ProjectedRowContent,
   type ProjectedSessionEvent,
   type ProjectedTranscriptRow,
 } from "#renderer/store/session/entities/vocabulary.js";
@@ -194,16 +192,11 @@ type RollbackBoundaryRow = Extract<ProjectedTranscriptRow, { readonly kind: "rol
  * The stamp's members as a row carries them, the superseded marker absent rather than
  * `undefined` for the same reason as the child-run summary.
  */
-function stampFields(runStamp: TranscriptRunStamp): {
-  readonly position: number;
-  readonly epoch: number;
-  readonly superseded?: SupersededMarker;
-} {
-  return {
-    position: runStamp.position,
-    epoch: runStamp.epoch,
-    ...(runStamp.superseded === undefined ? {} : { superseded: runStamp.superseded }),
-  };
+function stampFields({
+  runId: _runId,
+  ...stamp
+}: TranscriptRunStamp): Omit<TranscriptRunStamp, "runId"> {
+  return stamp;
 }
 
 /** The members every arm spreads, all of them wire-verbatim but the packed body. */
@@ -219,8 +212,7 @@ function commonRowFields(
   readonly type: string;
   readonly timestamp: string;
   readonly actor?: string;
-  readonly content?: ProjectedRowContent;
-} {
+} & Pick<ProjectedSessionEvent, "content" | "fileRefs"> {
   return {
     id: event.id,
     sessionId: event.sessionId as SessionId,
@@ -232,6 +224,7 @@ function commonRowFields(
     ...(event.actorId === undefined ? {} : { actor: event.actorId }),
     // Absent rather than `undefined`, as `actor` is: the retention table compares own keys.
     ...(event.content === undefined ? {} : { content: event.content }),
+    ...(event.fileRefs === undefined ? {} : { fileRefs: event.fileRefs }),
   };
 }
 

@@ -9,6 +9,9 @@ import { readSlashCommandName, splitFirstWord } from "../../slash-command-syntax
 /** The console command id the workflow command is registered, recognized, and listed under. */
 export const WORKFLOW_COMMAND_ROOT = "workflow";
 
+/** The command's title in the palette and on a refused start. */
+export const WORKFLOW_COMMAND_TITLE = "Run a workflow";
+
 /** Every verb the root takes. A tuple, so the vocabulary is declared once and reaches the copy. */
 export const WORKFLOW_COMMAND_VERBS = ["run"] as const;
 
@@ -50,8 +53,6 @@ export function readWorkflowCommandLine(lineText: string): WorkflowCommandReadin
 
 /**
  * The line a completed candidate puts on the composer.
- *
- * @consumedBy the composer's workflow candidate list
  */
 export function workflowRunLineFor(definitionName: string): string {
   return `${WORKFLOW_RUN_COMMAND_PREFILL}${definitionName}`;

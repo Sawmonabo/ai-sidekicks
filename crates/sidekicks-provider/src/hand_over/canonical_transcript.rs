@@ -584,6 +584,9 @@ impl TurnFold {
                 TranscriptEventKind::TurnStarted => RowFold::CloseTurn,
                 TranscriptEventKind::UserMessage => {
                     let sent = read_payload::<UserMessageSentPayload>(sequence, &event.payload)?;
+                    if sent.cloud_task.is_some() {
+                        return Ok(None);
+                    }
                     // A message of files alone opens the person's row with no words to carry.
                     let words = (!is_blank(sent.message.as_str())).then_some(sent.message);
                     RowFold::Append {

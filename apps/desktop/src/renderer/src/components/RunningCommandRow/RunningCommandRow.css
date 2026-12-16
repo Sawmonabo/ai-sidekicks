@@ -1,0 +1,71 @@
+.meridian-running-command {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-1);
+  min-width: 0;
+  text-align: start;
+}
+
+.meridian-running-command__line,
+.meridian-running-command__input {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+}
+
+.meridian-running-command button {
+  border: 0;
+  background: none;
+  padding: 0;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.meridian-running-command button:hover {
+  text-decoration: underline;
+}
+
+.meridian-running-command .meridian-running-command__name {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-family: var(--meridian-font-mono);
+  text-align: start;
+}
+
+.meridian-running-command__input {
+  flex-wrap: wrap;
+}
+
+.meridian-running-command__input input {
+  flex: 1;
+  min-width: 0;
+  background: var(--meridian-ground);
+  color: inherit;
+  border: 1px solid var(--meridian-edge);
+  font-family: var(--meridian-font-mono);
+}
+
+.meridian-running-command__input[data-waiting] input {
+  border-color: var(--meridian-amber-text);
+}
+
+.meridian-running-command__tail {
+  margin: 0;
+  overflow: auto;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-family: var(--meridian-font-mono);
+  max-height: calc(var(--meridian-session-flow-height) / 4);
+}
+
+.meridian-running-command[data-list] .meridian-running-command__tail {
+  max-height: 8lh;
+}
+
+.meridian-running-command__failure {
+  color: var(--meridian-red-text);
+}

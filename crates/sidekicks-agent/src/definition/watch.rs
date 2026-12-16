@@ -186,7 +186,15 @@ async fn prepare_root(
     let is_present = tokio::fs::try_exists(&root.path)
         .await
         .map_err(root_failure)?;
-    if is_present || root.is_created_when_missing {
+    // A settings file may itself be atomically replaced. Watch its parent so the new
+    // directory entry continues to be observed.
+    if root.is_created_when_missing
+        || (is_present
+            && tokio::fs::metadata(&root.path)
+                .await
+                .map_err(root_failure)?
+                .is_dir())
+    {
         if !is_present {
             tokio::fs::create_dir_all(&root.path)
                 .await

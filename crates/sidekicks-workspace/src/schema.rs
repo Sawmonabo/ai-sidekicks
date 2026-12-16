@@ -117,14 +117,17 @@ CREATE TABLE projects (
 -- out, so no credential is kept, and two starts differing only in their credentials answer the
 -- first project. parent_folder, place and rerun_project_id are the request's parentFolder, place
 -- and projectId as sent, each NULL when it named none; place is stored as projects.place stores
--- it. Forgetting the project deletes its keys, after which a resend is a new start.
+-- it. Cancel can arrive before Start, so a canceled key alone also occupies its place.
 CREATE TABLE project_clone_requests (
   client_idempotency_key TEXT PRIMARY KEY,
-  project_id             TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-  clone_url              TEXT NOT NULL,
+  project_id             TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  clone_url              TEXT,
   parent_folder          TEXT,
   place                  TEXT,
-  rerun_project_id       TEXT
+  rerun_project_id       TEXT,
+  canceled               INTEGER NOT NULL DEFAULT 0 CHECK (canceled IN (0, 1)),
+  CHECK ((project_id IS NULL) = (clone_url IS NULL)),
+  CHECK ((project_id IS NULL) = (canceled = 1))
 ) STRICT;
 
 -- A mount belongs to the machine, not to a session. local_path is what the

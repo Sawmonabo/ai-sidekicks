@@ -19,13 +19,6 @@ use sidekicks_store::database::statement::{
 /// What the status rules read of a going run's steps, kept as counts so a write or the fold keeps
 /// them as it applies each change rather than scanning the run again.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tick's commit and the engine's projection, which keep a going run's status"
-    )
-)]
 pub(crate) struct RunStepCounts {
     /// True once any step of the run was admitted.
     pub(crate) has_admitted_step: bool,
@@ -37,8 +30,8 @@ pub(crate) struct RunStepCounts {
     pub(crate) pending: usize,
     /// Steps `waiting`, whatever the cause.
     pub(crate) waiting: usize,
-    /// Waiting steps parked on a spent provider account.
-    pub(crate) account_waits: usize,
+    /// Waits on an account or a timer, which count toward the run cap.
+    pub(crate) automatic_waits: usize,
     /// Failed steps whose failure parks the run: failed under `onError: stop`.
     pub(crate) parking_failures: usize,
     /// Stopped steps, each of which the daemon's stop cut and parks the run.
@@ -102,8 +95,13 @@ impl RunStepCounts {
             | WorkflowStepStatus::Canceled => return,
         };
         shift(counted, is_in);
-        if status == WorkflowStepStatus::Waiting && wait_cause == Some(WorkflowWaitCause::Account) {
-            shift(&mut self.account_waits, is_in);
+        if status == WorkflowStepStatus::Waiting
+            && matches!(
+                wait_cause,
+                Some(WorkflowWaitCause::Account | WorkflowWaitCause::Timer)
+            )
+        {
+            shift(&mut self.automatic_waits, is_in);
         }
     }
 }
@@ -122,13 +120,6 @@ fn shift(count: &mut usize, is_in: bool) {
 /// A going run's status as its steps give it. The ended statuses never come from here: each comes
 /// only from its own run event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tick's commit and the engine's projection, which keep a going run's status"
-    )
-)]
 pub(crate) enum GoingRunStatus {
     /// No step admitted yet.
     New,
@@ -148,13 +139,6 @@ pub(crate) enum GoingRunStatus {
 /// The status `counts` give a going run, by the first rule that holds: nothing admitted is new; a
 /// step running, held for memory or pending, with no park, is running; a waiting step is waiting;
 /// a failed park is a parked failure; a stopped park is a stopped park; else every step settled.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tick's commit and the engine's projection, which keep a going run's status"
-    )
-)]
 pub(crate) fn going_run_status(counts: &RunStepCounts) -> GoingRunStatus {
     let has_failed_park = counts.parking_failures > 0;
     let has_stopped_park = counts.parking_stops > 0;
@@ -190,13 +174,6 @@ pub(crate) enum RunStatusChange {
 /// The run event the move from `before` to `after` implies, or `None` where the move has none:
 /// the first admission's own event starts the run, an unchanged status repeats nothing, and a
 /// settled run's ending decides what it writes.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tick's commit and the engine's projection, which keep a going run's status"
-    )
-)]
 pub(crate) fn run_status_change(
     before: GoingRunStatus,
     after: GoingRunStatus,
@@ -229,7 +206,7 @@ pub(crate) struct RunPersonWait {
 }
 
 /// The person-wait columns after a change at `at`: a `Waiting` change opens a wait at `at` where
-/// no step holds an account wait; a `Resumed`, `FailedPark` or `StoppedPark` change, or
+/// no step holds an automatic wait; a `Resumed`, `FailedPark` or `StoppedPark` change, or
 /// `leaves_waiting` (which
 /// the ending, Cancel and the crash sweep pass), closes an open one, adding the whole milliseconds
 /// since it opened, never fewer than 0; anything else leaves the columns as they are.
@@ -237,7 +214,7 @@ pub(crate) fn person_wait_after(
     before: RunPersonWait,
     change: Option<RunStatusChange>,
     leaves_waiting: bool,
-    account_waits: usize,
+    automatic_waits: usize,
     at: &WireInstant,
 ) -> RunPersonWait {
     let closes = leaves_waiting
@@ -256,7 +233,7 @@ pub(crate) fn person_wait_after(
                 .total_ms
                 .saturating_add(whole_milliseconds_between(&since, at)),
         },
-        None if change == Some(RunStatusChange::Waiting) && account_waits == 0 => RunPersonWait {
+        None if change == Some(RunStatusChange::Waiting) && automatic_waits == 0 => RunPersonWait {
             since: Some(at.clone()),
             total_ms: before.total_ms,
         },

@@ -17,8 +17,8 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::repo::clone::{
-    ProjectCloneFailedStep, ProjectCloneFolderReadRequest, ProjectCloneStartRequest,
-    ProjectCloneStatus,
+    ClonePullId, ProjectCloneCancelRequest, ProjectCloneFailedStep, ProjectCloneFolderReadRequest,
+    ProjectCloneRefusedDetails, ProjectCloneStartRequest, ProjectCloneStatus,
 };
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -37,6 +37,7 @@ use tempfile::TempDir;
 
 use super::{CloneAttachedListener, CloneService, CloneServiceDeps, CloneServiceError};
 use crate::clone::askpass::broker::AskpassBroker;
+use crate::clone::card::CloneActivity;
 use crate::clone::destination::{make_staged_clone, name_staged_clone};
 use crate::clone::requests::CLONE_REQUESTS_STATEMENT_CAPACITY;
 use crate::event_emitter::WorkspaceEventEmitter;
@@ -242,6 +243,26 @@ async fn a_clone_with_a_submodule_attaches_and_its_key_answers_a_resend_and_refu
     let source = source.to_str().expect("a scratch path is text");
     let request = start_request(source, &folder.join("projects"), &key);
 
+    // A cancellation can reach the service while its start waits behind another project.
+    let hold = service.starts.acquire(()).await;
+    let withdrawn = start_request(source, &folder.join("projects"), &new_key());
+    let target = ProjectCloneCancelRequest::Start {
+        client_idempotency_key: withdrawn.client_idempotency_key.clone(),
+    };
+    let mut late = std::pin::pin!(service.start_clone(withdrawn));
+    let mut cancel = std::pin::pin!(service.cancel(&target));
+    assert!(futures::poll!(late.as_mut()).is_pending());
+    assert!(futures::poll!(cancel.as_mut()).is_pending());
+    drop(hold);
+    let (answer, stopped) = tokio::join!(late, cancel);
+    stopped.expect("the queued start was withdrawn");
+    assert!(matches!(
+        answer,
+        Err(CloneServiceError::Refused(RepoRefusal::CloneRefused {
+            details: ProjectCloneRefusedDetails::Canceled {},
+        }))
+    ));
+
     let before = harness.commits();
     let started = service
         .start_clone(request.clone())
@@ -336,6 +357,59 @@ async fn a_clone_with_a_submodule_attaches_and_its_key_answers_a_resend_and_refu
         ),
         "the attached project is named: {refused:?}"
     );
+
+    // A pending start can resolve to a project with its own large-file pull. Neither withdrawing
+    // that start nor a late cancel for an earlier pull can stop the live one.
+    let pull = || ProjectCloneCancelRequest::LargeFiles {
+        project_id,
+        pull_id: ClonePullId::try_from(mint_uuid_v7()).expect("a minted UUID is a pull id"),
+    };
+    let running = pull();
+    let activity = CloneActivity::new(running.clone());
+    let stopped = activity.cancel().clone();
+    activity.ended().cancel();
+    assert!(service.cards.begin(project_id, activity, None));
+    service
+        .cancel(&pull())
+        .await
+        .expect("a stale cancel succeeds");
+    // Exercise both possible arrival orders, even when a cancellation reply is lost.
+    for client_idempotency_key in [attached_key, new_key()] {
+        let cancel = ProjectCloneCancelRequest::Start {
+            client_idempotency_key: client_idempotency_key.clone(),
+        };
+        service
+            .cancel(&cancel)
+            .await
+            .expect("the start is withdrawn");
+        service
+            .cancel(&cancel)
+            .await
+            .expect("a withdrawal can be repeated");
+        let late = start_request(source, &folder.join("projects"), &client_idempotency_key);
+        assert!(matches!(
+            service.start_clone(late).await,
+            Err(CloneServiceError::Refused(RepoRefusal::CloneRefused {
+                details: ProjectCloneRefusedDetails::Canceled {},
+            }))
+        ));
+    }
+    assert!(!stopped.is_cancelled());
+    assert_eq!(
+        service
+            .start_clone(request)
+            .await
+            .expect("the original answers"),
+        started
+    );
+    service
+        .cancel(&running)
+        .await
+        .expect("the named pull stops");
+    assert!(stopped.is_cancelled());
+    service
+        .cards
+        .end(project_id, ProjectCloneStatus::Done { project_id });
     service.close(WAIT).await.expect("the service closes");
 }
 

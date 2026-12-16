@@ -45,6 +45,7 @@ use sidekicks_provider::driver::diagnostics::{
 };
 use sidekicks_provider::driver::ports::{
     ContinueGivenBackListener, DriverPorts, LeadFreeRunner, ProcessGoneListener, SessionPlace,
+    SessionTitleListener,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::ResumeSessionParams;
@@ -203,6 +204,8 @@ pub(crate) struct DriverPortOwners {
     /// The run queue's delivery, which hears of each message a provider took, refused or gave
     /// back, and holds the messages waiting for paused runs.
     pub(crate) queue_delivery: QueueDelivery,
+    /// The session changes that hear about provider names.
+    pub(crate) session_titles: Arc<dyn SessionTitleListener>,
     /// The run queue's intake of a session's provider process that ended.
     pub(crate) process_gone: Arc<dyn ProcessGoneListener>,
     /// The run queue's intake of a held lead's continue its provider did not carry.
@@ -478,6 +481,9 @@ pub(crate) fn register_driver_ports(
         .message_given_back
         .register(Arc::clone(&queue_delivery) as _)?;
     ports.continued_messages.register(queue_delivery)?;
+    ports
+        .session_titles
+        .register(Arc::downgrade(&owners.session_titles))?;
     ports.process_gone.register(owners.process_gone)?;
     ports
         .continue_given_back

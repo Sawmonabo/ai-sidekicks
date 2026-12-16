@@ -5,7 +5,10 @@
 import { FILE_PATH_MAX_LEN } from "@ai-sidekicks/contracts/free-form-string";
 import { isWorkflowConditionMet } from "@ai-sidekicks/contracts/workflow/definition/check";
 import type { WorkflowParamSpec } from "@ai-sidekicks/contracts/workflow/kind";
-import type { WorkflowHumanFormPathAnswer } from "@ai-sidekicks/contracts/workflow/run/step/methods";
+import type {
+  WorkflowHumanFormPathAnswer,
+  WorkflowHumanFormDraftUpdateRequest,
+} from "@ai-sidekicks/contracts/workflow/run/step/methods";
 import { parse as parseWithErrors, type ParseError } from "jsonc-parser";
 
 import type { PickedFolder } from "#shared/preload-api.js";
@@ -34,13 +37,17 @@ export type ParamAnswerCheck =
 export function seedParamAnswers(
   fields: readonly WorkflowParamSpec[],
   saved?: Readonly<Record<string, unknown>>,
+  folders?: ReadonlyMap<string, PickedFolder>,
+  prefix = "",
 ): ParamAnswers {
   const answers: Record<string, unknown> = {};
   for (const field of fields) {
     const hasSaved = saved !== undefined && Object.hasOwn(saved, field.id);
     const savedAnswer = hasSaved ? saved[field.id] : undefined;
     if (field.type === "collection") {
-      answers[field.id] = seedCollection(field, savedAnswer);
+      answers[field.id] = seedCollection(field, savedAnswer, folders, prefix + field.id);
+    } else if (field.type === "path") {
+      answers[field.id] = folders?.get(prefix + field.id);
     } else if (hasSaved) {
       answers[field.id] = savedAnswer;
     } else if (field.default !== undefined) {
@@ -125,29 +132,42 @@ export function readPickedFolder(answer: unknown): PickedFolder | undefined {
     : undefined;
 }
 
-/**
- * The answers as a draft may keep them: every answer but a secret's and a path's, at every depth.
- * A secret typed into a form never leaves the window until the form is sent, and a path's answer
- * is a folder token that holds only for the page that picked it.
- */
+/** Save even unfinished text, omit secrets, and carry folder tokens apart for the relay. */
 export function draftParamAnswers(
   fields: readonly WorkflowParamSpec[],
   answers: ParamAnswers,
-): ParamAnswers {
+): Pick<WorkflowHumanFormDraftUpdateRequest, "formState" | "paths"> {
+  const paths: WorkflowHumanFormPathAnswer[] = [];
+  const formState = draftFieldList(fields, answers, "", paths);
+  return paths.length === 0 ? { formState } : { formState, paths };
+}
+
+function draftFieldList(
+  fields: readonly WorkflowParamSpec[],
+  answers: ParamAnswers,
+  prefix: string,
+  paths: WorkflowHumanFormPathAnswer[],
+): Record<string, unknown> {
   const draft: Record<string, unknown> = {};
   for (const field of fields) {
-    if (field.type === "secret" || field.type === "path" || !Object.hasOwn(answers, field.id)) {
+    if (field.type === "secret" || !Object.hasOwn(answers, field.id)) {
       continue;
     }
     const answer = answers[field.id];
-    if (field.type !== "collection") {
+    const place = prefix + field.id;
+    if (field.type === "path") {
+      const folder = readPickedFolder(answer);
+      if (folder !== undefined) {
+        paths.push({ field: place, path: folder.ref });
+      }
+    } else if (field.type !== "collection") {
       draft[field.id] = answer;
     } else if (Array.isArray(answer)) {
-      draft[field.id] = answer.map((entry) =>
-        draftParamAnswers(field.fields, readRecord(entry) ?? {}),
+      draft[field.id] = answer.map((entry, index) =>
+        draftFieldList(field.fields, readRecord(entry) ?? {}, `${place}.${index}.`, paths),
       );
     } else {
-      draft[field.id] = draftParamAnswers(field.fields, readRecord(answer) ?? {});
+      draft[field.id] = draftFieldList(field.fields, readRecord(answer) ?? {}, `${place}.`, paths);
     }
   }
   return draft;
@@ -169,13 +189,20 @@ type LeafOutcome =
   | { readonly kind: "empty" }
   | { readonly kind: "refused"; readonly issue: string };
 
-function seedCollection(field: CollectionParamSpec, savedAnswer: unknown): unknown {
+function seedCollection(
+  field: CollectionParamSpec,
+  savedAnswer: unknown,
+  folders: ReadonlyMap<string, PickedFolder> | undefined,
+  place: string,
+): unknown {
   if (field.multiple === true) {
     return Array.isArray(savedAnswer)
-      ? savedAnswer.map((entry) => seedParamAnswers(field.fields, readRecord(entry)))
+      ? savedAnswer.map((entry, index) =>
+          seedParamAnswers(field.fields, readRecord(entry), folders, `${place}.${index}.`),
+        )
       : [];
   }
-  return seedParamAnswers(field.fields, readRecord(savedAnswer));
+  return seedParamAnswers(field.fields, readRecord(savedAnswer), folders, `${place}.`);
 }
 
 // A number field edits text and a JSON field edits source, so their defaults open as text.

@@ -6,7 +6,9 @@
 //! follows the attachments start, and the idle sleep, begin once the start's recovery pass has
 //! settled the runs.
 
-use std::path::PathBuf;
+use crate::daemon::process::repo_services::RepoServices;
+use sidekicks_session::checkpoints::put_back::CheckpointFiles;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 
 use futures::future::BoxFuture;
@@ -111,6 +113,8 @@ use crate::ipc::handlers::run::safety_holds::RunSafetyHolds;
 
 /// What the session services are built from.
 pub(crate) struct SessionServiceStart {
+    /// Also receives the runs a driver reopens on its own.
+    pub(crate) resumed_runs: Arc<PortRegistration<Arc<dyn ResumedRunsIngress>>>,
     /// The daemon's one read pool.
     pub(crate) reads: Arc<DatabaseReadPool>,
     /// The daemon's one writer.
@@ -237,10 +241,6 @@ pub(crate) struct SessionServices {
     /// Records, accepts and dispatches interventions.
     pub(crate) interventions: Arc<InterventionService>,
     /// Runs every undo in its one order.
-    #[expect(
-        dead_code,
-        reason = "the undo's handler and recovery's undo to where both sides agree call it"
-    )]
     pub(crate) undo: Arc<UndoService>,
     /// Pauses and resumes runs.
     pub(crate) pauses: Arc<RunPauseControl>,
@@ -345,6 +345,7 @@ pub(crate) fn build_session_services(
     start: SessionServiceStart,
 ) -> Result<SessionServices, SessionServiceStartError> {
     let SessionServiceStart {
+        resumed_runs,
         reads,
         writer,
         event_log,
@@ -418,6 +419,7 @@ pub(crate) fn build_session_services(
     ));
     let sweep_packing = Arc::clone(&packing);
     let command_windows = Arc::new(CommandWindows::new(CommandWindowsDeps {
+        file_writes: edit_checkpoints.file_writes.clone(),
         pool: Arc::clone(&reads),
         writer: Arc::clone(&writer),
         captures: command_captures,
@@ -445,7 +447,7 @@ pub(crate) fn build_session_services(
         background_work,
         postures: Arc::clone(&execution_postures),
         authorizer,
-        data_folder,
+        data_folder: data_folder.clone(),
         read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
     };
     let open_sessions = OpenSessions::new(&followers);
@@ -537,7 +539,6 @@ pub(crate) fn build_session_services(
         running_commands: Arc::clone(&running_commands),
         scheduler,
     });
-    let resumed_runs = Arc::new(PortRegistration::new("resumed runs"));
     let questions = Arc::new(QuestionsService::new(
         Arc::clone(&appender),
         Arc::clone(&reads),
@@ -548,6 +549,7 @@ pub(crate) fn build_session_services(
     // The sweep stops through the interventions, which the queue over these sessions builds.
     let helper_sweep = Arc::new(PortRegistration::new("helper sweep"));
     let provider_sessions = Arc::new(ProviderSessions::new(ProviderSessionsDeps {
+        data_folder,
         pool: Arc::clone(&reads),
         appender: Arc::clone(&appender),
         binding_cursors: Arc::clone(&binding_cursors),
@@ -778,6 +780,9 @@ impl SessionAttachments {
             related_rescoring,
             auto_titling,
         } = self;
+        if let Err(error) = services.changes.voice.close(None).await {
+            tracing::error!(%error, "could not settle voice during shutdown");
+        }
         services.idle_sleep.stop().await;
         let recording = services.chat_version_recording.take();
         let chat_versions = async {
@@ -826,3 +831,22 @@ fn console_helper(daemon_program: PathBuf) -> Result<CommandLine, SessionService
 
 #[cfg(test)]
 mod tests;
+
+impl SessionServices {
+    /// Shares captures and checkout leases between forks and undo.
+    pub(crate) fn checkpoint_files(
+        &self,
+        reads: &Arc<DatabaseReadPool>,
+        data_folder: &Path,
+        repo: &RepoServices,
+    ) -> Arc<CheckpointFiles> {
+        Arc::new(CheckpointFiles {
+            reads: Arc::clone(reads),
+            windows: Arc::clone(&self.command_windows),
+            turn_capture: Arc::clone(&self.turn_capture),
+            data_folder: data_folder.to_path_buf(),
+            checkout_lock: Arc::clone(&repo.checkout_lock),
+            folder_work: repo.packing.folder_work().clone(),
+        })
+    }
+}

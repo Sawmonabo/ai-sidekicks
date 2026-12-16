@@ -9,12 +9,13 @@ use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use tokio_util::sync::CancellationToken;
 
 use super::StepDispatch;
-use crate::engine::event_record::EngineFault;
+use crate::engine::event_record::{EngineFault, EngineIntent, EngineOutcome};
 use crate::engine::ports::WorkflowNodeKey;
 use crate::engine::tick::node_settings::main_inputs;
 use crate::engine::tick::{ReadyStep, RunScope, RunSnapshot};
 use crate::expressions::bindings::ExpressionBindings;
 use crate::expressions::lineage::StepKey;
+use crate::kinds::code::CODE_KIND;
 use crate::kinds::step_context::{StepContext, StepContextParts, StepParams};
 use crate::kinds::{NodeKind, StepFailure, uncoded_step_error};
 use crate::secrets::resolution::resolve_node_secrets;
@@ -26,8 +27,32 @@ impl StepDispatch {
     /// Its inputs arrive already cut for an execute-once node. Reports nothing; fails
     /// with [`StepFailure::Failed`] when a secret, a param or a template does, recording a failed
     /// keychain or secret read with its causes in the engine's record first.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) async fn launch(
+        &self,
+        scope: &RunScope,
+        snapshot: &RunSnapshot,
+        ready: &ReadyStep,
+        kind: &NodeKind,
+        cancel: CancellationToken,
+    ) -> Result<StepContext, StepFailure> {
+        let record = self
+            .recorder
+            .for_run(scope.run_id, Arc::clone(&scope.redaction));
+        let intent = record
+            .intent(Some(&ready.step), EngineIntent::DispatchingStep)
+            .await;
+        let context = self
+            .prepare_context(scope, snapshot, ready, kind, cancel)
+            .await;
+        let outcome = match &context {
+            Ok(_) => EngineOutcome::Done,
+            Err(failure) => EngineOutcome::LaunchFailed(failure),
+        };
+        record.outcome(intent, outcome).await;
+        context
+    }
+
+    async fn prepare_context(
         &self,
         scope: &RunScope,
         snapshot: &RunSnapshot,
@@ -57,9 +82,11 @@ impl StepDispatch {
                 return Err(StepFailure::Failed(Box::new(refusal.into())));
             }
         };
-        let (params, templates) = StepParams::read(&node.params).map_err(|refusal| {
-            StepFailure::Failed(Box::new(uncoded_step_error(refusal.to_string())))
-        })?;
+        let is_code = kind.spec.kind.0.as_str() == CODE_KIND;
+        let (params, templates) = StepParams::read(&node.params, kind.shell_line_param, is_code)
+            .map_err(|refusal| {
+                StepFailure::Failed(Box::new(uncoded_step_error(refusal.to_string())))
+            })?;
         let expressions = if templates.is_empty() {
             None
         } else {
@@ -95,14 +122,24 @@ impl StepDispatch {
             Some(opened)
         };
         Ok(StepContext::new(StepContextParts {
+            file_writes: self.ports.file_writes.clone(),
             session_id: scope.session_id,
             step: ready.step.clone(),
+            workflow_version_id: scope.workflow_version_id,
             node_key: WorkflowNodeKey::new(scope.workflow_id, &node.id),
             node_name: node.name.clone(),
+            loop_batch: snapshot.loop_passes.get(&node.id).map(|pass| {
+                crate::kinds::flow::loop_items::LoopBatch {
+                    pass: Arc::clone(pass),
+                    outputs: Arc::clone(&snapshot.outputs),
+                    execute_once: node.execute_once == Some(true),
+                }
+            }),
             run_index: ready.run_index,
             permission_level: snapshot.permission_level,
             working_folder: scope.working_folder.clone(),
             provider: scope.provider.clone(),
+            environment_rows: Arc::clone(&scope.environment_rows),
             secrets,
             cancel,
             redaction: Arc::clone(&scope.redaction),

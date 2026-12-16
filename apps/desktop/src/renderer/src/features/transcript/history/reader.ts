@@ -116,17 +116,8 @@ export class TranscriptHistoryReader {
   #hasInsideReadFailed = false;
   /** The last row a link asked for that the daemon said no row stands at. */
   #missingRowCursor: EventCursor | undefined;
-  /**
-   * The failed reads the session's catch-up line offers again, by where they read: each sends its
-   * read again, answering whether there was still one to send.
-   */
-  readonly #catchUpRetries = new Map<CatchUpReadPlace, () => boolean>();
-  /** This reader on the session's catch-up line while a read it offers again stands failed. */
-  readonly #catchUpRead: DependentRead = {
-    requestRead: () => {
-      this.#retryForCatchUp();
-    },
-  };
+  /** Each failed place gets its own retries. A retry due during a page read waits its turn. */
+  readonly #catchUpRetries = new Map<CatchUpReadPlace, CatchUpRead>();
   /** The viewport the transcript is laid out in, while one is. */
   #measure: TranscriptStretchMeasure | undefined;
   /** The state last read; it stands while the reader and each edge's `hasMore` stay put. */
@@ -150,8 +141,9 @@ export class TranscriptHistoryReader {
   /** Ends the read line: the read in flight stops and nothing it brings lands. */
   public abandonReads(): void {
     this.#readLine.abandon();
-    this.#catchUpRetries.clear();
-    this.#sessionStore.failedDependentReads.forget(this.#catchUpRead);
+    for (const place of this.#catchUpRetries.keys()) {
+      this.#settleCatchUp(place);
+    }
   }
 
   /**
@@ -342,7 +334,7 @@ export class TranscriptHistoryReader {
         this.#recordCause("history-read-refused", refusalDetail(reply.refusal));
         return;
       }
-      const page = readTranscriptPage(reply.value);
+      const page = readTranscriptPage(reply);
       beforePageLands();
       this.#sessionStore.replaceWithLogEndPage(pending.side === "head" ? "start" : "end", page);
     } finally {
@@ -370,13 +362,14 @@ export class TranscriptHistoryReader {
       }
       if (reply.status === "refused") {
         if (reply.refusal.code === TRANSCRIPT_ROW_NOT_FOUND_CODE) {
+          this.#settleCatchUp("row");
           this.#missingRowCursor = rowCursor;
           return;
         }
         this.#failRowRead(retry, refusalDetail(reply.refusal));
         return;
       }
-      this.#sessionStore.replaceWithLogEndPage("end", readTranscriptPage(reply.value));
+      this.#sessionStore.replaceWithLogEndPage("end", readTranscriptPage(reply));
       this.#settleCatchUp("row");
     } finally {
       this.#endRead(readNumber);
@@ -421,7 +414,7 @@ export class TranscriptHistoryReader {
         if (this.#edgeOf(side).cursor !== cursorOf(side, request)) {
           return;
         }
-        const page = readTranscriptPage(reply.value);
+        const page = readTranscriptPage(reply);
         if (side === "head") {
           this.#sessionStore.prependEarlierEvents(page);
         } else {
@@ -472,7 +465,7 @@ export class TranscriptHistoryReader {
         this.#failInsideRead(retry, refusalDetail(reply.refusal));
         return;
       }
-      this.#sessionStore.readReleasedStretch(stretch, direction, readTranscriptPage(reply.value));
+      this.#sessionStore.readReleasedStretch(stretch, direction, readTranscriptPage(reply));
       this.#settleCatchUp("inside");
     } finally {
       this.#endRead(readNumber);
@@ -526,6 +519,7 @@ export class TranscriptHistoryReader {
   #endRead(readNumber: number): void {
     if (this.#readCount === readNumber) {
       this.#readingSide = undefined;
+      this.#retryForCatchUp();
     }
     this.#announceChange();
   }
@@ -585,25 +579,40 @@ export class TranscriptHistoryReader {
   }
 
   #offerOnCatchUpLine(place: CatchUpReadPlace, retry: () => boolean): void {
-    this.#catchUpRetries.set(place, retry);
-    this.#sessionStore.failedDependentReads.markFailed(this.#catchUpRead);
+    const read: CatchUpRead = this.#catchUpRetries.get(place) ?? {
+      retry,
+      isDue: false,
+      requestRead: () => {
+        read.isDue = true;
+        this.#retryForCatchUp();
+      },
+    };
+    read.retry = retry;
+    read.isDue = false;
+    this.#catchUpRetries.set(place, read);
+    this.#sessionStore.failedDependentReads.markFailed(read, this.#clock);
   }
 
   /** A page landed where a failed read stood, so the catch-up line no longer offers that one. */
   #settleCatchUp(place: CatchUpReadPlace): void {
-    if (this.#catchUpRetries.delete(place) && this.#catchUpRetries.size === 0) {
-      this.#sessionStore.failedDependentReads.forget(this.#catchUpRead);
+    const read = this.#catchUpRetries.get(place);
+    if (read !== undefined) {
+      this.#catchUpRetries.delete(place);
+      this.#sessionStore.failedDependentReads.forget(read);
     }
   }
 
-  /**
-   * The catch-up line's `Try again`: the first failed read that still has one to send is sent
-   * again, as reads go one at a time; a read with nothing left to send is no longer offered, and
-   * another failed read stays offered for the next press.
-   */
+  /** Only one page reads at once. A moved edge can leave nothing to ask for. */
   #retryForCatchUp(): void {
-    for (const [place, retry] of this.#catchUpRetries) {
-      if (retry()) {
+    if (this.#readingSide !== undefined) {
+      return;
+    }
+    for (const [place, read] of this.#catchUpRetries) {
+      if (!read.isDue) {
+        continue;
+      }
+      read.isDue = false;
+      if (read.retry()) {
         return;
       }
       this.#settleCatchUp(place);
@@ -670,6 +679,11 @@ const TRANSCRIPT_ROW_NOT_FOUND_CODE = "transcript.row.notFound" satisfies Refusa
 
 /** The reads the catch-up line offers again: toward the tail, inside the window, around a row. */
 type CatchUpReadPlace = Exclude<HistoryReadPlace, "head">;
+
+interface CatchUpRead extends DependentRead {
+  retry: () => boolean;
+  isDue: boolean;
+}
 
 /** What a refused read says of why, for the diagnostic capture. */
 function refusalDetail(refusal: { readonly code: string; readonly detail: string }): string {

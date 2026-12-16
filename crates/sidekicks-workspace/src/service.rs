@@ -42,8 +42,7 @@ use sidekicks_contracts::repo::mount::{
 };
 use sidekicks_contracts::repo::workspace::{WorkspaceBindRequest, WorkspaceBindResponse};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::{UuidText, mint_uuid_v7};
-use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::domain_error::DomainError;
@@ -55,9 +54,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::schema::session_directory::read_session_state_through;
-use sidekicks_store::database::statement::{
-    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
-};
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, text_column,
 };
@@ -84,6 +81,7 @@ use crate::trust_envelope::{
     AdmittedExecutionRoot, WorkspaceExecutionRootCandidate, validate_execution_root,
 };
 
+pub mod binding;
 pub(crate) mod list;
 pub(crate) mod preparation;
 
@@ -417,7 +415,7 @@ impl WorkspaceService {
             session_id,
             repo_mount_id,
             execution_mode,
-            named_folder,
+            named_folder: _,
             workflow_run_id,
         } = target;
         if !self.session_exists(session_id).await? {
@@ -438,53 +436,11 @@ impl WorkspaceService {
             return Ok(bound);
         }
 
-        // A bind that names no folder roots at the working tree the person attached, never at the
-        // repository's main checkout.
-        let picked = named_folder.unwrap_or(&mount.local_path);
-        let mut admitted = self.admit_on_healthy_mount(&mount, picked, None).await?;
-        // Held until the insert commits, so the cleanup never deletes the checkout under it; a
-        // bind that waited out a deletion there is admitted again, and holds again where its
-        // checkout now is.
-        let _written = loop {
-            let written = self
-                .occupancy
-                .hold_folder_for_write(&admitted.checkout_root)
-                .await
-                .map_err(WorkspaceServiceError::Folder)?;
-            if !written.has_waited {
-                break written;
-            }
-            let readmitted = self.admit_on_healthy_mount(&mount, picked, None).await?;
-            let is_same_checkout = readmitted.checkout_root == admitted.checkout_root;
-            admitted = readmitted;
-            if is_same_checkout {
-                break written;
-            }
-        };
-        let bound_root = if named_folder.is_some() {
-            &admitted.execution_root
-        } else {
-            &admitted.checkout_root
-        };
-        let workspace_id = new_workspace_id();
-        let workflow_run_text = workflow_run_id.map(|workflow_run_id| workflow_run_id.text());
-        let insert = WriteStatement {
-            sql: Cow::Borrowed(BIND_WORKSPACE_SQL.as_str()),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@id", workspace_id.text().as_str()),
-                text_binding("@session_id", session_id.text().as_str()),
-                text_binding("@repo_mount_id", repo_mount_id.text().as_str()),
-                text_binding("@execution_mode", <&'static str>::from(execution_mode)),
-                text_binding("@bound_root", &bound_root.to_string_lossy()),
-                text_binding("@checkout_root", &admitted.checkout_root.to_string_lossy()),
-                nullable_text_binding(
-                    "@workflow_run_id",
-                    workflow_run_text.as_ref().map(UuidText::as_str),
-                ),
-                text_binding("@now", WireInstant::now().as_str()),
-            ]),
-            expected_row_count: Some(1),
-        };
+        let binding::PendingBinding {
+            workspace_id,
+            insert,
+            hold: _hold,
+        } = self.prepare_binding(&mount, &target).await?;
         // A session's own workspace's birth event names the mount, the one place a transcript
         // reader learns which mount the workspace is on; a run-owned one writes no event.
         let appended = self

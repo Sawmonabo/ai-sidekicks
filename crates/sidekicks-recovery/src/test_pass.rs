@@ -350,7 +350,7 @@ impl PassFixture {
             Arc::clone(&store.writer),
         ));
         let providers = Arc::new(registry_of_first_providers(drivers));
-        let provider_sessions = resuming_provider_sessions(&store, &engine, &providers);
+        let provider_sessions = resuming_provider_sessions(&store, &engine, &providers, &status);
         Self {
             store,
             engine,
@@ -735,6 +735,7 @@ fn resuming_provider_sessions(
     store: &ArtifactTestStore,
     engine: &Arc<RunEngine>,
     providers: &Arc<ProviderRegistry>,
+    status: &Arc<RecoveryStatusTracker>,
 ) -> Arc<ProviderSessions> {
     let resumed_runs = Arc::new(PortRegistration::new("resumed runs"));
     let provider_sessions = test_provider_sessions(
@@ -747,8 +748,14 @@ fn resuming_provider_sessions(
     );
     resumed_runs
         .register(Arc::new(ResumedRunsFinalize::new(ResumedRunsFinalizeDeps {
-            reads: Arc::clone(&store.reads),
-            run_engine: Arc::clone(engine),
+            decisions: Arc::new(crate::divergence::RecoveryDecisions::new(
+                Arc::clone(&store.reads),
+                Arc::clone(engine),
+                Arc::clone(&store.appender),
+                Arc::clone(status),
+                std::sync::Weak::new(),
+                std::sync::Weak::new(),
+            )),
             delivery: test_delivery(
                 Arc::clone(&store.reads),
                 Arc::clone(&store.event_log),
@@ -774,4 +781,22 @@ struct RecoveryServices {
     restart_settle: Arc<RestartSettle>,
     damaged_history: Arc<DamagedHistory>,
     stop_intent: Arc<StopIntentFile>,
+}
+
+/// A resumed conversation matching every anchor the test recorded.
+pub(crate) fn expect_agreement(
+    driver: &mut sidekicks_provider::driver::contract::MockProviderDriver,
+) {
+    driver.expect_read_record_after().returning(|params| {
+        Box::pin(async move {
+            Ok(sidekicks_provider::driver::record_reading::RecordReading {
+                agreed_anchor: params.anchors.last().map(|anchor| anchor.anchor.clone()),
+                provider_steps: Vec::new(),
+                missing_turn_openings: Vec::new(),
+            })
+        })
+    });
+    driver
+        .expect_release_resumed_deliveries()
+        .returning(|_, _| Box::pin(async { Ok(()) }));
 }

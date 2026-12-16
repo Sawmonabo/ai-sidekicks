@@ -9,7 +9,7 @@ import {
 } from "../../sign-in/flow.js";
 import { TOKEN_KEPT_WORDS, type SecretsPlace } from "../../secrets-place.js";
 import { RegistrationOutcomeLine } from "../RegistrationOutcomeLine.js";
-import { takeWriteOnlyValue } from "#renderer/features/settings/write-only-field.js";
+import { takeWriteOnlyValue } from "#renderer/lib/write-only-field.js";
 
 /**
  * The field a token or API-key account whose login expired takes its freshly minted token in.

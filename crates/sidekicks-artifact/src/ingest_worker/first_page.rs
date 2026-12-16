@@ -1,4 +1,4 @@
-//! A PDF's first page read and drawn with PDFium, bound from the folder of the running program.
+//! A PDF's first page read and drawn with `PDFium`, bound from the folder of the running program.
 
 use std::io::{self, Cursor};
 use std::path::PathBuf;
@@ -32,10 +32,10 @@ pub struct DrawnFirstPage {
 /// Why a PDF's first page could not be read or drawn.
 #[derive(Debug, thiserror::Error)]
 pub enum FirstPageError {
-    /// The folder of the running program could not be read, so PDFium could not be found.
+    /// The folder of the running program could not be read, so `PDFium` could not be found.
     #[error("the program's folder could not be read: {0}")]
     ProgramFolder(#[source] io::Error),
-    /// PDFium could not be loaded, or it refused the file or the drawing.
+    /// `PDFium` could not be loaded, or it refused the file or the drawing.
     #[error("PDFium failed: {0}")]
     Pdfium(#[from] PdfiumError),
     /// The PDF holds no page.
@@ -79,7 +79,7 @@ pub fn draw_first_page(file_bytes: &[u8]) -> Result<DrawnFirstPage, FirstPageErr
     })
 }
 
-/// Loads PDFium from beside the running program, as the shipped layout places it.
+/// Loads `PDFium` from beside the running program, as the shipped layout places it.
 fn bind_pdfium() -> Result<Pdfium, FirstPageError> {
     let program = std::env::current_exe().map_err(FirstPageError::ProgramFolder)?;
     let folder = program.parent().map_or_else(PathBuf::new, PathBuf::from);
@@ -94,7 +94,7 @@ fn page_count(pages: i32) -> Result<u32, FirstPageError> {
         .ok_or(FirstPageError::NoPage)
 }
 
-/// The drawn length in PDFium's pixel type; a page is far below `i32::MAX` pixels long.
+/// The drawn length in `PDFium`'s pixel type; a page is far below `i32::MAX` pixels long.
 fn pixel_length(points: f32) -> i32 {
     i32::try_from(drawn_pixels(points)).unwrap_or(i32::MAX)
 }

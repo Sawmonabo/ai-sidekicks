@@ -1,14 +1,14 @@
 import { useMemo, useSyncExternalStore, type ReactNode } from "react";
 
+import { AGENT_PROVIDER_BINDING_CHANGED_EVENT } from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { AgentConfigUpdateRequest } from "@ai-sidekicks/contracts/agent/methods";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { SessionCompactionBound } from "@ai-sidekicks/contracts/session/inspector";
 
 import { LeadControls } from "#renderer/components/LeadControls/LeadControls.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
-import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { agentListFeedFor } from "#renderer/services/daemon/agent-list.js";
-import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { createDriverCatalogRead } from "#renderer/services/provider-models/catalog.js";
@@ -20,8 +20,12 @@ import { readLeadControls } from "#renderer/store/providers/lead.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import { useSessionReadTriggers } from "#renderer/store/reads/hooks/useSessionReadTriggers.js";
 import type { ReadTriggerTarget } from "#renderer/store/reads/triggers.js";
+import { payloadOf } from "#renderer/store/session/entities/vocabulary.js";
+import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
+import { selectStandingEvents } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
+import { leadChangeFor } from "../lead-change.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
 
 interface SessionLeadChipsProps {
@@ -30,12 +34,10 @@ interface SessionLeadChipsProps {
   readonly heldDraft: ComposerHeldDraft;
   readonly sessionStore: SessionStore;
   readonly frameStore: WindowStore;
-  readonly children: (chips: ReactNode, boundPercent: number | undefined) => ReactNode;
-}
-
-interface LeadChange {
-  readonly isWriting: boolean;
-  readonly refusal?: ExtendedRefusal;
+  readonly children: (
+    chips: ReactNode,
+    compaction: SessionCompactionBound | undefined,
+  ) => ReactNode;
 }
 
 const LEVEL_EVENTS: ReadonlySet<string> = new Set([
@@ -56,22 +58,23 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
   const binding = lead?.binding;
   const provider = binding?.providerName;
   const held = useSyncExternalStore(heldDraft.subscribe, heldDraft.snapshot);
+  // A switch following the current account can leave both binding records unpinned.
+  const standing = useSessionStore(props.sessionStore, selectStandingEvents);
+  const switched = standing.findLast((event) => {
+    const change = payloadOf(event, AGENT_PROVIDER_BINDING_CHANGED_EVENT);
+    return change !== undefined && change.agentId === lead?.agentId;
+  });
+  const account = [sessionId, provider, binding?.providerAccountId, switched?.sequence];
   const listing = useWindowTriggeredRead(
     bridge.transportReconnect,
     bridge,
-    JSON.stringify([sessionId, provider, binding?.providerAccountId]),
+    JSON.stringify(account),
     () => (binding === undefined ? undefined : createDriverCatalogRead(bridge, clock, sessionId)),
   );
   const settings = useWindowTriggeredRead(
     bridge.transportReconnect,
     bridge,
-    JSON.stringify([
-      sessionId,
-      provider,
-      binding?.providerAccountId,
-      binding?.modelId,
-      binding?.largerWindow,
-    ]),
+    JSON.stringify([...account, binding?.modelId, binding?.largerWindow]),
     () =>
       provider === undefined ? undefined : createLeadRead(bridge, clock, { sessionId, provider }),
   );
@@ -97,22 +100,13 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
     modelId: binding?.modelId,
     largerWindow: binding?.largerWindow,
   });
-  const { value: change, publish } = useSubjectScopedState<LeadChange>(bridge, sessionId, () => ({
-    isWriting: false,
-  }));
-  const write = (reply: Promise<DaemonReply<unknown>>): void => {
-    publish({ isWriting: true });
-    void reply.then((result) => {
-      if (result.status === "refused") {
-        publish({ isWriting: false, refusal: result.refusal });
-        return;
-      }
-      publish({ isWriting: false });
-    });
-  };
-  const configure = (request: Omit<AgentConfigUpdateRequest, "agentId">): void => {
+  const changes = leadChangeFor(props.sessionStore);
+  const change = useSyncExternalStore(changes.subscribe, changes.snapshot);
+  const configure = (act: string, request: Omit<AgentConfigUpdateRequest, "agentId">): void => {
     if (lead !== undefined) {
-      write(callDaemon(bridge, "agent.config.update", { agentId: lead.agentId, ...request }));
+      changes.write(act, () =>
+        callDaemon(bridge, "agent.config.update", { agentId: lead.agentId, ...request }),
+      );
     }
   };
   const chips = (
@@ -140,29 +134,35 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
       manageProviders={() => props.frameStore.navigate({ kind: "settings", page: "providers" })}
       onModel={(name, model) => {
         if (model !== controls.model || lead?.pendingSwitch !== undefined) {
-          configure({
+          configure("change model", {
             providerName: name,
             modelId: model.id,
             largerWindow: model.largerWindow ? (model.contextWindow ?? null) : null,
           });
         }
       }}
-      onEffort={(effort) => configure({ effort })}
+      onEffort={(effort) => configure("change effort", { effort })}
       onSpeed={(level) => heldDraft.setOutputSpeedForTurn(level)}
-      onMode={(mode) => write(callDaemon(bridge, "session.mode.update", { sessionId, mode }))}
+      onMode={(mode) =>
+        changes.write("change mode", () =>
+          callDaemon(bridge, "session.mode.update", { sessionId, mode }),
+        )
+      }
       onPermission={(level) =>
-        write(callDaemon(bridge, "session.permissionLevel.update", { sessionId, level }))
+        changes.write("change permission level", () =>
+          callDaemon(bridge, "session.permissionLevel.update", { sessionId, level }),
+        )
       }
       options={{
         observed: lead?.observedOptions ?? [],
-        choose: (option) => configure({ options: [option] }),
+        choose: (option) => configure("change option", { options: [option] }),
       }}
     />
   );
   return (
     <>
       {change.refusal !== undefined ? (
-        <InlineRefusal {...change.refusal} />
+        <InlineRefusal {...change.refusal} isQuiet attempt={change.refusal} />
       ) : agents.status === "failed" ? (
         <InlineRefusal
           code={agents.refusal.code}
@@ -173,7 +173,7 @@ export function SessionLeadChips(props: SessionLeadChipsProps): React.JSX.Elemen
       ) : controls.failure !== undefined ? (
         <InlineRefusal {...controls.failure} />
       ) : null}
-      {props.children(chips, controls.boundPercent)}
+      {props.children(chips, controls.resolved?.compaction ?? undefined)}
     </>
   );
 }

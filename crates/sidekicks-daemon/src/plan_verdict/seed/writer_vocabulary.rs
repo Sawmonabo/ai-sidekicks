@@ -17,7 +17,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::{ProviderAccountReader, ProviderDescriptor};
-use sidekicks_session::directory::provider_port::read_spawn_subagent_definitions;
+use sidekicks_session::directory::provider_port::agents::read_spawn_subagent_definitions;
 use sidekicks_session::driver_resolution::resolve_admitted_account;
 use sidekicks_std::port_registration::PortRegistration;
 
@@ -25,6 +25,7 @@ use super::{WriterBareName, WriterName, WriterNameKind, WriterVocabulary};
 
 /// Reads the planning session's vocabulary from its driver and its provider's descriptor.
 pub(crate) struct WriterVocabularyReader {
+    reads: Arc<sidekicks_store::database::connection::read_pool::DatabaseReadPool>,
     providers: Arc<ProviderRegistry>,
     provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
 }
@@ -44,10 +45,12 @@ pub(crate) enum WriterVocabularyError {
 impl WriterVocabularyReader {
     /// A reader over the registry of `providers` and the accounts `provider_accounts` reads.
     pub(crate) fn new(
+        reads: Arc<sidekicks_store::database::connection::read_pool::DatabaseReadPool>,
         providers: Arc<ProviderRegistry>,
         provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
     ) -> Self {
         Self {
+            reads,
             providers,
             provider_accounts,
         }
@@ -76,7 +79,13 @@ impl WriterVocabularyReader {
                     provider_name: provider.clone(),
                     provider_account_id,
                 },
-                subagent_definitions: read_spawn_subagent_definitions(),
+                subagent_definitions: read_spawn_subagent_definitions(
+                    &self.reads,
+                    &self.providers,
+                    planning_session_id,
+                    provider,
+                )
+                .await?,
             })
             .await?;
         let descriptor = self.providers.descriptor(provider)?;
@@ -206,6 +215,8 @@ mod tests {
                     enabled: None,
                     binding,
                     server: text("tracker"),
+                    call_form: None,
+                    arguments: Vec::new(),
                     title: None,
                 },
             ],

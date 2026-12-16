@@ -35,11 +35,12 @@ static INSERT_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO workflow_runs (
     id, workflow_version_id, session_id, provider, status, mode, trigger_json, node_run_json,
-    retried_run_id, started_by, chain_root_run_id, chain_from_error, chain_run_count,
+    parent_step_json, retried_run_id, started_by, chain_root_run_id, chain_from_error, chain_run_count,
     chain_kept_going, kept, started_at
   ) VALUES (
     @id, @workflow_version_id, @session_id, @provider, '{new_run}', @mode, @trigger_json,
-    @node_run_json, @retried_run_id, @started_by, @chain_root_run_id, @chain_from_error,
+    @node_run_json, @parent_step_json, @retried_run_id, @started_by, @chain_root_run_id,
+    @chain_from_error,
     @chain_run_count, @chain_kept_going, 0, @started_at
   )"
     )
@@ -54,6 +55,7 @@ static REBUILT_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     workflow_version_id = excluded.workflow_version_id, session_id = excluded.session_id,
     provider = excluded.provider, status = excluded.status, mode = excluded.mode,
     trigger_json = excluded.trigger_json, node_run_json = excluded.node_run_json,
+    parent_step_json = excluded.parent_step_json,
     retried_run_id = excluded.retried_run_id, started_by = excluded.started_by,
     started_at = excluded.started_at, finished_at = NULL, error_json = NULL, summary = NULL,
     chain_root_run_id = excluded.chain_root_run_id,
@@ -66,24 +68,10 @@ static REBUILT_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
 
 /// Where a joining run's write checks that its chain's first run is a stored first run: a refusal
 /// at this statement is a root that is gone or is not a first run.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the run engine's start, which reads why its write was refused"
-    )
-)]
 pub(crate) const CHAIN_ROOT_CHECK_STATEMENT_INDEX: usize = 1;
 
 /// Where a joining run's write counts it on its chain's first run: a refusal at this statement is
 /// a chain at its ask-after limit, which holds the run.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the run engine's start, which reads why its write was refused"
-    )
-)]
 pub(crate) const CHAIN_COUNT_STATEMENT_INDEX: usize = 2;
 
 // Only a chain's first run counts, so a root that is gone or is not a first run returns no row.
@@ -91,23 +79,29 @@ const CHAIN_ROOT_CHECK_SQL: &str = "SELECT 1 FROM workflow_runs
   WHERE id = @chain_root_run_id AND chain_run_count IS NOT NULL";
 
 // Whether a stored first run's chain takes one more run: below its limit, or the person answered
-// Keep going; a `NULL` limit never asks.
-const CHAIN_HAS_ROOM_CONDITION: &str =
-    "(@ask_after IS NULL OR chain_kept_going = 1 OR chain_run_count < @ask_after)";
-
-// Counts the run unless the chain has no room for it.
-static COUNT_CHAIN_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
+// Keep going. Once stopped, a chain stays stopped even if the limit changes.
+static CHAIN_HAS_ROOM_CONDITION: LazyLock<String> = LazyLock::new(|| {
+    let pending = crate::runs::record::chain_starts_held_condition("@chain_root_run_id");
     format!(
-        "UPDATE workflow_runs SET chain_run_count = chain_run_count + 1
-  WHERE id = @chain_root_run_id AND chain_run_count IS NOT NULL AND {CHAIN_HAS_ROOM_CONDITION}"
+        "(chain_kept_going = 1 OR ((@ask_after IS NULL OR chain_run_count < @ask_after)
+    AND NOT EXISTS (SELECT 1 FROM workflow_gate_resolutions AS answer
+      WHERE answer.workflow_run_id = @chain_root_run_id AND answer.node_id IS NULL)
+    AND NOT {pending}))"
     )
 });
 
-// A stored first run whose chain has no room for one more run.
+const COUNT_JOIN: &str = "UPDATE workflow_runs SET chain_run_count = chain_run_count + 1
+    WHERE id = @chain_root_run_id AND chain_run_count IS NOT NULL";
+
+// The live count decides admission in the same write that starts the run.
+static COUNT_CHAIN_RUN_SQL: LazyLock<String> =
+    LazyLock::new(|| format!("{COUNT_JOIN} AND {}", *CHAIN_HAS_ROOM_CONDITION));
+
 static FULL_CHAIN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT 1 FROM workflow_runs
-  WHERE id = @chain_root_run_id AND chain_run_count IS NOT NULL AND NOT {CHAIN_HAS_ROOM_CONDITION}"
+  WHERE id = @chain_root_run_id AND chain_run_count IS NOT NULL AND NOT {}",
+        *CHAIN_HAS_ROOM_CONDITION
     )
 });
 
@@ -126,18 +120,13 @@ pub(crate) struct WorkflowRunCreation {
     pub(crate) trigger: WorkflowRunTrigger,
     /// Who or what started it.
     pub(crate) started_by: WorkflowStartedBy,
+    /// The execution that asked for this child run.
+    pub(crate) parent_step: Option<WorkflowStepKey>,
     /// Its place in its chain.
     pub(crate) chain: WorkflowRunChainPlace,
     /// The guarded write of the run's execution context row, present only for a run that works in
     /// a project's repository; refused, changing nothing, when its workspace's state changed since
     /// it was bound. A rebuild writes none: the context's row is no projection.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the run engine's start, which writes the context with the run's row"
-        )
-    )]
     pub(crate) execution_context: Option<WriteStatement>,
     /// The workflow's provider as the run started; `None` when the workflow names none.
     pub(crate) provider: Option<ProviderId>,
@@ -168,13 +157,6 @@ pub(crate) fn trigger_step_key(
 /// Where the run's write holds its execution context's row, right after its chain's statements: a
 /// refusal at this statement is a workspace that left `ready`, a mount detached or a checkout
 /// removed since the binding read them.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the run engine's start, which reads why its write was refused"
-    )
-)]
 pub(crate) fn execution_context_statement_index(chain: &WorkflowRunChainPlace) -> usize {
     match chain {
         WorkflowRunChainPlace::Starts {} => 1,
@@ -190,13 +172,6 @@ pub(crate) fn execution_context_statement_index(chain: &WorkflowRunChainPlace) -
 /// where it has one, at [`execution_context_statement_index`]; and, last, its trigger step's
 /// `pending` row on its trigger input, at the run's start, unless a node run reuses its trigger's
 /// step. A first run's own row counts itself.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the run engine's start, which writes them with the run's started event"
-    )
-)]
 pub(crate) fn workflow_run_creation_statements(
     creation: &WorkflowRunCreation,
     chain_ask_after: Option<WorkflowChainAskAfterRuns>,
@@ -228,9 +203,8 @@ pub(crate) fn workflow_run_creation_statements(
 
 /// The statement that counts a run joining the chain whose first run is `chain_root_run_id` on
 /// that first run's row, expecting one row: refused once the chain has started `chain_ask_after`
-/// runs and the person has not answered Keep going, `None` never, and for a root that is not a
-/// stored first run. A rebuild counts each `workflow.chain.runJoined` through it, with no limit.
-pub(crate) fn count_chain_run_statement(
+/// runs without Keep going, its question is pending or declined, or the root is missing.
+fn count_chain_run_statement(
     chain_root_run_id: &WorkflowRunId,
     chain_ask_after: Option<WorkflowChainAskAfterRuns>,
 ) -> WriteStatement {
@@ -243,6 +217,18 @@ pub(crate) fn count_chain_run_statement(
                 chain_ask_after.map_or(Value::Null, |runs| Value::Integer(i64::from(runs.get()))),
             ),
         ]),
+        expected_row_count: Some(1),
+    }
+}
+
+/// Replays an accepted start without consulting a later limit or a later stop decision.
+pub(crate) fn rebuild_chain_join(root: &WorkflowRunId) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(COUNT_JOIN),
+        bindings: StatementBindings::Named(vec![text_binding(
+            "@chain_root_run_id",
+            root.text().as_str(),
+        )]),
         expected_row_count: Some(1),
     }
 }
@@ -298,6 +284,10 @@ fn run_row_statement(creation: &WorkflowRunCreation, sql: &'static str) -> Write
     let started_by = serde_json::to_string(&creation.started_by)
         .expect("a run's starter writes as JSON, holding only text and ids");
     let retried_run_id = creation.retried_run_id.as_ref().map(WorkflowRunId::text);
+    let parent_step_json = creation
+        .parent_step
+        .as_ref()
+        .map(|step| serde_json::to_string(step).expect("a step key holds only ids and indices"));
     let node_run_json = creation.node_run.as_ref().map(|node_run| {
         serde_json::to_string(node_run).expect("a node run writes as JSON, holding only text")
     });
@@ -328,6 +318,7 @@ fn run_row_statement(creation: &WorkflowRunCreation, sql: &'static str) -> Write
             ),
             text_binding("@mode", <&'static str>::from(creation.mode)),
             text_binding("@trigger_json", &trigger_json),
+            nullable_text_binding("@parent_step_json", parent_step_json.as_deref()),
             nullable_text_binding("@node_run_json", node_run_json.as_deref()),
             nullable_text_binding(
                 "@retried_run_id",
@@ -389,6 +380,7 @@ mod tests {
                 node_id: WorkflowNodeId::new("start".to_owned()).expect("a node id"),
             },
             started_by: WorkflowStartedBy::Schedule {},
+            parent_step: None,
             chain,
             execution_context: None,
             provider: None,

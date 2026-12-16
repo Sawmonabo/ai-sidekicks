@@ -34,7 +34,6 @@ use sidekicks_provider::driver::mcp_server::sign_in_folder::SignInFolder;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::saved_secret::{read_optional_secret, read_secret};
 use sidekicks_std::missing_entry::MissingEntry as _;
-use sidekicks_store::data_folder::plugin_home;
 use tokio::sync::oneshot;
 use url::Url;
 
@@ -393,11 +392,19 @@ impl<'sources> CodexServerEntryReader<'sources> {
             McpServerBindingRef::Plugin { .. } => {
                 if self.plugins.is_none() {
                     self.plugins = Some(
-                        read_plugin_server_entries(&plugin_home(
-                            self.home_folder,
-                            &DESCRIPTOR.provider_id(),
-                        ))
-                        .await,
+                        self.registry
+                            .read_on_personal_folder(
+                                PersonalFolderRead::Config,
+                                |service| async move {
+                                    let connection = service.connection()?;
+                                    read_plugin_server_entries(
+                                        &connection,
+                                        &service.home().codex_home,
+                                    )
+                                    .await
+                                },
+                            )
+                            .await?,
                     );
                 }
                 self.plugins

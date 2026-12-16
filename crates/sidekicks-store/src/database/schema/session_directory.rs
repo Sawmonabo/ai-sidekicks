@@ -59,6 +59,7 @@ pub(super) fn session_directory_schema_sql() -> String {
     let build = <&'static str>::from(SessionMode::Build);
     let link_kinds = sql_list_of_every::<SessionLinkKind>();
     let closed = <&'static str>::from(SessionState::Closed);
+    let purging = <&'static str>::from(SessionState::PurgeRequested);
     format!(
         "
 -- ---------------------------------------------------------------------------
@@ -121,22 +122,22 @@ CREATE TABLE session_review_notes (
 -- ---------------------------------------------------------------------------
 -- The latest context reading of each session.
 -- ---------------------------------------------------------------------------
--- One row per session, replaced by each published reading that changes it and never a history,
--- so after a restart the ring and the inspector read the session's last figures until its
--- provider's process publishes again. Whether a compaction runs is live only and has no column.
--- The row is written only while the session has a row and is not closed, and its close deletes it.
+-- Position zero is the latest reading. A driver that cannot reread a cut also keeps the last
+-- report of each retained turn. The session's close deletes both. Compaction state is live only.
 CREATE TABLE session_context_readings (
-  session_id           TEXT PRIMARY KEY,
+  session_id           TEXT NOT NULL,
+  turn_position        INTEGER NOT NULL CHECK (turn_position >= 0),
   window_tokens        INTEGER NOT NULL CHECK (window_tokens >= 1),
+  model_window_tokens  INTEGER NOT NULL CHECK (model_window_tokens >= 1),
   bound_percent        REAL NOT NULL CHECK (bound_percent BETWEEN 0 AND 100),
   top_stop_percent     REAL NOT NULL CHECK (top_stop_percent BETWEEN 0 AND 100),
   -- NULL until the provider reports what the session loads.
   bottom_stop_percent  REAL
                        CHECK (bottom_stop_percent IS NULL OR bottom_stop_percent BETWEEN 0 AND 100),
   session_override     INTEGER NOT NULL CHECK (session_override IN (0, 1)),
-  usage                TEXT                     -- JSON: used tokens, share, breakdown; NULL until
-                                                -- the provider reports one
-) STRICT;
+  usage                TEXT,                    -- JSON: used tokens, share, breakdown
+  PRIMARY KEY (session_id, turn_position)
+) STRICT, WITHOUT ROWID;
 
 -- ---------------------------------------------------------------------------
 -- The session directory: one row per session this daemon hosts, its groups,
@@ -170,6 +171,7 @@ CREATE TABLE sessions (
   branch                     TEXT,
   pinned_at                  TEXT,              -- NULL while not pinned; pinned rows sort by it
   muted_at                   TEXT,              -- NULL while not muted
+  workflow_definition_id     TEXT,              -- workflow holding unattended runs here
   scratch_for_definition_id  TEXT,              -- the definition a scratch session tries
   parent_session_id          TEXT,              -- the session a fork was taken from
   -- Where the session runs on a Windows computer, as the place's wire JSON; NULL elsewhere.
@@ -209,6 +211,8 @@ CREATE TABLE sessions (
 ) STRICT;
 
 CREATE INDEX idx_sessions_group ON sessions(group_id);
+CREATE UNIQUE INDEX idx_sessions_scratch ON sessions(scratch_for_definition_id)
+  WHERE scratch_for_definition_id IS NOT NULL AND state NOT IN ('{closed}', '{purging}');
 -- The list's shape grouping and the chats count.
 CREATE INDEX idx_sessions_shape_state ON sessions(shape, state);
 -- A purge's unlinking of the purged session's forks.
@@ -235,6 +239,7 @@ CREATE TABLE session_create_requests (
   execution_mode          TEXT NOT NULL CHECK(execution_mode IN ({execution_modes})),
   group_id                TEXT,
   provider_account_id     TEXT NOT NULL,
+  fork_result             TEXT CHECK(fork_result IS NULL OR json_valid(fork_result)),
   directory               TEXT,
   permission_level        TEXT CHECK(permission_level IN ({permission_levels})),
   session_mode            TEXT CHECK(session_mode IN ({session_modes}))
@@ -242,6 +247,28 @@ CREATE TABLE session_create_requests (
 
 -- A project's sessions, which its rules reach, found by the project they were made in.
 CREATE INDEX idx_session_create_requests_project ON session_create_requests(project_id);
+
+-- Each request to try an open sidekick can be replayed even after its chat is closed.
+CREATE TABLE scratch_session_keys (
+  client_idempotency_key TEXT PRIMARY KEY,
+  session_id TEXT NOT NULL REFERENCES session_create_requests(session_id) ON DELETE CASCADE
+) STRICT;
+CREATE INDEX idx_scratch_session_keys_session ON scratch_session_keys(session_id);
+
+-- One local copy of a provider conversation, removed only by purging the session.
+CREATE TABLE session_imports (
+  provider_name           TEXT NOT NULL,
+  provider_session_id     TEXT NOT NULL,
+  session_id              TEXT NOT NULL UNIQUE REFERENCES session_create_requests(session_id)
+                          ON DELETE CASCADE,
+  PRIMARY KEY(provider_name, provider_session_id)
+) STRICT;
+
+-- The last progress line for each provider. An interrupted import settles as stopped on reopen.
+CREATE TABLE provider_import_progress (
+  provider_name           TEXT NOT NULL PRIMARY KEY,
+  progress                TEXT NOT NULL
+) STRICT;
 
 -- A plan handed to a fresh session: what its verdict fixed for the session it births, under the
 -- fresh session's id as that create's idempotency key. The lead is a create's lead as JSON, and
@@ -296,6 +323,8 @@ CREATE TABLE session_console_state (
   -- The session's own Auto memory switch, 1 on and 0 off; NULL until the person first sets it,
   -- while the provider's own settings decide.
   auto_memory         INTEGER CHECK (auto_memory IS NULL OR auto_memory IN (0, 1)),
+  -- The session's compaction threshold. NULL follows the provider's setting.
+  auto_compact_percent REAL CHECK (auto_compact_percent > 0 AND auto_compact_percent <= 100),
   -- The composer's mode the provider last took; a restart resumes in it.
   session_mode        TEXT NOT NULL DEFAULT '{build}'
                       CHECK (session_mode IN ({session_modes})),

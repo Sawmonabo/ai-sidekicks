@@ -3,15 +3,17 @@
 //! a cancel of one written here in one unit of work with its events. Every refusal names why and
 //! changes nothing.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the daemon's workflow run method handlers")
-)]
+mod children;
 
 use std::sync::{Arc, LazyLock};
 
+use crate::engine::chain::read_chain_question;
+use crate::runs::gate_resolution::{
+    ApprovalCardAnswer, WorkflowGateAnswer, gate_resolution_statement, gate_resolved_payload,
+};
 use rusqlite::Connection;
 use serde_json::json;
+use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::ComposedText;
@@ -29,17 +31,16 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::stored_column::text_column;
-use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
 };
-use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
-use sidekicks_workspace::run_setup_gates::execution_root::context::SessionRunBinder;
 use tokio::sync::{mpsc, oneshot};
 
-use crate::engine::event_record::{EngineFault, EngineRecorder};
-use crate::engine::ports::ApprovalCardRaiser;
+use crate::engine::event_record::EngineRecorder;
+use crate::engine::ports::{ApprovalCardRaiser, RunSnapshotPoints, StepPayloadArtifacts};
+use crate::engine::release::RunRelease;
+use crate::engine::snapshots::end_point;
 use crate::engine::tick::{
     EngineTickInput, RepinReadError, RepinRefusal, RunCancelIntake, RunCancelRefusal,
     RunResumeIntake, RunResumeRefusal,
@@ -70,12 +71,22 @@ static GOING_CHAIN_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
 /// read from, the log its cancel is written to, the binder told once that cancel commits and the
 /// approval cards it withdraws then.
 pub(crate) struct WorkflowRunControls {
-    inbox: mpsc::Sender<EngineTickInput>,
-    pool: Arc<DatabaseReadPool>,
-    appender: SessionEventAppender,
-    binder: Arc<dyn SessionRunBinder>,
-    cards: Arc<dyn ApprovalCardRaiser>,
-    recorder: Arc<EngineRecorder>,
+    /// Delivers control requests to the tick that owns live runs.
+    pub(super) inbox: mpsc::Sender<EngineTickInput>,
+    /// Reads the stored run and chain before a control acts.
+    pub(super) pool: Arc<DatabaseReadPool>,
+    /// Commits an unheld run's cancellation with its events.
+    pub(super) appender: SessionEventAppender,
+    /// Releases the session and package holds after cancellation commits.
+    pub(super) release: RunRelease,
+    /// Withdraws the approval cards of a canceled run.
+    pub(super) cards: Arc<dyn ApprovalCardRaiser>,
+    /// Records failed cleanup after a cancellation.
+    pub(super) recorder: Arc<EngineRecorder>,
+    /// Captures the canceled run's final snapshot.
+    pub(super) snapshots: Arc<dyn RunSnapshotPoints>,
+    /// Reads saved payloads when canceling a run outside the tick.
+    pub(super) artifacts: Arc<dyn StepPayloadArtifacts>,
 }
 
 /// Why a run control did not do what it asked; nothing of the run was written.
@@ -119,27 +130,6 @@ enum UnheldCancel {
 }
 
 impl WorkflowRunControls {
-    /// The controls over the tick's `inbox`, reading through `pool`, writing to `event_log`,
-    /// telling `binder` once a cancel the tick does not hold commits, withdrawing that cancel's
-    /// approval cards through `cards`, and recording a failed sweep of its session on `recorder`.
-    pub(crate) fn new(
-        inbox: mpsc::Sender<EngineTickInput>,
-        pool: Arc<DatabaseReadPool>,
-        event_log: Arc<EventLogService>,
-        binder: Arc<dyn SessionRunBinder>,
-        cards: Arc<dyn ApprovalCardRaiser>,
-        recorder: Arc<EngineRecorder>,
-    ) -> Self {
-        Self {
-            inbox,
-            pool,
-            appender: SessionEventAppender::new(event_log, SESSION_EVENT_VERSION.clone()),
-            binder,
-            cards,
-            recorder,
-        }
-    }
-
     /// Cancels `workflow_run_id` for the person's `reason`, which the run's error carries as its
     /// message: the tick winds a run it drives down and answers once its ending commits; a going
     /// or parked run it does not hold is canceled here. A run already canceled answers the first
@@ -233,6 +223,47 @@ impl WorkflowRunControls {
         Err(refusal.into())
     }
 
+    /// Keeps a chain's declined card and its gate record in one write before canceling the runs.
+    /// If a competing answer settled the card first, no cancel is sent.
+    pub(crate) async fn decline_chain(
+        &self,
+        gate: WorkflowGateAnswer,
+        card: ApprovalCardAnswer,
+    ) -> Result<bool, WorkflowRunControlError> {
+        let root = gate.workflow_run_id;
+        let Some(question) = self
+            .pool
+            .read(ReadLength::Short, move |connection| {
+                Ok::<_, WorkflowRunControlError>(read_chain_question(connection, &root)?)
+            })
+            .await?
+        else {
+            return Ok(false);
+        };
+        let session_id = question.keys.session_id;
+        let event = SessionEvent::WorkflowGateResolved(gate_resolved_payload(&gate, question.keys));
+        let mut transactional_prelude = card.statements;
+        transactional_prelude.push(gate_resolution_statement(&gate));
+        let linkage = SessionEventLinkage {
+            transactional_prelude,
+            preceding_events: vec![SessionEventDraft::of_session(session_id, &card.event)?],
+            occurred_at: Some(gate.resolved_at),
+            ..SessionEventLinkage::default()
+        };
+        match self
+            .appender
+            .append(SessionEventDraft::of_session(session_id, &event)?, linkage)
+            .await
+        {
+            Ok(_) => {
+                self.stop_chain(root).await?;
+                Ok(true)
+            }
+            Err(error) if error.refused_statement_index() == Some(0) => Ok(false),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     /// `Stop them all` on the chain whose first run is `root`: cancels every run of the chain still
     /// going or parked, the first run included, through [`Self::cancel`] with no reason, in the
     /// order they started; a run that ends or is deleted meanwhile is passed over. Answers each
@@ -247,9 +278,17 @@ impl WorkflowRunControls {
                 Ok::<_, WorkflowRunControlError>(going_chain_runs(connection, root)?)
             })
             .await?;
+        self.cancel_remaining(runs, None).await
+    }
+
+    async fn cancel_remaining(
+        &self,
+        runs: Vec<WorkflowRunId>,
+        reason: Option<WorkflowCancelReason>,
+    ) -> Result<Vec<WorkflowRunCancelResponse>, WorkflowRunControlError> {
         let mut canceled = Vec::with_capacity(runs.len());
         for workflow_run_id in runs {
-            match self.cancel(workflow_run_id, None).await {
+            match self.cancel(workflow_run_id, reason.clone()).await {
                 Ok(response) => canceled.push(response),
                 // The run ended, or was deleted, between the read and its cancel.
                 Err(WorkflowRunControlError::Refused(refusal))
@@ -290,10 +329,14 @@ impl WorkflowRunControls {
         let workflow_run_id = cancellation.workflow_run_id;
         loop {
             let read = cancellation.clone();
+            let artifacts = Arc::clone(&self.artifacts);
             let unheld = self
                 .pool
                 .read(ReadLength::Short, move |connection| {
-                    read_unheld_cancel(connection, &read)
+                    let snapshot = connection.unchecked_transaction()?;
+                    let result = read_unheld_cancel(&snapshot, &read, &*artifacts)?;
+                    snapshot.commit()?;
+                    Ok::<_, WorkflowRunControlError>(result)
                 })
                 .await?;
             let write = match unheld {
@@ -311,6 +354,8 @@ impl WorkflowRunControls {
             };
             let WorkflowRunCancellationWrite {
                 session_id,
+                definition_id,
+                epoch,
                 statements,
                 canceled: canceled_event,
                 questions_settled,
@@ -326,24 +371,32 @@ impl WorkflowRunControls {
             let draft = preceding_events
                 .pop()
                 .expect("a cancel's write holds its canceled event");
+            let mut transactional_prelude = Vec::from(statements);
+            if is_bound {
+                transactional_prelude.extend(
+                    end_point(&*self.snapshots, definition_id, workflow_run_id, epoch).await,
+                );
+            }
             let linkage = SessionEventLinkage {
-                transactional_prelude: statements.into(),
+                transactional_prelude,
                 preceding_events,
                 ..SessionEventLinkage::default()
             };
             match self.appender.append(draft, linkage).await {
                 Ok(receipt) => {
-                    self.binder.note_context_changed(session_id);
                     // The run has ended, so no live step's secret reaches its record.
                     let record = self
                         .recorder
                         .for_run(workflow_run_id, Arc::new(RunRedaction::new(&[])));
-                    if is_bound && let Err(error) = self.binder.sweep_released_run(session_id).await
-                    {
-                        record
-                            .fault(None, EngineFault::RemovedTreeSweepFailed, &error)
-                            .await;
-                    }
+                    self.release
+                        .sweep(
+                            Arc::clone(&self.pool),
+                            session_id,
+                            definition_id,
+                            is_bound,
+                            record.clone(),
+                        )
+                        .await;
                     withdraw_cards(self.cards.as_ref(), &record, session_id, withdrawn_cards).await;
                     self.recorder.end_run(workflow_run_id);
                     let event_id = receipt
@@ -366,11 +419,12 @@ impl WorkflowRunControls {
 fn read_unheld_cancel(
     connection: &Connection,
     cancellation: &WorkflowRunCancellation,
+    artifacts: &dyn StepPayloadArtifacts,
 ) -> Result<UnheldCancel, WorkflowRunControlError> {
     let workflow_run_id = cancellation.workflow_run_id;
     let (Some(progress), Some(write)) = (
         read_run_progress(connection, workflow_run_id)?,
-        workflow_run_cancellation_statements(connection, cancellation)?,
+        workflow_run_cancellation_statements(connection, cancellation, artifacts)?,
     ) else {
         return Ok(UnheldCancel::Missing);
     };

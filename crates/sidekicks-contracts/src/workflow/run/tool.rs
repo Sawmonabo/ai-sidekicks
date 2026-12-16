@@ -5,15 +5,14 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::project::{PROJECT_NAME_MAX_LEN, ProjectName};
-use crate::provider::driver::tools::SessionCallbackTool;
-use crate::schema::listed_schema_for;
-use crate::typescript::{Definition, TypeScriptModule, ts_constants};
+use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::text::NonEmptyText;
 
-ts_constants! {
-    /// The `workflow_run` tool: starts a named workflow's latest version in the calling session.
-    WORKFLOW_RUN_TOOL = workflow_run_tool();
-}
+/// The workflow start tool name on the daemon's server.
+pub const WORKFLOW_RUN_NAME: &str = "workflow_run";
+
+/// The description a model sees when it searches for the workflow start tool.
+pub const WORKFLOW_RUN_DESCRIPTION: &str = "Start a workflow run in this session by the workflow's name. The run works in this session's folder, or in the repository of the project it names.";
 
 /// The `workflow_run` input: a workflow named by its name, which the library holds once, and the
 /// project whose repository the run works in, named as `session_options` lists it; the daemon
@@ -42,22 +41,6 @@ pub struct WorkflowRunToolInput {
     pub project: Option<ProjectName>,
 }
 
-/// The `workflow_run` tool: its name, what it does for the model, and its input's schema as a
-/// tool listing shows it.
-pub fn workflow_run_tool() -> SessionCallbackTool {
-    SessionCallbackTool {
-        name: "workflow_run".to_owned(),
-        description: "Start a workflow run in this session by the workflow's name. The run works \
-                      in this session's folder, or in the repository of the project it names."
-            .to_owned(),
-        input_schema: serde_json::from_value(
-            listed_schema_for::<WorkflowRunToolInput>()
-                .expect("the input's schema serializes and refers to nothing recursively"),
-        )
-        .expect("a struct's schema is a JSON object"),
-    }
-}
-
 /// The TypeScript module of the `workflow_run` tool.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "workflow/run/tool",
@@ -65,6 +48,6 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           lists on an agent definition's tool allowlist and the daemon's callback tool registry \
           serves.",
     definitions: &[Definition::read::<WorkflowRunToolInput>()],
-    constants: TS_CONSTANTS,
+    constants: &[],
     method_tables: &[],
 };

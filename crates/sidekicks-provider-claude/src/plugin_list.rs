@@ -1,5 +1,5 @@
-//! Claude Code's own verdict on each plugin installed in the daemon's plugin home, read outside
-//! every session: `claude plugin list --json` run on the plugin home, signed in nowhere, its reply
+//! Claude Code's own verdict on each plugin installed in the person's config folder, read outside
+//! every session: `claude plugin list --json` run on the person's config folder, its reply
 //! read as the bytes Claude Code wrote and each row read for its id and its `errors` alone, so no
 //! server entry the list carries, header values included, is ever kept.
 //! Each read takes only the answer of a run that began after it asked: a read that arrives while
@@ -77,7 +77,7 @@ lenient_object!(ClaudePluginListRow);
 enum ClaudePluginListError {
     #[error("the Claude Code build the plugin list runs on could not be resolved")]
     Build(#[source] DriverError),
-    #[error("the plugin home's scratch folder could not be made")]
+    #[error("the terminal config folder's scratch folder could not be made")]
     ScratchFolder(#[source] io::Error),
     #[error("Claude Code's plugin list did not run")]
     Run(#[source] ClaudeOneShotError),
@@ -205,7 +205,7 @@ async fn run_claude_plugin_list(
 ) -> Result<(ClaudeOneShotExit, Option<Vec<u8>>), ClaudePluginListError> {
     let environment = sources
         .process_environment(
-            ClaudeProcessHome::PluginHome {
+            ClaudeProcessHome::Plugins {
                 folder: plugin_home,
             },
             &[],
@@ -226,7 +226,7 @@ async fn run_claude_plugin_list(
         &executable,
         &CLAUDE_PLUGIN_LIST_ARGUMENTS,
         None,
-        plugin_home,
+        &scratch_folder,
         CLAUDE_PLUGIN_LIST_MAX_BYTES,
     )
     .await
@@ -269,10 +269,8 @@ fn read_plugin_list(
     Ok(listed)
 }
 
-// Claude Code's verdict from one row's `errors`: none where it is absent or an empty list,
-// `NotLoaded` with the list's string reasons joined in order where it holds any, and `Unread`
-// where it holds reasons none of which is a string or is no list.
-fn read_plugin_verdict(errors: &Value) -> Option<McpPluginVerdict> {
+/// Claude Code's load verdict with all its string reasons in order.
+pub(crate) fn read_plugin_verdict(errors: &Value) -> Option<McpPluginVerdict> {
     let errors = match errors {
         Value::Null => return None,
         Value::Array(errors) => errors,
@@ -305,9 +303,7 @@ mod tests {
         McpPluginVerdict, McpProbeScope, McpServersReadRequest,
     };
     use sidekicks_std::file::atomic_write::write_file_atomically;
-    use sidekicks_store::data_folder::plugin_home;
 
-    use crate::DESCRIPTOR;
     use crate::lifecycle::ClaudeDriver;
     use crate::mcp::read_claude_mcp_servers;
     use crate::session::scripted::claude_test_driver_services;
@@ -368,7 +364,7 @@ mod tests {
     // its list leaves out read unknown and kept out of the probe; and the plugin it loaded with no
     // verdict, probed. An erroring row of a plugin the home does not list, under the loaded
     // plugin's name, reaches nothing, and no value of the reply reaches the reading. The stand-in
-    // answers only on the plugin home with the list's arguments. Killed by our manifest rule copy
+    // answers only on the terminal config folder with the list's arguments. Killed by our manifest rule copy
     // kept, which leaves the refused plugin out; by the verdict dropped; by a verdict joined by
     // plugin name rather than id; by a plugin the list leaves out read as loaded; by a run on
     // another home or with other arguments; by a verdict-carrying server probed; and by the
@@ -377,7 +373,7 @@ mod tests {
     async fn a_plugin_claude_code_did_not_load_reads_its_reasons_on_each_server_unprobed() {
         let root = tempfile::tempdir().expect("a scratch folder is made");
         let home = root.path().join("home");
-        let plugins = plugin_home(&home, &DESCRIPTOR.provider_id());
+        let plugins = home.join(".claude");
         let installs = root.path().join("installs");
         write_plugin(&installs.join("broken"), "bad name", "lint").await;
         write_plugin(&installs.join("good"), "good", "echo").await;

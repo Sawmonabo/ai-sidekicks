@@ -76,6 +76,7 @@ pub(crate) mod refusals;
 pub(crate) mod routing;
 mod runner;
 pub(crate) mod running_turns;
+mod skill_packs;
 pub(crate) mod start;
 #[cfg(any(test, feature = "test-support"))]
 pub(crate) mod test_service;
@@ -89,11 +90,9 @@ pub(crate) const CODEX_UNLOAD_TIMEOUT: Duration = CODEX_REQUEST_TIMEOUT;
 // The next service id; ids never repeat within a daemon.
 static NEXT_SERVICE_ID: AtomicU64 = AtomicU64::new(1);
 
-/// Resolves the configured Codex command again at every start, so a restart runs what the command
-/// names now.
+/// Resolves the configured command again on each start.
 pub(crate) trait CodexProgramResolver: Send + Sync {
-    /// The build a start on `home` runs, with the environment its spawn takes. Fails with the
-    /// resolve's driver error.
+    /// Returns the current build and its environment, or the driver's resolution error.
     fn resolve<'call>(
         &'call self,
         home: &'call CodexServiceHome,
@@ -102,6 +101,10 @@ pub(crate) trait CodexProgramResolver: Send + Sync {
 
 /// What every service of one driver starts, connects and reports through.
 pub(crate) struct CodexServiceDependencies {
+    /// Runs saved handlers Codex does not run itself.
+    pub(crate) agent_hooks: sidekicks_provider::port::agent_hook::AgentHookPort,
+    /// The shared project packs, including each account's newly installed plugin IDs.
+    pub(crate) session_packs: sidekicks_provider::driver::session_pack::SessionPacks,
     /// The driver's shared model windows and measured compaction points.
     pub(crate) model_windows: Arc<crate::model_windows::CodexModelWindowCache>,
     /// The daemon's spawner thread.
@@ -124,21 +127,17 @@ pub(crate) struct CodexServiceDependencies {
     pub(crate) additional_config_overrides: Vec<String>,
     /// How long a start or redial has to dial and complete its handshake.
     pub(crate) startup_timeout: Duration,
-    /// Whether the daemon's program runs the hook mode a hook command starts, so the terminal
-    /// service is started with the daemon's hooks.
+    /// Whether the daemon can answer the terminal service's hook commands.
     pub(crate) dispatches_hook_mode: bool,
-    /// The kind of shell Codex runs the terminal service's hook commands in, which they are
-    /// quoted for.
+    /// The shell the daemon quotes its hook commands for.
     pub(crate) session_shell_kind: CodexShellKind,
     /// The session's recovery, told of exits, recoveries, crash loops and planned restarts.
     pub(crate) events: Arc<dyn CodexServiceEvents>,
     /// The conversations sessions moved off, which see each of their frames first.
     pub(crate) release: Arc<CodexConversationRelease>,
-    /// The drains of the lasting services another took the home's link from, which outlive the
-    /// service that asked them and end with the registry's shutdown.
+    /// Drains of services that yielded the home's link, held until registry shutdown.
     pub(crate) drains: LastingServiceDrains,
-    /// The driver's tracked tasks, which the driver's shutdown waits for: a switch-off's wait to
-    /// retire a service, and a joined service's check that Codex's managed daemon is free.
+    /// Retirements and join checks the driver waits for at shutdown.
     pub(crate) tasks: TaskTracker,
     /// What the account services' executor relays start and report through.
     pub(crate) exec_relay: Arc<CodexExecRelayDependencies>,
@@ -146,8 +145,7 @@ pub(crate) struct CodexServiceDependencies {
     pub(crate) switching: Arc<CodexSwitchingAccount>,
     /// The accounts reader, which an API-key account's key is read through at each start.
     pub(crate) provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
-    /// Where the account and switching services export, read at each launch, so a launch before
-    /// it is registered sets every exporter off.
+    /// Where the account and switching services export, read at each launch.
     pub(crate) telemetry_target: Arc<PortRegistration<Arc<TelemetryTarget>>>,
     /// The register each launch takes its tag from, which the driver's export reader reads.
     pub(crate) exports: Arc<CodexExports>,
@@ -189,6 +187,7 @@ struct LiveService {
 
 /// One Codex service and the daemon's connection on it.
 pub(crate) struct CodexService {
+    installed_skills: tokio::sync::Mutex<skill_packs::InstalledSkills>,
     id: CodexServiceId,
     home: CodexServiceHome,
     socket: CodexServiceSocket,
@@ -271,6 +270,7 @@ impl CodexService {
             unanswered: watch::Sender::new(0),
             away_since: Mutex::default(),
             live: Mutex::default(),
+            installed_skills: tokio::sync::Mutex::default(),
             physical_socket: Mutex::default(),
             process_record_file: Mutex::default(),
             lasting_log_file: Mutex::default(),
@@ -694,7 +694,7 @@ impl CodexService {
     // On a joined service the daemon holds no session on any more, Codex's managed daemon it
     // joined may be free to take over, so the service checks; any other is told nothing.
     fn last_conversation_closed(&self) {
-        if self.kind() == CodexServiceKind::Joined && self.lock_routing().attached().is_empty() {
+        if self.kind() == CodexServiceKind::Joined && self.lock_routing().is_empty() {
             self.send(SupervisorEvent::LastConversationClosed);
         }
     }
@@ -761,7 +761,7 @@ impl CodexService {
     /// Forgets one conversation, remembering the session it was bound to until it is registered
     /// again; a side question's copy's session is told, since the copy's turn now never ends.
     pub(crate) fn release_thread(&self, thread_id: &str) {
-        if let Some(session_id) = self.lock_threads().release(thread_id) {
+        if let Some(session_id) = self.unregister_thread(thread_id) {
             let thread_id = thread_id.to_owned();
             // A session already let go holds no turn of the copy.
             let _is_taken = self

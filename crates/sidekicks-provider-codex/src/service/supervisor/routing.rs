@@ -31,6 +31,7 @@ use crate::app_server_protocol::{
 };
 use crate::delivery::rows::{CODEX_SPAWN_AGENT_TOOL, CODEX_SPAWNED_ACTIVITY_KIND};
 use crate::event_normalizer::{CODEX_ITEM_METHOD_PREFIX, resolve_codex_frame_emission_route};
+use crate::hooks::tools::CodexHookTools;
 use crate::service::config_warnings::CodexConfigWarnings;
 use crate::service::home::CodexServiceKind;
 use crate::service::supervisor::CodexService;
@@ -49,12 +50,20 @@ const TERMINAL_WATCHED_METHODS: [&str; 3] = [
     ITEM_COMPLETED_METHOD,
 ];
 
+// A thread and its helpers reach the same queue and hooks. SessionId alone names only the lead.
+struct AgentRoute {
+    root: String,
+    sender: CodexSessionInboundSender,
+    hooks: Arc<CodexHookTools>,
+}
+
 /// What one service's routing keeps beside its thread index: each session's queue, the waits on a
 /// conversation's unload, the config warnings and the account's rate-limit readings.
 #[derive(Default)]
 pub(super) struct CodexServiceRouting {
     /// The queue of each session on the service.
     sessions: HashMap<SessionId, CodexSessionInboundSender>,
+    agents: HashMap<String, Arc<AgentRoute>>,
     /// The waits on each conversation's `thread/closed`.
     closed_waiters: HashMap<String, Vec<oneshot::Sender<()>>>,
     /// The config warnings the service sent, and who was told each.
@@ -215,6 +224,22 @@ impl CodexServiceRouting {
         self.sessions.values().cloned().collect()
     }
 
+    /// Whether any lead or agent still has a conversation attached here.
+    pub(super) fn is_empty(&self) -> bool {
+        self.sessions.is_empty() && self.agents.is_empty()
+    }
+
+    fn sender(
+        &self,
+        session_id: &SessionId,
+        thread_id: Option<&str>,
+    ) -> Option<&CodexSessionInboundSender> {
+        match thread_id.and_then(|thread| self.agents.get(thread)) {
+            Some(route) => Some(&route.sender),
+            None => self.session(session_id),
+        }
+    }
+
     /// Waits on `thread_id`'s unload.
     pub(super) fn wait_for_closed(&mut self, thread_id: String) -> oneshot::Receiver<()> {
         let (closed, receiver) = oneshot::channel();
@@ -244,6 +269,99 @@ impl CodexServiceRouting {
 }
 
 impl CodexService {
+    /// Registers one agent conversation before releasing frames the service held during start.
+    pub(crate) fn register_agent_thread(
+        &self,
+        thread_id: String,
+        sender: CodexSessionInboundSender,
+        hooks: Arc<CodexHookTools>,
+    ) {
+        let session_id = sender.session_id();
+        let mut routing = self.lock_routing();
+        let warnings = self.lock_threads().take_start_warnings(session_id);
+        routing.agents.insert(
+            thread_id.clone(),
+            Arc::new(AgentRoute {
+                root: thread_id.clone(),
+                sender,
+                hooks,
+            }),
+        );
+        for warning in warnings {
+            push_frame(
+                &routing,
+                &session_id,
+                Some(&thread_id),
+                CONFIG_WARNING_METHOD.to_owned(),
+                warning,
+            );
+        }
+        self.register_routed_thread(&routing, thread_id, session_id);
+    }
+
+    /// Every agent currently attached, once per root conversation.
+    pub(crate) fn attached_agents(&self) -> Vec<CodexSessionInboundSender> {
+        self.lock_routing()
+            .agents
+            .iter()
+            .filter(|(id, route)| **id == route.root)
+            .map(|(_, route)| route.sender.clone())
+            .collect()
+    }
+
+    /// A helper follows the hooks of the conversation that spawned it.
+    pub(crate) fn agent_hooks(&self, thread_id: &str) -> Option<Arc<CodexHookTools>> {
+        self.lock_routing()
+            .agents
+            .get(thread_id)
+            .map(|route| Arc::clone(&route.hooks))
+    }
+
+    /// The agent conversation to charge for a response, including a helper's.
+    pub(crate) fn agent_root(&self, thread_id: &str) -> Option<String> {
+        self.lock_routing()
+            .agents
+            .get(thread_id)
+            .map(|route| route.root.clone())
+    }
+
+    /// Whether this thread is the lead's or belongs to the named agent conversation.
+    pub(crate) fn belongs_to(&self, thread_id: &str, agent_thread: Option<&str>) -> bool {
+        self.lock_routing()
+            .agents
+            .get(thread_id)
+            .map(|route| route.root.as_str())
+            == agent_thread
+    }
+
+    /// Queues a thread's ask or withdrawal on its own conversation, never a sibling's.
+    pub(crate) fn push_thread_item(
+        &self,
+        session_id: &SessionId,
+        thread_id: &str,
+        item: CodexSessionInbound,
+    ) -> Result<(), Box<CodexSessionInbound>> {
+        let routing = self.lock_routing();
+        if self.lock_threads().session_for(thread_id) != Some(session_id) {
+            return Err(Box::new(item));
+        }
+        match routing.sender(session_id, Some(thread_id)) {
+            Some(sender) => sender.push(item),
+            None => Err(Box::new(item)),
+        }
+    }
+
+    /// Ends routing atomically with the thread's removal so no last frame can reach a sibling.
+    pub(super) fn unregister_thread(&self, thread_id: &str) -> Option<SessionId> {
+        let mut routing = self.lock_routing();
+        let session_id = self.lock_threads().release(thread_id);
+        if routing.agents.remove(thread_id).is_some() {
+            drop(routing);
+            self.last_conversation_closed();
+        }
+        session_id
+    }
+
     /// The session holding `thread_id` on this service, `None` where none does.
     pub(crate) fn session_of_thread(&self, thread_id: &str) -> Option<SessionId> {
         self.lock_threads().session_for(thread_id).copied()
@@ -358,11 +476,16 @@ impl CodexService {
         };
         // Looked up and queued under the routing lock, which a let-go holds while it forgets the
         // conversation and tells its session, so no frame looked up first is queued after.
-        let routing = self.lock_routing();
+        let mut routing = self.lock_routing();
         let route = self.lock_threads().route_or_hold(frame, Instant::now());
         let pushed_out = match route {
             CodexThreadFrameRoute::Session(session_id, frame) => {
-                self.register_spawned_helpers(&routing, session_id, spawned_helpers);
+                self.register_spawned_helpers(
+                    &mut routing,
+                    session_id,
+                    &frame.thread_id,
+                    spawned_helpers,
+                );
                 self.deliver_thread_frame(
                     &routing,
                     &session_id,
@@ -427,13 +550,17 @@ impl CodexService {
     // item finds it, stays as it is.
     fn register_spawned_helpers(
         &self,
-        routing: &CodexServiceRouting,
+        routing: &mut CodexServiceRouting,
         session_id: SessionId,
+        parent_thread_id: &str,
         spawned_helpers: Vec<CodexSpawnedHelper>,
     ) {
         for helper in spawned_helpers {
             let is_registered = self.lock_threads().session_for(&helper.thread_id).is_some();
             if !is_registered {
+                if let Some(parent) = routing.agents.get(parent_thread_id).cloned() {
+                    routing.agents.insert(helper.thread_id.clone(), parent);
+                }
                 self.register_routed_thread(routing, helper.thread_id, session_id);
             }
         }
@@ -510,7 +637,13 @@ impl CodexService {
         if is_moved_off && !method.starts_with(CODEX_ITEM_METHOD_PREFIX) {
             return;
         }
-        push_frame(routing, session_id, method.to_owned(), params);
+        push_frame(
+            routing,
+            session_id,
+            Some(thread_id),
+            method.to_owned(),
+            params,
+        );
     }
 
     // A frame naming no conversation, copied to one session.
@@ -518,6 +651,7 @@ impl CodexService {
         push_frame(
             &self.lock_routing(),
             session_id,
+            None,
             method.to_owned(),
             params.to_owned(),
         );
@@ -636,10 +770,11 @@ fn word_task_name(provider_path: &str) -> String {
 fn push_frame(
     routing: &CodexServiceRouting,
     session_id: &SessionId,
+    thread_id: Option<&str>,
     method: String,
     params: Box<RawValue>,
 ) {
-    let Some(session) = routing.session(session_id) else {
+    let Some(session) = routing.sender(session_id, thread_id) else {
         return;
     };
     if session

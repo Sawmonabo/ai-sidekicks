@@ -25,7 +25,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::admission::{GateEntryOrder, GateWaitEnd, SiblingEntry, send, wait_at_gate};
 use super::node_settings::{
-    execute_once_inputs, main_input_lengths, main_output_count, pinned_outputs, shape_outputs,
+    execute_once_inputs, main_input_lengths, pinned_outputs, shape_outputs,
 };
 use super::{ReadyStep, RunScope, RunSnapshot, StepReport, StepReportKind, StepSettlement};
 use crate::engine::event_record::{EngineFault, EngineRecorder, RunEngineRecord};
@@ -47,7 +47,6 @@ mod run;
 /// Launches and drives the steps the tick readies, through the engine's ports and the service's
 /// expression thread, database reads, secret store and HTTP client, reporting to the tick.
 #[derive(Clone)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct StepDispatch {
     /// The ports the program's workflow engine hands the dispatch.
     ports: EnginePorts,
@@ -70,7 +69,6 @@ pub(crate) struct StepDispatch {
 }
 
 /// A step the dispatch admitted: its own cancel and the reports the tick writes for it this turn.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct DispatchedStep {
     /// The step's cancel, a child of its run's.
     pub(crate) cancel: CancellationToken,
@@ -82,7 +80,6 @@ impl StepDispatch {
     /// The dispatch over `ports`, `evaluator`, `reads`, `secrets`, `http` and `kinds`, sending its
     /// drivers' reports on `reports` and recording the engine's faults in `recorder`, the record
     /// the run start keeps for this daemon life, so a run's lines carry one life and one sequence.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     #[expect(
         clippy::too_many_arguments,
         reason = "each is a separate service the dispatch drives steps through"
@@ -120,7 +117,6 @@ impl StepDispatch {
     /// then, after every sibling before it has taken its own, so the line holds evaluated steps,
     /// siblings in their order, and no step waits behind the evaluation of a step readied in
     /// another turn; the driver reports its hold and its admission. Must be called inside tokio.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn dispatch(
         &self,
         scope: &Arc<RunScope>,
@@ -138,7 +134,6 @@ impl StepDispatch {
     /// The agent run `step` made before the daemon stopped, which the restart takes again for a
     /// step waiting on its spent account; `None` where the step made none. Fails when the stored
     /// runs cannot be read.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) async fn reattach_agent_run(
         &self,
         step: &WorkflowStepKey,
@@ -149,7 +144,6 @@ impl StepDispatch {
     /// Stops the agent run `step` made before the daemon stopped, where it made one, since the
     /// queue's recovery starts it again and its step settles without it; a run that cannot be read,
     /// or a stop that cannot be sent, is recorded on `record`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) async fn stop_stored_run(&self, record: &RunEngineRecord, step: &WorkflowStepKey) {
         let stored = self.ports.agent_steps.reattach(step).await;
         stop_agent_run(record, step, stored).await;
@@ -157,7 +151,6 @@ impl StepDispatch {
 
     /// Dispatches `ready` as [`Self::dispatch`] does, its `entry` its place among its siblings,
     /// given up at once by a step that takes no turn in the line.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn dispatch_step(
         &self,
         scope: &Arc<RunScope>,
@@ -200,7 +193,7 @@ impl StepDispatch {
             return DispatchedStep { cancel, reports };
         };
         if let Some(pin) = scope.pins.get(&node.id) {
-            let mut outputs = pinned_outputs(pin, main_output_count(kind.spec.outputs.as_slice()));
+            let mut outputs = pinned_outputs(pin, kind.spec.main_output_count(&node.params));
             shape_outputs(
                 node,
                 &main_input_lengths(&kind.spec, &ready.inputs),
@@ -212,6 +205,7 @@ impl StepDispatch {
                 pin_hash: Some(pin.hash.clone()),
             };
             let completed = StepSettlement::Completed {
+                publication: None,
                 outputs,
                 cost: None,
                 log_lines: Vec::new(),
@@ -227,7 +221,11 @@ impl StepDispatch {
         ready.inputs = execute_once_inputs(node, std::mem::take(&mut ready.inputs));
         match kind.executor.admission_need(node) {
             StepAdmissionNeed::Unweighed => {
-                let reports = vec![report(ready.step.clone(), admitted)];
+                let reports = if ready.is_continuing {
+                    Vec::new()
+                } else {
+                    vec![report(ready.step.clone(), admitted)]
+                };
                 tokio::spawn(self.clone().drive(
                     Arc::clone(scope),
                     snapshot.clone(),
@@ -268,7 +266,6 @@ impl StepDispatch {
 
     /// The node of `step`, a step of the run of `scope`, and its kind, both of which the dispatch
     /// found when it dispatched the step.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn look_up_step<'scope>(
         &self,
         scope: &'scope RunScope,
@@ -291,7 +288,6 @@ impl StepDispatch {
     /// then runs it as [`Self::drive`] does, holding its ticket. A step whose launch fails settles
     /// before it takes a turn; one canceled in the line or at the gate settles canceled; one the
     /// gate releases unadmitted fails.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     async fn drive_at_gate(
         self,
         scope: Arc<RunScope>,
@@ -399,7 +395,6 @@ impl StepDispatch {
     /// Drives the admitted step `ready`, its inputs already cut for execute-once, to its
     /// settlement: launched, then started and run. A launch that fails after the step's cancel
     /// settles canceled.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     async fn drive(
         self,
         scope: Arc<RunScope>,
@@ -425,7 +420,6 @@ impl StepDispatch {
     /// Runs the launched step `ready` on its `context`: reports its start, runs its executor and
     /// reports its settlement, then drops the context, so the gate place it holds is released
     /// after the report.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     async fn run_launched(
         &self,
         scope: &RunScope,
@@ -440,7 +434,7 @@ impl StepDispatch {
             permission_level: None,
             pin_hash: None,
         };
-        if !self.report(&step, cancel, started).await {
+        if !ready.is_continuing && !self.report(&step, cancel, started).await {
             return;
         }
         if let Some(settlement) = self.run_executor(node, kind, &context, ready.inputs).await {
@@ -452,7 +446,6 @@ impl StepDispatch {
 
     /// Records `fault`, met by `step` of the run of `scope`, with `error`'s chain in the engine's
     /// record.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     async fn record_fault(
         &self,
         scope: &RunScope,
@@ -469,7 +462,6 @@ impl StepDispatch {
     /// Sends `kind` for `step` to the tick, answering whether the tick took it. When the tick has
     /// stopped taking reports, cancels the step through `cancel`, so a process it started still
     /// ends.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     async fn report(
         &self,
         step: &WorkflowStepKey,
@@ -489,7 +481,6 @@ impl StepDispatch {
 /// Stops `run`, the agent run of `step` no cancel reaches any more, where there is one: one a step
 /// hands back, or one the read of the runs made before the daemon stopped answered; a read that
 /// failed, or a stop that could not be sent, is recorded on `record`.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) async fn stop_agent_run(
     record: &RunEngineRecord,
     step: &WorkflowStepKey,
@@ -510,7 +501,6 @@ pub(crate) async fn stop_agent_run(
 /// The settlement of a step whose launch failed with `failure`: canceled when its `cancel` is,
 /// since a cancel during the launch comes back as the launch's own failure, else failed on node
 /// `node_id` with its message scrubbed through `redaction`.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn settle_launch_failure(
     failure: StepFailure,
     cancel: &CancellationToken,
@@ -531,8 +521,7 @@ fn settle_launch_failure(
 }
 
 /// The members every arm of a step failure carries: its message, its node and its item.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
-pub(super) fn error_members(
+pub(in crate::engine) fn error_members(
     error: &mut WorkflowStepError,
 ) -> (
     &mut NonEmptyText,
@@ -552,7 +541,6 @@ pub(super) fn error_members(
 
 /// `failure` as the step settles with it: its node `node_id` where it names none, and its message
 /// and a coded failure's details scrubbed through `redaction`. A decline passes through.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(super) fn fill_step_failure(
     mut failure: StepFailure,
     node_id: &WorkflowNodeId,
@@ -569,7 +557,6 @@ pub(super) fn fill_step_failure(
 
 /// `outputs`, a step's output items, with every string of each item's data and failure scrubbed
 /// through `redaction` before the step settles with them.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn scrub_outputs(outputs: &mut [Vec<WorkflowItem>], redaction: &RunRedaction) {
     for item in outputs.iter_mut().flatten() {
         redaction.scrub_json(&mut item.json.0);
@@ -581,7 +568,6 @@ fn scrub_outputs(outputs: &mut [Vec<WorkflowItem>], redaction: &RunRedaction) {
 
 /// Scrubs `error`'s message and, for a coded failure, every string of its details, member names
 /// included, through `redaction`; an agent resolution's details are typed values only.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn scrub_step_error(error: &mut WorkflowStepError, redaction: &RunRedaction) {
     let (message, _node_id, _item_index) = error_members(error);
     if let Cow::Owned(scrubbed) = redaction.scrub(message.as_str()) {
@@ -690,6 +676,7 @@ fn test_ready_step(
         input_ref: serde_json::from_value(json!({ "kind": "inline", "items": [] }))
             .expect("the test's input reference reads"),
         is_taken_back: false,
+        is_continuing: false,
     }
 }
 
@@ -699,6 +686,7 @@ fn test_run_snapshot(
     node: &sidekicks_contracts::workflow::definition::document::WorkflowNode,
 ) -> RunSnapshot {
     RunSnapshot {
+        loop_passes: Arc::default(),
         outputs: Arc::new(crate::expressions::lineage::StepOutputs::new([(
             node.id.clone(),
             node.name.as_str().to_owned(),

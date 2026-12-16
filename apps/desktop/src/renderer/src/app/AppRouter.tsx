@@ -6,9 +6,8 @@
 //
 // Resolution happens during render, since the registry is composed at module scope and an
 // effect would let the first paint say the screen does not exist. A route whose screen has no
-// registration is a composition defect and throws, with two exceptions: the pane harness, which
-// only a fixture launch registers, so elsewhere its address renders as not-found; and the
-// sidekicks and skills screens, which draw the empty frame until their features register them.
+// registration is a composition defect and throws, except for the pane harness,
+// which only a fixture launch registers.
 //
 // The mounted screen is keyed on what it is about, not on the whole address: a second session or
 // a second pane kind in the harness gets a fresh screen, so React never hands one subject's state
@@ -22,7 +21,6 @@ import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { ScreenNotice } from "#renderer/components/ScreenNotice/ScreenNotice.js";
 import { type AppRoute } from "#renderer/routing/routes.js";
 import { screenRegistry, findScreenNameForRoute } from "#renderer/registries/screens/registry.js";
-import { PendingScreenBody } from "#renderer/registries/screens/PendingScreenBody.js";
 import { type ScreenContext } from "#renderer/registries/screens/context.js";
 
 /** The screen context the router resolves the current route against. */
@@ -47,9 +45,6 @@ export function AppRouter(props: AppRouterProps): React.JSX.Element {
   const descriptor =
     screenName === undefined ? undefined : screenRegistry.descriptorFor(screenName);
   if (descriptor === undefined) {
-    if (screenName === "sidekicks" || screenName === "skills") {
-      return <PendingScreenBody />;
-    }
     if (route.kind === "pane-harness") {
       return <AddressNamesNothing />;
     }

@@ -8,7 +8,6 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::repo::mount::{ExecutionMode, VcsType, WorkspaceState};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_mcp::binding::resolver::McpAttributionTable;
 use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
@@ -250,7 +249,7 @@ async fn a_git_folder_that_is_gone_or_not_named_is_unavailable(
             )
             .expect("the session runs at Sandboxed");
         let opening = port
-            .read_standing_opening(session_id)
+            .read_standing_opening(session_id, None)
             .await
             .expect("a plain folder opens");
         assert!(opening.git_folder.is_none());
@@ -258,7 +257,7 @@ async fn a_git_folder_that_is_gone_or_not_named_is_unavailable(
             opening.execution_posture.permission_level(),
             PermissionLevel::Sandboxed
         );
-        assert!(opening.execution_posture.writable_roots().is_empty());
+        assert_eq!(opening.execution_posture.writable_roots(), []);
     }
 }
 
@@ -374,6 +373,7 @@ async fn port_over_a_leg(
     let mcp_store = McpBindingStore::new(writer, Arc::clone(&pool));
     let provider_accounts = Arc::new(PortRegistration::new("provider accounts"));
     let port = SessionDirectoryProviderPort::new(SessionDirectoryProviderPortDeps {
+        resumed_runs: Arc::new(|_, _, _| unreachable!("this relaunch names no live runs")),
         pool: Arc::clone(&pool),
         read_damaged_from_sequence: Arc::new(|_: &SessionId| None),
         binding_cursors,
@@ -403,7 +403,6 @@ async fn port_over_a_leg(
 fn resumed_on(binding_id: RuntimeBindingId, resume_handle: &str) -> DriverResumeResult {
     DriverResumeResult::Resumed {
         binding_id,
-        session_position: SafeInt::new(1).expect("a position"),
         resume_handle: NonEmptyText::new(resume_handle.to_owned()).expect("a resume handle"),
         spawned_version: spawned_build("1.1.0", "/opt/provider/bin"),
         runs: Vec::new(),

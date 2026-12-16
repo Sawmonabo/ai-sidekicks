@@ -3,6 +3,8 @@
 
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { type PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
+import { SessionSnapshots } from "./SessionSnapshots.js";
+import { CostSection } from "../cost/CostSection.js";
 import { InspectedEntity } from "../entity-detail/components/InspectedEntity.js";
 
 /** The pane with no session, or the record for the addressed entity. */
@@ -26,5 +28,11 @@ export function InspectorPaneBody(props: {
       />
     );
   }
-  return <InspectedEntity entityRef={context.entity} sessionStore={context.sessionStore} />;
+  return (
+    <>
+      <InspectedEntity entityRef={context.entity} sessionStore={context.sessionStore} />
+      <CostSection key={context.sessionStore.sessionId} session={context.sessionStore} />
+      <SessionSnapshots session={context.sessionStore} />
+    </>
+  );
 }

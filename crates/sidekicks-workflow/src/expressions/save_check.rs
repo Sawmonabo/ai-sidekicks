@@ -4,12 +4,10 @@
 
 use std::collections::HashSet;
 use std::convert::Infallible;
-use std::iter;
 
 use jsonata_core::ast::AstNode;
 use jsonata_core::functions::string::build_regex;
 use jsonata_core::parser::parse;
-use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::document::WorkflowNode;
 use sidekicks_contracts::workflow::definition::expression_template::{
@@ -23,6 +21,7 @@ use tokio::task::JoinError;
 use crate::expressions::bindings::{is_item_reader_name, reads_a_label};
 use crate::expressions::param_strings::walk_param_strings;
 use crate::expressions::syntax_tree::find_in_syntax_tree;
+use crate::kinds::code::{CODE_KIND, is_literal_param};
 
 /// The expression findings of `trigger` and then `nodes`, in that order, at most one per node and
 /// rule: a template that does not parse or calls a reader as a method, with why its first such
@@ -31,19 +30,20 @@ use crate::expressions::syntax_tree::find_in_syntax_tree;
 /// reach the command as one value. Each command line is read inside `bound`; fails only when that
 /// read panics.
 pub(crate) async fn check_expressions(
-    trigger: &WorkflowNode,
+    trigger: Option<&WorkflowNode>,
     nodes: &[WorkflowNode],
     shell_line_param: impl Fn(&WorkflowNode) -> Option<&'static str>,
     bound: &ShellLineReadingBound,
 ) -> Result<Vec<WorkflowDefinitionFinding>, JoinError> {
-    let labels: HashSet<&str> = iter::once(trigger)
+    let labels: HashSet<&str> = trigger
+        .into_iter()
         .chain(nodes)
         .map(|node| node.name.as_str())
         .collect();
     let mut findings = Vec::new();
-    for node in iter::once(trigger).chain(nodes) {
+    for node in trigger.into_iter().chain(nodes) {
         let mut check = NodeExpressions::default();
-        check.read_params(&node.params, shell_line_param(node), &labels);
+        check.read_params(node, shell_line_param(node), &labels);
         let node_ids = || vec![node.id.clone()];
         if let Some(reason) = check.unparsable_reason {
             findings.push(WorkflowDefinitionFinding::ExpressionUnparsable {
@@ -90,15 +90,18 @@ struct NodeExpressions {
 }
 
 impl NodeExpressions {
-    /// Reads every string `params` hold, in arrays and objects too; the string of the param
+    /// Reads each string except literal program source. The value of the param
     /// `line_param` names, at its top level, is the node's command line.
     fn read_params(
         &mut self,
-        params: &JsonRecord,
+        node: &WorkflowNode,
         line_param: Option<&str>,
         labels: &HashSet<&str>,
     ) {
-        let Ok(()) = walk_param_strings(params, |path, text| {
+        let Ok(()) = walk_param_strings(&node.params, |path, text| {
+            if node.kind.0.as_str() == CODE_KIND && is_literal_param(&path.param) {
+                return Ok(());
+            }
             match read_template(text) {
                 Ok(TemplateText::Literal(_)) => {}
                 Ok(TemplateText::Expression(template)) => {

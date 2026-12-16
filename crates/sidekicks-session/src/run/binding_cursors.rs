@@ -49,7 +49,7 @@ use crate::agent_tree::sweep::{
     AGENT_TREE_SWEEP_STATEMENT_CAPACITY, DescendantStop, SweepRoot, read_descendants,
 };
 use crate::run::epochs::{ConfirmedCut, EpochBinding, EpochCursorError, ExecutionEpochs};
-use crate::run::read::{RunRead, RunStateReader};
+use crate::run::read::{RunParentage, RunStateReader};
 use crate::run::stored_leg::read_session_leg;
 use crate::run::stored_state_change::read_stored_run_state_change;
 use crate::transcript::turn_attribution::{RunTurnReads, TurnAttributionError};
@@ -285,8 +285,8 @@ impl RunBindingCursors {
         let binding = self.store.create(input).await?;
         // Read after the write, so a rollback committed while the row was written moves the
         // cursor into the epoch it opened; a failed read removes the row it would have opened on.
-        let standing = match self.read_held_run(run_id).await {
-            Ok((_, standing)) => standing,
+        let (run, standing) = match self.read_held_run(run_id).await {
+            Ok(held) => held,
             Err(failure) => {
                 return Err(match self.store.delete(&binding.id).await {
                     Ok(_) => failure,
@@ -296,7 +296,12 @@ impl RunBindingCursors {
                 });
             }
         };
-        self.open_held(session_id, epoch_binding_of(&binding), standing)?;
+        self.open_held(
+            session_id,
+            epoch_binding_of(&binding),
+            standing,
+            run.parent_run_id.is_none(),
+        )?;
         Ok(binding)
     }
 
@@ -315,7 +320,7 @@ impl RunBindingCursors {
         provider_account_id: ProviderAccountId,
     ) -> Result<(), RunBindingCursorError> {
         let _in_flight = self.begin(session_id);
-        let (_, standing) = self.read_held_run(run_id).await?;
+        let (run, standing) = self.read_held_run(run_id).await?;
         self.open_held(
             session_id,
             EpochBinding {
@@ -325,6 +330,7 @@ impl RunBindingCursors {
                 provider_account_id,
             },
             standing,
+            run.parent_run_id.is_none(),
         )?;
         Ok(())
     }
@@ -431,7 +437,12 @@ impl RunBindingCursors {
         };
         epochs.continue_binding(binding, &predecessor.id, standing)?;
         let unrecorded = self.unrecorded_relaunches.mark(binding_id.clone());
-        hold(session, predecessor.run_id, binding_id);
+        hold(
+            session,
+            predecessor.run_id,
+            binding_id,
+            run.parent_run_id.is_none(),
+        );
         // A leg resumed on a run that has already ended drops at the session's next binding.
         if run.state.is_terminal() {
             session.ended_run_ids.insert(predecessor.run_id);
@@ -495,7 +506,7 @@ impl RunBindingCursors {
             })
             .expect("every open cursor is held by its session under the same two locks");
         epochs.fence_cut(cut)?;
-        hold(session, run_id, new_binding_id);
+        hold(session, run_id, new_binding_id, true);
         Ok(())
     }
 
@@ -609,12 +620,12 @@ impl RunBindingCursors {
     async fn read_held_run(
         &self,
         run_id: RunId,
-    ) -> Result<(RunRead, EpochPosition), RunBindingCursorError> {
+    ) -> Result<(RunParentage, EpochPosition), RunBindingCursorError> {
         let read_damaged_from_sequence = Arc::clone(&self.read_damaged_from_sequence);
         let held = self
             .pool
             .read(ReadLength::Short, move |reader| {
-                let Some(run) = RunStateReader::new(reader).read_run(&run_id)? else {
+                let Some(run) = RunStateReader::new(reader).read_run_parentage(&run_id)? else {
                     return Ok::<_, RunBindingCursorError>(None);
                 };
                 let log_end =
@@ -716,16 +727,27 @@ impl RunBindingCursors {
         session_id: SessionId,
         binding: EpochBinding,
         standing: EpochPosition,
+        is_lead: bool,
     ) -> Result<(), RunBindingCursorError> {
         let mut sessions = self.lock_sessions();
         let session = sessions.open(session_id)?;
         let mut epochs = lock(&self.epochs);
         for ended_run_id in std::mem::take(&mut session.ended_run_ids) {
-            drop_run(session, &mut epochs, &ended_run_id);
+            // The lead can still continue on its last binding while an unrelated child runs.
+            if !is_lead
+                && session
+                    .current_binding
+                    .as_ref()
+                    .is_some_and(|(current, _)| *current == ended_run_id)
+            {
+                session.ended_run_ids.insert(ended_run_id);
+            } else {
+                drop_run(session, &mut epochs, &ended_run_id);
+            }
         }
         let (run_id, binding_id) = (binding.run_id, binding.id.clone());
         epochs.open_binding(binding, standing)?;
-        hold(session, run_id, binding_id);
+        hold(session, run_id, binding_id, is_lead);
         Ok(())
     }
 
@@ -836,8 +858,10 @@ pub(crate) fn epoch_binding_of(binding: &RuntimeBinding) -> EpochBinding {
     }
 }
 
-fn hold(session: &mut SessionCursors, run_id: RunId, binding_id: RuntimeBindingId) {
-    session.current_binding = Some((run_id, binding_id.clone()));
+fn hold(session: &mut SessionCursors, run_id: RunId, binding_id: RuntimeBindingId, is_lead: bool) {
+    if is_lead {
+        session.current_binding = Some((run_id, binding_id.clone()));
+    }
     session
         .binding_ids_by_run
         .entry(run_id)

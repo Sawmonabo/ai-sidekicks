@@ -79,6 +79,25 @@ pub(crate) async fn apply_codex_routed_frames(
     let mut metered_usage = Vec::with_capacity(routed.metered_usage.len());
     let mut unbound = Vec::new();
     for delta in routed.metered_usage {
+        // Count live model readings only, excluding hosted searches and replayed receipts.
+        if delta.normalized_input_tokens != 0 || delta.normalized_output_tokens != 0 {
+            if let Some(child) = record.delivery.child_run_by_thread_id.get(&delta.thread_id) {
+                if let (Some(bound), Some(cap)) = (&child.bound, child.turn_cap) {
+                    intake
+                        .engine
+                        .count_agent_round(bound.child_run_id, cap, None);
+                }
+            } else if let Some(cap) = record
+                .thread_settings
+                .agent_settings
+                .as_ref()
+                .and_then(|agent| agent.turn_cap)
+                && let Some(turn_id) = delta.attributed_turn_id.as_deref()
+                && let Some(run_id) = record.active_turn_run(turn_id)
+            {
+                intake.engine.count_agent_round(run_id, cap, None);
+            }
+        }
         publish_turn_usage(intake, record, &delta);
         let owner_thread = delta.thread_id.clone();
         // The stream's reading ran on the account the record carries at its place in the frames.
@@ -172,6 +191,11 @@ pub(crate) async fn apply_codex_routed_frames(
                 .observe_turn_ended(record, &ended.turn_id)
                 .await;
             intake.config_forks.note_turn_settled(record);
+            if !record.is_turn_in_flight(None)
+                && let Some(hook) = crate::hooks::agents::AgentHookTarget::on(record, None)
+            {
+                hook.notify_idle();
+            }
         }
     }
     (metered_usage, unbound)

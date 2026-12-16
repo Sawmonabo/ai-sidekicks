@@ -47,6 +47,10 @@ export interface MainOperatingSystem
   extends OwnerOnlyFileOperatingSystem, ClipboardOperatingSystem {
   /** The system in Node's spelling, which the app's facts hand every page. */
   readonly platform: SupportedPlatform;
+  /** A privacy pane for the microphone, where this system offers one. */
+  readonly microphoneSettings?: string;
+  /** The native prompt a recording must wait for on systems with app-level microphone consent. */
+  readonly requestMicrophone?: () => Promise<boolean>;
   /** Where the machine's region and 12- or 24-hour clock are read. */
   readonly machineClock: MachineClockReader;
   /**

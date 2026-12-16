@@ -247,19 +247,20 @@ impl EngineTick {
                 None => (commit, Vec::new(), None),
             })
             .collect();
-        let committed = match RunTurnCommit::append_together(writes, &self.appender).await {
-            Ok(committed) => committed,
-            Err(failure) => {
-                if failure.error.refused_statement_index() == Some(KEEP_GOING_STATEMENT_INDEX) {
-                    let _unheard = reply.send(Err(PersonWaitRefusal::NotWaiting));
-                } else {
-                    // Keep going stores no payload, so the write names no artifact to delete.
-                    self.record_keep_going_failure(root, &run_ids, &failure.error)
-                        .await;
+        let committed =
+            match RunTurnCommit::append_together(writes, &self.appender, &self.pool).await {
+                Ok(committed) => committed,
+                Err(failure) => {
+                    if failure.error.refused_statement_index() == Some(KEEP_GOING_STATEMENT_INDEX) {
+                        let _unheard = reply.send(Err(PersonWaitRefusal::NotWaiting));
+                    } else {
+                        // Keep going stores no payload, so the write names no artifact to delete.
+                        self.record_keep_going_failure(root, &run_ids, failure.error.as_ref())
+                            .await;
+                    }
+                    return;
                 }
-                return;
-            }
-        };
+            };
         for (run_id, committed) in written.into_iter().zip(committed) {
             if let Some(live) = self.runs.get_mut(&run_id) {
                 live.counts = committed.counts;
@@ -268,11 +269,11 @@ impl EngineTick {
         }
         for held_step in &held {
             if let Some(live) = self.runs.get_mut(&held_step.step.workflow_run_id) {
-                live.move_step(
-                    held_step.step.execution_index.get(),
-                    WorkflowStepStatus::Running,
-                    None,
-                );
+                super::chain::resume_child(live, &held_step.step);
+                live.held.dispatches.push(held_step.step.clone());
+                if !self.batched.contains(&held_step.step.workflow_run_id) {
+                    self.batched.push(held_step.step.workflow_run_id);
+                }
             }
         }
         let _unheard = reply.send(Ok(()));

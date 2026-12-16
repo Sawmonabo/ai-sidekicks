@@ -17,10 +17,12 @@ use sidekicks_mcp::binding::resolver::McpAttributionTable;
 use sidekicks_mcp::binding::session_tool_servers::McpSessionToolServers;
 use sidekicks_mcp::status::McpServerStatusTracker;
 use sidekicks_provider::driver::ports::{DriverPorts, SessionRelaunchListener};
+use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::{
     ProviderDescriptorLookup, SessionSpawnContext, SessionSpawnContextResolver,
 };
 use sidekicks_provider::git_folder::sweep::GitFolderSweep;
+use sidekicks_queue::provider_session::resumed_runs::{ResumedRuns, ResumedRunsIngress};
 use sidekicks_queue::provider_session::{
     GitFolderReadError, ProviderSessionGitFolderReader, ProviderSessionOpeningComposer,
 };
@@ -30,7 +32,7 @@ use sidekicks_session::directory::provider_port::{
 use sidekicks_session::directory::run_activity::ProjectSessionActivityReader;
 use sidekicks_session::plan_holds::PlanHolds;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
-use sidekicks_std::port_registration::PortRegistrationError;
+use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::git::process::GitRunner;
@@ -42,6 +44,8 @@ use crate::agent_tools::executor::OfferedSessionTools;
 
 /// What the session directory's port is built from.
 pub(crate) struct ProviderPortStart<'start> {
+    /// Drivers resolving a record read when they start their own relaunch.
+    pub(crate) registry: std::sync::Weak<ProviderRegistry>,
     /// The daemon's one read pool.
     pub(crate) reads: Arc<DatabaseReadPool>,
     /// Where each damaged session's log stops being readable.
@@ -80,6 +84,8 @@ struct SweptSpawnContexts {
 
 /// The session directory's answers to the providers, and the project records they read.
 pub(crate) struct ProviderPort {
+    /// The queue and driver relaunch listener use the same finalize.
+    pub(crate) resumed_runs: Arc<PortRegistration<Arc<dyn ResumedRunsIngress>>>,
     /// The project records, shared by the project service, the projects list and the port.
     pub(crate) project_records: Arc<ProjectRecords>,
     /// Composes a session's opening from its lead, for the queue.
@@ -98,6 +104,7 @@ pub(crate) fn build_provider_port(
     start: ProviderPortStart<'_>,
 ) -> Result<ProviderPort, PortRegistrationError> {
     let ProviderPortStart {
+        registry,
         reads,
         read_damaged_from_sequence,
         binding_cursors,
@@ -112,6 +119,10 @@ pub(crate) fn build_provider_port(
         folder_health,
         git_folder_sweep,
     } = start;
+    let resume_registry = registry.clone();
+    let resumed_runs: Arc<PortRegistration<Arc<dyn ResumedRunsIngress>>> =
+        Arc::new(PortRegistration::new("resumed runs"));
+    let ingress = Arc::downgrade(&resumed_runs);
     let offered_session_tools = OfferedSessionTools::default();
     let project_records = Arc::new(ProjectRecords::new(
         Arc::clone(&reads),
@@ -120,7 +131,29 @@ pub(crate) fn build_provider_port(
     ));
     let port = Arc::new(SessionDirectoryProviderPort::new(
         SessionDirectoryProviderPortDeps {
-            pool: reads,
+            resumed_runs: Arc::new(move |session_id, provider, runs| {
+                let registry = resume_registry.upgrade();
+                let ingress = ingress.upgrade();
+                async move {
+                    let driver = registry
+                        .ok_or("the provider registry has stopped")?
+                        .lookup(&provider)?;
+                    let ingress = ingress.ok_or("the resumed runs ingress has stopped")?;
+                    ingress
+                        .require_port()?
+                        .take_resumed_runs(
+                            driver,
+                            ResumedRuns {
+                                session_id,
+                                runs,
+                                has_process: true,
+                            },
+                        )
+                        .await
+                }
+                .boxed()
+            }),
+            pool: Arc::clone(&reads),
             read_damaged_from_sequence,
             binding_cursors,
             git,
@@ -155,11 +188,30 @@ pub(crate) fn build_provider_port(
         .session_relaunched
         .register(Arc::clone(&port) as Arc<dyn SessionRelaunchListener>)?;
     Ok(ProviderPort {
+        resumed_runs,
         project_records,
-        compose_opening: compose_opening(Arc::clone(&port)),
+        compose_opening: compose_opening(Arc::clone(&port), reads, registry),
         read_git_folder: read_git_folder(port),
         offered_session_tools,
     })
+}
+
+impl SweptSpawnContexts {
+    async fn record_start(&self, session_id: SessionId, context: &SessionSpawnContext) {
+        if let Some(git_common_folder) = &context.git_common_folder
+            && let Err(error) = self
+                .git_folder_sweep
+                .record_session_start(session_id, &context.working_directory, git_common_folder)
+                .await
+        {
+            tracing::warn!(
+                %session_id,
+                error = &error as &(dyn Error + 'static),
+                "a git folder's start record was not taken, so nothing a sandbox leaves in it \
+                 is removed"
+            );
+        }
+    }
 }
 
 impl SessionSpawnContextResolver for SweptSpawnContexts {
@@ -176,19 +228,30 @@ impl SessionSpawnContextResolver for SweptSpawnContexts {
                 .port
                 .resolve_spawn_context(session_id, provider_account_id)
                 .await?;
-            if let Some(git_common_folder) = &context.git_common_folder
-                && let Err(error) = self
-                    .git_folder_sweep
-                    .record_session_start(session_id, &context.working_directory, git_common_folder)
-                    .await
-            {
-                tracing::warn!(
-                    %session_id,
-                    error = &error as &(dyn Error + 'static),
-                    "a git folder's start record was not taken, so nothing a sandbox leaves in it \
-                     is removed"
-                );
-            }
+            self.record_start(session_id, &context).await;
+            Ok(context)
+        }
+        .boxed()
+    }
+
+    fn resolve_agent_spawn_context(
+        &self,
+        session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+        working_folder: PathBuf,
+        git_common_folder: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn Error + Send + Sync>>> {
+        async move {
+            let context = self
+                .port
+                .resolve_agent_spawn_context(
+                    session_id,
+                    provider_account_id,
+                    working_folder,
+                    git_common_folder,
+                )
+                .await?;
+            self.record_start(session_id, &context).await;
             Ok(context)
         }
         .boxed()
@@ -204,13 +267,42 @@ impl SessionSpawnContextResolver for SweptSpawnContexts {
 }
 
 // A session's opening as `port` composes it, each binding's function legs among it.
-fn compose_opening(port: Arc<SessionDirectoryProviderPort>) -> ProviderSessionOpeningComposer {
+fn compose_opening(
+    port: Arc<SessionDirectoryProviderPort>,
+    reads: Arc<DatabaseReadPool>,
+    providers: std::sync::Weak<ProviderRegistry>,
+) -> ProviderSessionOpeningComposer {
     Arc::new(move |session_id, lead, provider_account_id, tool_servers| {
         let port = Arc::clone(&port);
+        let reads = Arc::clone(&reads);
+        let providers = providers.upgrade();
         async move {
-            port.compose_opening(session_id, lead, provider_account_id, tool_servers)
-                .await
-                .map_err(Into::into)
+            let mut opening = port
+                .compose_opening(session_id, lead, provider_account_id, tool_servers)
+                .await?;
+            let providers = providers.ok_or("the provider registry has stopped")?;
+            opening.create_params.agent_pack = sidekicks_agent::definition::pack::other_agents(
+                &reads,
+                session_id,
+                &opening.provider,
+                &providers,
+            )
+            .await?;
+            if let Some(sidekicks_provider::driver::session_control::SubagentPolicy::Enabled {
+                definitions,
+                ..
+            }) = &mut opening.create_params.subagent_policy
+            {
+                *definitions =
+                    sidekicks_session::directory::provider_port::agents::read_spawn_subagent_definitions(
+                        &reads,
+                        &providers,
+                        session_id,
+                        &opening.provider,
+                    )
+                    .await?;
+            }
+            Ok(opening)
         }
         .boxed()
     })

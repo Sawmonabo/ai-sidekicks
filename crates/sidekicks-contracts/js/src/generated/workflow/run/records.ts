@@ -128,6 +128,10 @@ export type WorkflowRun =
        */
       startedAt: WireInstant;
       /**
+       * The latest completed summary step's text, absent until one succeeds.
+       */
+      summary?: string;
+      /**
        * Never present: a going run has not ended.
        */
       finishedAt?: never;
@@ -175,6 +179,10 @@ export type WorkflowRun =
        * When it started.
        */
       startedAt: WireInstant;
+      /**
+       * The latest completed summary step's text, absent until one succeeds.
+       */
+      summary?: string;
       /**
        * Never present: a going run has not ended.
        */
@@ -224,6 +232,10 @@ export type WorkflowRun =
        */
       startedAt: WireInstant;
       /**
+       * The latest completed summary step's text, absent until one succeeds.
+       */
+      summary?: string;
+      /**
        * Never present: a going run has not ended.
        */
       finishedAt?: never;
@@ -271,6 +283,10 @@ export type WorkflowRun =
        * When it started.
        */
       startedAt: WireInstant;
+      /**
+       * The latest completed summary step's text, absent until one succeeds.
+       */
+      summary?: string;
       /**
        * When it ended.
        */
@@ -320,6 +336,10 @@ export type WorkflowRun =
        */
       startedAt: WireInstant;
       /**
+       * The latest completed summary step's text, absent until one succeeds.
+       */
+      summary?: string;
+      /**
        * When it ended; absent while it is parked on its failed step.
        */
       finishedAt?: WireInstant;
@@ -367,6 +387,10 @@ export type WorkflowRun =
        * When it started.
        */
       startedAt: WireInstant;
+      /**
+       * The latest completed summary step's text, absent until one succeeds.
+       */
+      summary?: string;
       /**
        * Never present: a stopped run has not ended.
        */
@@ -416,6 +440,10 @@ export type WorkflowRun =
        */
       startedAt: WireInstant;
       /**
+       * The latest completed summary step's text, absent until one succeeds.
+       */
+      summary?: string;
+      /**
        * When it ended.
        */
       finishedAt: WireInstant;
@@ -463,6 +491,10 @@ export type WorkflowRun =
        * When it started.
        */
       startedAt: WireInstant;
+      /**
+       * The latest completed summary step's text, absent until one succeeds.
+       */
+      summary?: string;
       /**
        * When it ended.
        */
@@ -519,9 +551,13 @@ export type WorkflowRunReadResponse =
        */
       startedAt: WireInstant;
       /**
-       * The first run of the run's chain; its own id on a first run.
+       * The latest completed summary step's text, absent until one succeeds.
        */
-      chainRoot: WorkflowChainRoot;
+      summary?: string;
+      /**
+       * The first run of its chain, absent once that run has been deleted.
+       */
+      chainRoot?: WorkflowChainRoot;
       /**
        * True for a run in a project's repository, which records its checkout and
        * snapshot points so `Open in Review` opens its changes; false for a chat's run in
@@ -607,9 +643,13 @@ export type WorkflowRunReadResponse =
        */
       startedAt: WireInstant;
       /**
-       * The first run of the run's chain; its own id on a first run.
+       * The latest completed summary step's text, absent until one succeeds.
        */
-      chainRoot: WorkflowChainRoot;
+      summary?: string;
+      /**
+       * The first run of its chain, absent once that run has been deleted.
+       */
+      chainRoot?: WorkflowChainRoot;
       /**
        * True for a run in a project's repository, which records its checkout and
        * snapshot points so `Open in Review` opens its changes; false for a chat's run in
@@ -695,9 +735,13 @@ export type WorkflowRunReadResponse =
        */
       startedAt: WireInstant;
       /**
-       * The first run of the run's chain; its own id on a first run.
+       * The latest completed summary step's text, absent until one succeeds.
        */
-      chainRoot: WorkflowChainRoot;
+      summary?: string;
+      /**
+       * The first run of its chain, absent once that run has been deleted.
+       */
+      chainRoot?: WorkflowChainRoot;
       /**
        * True for a run in a project's repository, which records its checkout and
        * snapshot points so `Open in Review` opens its changes; false for a chat's run in
@@ -783,9 +827,13 @@ export type WorkflowRunReadResponse =
        */
       startedAt: WireInstant;
       /**
-       * The first run of the run's chain; its own id on a first run.
+       * The latest completed summary step's text, absent until one succeeds.
        */
-      chainRoot: WorkflowChainRoot;
+      summary?: string;
+      /**
+       * The first run of its chain, absent once that run has been deleted.
+       */
+      chainRoot?: WorkflowChainRoot;
       /**
        * True for a run in a project's repository, which records its checkout and
        * snapshot points so `Open in Review` opens its changes; false for a chat's run in
@@ -871,9 +919,13 @@ export type WorkflowRunReadResponse =
        */
       startedAt: WireInstant;
       /**
-       * The first run of the run's chain; its own id on a first run.
+       * The latest completed summary step's text, absent until one succeeds.
        */
-      chainRoot: WorkflowChainRoot;
+      summary?: string;
+      /**
+       * The first run of its chain, absent once that run has been deleted.
+       */
+      chainRoot?: WorkflowChainRoot;
       /**
        * True for a run in a project's repository, which records its checkout and
        * snapshot points so `Open in Review` opens its changes; false for a chat's run in
@@ -959,9 +1011,13 @@ export type WorkflowRunReadResponse =
        */
       startedAt: WireInstant;
       /**
-       * The first run of the run's chain; its own id on a first run.
+       * The latest completed summary step's text, absent until one succeeds.
        */
-      chainRoot: WorkflowChainRoot;
+      summary?: string;
+      /**
+       * The first run of its chain, absent once that run has been deleted.
+       */
+      chainRoot?: WorkflowChainRoot;
       /**
        * True for a run in a project's repository, which records its checkout and
        * snapshot points so `Open in Review` opens its changes; false for a chat's run in
@@ -1047,9 +1103,13 @@ export type WorkflowRunReadResponse =
        */
       startedAt: WireInstant;
       /**
-       * The first run of the run's chain; its own id on a first run.
+       * The latest completed summary step's text, absent until one succeeds.
        */
-      chainRoot: WorkflowChainRoot;
+      summary?: string;
+      /**
+       * The first run of its chain, absent once that run has been deleted.
+       */
+      chainRoot?: WorkflowChainRoot;
       /**
        * True for a run in a project's repository, which records its checkout and
        * snapshot points so `Open in Review` opens its changes; false for a chat's run in
@@ -1135,9 +1195,13 @@ export type WorkflowRunReadResponse =
        */
       startedAt: WireInstant;
       /**
-       * The first run of the run's chain; its own id on a first run.
+       * The latest completed summary step's text, absent until one succeeds.
        */
-      chainRoot: WorkflowChainRoot;
+      summary?: string;
+      /**
+       * The first run of its chain, absent once that run has been deleted.
+       */
+      chainRoot?: WorkflowChainRoot;
       /**
        * True for a run in a project's repository, which records its checkout and
        * snapshot points so `Open in Review` opens its changes; false for a chat's run in

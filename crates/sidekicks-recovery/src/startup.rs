@@ -177,6 +177,7 @@ pub struct StartupRecovery {
 struct PassTally {
     events_applied: u64,
     bindings_restored: u64,
+    halted: u64,
     restart: RestartTally,
 }
 
@@ -470,7 +471,7 @@ impl StartupRecovery {
                 bindings_restored: tally_count(tally.bindings_restored),
                 runs_resumed: tally_count(tally.restart.resumed),
                 runs_failed_deterministically: tally_count(tally.restart.failed),
-                runs_halted_for_reconciliation: SafeInt::ZERO,
+                runs_halted_for_reconciliation: tally_count(tally.halted),
                 runs_interrupted: tally_count(tally.restart.interrupted),
                 runs_stopped: tally_count(tally.restart.stopped),
                 duration_ms: pass.duration_ms(),

@@ -37,6 +37,7 @@ export interface TranscriptViewportProps {
   readonly renderRow: ViewportRowRenderer;
   /** Names the feed, and the scroll region holding it, for a screen reader walking the window. */
   readonly feedLabel: string;
+  readonly emptyTitle?: string | undefined;
   /**
    * Whether this session's first read has settled. Required so a caller decides: the empty
    * window is a claim about a session, and an inherited default would say it while the read is
@@ -151,7 +152,9 @@ export function TranscriptViewport(props: TranscriptViewportProps): React.JSX.El
              * Empty only once the first read has landed: while it is in flight the feed draws its
              * loading line, and a second element would talk over it.
              */}
-            {snapshot.rows.length === 0 && props.firstReadSettled ? <EmptyTranscript /> : null}
+            {snapshot.rows.length === 0 && props.firstReadSettled ? (
+              <EmptyTranscript title={props.emptyTitle} />
+            ) : null}
           </div>
           {props.missingTarget === undefined ? (
             <JumpToLatest snapshot={snapshot} onJumpToTail={binding.jumpToTail} />

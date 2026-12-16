@@ -209,6 +209,7 @@ pub fn turn_start(
     RunTurnStart {
         run_id,
         workspace_id: None,
+        parent_run: None,
         execution_posture: compose_execution_posture(PermissionLevel::Readonly, None),
         start_driver: Box::new(start_driver),
         interrupt_driver: Box::new(|| async { Ok(()) }.boxed()),

@@ -19,7 +19,7 @@ use sidekicks_contracts::workflow::run::step::events::suspended::WorkflowPhaseSu
 use sidekicks_contracts::workflow::run::step::events::{
     WorkflowPassedOnOutput, WorkflowPhaseCancellationReason, WorkflowPhaseCompletedPayload,
     WorkflowPhaseFailedPayload, WorkflowStepCanceledPayload, WorkflowStepCompletedPayload,
-    WorkflowStepFailedPayload, WorkflowStepStoppedPayload,
+    WorkflowStepFailedPayload, WorkflowStepPublication, WorkflowStepStoppedPayload,
 };
 use sidekicks_contracts::workflow::run::step::record::{
     WORKFLOW_STEP_PAYLOAD_INLINE_BYTE_CAP, WorkflowCost, WorkflowPayloadRef, WorkflowStepKey,
@@ -39,10 +39,11 @@ use crate::engine::tick::{ParkedAgentRun, StepSettlement};
 use crate::engine::waits::{open_person_wait, suspended_payload};
 use crate::kinds::step_context::{StepRecords, StepRunVariable};
 use crate::kinds::{PersonAsk, PersonWait, StepFailure};
+use crate::runs::record::summary_statement;
 use crate::runs::step_payload::{StepPayloadWriteError, join_step_outputs};
 use crate::runs::step_rows::{
     FailedStepRow, cancel_step, fail_step, stop_step, succeed_step, wait_step_on_account,
-    wait_step_on_person,
+    wait_step_on_chain_or_timer, wait_step_on_person,
 };
 
 /// One run variable as a step's stored run variables hold it, one item each.
@@ -89,9 +90,15 @@ impl RunTurnCommit {
                 cost,
                 log_lines,
                 run_variables,
+                publication,
             } => {
+                let records = StepRecords {
+                    log_lines,
+                    run_variables,
+                    ..StepRecords::default()
+                };
                 let answer = self
-                    .complete(step, at, outputs, cost, log_lines, run_variables)
+                    .complete(step, at, outputs, cost, records, publication)
                     .await?;
                 self.counts.moved(
                     Some(reported.standing()),
@@ -186,6 +193,74 @@ impl RunTurnCommit {
                     ask,
                     admission,
                 })
+            }
+            StepSettlement::Timer(resume_at) => {
+                self.statements
+                    .push(wait_step_on_chain_or_timer(&step, at, Some(&resume_at)));
+                self.push(
+                    at,
+                    SessionEvent::WorkflowPhaseSuspended(WorkflowPhaseSuspendedPayload::Timer {
+                        session_id: self.keys.session_id,
+                        workflow_run_id: step.workflow_run_id,
+                        node_id: step.node_id.clone(),
+                        attempt: step.attempt,
+                        execution_index: step.execution_index,
+                        provider_account_id: None,
+                        resume_at: resume_at.clone(),
+                        wait_deadline_at: None,
+                        wait_id: None,
+                        log_ref: None,
+                        run_variables_ref: None,
+                        prompt: None,
+                        input_schema: None,
+                    }),
+                );
+                self.counts.moved(
+                    Some(reported.standing()),
+                    (WorkflowStepStatus::Waiting, Some(WorkflowWaitCause::Timer)),
+                );
+                self.moves.push((
+                    step,
+                    StepMove::WaitOpened {
+                        cause: WorkflowWaitCause::Timer,
+                        deadline_at: None,
+                    },
+                ));
+                Ok(SettlementAnswer::Timer(resume_at))
+            }
+            StepSettlement::ChainHeld => {
+                self.statements
+                    .push(wait_step_on_chain_or_timer(&step, at, None));
+                self.push(
+                    at,
+                    SessionEvent::WorkflowPhaseSuspended(WorkflowPhaseSuspendedPayload::Chain {
+                        session_id: self.keys.session_id,
+                        workflow_run_id: step.workflow_run_id,
+                        node_id: step.node_id.clone(),
+                        attempt: step.attempt,
+                        execution_index: step.execution_index,
+                        provider_account_id: None,
+                        resume_at: None,
+                        wait_deadline_at: None,
+                        wait_id: None,
+                        log_ref: None,
+                        run_variables_ref: None,
+                        prompt: None,
+                        input_schema: None,
+                    }),
+                );
+                self.counts.moved(
+                    Some(reported.standing()),
+                    (WorkflowStepStatus::Waiting, Some(WorkflowWaitCause::Chain)),
+                );
+                self.moves.push((
+                    step,
+                    StepMove::WaitOpened {
+                        cause: WorkflowWaitCause::Chain,
+                        deadline_at: None,
+                    },
+                ));
+                Ok(SettlementAnswer::ChainHeld)
             }
             StepSettlement::AccountSpent {
                 provider_account_id,
@@ -310,9 +385,14 @@ impl RunTurnCommit {
         at: &WireInstant,
         outputs: Vec<Vec<WorkflowItem>>,
         cost: Option<WorkflowCost>,
-        log_lines: Vec<String>,
-        run_variables: BTreeMap<String, StepRunVariable>,
+        records: StepRecords,
+        publication: Option<WorkflowStepPublication>,
     ) -> Result<SettlementAnswer, SettlementWriteFailure> {
+        let StepRecords {
+            log_lines,
+            run_variables,
+            ..
+        } = records;
         let mut written = Vec::new();
         let stored = self
             .write_completed(&step, &outputs, log_lines, &run_variables, &mut written)
@@ -330,6 +410,10 @@ impl RunTurnCommit {
             &output_lengths,
             &log_ref,
             cost.as_ref(),
+        ));
+        self.statements.extend(summary_statement(
+            step.workflow_run_id,
+            publication.as_ref(),
         ));
         if let Some(kept_write) = kept_value_statements(
             self.keys.definition_id,
@@ -364,6 +448,7 @@ impl RunTurnCommit {
                 cost: cost,
                 output_item_counts: output_lengths.into_iter().map(SafeInt::from_usize).collect(),
                 run_variables_ref: run_variables_ref,
+                publication: publication,
                 readied: Vec::new(),
             )),
         );
@@ -517,9 +602,10 @@ impl RunTurnCommit {
         let mut error = step_failure_error(&reported.node.id, &failure);
         let failed_item_index = *error_members(&mut error).2;
         let run_error = matches!(route, StepFailureRoute::End).then(|| error.clone());
-        let decline_reason = match &failure {
-            StepFailure::Declined { words, .. } => words.clone(),
-            StepFailure::Failed(_) | StepFailure::EndsRun(_) => None,
+        let (decline_reason, declined_at, process_exit) = match &failure {
+            StepFailure::Declined { words, at } => (words.clone(), Some(at.clone()), None),
+            StepFailure::Process { exit, .. } => (None, None, Some((**exit).clone())),
+            StepFailure::Failed(_) | StepFailure::EndsRun(_) => (None, None, None),
         };
         self.statements.push(fail_step(
             &step,
@@ -527,6 +613,8 @@ impl RunTurnCommit {
                 finished_at: at,
                 error: &error,
                 decline_reason: decline_reason.as_ref(),
+                declined_at: declined_at.as_ref(),
+                process_exit: process_exit.as_ref(),
                 output: output
                     .as_ref()
                     .map(|(output_ref, output_lengths): &(_, Vec<usize>)| {
@@ -555,6 +643,8 @@ impl RunTurnCommit {
                 error: error,
                 failed_item_index: failed_item_index,
                 decline_reason: decline_reason,
+                declined_at: declined_at,
+                process_exit: process_exit,
                 log_ref: log_ref,
                 passed_on: output.map(|(output_ref, output_lengths)| WorkflowPassedOnOutput {
                     output_ref,

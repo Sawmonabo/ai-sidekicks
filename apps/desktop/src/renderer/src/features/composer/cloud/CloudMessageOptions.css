@@ -1,0 +1,14 @@
+.meridian-cloud-options {
+  display: grid;
+  gap: var(--meridian-space-2);
+  font-size: var(--meridian-text-sm);
+  padding-block: var(--meridian-space-2);
+}
+
+.meridian-cloud-options__line {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: var(--meridian-space-2);
+}

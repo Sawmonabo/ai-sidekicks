@@ -8,6 +8,8 @@ use std::path::PathBuf;
 use std::sync::{Arc, Weak};
 
 use futures::FutureExt as _;
+use sidekicks_agent::tools::gate::gates_by_tool;
+use sidekicks_approval::callback_tool_approvals::CallbackToolApprovals;
 use sidekicks_approval::permission_asks::{PermissionAsks, PermissionAsksDeps};
 use sidekicks_approval::permission_check::{PermissionCheck, PermissionCheckDeps};
 use sidekicks_approval::reviewer_denials::ReviewerDenials;
@@ -74,8 +76,8 @@ pub(crate) struct Approvals {
     pub(crate) run_holds: Arc<ApprovalRunHolds>,
     /// The setup gate that lets go of a run's asks at its end.
     pub(crate) run_end: Arc<ApprovalRunEnd>,
-    /// The gate every sensitive action passes.
-    pub(crate) check: Arc<PermissionCheck>,
+    /// One approval check for callback tools and workflow steps.
+    pub(crate) callbacks: Arc<CallbackToolApprovals>,
     /// The provider asks, the permission-ask port.
     pub(crate) asks: Arc<PermissionAsks>,
     /// The rules the providers keep, the session-rules port.
@@ -83,10 +85,6 @@ pub(crate) struct Approvals {
     /// The reviewer's blocks, the reviewer-denials port.
     pub(crate) denials: Arc<ReviewerDenials>,
     /// This machine's registrations and the owner they leave it.
-    #[expect(
-        dead_code,
-        reason = "the machine's registration under an account is written through it"
-    )]
     pub(crate) machines: Arc<MachineRegistry>,
 }
 
@@ -168,7 +166,17 @@ pub(crate) fn build_approvals(engine: Weak<RunEngine>, deps: &ApprovalStart) -> 
         service,
         run_holds,
         run_end,
-        check,
+        callbacks: Arc::new(CallbackToolApprovals::new(
+            check,
+            Arc::clone(&deps.providers),
+            gates_by_tool()
+                .into_iter()
+                .chain(
+                    crate::agent_tools::workflow::tools()
+                        .map(|tool| (tool.description.name.to_owned(), tool.gate)),
+                )
+                .collect(),
+        )),
         asks,
         rules,
         denials,

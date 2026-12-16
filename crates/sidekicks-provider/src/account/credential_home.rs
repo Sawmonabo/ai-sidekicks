@@ -492,10 +492,31 @@ fn furnish_credential_home(
     descriptor: Option<&ProviderDescriptor>,
     home: &CredentialHome,
 ) -> io::Result<()> {
-    link_agent_memory(data_folder, descriptor, home)?;
+    link_agent_memory(data_folder, descriptor, home.path())?;
     create_missing_private_folders(
         &credential_home_folders(descriptor, home).credential_store_folder,
     )
+}
+
+/// Checks the managed home's memory link before its process starts. A regular file or folder
+/// standing in its place is left untouched and the error reaches the launcher.
+pub async fn ensure_agent_memory_link(
+    data_folder: &Path,
+    descriptor: &'static ProviderDescriptor,
+    home: &Path,
+) -> Result<(), sidekicks_std::file::BlockingStepError> {
+    let data_folder = data_folder.to_owned();
+    let home = home.to_owned();
+    run_on_blocking_thread(move || {
+        // Two simultaneous launches must not both try to replace the same stale link.
+        static REPAIR: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let _hold = sidekicks_std::mutex_lock::lock(&REPAIR);
+        if !is_account_home(&data_folder, &home) || !fs::symlink_metadata(&home)?.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        link_agent_memory(&data_folder, Some(descriptor), &home)
+    })
+    .await
 }
 
 // Links the folder its provider's `descriptor` keeps its agents' memory in under `home` to the
@@ -504,7 +525,7 @@ fn furnish_credential_home(
 fn link_agent_memory(
     data_folder: &Path,
     descriptor: Option<&ProviderDescriptor>,
-    home: &CredentialHome,
+    home: &Path,
 ) -> io::Result<()> {
     let Some(components) = descriptor.and_then(|descriptor| descriptor.account_home_memory_folder)
     else {
@@ -514,7 +535,25 @@ fn link_agent_memory(
     create_missing_private_folders(&shared)?;
     let link = components
         .iter()
-        .fold(home.path().to_path_buf(), |path, part| path.join(part));
+        .fold(home.to_path_buf(), |path, part| path.join(part));
+    match fs::read_link(&link) {
+        Ok(target) => {
+            if target == shared {
+                return Ok(());
+            }
+            match fs::canonicalize(&link) {
+                Ok(actual) if actual == fs::canonicalize(&shared)? => return Ok(()),
+                Ok(_) => {}
+                Err(error)
+                    if error.kind() == io::ErrorKind::NotFound
+                        || sidekicks_platforms::is_link_loop(&error) => {}
+                Err(error) => return Err(error),
+            }
+            sidekicks_platforms::remove_link(&link)?;
+        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
     make_folder_link(&shared, &link)
 }
 

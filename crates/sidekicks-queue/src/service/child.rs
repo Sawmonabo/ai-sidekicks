@@ -1,0 +1,604 @@
+//! Messages to one helper, identified by its handle within the session.
+
+use sidekicks_agent::definition::run_start_resolution::{
+    AgentResolutionError, AgentResolutionTarget, resolve_agent,
+};
+use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentId};
+use sidekicks_contracts::agent::tree::{AgentTreeMember, ChildHandle};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::orchestration::{
+    AgentRunCreateRequest, AgentRunCreateResponse, AgentRunRejectedPayload,
+    LiveAgentRunCreateRequest, OrchestrationRefusalReason,
+};
+use sidekicks_contracts::run::children::{
+    AgentChildRunControlRefusedReason, AgentChildRunSteerRequest,
+};
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::{AgentQueueItemCreateResponse, MessageContent, QueueItemId};
+use sidekicks_contracts::run::queued::{
+    AgentRunQueuedNewState, AgentRunQueuedPayload, ChildRunProvenance,
+    RunQueuedResolvedAgentPayload, RunQueuedSessionAgentPayload,
+};
+use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::not_found::agent::agent_not_found;
+use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
+use sidekicks_provider::driver::contract::params_and_results::ObservedBinding;
+use sidekicks_session::agent_tree::controls::ChildRunControlError;
+use sidekicks_session::agent_tree::lookup::read_helper_by_subagent_id;
+use sidekicks_session::agent_tree::read::resolve_child;
+use sidekicks_session::agent_tree::{
+    agent_queue_handle, can_steer_native, child_queue_agent, latest_child_run,
+};
+use sidekicks_session::agents::entry::compose_agent_entry;
+use sidekicks_session::agents::projection::read_agent_row;
+use sidekicks_session::directory::lookups::session_exists;
+use sidekicks_session::queue_store::{
+    BridgeTask, HelperFollowup, NewQueueItem, QueueItemBody, QueueItemReader, QueueItemRecord,
+    QueueMessageBody,
+};
+use sidekicks_session::run::agent::RunAgentReader;
+use sidekicks_session::run::read::{RunStateReader, read_run_through};
+use sidekicks_session::run::refusals::RunRefusal;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::session::read::session_read_bound;
+
+use super::{RunQueue, created_response_of};
+use crate::admission::Dispatch;
+use crate::error::QueueError;
+use crate::recorder::SendRoute;
+use crate::refusals::queue_item_not_found;
+use crate::send::{QueueSendItem, QueueSendMessage};
+
+/// A person's dispatch writes a user message. An agent's task comes from its tool call.
+pub enum AgentRunSender {
+    /// The person at this device.
+    Device(DeviceId),
+    /// An agent invoking a peer in the session.
+    Bridge(BridgeTask),
+}
+
+impl RunQueue {
+    /// Sends, edits or retries a helper message. Only this child's own run may take it.
+    pub async fn steer_child(
+        &self,
+        request: AgentChildRunSteerRequest,
+        device_id: DeviceId,
+    ) -> Result<AgentQueueItemCreateResponse, QueueError> {
+        let AgentChildRunSteerRequest {
+            session_id,
+            child_handle,
+            content,
+            client_idempotency_key,
+            replaces_queue_item_id,
+        } = request;
+        let hold = self.session_lock.hold_session(session_id).await;
+        if let Some(saved) = self
+            .read_saved_item(session_id, &client_idempotency_key)
+            .await?
+        {
+            if saved.child_handle.as_ref() != Some(&child_handle) {
+                return Err(queue_item_not_found(saved.id).into());
+            }
+            return Ok(created_response_of(saved));
+        }
+        self.refuse_unchangeable(session_id).await?;
+        let handle = child_handle.clone();
+        let read_bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
+        let (run_id, state, provenance, node) = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                if !session_exists(reader, &session_id)? {
+                    return Err(ChildRunControlError::SessionNotFound { session_id });
+                }
+                let target = if let Some(agent_id) = child_queue_agent(&handle) {
+                    latest_child_run(reader, session_id, agent_id, read_bound)?
+                        .map(|(id, state, source)| (id, state, source, None))
+                } else if let Some(child) = resolve_child(reader, &session_id, &handle)? {
+                    if child.state == RunState::Stopped {
+                        let trigger = read_helper_by_subagent_id(
+                            reader,
+                            session_id,
+                            &child.node.provider_name,
+                            child.node.subagent_id.as_str(),
+                        )?
+                        .and_then(|helper| helper.own_run_stop_trigger);
+                        if !can_steer_native(child.state, trigger) {
+                            return Err(ChildRunControlError::Refused {
+                                reason: AgentChildRunControlRefusedReason::ChildEnded,
+                            });
+                        }
+                    }
+                    Some((
+                        child.node.own_run_id,
+                        child.state,
+                        ChildRunProvenance::ProviderSubagent,
+                        Some(child.node),
+                    ))
+                } else {
+                    None
+                };
+                target.ok_or(ChildRunControlError::ChildNotFound {
+                    child_handle: handle,
+                })
+            })
+            .await
+            .map_err(|error| QueueError::Child(Box::new(error)))?;
+        let resumes_held = state == RunState::Interrupted
+            && match provenance {
+                ChildRunProvenance::BridgeRun => true,
+                ChildRunProvenance::WorkflowStep => false,
+                ChildRunProvenance::ProviderSubagent => {
+                    self.admission.has_held_helper(run_id).await?
+                }
+            };
+        let needs_followup = match &node {
+            Some(node) if !state.is_terminal() => self
+                .providers
+                .lookup(&node.provider_name)?
+                .needs_helper_followup(run_id),
+            _ => false,
+        };
+        if (state.is_terminal() && !resumes_held) || needs_followup {
+            if let Some(node) = node {
+                let (provider, provider_account_id, driver) =
+                    self.admission.admit_session_account(session_id).await?;
+                if provider != node.provider_name {
+                    return Err(QueueError::Child(Box::new(ChildRunControlError::Refused {
+                        reason: AgentChildRunControlRefusedReason::ProviderRefused,
+                    })));
+                }
+                let followup = HelperFollowup {
+                    child_handle: child_handle.clone(),
+                    child_run_id: run_id,
+                    instruction: driver
+                        .helper_followup(
+                            &node.subagent_id,
+                            node.provider_path.as_ref().map(FreeFormText::as_str),
+                            &content,
+                        )
+                        .into(),
+                };
+                let mut body = QueueMessageBody::words(content);
+                body.followup = Some(Box::new(followup));
+                let message = QueueSendMessage {
+                    item_id: QueueItemId::try_from(mint_uuid_v7())
+                        .expect("a minted UUID is a queue item id"),
+                    provider_account_id,
+                    run_config: self.admission.lead_run_config(session_id).await?,
+                    body,
+                    client_idempotency_key,
+                };
+                let written = match replaces_queue_item_id {
+                    Some(id) => self.sends.replace(&hold, id, message, device_id).await?,
+                    None => {
+                        self.sends
+                            .send(&hold, QueueSendItem::Message { message, device_id }, None)
+                            .await?
+                    }
+                };
+                let held = self.delivery.is_lead_held(session_id);
+                drop(hold);
+                if let Some((id, run)) = written.resumes
+                    && !held
+                {
+                    let _resumed = self.resume_paused_run(id, run.version).await;
+                }
+                return Ok(created_response_of(written.item));
+            }
+            let target_agent_id =
+                child_queue_agent(&child_handle).expect("a standalone queue names its agent");
+            drop(hold);
+            let request = AgentRunCreateRequest::Agent(LiveAgentRunCreateRequest {
+                session_id,
+                target_agent_id,
+                parent_run_id: None,
+                config: None,
+                content,
+                client_idempotency_key,
+            });
+            let (_, saved) = self
+                .dispatch(
+                    request,
+                    AgentRunSender::Device(device_id),
+                    replaces_queue_item_id,
+                )
+                .await?;
+            return Ok(created_response_of(saved));
+        }
+        let item = child_message(
+            session_id,
+            run_id,
+            child_handle,
+            content,
+            client_idempotency_key,
+            Some(device_id),
+        );
+        let route = if resumes_held {
+            SendRoute::InterruptedChild
+        } else {
+            SendRoute::LiveRun
+        };
+        let saved = self
+            .sends
+            .send_child(&hold, item, replaces_queue_item_id, route)
+            .await?;
+        if resumes_held {
+            self.lifecycle.settle_ended_run(session_id, run_id);
+        } else if !matches!(state, RunState::Queued | RunState::Starting) {
+            self.delivery.accept_send(&hold, &saved, run_id).await?;
+        }
+        let run = read_run_through::<QueueError>(&self.pool, run_id).await?;
+        drop(hold);
+        if let Some(run) =
+            run.filter(|run| matches!(run.state, RunState::Paused | RunState::Pausing))
+        {
+            let _resumed = self.resume_paused_run(run_id, run.version).await;
+        }
+        // The hand can fail before the provider accepts it. Answer the reason in this call
+        // without waiting for the helper's next tool hook.
+        if !matches!(state, RunState::Queued | RunState::Starting) {
+            if self.delivery.is_handed(&saved.id) {
+                self.delivery.settle(session_id).await;
+            }
+            let settled = self
+                .read_item(saved.id)
+                .await?
+                .ok_or_else(|| queue_item_not_found(saved.id))?;
+            return Ok(created_response_of(settled));
+        }
+        Ok(created_response_of(saved))
+    }
+}
+
+fn child_message(
+    session_id: SessionId,
+    run_id: RunId,
+    child_handle: ChildHandle,
+    content: MessageContent,
+    key: ClientUuid,
+    device_id: Option<DeviceId>,
+) -> NewQueueItem {
+    NewQueueItem {
+        id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id"),
+        session_id,
+        target_run_id: run_id,
+        child_handle: Some(child_handle),
+        device_id,
+        client_idempotency_key: Some(key),
+        body: QueueItemBody::Message(QueueMessageBody::words(content)),
+        replaces_queue_item_id: None,
+        now: WireInstant::now(),
+    }
+}
+
+impl RunQueue {
+    /// Queues a peer's instruction without recording a user message. The bridge watches this
+    /// exact item for the provider's acknowledgement.
+    pub async fn steer_peer(
+        &self,
+        session_id: SessionId,
+        agent_id: AgentId,
+        run_id: RunId,
+        content: MessageContent,
+    ) -> Result<QueueItemId, QueueError> {
+        let hold = self.session_lock.hold_session(session_id).await;
+        let key = sidekicks_session::interventions::mint_client_key();
+        let item = child_message(
+            session_id,
+            run_id,
+            agent_queue_handle(agent_id),
+            content,
+            key,
+            None,
+        );
+        let saved = self
+            .sends
+            .send_child(&hold, item, None, SendRoute::LiveRun)
+            .await?;
+        let run = read_run_through::<QueueError>(&self.pool, run_id).await?;
+        if run.is_some_and(|run| !matches!(run.state, RunState::Queued | RunState::Starting)) {
+            self.delivery.accept_send(&hold, &saved, run_id).await?;
+        }
+        Ok(saved.id)
+    }
+
+    /// Resolves the requested agent and its tools before atomically queueing a run and its first
+    /// instruction. A repeated call answers the run kept by the first write.
+    pub async fn create_agent_run(
+        &self,
+        request: AgentRunCreateRequest,
+        sender: AgentRunSender,
+    ) -> Result<AgentRunCreateResponse, QueueError> {
+        let (created, _) = self.dispatch(request, sender, None).await?;
+        Ok(created)
+    }
+
+    async fn dispatch(
+        &self,
+        request: AgentRunCreateRequest,
+        sender: AgentRunSender,
+        replaces: Option<QueueItemId>,
+    ) -> Result<(AgentRunCreateResponse, QueueItemRecord), QueueError> {
+        let (session_id, target, definition, requested_parent, config, content, key) = match request
+        {
+            AgentRunCreateRequest::Agent(request) => (
+                request.session_id,
+                Some(request.target_agent_id),
+                None,
+                request.parent_run_id,
+                request.config,
+                request.content,
+                request.client_idempotency_key,
+            ),
+            AgentRunCreateRequest::Definition(request) => (
+                request.session_id,
+                None,
+                Some(request.target_definition_id),
+                request.parent_run_id,
+                request.config,
+                request.content,
+                request.client_idempotency_key,
+            ),
+        };
+        if let Some(saved) = self.saved_dispatch(session_id, &key).await? {
+            return Ok(saved);
+        }
+        self.refuse_unchangeable(session_id).await?;
+        let (device_id, mut task) = match sender {
+            AgentRunSender::Device(id) => (Some(id), None),
+            AgentRunSender::Bridge(task) => (None, Some(task)),
+        };
+        let prepared = self
+            .resolve_dispatch(
+                session_id,
+                requested_parent,
+                target,
+                definition,
+                task.as_ref(),
+            )
+            .await;
+        let hold = self.session_lock.hold_session(session_id).await;
+        if let Some(saved) = self.saved_dispatch(session_id, &key).await? {
+            return Ok(saved);
+        }
+        let (parent, dispatch) = match prepared {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                let reason = if let QueueError::Refused(refusal) = &error {
+                    if refusal.code == RefusalCode::SessionNotFound {
+                        return Err(error);
+                    }
+                    refusal.code
+                } else if let QueueError::Driver(DriverError::Refused(refusal)) = &error {
+                    refusal.code
+                } else if matches!(
+                    &error,
+                    QueueError::Driver(_) | QueueError::ProviderSession(_)
+                ) {
+                    RefusalCode::ProviderUnavailable
+                } else {
+                    return Err(error);
+                };
+                self.recorder
+                    .record_rejection(AgentRunRejectedPayload {
+                        session_id,
+                        target_agent_id: target,
+                        parent_run_id: requested_parent,
+                        reason: OrchestrationRefusalReason::new(reason.as_str().to_owned())
+                            .expect("a refusal code fits the wire"),
+                        detail: bound_provider_words(&error.to_string()),
+                    })
+                    .await?;
+                return Err(error);
+            }
+        };
+        let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+        let parent_run_id = Some(parent);
+        let reached_by = Some(ChildRunProvenance::BridgeRun);
+        let effective_run_config = match config {
+            Some(config) => Some(config),
+            None => self.admission.lead_run_config(session_id).await?,
+        };
+        let admitted_provider_account_id = dispatch.account.clone();
+        let queued = if let Some(agent_id) = target {
+            AgentRunQueuedPayload::SessionAgent(RunQueuedSessionAgentPayload {
+                session_id,
+                run_id,
+                run_version: SafeInt::ZERO,
+                new_state: AgentRunQueuedNewState::Value,
+                agent_id,
+                resolved_agent: None,
+                provider_child: None,
+                parent_run_id,
+                reached_by,
+                effective_run_config,
+                admitted_model_family: None,
+                admitted_provider_account_id,
+            })
+        } else {
+            AgentRunQueuedPayload::ResolvedAgent(Box::new(RunQueuedResolvedAgentPayload {
+                session_id,
+                run_id,
+                run_version: SafeInt::ZERO,
+                new_state: AgentRunQueuedNewState::Value,
+                agent_id: None,
+                resolved_agent: dispatch.agent.clone(),
+                provider_child: None,
+                workflow: None,
+                parent_run_id,
+                reached_by,
+                effective_run_config,
+                admitted_model_family: None,
+                admitted_provider_account_id,
+            }))
+        };
+        if let (Some(agent_id), Some(task)) = (target, task.as_mut()) {
+            let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
+            task.after_run_id = self
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, QueueError>(
+                        latest_child_run(reader, session_id, agent_id, bound)?
+                            .filter(|(_, state, _)| !state.is_terminal())
+                            .map(|(run, _, _)| run),
+                    )
+                })
+                .await?;
+        }
+        let mut item = child_message(
+            session_id,
+            run_id,
+            agent_queue_handle(dispatch.agent.agent_id),
+            content,
+            key,
+            device_id,
+        );
+        if let QueueItemBody::Message(message) = &mut item.body {
+            message.bridge_task = task.map(Box::new);
+        }
+        let saved = self
+            .sends
+            .send_child(&hold, item, replaces, SendRoute::NewRun { queued })
+            .await?;
+        self.admission
+            .start_child(session_id, run_id, parent, Some(dispatch));
+        Ok((
+            AgentRunCreateResponse {
+                run_id,
+                state: RunState::Queued,
+                parent_run_id,
+            },
+            saved,
+        ))
+    }
+
+    async fn saved_dispatch(
+        &self,
+        session_id: SessionId,
+        key: &ClientUuid,
+    ) -> Result<Option<(AgentRunCreateResponse, QueueItemRecord)>, QueueError> {
+        let Some(item) = self.read_saved_item(session_id, key).await? else {
+            return Ok(None);
+        };
+        let run_id = item
+            .target_run_id
+            .filter(|_| {
+                item.child_handle
+                    .as_ref()
+                    .and_then(child_queue_agent)
+                    .is_some()
+            })
+            .ok_or_else(|| queue_item_not_found(item.id))?;
+        self.pool
+            .read(ReadLength::Short, move |reader| {
+                let run = RunStateReader::new(reader)
+                    .read_run_parentage(&run_id)?
+                    .ok_or(RunRefusal::NotFound { run_id })?;
+                Ok::<_, QueueError>(Some((
+                    AgentRunCreateResponse {
+                        run_id,
+                        state: RunState::Queued,
+                        parent_run_id: run.parent_run_id,
+                    },
+                    item,
+                )))
+            })
+            .await
+    }
+
+    async fn resolve_dispatch(
+        &self,
+        session_id: SessionId,
+        requested_parent: Option<RunId>,
+        target: Option<AgentId>,
+        definition: Option<AgentDefinitionId>,
+        task: Option<&BridgeTask>,
+    ) -> Result<(RunId, Dispatch), QueueError> {
+        let (parent, ancestry, agent) = self
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                if !session_exists(reader, &session_id)? {
+                    return Err(QueueError::from(session_not_found(&session_id)));
+                }
+                let agent = target
+                    .map(|id| {
+                        read_agent_row(reader, &id)?
+                            .filter(|agent| agent.session_id == session_id)
+                            .map(|row| compose_agent_entry(row, ObservedBinding::default()))
+                            .ok_or_else(|| QueueError::from(agent_not_found(&id)))
+                    })
+                    .transpose()?;
+                let parent = if let Some(run_id) = requested_parent {
+                    RunStateReader::new(reader)
+                        .read_run_parentage(&run_id)?
+                        .filter(|run| run.session_id == session_id)
+                        .ok_or_else(|| DomainError::from(RunRefusal::NotFound { run_id }))?;
+                    run_id
+                } else {
+                    QueueItemReader::new(reader)
+                        .read_current_lead_run(&session_id)?
+                        .ok_or_else(|| {
+                            DomainError::new(
+                                "A helper needs a parent run in this session.",
+                                RefusalCode::AgentRunNotFound,
+                            )
+                        })?
+                        .run_id
+                };
+                let parent_agent =
+                    RunAgentReader::new(reader).read_agent_binding(&session_id, &parent)?;
+                let mut ancestry = parent_agent.ancestry;
+                ancestry.push(AgentTreeMember::Agent {
+                    agent_id: parent_agent.agent_id,
+                });
+                Ok((parent, ancestry, agent))
+            })
+            .await?;
+        let agent = if let Some(agent) = agent {
+            agent
+        } else {
+            let binding = task.map(|task| {
+                let mut binding = serde_json::Map::new();
+                if let Some(model) = &task.model {
+                    binding.insert(
+                        "modelId".to_owned(),
+                        serde_json::Value::from(model.as_str()),
+                    );
+                }
+                if let Some(effort) = &task.effort {
+                    binding.insert(
+                        "effort".to_owned(),
+                        serde_json::Value::from(effort.as_str()),
+                    );
+                }
+                binding
+            });
+            let mut agent = resolve_agent(
+                &self.pool,
+                &self.providers,
+                AgentResolutionTarget::Run(definition),
+                binding,
+            )
+            .await
+            .map_err(AgentResolutionError::into_refusal)?;
+            agent.ancestry = ancestry;
+            agent
+        };
+        self.lost_folders
+            .refuse_lost_folder(session_id, None)
+            .await?;
+        let dispatch = self
+            .admission
+            .prepare_dispatch(session_id, agent, None, task)
+            .await?;
+        Ok((parent, dispatch))
+    }
+}

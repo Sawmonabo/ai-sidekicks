@@ -265,15 +265,14 @@ fn read_outcome(change: &Map<String, Value>) -> FileToolWriteOutcome {
             let source = read_non_empty_string(change, "path").map(PathBuf::from);
             patch(source, strip_codex_move_suffix(diff, new_path.as_str()))
         }
-        (Some(CodexPatchChangeKind::Update(CodexFileMove::Unreadable)), _)
+        (Some(CodexPatchChangeKind::Update(CodexFileMove::Unreadable)) | None, _)
         | (
             Some(
                 CodexPatchChangeKind::Add
                 | CodexPatchChangeKind::Update(CodexFileMove::InPlace | CodexFileMove::To(_)),
             ),
             None,
-        )
-        | (None, _) => FileToolWriteOutcome::Unread,
+        ) => FileToolWriteOutcome::Unread,
     }
 }
 

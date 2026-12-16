@@ -189,6 +189,10 @@ export type ProjectBranchPatternRefusedDetails =
       projectId: ProjectId;
     };
 /**
+ * The unit a filled value's or an environment's bound counts in.
+ */
+export type EnvironmentValueMeasure = "bytes" | "utf16Units";
+/**
  * How often the email digest may go out at most.
  */
 export type EmailDigestPeriod = "hour" | "fourHours" | "day";

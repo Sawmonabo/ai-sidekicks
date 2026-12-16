@@ -9,8 +9,8 @@ use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
-use sidekicks_store::database::stored_column::{optional_text_column, text_column};
+use sidekicks_store::database::connection::read_pool::DatabaseReadError;
+use sidekicks_store::database::stored_column::optional_text_column;
 
 use crate::git::process::{GitCall, GitError};
 use crate::git::turn_snapshot::capture_folder::{CaptureFolder, git_folder_argument};
@@ -79,32 +79,35 @@ pub enum RunContextReadError {
     ReadPool(#[from] DatabaseReadError),
 }
 
+impl RunContextRow {
+    /// Reads the common git folder, release instant and mount lineage at consecutive columns of
+    /// a query that joins the run context. An absent context on a left join reads as `None`.
+    pub fn read(row: &rusqlite::Row<'_>, first: usize) -> rusqlite::Result<Option<Self>> {
+        // Plain folders have a lineage but no common Git folder.
+        let Some(lineage_id) =
+            optional_text_column(row, first + 2, |text| RepoMountId::new(&text))?
+        else {
+            return Ok(None);
+        };
+        Ok(Some(Self {
+            git_common_dir: row.get::<_, Option<String>>(first)?.map(PathBuf::from),
+            released_at: optional_text_column(row, first + 1, WireInstant::try_from)?,
+            lineage_id,
+        }))
+    }
+}
+
 impl TurnSnapshotService {
-    /// Deletes the snapshot refs of the run `run_key` once it has ended, from the capture folder
-    /// of the owner whose folder is `owner_folder` for the repository its context row records,
-    /// running git for the project at `place`, marking the folder first so the next sweep reclaims
-    /// the run's objects. Idempotent: a second call answers `Pruned` with none. Never fails; a run
-    /// not ended, with no row, whose row cannot be read, whose folder cannot be marked, or whose
-    /// refs git cannot list or delete answers `Skipped` with the reason.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "a run's deletion prunes its snapshot refs through it"
-        )
-    )]
-    pub(crate) async fn prune_snapshots_for_run(
+    /// Prunes the ended run's refs and marks its folder for reclaim after a delete commits.
+    /// The caller supplies the context read before that write removed the row. A failed read
+    /// or prune is reported as `Skipped`, a second prune as `Pruned` with no refs.
+    pub async fn prune_snapshots_for_run(
         &self,
         place: Option<&Place>,
         run_key: RunContextKey,
         owner_folder: &Path,
+        row: Result<Option<RunContextRow>, RunContextReadError>,
     ) -> TurnSnapshotPruneOutcome {
-        let row = self
-            .reads
-            .read(ReadLength::Short, move |reader| {
-                read_run_context(reader, run_key)
-            })
-            .await;
         let row = match row {
             Ok(Some(row)) => row,
             // No row means no recorded git folder; a skip, so "found nothing" stays distinct from
@@ -251,13 +254,10 @@ pub(super) fn read_run_context(
     Ok(reader
         .prepare_cached(SELECT_RUN_CONTEXT_SQL)?
         .query_row(named_params! { "@run_id": run_key.to_string() }, |row| {
-            Ok(RunContextRow {
-                git_common_dir: row.get::<_, Option<String>>(0)?.map(PathBuf::from),
-                released_at: optional_text_column(row, 1, WireInstant::try_from)?,
-                lineage_id: text_column(row, 2, |text| RepoMountId::new(&text))?,
-            })
+            RunContextRow::read(row, 0)
         })
-        .optional()?)
+        .optional()?
+        .flatten())
 }
 
 fn skipped(

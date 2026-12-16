@@ -5,10 +5,10 @@
 use std::sync::Arc;
 
 use serde::Deserialize;
-use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::session::inspector::SessionCompactionBound;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::number::Percent;
+use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::context_window::{BOTTOM_STOP_HEADROOM_PERCENT, share_percent};
 
 use crate::model_windows::{CODEX_DEFAULT_USABLE_PERCENT, CodexModelWindow};
@@ -29,8 +29,8 @@ pub(crate) struct CodexCompactionRequest<'model> {
     pub(crate) model: &'model str,
     /// The chosen larger window, in tokens.
     pub(crate) larger_window: Option<u64>,
-    /// The provider setting, absent when Codex decides.
-    pub(crate) percent: Option<CompactPercent>,
+    /// The session or provider setting, absent when Codex decides.
+    pub(crate) percent: Option<CompactionSetting>,
     /// The conversation's first request, in tokens, when already known.
     pub(crate) fixed_start_tokens: Option<u64>,
     /// The latest usable window Codex reported for the model.
@@ -42,8 +42,8 @@ pub(crate) struct CodexCompactionRequest<'model> {
 pub(crate) struct CodexCompactionSettings {
     /// Codex's own overrides for the folder.
     pub(crate) config: CodexWindowConfig,
-    /// The provider setting, absent when Codex decides.
-    pub(crate) percent: Option<CompactPercent>,
+    /// The session or provider setting, absent when Codex decides.
+    pub(crate) percent: Option<CompactionSetting>,
     /// The conversation's first request, in tokens, when already known.
     pub(crate) fixed_start_tokens: Option<u64>,
     /// The latest usable window Codex reported for the model.
@@ -138,31 +138,31 @@ impl CodexCompactionSettings {
                     .min(top_stop_percent.get()),
             )
         });
-        let mut bound_percent = top_stop_percent;
-        let token_limit = self.percent.map(|percent| {
-            let bottom = bottom_stop_percent.map_or(0.0, Percent::get);
-            let clamped = f64::from(percent.get()).clamp(bottom, top_stop_percent.get());
-            bound_percent = Percent::new(clamped).expect("a bound between two stops is a percent");
+        let mut reading = SessionCompactionBound {
+            model_window_tokens: SafeInt::new(whole)?,
+            bound_percent: top_stop_percent,
+            top_stop_percent,
+            bottom_stop_percent,
+            session_override: false,
+        };
+        CompactionSetting::apply(self.percent, &mut reading);
+        let token_limit = self.percent.map(|_| {
+            let clamped = reading.bound_percent.get();
             if clamped >= top_stop_percent.get() {
                 return top;
             }
-            // Below the top, the selected step and the rounded bottom stop are whole percents.
             #[expect(
                 clippy::cast_possible_truncation,
                 clippy::cast_sign_loss,
-                reason = "a whole percent from zero to one hundred fits in a u64"
+                clippy::cast_precision_loss,
+                reason = "the model window fits a safe integer and the share lies in 0..=100"
             )]
-            let points = clamped as u64;
-            whole.saturating_mul(points) / 100
+            let tokens = (whole as f64 * clamped / 100.0).round() as u64;
+            tokens
         });
         Some(CodexCompactionBound {
             token_limit,
-            reading: SessionCompactionBound {
-                bound_percent,
-                top_stop_percent,
-                bottom_stop_percent,
-                session_override: false,
-            },
+            reading,
         })
     }
 }

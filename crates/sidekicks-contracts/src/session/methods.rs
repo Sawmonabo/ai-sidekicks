@@ -1,8 +1,5 @@
-//! The session read and subscribe shapes, the names an untitled session shows, the frame a
-//! session's stream sends, the verbs called on one session (rename, archive, reactivate, close,
-//! pin, mute, restart, and the two actions of a session whose history is damaged), the two searches
-//! and the read of a conversion's skipped files. The events those verbs append are in
-//! `session::events`.
+//! Session reads, subscriptions and actions, including search and conversion reports.
+//! The events those actions append are in the session events module.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -42,6 +39,7 @@ use crate::wire::integer::{BoundedInt, SafeInt, count_bound};
 use crate::wire::list::{BoundedVec, ListKey, UniqueList};
 use crate::wire::text::{BoundedText, FreeFormText, NulFreeText, branded_text};
 use crate::wire::{False, True};
+use crate::workflow::definition::document::WorkflowDefinitionId;
 
 /// Where a session is in its lifecycle.
 #[derive(
@@ -120,6 +118,14 @@ pub struct SessionPendingWorkingFolder {
 pub struct SessionRecord {
     /// The session.
     pub id: SessionId,
+    /// The workflow whose unattended runs this session holds.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowDefinitionId")]
+    pub workflow_definition_id: Option<WorkflowDefinitionId>,
     /// Its lifecycle state.
     pub state: SessionState,
     /// Its shape.
@@ -262,6 +268,14 @@ pub struct SessionLiveRun {
     /// When the run's newest `runLifecycle` event occurred.
     #[garde(dive)]
     pub touched_at: WireInstant,
+    /// When this run's current turn began, absent before the first turn.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WireInstant")]
+    pub turn_started_at: Option<WireInstant>,
 }
 
 /// One event of the session's log a `session.read` carries whole, at the position the stream

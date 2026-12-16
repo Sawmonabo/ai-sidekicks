@@ -59,9 +59,11 @@ mac:
   # notarization: Apple notarizes only Developer ID code.
   hardenedRuntime: true
   notarize: false
-  # The app and every program inside it carry only `allow-jit`, never electron-builder's template:
+  extendInfo:
+    NSMicrophoneUsageDescription: "Talk instead of typing in a session."
+  # The app alone can request the microphone. Avoid electron-builder's template:
   # its `disable-library-validation` makes the daemon refuse the client helper's signature.
-  entitlements: build/entitlements.plist
+  entitlements: build/app.plist
   entitlementsInherit: build/entitlements.plist
   extraResources:
     # The menu-bar icon's resting face.

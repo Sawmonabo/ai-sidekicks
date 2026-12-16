@@ -52,7 +52,7 @@ const TOOL_RESPONSE_MEMBER: &str = "tool_response";
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CodexHookRow {
     /// The event the row runs on.
-    pub(crate) event: CodexHook,
+    pub(crate) event: String,
     /// The pattern of the tool names it runs on; `None` runs it on every tool.
     pub(crate) matcher: Option<String>,
     /// The row's one handler, `type` among its members.
@@ -97,12 +97,39 @@ pub(crate) fn codex_daemon_hook_rows() -> Vec<CodexHookRow> {
                 ),
             ]);
             CodexHookRow {
-                event,
+                event: event.config_name().to_owned(),
                 matcher: None,
                 handler,
             }
         })
         .collect()
+}
+
+impl super::CodexThreadSettings {
+    /// The rows to send on this thread and require Codex to list as trusted.
+    pub(crate) fn hook_rows(&self, has_daemon: bool) -> Vec<CodexHookRow> {
+        let mut rows = if has_daemon {
+            codex_daemon_hook_rows()
+        } else {
+            Vec::new()
+        };
+        if let Some(hooks) = &self.agent_hooks {
+            rows.extend(hooks.rows.iter().cloned());
+        }
+        rows
+    }
+}
+
+// A PascalCase event name appears in snake_case in both parts of the trust record.
+fn event_label(event: &str) -> String {
+    let mut label = String::with_capacity(event.len());
+    for letter in event.chars() {
+        if !label.is_empty() && letter.is_ascii_uppercase() {
+            label.push('_');
+        }
+        label.push(letter.to_ascii_lowercase());
+    }
+    label
 }
 
 /// Whether a spawn whose daemon entries `route` opened sends the daemon's rows: only beside its
@@ -118,7 +145,7 @@ pub(crate) fn compose_codex_hooks_config(rows: &[CodexHookRow]) -> Value {
     let mut state = Map::new();
     for (row, key) in rows.iter().zip(codex_hook_row_keys(rows)) {
         table
-            .entry(row.event.config_name())
+            .entry(row.event.as_str())
             .or_insert_with(|| Value::Array(Vec::new()))
             .as_array_mut()
             .expect("an event's groups are only ever a list")
@@ -141,7 +168,7 @@ pub(crate) fn codex_hook_row_keys(rows: &[CodexHookRow]) -> Vec<String> {
                 .count();
             format!(
                 "{SESSION_FLAGS_KEY_SOURCE}:{}:{group}:0",
-                row.event.hook_tool().name
+                event_label(&row.event)
             )
         })
         .collect()
@@ -160,7 +187,50 @@ fn compose_group(row: &CodexHookRow) -> Value {
 // event's label beside its group, every object's members sorted.
 fn codex_hook_row_hash(row: &CodexHookRow) -> String {
     let mut identity = compose_group(row);
-    identity["event_name"] = Value::from(row.event.hook_tool().name);
+    // Trust covers the normalized declaration, including defaults the session file can omit.
+    if matches!(
+        row.event.as_str(),
+        "PreModelRequest" | "PostModelRequest" | "UserPromptSubmit" | "Stop" | "Interrupt"
+    ) {
+        identity
+            .as_object_mut()
+            .expect("a group is an object")
+            .remove("matcher");
+    }
+    let handler = identity["hooks"][0]
+        .as_object_mut()
+        .expect("a handler is an object");
+    let timeout = handler.get("timeout").and_then(Value::as_u64);
+    let seconds = match row.event.as_str() {
+        "SessionEnd" | "Interrupt" => timeout.unwrap_or(1).clamp(1, 3),
+        _ => timeout.unwrap_or(600).max(1),
+    };
+    handler.insert("timeout".to_owned(), seconds.into());
+    match handler.get("type").and_then(Value::as_str) {
+        Some("command") => {
+            handler.entry("async").or_insert(Value::Bool(false));
+            if handler
+                .get("additionalContextLimit")
+                .and_then(Value::as_u64)
+                == Some(2500)
+                || !matches!(
+                    row.event.as_str(),
+                    "PreToolUse"
+                        | "PostToolUse"
+                        | "SessionStart"
+                        | "UserPromptSubmit"
+                        | "SubagentStart"
+                )
+            {
+                handler.remove("additionalContextLimit");
+            }
+        }
+        Some("mcp_tool") => {
+            handler.entry("input").or_insert_with(|| json!({}));
+        }
+        _ => {}
+    }
+    identity["event_name"] = Value::from(event_label(&row.event));
     identity.sort_all_objects();
     let canonical = serde_json::to_vec(&identity).expect("a JSON value always serializes");
     format!(

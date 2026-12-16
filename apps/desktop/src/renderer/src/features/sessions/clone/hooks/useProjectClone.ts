@@ -8,13 +8,14 @@ import type {
 
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
-import { codeWords, refusalCause } from "#renderer/lib/code-words.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { GenerationLatch } from "#renderer/lib/reads/generation-latch.js";
 import { TRANSIENT_STATUS_DURATION_MS } from "#renderer/lib/transient-status.js";
 import { rereadProjectClone, watchProjectClone } from "#renderer/services/daemon/clone.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { cancelClone } from "../submit.js";
 
 /** Follow the clone independently of a send. Only a completion seen live says "Cloned". */
 export function useProjectClone(bridge: PlatformBridge, projectId: ProjectId): CloneProgress {
@@ -70,7 +71,7 @@ export function useProjectClone(bridge: PlatformBridge, projectId: ProjectId): C
   }>(bridge, projectId, () => ({ isBusy: false }));
   useLayoutEffect(() => () => flight.supersedeAll(), [bridge, projectId, flight]);
 
-  async function act(request: () => Promise<DaemonReply<unknown>>, failure: string): Promise<void> {
+  async function act(request: () => Promise<DaemonReply<unknown>>, action: string): Promise<void> {
     const claim = flight.claim(bridge, projectId);
     if (claim === undefined) {
       return;
@@ -83,10 +84,9 @@ export function useProjectClone(bridge: PlatformBridge, projectId: ProjectId): C
           setAction({ isBusy: false });
           return;
         }
-        const { code, reason } = reply.refusal;
         setAction({
           isBusy: false,
-          failure: `${failure} · ${refusalCause(code, reason, codeWords(code))}`,
+          failure: refusedActWords(action, reply.refusal),
         });
       });
     } finally {
@@ -115,18 +115,24 @@ export function useProjectClone(bridge: PlatformBridge, projectId: ProjectId): C
         : undefined,
     isBusy: action.isBusy,
     cancel: () => {
-      void act(() => callDaemon(bridge, "project.clone.cancel", { projectId }), "Couldn't cancel");
+      if (status?.state === "cloning") {
+        const { clientIdempotencyKey } = status;
+        void act(() => cancelClone(bridge, { kind: "start", clientIdempotencyKey }), "cancel");
+      } else if (status?.state === "pullingLargeFiles") {
+        const { pullId } = status;
+        void act(() => cancelClone(bridge, { kind: "largeFiles", projectId, pullId }), "cancel");
+      }
     },
     pull: () => {
       void act(
         () => callDaemon(bridge, "project.largeFile.pull", { projectId }),
-        "Couldn't get large files",
+        "get large files",
       );
     },
     answer: (questionId, answer) => {
       void act(
         () => callDaemon(bridge, "project.clone.answer", { projectId, questionId, answer }),
-        "Couldn't answer",
+        "answer",
       );
     },
   };

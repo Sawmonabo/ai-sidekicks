@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt as _;
 use rstest::rstest;
 use serde_json::json;
+use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::approval::{
     ApprovalResolveRequest, RememberedRuleSense, RememberedScopeKind,
 };
@@ -513,7 +514,9 @@ async fn a_resend_records_the_rule_a_daemon_card_failed_to_record() {
             .create(
                 ApprovalRequestCreateRequest {
                     session_id: approvals.session_id,
-                    run_id: approvals.run_id,
+                    holder: ApprovalHolder::Run {
+                        run_id: approvals.run_id,
+                    },
                     requested_by: from_json(json!("agent")),
                     category: from_json(json!("toolExecution")),
                     scope: from_json(json!("session_send")),

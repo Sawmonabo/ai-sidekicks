@@ -99,7 +99,7 @@ struct ResolvedPostures {
 }
 
 struct LiveRunPosture {
-    session_id: SessionId,
+    follows_session: Option<SessionId>,
     posture: ExecutionPosture,
 }
 
@@ -340,7 +340,7 @@ impl ExecutionPostureService {
     pub fn move_session(&self, session_id: &SessionId, resolved: ExecutionPosture) {
         let mut postures = self.postures();
         for live in postures.by_run.values_mut() {
-            if live.session_id == *session_id {
+            if live.follows_session == Some(*session_id) {
                 live.posture = resolved.clone();
             }
         }
@@ -406,6 +406,22 @@ impl RunSetupGate for ExecutionPostureService {
         context: &'a RunSetupContext,
     ) -> BoxFuture<'a, Result<(), RunSetupGateError>> {
         Box::pin(async move {
+            if context
+                .parent_run
+                .is_some_and(|parent| parent.workflow_run_id.is_some())
+            {
+                let posture = resolve_posture(&context.execution_posture)
+                    .await
+                    .map_err(|rejection| RunSetupGateError::Failed(Box::new(rejection)))?;
+                self.postures().by_run.insert(
+                    context.run_id,
+                    LiveRunPosture {
+                        follows_session: None,
+                        posture,
+                    },
+                );
+                return Ok(());
+            }
             for _ in 0..GATE_ROUNDS {
                 let (moved, stores) = {
                     let postures = self.postures();
@@ -438,7 +454,7 @@ impl RunSetupGate for ExecutionPostureService {
                 postures.by_run.insert(
                     context.run_id,
                     LiveRunPosture {
-                        session_id: context.session_id,
+                        follows_session: Some(context.session_id),
                         posture: resolved,
                     },
                 );

@@ -12,12 +12,14 @@ import { useRowReveal } from "../reveal/hooks/useRowReveal.js";
 import { useRowToggle } from "./hooks/useRowToggle.js";
 import { type OutputOpening } from "./bodies/OutputHeightCut.js";
 import { type TranscriptRowProps } from "./renderer.js";
-import { findTranscriptRowFooterRenderer } from "./footer-renderer.js";
+import { DeliveredMessage } from "./DeliveredMessage.js";
+import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { FootnoteRegistry } from "./markdown/footnotes/registry.js";
-import { MessageRow } from "./MessageRow.js";
+import { MessageRow, type MessageRowProps } from "./MessageRow.js";
 import { classifyTranscriptRow } from "./kind.js";
 import { ThinkingRowWithRead } from "./thinking/ThinkingRowWithRead.js";
 import { reasoningRunIdOf } from "./thinking/reasoning-reading.js";
+import { WorkflowRow } from "./WorkflowRow.js";
 import { ToolRow } from "./ToolRow.js";
 import {
   WaitingRowControls,
@@ -81,6 +83,8 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
     throw new Error(`TranscriptRow has no card for a ${props.row.type} row.`);
   }
   switch (rowKind.kind) {
+    case "workflow":
+      return <WorkflowRow activity={props.row.workflow!} />;
     case "tool-call":
       return (
         <ToolRow
@@ -97,62 +101,71 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
       );
     case "user-message":
     case "agent-message":
-    case "thinking":
-      return (
-        <MessageRow
-          row={props.row}
-          rowKind={rowKind}
-          agentHue={props.agentHue}
-          density={props.density}
-          footnotes={footnotes}
-          {...(props.row.content === undefined ? {} : { content: props.row.content })}
-          {...(liveText === undefined ? {} : { liveText })}
-          holdRowInPlace={holdRow}
-          replyRowIds={props.replyRowIds}
-          editControl={editControlOf(props)}
-          waiting={
-            waitingRow === undefined || waitingRows === undefined
-              ? undefined
-              : {
-                  notice: (
-                    <WaitingRowNotice
-                      rowKey={rowId}
-                      waitingRow={waitingRow}
-                      waitingRows={waitingRows}
-                    />
-                  ),
-                  controls: (
-                    <WaitingRowControls
-                      rowKey={rowId}
-                      waitingRow={waitingRow}
-                      waitingRows={waitingRows}
-                    />
-                  ),
-                  grip: (
-                    <WaitingRowGrip
-                      rowKey={rowId}
-                      waitingRow={waitingRow}
-                      waitingRows={waitingRows}
-                    />
-                  ),
-                  isEditing: waitingRows.editingRowKey === rowId,
-                  cardRef: waitingRows.drag.itemRef(rowId),
-                }
-          }
-          thinkingRow={
-            rowKind.kind === "thinking" ? (
-              <ThinkingRowWithRead
-                runId={attributedRunId}
-                liveText={liveText}
-                storedText={
-                  props.row.content?.status === "available" ? props.row.content.body : undefined
-                }
-                holdRowInPlace={holdRow}
-              />
-            ) : undefined
-          }
-        />
+    case "thinking": {
+      const sessionStore = waitingRowsChannel?.sessionStore;
+      const delivered =
+        rowKind.kind === "user-message" &&
+        waitingRow === undefined &&
+        !props.isSuperseded &&
+        projectedPayload(props.row)["planMessage"] === undefined &&
+        sessionStore !== undefined;
+      const card: MessageRowProps = {
+        row: props.row,
+        rowKind,
+        agentHue: props.agentHue,
+        density: props.density,
+        footnotes,
+        ...(props.row.content === undefined ? {} : { content: props.row.content }),
+        ...(liveText === undefined ? {} : { liveText }),
+        holdRowInPlace: holdRow,
+        replyRowIds: props.replyRowIds,
+        editControl: undefined,
+        waiting:
+          waitingRow === undefined || waitingRows === undefined
+            ? undefined
+            : {
+                notice: (
+                  <WaitingRowNotice
+                    rowKey={rowId}
+                    waitingRow={waitingRow}
+                    waitingRows={waitingRows}
+                  />
+                ),
+                controls: (
+                  <WaitingRowControls
+                    rowKey={rowId}
+                    waitingRow={waitingRow}
+                    waitingRows={waitingRows}
+                  />
+                ),
+                grip: (
+                  <WaitingRowGrip
+                    rowKey={rowId}
+                    waitingRow={waitingRow}
+                    waitingRows={waitingRows}
+                  />
+                ),
+                isEditing: waitingRows.editingRowKey === rowId,
+                cardRef: waitingRows.drag.itemRef(rowId),
+              },
+        thinkingRow:
+          rowKind.kind === "thinking" ? (
+            <ThinkingRowWithRead
+              runId={attributedRunId}
+              liveText={liveText}
+              storedText={
+                props.row.content?.status === "available" ? props.row.content.body : undefined
+              }
+              holdRowInPlace={holdRow}
+            />
+          ) : undefined,
+      };
+      return delivered ? (
+        <DeliveredMessage {...card} session={sessionStore} />
+      ) : (
+        <MessageRow {...card} />
       );
+    }
   }
 }
 
@@ -167,9 +180,4 @@ export function drawsTranscriptRowBody(row: ProjectedTranscriptRow): boolean {
 /** Outside a feed no row waits, so there is nothing to watch. */
 function subscribeToNothing(): () => void {
   return () => undefined;
-}
-
-/** The edit control the footer renderer draws, or nothing. */
-function editControlOf(props: TranscriptRowProps): React.ReactNode {
-  return findTranscriptRowFooterRenderer()?.({ row: props.row, isSuperseded: props.isSuperseded });
 }

@@ -199,6 +199,7 @@ impl NodeExecutor for ScriptedExecutor {
                         session_id: context.session_id,
                         step: context.step.clone(),
                         node_key: context.node_key.clone(),
+                        working_folder: context.working_folder.clone(),
                         permission_level: context.permission_level,
                         params: serde_json::Map::new(),
                     }));

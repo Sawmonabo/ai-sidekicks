@@ -4,6 +4,7 @@
 //! calls queue or session from a crate above those.
 
 mod admission;
+pub mod bridge;
 pub mod entries;
 pub mod gate;
 pub mod group;

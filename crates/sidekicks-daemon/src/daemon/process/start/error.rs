@@ -34,6 +34,9 @@ use crate::daemon::start_stopped_error::DaemonStartStoppedError;
 /// Why the daemon could not start, naming the step that failed.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DaemonStartError {
+    /// The workflow engine could not take back unfinished runs.
+    #[error("workflow runs could not be recovered")]
+    WorkflowRecovery(#[source] sidekicks_workflow::engine::ports::PortError),
     /// A socket's path in the run folder is no socket address, past the system's bound among the
     /// reasons; nothing was made or started.
     #[error("the socket path {} cannot be bound", path.display())]

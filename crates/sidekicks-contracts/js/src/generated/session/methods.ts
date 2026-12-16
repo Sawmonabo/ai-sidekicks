@@ -18,6 +18,7 @@ import type {
   TranscriptRowContent,
   TranscriptRunStamp,
 } from "../transcript/row.js";
+import type { WorkflowDefinitionId } from "../workflow/definition/document.js";
 import type { SessionAddedFolder, SessionWaitingChange } from "./controls/events.js";
 import type { PermissionLevel, SessionMode } from "./controls/methods.js";
 import type {
@@ -130,6 +131,10 @@ export interface SessionRecord {
    * The session.
    */
   id: SessionId;
+  /**
+   * The workflow whose unattended runs this session holds.
+   */
+  workflowDefinitionId?: WorkflowDefinitionId;
   /**
    * Its lifecycle state.
    */
@@ -258,6 +263,10 @@ export interface SessionLiveRun {
    * When the run's newest `runLifecycle` event occurred.
    */
   touchedAt: WireInstant;
+  /**
+   * When this run's current turn began, absent before the first turn.
+   */
+  turnStartedAt?: WireInstant;
 }
 /**
  * One event of the session's log a `session.read` carries whole, at the position the stream

@@ -274,7 +274,10 @@ impl<Config> CodexConfigRead<Config> {
             });
         roots.map_or_else(
             || Ok(Vec::new()),
-            |roots| serde_json::from_value(roots.clone()).map_err(|_| unreadable_config_reply()),
+            |roots| {
+                serde_json::from_value(roots.clone())
+                    .map_err(|_invalid_roots| unreadable_config_reply())
+            },
         )
     }
 }

@@ -1,5 +1,6 @@
 import { useCallback, useMemo } from "react";
 
+import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
 
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
@@ -56,17 +57,12 @@ export function useChildRunDisclosure(sessionId: string): ChildRunDisclosure {
       ),
     );
   }, [expansionState, publishMirror]);
-  const toggle = useCallback(
-    (childRunId: RunId) => {
-      if (expansionState.expansionFor(childRunId).status === "expanded") {
-        expansionState.collapse(childRunId);
-        publish();
-        return;
-      }
+  const readPage = useCallback(
+    (childRunId: RunId, afterCursor?: EventCursor) => {
       // Expand before publishing: `expand` raises `expanding` synchronously and `publish`
       // snapshots the state at that moment. Publishing first would file the replaced state, so
       // against a slow daemon the row keeps offering an enabled `Expand` or `Retry`.
-      const expanding = expansionState.expand(bridge, childRunId);
+      const expanding = expansionState.expand(bridge, childRunId, afterCursor);
       publish();
       void expanding.then(publish, publish);
     },
@@ -77,5 +73,5 @@ export function useChildRunDisclosure(sessionId: string): ChildRunDisclosure {
     (childRunId: RunId) => expansions.get(childRunId) ?? CHILD_RUN_SUMMARIZED,
     [expansions],
   );
-  return useMemo(() => ({ expansionFor, toggle }), [expansionFor, toggle]);
+  return useMemo(() => ({ expansionFor, readPage }), [expansionFor, readPage]);
 }

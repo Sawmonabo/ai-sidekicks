@@ -11,10 +11,10 @@ const NO_SYSTEM_MESSAGES: ReadonlyMap<string, SystemMessageReading> = new Map();
 /** No summary opened, held as one set so a held search reads its rows as unchanged. */
 const NO_OPENED_SUMMARIES: ReadonlySet<string> = new Set();
 
-/** The system message a rollback row draws, keyed by its row. */
-function rollbackLine(): ReadonlyMap<string, SystemMessageReading> {
+/** The system message a restore row draws, keyed by its row. */
+function restoreLine(): ReadonlyMap<string, SystemMessageReading> {
   return new Map([
-    ["s1", { kind: "rollback", label: "Rolled back to the deploy", rowId: "s1", timestamp: "" }],
+    ["s1", { kind: "restore", label: "Restored to the deploy", rowId: "s1", timestamp: "" }],
   ]);
 }
 
@@ -29,7 +29,7 @@ function searchWindow(): readonly ProjectedTranscriptRow[] {
       position: 2,
       payload: { toolName: "run_checks" },
     }),
-    generalRow({ id: "s1", sequence: 3, type: "agent.run.rolledBack" }),
+    generalRow({ id: "s1", sequence: 3, type: "session.restore.completed" }),
     generalRow({
       id: "g1",
       sequence: 4,
@@ -42,14 +42,14 @@ function searchWindow(): readonly ProjectedTranscriptRow[] {
 
 /** The ids of the rows `query` matches in the search window. */
 function matchedRowIds(query: string): readonly string[] {
-  return findInTranscript(searchWindow(), query, rollbackLine(), new Set()).matches.map(
+  return findInTranscript(searchWindow(), query, restoreLine(), new Set()).matches.map(
     (match) => match.rowId,
   );
 }
 
 describe("find — what a query matches", () => {
   it("matches no wire type, and no payload a row does not draw", () => {
-    for (const query of ["user.message.sent", "invoked", "agent.run.rolledBack", "war room"]) {
+    for (const query of ["user.message.sent", "invoked", "session.restore.completed", "war room"]) {
       expect(matchedRowIds(query)).toStrictEqual([]);
     }
   });
@@ -118,13 +118,13 @@ describe("find — the cap bounds what is held and never the count", () => {
 describe("find — a held search over a growing log", () => {
   it("reads only the rows an append added", () => {
     let labelReads = 0;
-    /** A rollback's line that counts each time Find reads it. */
+    /** A restore's line that counts each time Find reads it. */
     function countedLine(rowId: string): SystemMessageReading {
       return {
-        kind: "rollback",
+        kind: "restore",
         get label() {
           labelReads += 1;
-          return "Rolled back";
+          return "Restored";
         },
         rowId,
         timestamp: "",
@@ -132,17 +132,21 @@ describe("find — a held search over a growing log", () => {
     }
     const rowsAt = (count: number): readonly ProjectedTranscriptRow[] =>
       Array.from({ length: count }, (_unused, index) =>
-        generalRow({ id: `s${String(index)}`, sequence: index + 1, type: "agent.run.rolledBack" }),
+        generalRow({
+          id: `s${String(index)}`,
+          sequence: index + 1,
+          type: "session.restore.completed",
+        }),
       );
     const linesAt = (rows: readonly ProjectedTranscriptRow[]) =>
       new Map(rows.map((row) => [row.id, countedLine(row.id)]));
     const held = new FindMatchList();
     const first = rowsAt(20);
-    held.resultOf(first, "rolled", linesAt(first), NO_OPENED_SUMMARIES);
+    held.resultOf(first, "restored", linesAt(first), NO_OPENED_SUMMARIES);
     labelReads = 0;
 
     const grown = [...first, ...rowsAt(21).slice(20)];
-    const result = held.resultOf(grown, "rolled", linesAt(grown), NO_OPENED_SUMMARIES);
+    const result = held.resultOf(grown, "restored", linesAt(grown), NO_OPENED_SUMMARIES);
 
     expect(result.totalMatchCount).toBe(21);
     expect(labelReads).toBe(1);

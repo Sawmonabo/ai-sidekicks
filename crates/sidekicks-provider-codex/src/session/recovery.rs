@@ -1,10 +1,5 @@
-//! What happens to a service's conversations when the service ends, comes back, is restarted or
-//! moves to a new provider build: running turns end with the process, every conversation resumes
-//! once it runs again, and the sessions hear what the person needs to: the crash loop that keeps
-//! the service down, each restart that brought back a session whose turn the crash ended, and the
-//! build a move left them on. The moves to a new build are in `build_move`,
-//! what an exit drops from a session is in `dropped_turns`, and the resume in place a session's
-//! task runs is in `in_place_resume`.
+//! Restores sessions when their shared service comes back or moves to a new build. The running
+//! turns end with the old process, and each resumed session reports the restart or its failure.
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -233,13 +228,8 @@ impl CodexServiceRecovery {
         generation
     }
 
-    /// Ends every turn the service's sessions held with its process, in the order a kept message
-    /// needs: the sessions taken out of the daemon's provider processes, each run's turns ended,
-    /// then the turns' safety holds, then the held presses of `Allow once` released, and only then
-    /// the queue told the process is gone, which settles the messages the process kept. The
-    /// conversations stay to be resumed. With no `exit` read, a lasting service a former daemon
-    /// started, each run ends as one with an exit does, naming its provider with no exit, and the
-    /// daemon's log says how it ended could not be read.
+    /// Ends runs, safety holds and approval presses for every attached conversation. Only leads
+    /// schedule session restart notices and tell the queue the session's process ended.
     pub(crate) async fn end_turns_on_exit(
         &self,
         service: &Arc<CodexService>,
@@ -257,7 +247,15 @@ impl CodexServiceRecovery {
         self.dependencies
             .establishment
             .forget_service_process(service);
-        for inbound in service.attached_sessions() {
+        let leads = service
+            .attached_sessions()
+            .into_iter()
+            .map(|inbound| (inbound, true));
+        let agents = service
+            .attached_agents()
+            .into_iter()
+            .map(|inbound| (inbound, false));
+        for (inbound, is_lead) in leads.chain(agents) {
             let session_id = inbound.session_id();
             let Ok(dropped) =
                 call_codex_session(&inbound, |reply| CodexSessionCall::DropTurns { reply }).await
@@ -265,7 +263,7 @@ impl CodexServiceRecovery {
                 // The session closed meanwhile; its close ended what it held.
                 continue;
             };
-            if !dropped.run_ids.is_empty() {
+            if is_lead && !dropped.run_ids.is_empty() {
                 self.lock()
                     .owed_restart_notices
                     .entry(service.id())
@@ -286,7 +284,7 @@ impl CodexServiceRecovery {
             ) {
                 denials.release_held_presses(binding_id);
             }
-            if let Some(listener) = self.dependencies.process_gone.port() {
+            if is_lead && let Some(listener) = self.dependencies.process_gone.port() {
                 listener.process_gone(session_id);
             }
         }
@@ -712,7 +710,11 @@ impl CodexServiceRecovery {
         result: DriverResumeResult,
     ) -> bool {
         let recorded = match self.dependencies.session_relaunched.require_port() {
-            Ok(listener) => listener.session_relaunched(session_id, result).await,
+            Ok(listener) => {
+                super::slots::RECONCILING_SESSION
+                    .scope(session_id, listener.session_relaunched(session_id, result))
+                    .await
+            }
             Err(unregistered) => Err(unregistered.into()),
         };
         let Err(error) = recorded else {

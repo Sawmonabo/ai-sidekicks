@@ -100,7 +100,10 @@ async fn a_held_conversations_resume_carries_the_sessions_memory_switch(
     );
     if is_released {
         resubscribing.await.expect("the stale resume ends");
-        assert!(scripted.service.threads_of(&session_id).is_empty());
+        assert_eq!(
+            scripted.service.threads_of(&session_id),
+            [] as [std::string::String; 0]
+        );
         assert!(scripted.script.sent.try_recv().is_err());
         return;
     }
@@ -119,22 +122,19 @@ async fn a_held_conversations_resume_carries_the_sessions_memory_switch(
         legacy.as_ref(),
         "{resume}"
     );
-    match auto_memory {
-        Some(switch) => {
-            assert_eq!(config["memories.use_memories"], json!(switch), "{resume}");
-            assert_eq!(
-                config["memories.generate_memories"],
-                json!(switch),
-                "{resume}"
-            );
-        }
-        None => {
-            assert!(config.get("memories.use_memories").is_none(), "{resume}");
-            assert!(
-                config.get("memories.generate_memories").is_none(),
-                "{resume}"
-            );
-        }
+    if let Some(switch) = auto_memory {
+        assert_eq!(config["memories.use_memories"], json!(switch), "{resume}");
+        assert_eq!(
+            config["memories.generate_memories"],
+            json!(switch),
+            "{resume}"
+        );
+    } else {
+        assert!(config.get("memories.use_memories").is_none(), "{resume}");
+        assert!(
+            config.get("memories.generate_memories").is_none(),
+            "{resume}"
+        );
     }
 }
 

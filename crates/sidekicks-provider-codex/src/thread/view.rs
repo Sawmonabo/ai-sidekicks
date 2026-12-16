@@ -30,6 +30,8 @@ const THREAD_SPAWN_PATH_POINTER: &str = "/subAgent/thread_spawn/agent_path";
 /// A thread as a thread reply names it.
 #[derive(Debug)]
 pub(crate) struct CodexThreadView {
+    /// The conversation’s saved choice of access program.
+    pub(crate) daybreak_enabled: bool,
     /// The thread's id, never empty.
     pub(crate) id: String,
     /// The Codex session the thread belongs to.
@@ -120,6 +122,7 @@ pub(crate) struct CodexThreadPaths {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct ThreadMembers {
+    daybreak_enabled: Option<bool>,
     id: Option<String>,
     session_id: Option<String>,
     status: Option<Box<RawValue>>,
@@ -322,6 +325,7 @@ pub(crate) fn read_thread(reply: &RawValue, method: &str) -> Result<CodexThreadV
         .status
         .and_then(|status| read_codex_object::<CodexThreadStatus>(status.get()));
     Ok(CodexThreadView {
+        daybreak_enabled: thread.daybreak_enabled.unwrap_or_default(),
         id,
         session_id,
         status,

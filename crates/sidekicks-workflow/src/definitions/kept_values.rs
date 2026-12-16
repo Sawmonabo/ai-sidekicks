@@ -15,7 +15,9 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
-use sidekicks_contracts::workflow::kept_values::WorkflowKeptValueClearResponse;
+use sidekicks_contracts::workflow::kept_values::{
+    WorkflowKeptValue, WorkflowKeptValueClearResponse,
+};
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::{
@@ -29,7 +31,7 @@ use sidekicks_store::database::stored_column::{
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 
-use crate::definitions::library::created_definition_statement;
+use crate::definitions::library::{created_definition_statement, definition_was_created};
 use crate::engine::ports::{PortError, StepPayloadArtifacts};
 use crate::not_found::WorkflowNotFound;
 
@@ -63,19 +65,6 @@ const DELETE_KEPT_VALUES_SQL: &str =
 const DROPPED_KEPT_ARTIFACTS_SQL: &str = "SELECT artifact_id FROM workflow_node_state
   WHERE definition_id = @definition_id AND node_id = '' AND artifact_id IS NOT NULL
     AND (@keys IS NULL OR key IN (SELECT value FROM json_each(@keys)))";
-
-/// One value a workflow keeps: its name, the value, the run that kept it and when.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct WorkflowKeptValue {
-    /// The name later runs read it by.
-    pub(crate) name: String,
-    /// The value.
-    pub(crate) value: Value,
-    /// The run that kept it.
-    pub(crate) kept_by_run_id: WorkflowRunId,
-    /// When it was kept.
-    pub(crate) kept_at: WireInstant,
-}
 
 /// Why kept values were not read or cleared; a refused write keeps nothing, and a clear whose
 /// artifacts were left behind stands.
@@ -139,13 +128,6 @@ pub(crate) struct KeptArtifactReads {
 
 /// Reads and clears a workflow's kept values, reading through the daemon's read pool, writing
 /// through its writer and resolving a value kept as an artifact through the payload store.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the workflow.keptValue.clear handler and the engine's run start"
-    )
-)]
 pub(crate) struct WorkflowKeptValueStore {
     pool: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
@@ -313,13 +295,6 @@ pub(crate) fn kept_value_statements<'value>(
     })
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the workflow.keptValue.clear handler and the engine's run start"
-    )
-)]
 impl WorkflowKeptValueStore {
     /// The store reading through `pool`, writing through `writer` and reading kept artifacts
     /// through `payloads`.
@@ -359,7 +334,11 @@ impl WorkflowKeptValueStore {
         let rows = self
             .pool
             .read(ReadLength::Short, move |connection| {
-                Ok::<_, WorkflowKeptValueError>(read_kept_values(connection, definition_id)?)
+                let rows = read_kept_values(connection, definition_id)?;
+                if rows.is_empty() && !definition_was_created(connection, definition_id)? {
+                    return Err(WorkflowNotFound::Definition { definition_id }.into());
+                }
+                Ok::<_, WorkflowKeptValueError>(rows)
             })
             .await?;
         let mut kept_values = Vec::with_capacity(rows.len());
@@ -372,7 +351,7 @@ impl WorkflowKeptValueStore {
                     .map_err(WorkflowKeptValueError::Payload)?;
                 let [item] = serde_json::from_slice::<[WorkflowItem; 1]>(&bytes)
                     .map_err(WorkflowKeptValueError::PayloadItem)?;
-                kept_value.value = item.json.0;
+                kept_value.value = item.json;
             }
             kept_values.push(kept_value);
         }
@@ -580,7 +559,9 @@ mod tests {
             .await
             .expect("the values read");
         assert_eq!(
-            read.into_iter().map(|kept| kept.value).collect::<Vec<_>>(),
+            read.into_iter()
+                .map(|kept| kept.value.0)
+                .collect::<Vec<_>>(),
             [data]
         );
         harness.write(&[("body", Value::Null, None)]).await;

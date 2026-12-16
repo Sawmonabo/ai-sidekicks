@@ -67,7 +67,8 @@ async fn a_won_merge_cancels_its_running_loser_in_one_wave() {
         .wait_until(|rows| step_column(rows, "B", "status").as_deref() == Some("canceled"))
         .await;
 
-    let (wave, ..) = harness.event("workflow.parallelJoin.branchesCanceled", "M");
+    let (wave, _, _, payload) = harness.event("workflow.parallelJoin.branchesCanceled", "M");
+    assert_eq!(payload["tree"], json!("a".repeat(40)));
     let (canceled, ..) = harness.event("workflow.step.canceled", "B");
     assert_eq!(
         canceled,

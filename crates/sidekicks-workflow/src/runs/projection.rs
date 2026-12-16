@@ -41,19 +41,18 @@ use crate::engine::tick::run_status::{
 };
 use crate::runs::cancellation::cancel_steps_statement;
 use crate::runs::creation::{
-    WorkflowRunCreation, count_chain_run_statement, rebuilt_run_row_statement,
-    trigger_step_statement,
+    WorkflowRunCreation, rebuild_chain_join, rebuilt_run_row_statement, trigger_step_statement,
 };
 use crate::runs::deletion::keep::keep_statement;
 use crate::runs::deletion::{
     unlisted_session_run_deletion_statements, workflow_run_deletion_statements,
 };
-use crate::runs::record::end_run_row_statement;
+use crate::runs::record::{end_run_row_statement, summary_statement};
 use crate::runs::step_payload::stored_output_lengths;
 use crate::runs::step_rows::{
     FailedStepRow, add_step_memory_wait, admit_step, cancel_step, fail_step, hold_step,
     insert_pending_step, insert_skipped_step, record_step_start, resume_step, stop_step,
-    succeed_step, wait_step_on_account, wait_step_on_chain, wait_step_on_person,
+    succeed_step, wait_step_on_account, wait_step_on_chain_or_timer, wait_step_on_person,
 };
 
 // Steps first, so the foreign key to their run holds.
@@ -174,7 +173,7 @@ impl SessionProjectionFold for WorkflowRunsFold {
         match event {
             SessionEvent::WorkflowRunStarted(started) => self.start(started, at, statements),
             SessionEvent::WorkflowChainRunJoined(joined) => {
-                statements.push(count_chain_run_statement(&joined.chain_root_run_id, None));
+                statements.push(rebuild_chain_join(&joined.chain_root_run_id));
             }
             SessionEvent::WorkflowRunKeepChanged(changed) => {
                 statements.push(keep_statement(changed.workflow_run_id, changed.kept));
@@ -305,6 +304,10 @@ impl SessionProjectionFold for WorkflowRunsFold {
                     &completed.log_ref,
                     completed.cost.as_ref(),
                 ));
+                statements.extend(summary_statement(
+                    step.workflow_run_id,
+                    completed.publication.as_ref(),
+                ));
                 ready(step.workflow_run_id, &completed.readied, &at, statements);
             }
             SessionEvent::WorkflowStepFailed(failed) => {
@@ -323,6 +326,8 @@ impl SessionProjectionFold for WorkflowRunsFold {
                         finished_at: &at,
                         error: &failed.error,
                         decline_reason: failed.decline_reason.as_ref(),
+                        declined_at: failed.declined_at.as_ref(),
+                        process_exit: failed.process_exit.as_ref(),
                         output: passed_on
                             .as_ref()
                             .map(|(output_ref, lengths)| (*output_ref, lengths.as_slice())),
@@ -412,6 +417,7 @@ impl WorkflowRunsFold {
             session_id: started.session_id,
             mode: started.mode,
             trigger: started.trigger.clone(),
+            parent_step: started.parent_step.clone(),
             started_by: started.started_by.clone(),
             chain: started.chain.clone(),
             execution_context: None,
@@ -470,11 +476,15 @@ impl WorkflowRunsFold {
         at: &WireInstant,
         statements: &mut Vec<WriteStatement>,
     ) -> Result<(), ProjectionContradiction> {
-        let account_waits = self
+        let automatic_waits = self
             .steps
             .iter()
             .filter(|((step_run_id, _), step)| {
-                *step_run_id == run_id && step.wait_cause == Some(WorkflowWaitCause::Account)
+                *step_run_id == run_id
+                    && matches!(
+                        step.wait_cause,
+                        Some(WorkflowWaitCause::Account | WorkflowWaitCause::Timer)
+                    )
             })
             .count();
         let run = self.run(run_id)?;
@@ -482,7 +492,7 @@ impl WorkflowRunsFold {
             std::mem::take(&mut run.person_wait),
             Some(change),
             false,
-            account_waits,
+            automatic_waits,
             at,
         );
         run.status = match change {
@@ -571,8 +581,12 @@ impl WorkflowRunsFold {
                 ));
                 (WorkflowWaitCause::Account, None)
             }
+            WorkflowPhaseSuspendedPayload::Timer { resume_at, .. } => {
+                statements.push(wait_step_on_chain_or_timer(&step, at, Some(resume_at)));
+                (WorkflowWaitCause::Timer, None)
+            }
             WorkflowPhaseSuspendedPayload::Chain { .. } => {
-                statements.push(wait_step_on_chain(&step, at));
+                statements.push(wait_step_on_chain_or_timer(&step, at, None));
                 (WorkflowWaitCause::Chain, None)
             }
         };
@@ -648,6 +662,13 @@ pub(crate) fn suspended_step(suspended: &WorkflowPhaseSuspendedPayload) -> Workf
         ..
     }
     | WorkflowPhaseSuspendedPayload::Reply {
+        workflow_run_id,
+        node_id,
+        attempt,
+        execution_index,
+        ..
+    }
+    | WorkflowPhaseSuspendedPayload::Timer {
         workflow_run_id,
         node_id,
         attempt,

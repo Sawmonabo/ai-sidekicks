@@ -200,7 +200,7 @@ impl QueueDelivery {
         item: &QueueItemRecord,
         run_id: RunId,
     ) -> Result<(), DeliveryError> {
-        if self.is_lead_held(*hold.key()) {
+        if item.goes_to_lead() && self.is_lead_held(*hold.key()) {
             return Ok(());
         }
         let Some(run) = self.read_run(run_id).await? else {
@@ -250,6 +250,9 @@ impl QueueDelivery {
         let Some(run) = self.read_run(run_id).await? else {
             return Ok(());
         };
+        if run.state.is_terminal() || matches!(run.state, RunState::Queued | RunState::Starting) {
+            return Ok(());
+        }
         let driver = read_run_driver::<DeliveryError>(
             &self.shared.deps.pool,
             &self.shared.deps.providers,
@@ -288,7 +291,7 @@ impl QueueDelivery {
     ) -> Result<(), DeliveryError> {
         let session_id = *hold.key();
         // `first` reaches no read of the waiting messages, so the lead's hold is read for it here.
-        if self.is_lead_held(session_id) {
+        if first.item.goes_to_lead() && self.is_lead_held(session_id) {
             return Ok(());
         }
         let driver = read_run_driver::<DeliveryError>(
@@ -627,7 +630,7 @@ impl QueueDelivery {
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
-                let waiting = QueueItemReader::new(reader).list_waiting_for_run(&run_id)?;
+                let waiting = QueueItemReader::new(reader).public_waiting_for_run(&run_id)?;
                 Ok::<_, DeliveryError>(waiting)
             })
             .await
@@ -642,11 +645,30 @@ impl QueueDelivery {
         run_id: RunId,
         handing: MessageHanding,
     ) -> Result<(Vec<LeadHand>, MutexGuard<'_, DeliveryState>), DeliveryError> {
-        let rank = run.and_then(|run| self.lock_state().hand_rank(run.state, run_id, handing));
-        let Some(rank) = rank else {
+        let Some(run) = run else {
             return Ok((Vec::new(), self.lock_state()));
         };
+        let rank = self.lock_state().hand_rank(run.state, run_id, handing);
+        // The helper's driver holds each steer until that helper's own tool hook runs.
+        if rank.is_none() && !matches!(handing.hands_at, HandMoment::AtToolBoundary) {
+            return Ok((Vec::new(), self.lock_state()));
+        }
         let (lead_waiting, state) = self.lead_waiting_under_lock(run_id).await?;
+        let rank = if lead_waiting.iter().any(|item| !item.goes_to_lead()) {
+            state.hand_rank(
+                run.state,
+                run_id,
+                MessageHanding {
+                    hands_at: HandMoment::AtOnce,
+                    ..handing
+                },
+            )
+        } else {
+            rank
+        };
+        let Some(rank) = rank else {
+            return Ok((Vec::new(), state));
+        };
         let hands = match rank {
             SteerRank::AfterTurn => after_turn_hands(lead_waiting, &state),
             SteerRank::Priority | SteerRank::NextStep => {
@@ -662,7 +684,7 @@ impl QueueDelivery {
     fn lead_messages(&self, waiting: Vec<QueueItemRecord>) -> Vec<QueueItemRecord> {
         self.lead_waiting(waiting, false)
             .into_iter()
-            .filter(is_lead_message)
+            .filter(|item| item.body.as_message().is_some())
             .collect()
     }
 
@@ -721,8 +743,7 @@ impl QueueDelivery {
         }
     }
 
-    // The lead's messages among `waiting`, a child's steer box delivering the child's own, less
-    // the openings of runs being started unless `keeps_openings`.
+    // Per-run reads already select the recipient. Exclude its opening while it starts.
     fn lead_waiting(
         &self,
         waiting: Vec<QueueItemRecord>,
@@ -731,9 +752,7 @@ impl QueueDelivery {
         let openings = &self.shared.deps.openings;
         waiting
             .into_iter()
-            .filter(|item| {
-                item.child_handle.is_none() && (keeps_openings || !openings.is_opening(item))
-            })
+            .filter(|item| keeps_openings || !openings.is_opening(item))
             .collect()
     }
 

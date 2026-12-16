@@ -19,29 +19,44 @@ import {
 
 /**
  * The event kinds `agent.run.subscribe` projects: every run state a run can transition into, plus
- * `agent.run.rolledBack`.
+ * `agent.run.rolledBack` and the recovery requests and resolutions.
  *
- * `agent.run.rolledBack` is the stream's second arm and records no state change.
+ * Rollbacks and recovery decisions record no state change.
  * `agent.run.queued` and the other forward run rows (provider initialization, turn start, worker
- * shutdown) are absent because neither arm can represent them; the run-and-queue scenario check
+ * shutdown) are absent because no arm can represent them; the run-and-queue scenario check
  * subtracts this type from the `agent.run.` census to hold each of those to its own payload.
  */
 export type RunStateStreamKind =
   | RunStateTransitionKind
-  | Extract<SessionEventType, "agent.run.rolledBack">;
+  | Extract<
+      SessionEventType,
+      "agent.run.rolledBack" | "agent.run.recovery.requested" | "agent.run.recovery.resolved"
+    >;
 
 /**
- * Which of the stream's two wire arms a kind is projected into. Whatever builds an arm reads this
+ * Which of the stream's wire arms a kind is projected into. Whatever builds an arm reads this
  * table, so the arm is decided in one place.
  */
-export type RunStateStreamArm = "state-change" | "rollback";
+export type RunStateStreamArm =
+  | "state-change"
+  | "rollback"
+  | "recovery-requested"
+  | "recovery-resolved";
 
-/** The arm table: state changes ride `state-change`, `agent.run.rolledBack` rides `rollback`. */
+/** The arm that carries each change on the run stream. */
 const RUN_STATE_STREAM_ARM_BY_KIND: Readonly<Record<string, RunStateStreamArm>> = Object.freeze(
   Object.fromEntries<RunStateStreamArm>([
     ...RUN_STATE_EVENT_TYPES.filter((kind) => runStateForTransitionKind(kind) !== undefined).map(
       (kind): [string, RunStateStreamArm] => [kind, "state-change"],
     ),
+    ["agent.run.recovery.requested", "recovery-requested"] satisfies [
+      RunStateStreamKind,
+      RunStateStreamArm,
+    ],
+    ["agent.run.recovery.resolved", "recovery-resolved"] satisfies [
+      RunStateStreamKind,
+      RunStateStreamArm,
+    ],
     ["agent.run.rolledBack", "rollback"] satisfies [RunStateStreamKind, RunStateStreamArm],
   ]),
 );

@@ -7,9 +7,10 @@ import type {
   SessionAttachmentRefusalCause,
   SessionAttachmentRemoveResponse,
 } from "@ai-sidekicks/contracts/session/draft";
+import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
+import { attachmentName } from "#renderer/lib/attachment-name.js";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 
-import { attachmentName } from "#renderer/lib/attachment-name.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { Emitter } from "#renderer/lib/emitter.js";
@@ -115,6 +116,9 @@ export class ComposerStaging {
   readonly #newStagingId: () => string;
   readonly #changes = new Emitter<void>("composer staging");
   #snapshot: ComposerStagingSnapshot = NOTHING_STAGING;
+  #picker: Promise<boolean> | undefined;
+  #destination: ComposerStaging | undefined;
+  #discarded = false;
 
   /** The staging as it stands. Stable between changes. */
   public snapshot = (): ComposerStagingSnapshot => this.#snapshot;
@@ -132,11 +136,79 @@ export class ComposerStaging {
     this.#newStagingId = newStagingId;
   }
 
+  /** An edit uses the same session calls with a separate set of picks and refusals. */
+  public forEdit(heldDraft: ComposerHeldDraft): ComposerStaging {
+    return new ComposerStaging(this.#calls, heldDraft, this.#newStagingId);
+  }
+
+  /** The choice already in progress at Send, false if the picker failed to open or answer. */
+  public get picking(): Promise<boolean> | undefined {
+    return this.#picker;
+  }
+
+  /** Keep the native dialog with its draft even across a switch of views. */
+  public choose(open: () => Promise<readonly OfferedFile[]>): void {
+    if (this.#picker !== undefined || this.#destination !== undefined || this.#discarded) {
+      return;
+    }
+    this.#picker = this.#choose(open);
+  }
+
+  /** Transfer everything still in the draft. A clone may finish before a native dialog does. */
+  public transferTo(destination: ComposerStaging, includeRefusals = true): void {
+    this.#destination = destination;
+    const { refusals, pickerRefusal, pickCount } = this.#snapshot;
+    destination.restore(this.takePending());
+    if (includeRefusals && (refusals.length > 0 || pickerRefusal !== undefined)) {
+      destination.#publish({
+        ...destination.#snapshot,
+        refusals: [...destination.#snapshot.refusals, ...refusals],
+        pickerRefusal: pickerRefusal ?? destination.#snapshot.pickerRefusal,
+        pickCount: pickCount ?? destination.#snapshot.pickCount,
+      });
+    }
+    if (this.#picker !== undefined) {
+      destination.#picker = this.#picker;
+    }
+  }
+
+  /** Release only the edit's own copies, including a copy that finishes after Escape. */
+  public discardEdit(originalIds: ReadonlySet<string>, draft: ComposerStaging): void {
+    this.#discarded = true;
+    this.#destination = draft;
+    const remove = (file: MessageAttachmentSummary): void => {
+      const { artifactId } = file;
+      if (
+        !originalIds.has(artifactId) &&
+        !draft.#heldDraft.snapshot().extras.attachments?.includes(artifactId)
+      ) {
+        draft.#remove(file);
+      }
+    };
+    for (const file of this.#heldDraft.snapshot().files) {
+      remove(file);
+    }
+    for (const pick of this.takePending()) {
+      void pick.copy?.then((result) => {
+        if (result.status === "staged") {
+          remove(result.file);
+        }
+      });
+    }
+  }
+
   /**
    * Stage one pick in one call: `files` go to the daemon and `unoffered` are named at once with
    * their causes. The refusal lines and the count an earlier pick left give way.
    */
   public stage(files: readonly OfferedFile[], unoffered: readonly UnofferedFile[] = []): void {
+    if (this.#discarded) {
+      return;
+    }
+    if (this.#destination !== undefined) {
+      this.#destination.stage(files, unoffered);
+      return;
+    }
     if (files.length === 0 && unoffered.length === 0) {
       return;
     }
@@ -151,16 +223,6 @@ export class ComposerStaging {
       offerRefusals,
       files.length + unoffered.length,
     );
-  }
-
-  /** Name why the file picker could not answer, in place of the lines an earlier pick left. */
-  public refusePick(refusal: ExtendedRefusal): void {
-    this.#publish({
-      ...this.#snapshot,
-      refusals: [],
-      pickCount: undefined,
-      pickerRefusal: refusal,
-    });
   }
 
   /** Copy again the file a failed copy's refusal line names; the other lines stay. */
@@ -187,7 +249,9 @@ export class ComposerStaging {
 
   /** Put picked files back ahead of later picks, copying when a session is available. */
   public restore(files: readonly PendingCopy[]): void {
-    if (files.length > 0) {
+    if (this.#destination !== undefined) {
+      this.#destination.restore(files);
+    } else if (files.length > 0) {
       this.#stage(files, this.#snapshot.refusals, files.length, true);
     }
   }
@@ -210,23 +274,7 @@ export class ComposerStaging {
     if (belongsToQueue) {
       return;
     }
-    void this.#calls.remove(artifactId).then((reply) => {
-      if (reply.status === "refused") {
-        this.#heldDraft.addFiles([file]);
-        this.#publish({
-          ...this.#snapshot,
-          refusals: [
-            ...this.#snapshot.refusals,
-            {
-              clientStagingId: artifactId,
-              name: attachmentName(file),
-              cause: refusalOf(reply.refusal),
-              retry: undefined,
-            },
-          ],
-        });
-      }
-    });
+    this.#remove(file, () => this.#heldDraft.addFiles([file]));
   }
 
   /** Start just the copies that do not already have an outstanding request. */
@@ -241,6 +289,53 @@ export class ComposerStaging {
         ? { ...file, copy: results.then((byId) => byId.get(file.clientStagingId)!) }
         : file,
     );
+  }
+
+  async #choose(open: () => Promise<readonly OfferedFile[]>): Promise<boolean> {
+    try {
+      const files = await open();
+      this.stage(files);
+      return true;
+    } catch (rejection) {
+      const destination = this.#destination ?? this;
+      if (!this.#discarded) {
+        destination.#publish({
+          ...destination.#snapshot,
+          pickerRefusal: coerceToRefusal(rejection, "composer-staging", "files-not-picked"),
+        });
+      }
+      return false;
+    } finally {
+      const destination = this.#destination;
+      if (destination !== undefined && destination.#picker === this.#picker) {
+        destination.#picker = undefined;
+      }
+      this.#picker = undefined;
+    }
+  }
+
+  #remove(file: MessageAttachmentSummary, restore?: () => void): void {
+    const { artifactId } = file;
+    void this.#calls?.remove(artifactId).then((reply) => {
+      if (reply.status === "refused") {
+        const destination = this.#destination ?? this;
+        if (destination === this) {
+          restore?.();
+        }
+        destination.#publish({
+          ...destination.#snapshot,
+          refusals: [
+            ...destination.#snapshot.refusals,
+            {
+              clientStagingId: artifactId,
+              name: attachmentName(file),
+              cause: refusalOf(reply.refusal),
+              retry: undefined,
+            },
+          ],
+        });
+      }
+    });
   }
 
   #pick(file: OfferedFile): PendingCopy {

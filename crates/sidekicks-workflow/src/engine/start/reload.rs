@@ -5,13 +5,6 @@
 //! a start or a run's turn reserved under its run that no write named; what a run under way holds,
 //! one a start or the tick is driving, is left to it, and a leftover that cannot be deleted is
 //! recorded as a fault and kept for the next restart.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the daemon's restart, which hands each recovered session's runs to the tick"
-    )
-)]
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
@@ -84,8 +77,9 @@ use crate::secrets::redaction::RunRedaction;
 const UNFINISHED_RUNS_SQL: &str = "SELECT run.id, run.workflow_version_id, run.provider,
     run.status, run.mode, run.trigger_json, run.node_run_json, run.retried_run_id,
     run.started_at, run.person_wait_since, run.person_wait_ms, context.execution_root,
-    workspace.repo_mount_id, mount.project_id
+    workspace.repo_mount_id, mount.project_id, COALESCE(receipt.own_folder, 0)
   FROM workflow_runs AS run
+  LEFT JOIN workflow_run_receipts AS receipt ON receipt.workflow_run_id = run.id
   LEFT JOIN run_execution_contexts AS context
     ON context.run_id = run.id AND context.released_at IS NULL
   LEFT JOIN workspaces AS workspace ON workspace.id = context.workspace_id
@@ -170,6 +164,8 @@ pub(crate) struct ReloadedRun {
     pub(crate) keys: RunEventKeys,
     /// The run.
     pub(crate) run_id: WorkflowRunId,
+    /// Whether the run has a bound checkout, even if its graph no longer reads.
+    pub(crate) is_bound: bool,
     /// Whether its row had left `new`, which the first admission of a step does.
     pub(crate) is_admitted: bool,
     /// Its person-wait columns as its row stores them.
@@ -329,9 +325,31 @@ struct RunRow {
     execution_root: Option<PathBuf>,
     repo_mount_id: Option<RepoMountId>,
     project_id: Option<ProjectId>,
+    own_folder: bool,
 }
 
 impl RunReloader {
+    /// Sessions holding a live run or something its start or a turn left uncommitted.
+    pub(crate) async fn sessions_with_work(&self) -> Result<Vec<SessionId>, RunReloadError> {
+        self.pool
+            .read(ReadLength::Long, |connection| {
+                let mut statement = connection.prepare_cached(
+                    "SELECT session_id FROM workflow_runs WHERE finished_at IS NULL
+                 UNION SELECT session_id FROM workflow_payload_reservations
+                 UNION SELECT session_id FROM workspaces
+                 WHERE workflow_run_id IS NOT NULL AND NOT EXISTS (
+                     SELECT 1 FROM workflow_runs AS run WHERE run.id = workspaces.workflow_run_id
+                 )",
+                )?;
+                Ok::<_, RunReloadError>(
+                    statement
+                        .query_map([], |row| text_column(row, 0, |text| SessionId::new(&text)))?
+                        .collect::<Result<_, _>>()?,
+                )
+            })
+            .await
+    }
+
     /// The unfinished runs of `session_id`, oldest first, each with its scope rebuilt from its
     /// row and its start event, or the error its crashed ending stores, once what a stop cut
     /// short left is deleted, a leftover that will not delete recorded on the engine's record and
@@ -566,10 +584,11 @@ fn read_session_runs(
         };
         let environment_rows = match row.repo_mount_id {
             Some(repo_mount_id) => read_mount_environment_rows(connection, repo_mount_id)?,
+            None if row.own_folder => Vec::new(),
             None => read_project_environment_rows(connection, &session)?,
         };
-        let works_in_repository =
-            row.execution_root.is_some() || session.shape == SessionShape::Project;
+        let works_in_repository = row.execution_root.is_some()
+            || (!row.own_folder && session.shape == SessionShape::Project);
         let has_provider = row.provider.is_some();
         let version_graph =
             |body: &str| run_version_graph(kinds, body, works_in_repository, has_provider);
@@ -613,7 +632,11 @@ fn read_session_runs(
             let working_folder = row
                 .execution_root
                 .clone()
-                .or_else(|| session.working_folder.clone())
+                .or_else(|| {
+                    (!row.own_folder)
+                        .then(|| session.working_folder.clone())
+                        .flatten()
+                })
                 .unwrap_or_else(|| {
                     workflow_run_folder(data_folder, &version.definition_id, &row.run_id)
                 });
@@ -640,7 +663,11 @@ fn read_session_runs(
                 time_zone: TimeZone::system(),
                 environment_rows: Arc::from(environment_rows.clone()),
                 kept_values: Arc::new([]),
-                project: row.project_id.or(session_project),
+                project: if row.own_folder {
+                    None
+                } else {
+                    row.project_id.or(session_project)
+                },
                 working_folder,
                 is_bound: row.execution_root.is_some(),
                 provider: row.provider.clone(),
@@ -660,6 +687,7 @@ fn read_session_runs(
             ReloadedRun {
                 keys,
                 run_id: row.run_id,
+                is_bound: row.execution_root.is_some(),
                 is_admitted: row.status != WorkflowRunStatus::New,
                 person_wait: row.person_wait,
                 posts_results: run_posts_results(row.mode, retried_mode),
@@ -716,6 +744,7 @@ fn run_row(row: &Row<'_>) -> rusqlite::Result<RunRow> {
         execution_root: row.get::<_, Option<String>>(11)?.map(PathBuf::from),
         repo_mount_id: optional_text_column(row, 12, |text| RepoMountId::new(&text))?,
         project_id: optional_text_column(row, 13, |text| ProjectId::new(&text))?,
+        own_folder: row.get(14)?,
     })
 }
 
@@ -738,7 +767,7 @@ fn reloaded_step(row: &Row<'_>) -> rusqlite::Result<ReloadedStep> {
 
 /// The events of `run_ids`, runs of `session_id`, the restart replays, by run, each run's in log
 /// order, read by the run each belongs to.
-fn read_run_events(
+pub(crate) fn read_run_events(
     connection: &Connection,
     session_id: &SessionId,
     run_ids: &[WorkflowRunId],

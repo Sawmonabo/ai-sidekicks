@@ -25,6 +25,8 @@ use crate::error::QueueError;
 /// A lead and the account its next process will run on, resolved before a move commits.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RunTarget {
+    /// A hand-over from an incomplete record starts a new conversation on the same provider.
+    pub is_fresh: bool,
     /// The lead with its requested binding, including the provider's own options.
     pub lead: SessionLead,
     /// The destination conversation's account, or the chosen account for a new conversation.

@@ -71,9 +71,7 @@ pub struct ProjectCloneStartRequest {
 
 impl KeyedRequest for ProjectCloneStartRequest {}
 
-/// The details of a `project.clone.refused` refusal: `destinationNotEmpty` when the destination
-/// holds something, `noDirectoryName` when git can name no folder from the address, with git's
-/// own line, which the clone card shows as it shows any clone's failure.
+/// Why a clone start was refused before git ran, including a canceled submission replayed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(
     tag = "reason",
@@ -82,6 +80,8 @@ impl KeyedRequest for ProjectCloneStartRequest {}
     deny_unknown_fields
 )]
 pub enum ProjectCloneRefusedDetails {
+    /// The person withdrew this submission before its start or a replay reached the service.
+    Canceled {},
     /// The destination holds something.
     DestinationNotEmpty {},
     /// Git can name no folder from the address.
@@ -100,14 +100,52 @@ pub struct ProjectCloneStartResponse {
     pub project_id: ProjectId,
 }
 
-/// `project.clone.subscribe`, `project.clone.cancel` and `project.largeFile.pull`: the project a
-/// clone-card request is about.
+/// The project whose clone to follow or whose large files to pull.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct ProjectCloneRequest {
     /// The project.
     pub project_id: ProjectId,
+}
+
+branded_uuid_id! {
+    /// One large-file pull, distinct from every other activity for its project.
+    ClonePullId
+}
+
+/// Stop only the submitted clone or the particular pull displayed on the working line.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+#[garde(allow_unvalidated)]
+pub enum ProjectCloneCancelRequest {
+    /// Cancel by the key the client already holds, even before the start replies.
+    Start {
+        /// The key on the clone start.
+        client_idempotency_key: ClientUuid,
+    },
+    /// Stop a pull without affecting the cloned folder or a later pull.
+    LargeFiles {
+        /// The project the files belong to.
+        project_id: ProjectId,
+        /// The pull whose progress was shown.
+        pull_id: ClonePullId,
+    },
+}
+
+/// The work that was canceled, so a retry repeats only that work.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum ProjectCloneCanceledStep {
+    /// The clone.
+    Clone,
+    /// A large-file pull after attachment.
+    LargeFiles,
 }
 
 branded_uuid_id! {
@@ -167,6 +205,8 @@ pub enum ProjectCloneFailedStep {
 pub enum ProjectCloneStatus {
     /// Git is cloning.
     Cloning {
+        /// The key of the request that actually started this clone.
+        client_idempotency_key: ClientUuid,
         /// The project.
         project_id: ProjectId,
         /// Git's latest progress, or `null`.
@@ -180,6 +220,8 @@ pub enum ProjectCloneStatus {
     },
     /// Git is pulling large files.
     PullingLargeFiles {
+        /// This pull, for a cancellation that cannot stop a later one.
+        pull_id: ClonePullId,
         /// The project.
         project_id: ProjectId,
         /// Git's latest progress, or `null`.
@@ -208,8 +250,10 @@ pub enum ProjectCloneStatus {
         /// The project.
         project_id: ProjectId,
     },
-    /// The clone was canceled.
+    /// The clone or a large-file pull was canceled.
     Canceled {
+        /// The work that stopped.
+        step: ProjectCloneCanceledStep,
         /// The project.
         project_id: ProjectId,
     },
@@ -347,6 +391,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProjectCloneRefusedDetails>(),
         Definition::read::<ProjectCloneStartResponse>(),
         Definition::read::<ProjectCloneRequest>(),
+        Definition::read::<ClonePullId>(),
+        Definition::read::<ProjectCloneCancelRequest>(),
+        Definition::read::<ProjectCloneCanceledStep>(),
         Definition::read::<CloneQuestionId>(),
         Definition::read::<ProjectCloneProgress>(),
         Definition::read::<ProjectCloneQuestion>(),

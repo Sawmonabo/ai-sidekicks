@@ -1,6 +1,6 @@
 import { useId } from "react";
 
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
 import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import {
@@ -43,7 +43,12 @@ export function DeleteOlderRuns(props: { readonly bridge: PlatformBridge }): Rea
           {deleteCount === undefined ? null : (
             <span>{`${runWords(deleteCount)} would go · runs marked Keep or waiting stay`}</span>
           )}
-          {state.refusal === undefined ? null : <InlineRefusal {...state.refusal} />}
+          {state.refusal === undefined ? null : (
+            <WorkflowRefusal
+              action={deleteCount === undefined ? "count older runs" : "delete older runs"}
+              refusal={state.refusal}
+            />
+          )}
           <ActionButton onClick={act.close}>Cancel</ActionButton>
           <ActionButton
             className="meridian-action-button--destructive"

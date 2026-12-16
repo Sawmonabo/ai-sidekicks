@@ -242,6 +242,12 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     // Code's per-project one, so no set is composed for it.
     takes_session_tool_servers: false,
     skill_name_max_length: None,
+    skill_call_sigil: "/",
+    agent_call_prefix: "@agent-",
+    agent_roots: &[".claude/agents"],
+    agent_file_extension: "md",
+    skill_files: Some(crate::skills::FILES),
+    tool_stand_ins: &[],
     written_name_forms: &CLAUDE_WRITTEN_NAME_FORMS,
     permission_identifiers: &[
         "ExitPlanMode",
@@ -349,7 +355,7 @@ pub(crate) fn find_claude_descriptor(provider_id: &str) -> Option<&'static Provi
 #[cfg(test)]
 mod tests {
     use sidekicks_policy::shell_commands::ShellLineReader;
-    use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_background_work};
+    use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
 
     use super::{DESCRIPTOR, read_claude_channel_version};
 
@@ -383,7 +389,7 @@ mod tests {
         ] {
             let reading = reader.read(line);
             assert_eq!(
-                refuse_background_work(&forms, &mut reader, &reading),
+                refuse_shell_command(&forms, &[], &mut reader, &reading),
                 Some(refusal),
                 "{line}"
             );

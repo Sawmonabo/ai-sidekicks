@@ -33,6 +33,9 @@ pub(crate) enum ClaudeEstablishmentError {
     /// The legs the process starts with could not be built.
     #[error(transparent)]
     Legs(#[from] ClaudeSpawnLegsError),
+    /// The lead's memory index could not be loaded when memory was enabled.
+    #[error("could not read the agent's memory")]
+    AgentMemory(#[source] io::Error),
     /// The session's standing rules could not be read.
     #[error("the session's standing rules could not be read")]
     SessionRules(#[source] Box<dyn Error + Send + Sync>),
@@ -89,6 +92,7 @@ impl ClaudeEstablishmentError {
             Self::Launch(_)
             | Self::Context(_)
             | Self::Legs(_)
+            | Self::AgentMemory(_)
             | Self::SessionRules(_)
             | Self::HeldToolCalls(_)
             | Self::AdvisorRecord(_)
@@ -125,6 +129,7 @@ impl From<ClaudeEstablishmentError> for DriverError {
             }
             error @ (ClaudeEstablishmentError::Context(_)
             | ClaudeEstablishmentError::Legs(_)
+            | ClaudeEstablishmentError::AgentMemory(_)
             | ClaudeEstablishmentError::SessionRules(_)
             | ClaudeEstablishmentError::HeldToolCalls(_)
             | ClaudeEstablishmentError::AdvisorRecord(_)

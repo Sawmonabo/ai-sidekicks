@@ -7,8 +7,9 @@ use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::PathRules;
+use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::contract::params_and_results::{LeadReadParams, LeadReading};
+use sidekicks_provider::driver::contract::params_and_results::LeadReadParams;
 
 use sidekicks_provider::driver::session_control::StartingLevel;
 
@@ -26,7 +27,7 @@ impl CodexDriver {
     pub(crate) async fn read_lead(
         &self,
         params: LeadReadParams,
-    ) -> Result<LeadReading, DriverError> {
+    ) -> Result<ProviderLeadReadResponse, DriverError> {
         let folder = params.working_folder.as_deref();
         let (read, mut refused) = match read_codex_session_config(&self.registry, folder).await {
             Ok(read) => (Some(read), None),
@@ -41,7 +42,7 @@ impl CodexDriver {
         let mut seen = HashSet::new();
         let additional_writable_folders = read
             .as_ref()
-            .map(|read| read.personal_writable_roots())
+            .map(super::super::config_read::CodexConfigRead::personal_writable_roots)
             .transpose()?
             .unwrap_or_default()
             .into_iter()
@@ -77,7 +78,7 @@ impl CodexDriver {
                     window.model_context_window.filter(|requested| {
                         windows
                             .get(model_id.as_str())
-                            .and_then(|window| window.larger_window())
+                            .and_then(super::super::model_windows::CodexModelWindow::larger_window)
                             == Some(requested.get())
                     })
                 };
@@ -115,33 +116,27 @@ impl CodexDriver {
                     .await;
                 let compaction = CodexCompactionSettings {
                     config: account_window,
-                    percent: params.auto_compact_percent,
+                    percent: params.auto_compact_percent.map(CompactionSetting::Provider),
                     ..CodexCompactionSettings::default()
                 }
                 .bound(windows.get(model_id.as_str()), requested_window, measured);
                 let sandbox_unavailable_reason = service.sandbox_unavailable_reason().await?;
-                Ok(LeadReading {
-                    top_stop_percent: compaction
-                        .as_ref()
-                        .map(|bound| bound.reading.top_stop_percent),
-                    bottom_stop_percent: None,
-                    lead: ProviderLeadReadResponse {
-                        model_id,
-                        larger_window,
-                        effort,
-                        permission_level: StartingLevel::nearest_available(
-                            requested,
-                            &modes,
-                            sandbox_unavailable_reason.is_none(),
-                        ),
-                        provider_warning: refused.and_then(|fallback| fallback.provider_warning),
-                        session_mode: SessionMode::Build,
-                        modes,
-                        bound_percent: compaction.map(|bound| bound.reading.bound_percent),
-                        additional_writable_folders,
-                        sandbox_unavailable_reason,
-                        waiting_changes: None,
-                    },
+                Ok(ProviderLeadReadResponse {
+                    model_id,
+                    larger_window,
+                    effort,
+                    permission_level: StartingLevel::nearest_available(
+                        requested,
+                        &modes,
+                        sandbox_unavailable_reason.is_none(),
+                    ),
+                    provider_warning: refused.and_then(|fallback| fallback.provider_warning),
+                    session_mode: SessionMode::Build,
+                    modes,
+                    compaction: compaction.map(|bound| bound.reading),
+                    additional_writable_folders,
+                    sandbox_unavailable_reason,
+                    waiting_changes: None,
                 })
             })
             .await

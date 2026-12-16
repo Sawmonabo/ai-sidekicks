@@ -12,13 +12,14 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::command::channel::stop::{COMMAND_STOP_WAIT, StoppedCommandParties};
 use sidekicks_provider::command::helper_background::HelperBackgroundParams;
-use sidekicks_provider::driver::attachments::{compose_message_text, resolve_message_attachments};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::RespondToRequestParams;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
+use sidekicks_provider::driver::native_helpers::HelperMessage;
 use sidekicks_provider::driver::run_control::{
     AnswerProviderChoiceParams, AnswerProviderChoiceResult, OverrideDenialParams, PauseRunParams,
-    ResumeRunOutcome, ResumeRunParams, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
+    ResumeRunOutcome, ResumeRunParams, SteerRank, WithdrawQueuedMessageParams,
+    WithdrawQueuedMessageResult,
 };
 use sidekicks_provider::lenient_json::read_lenient;
 use sidekicks_provider::lenient_object;
@@ -236,35 +237,14 @@ impl ClaudeRunControls {
         let session_id = params.session_id;
         let attachments = &*self.start.attachments;
         if let Some(ClaudeRunRoute::Child(route)) = self.start.routes.route_of(params.run_id) {
-            // A failed file lookup still continues the helper, with no words, before it surfaces,
-            // so its held calls never wait on a continue that already failed.
-            let words = try_join_all(params.messages.iter().map(|message| async {
-                let resolved =
-                    resolve_message_attachments(attachments, &session_id, &message.attachments)
-                        .await?;
-                Ok::<_, Box<dyn std::error::Error + Send + Sync>>(compose_message_text(
-                    message.content.as_str(),
-                    &resolved,
-                ))
-            }))
-            .await;
-            let steer = match &words {
-                Ok(words) if !words.is_empty() => Some(words.join("\n\n")),
-                Ok(_) | Err(_) => None,
-            };
-            let resumed = lock(&self.pauses).resume_helper(
-                &session_id,
-                route.agent_id.as_str(),
-                steer.as_deref(),
-            );
-            // A held call denied with the person's words starts no helper.
-            if steer.is_some()
-                && let Some(stream) = self.start.streams.get(session_id)
-            {
-                for callback in &resumed.released {
-                    stream.forget_helper_call_of_request(&callback.request_id);
-                }
+            if !params.messages.is_empty() {
+                return self
+                    .interventions
+                    .steer_helper(params.run_id, &route, params.messages, SteerRank::NextStep)
+                    .await;
             }
+            let resumed =
+                lock(&self.pauses).resume_helper(&session_id, route.agent_id.as_str(), None);
             answer_released_callbacks(
                 self.edit_checkpoint.port(),
                 &self.command_windows,
@@ -275,18 +255,17 @@ impl ClaudeRunControls {
                 resumed.released,
             )
             .await;
-            words.map_err(DriverError::Internal)?;
             return Ok(ResumeRunOutcome {
                 is_hold_lost: resumed.had_lost_hold,
             });
         }
         // A waiting message that would reset the session refuses the continue before any of them
         // is written, so none lands ahead of the refusal.
-        if params
-            .messages
-            .iter()
-            .any(|message| is_reset_request(message.content.as_str()))
-        {
+        if params.messages.iter().any(|message| {
+            is_reset_request(message.content.as_str(), || {
+                self.start.lists_command(&live, "new")
+            })
+        }) {
             return Err(reset_refusal().into());
         }
         let blocks = try_join_all(params.messages.iter().map(|message| {
@@ -427,6 +406,19 @@ impl ClaudeRunControls {
         &self,
         params: &WithdrawQueuedMessageParams,
     ) -> Result<WithdrawQueuedMessageResult, DriverError> {
+        if matches!(
+            self.start.routes.route_of(params.run_id),
+            Some(ClaudeRunRoute::Child(_))
+        ) {
+            return Ok(
+                if lock(&self.helper_steers).withdraw(params.run_id, &params.client_idempotency_key)
+                {
+                    WithdrawQueuedMessageResult::Withdrawn {}
+                } else {
+                    WithdrawQueuedMessageResult::AlreadyDelivered {}
+                },
+            );
+        }
         if self
             .interventions
             .withdraw_held(params.session_id, &params.client_idempotency_key)
@@ -494,7 +486,12 @@ impl ClaudeRunControls {
             })?;
         match self.start.routes.route_of(params.run_id) {
             Some(ClaudeRunRoute::Child(route)) => {
-                lock(&self.helper_steers).push(route.session_id, route.agent_id.as_str(), sentence);
+                lock(&self.helper_steers).push(
+                    &route,
+                    params.run_id,
+                    [HelperMessage::narration(sentence)],
+                    SteerRank::NextStep,
+                );
                 return Ok(());
             }
             Some(ClaudeRunRoute::Apart) => {
@@ -650,7 +647,12 @@ impl ClaudeRunControls {
         let sentence = format!("The user stopped `{named}`.");
         if let Some(ClaudeRunRoute::Child(route)) = self.start.routes.route_of(command.start.run_id)
         {
-            lock(&self.helper_steers).push(route.session_id, route.agent_id.as_str(), sentence);
+            lock(&self.helper_steers).push(
+                &route,
+                command.start.run_id,
+                [HelperMessage::narration(sentence)],
+                SteerRank::NextStep,
+            );
             return;
         }
         let text = OutboundText {
@@ -746,14 +748,15 @@ impl ClaudeRunControls {
 }
 
 impl ClaudeDriver {
-    /// The run controls of a session that may be live; none are composed before any session is.
-    /// Fails `NoLiveSession` while none are.
-    pub(crate) fn live_run_controls(
+    /// The command channel follows its binding, independent of the lead's live process.
+    pub(crate) fn command_parts(
         &self,
-        session_id: SessionId,
-    ) -> Result<&ClaudeRunControls, DriverError> {
-        self.composed_parts()
-            .map(|parts| &parts.run_controls)
+        command: &RunningCommandParams,
+    ) -> Result<Arc<crate::lifecycle::ClaudeSessionParts>, DriverError> {
+        let session_id = command.session_id;
+        self.agents
+            .for_binding(&command.binding_id)
+            .or_else(|| self.composed_parts().cloned())
             .ok_or_else(|| {
                 claude_session_unavailable(
                     ClaudeSessionUnavailableReason::NoLiveSession,

@@ -21,10 +21,12 @@ use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBindingGroup, ProviderCommandEntry,
 };
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
+use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
 use sidekicks_provider::driver::contract::params_and_results::{
@@ -36,8 +38,8 @@ use sidekicks_provider::driver::mcp_server::read::{
 };
 use sidekicks_provider::driver::read_current_account;
 use sidekicks_provider::driver::session_control::{
-    AskSideQuestionParams, RevokeRuleParams, StartingLevel, StartingLevelParams,
-    UpdatePermissionLevelParams, UpdateSessionModeParams,
+    AnswerSessionCommandParams, AskSideQuestionParams, RevokeRuleParams, StartingLevel,
+    StartingLevelParams, UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 
 use super::CodexDriver;
@@ -71,6 +73,24 @@ const TERMINAL_REACH_ROW_LINE: &str = "Runs one Codex service while it is on, so
                                        message a Codex session you typed in a terminal.";
 
 impl CodexDriver {
+    /// Handles an exact command on this session’s own task, serializing changes with its turns.
+    pub(crate) async fn answer_session_command(
+        &self,
+        params: AnswerSessionCommandParams,
+    ) -> Result<SessionCommandAnswer, DriverError> {
+        if params.text.trim() != "/daybreak" {
+            return Ok(SessionCommandAnswer::NotAnswered {});
+        }
+        let session_id = params.session_id;
+        self.sessions.config_forks.join(session_id).await;
+        let (inbound, _turn) = self.sessions.slots.require_live_settled(session_id).await?;
+        let answer = call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::ToggleDaybreak {
+            reply,
+        })
+        .await?;
+        answer.map_err(DriverError::from)
+    }
+
     /// Moves the live conversation to another level from its next turn, once a fork onto its
     /// changed config and a conversation coming back settled, holding off any re-establishment
     /// until the move is made. Fails with `CodexError::Transport` with no live record, and as the
@@ -81,8 +101,12 @@ impl CodexDriver {
     ) -> Result<(), DriverError> {
         let deadline = CodexTurnEndDeadline::for_request();
         loop {
-            self.config_forks.join(params.session_id).await;
-            let (inbound, turn) = self.slots.require_live_settled(params.session_id).await?;
+            self.sessions.config_forks.join(params.session_id).await;
+            let (inbound, turn) = self
+                .sessions
+                .slots
+                .require_live_settled(params.session_id)
+                .await?;
             let moved = call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::MoveLevel {
                 params: params.clone(),
                 reply,
@@ -103,13 +127,33 @@ impl CodexDriver {
         &self,
         params: UpdateSessionModeParams,
     ) -> Result<(), DriverError> {
-        self.config_forks.join(params.session_id).await;
-        let (inbound, _turn) = self.slots.require_live_settled(params.session_id).await?;
+        self.sessions.config_forks.join(params.session_id).await;
+        let (inbound, _turn) = self
+            .sessions
+            .slots
+            .require_live_settled(params.session_id)
+            .await?;
         call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::MoveMode {
             mode: params.mode,
             reply,
         })
         .await??;
+        Ok(())
+    }
+
+    /// Requires the updated config before the next turn, even when the current turn is busy.
+    pub(crate) async fn update_auto_compact(
+        &self,
+        session_id: SessionId,
+        setting: Option<CompactionSetting>,
+    ) -> Result<(), DriverError> {
+        self.sessions.config_forks.join(session_id).await;
+        let (inbound, _turn) = self.sessions.slots.require_live_settled(session_id).await?;
+        call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::MoveCompaction {
+            setting,
+            reply,
+        })
+        .await?;
         Ok(())
     }
 
@@ -124,7 +168,10 @@ impl CodexDriver {
         &self,
         params: AskSideQuestionParams,
     ) -> Result<Option<FreeFormText<{ usize::MAX }>>, DriverError> {
-        let answer = match (self.slots.require_live(params.session_id), &params.resume) {
+        let answer = match (
+            self.sessions.slots.require_live(params.session_id),
+            &params.resume,
+        ) {
             // Asked on the session's task, which reads the copy's frames; waited for off it.
             (Ok(inbound), _) => {
                 call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::AskSideQuestion {
@@ -160,7 +207,7 @@ impl CodexDriver {
         params: CompactContextParams,
     ) -> Result<CompactionAnswer, DriverError> {
         let session_id = params.session_id;
-        let inbound = self.slots.require_live(session_id)?;
+        let inbound = self.sessions.slots.require_live(session_id)?;
         let Some((mark, reading)) = CodexCompactionMark::begin(&inbound).await? else {
             return Err(DriverError::SessionTurnInFlight { session_id });
         };
@@ -183,10 +230,10 @@ impl CodexDriver {
     /// its next turn, and then its record holds no turn in flight, or the record left. A session
     /// with no live record holds no turn to change, so it never answers.
     pub(crate) fn when_turn_changes(&self, session_id: SessionId) -> BoxFuture<'static, ()> {
-        let Ok(inbound) = self.slots.require_live(session_id) else {
+        let Ok(inbound) = self.sessions.slots.require_live(session_id) else {
             return futures::future::pending().boxed();
         };
-        let run_routes = Arc::clone(&self.run_routes);
+        let run_routes = Arc::clone(&self.sessions.run_routes);
         async move {
             run_routes.when_goal_turn_unclaimed(session_id).await;
             // A record that left or closed is a change too: the next ask reads what stands.
@@ -220,7 +267,7 @@ impl CodexDriver {
             Ok::<_, DriverError>((service.home().codex_home.clone(), rule_folders))
         };
         let (codex_home, rule_folders) =
-            if let Some(conversation) = self.views.conversation(params.session_id) {
+            if let Some(conversation) = self.sessions.views.conversation(params.session_id) {
                 read(conversation.service).await?
             } else {
                 let Some(leg) = self.read_session_leg(params.session_id).await? else {
@@ -458,7 +505,8 @@ impl CodexDriver {
         let listed = self
             .read_with_command_source(session_id, provider_account_id, |source| async move {
                 Ok::<_, DriverError>(
-                    self.provider_commands
+                    self.sessions
+                        .provider_commands
                         .compose_provider_command_list(&source)
                         .await?,
                 )

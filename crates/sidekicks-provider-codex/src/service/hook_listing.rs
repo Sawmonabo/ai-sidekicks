@@ -590,7 +590,11 @@ mod tests {
                 "agent"
             ]
         );
-        let warnings: Vec<&str> = source.warnings.iter().map(|text| text.as_str()).collect();
+        let warnings: Vec<&str> = source
+            .warnings
+            .iter()
+            .map(sidekicks_contracts::wire::text::ComposedText::as_str)
+            .collect();
         assert_eq!(
             warnings,
             [

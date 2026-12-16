@@ -1,39 +1,21 @@
 //! Builds the daemon's services and registers their socket methods before recovery.
 
-use std::path::Path;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
-use jiff::Timestamp;
-use sidekicks_contracts::process_identity::ProcessIdentity;
-use sidekicks_contracts::release_manifest::ReleaseVersion;
-use sidekicks_contracts::trust_statement::DeviceId;
+use crate::ipc::handlers::session::import::SessionImports;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::BoundedText;
-use sidekicks_ipc::in_flight_mutations::InFlightMutations;
 use sidekicks_ipc::presence::PresenceRegister;
 use sidekicks_ipc::registry::MethodRegistryBuilder;
 use sidekicks_mcp::client::{McpClient, dispatch::McpToolDispatch};
-use sidekicks_mcp::inventory_service::McpInventoryService;
-use sidekicks_mcp::mutation::service::McpMutationService;
-use sidekicks_mcp::sign_in::service::SignInService;
-use sidekicks_mcp::sign_in::sign_out::owed::OwedSignOuts;
 use sidekicks_platforms::{
-    DaemonRunFolder, Spawner, TOOL_MEMORY_CAP_ENFORCEABLE, WallClock, available_memory,
-    physical_memory, read_process_peak_bytes,
+    TOOL_MEMORY_CAP_ENFORCEABLE, available_memory, physical_memory, read_process_peak_bytes,
 };
-use sidekicks_policy::authorizer::Authorizer;
-use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::port::run_pause::ContinuedMessages;
 use sidekicks_provider::port::session_wake::SessionWaker;
-use sidekicks_queue::memory_gate::{
-    INGEST_WORKER_BYTES, MemoryGate, MemoryGateFigures, QUICK_THREAD_BYTES,
-};
+use sidekicks_queue::memory_gate::{INGEST_WORKER_BYTES, MemoryGate, MemoryGateFigures};
 use sidekicks_queue::run_token_limit::RunTokenLimitReader;
 use sidekicks_queue::service::answer_continue::HaltedRunRecord;
-use sidekicks_recovery::database_file::copy::DatabaseFileCopier;
-use sidekicks_recovery::restart_settle::RestartSettle;
-use sidekicks_recovery::startup::StartupRecovery;
-use sidekicks_recovery::stop_intent::StopIntentFile;
 use sidekicks_session::agent_tree::controls::ChildRunControls;
 use sidekicks_session::agent_tree::lookup::StoredAgentTreeLookup;
 use sidekicks_session::attention::banner_launcher::BannerLauncher;
@@ -42,45 +24,26 @@ use sidekicks_session::attention::delivery::web_address::sender::{
 };
 use sidekicks_session::attention::service::{AttentionService, AttentionServiceDependencies};
 use sidekicks_session::changes::UnarchivedCreateListener;
-use sidekicks_session::directory::list_feed::SessionListFeed;
 use sidekicks_session::groups::service::SessionGroupService;
 use sidekicks_session::interventions::service::InterventionService;
-use sidekicks_session::plan_holds::PlanHolds;
 use sidekicks_session::run::held_tool_calls::StoredHeldToolCalls;
-use sidekicks_session::search::index::live::LiveIndex;
-use sidekicks_shell::orphan::guard::OrphanGuard;
-use sidekicks_shell::table::ShellTable;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::port_registration::PortRegistration;
-use sidekicks_std::scheduler::Scheduler;
-use sidekicks_store::credential_store::items::SecretItems;
 use sidekicks_store::credential_store::service::KeychainService;
-use sidekicks_store::machine::identity_key::MachineIdentity;
-use sidekicks_store::machine::local::LocalMachine;
-use sidekicks_workspace::clone::service::{CloneAttachedListener, CloneService};
+use sidekicks_workflow::packages::QUICK_THREAD_BYTES;
+use sidekicks_workspace::clone::service::CloneAttachedListener;
 use sidekicks_workspace::folder::list::FolderListService;
-use sidekicks_workspace::git::process::GitRunner;
-use sidekicks_workspace::git::worktree::creation::WorktreeCreator;
-use sidekicks_workspace::git::worktree::setup::WorktreeSetupRunner;
 use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use sidekicks_workspace::managed::service::managed_workspaces_folder;
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::service::{ProjectService, ProjectServiceDeps};
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
-use tokio_util::sync::CancellationToken;
 
-use crate::agent_tools::executor::OfferedSessionTools;
-use crate::daemon::artifact_methods::ArtifactMethods;
 use crate::daemon::backup::methods::BackupMethodsDeps;
-use crate::daemon::backup::run::Backups;
-use crate::daemon::bun::BunInstall;
 use crate::daemon::config_methods::ConfigMethodsDeps;
-use crate::daemon::configuration::ConfigurationStore;
-use crate::daemon::machine_settings::file::MachineSettingsFile;
 use crate::daemon::machine_settings::methods::{
     MachineSettingsMethodsDeps, machine_pattern_refusal,
 };
-use crate::daemon::process::database::DatabaseFile;
 use crate::daemon::process::method_inputs::clones::{CloneServiceStart, start_clone_service};
 use crate::daemon::process::method_inputs::data::{DataMethodsStart, build_data_methods};
 use crate::daemon::process::method_inputs::error::MethodInputsError;
@@ -97,29 +60,23 @@ use crate::daemon::process::method_inputs::worktree::{
 };
 use crate::daemon::process::method_tables::{MethodTableServices, register_method_tables};
 use crate::daemon::process::provider_accounts::{
-    ProviderAccountObservation, ProviderAccountPlaneStart, build_provider_account_plane,
+    ProviderAccountPlaneStart, build_provider_account_plane,
 };
 use crate::daemon::process::provider_port::{ProviderPortStart, build_provider_port};
 use crate::daemon::process::providers::{
-    DriverPortOwners, Providers, compose_session_inbox_addresses, native_session_places,
-    register_driver_ports,
+    DriverPortOwners, compose_session_inbox_addresses, native_session_places, register_driver_ports,
 };
 use crate::daemon::process::repo_services::{
-    ManagedWritesWatermarkFile, RepoServices, managed_writes_watermark_path,
+    ManagedWritesWatermarkFile, managed_writes_watermark_path,
 };
-use crate::daemon::process::session_services::{
-    SessionServiceStart, SessionServices, build_session_services,
-};
+use crate::daemon::process::session_services::{SessionServiceStart, build_session_services};
 use crate::daemon::process::shell_table::{ShellTableStart, build_shell_table};
-use crate::daemon::process::stop::DaemonStopReason;
-use crate::daemon::process::supervision::ProcessStateTracker;
 use crate::daemon::process::workspace_services::{
-    ExecutionRootStart, WorkspaceServiceStart, WorkspaceWork, build_execution_root_services,
+    ExecutionRootStart, WorkspaceServiceStart, build_execution_root_services,
     build_workspace_services,
 };
 use crate::daemon::process_tree_usage::ProcessTreeUsageReader;
 use crate::daemon::status_methods::StatusMethodsDeps;
-use crate::data_acts::erase::EraseStep;
 use crate::ipc::handlers::agent::command::CommandMethodSources;
 use crate::ipc::handlers::approval::ApprovalMethodSources;
 use crate::ipc::handlers::driver::DriverMethodSources;
@@ -127,166 +84,40 @@ use crate::ipc::handlers::mcp::McpMethodSources;
 use crate::ipc::handlers::run::control::RunControlServices;
 use crate::ipc::handlers::run::queue::RunQueueMethods;
 use crate::ipc::handlers::session::controls::SessionControlMethods;
+use crate::ipc::handlers::session::fork::ParentResume;
 use crate::ipc::handlers::session::mcp_servers::McpServerMethods;
+use crate::ipc::handlers::session::restore::RestoreMethods;
 use crate::ipc::handlers::session::search::SessionSearchMethods;
 use crate::ipc::handlers::session::snapshots::SessionSnapshotSources;
 use crate::observability::diagnostic_buckets::recorders::{
     provider_messages_folder, raw_message_recorder, tool_trace_recorder,
 };
 use crate::orchestration::goal_service::SessionGoals;
-use crate::orchestration::session_directory::SessionDirectory;
-use crate::plan_verdict::hand_off::PlanHandOff;
+use crate::orchestration::workflow::prepare_workflows;
+use sidekicks_session::create::fork::SessionForks;
 
 mod agent_switches;
 mod clones;
+mod cloud;
 mod data;
 pub(crate) mod error;
 pub(crate) mod mcp;
 mod plan_hand_off;
 mod recovery;
+mod services;
+mod skills;
 pub(crate) mod wire_forms;
 mod worktree;
 
-/// What the method tables' services are built from: what the start opened, read and built first.
-pub(crate) struct MethodInputsStart<'start> {
-    /// The open database file.
-    pub(crate) database: &'start DatabaseFile,
-    /// The repository services; the chats' writes and the askpass broker are taken from them.
-    pub(crate) repo: &'start mut RepoServices,
-    /// The providers, whose ports the session directory registers on.
-    pub(crate) providers: &'start Providers,
-    /// The artifact store, whose payloads and publisher the sessions store through.
-    pub(crate) artifacts: &'start ArtifactMethods,
-    /// This machine.
-    pub(crate) machine: LocalMachine,
-    /// This machine's device id, which a run's hold on a shell names.
-    pub(crate) machine_device_id: DeviceId,
-    /// The daemon's one scheduler.
-    pub(crate) scheduler: Arc<Scheduler>,
-    /// The session search index.
-    pub(crate) search_index: Arc<LiveIndex>,
-    /// The session directory, the one the session tools and the drivers' hooks read.
-    pub(crate) session_directory: Arc<SessionDirectory>,
-    /// The daemon's wall clock.
-    pub(crate) clock: Arc<dyn WallClock>,
-    /// The thread every child starts on.
-    pub(crate) spawner: Spawner,
-    /// The daemon's git.
-    pub(crate) git: GitRunner,
-    /// The login shell's environment captured at the start.
-    pub(crate) base_environment: Arc<[(String, String)]>,
-    /// The one bound on shell-line reads.
-    pub(crate) shell_lines: Arc<ShellLineReadingBound>,
-    /// The approval rules, parsed and checked.
-    pub(crate) authorizer: Arc<Authorizer>,
-    /// The daemon's secrets.
-    pub(crate) secret_items: Arc<SecretItems>,
-    /// This machine's two keys, started on their own task.
-    pub(crate) machine_identity: Arc<MachineIdentity>,
-    /// The machine's settings file.
-    pub(crate) settings: Arc<MachineSettingsFile>,
-    /// The daemon's configuration.
-    pub(crate) configuration: Arc<ConfigurationStore>,
-    /// The service's backups.
-    pub(crate) backups: Arc<Backups>,
-    /// bun's install, which the drivers ask bun's path from.
-    pub(crate) bun: Arc<BunInstall>,
-    /// The session list's feed, the one the repository services refresh.
-    pub(crate) list_feed: Arc<SessionListFeed>,
-    /// The plan store's holds, the same the session list reads.
-    pub(crate) plan_holds: Arc<dyn PlanHolds>,
-    /// The record of every child of the daemon, opened by the start.
-    pub(crate) orphan_guard: Arc<OrphanGuard>,
-    /// The copy the recovery pass copies the store's files aside with.
-    pub(crate) copier: Arc<DatabaseFileCopier>,
-    /// The person's home folder.
-    pub(crate) home_folder: &'start Path,
-    /// The daemon's data folder.
-    pub(crate) data_folder: &'start Path,
-    /// The daemon's run folder.
-    pub(crate) run_folder: &'start DaemonRunFolder,
-    /// The daemon's own program.
-    pub(crate) daemon_program: &'start Path,
-    /// The daemon's own process as the system knows it.
-    pub(crate) process_identity: ProcessIdentity,
-    /// The service's own release version.
-    pub(crate) version: ReleaseVersion,
-    /// When the start began.
-    pub(crate) started_at: Timestamp,
-    /// Where the daemon is in its own life.
-    pub(crate) process_state: Arc<ProcessStateTracker>,
-    /// The serving socket's record of mutating calls, set once its gate chain is built.
-    pub(crate) in_flight: Arc<OnceLock<Arc<InFlightMutations>>>,
-    /// Starts the daemon's stop for the reason given.
-    pub(crate) accept_stop: Arc<dyn Fn(DaemonStopReason) + Send + Sync>,
-    /// The intent the person's Stop writes, which the recovery pass reads and a purge drops from.
-    pub(crate) stop_intent: Arc<StopIntentFile>,
-    /// The erase's step that ends the daemon's work as the stop does.
-    pub(crate) stop_work: EraseStep,
-    /// The erase's step that closes everything that holds a file in the data folder.
-    pub(crate) close_data_folder: EraseStep,
-    /// The daemon's stop, which refuses every provider start once begun.
-    pub(crate) work_stop: CancellationToken,
-}
+pub(crate) use services::{MethodInputs, MethodInputsStart};
 
-/// What the start runs next and the stop ends, of what it built for the method tables.
-pub(crate) struct MethodInputs {
-    /// Restores immediate switches once recovery has settled the runs.
-    pub(crate) switches: Arc<crate::orchestration::provider_switch::ProviderSwitches>,
-    /// The session services.
-    pub(crate) session: SessionServices,
-    /// The recovery pass, run once the socket is bound and before any follow of the log begins.
-    pub(crate) recovery: StartupRecovery,
-    /// The restart's settle, which the person's Stop drains the live runs through.
-    pub(crate) restart_settle: Arc<RestartSettle>,
-    /// The live projects list, closed at the stop.
-    pub(crate) project_list_feed: Arc<ProjectListFeed>,
-    /// The clone service, which owns the askpass broker and closes it at the stop; `None` when it
-    /// could not start.
-    pub(crate) clones: Option<Arc<CloneService>>,
-    /// The setup card of every worktree made, whose running commands the stop ends.
-    pub(crate) worktree_setup: Arc<WorktreeSetupRunner>,
-    /// Makes worktrees and answers the new-worktree form's suggestion.
-    pub(crate) worktree_creator: Arc<WorktreeCreator>,
-    /// Every session's shells, whose holds a connection's end releases.
-    pub(crate) shells: Arc<ShellTable>,
-    /// The devices' heartbeats, which the presence methods answer from and each closing
-    /// connection drops its own from.
-    pub(crate) presence: Arc<PresenceRegister>,
-    /// The attention service, started right after the recovery pass.
-    pub(crate) attention: Arc<AttentionService>,
-    /// The web address's sender, started right after the attention service.
-    pub(crate) web_address_sender: Arc<WebAddressSender>,
-    /// The workspace services' work, which the start begins once the recovery pass has ended.
-    pub(crate) workspace_work: WorkspaceWork,
-    /// The plan's hand-off, which the create reaches only through a weak handle, so it is held
-    /// for the daemon's life.
-    pub(crate) plan_hand_off: Arc<PlanHandOff>,
-    /// The MCP server inventory, whose fills of the attribution table the start begins.
-    pub(crate) mcp_inventory: Arc<McpInventoryService>,
-    /// The MCP binding edits' service, whose pass over the edits a stop left unfinished the start
-    /// requests.
-    pub(crate) mcp_mutations: Arc<McpMutationService>,
-    /// The MCP server sign-ins, whose open attempts the stop closes.
-    pub(crate) mcp_sign_ins: Arc<SignInService>,
-    /// The sign-outs the MCP bindings' removals owe, which the start settles.
-    pub(crate) mcp_owed_sign_outs: Arc<OwedSignOuts>,
-    /// The provider accounts' background observer, started once the recovery pass has run.
-    pub(crate) provider_accounts: ProviderAccountObservation,
-    /// The daemon's one client of the sessions' tool servers, which the stop stops.
-    pub(crate) mcp_client: Arc<McpClient>,
-    /// The session tools every spawn offers, which the tool server's registration fixes.
-    pub(crate) offered_session_tools: OfferedSessionTools,
-}
-
-/// Builds every service the method tables take from `start` and registers the tables on
-/// `builder`, the stored data's flush reading `start.in_flight` once the start sets it. Fails as
-/// [`MethodInputsError`] says; a clone service that cannot start leaves each clone verb refused
-/// with why, and the start goes on. Runs inside the daemon's runtime.
+/// Builds and registers the socket methods, reporting any service that could not start.
 pub(crate) async fn register_method_inputs(
     builder: &mut MethodRegistryBuilder,
     start: MethodInputsStart<'_>,
 ) -> Result<MethodInputs, MethodInputsError> {
+    let launch_workflows = prepare_workflows(&start);
+    let cloud = cloud::CloudStart::new(&start)?;
     let MethodInputsStart {
         database,
         repo,
@@ -340,6 +171,7 @@ pub(crate) async fn register_method_inputs(
     let binding_cursors = Arc::clone(&providers.binding_cursors);
     let mcp = open_mcp_status(&writer, &reads).await;
     let port = build_provider_port(ProviderPortStart {
+        registry: Arc::downgrade(&registry),
         reads: Arc::clone(&reads),
         read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
         binding_cursors: Arc::clone(&binding_cursors),
@@ -376,9 +208,7 @@ pub(crate) async fn register_method_inputs(
         git: git.clone(),
         spawner: spawner.clone(),
     });
-    // The creator's, the run setup gate's around a run's context write, and the turn snapshots'.
     let checkout_lock = Arc::clone(&repo.checkout_lock);
-    // Each workspace's preparation hold: the execution roots take it, a send's check tries it.
     let preparation_lock = Arc::new(KeyedLock::new());
     let attention = Arc::new(AttentionService::new(AttentionServiceDependencies {
         writer: Arc::clone(&writer),
@@ -418,10 +248,10 @@ pub(crate) async fn register_method_inputs(
         project_list_feed: Arc::clone(&project_list_feed),
         data_folder: data_folder.to_path_buf(),
     });
-    // The daemon's `Tokens per run`, which run admission admits each new lead run with.
     let token_limits = PortRegistration::new("run token limits");
     token_limits.register(Arc::clone(&configuration) as Arc<dyn RunTokenLimitReader>)?;
     let session = build_session_services(SessionServiceStart {
+        resumed_runs: port.resumed_runs,
         reads: Arc::clone(&reads),
         writer: Arc::clone(&writer),
         event_log: Arc::clone(&database.event_log),
@@ -482,8 +312,10 @@ pub(crate) async fn register_method_inputs(
         scheduler: Arc::clone(&scheduler),
         mcp_status: Arc::clone(&mcp.status),
         mcp_first_observations: mcp.first_observations,
-        stop: work_stop,
+        stop: work_stop.clone(),
     })?;
+    let workflows = launch_workflows(&session, Arc::clone(&roots.gate) as _)
+        .map_err(MethodInputsError::WorkflowEngine)?;
     let mcp_sign_ins = build_sign_ins(&McpSignInStart {
         providers: &registry,
         inventory: &mcp_inventory,
@@ -520,6 +352,29 @@ pub(crate) async fn register_method_inputs(
             .expect("the clock reads after year 0000"),
     })
     .await;
+    let skills = skills::start(
+        database,
+        providers,
+        Arc::clone(&port.project_records),
+        repo,
+        &accounts,
+        home_folder,
+        work_stop.clone(),
+    )
+    .await?;
+    let definitions = crate::ipc::handlers::agent::definition::DefinitionMethods {
+        registry: sidekicks_agent::definition::registry::DefinitionRegistry::start(
+            Arc::clone(&skills),
+            Arc::clone(&reads),
+            Arc::clone(&database.writer),
+            data_folder.to_path_buf(),
+            work_stop.clone(),
+        )
+        .await
+        .map_err(MethodInputsError::Definitions)?,
+        reads: Arc::clone(&reads),
+        kinds: workflows.engine.kinds().kinds,
+    };
     let switches = agent_switches::register_switches(
         database,
         &session,
@@ -541,6 +396,21 @@ pub(crate) async fn register_method_inputs(
         version.clone(),
     )?);
     let mcp_dispatch = Arc::new(McpToolDispatch::new(Arc::clone(&writer)));
+    registry
+        .agent_hooks
+        .register(Arc::new(crate::provider_hook::handlers::HookServices {
+            providers: Arc::downgrade(&registry),
+            accounts: accounts.starts,
+            pool: Arc::clone(&reads),
+            tools: sidekicks_mcp::client::dispatch::workflow_step::McpStepToolCaller::new(
+                Arc::clone(&mcp_client),
+                Arc::clone(&mcp_dispatch),
+            ),
+            http: sidekicks_std::outbound_http::KeptOutboundClient::new(1),
+            spawner: resource_copy_spawner.clone(),
+            records: Arc::clone(&orphan_guard) as _,
+            stop: work_stop,
+        }))?;
     let session_places = native_session_places(&base_environment);
     register_driver_ports(
         &providers.ports,
@@ -553,6 +423,7 @@ pub(crate) async fn register_method_inputs(
             inbound_dispatch: Arc::clone(&session.inbound_dispatch),
             queue_admission: session.queue.admission(),
             queue_delivery: session.queue.delivery(),
+            session_titles: Arc::clone(&session.changes) as _,
             process_gone: session.queue.process_gone_listener(),
             continue_given_back: session.queue.continue_given_back_listener(),
             lead_free_runner: session.queue.lead_free_runner(),
@@ -631,7 +502,7 @@ pub(crate) async fn register_method_inputs(
         project_list_feed: Arc::clone(&project_list_feed),
         scheduler: Arc::clone(&scheduler),
     });
-    // The create finishes sessions a clone holds once it attaches, and ones unarchived mid-create.
+    workflows.register(builder, providers, &workspace, &session)?;
     let clone_attached = Arc::new(PortRegistration::new("clone attached"));
     clone_attached.register(Arc::clone(&workspace.creation) as Arc<dyn CloneAttachedListener>)?;
     session
@@ -658,7 +529,9 @@ pub(crate) async fn register_method_inputs(
         clone_attached,
     })
     .await;
+    let imports = SessionImports::new(&workspace.creation, &projects, &registry, &reads, &writer);
     let RecoveryServices {
+        decisions,
         stored,
         recovery,
         restart_settle,
@@ -685,6 +558,7 @@ pub(crate) async fn register_method_inputs(
         stop_intent,
         mcp_dispatch,
     })?;
+    let cloud = cloud.register(builder, &session, &workspace, &worktree_creator, &imports)?;
     let driver_methods = Arc::new(DriverMethodSources {
         pool: Arc::clone(&reads),
         providers: Arc::clone(&registry),
@@ -692,7 +566,22 @@ pub(crate) async fn register_method_inputs(
         read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
         price_list: Arc::clone(&providers.ports.price_list),
     });
-    // The messages waiting for a paused run, which a run's and a child's continue deliver.
+    let voice = Arc::new(crate::ipc::handlers::voice::VoiceMethods {
+        sources: Arc::clone(&driver_methods),
+        activity: Arc::clone(&session.changes.voice),
+        git: git.clone(),
+        sleep: Arc::clone(&session.idle_sleep),
+        settings: Arc::clone(&settings),
+        accounts: Arc::clone(&providers.ports.provider_accounts),
+        observer: Arc::clone(&accounts.methods.observer),
+        appender: Arc::clone(&session.appender),
+        writer: Arc::clone(&database.writer),
+    });
+    voice
+        .settle_previous()
+        .await
+        .map_err(MethodInputsError::Voice)?;
+    crate::ipc::handlers::voice::register(builder, voice)?;
     let continued: Arc<dyn ContinuedMessages> = Arc::new(session.queue.delivery());
     let data = build_data_methods(DataMethodsStart {
         reads: &reads,
@@ -707,6 +596,7 @@ pub(crate) async fn register_method_inputs(
         close_data_folder,
         accept_stop,
     });
+    let files = session.checkpoint_files(&reads, data_folder, repo);
     register_method_tables(
         builder,
         MethodTableServices {
@@ -753,8 +643,16 @@ pub(crate) async fn register_method_inputs(
                 reviewer_denials: Arc::clone(&session.approvals.denials),
                 queue: Arc::clone(&session.queue),
             }),
+            definitions,
             switches: Arc::clone(&switches),
             run_control: RunControlServices {
+                recovery: Arc::new(crate::ipc::handlers::run::recovery::RunRecovery {
+                    decisions,
+                    switches: Arc::clone(&switches),
+                    admission: session.queue.admission(),
+                    undo: Arc::clone(&session.undo),
+                    files: Arc::clone(&files),
+                }),
                 interventions: Arc::clone(&session.interventions),
                 pauses: Arc::clone(&session.pauses),
                 choices: Arc::clone(&session.choices),
@@ -808,6 +706,7 @@ pub(crate) async fn register_method_inputs(
             )),
             links: Arc::clone(&session.links),
             related_ranking: Arc::clone(&session.related_ranking),
+            imports,
             list_feed: Arc::clone(&session.list_feed),
             questions: Arc::clone(&session.questions),
             approvals: Arc::clone(&session.approvals.service),
@@ -817,6 +716,18 @@ pub(crate) async fn register_method_inputs(
             session_changes: Arc::clone(&session.changes),
             mcp_client: Arc::clone(&mcp_client),
             review_notes: Arc::clone(&repo.review_notes),
+            forks: Arc::new(SessionForks {
+                creation: Arc::clone(&workspace.creation),
+                resume: Arc::new(ParentResume(Arc::clone(&session.provider_sessions))),
+                read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
+                creator: Arc::clone(&worktree_creator),
+                git: git.clone(),
+                files: Arc::clone(&files),
+            }),
+            restore: RestoreMethods {
+                undo: Arc::clone(&session.undo),
+                files,
+            },
             session_snapshots: SessionSnapshotSources {
                 reads: Arc::clone(&reads),
                 read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
@@ -849,6 +760,7 @@ pub(crate) async fn register_method_inputs(
             },
             session_max_steps: Arc::clone(&database.writer),
             branches: Arc::clone(&repo.branches),
+            skills,
             working_folders: Arc::clone(&repo.folder_watch),
             projects,
             project_list_feed: Arc::clone(&project_list_feed),
@@ -869,8 +781,10 @@ pub(crate) async fn register_method_inputs(
         },
     )?;
     Ok(MethodInputs {
+        cloud,
         switches,
         session,
+        workflows,
         recovery,
         restart_settle,
         project_list_feed,

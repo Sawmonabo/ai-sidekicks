@@ -52,7 +52,6 @@ export const BROWSER_MODE_OPTIMIZE_DEPS: { include: string[] } = {
     ...BASE_UI_ENTRY_POINTS,
     // The run graph's lazy chunk: found late, it would start the second pass described above.
     "@xyflow/react",
-    "@dagrejs/dagre",
     // The math chunk: found late, it would start the second pass described above.
     "katex",
     // The diagram worker's library: found late, it would start the second pass described above.

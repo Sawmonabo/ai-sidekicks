@@ -1,10 +1,5 @@
 /* A definition's row in the Workflows tab's table, imported by `DefinitionListItem.tsx`. */
 
-.meridian-definition-row__name,
-.meridian-definition-row__version {
-  padding: var(--meridian-space-2) var(--meridian-space-3);
-}
-
 .meridian-definition-row__name {
   font-family: var(--meridian-font-sans);
   font-weight: 400;
@@ -28,9 +23,4 @@
 
 .meridian-definition-row__open:hover {
   color: var(--meridian-accent-text);
-}
-
-.meridian-definition-row__version {
-  font-size: var(--meridian-text-xs);
-  color: var(--meridian-text-faint);
 }

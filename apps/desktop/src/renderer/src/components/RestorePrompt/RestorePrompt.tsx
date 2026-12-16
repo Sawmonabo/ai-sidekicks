@@ -1,0 +1,156 @@
+import type { SessionRestorePreviewResponse } from "@ai-sidekicks/contracts/session/restore";
+import type { RestoreReading } from "#renderer/lib/restore.js";
+import { AnnouncedLine } from "../AnnouncedLine/AnnouncedLine.js";
+import { HoverLabel } from "../HoverLabel/HoverLabel.js";
+import { previewWords, quantity, stopWords } from "./preview.js";
+import "./RestorePrompt.css";
+
+/** The owner supplies the current reading and answers only that specific question. */
+export interface RestorePromptProps {
+  readonly reading: RestoreReading;
+  readonly sessionName: (sessionId: string) => string;
+  readonly onInclude: (checked: boolean) => void;
+  readonly onCancel: () => void;
+  readonly onConfirm: () => void;
+}
+
+/** In-place undo, edit and restart agreement. No files or processes change on dismissal. */
+export function RestorePrompt(props: RestorePromptProps): React.JSX.Element | null {
+  const { reading, onCancel, onConfirm } = props;
+  const { question, phase, failure } = reading;
+  const failed =
+    failure === undefined ? null : (
+      <AnnouncedLine
+        element="div"
+        className="meridian-restore__failure"
+        politeness="assertive"
+        words={failure}
+      />
+    );
+  if (question === undefined || phase === "failed") {
+    return failed;
+  }
+  const { preview, request } = question;
+  const editing = phase === "editing";
+  const busy = phase === "restoring";
+  const grouped = preview.undoneTogether.length > 1;
+  const stops = stopWords(request.stops, grouped, preview.cannotResume);
+  const action =
+    request.target.kind === "bringBack"
+      ? "Undo bring back"
+      : request.scope === "files"
+        ? "Restore files"
+        : "Undo";
+  const count = preview.undoneMessageCount;
+  const title = editing
+    ? `Editing… · ${quantity(count, "message")} will be undone`
+    : grouped
+      ? `Undo ${quantity(preview.undoneTogether.length, "message")}?`
+      : `${action}?`;
+  const groupWords = grouped
+    ? stops.length > 0 || reading.edit
+      ? "They undo together"
+      : "They undo together and return to the draft"
+    : undefined;
+  const explanation = [
+    groupWords,
+    question.hasDraft ? "Add to the current draft" : undefined,
+    grouped || preview.openingWords === undefined
+      ? undefined
+      : `Back to before ${preview.openingWords}`,
+    stops,
+  ]
+    .filter(Boolean)
+    .join(" · ");
+  const shared = preview.alsoChangedBy;
+  const paths = new Set(shared.flatMap((other) => other.paths));
+  return (
+    <div
+      className="meridian-restore"
+      aria-busy={busy}
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !editing) {
+          event.preventDefault();
+          event.stopPropagation();
+          onCancel();
+        }
+      }}
+    >
+      <AnnouncedLine element="div" words={title} politeness="polite" />
+      {editing || explanation.length === 0 ? null : (
+        <AnnouncedLine
+          element="div"
+          words={explanation}
+          politeness="polite"
+          attempt={request.stops}
+        />
+      )}
+      <RestoreCounts preview={preview} />
+      {paths.size === 0 ? null : (
+        <HoverLabel
+          text={shared
+            .flatMap(({ paths, sessionId }) =>
+              paths.map((path) => `${path} · also changed by ${props.sessionName(sessionId)}`),
+            )
+            .join("\n")}
+          textRole="description"
+        >
+          <label>
+            <input
+              type="checkbox"
+              disabled={busy}
+              checked={request.includeAlsoChanged}
+              onChange={(event) => props.onInclude(event.currentTarget.checked)}
+            />
+            Include the {quantity(paths.size, "file")} also changed by{" "}
+            {shared.map(({ sessionId }) => props.sessionName(sessionId)).join(", ")}
+          </label>
+        </HoverLabel>
+      )}
+      {failed}
+      {editing ? null : (
+        <div className="meridian-restore__actions">
+          <button
+            type="button"
+            disabled={busy}
+            className="meridian-disclosure-trigger"
+            onClick={onCancel}
+          >
+            Cancel
+          </button>
+          <button
+            type="button"
+            disabled={busy}
+            className="meridian-action-button meridian-action-button--compact meridian-action-button--raised"
+            onClick={onConfirm}
+          >
+            {action}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+/** Shared file count and the commands, turns and skipped paths a dry run could not restore. */
+export function RestoreCounts({
+  preview,
+}: {
+  readonly preview: SessionRestorePreviewResponse;
+}): React.JSX.Element {
+  const words = previewWords(preview);
+  return (
+    <>
+      {words.count.length === 0 ? null : (
+        <HoverLabel text={words.details} textRole="description">
+          <span className="meridian-restore__count" tabIndex={words.details ? 0 : undefined}>
+            {words.count}
+          </span>
+        </HoverLabel>
+      )}
+      {words.quiet.length === 0 ? null : (
+        <div className="meridian-restore__quiet">{words.quiet}</div>
+      )}
+    </>
+  );
+}

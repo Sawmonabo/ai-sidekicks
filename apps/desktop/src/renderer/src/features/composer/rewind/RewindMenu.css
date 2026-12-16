@@ -1,0 +1,15 @@
+.meridian-rewind {
+  max-block-size: 40vh;
+  overflow-y: auto;
+  overflow-wrap: anywhere;
+  padding: var(--meridian-space-2);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-rewind__choices {
+  display: grid;
+  gap: var(--meridian-space-1);
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}

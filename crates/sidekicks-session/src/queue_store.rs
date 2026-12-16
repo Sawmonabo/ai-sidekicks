@@ -13,7 +13,6 @@ use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::artifacts::attachment_reference::AttachmentReferenceList;
 use sidekicks_contracts::artifacts::id::ArtifactId;
-use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::run::id::RunId;
@@ -47,6 +46,7 @@ use self::hand_back::{hand_back_bindings, read_hand_back_reason};
 use self::not_delivered::{read_reason, reason_bindings, unpaired_reason};
 
 pub mod hand_back;
+mod lead_run;
 mod not_delivered;
 pub mod order;
 pub mod plan_message;
@@ -55,6 +55,12 @@ pub mod staged_set;
 pub mod summary;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_items;
+
+pub use self::lead_run::{current_interrupted_lead_run_statement, no_live_lead_run_statement};
+pub(crate) use self::lead_run::{
+    no_continue_waiting_statement, no_turn_holding_lead_run_statement,
+    take_over_interrupted_statement,
+};
 
 /// The columns every read of an item selects, in the order `record_of` reads them.
 pub const COLUMNS: &str = "id, session_id, state, not_delivered_reason, payload, \
@@ -69,23 +75,30 @@ pub const COLUMN_COUNT: usize = 17;
 /// replacement.
 pub const QUEUE_ORDER: &str = "ORDER BY position, created_at DESC, id";
 
-// Changes no row when the send's key was already spent in the session, so the write that carries
-// it is refused and nothing saved is replaced; an item with no key never conflicts. Only a
-// person's send, a review and a plan message reach here, so the queue is the lead's.
+// A workflow opening has neither a handle nor a lead run. Only its admission reads it.
+const PUBLIC_ITEM_SQL: &str = "(queue_items.child_handle IS NOT NULL OR NOT EXISTS (
+    SELECT 1 FROM runs WHERE run_id = queue_items.target_run_id AND parent_run_id IS NOT NULL))";
+
+/// The exact public queue a list, stream, edit or cancel addresses.
+pub static QUEUE_TARGET_SQL: LazyLock<String> =
+    LazyLock::new(|| format!("queue_items.child_handle IS @child_handle AND {PUBLIC_ITEM_SQL}"));
+
+// A repeated send key changes no row and refuses the whole write.
 static INSERT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO queue_items
     (id, session_id, state, payload, target_run_id, device_id, child_handle, position,
      client_idempotency_key, created_at, updated_at)
-  VALUES (@id, @session_id, '{}', @payload, @target_run_id, @device_id, NULL,
+  VALUES (@id, @session_id, '{}', @payload, @target_run_id, @device_id, @child_handle,
     COALESCE(
       (SELECT position FROM queue_items WHERE id = @replaces_id),
       (SELECT MAX(position) + 1 FROM queue_items
-        WHERE session_id = @session_id AND child_handle IS NULL),
+        WHERE session_id = @session_id AND {}),
       0),
     @client_idempotency_key, @now, @now)
   ON CONFLICT (session_id, client_idempotency_key) DO NOTHING",
-        <&'static str>::from(QueueItemState::Queued)
+        <&'static str>::from(QueueItemState::Queued),
+        *QUEUE_TARGET_SQL
     )
 });
 
@@ -143,45 +156,12 @@ static SESSION_TAKES_MESSAGES_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// Matches the session's lead runs that have not ended, queued ones among them; a send that starts
-// one expects none.
-static LIVE_LEAD_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT 1 FROM runs
-  WHERE session_id = @session_id AND {}
-    AND state NOT IN ({})",
-        compose_lead_run_predicate("runs"),
-        *RUN_TERMINAL_STATES_SQL
-    )
-});
-
-// Matches the session's lead runs that hold its turn: any state but ended, queued, starting (the
-// driver orders its start) and held on the person (the provider's own turn may take that lead).
-static TURN_HOLDING_LEAD_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT 1 FROM runs
-  WHERE session_id = @session_id AND {}
-    AND state NOT IN ({}, {})",
-        compose_lead_run_predicate("runs"),
-        *RUN_TERMINAL_STATES_SQL,
-        sql_list_of(
-            [
-                RunState::Queued,
-                RunState::Starting,
-                RunState::WaitingForApproval,
-                RunState::WaitingForInput,
-            ]
-            .map(<&'static str>::from)
-        )
-    )
-});
-
-// The sessions with a lead message waiting for a run that ended or has not started.
+// Only publicly addressed messages need the queue's recovery. A workflow owns its opening.
 static SESSIONS_WITH_UNSTARTED_WAITING_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT DISTINCT queue_items.session_id
   FROM queue_items JOIN runs ON runs.run_id = queue_items.target_run_id
-  WHERE queue_items.state = '{}' AND queue_items.child_handle IS NULL
+  WHERE queue_items.state = '{}' AND {PUBLIC_ITEM_SQL}
     AND runs.state IN ('{}', {})",
         <&'static str>::from(QueueItemState::Queued),
         <&'static str>::from(RunState::Queued),
@@ -189,99 +169,22 @@ static SESSIONS_WITH_UNSTARTED_WAITING_SQL: LazyLock<String> = LazyLock::new(|| 
     )
 });
 
-// The session's current lead run, whatever its state: its newest but those whose start failed. A
-// lead run never reaches the provider after a newer lead run of its session exists, so id order is
-// start order.
-static CURRENT_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT run_id, state FROM runs
-  WHERE session_id = ? AND {} AND {}
-  ORDER BY run_id DESC LIMIT 1",
-        compose_lead_run_predicate("runs"),
-        compose_current_lead_run_predicate("runs")
-    )
-});
-
-// No lead run of the session of the `runs` row is newer and counts as current.
-static NO_NEWER_CURRENT_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "NOT EXISTS (SELECT 1 FROM runs AS newer
-      WHERE newer.session_id = runs.session_id AND {}
-        AND newer.run_id > runs.run_id AND {})",
-        compose_lead_run_predicate("newer"),
-        compose_current_lead_run_predicate("newer")
-    )
-});
-
-// Matches the lead run bound at the one `?` while a newer lead run of its session counts as
-// current.
-static NEWER_CURRENT_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT 1 FROM runs WHERE run_id = ? AND {} AND NOT ({})",
-        compose_lead_run_predicate("runs"),
-        *NO_NEWER_CURRENT_LEAD_RUN_SQL
-    )
-});
-
-// The interrupted lead run a send continues, while it is its session's current lead run.
-static CURRENT_INTERRUPTED_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT 1 FROM runs
-  WHERE run_id = @run_id AND state = '{}' AND {}
-    AND {}",
-        <&'static str>::from(RunState::Interrupted),
-        compose_lead_run_predicate("runs"),
-        *NO_NEWER_CURRENT_LEAD_RUN_SQL
-    )
-});
-
-// A lead message waiting for the session's current lead run while it rests interrupted, which the
-// run's continue takes as the session's next turn.
-static CONTINUE_WAITING_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT 1 FROM queue_items JOIN runs ON runs.run_id = queue_items.target_run_id
-  WHERE queue_items.session_id = @session_id AND queue_items.child_handle IS NULL
-    AND queue_items.state = '{}' AND runs.state = '{}'
-    AND {}
-    AND {}
-  LIMIT 1",
-        <&'static str>::from(QueueItemState::Queued),
-        <&'static str>::from(RunState::Interrupted),
-        compose_lead_run_predicate("runs"),
-        *NO_NEWER_CURRENT_LEAD_RUN_SQL
-    )
-});
-
-// Points the lead messages waiting for the session's interrupted lead runs at the run that takes
-// over from them; their places, and so their order, stay as they are.
-static TAKE_OVER_INTERRUPTED_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "UPDATE queue_items
-    SET target_run_id = @run_id, updated_at = @now
-  WHERE session_id = @session_id AND child_handle IS NULL AND state = '{}'
-    AND target_run_id IN (SELECT run_id FROM runs
-      WHERE session_id = @session_id AND {}
-        AND state = '{}')",
-        <&'static str>::from(QueueItemState::Queued),
-        compose_lead_run_predicate("runs"),
-        <&'static str>::from(RunState::Interrupted)
-    )
-});
-
-// The session's newest lead run that has not ended.
-static LIVE_LEAD_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT run_id FROM runs
-  WHERE session_id = ? AND {}
-    AND state NOT IN ({})
-  ORDER BY run_id DESC LIMIT 1",
-        compose_lead_run_predicate("runs"),
-        *RUN_TERMINAL_STATES_SQL
-    )
+static WAITING_TARGETS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!("SELECT DISTINCT runs.run_id FROM queue_items JOIN runs ON runs.run_id = queue_items.target_run_id
+      WHERE queue_items.session_id = ? AND queue_items.state = '{}'
+        AND {PUBLIC_ITEM_SQL}
+      ORDER BY runs.run_id", <&'static str>::from(QueueItemState::Queued))
 });
 
 static SELECT_BY_ID_SQL: LazyLock<String> =
     LazyLock::new(|| format!("SELECT {COLUMNS} FROM queue_items WHERE id = ?"));
+
+static SELECT_QUEUE_ITEM_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {COLUMNS} FROM queue_items WHERE id = @id AND {}",
+        *QUEUE_TARGET_SQL
+    )
+});
 
 static SELECT_BY_KEY_SQL: LazyLock<String> = LazyLock::new(|| {
     format!("SELECT {COLUMNS} FROM queue_items WHERE session_id = ? AND client_idempotency_key = ?")
@@ -290,9 +193,10 @@ static SELECT_BY_KEY_SQL: LazyLock<String> = LazyLock::new(|| {
 static SELECT_QUEUE_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {COLUMNS} FROM queue_items
-  WHERE session_id = @session_id AND child_handle IS @child_handle
+  WHERE session_id = @session_id AND {}
     AND (state = @state OR (@state IS NULL AND state IN ({})))
   {QUEUE_ORDER}",
+        *QUEUE_TARGET_SQL,
         sql_list_of(
             [QueueItemState::Queued, QueueItemState::NotDelivered].map(<&'static str>::from)
         )
@@ -305,6 +209,15 @@ pub(crate) static SELECT_WAITING_FOR_RUN_SQL: LazyLock<String> = LazyLock::new(|
     format!(
         "SELECT {COLUMNS} FROM queue_items
   WHERE target_run_id = ? AND state = '{}'
+  {QUEUE_ORDER}",
+        <&'static str>::from(QueueItemState::Queued)
+    )
+});
+
+static SELECT_PUBLIC_WAITING_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {COLUMNS} FROM queue_items
+  WHERE target_run_id = ? AND state = '{}' AND {PUBLIC_ITEM_SQL}
   {QUEUE_ORDER}",
         <&'static str>::from(QueueItemState::Queued)
     )
@@ -350,12 +263,45 @@ impl QueueItemBody {
     }
 }
 
+/// Instructions to the lead to wake a finished native helper. The person's own words stay on
+/// the helper's queue and in its transcript.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct HelperFollowup {
+    /// The helper receiving the words.
+    pub child_handle: ChildHandle,
+    /// Its last run, whose transcript takes the message.
+    pub child_run_id: RunId,
+    /// The instruction only the provider reads.
+    pub instruction: MessageText,
+}
+
+/// The calling agent's choices for one task. The opening keeps them across a daemon restart.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct BridgeTask {
+    /// Model for this task alone.
+    pub model: Option<ProviderToken>,
+    /// Reasoning effort for this task alone.
+    pub effort: Option<ProviderToken>,
+    /// The provider's schema for the final answer.
+    pub output_schema: Option<serde_json::Map<String, serde_json::Value>>,
+    /// A previous task on the same conversation which must finish first.
+    pub after_run_id: Option<RunId>,
+}
+
 /// What a queued message carries: the words and what rides with them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct QueueMessageBody {
     /// The words; blank on a message of files alone.
     pub content: MessageText,
+    /// A finished native helper can only be reached through its lead.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub followup: Option<Box<HelperFollowup>>,
+    /// Present on a task another agent opens.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub bridge_task: Option<Box<BridgeTask>>,
     /// The message's files in staging order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub attachments: Option<AttachmentReferenceList>,
@@ -378,6 +324,28 @@ pub struct QueueMessageBody {
 }
 
 impl QueueMessageBody {
+    /// The words the provider takes, including a follow-up's routing instruction.
+    pub fn provider_words(&self) -> &MessageText {
+        self.followup
+            .as_ref()
+            .map_or(&self.content, |followup| &followup.instruction)
+    }
+
+    /// A text-only opening or steer with no session changes.
+    pub fn words(content: MessageContent) -> Self {
+        Self {
+            content: content.into(),
+            followup: None,
+            bridge_task: None,
+            attachments: None,
+            skills: None,
+            skill_picks: None,
+            answers_question_id: None,
+            output_speed_for_turn: None,
+            workspace_id: None,
+        }
+    }
+
     /// The ids of the message's files in staging order, none when it carries none.
     pub fn attachment_ids(&self) -> Vec<ArtifactId> {
         self.attachments
@@ -438,20 +406,32 @@ pub struct QueueItemRecord {
     pub sent_now_id: Option<InterventionId>,
 }
 
+impl QueueItemRecord {
+    /// A follow-up addressed to a finished native helper goes through the lead.
+    pub fn goes_to_lead(&self) -> bool {
+        self.child_handle.is_none()
+            || self
+                .body
+                .as_message()
+                .is_some_and(|message| message.followup.is_some())
+    }
+}
+
 /// An item to insert. It takes the place of `replaces_queue_item_id` when it is an edit, else
 /// the place after every item its queue has held.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct NewQueueItem {
     /// The new item.
     pub id: QueueItemId,
-    /// The session whose lead queue takes it.
+    /// The session whose queue takes it.
     pub session_id: SessionId,
     /// What it carries.
     pub body: QueueItemBody,
     /// The run it goes to.
     pub target_run_id: RunId,
-    /// The device that sent it, or whose verdict a plan message carries out; absent on a review
-    /// the daemon queues.
+    /// A steer is addressed by handle and goes only to the run resolved for that handle.
+    pub child_handle: Option<ChildHandle>,
+    /// The device that sent it, absent for the daemon's own openings.
     pub device_id: Option<DeviceId>,
     /// The deduplication key. Use `QueueItemBody::client_send_key` to expose it to a client.
     pub client_idempotency_key: Option<ClientUuid>,
@@ -513,6 +493,10 @@ pub fn insert_queue_item_statement(item: &NewQueueItem) -> WriteStatement {
             text_binding("@session_id", item.session_id.text().as_str()),
             text_binding("@payload", &payload),
             text_binding("@target_run_id", item.target_run_id.text().as_str()),
+            nullable_text_binding(
+                "@child_handle",
+                item.child_handle.as_ref().map(ChildHandle::as_str),
+            ),
             nullable_text_binding("@device_id", item.device_id.as_ref().map(DeviceId::as_str)),
             nullable_text_binding(
                 "@replaces_id",
@@ -627,54 +611,23 @@ pub fn run_live_statement(run_id: &RunId) -> WriteStatement {
     }
 }
 
-/// Holds only while the session takes messages: it is neither closed nor being purged.
-pub fn session_takes_messages_statement(session_id: &SessionId) -> WriteStatement {
-    session_statement(&SESSION_TAKES_MESSAGES_SQL, session_id, 1)
-}
-
-/// Holds only while the session has no lead run that has not ended, queued or live.
-pub fn no_live_lead_run_statement(session_id: &SessionId) -> WriteStatement {
-    session_statement(&LIVE_LEAD_RUNS_SQL, session_id, 0)
-}
-
-/// Holds only while no lead run of the session runs, pauses or rests paused; a queued or starting
-/// lead run, and one waiting on the person, whose turn a provider's own turn takes, do not count.
-pub(crate) fn no_turn_holding_lead_run_statement(session_id: &SessionId) -> WriteStatement {
-    session_statement(&TURN_HOLDING_LEAD_RUNS_SQL, session_id, 0)
-}
-
-/// Holds only while `run_id` reads interrupted and is its session's current lead run.
-pub fn current_interrupted_lead_run_statement(run_id: &RunId) -> WriteStatement {
+/// Holds while the child's interrupted turn can be continued.
+pub fn interrupted_child_statement(run_id: &RunId) -> WriteStatement {
     WriteStatement {
-        sql: Cow::Borrowed(CURRENT_INTERRUPTED_LEAD_RUN_SQL.as_str()),
-        bindings: StatementBindings::Named(vec![text_binding("@run_id", run_id.text().as_str())]),
+        sql: Cow::Borrowed(
+            "SELECT 1 FROM runs WHERE run_id = @run_id AND state = @state AND parent_run_id IS NOT NULL",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@run_id", run_id.text().as_str()),
+            text_binding("@state", <&'static str>::from(RunState::Interrupted)),
+        ]),
         expected_row_count: Some(1),
     }
 }
 
-/// Holds only while no lead message waits for the session's current lead run as it rests
-/// interrupted, so no continue of that run holds the session's next turn.
-pub(crate) fn no_continue_waiting_statement(session_id: &SessionId) -> WriteStatement {
-    session_statement(&CONTINUE_WAITING_SQL, session_id, 0)
-}
-
-/// The statement that moves the lead messages waiting for the session's interrupted lead runs to
-/// `run_id`, a newer lead run that takes over from them, in their order. Written with that run's
-/// `running`, so a run that never runs leaves them for the interrupted run's continue.
-pub(crate) fn take_over_interrupted_statement(
-    session_id: &SessionId,
-    run_id: &RunId,
-    now: &WireInstant,
-) -> WriteStatement {
-    WriteStatement {
-        sql: Cow::Borrowed(TAKE_OVER_INTERRUPTED_SQL.as_str()),
-        bindings: StatementBindings::Named(vec![
-            text_binding("@session_id", session_id.text().as_str()),
-            text_binding("@run_id", run_id.text().as_str()),
-            text_binding("@now", now.as_str()),
-        ]),
-        expected_row_count: None,
-    }
+/// Holds only while the session takes messages: it is neither closed nor being purged.
+pub fn session_takes_messages_statement(session_id: &SessionId) -> WriteStatement {
+    session_statement(&SESSION_TAKES_MESSAGES_SQL, session_id, 1)
 }
 
 /// Reads queue rows on the daemon's read-only connection. A stored value that does not read as its
@@ -689,11 +642,39 @@ impl<'reader> QueueItemReader<'reader> {
         Self { reader }
     }
 
+    /// The runs with a public queue waiting for them, in dispatch order, without reading bodies.
+    pub fn waiting_targets(&self, session_id: &SessionId) -> rusqlite::Result<Vec<RunId>> {
+        self.reader
+            .prepare_cached(&WAITING_TARGETS_SQL)?
+            .query_map([session_id.text().as_str()], |row| {
+                text_column(row, 0, |text| RunId::new(&text))
+            })?
+            .collect()
+    }
+
     /// The item `id`, or `None` for one the daemon has no row for.
     pub fn get(&self, id: &QueueItemId) -> rusqlite::Result<Option<QueueItemRecord>> {
         self.reader
             .prepare_cached(&SELECT_BY_ID_SQL)?
             .query_row([id.text().as_str()], record_of)
+            .optional()
+    }
+
+    /// Looks up an item only in its public queue. A workflow's internal opening is private.
+    pub fn get_in_queue(
+        &self,
+        id: &QueueItemId,
+        handle: Option<&ChildHandle>,
+    ) -> rusqlite::Result<Option<QueueItemRecord>> {
+        self.reader
+            .prepare_cached(&SELECT_QUEUE_ITEM_SQL)?
+            .query_row(
+                named_params! {
+                    "@id": id.text().as_str(),
+                    "@child_handle": handle.map(ChildHandle::as_str),
+                },
+                record_of,
+            )
             .optional()
     }
 
@@ -741,46 +722,15 @@ impl<'reader> QueueItemReader<'reader> {
             .collect()
     }
 
-    /// The session's newest lead run that has not ended, or `None` while none is live.
-    pub fn read_live_lead_run(&self, session_id: &SessionId) -> rusqlite::Result<Option<RunId>> {
+    /// Messages available for delivery and interrupt, excluding a workflow's private opening.
+    pub fn public_waiting_for_run(&self, run_id: &RunId) -> rusqlite::Result<Vec<QueueItemRecord>> {
         self.reader
-            .prepare_cached(&LIVE_LEAD_RUN_SQL)?
-            .query_row([session_id.text().as_str()], |row| {
-                text_column(row, 0, |text| RunId::new(&text))
-            })
-            .optional()
+            .prepare_cached(&SELECT_PUBLIC_WAITING_SQL)?
+            .query_map([run_id.text().as_str()], record_of)?
+            .collect()
     }
 
-    /// The session's current lead run and its state: its newest, but one whose start failed before
-    /// it ran leaves the run before it current; `None` before its first run.
-    pub fn read_current_lead_run(
-        &self,
-        session_id: &SessionId,
-    ) -> rusqlite::Result<Option<CurrentLeadRun>> {
-        self.reader
-            .prepare_cached(&CURRENT_LEAD_RUN_SQL)?
-            .query_row([session_id.text().as_str()], |row| {
-                Ok(CurrentLeadRun {
-                    run_id: text_column(row, 0, |text| RunId::new(&text))?,
-                    state: text_column(row, 1, closed_word)?,
-                })
-            })
-            .optional()
-    }
-
-    /// Whether `run_id` is a lead run and a lead run of its session minted after it counts as
-    /// current: a turn its provider started, which takes the session's turn from a queued,
-    /// starting or resting run; `false` for a helper's run.
-    pub fn has_newer_current_lead_run(&self, run_id: &RunId) -> rusqlite::Result<bool> {
-        Ok(self
-            .reader
-            .prepare_cached(&NEWER_CURRENT_LEAD_RUN_SQL)?
-            .query_row([run_id.text().as_str()], |_row| Ok(()))
-            .optional()?
-            .is_some())
-    }
-
-    /// The sessions with a lead message waiting for a run that ended or has not started.
+    /// The sessions with a public message waiting for a run that ended or has not started.
     pub fn list_sessions_with_unstarted_waiting(&self) -> rusqlite::Result<Vec<SessionId>> {
         self.reader
             .prepare_cached(&SESSIONS_WITH_UNSTARTED_WAITING_SQL)?
@@ -864,25 +814,6 @@ fn session_statement(
         )]),
         expected_row_count: Some(expected_row_count),
     }
-}
-
-// The condition that the lead run `alias` names counts as its session's current one: any but one
-// whose start failed before it ever ran, such as the run of a turn a provider started itself that
-// failed to open, which never stood in for the run before it.
-fn compose_current_lead_run_predicate(alias: &str) -> String {
-    format!(
-        "({alias}.state <> '{}'
-    OR EXISTS (SELECT 1 FROM session_events
-      WHERE session_events.session_id = {alias}.session_id AND session_events.type = '{}'
-        AND session_events.run_id = {alias}.run_id))",
-        <&'static str>::from(RunState::Failed),
-        SessionEventType::AgentRunRunning.as_str()
-    )
-}
-
-// The condition that the run `alias` names is a lead run: no run started it.
-fn compose_lead_run_predicate(alias: &str) -> String {
-    format!("{alias}.parent_run_id IS NULL")
 }
 
 // Moves an item read not delivered to `to`, clearing its reason.

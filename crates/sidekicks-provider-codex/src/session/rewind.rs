@@ -1,4 +1,4 @@
-//! Cutting a Codex conversation back in place with `thread/revert`: to before one of the person's
+//! Cutting a Codex conversation in place or on a copied fork to before one of the person's
 //! messages, its running turns stopped first, and, on the session's task, to before a turn too long
 //! for the model's window, so the next message does not carry it again. Codex cuts only the
 //! conversation; the files the cut turns wrote are the daemon's to restore.
@@ -8,16 +8,18 @@ use std::sync::Arc;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_provider::driver::rewind::{
-    RewindConversationParams, RewindConversationResult, RewindTargetPresence,
+    RewindBoundary, RewindConversationParams, RewindConversationResult, RewindTargetPresence,
 };
 
 use crate::app_server_protocol::{THREAD_REVERT_METHOD, ThreadRevertParams};
+use crate::notification_routing::CodexRoutedFrames;
 use crate::run::control::interrupt_codex_run;
 use crate::run::start::CodexRunStart;
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
-use crate::session::calls::{call_codex_session, wait_for_codex_turns};
+use crate::session::calls::{CodexSessionTask, call_codex_session, wait_for_codex_turns};
 use crate::session::errors::CodexError;
 use crate::session::fork::config_change::CodexConfigForks;
+use crate::session::fork::{CodexForkDependencies, establish_codex_fork};
 use crate::session::history::{
     CodexSoughtMessage, CodexTurnListing, find_codex_turn, read_codex_turns,
 };
@@ -66,8 +68,60 @@ enum CodexCut {
     },
     /// Codex holds no turn with the message: a cut it already made took it.
     AlreadyMade,
+    /// The turn recovery was asked to keep is missing.
+    MissingAgreedTurn,
     /// Nothing Codex lists names a turn to cut before.
     NoTurn,
+}
+
+// A recovery can encounter provider turns that have no entry in the daemon's transcript.
+enum RecoveryTarget {
+    Before { thread_id: String, turn_id: String },
+    Aligned,
+    Missing,
+}
+
+const MISSING_AGREED_TURN: &str = "Codex no longer has the last agreed turn.";
+
+async fn recovery_target(
+    inbound: &CodexSessionInboundSender,
+    params: &RewindConversationParams,
+) -> Result<RecoveryTarget, CodexError> {
+    let reading = call_codex_session(inbound, |reply| CodexSessionCall::ReadSession {
+        thread_id: None,
+        reply,
+    })
+    .await?;
+    let thread_id = reading.thread_id;
+    let connection = reading.connection?;
+    let mut turns = read_codex_turns(&connection, &thread_id).await?.into_iter();
+    if params.boundary == RewindBoundary::AfterTurn {
+        let agreed = if let Some(id) = &params.target_turn_id {
+            id.as_str().to_owned()
+        } else {
+            let sought = CodexSoughtMessage {
+                message_id: &params.target_message_id,
+                opener_id: params.target_turn_opener_id.as_deref(),
+                turn_id: None,
+            };
+            let CodexTurnListing::Listed { turn_id } =
+                find_codex_turn(&connection, &thread_id, sought).await?
+            else {
+                return Ok(RecoveryTarget::Missing);
+            };
+            turn_id
+        };
+        if !turns.any(|turn| turn.id == agreed) {
+            return Ok(RecoveryTarget::Missing);
+        }
+    }
+    Ok(match turns.next() {
+        Some(turn) => RecoveryTarget::Before {
+            thread_id,
+            turn_id: turn.id,
+        },
+        None => RecoveryTarget::Aligned,
+    })
 }
 
 impl CodexConversationRewind {
@@ -102,9 +156,13 @@ impl CodexConversationRewind {
     ) -> Result<RewindConversationResult, CodexError> {
         self.config_forks.join(params.session_id).await;
         let inbound = self.slots.require_live(params.session_id)?;
-        let Some((thread_id, before_turn_id)) = self.read_message_turn(&inbound, params).await?
-        else {
-            return Ok(degraded(REWIND_TARGET_UNKNOWN));
+        let target = if params.boundary == RewindBoundary::BeforeMessage {
+            let Some(target) = self.read_message_turn(&inbound, params).await? else {
+                return Ok(degraded(REWIND_TARGET_UNKNOWN));
+            };
+            Some(target)
+        } else {
+            None
         };
         // The turn starts are held before the claim, the order a turn start that forks takes them.
         let cut = self
@@ -114,6 +172,17 @@ impl CodexConversationRewind {
                 if !stop_running_turns(&inbound).await? {
                     return Ok(None);
                 }
+                let Some((thread_id, before_turn_id)) = target else {
+                    // Read after the stop so the last provider-only turn has reached history.
+                    let cut = match recovery_target(&inbound, params).await? {
+                        RecoveryTarget::Before { thread_id, turn_id } => CodexCut::Sent {
+                            is_cut: revert_before(&inbound, &thread_id, &turn_id).await?,
+                        },
+                        RecoveryTarget::Aligned => CodexCut::Sent { is_cut: true },
+                        RecoveryTarget::Missing => CodexCut::MissingAgreedTurn,
+                    };
+                    return Ok(Some(cut));
+                };
                 let reverted = revert_before(&inbound, &thread_id, &before_turn_id).await;
                 let cut = match reverted {
                     Err(error) if error.is_turn_not_found(&before_turn_id) => {
@@ -126,10 +195,9 @@ impl CodexConversationRewind {
             .await?;
         match cut {
             None => Ok(degraded(REWIND_TURN_IN_PROGRESS)),
-            Some(CodexCut::Sent { is_cut: true }) => Ok(RewindConversationResult::Applied {
-                fork: None,
-                cut_message_text: None,
-            }),
+            Some(CodexCut::Sent { is_cut: true }) => {
+                Ok(RewindConversationResult::Applied { fork: None })
+            }
             Some(CodexCut::Sent { is_cut: false }) => Err(CodexError::Transport {
                 detail: format!(
                     "Codex session \"{}\" was re-established while its turn was stopping.",
@@ -143,6 +211,9 @@ impl CodexConversationRewind {
                 can_restart_at_message: false,
             }),
             Some(CodexCut::NoTurn) => Ok(degraded(REWIND_TARGET_UNKNOWN)),
+            Some(CodexCut::MissingAgreedTurn) => Ok(RewindConversationResult::MessageMissing(
+                MISSING_AGREED_TURN,
+            )),
         }
     }
 
@@ -163,6 +234,15 @@ impl CodexConversationRewind {
         params: &RewindConversationParams,
     ) -> Result<RewindTargetPresence, CodexError> {
         let inbound = self.slots.require_live(params.session_id)?;
+        if params.boundary != RewindBoundary::BeforeMessage {
+            return Ok(match recovery_target(&inbound, params).await? {
+                RecoveryTarget::Before { .. } => RewindTargetPresence::Held,
+                RecoveryTarget::Aligned => RewindTargetPresence::CutAway,
+                RecoveryTarget::Missing => {
+                    RewindTargetPresence::MessageMissing(MISSING_AGREED_TURN)
+                }
+            });
+        }
         let message_id = params.target_message_id.as_str();
         let recorded = call_codex_session(&inbound, |reply| CodexSessionCall::ReadMessageTurn {
             message_id: message_id.to_owned(),
@@ -300,48 +380,53 @@ pub(crate) fn adopt_codex_cut(
     record.cut_client_message_ids.insert(message_id);
 }
 
-/// Cuts the conversation `thread_id` back to before `turn_id` on the session's task, as
-/// [`revert_codex_conversation`] does; `false`, with nothing sent, once the session moved off
-/// `thread_id`. Fails as `thread/revert` fails, the record then left as it was.
+/// Cuts before a turn, using a copied fork when Codex refuses an in-place revert on that
+/// history. Returns false if the record moved in the meantime. Fails on a refusal or lost reply.
 pub(crate) async fn revert_codex_turns(
-    record: &mut CodexSessionRecord,
+    task: &mut CodexSessionTask<'_>,
+    dependencies: &CodexForkDependencies,
     thread_id: &str,
     turn_id: &str,
-) -> Result<bool, CodexError> {
-    if record.thread_id != thread_id {
-        return Ok(false);
+) -> Result<(bool, CodexRoutedFrames), CodexError> {
+    if task.record.thread_id != thread_id {
+        return Ok((false, CodexRoutedFrames::default()));
     }
-    revert_codex_conversation(record, turn_id).await?;
-    Ok(true)
-}
-
-/// Cuts the session's own conversation back to before `turn_id` on the session's task and drops
-/// the turns and messages the cut removed. Fails as `thread/revert` fails, the record then left as
-/// it was.
-pub(crate) async fn revert_codex_conversation(
-    record: &mut CodexSessionRecord,
-    turn_id: &str,
-) -> Result<(), CodexError> {
-    record
+    let reverted = task
+        .record
         .service
         .connection()?
         .request(
             THREAD_REVERT_METHOD,
             &ThreadRevertParams {
-                thread_id: record.thread_id.clone(),
+                thread_id: thread_id.to_owned(),
                 before_turn_id: turn_id.to_owned(),
             },
         )
+        .await;
+    if let Err(error) = reverted {
+        if !error.needs_fork_for_revert() {
+            return Err(error);
+        }
+        let binding = task.record.binding_id.clone();
+        let routed = Box::pin(establish_codex_fork(
+            task,
+            dependencies,
+            Some(turn_id),
+            binding,
+        ))
         .await?;
-    if let Some(cut) = record
+        return Ok((true, routed));
+    }
+    if let Some(cut) = task
+        .record
         .turn_boundaries
         .iter()
         .position(|boundary| boundary == turn_id)
     {
-        record.turn_boundaries.truncate(cut);
+        task.record.turn_boundaries.truncate(cut);
     }
-    forget_cut_turns(record);
-    Ok(())
+    forget_cut_turns(task.record);
+    Ok((true, CodexRoutedFrames::default()))
 }
 
 // Sends the cut before `turn_id` of `thread_id` on the session's task.
@@ -474,6 +559,7 @@ async fn stop_running_turns(inbound: &CodexSessionInboundSender) -> Result<bool,
 // Moves each of the person's messages whose turn `turn_boundaries` no longer keeps from the
 // message-to-turn map to the messages a cut took.
 fn forget_cut_turns(record: &mut CodexSessionRecord) {
+    record.pending_context_cut = Some(record.turn_boundaries.len());
     let kept = &record.turn_boundaries;
     let cut = &mut record.cut_client_message_ids;
     record

@@ -25,7 +25,7 @@ export const RENDERER_INDEX_URL: string = `${RENDERER_ORIGIN}/index.html`;
 const RENDERER_CONNECT_SRC = "connect-src 'self'";
 
 // A dedicated worker takes its policy from its own script's response, so only the scripts of the
-// workers that run WebAssembly, the diagram worker (merman) and the markdown worker (Sätteri),
+// workers that run WebAssembly, including the time-stretch processor for held speech,
 // admit `'wasm-unsafe-eval'`, which lets their WebAssembly compile and still refuses every
 // JavaScript evaluation.
 const RENDERER_SCRIPT_SRC = "script-src 'self'";
@@ -71,8 +71,11 @@ export const DIAGRAM_WORKER_BUNDLE_NAME = "diagram-worker";
 /** The markdown worker's bundle name; the build writes its script as `<name>-<hash>.js`. */
 export const MARKDOWN_WORKER_BUNDLE_NAME = "markdown-worker";
 
+/** The processor which plays held speech at conversational speed. */
+export const STRETCH_PROCESSOR_BUNDLE_NAME = "stretch-processor";
+
 const WEBASSEMBLY_WORKER_SCRIPT_PATTERN = new RegExp(
-  `^(?:${DIAGRAM_WORKER_BUNDLE_NAME}|${MARKDOWN_WORKER_BUNDLE_NAME})-[\\w-]+\\.js$`,
+  `^(?:${DIAGRAM_WORKER_BUNDLE_NAME}|${MARKDOWN_WORKER_BUNDLE_NAME}|${STRETCH_PROCESSOR_BUNDLE_NAME})-[\\w-]+\\.js$`,
   "u",
 );
 

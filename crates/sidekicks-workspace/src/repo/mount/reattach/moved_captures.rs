@@ -1,28 +1,7 @@
-//! A moved mount's captures carried to its new folder. Each owner's capture folder of a repository
-//! is named for the mount's lineage, which a re-attach and a move keep, and the real path of the
-//! repository's common git folder, so after a move each owner's folder is renamed to the new path's
-//! name and every stored common folder of the lineage's rows that named the old one is rewritten to
-//! the new one. An old name is the lineage's alone, so the folders renamed are the lineage's, and
-//! each column's owner routes its rows to their lineage, an archived workspace's included. Another
-//! project attached at an old folder is another lineage and keeps its own folders and rows.
-//!
-//! The move's write records the old common folder on the new mount, after the old common folders
-//! the ended mount still carried, which it takes forward, so one record, oldest first, is the one
-//! pending carry of every move a carry has not yet finished. The capture folders' packing holds
-//! the carry pending from the move's write, and from the start for each record a stop left: while
-//! it is pending, a capture folder of any of its names opens only once its owner's folder is
-//! renamed, so no capture is taken at the newest name beside an old folder. A record or a stored
-//! folder that does not read, or a folder that does not resolve, holds only its own mount, which
-//! its health tells with the cause and the folder: each opener of a capture folder it names is
-//! refused with the cause, and one whose folders resolve at an opener's ask, or at a later move of
-//! the mount, is carried then. The carry renames the folders from each old name, then, in one
-//! write led by the clear of that record as the carry read it, rewrites the rows, which ends it; a
-//! newer move took the record forward when the clear finds it changed, and that move's carry
-//! covers the chain. A stop after the move's write, or a carry's write that failed, keeps the
-//! record, and the next start's carry finishes the move, on a mount detached since too: a folder
-//! that was already renamed is skipped, and the rows are rewritten. A detached mount's carry that
-//! cannot be made holds nothing, and its record waits for a later start, unless the record itself
-//! does not read: no old folder is ever found through it, so it is cleared.
+//! A committed move carries captures under a new name within the same mount lineage. Each
+//! step records the old common folder and both names before the move, so a restart can finish
+//! without asking the old folder for permission. Only the newest move owns a pending chain.
+//! Clearing its record and rewriting its rows commit together.
 
 use std::error::Error;
 use std::io;
@@ -31,27 +10,54 @@ use std::sync::LazyLock;
 
 use notify::Watcher;
 use rusqlite::{Connection, OptionalExtension, named_params};
-use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState};
+use sidekicks_contracts::repo::mount::RepoMountId;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_store::data_folder::{read_workflow_run_folders, session_storage_root};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::statement::{
+    StatementBindings, StatementResult, WriteStatement, text_binding,
+};
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::database::writer::WriteError;
-use tokio_util::sync::CancellationToken;
 
-use super::RepoMountReattachService;
-use crate::git::turn_snapshot::capture_folder::carry::CaptureCarry;
+use super::write::{ReattachBindings, moved_sessions_guard, reattach_statements};
+use super::{RepoMountReattachError, RepoMountReattachService};
+use crate::git::turn_snapshot::capture_folder::carry::{CaptureCarry, CaptureMove};
 use crate::git::turn_snapshot::capture_folder::{CAPTURES_SEGMENT, capture_folder_name};
 use crate::git::turn_snapshot::capture_steps::joined;
 use crate::git::turn_snapshot::kept_index::remove_kept_indexes;
+use crate::repo::mount::health::read_sessions_on_mount;
+use crate::repo::mount::service::wire_root;
 use crate::row_guards::COMMON_DIR_METADATA_PATH;
+use crate::service::{AttachedMount, WorkspaceServiceError};
 use crate::trust_envelope::components_equal;
 
-/// Where a moved mount records the common folders its captures are still carried from, as a JSON
-/// array, oldest first.
+/// A JSON array of the unfinished moves, oldest first.
 pub(super) const CAPTURES_MOVED_FROM_METADATA_PATH: &str = "$.capturesMovedFrom";
+
+/// The checkpoint store's part of a move. Its rows move in the mount transaction, while its
+/// command windows follow the capture folders once every owner has been renamed.
+#[derive(Clone, Copy)]
+pub struct CheckpointRelocation {
+    /// The common folder recorded on command windows.
+    pub commands: CommonFolderColumn,
+    /// Writes checkpoint paths under the new root or marks those left in the old one.
+    pub statements: fn(&ProjectMove<'_>) -> Vec<WriteStatement>,
+}
+
+/// The mount lineage and roots a checkpoint move uses.
+pub struct ProjectMove<'a> {
+    /// The project's stable capture lineage.
+    pub lineage_id: RepoMountId,
+    /// The previous project root.
+    pub from: &'a Path,
+    /// The destination, absent if these checkpoints must stay behind.
+    pub to: Option<&'a Path>,
+    /// The instant of the move.
+    pub at: &'a WireInstant,
+}
 
 /// A stored column holding the common git folder of the repository a capture was taken from, which
 /// a move rewrites to the folder's new path in the rows of the moved mount's lineage.
@@ -83,19 +89,14 @@ const START_CARRY_OPERATION: &str = "carrying the moved projects' captures";
 // The position of the carry's clear of its record, which refuses once a newer move took it.
 const CLEAR_CARRY_STATEMENT: usize = 0;
 
-// The mounts whose captures are still to be carried, with the common folders they move from and
-// the one they move to, each as its stored JSON, so one that does not read fails only its own
-// carry, whether the mount is attached, and its lineage. A later move takes the record forward, so
-// it is on the newest mount of its chain; a detach keeps it, so a mount detached since is read too.
+// A move still to finish belongs to its last mount even if it has since been detached.
 static SELECT_UNCARRIED_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT id, metadata -> '{CAPTURES_MOVED_FROM_METADATA_PATH}',
-        metadata -> '{COMMON_DIR_METADATA_PATH}', state = '{}', lineage_id
+        metadata -> '{COMMON_DIR_METADATA_PATH}', lineage_id
    FROM repo_mounts
   WHERE json_extract(metadata, '{CAPTURES_MOVED_FROM_METADATA_PATH}') IS NOT NULL
-    AND json_extract(metadata, '{COMMON_DIR_METADATA_PATH}') IS NOT NULL
-  ORDER BY id",
-        <&'static str>::from(RepoMountState::Attached),
+  ORDER BY id"
     )
 });
 
@@ -105,14 +106,6 @@ static SELECT_CARRY_RECORD_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT metadata -> '{CAPTURES_MOVED_FROM_METADATA_PATH}'
    FROM repo_mounts
   WHERE id = @repo_mount_id"
-    )
-});
-
-// Whether the mount's row is no longer attached.
-static SELECT_IS_MOUNT_ENDED_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT EXISTS (SELECT 1 FROM repo_mounts WHERE id = @repo_mount_id AND state <> '{}')",
-        <&'static str>::from(RepoMountState::Attached)
     )
 });
 
@@ -165,13 +158,10 @@ pub struct UncarriedMountFailure {
 #[derive(Debug)]
 pub struct UncarriedCaptures(Vec<(RepoMountId, CaptureCarry)>);
 
-// One mount whose captures are still to be carried: its record of the old common folders and its
-// newest common folder, each as its stored JSON, whether it is attached, and its lineage.
 struct UncarriedMount {
     repo_mount_id: RepoMountId,
     moved_from: String,
-    moved_to: String,
-    is_attached: bool,
+    moved_to: Option<String>,
     lineage_id: RepoMountId,
 }
 
@@ -183,14 +173,56 @@ struct CarryRead {
 }
 
 impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
-    /// Holds pending the carry of every moved mount whose carry a stop cut off, so no capture
-    /// folder of theirs opens before it is carried, and answers the carries to run. Run at the
-    /// start, before anything captures and before the mounts' first health. A record or a stored
-    /// folder that does not read, or a folder that does not resolve, is logged and holds only its
-    /// own mount, which its health tells, and whose capture folders each opener is refused until an
-    /// opener's ask makes its carry; on a mount detached since it holds nothing, and its record
-    /// waits for a later start, or is cleared, with one warning naming the mount, where the record
-    /// itself does not read. Fails only as the read of the records fails.
+    /// Commits the move and all its checkpoint effects. A failed carry has no record to try
+    /// later. Its notices and the corresponding undo exclusions are part of this same write.
+    pub(super) async fn write_move(
+        &self,
+        mount: &AttachedMount,
+        bindings: &ReattachBindings,
+    ) -> Result<Vec<StatementResult>, RepoMountReattachError> {
+        let left_behind = bindings.old_common_dir.is_some() && bindings.capture_move.is_none();
+        let mut statements = reattach_statements(bindings);
+        if let Some(checkpoints) = self.checkpoints {
+            let to = Path::new(&bindings.canonical_root);
+            if left_behind || !components_equal(to, &mount.canonical_root) {
+                statements.extend((checkpoints.statements)(&ProjectMove {
+                    lineage_id: mount.lineage_id,
+                    from: &mount.canonical_root,
+                    to: (!left_behind).then_some(to),
+                    at: &bindings.now,
+                }));
+            }
+        }
+        if left_behind {
+            let repo_mount_id = mount.id;
+            let sessions = self
+                .reads
+                .read(ReadLength::Short, move |connection| {
+                    read_sessions_on_mount(connection, repo_mount_id)
+                        .map_err(RepoMountReattachError::from)
+                })
+                .await?;
+            statements.push(moved_sessions_guard(bindings.new_repo_mount_id, &sessions));
+            if !sessions.is_empty() {
+                let path = wire_root(&mount.canonical_root)?;
+                return match self
+                    .events
+                    .emit_captures_left_behind(&sessions, &path, statements)
+                    .await
+                {
+                    Ok(results) => Ok(results),
+                    Err(error) => match error.into_write_error() {
+                        Ok(write) => Err(write.into()),
+                        Err(append) => Err(WorkspaceServiceError::Append(append).into()),
+                    },
+                };
+            }
+        }
+        Ok(self.writer.write(statements).await?)
+    }
+
+    /// Registers the moves a stop interrupted before anything opens captures. An unreadable
+    /// record is discarded with its cause. A failed database read or write fails the start.
     pub async fn expect_moved_captures(&self) -> Result<UncarriedCaptures, CaptureCarryError> {
         let uncarried = self
             .reads
@@ -199,44 +231,31 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         let mut carries = Vec::with_capacity(uncarried.len());
         for mount in uncarried {
             let repo_mount_id = mount.repo_mount_id;
-            let moved_from = serde_json::from_str::<Vec<PathBuf>>(&mount.moved_from);
-            let is_record_read = moved_from.is_ok();
-            let moved_to = serde_json::from_str::<PathBuf>(&mount.moved_to);
-            if let Err(unread) = &moved_to {
-                tracing::warn!(
-                    %repo_mount_id,
-                    error = unread as &(dyn Error + 'static),
-                    "a moved project's stored folder could not be read, so its captures are not \
-                     carried until its row is repaired"
-                );
-            }
-            match self
-                .packing
-                .carries()
-                .expect_record(repo_mount_id, mount.lineage_id, moved_from, moved_to)
-                .await
-            {
-                Ok(carry) => carries.push((repo_mount_id, carry)),
-                Err(unmade) if mount.is_attached => tracing::warn!(
-                    %repo_mount_id,
-                    error = &unmade as &(dyn Error + 'static),
-                    "a moved project's captures cannot be carried yet; its capture folders open \
-                     for no one until they can"
-                ),
-                Err(unmade) => {
-                    // No one works on a detached project, so its carry holds no opener.
-                    self.packing.carries().let_go_unmade(repo_mount_id);
-                    if is_record_read {
-                        tracing::warn!(
-                            %repo_mount_id,
-                            error = &unmade as &(dyn Error + 'static),
-                            "a detached project's captures cannot be carried yet; a later start \
-                             tries again"
-                        );
-                    } else {
-                        self.clear_unread_record(repo_mount_id, &mount.moved_from, &unmade)
-                            .await;
-                    }
+            let moves = serde_json::from_str::<Vec<CaptureMove>>(&mount.moved_from);
+            let folder =
+                serde_json::from_str::<PathBuf>(mount.moved_to.as_deref().unwrap_or("null"));
+            let record = moves.and_then(|steps| {
+                folder.map(|to| CaptureCarry::from_moves(mount.lineage_id, &steps, to))
+            });
+            match record {
+                Ok(Some(carry)) => {
+                    self.packing
+                        .carries()
+                        .expect_record(repo_mount_id, carry.clone());
+                    carries.push((repo_mount_id, carry));
+                }
+                invalid => {
+                    tracing::warn!(
+                        %repo_mount_id,
+                        error = ?invalid,
+                        "discarding an unreadable capture move record"
+                    );
+                    self.writer
+                        .write(vec![clear_carry_statement(
+                            repo_mount_id,
+                            &mount.moved_from,
+                        )])
+                        .await?;
                 }
             }
         }
@@ -265,73 +284,6 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         settle_all(outcomes, START_CARRY_OPERATION).map(drop)
     }
 
-    /// Takes what openers' asks did until `stop` fires, what they did before it fired first. Tells
-    /// the health of each mount whose held carry an ask found with another cause or folder.
-    /// Carries, as the start's carry does, each moved mount's captures whose carry an ask made,
-    /// then probes the mount's health again, so the hold it told ends. Logs each one that failed:
-    /// a carry keeps its record for the next start, and a mount moved again since finds its
-    /// record gone, that move's chain carrying it.
-    pub async fn carry_lifted_captures(&self, stop: &CancellationToken) {
-        loop {
-            let asked = tokio::select! {
-                biased;
-                asked = self.packing.carries().next_asked() => asked,
-                () = stop.cancelled() => return,
-            };
-            for repo_mount_id in asked.changed {
-                if let Err(error) = self.health.tell_captures_held(repo_mount_id).await {
-                    tracing::warn!(
-                        %repo_mount_id,
-                        error = &error as &(dyn Error + 'static),
-                        "what holds a moved project's captures now did not reach every session \
-                         on it; its next pass tells it"
-                    );
-                }
-            }
-            for (repo_mount_id, carry) in asked.lifted {
-                if let Err(error) = self.carry_captures(repo_mount_id, &carry).await {
-                    tracing::warn!(
-                        %repo_mount_id,
-                        error = &error as &(dyn Error + 'static),
-                        "a moved project's captures could not be carried to its new folder; its \
-                         next start tries again"
-                    );
-                }
-                if let Err(error) = self.health.reprobe_mount(repo_mount_id).await {
-                    tracing::warn!(
-                        %repo_mount_id,
-                        error = &error as &(dyn Error + 'static),
-                        "a moved project's health could not be probed once its captures were \
-                         carried; its next pass tells it"
-                    );
-                }
-            }
-        }
-    }
-
-    /// Lets go the carry the mount `repo_mount_id` held unmade once a detach ended it, so a folder
-    /// attached again as another mount opens its captures free; the carry renamed nothing, so its
-    /// owners' folders and rows still agree at the old names. A mount still attached keeps its
-    /// carry, and so does one whose carry was made, which alone finds the owners it renamed; a
-    /// carry a move's write still out takes forward waits for that write. Its record stays on the
-    /// row, and the next start finishes the carry where it can be made. Fails as the read of the
-    /// mount's state fails.
-    pub async fn let_go_detached_carry(
-        &self,
-        repo_mount_id: RepoMountId,
-    ) -> Result<(), CaptureCarryError> {
-        let is_ended = self
-            .reads
-            .read(ReadLength::Short, move |connection| {
-                read_is_mount_ended(connection, repo_mount_id)
-            })
-            .await?;
-        if is_ended {
-            self.packing.carries().let_go_unmade(repo_mount_id);
-        }
-        Ok(())
-    }
-
     /// Renames each owner's capture folder of the moved repository `carry` names from each of its
     /// old names, oldest first, or, for a carry that renames nothing, removes each one's kept
     /// indexes, then, in one write, clears the mount's record of the carry as it was read and
@@ -346,7 +298,9 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         repo_mount_id: RepoMountId,
         carry: &CaptureCarry,
     ) -> Result<(), CaptureCarryError> {
-        let columns = self.common_folder_columns.clone();
+        let columns: Vec<_> = std::iter::once(RUN_CONTEXT_COMMON_FOLDER)
+            .chain(self.checkpoints.map(|checkpoints| checkpoints.commands))
+            .collect();
         let lineage_id = carry.lineage_id();
         let read = self
             .reads
@@ -357,7 +311,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         let Some(CarryRead { record, stored }) = read else {
             return Ok(());
         };
-        let moved_from: Vec<PathBuf> =
+        let moved_from: Vec<CaptureMove> =
             serde_json::from_str(&record).map_err(CaptureCarryError::Record)?;
 
         let (old_names, new_name) = (carry.old_names(), carry.new_name());
@@ -411,37 +365,6 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
     }
 }
 
-impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
-    // Clears the detached mount's record `record` that does not read, as its carry left `unmade`,
-    // since no old folder is ever found through it; one warning names the mount either way, and
-    // a clear that fails leaves the record for the next start.
-    async fn clear_unread_record(
-        &self,
-        repo_mount_id: RepoMountId,
-        record: &str,
-        unmade: &(dyn Error + 'static),
-    ) {
-        match self
-            .writer
-            .write(vec![clear_carry_statement(repo_mount_id, record)])
-            .await
-        {
-            Ok(_cleared) => tracing::warn!(
-                %repo_mount_id,
-                error = unmade,
-                "a detached project's record of its moved captures does not read, so no old \
-                 folder is found through it; the record is cleared"
-            ),
-            Err(failed) => tracing::warn!(
-                %repo_mount_id,
-                error = &failed as &(dyn Error + 'static),
-                "a detached project's record of its moved captures does not read and could not \
-                 be cleared; the next start tries again"
-            ),
-        }
-    }
-}
-
 // The clear of the mount's record of its carry, which holds only while it is still `record`, as
 // read.
 fn clear_carry_statement(repo_mount_id: RepoMountId, record: &str) -> WriteStatement {
@@ -459,9 +382,16 @@ fn clear_carry_statement(repo_mount_id: RepoMountId, record: &str) -> WriteState
 // own spelling `moved_from` first, else by its capture folder name in the carry's lineage. A
 // spelling that does not resolve is another repository's folder the daemon cannot reach, so it is
 // passed over with a log line.
-async fn names_old_folder(spelling: &str, moved_from: &[PathBuf], carry: &CaptureCarry) -> bool {
+async fn names_old_folder(
+    spelling: &str,
+    moved_from: &[CaptureMove],
+    carry: &CaptureCarry,
+) -> bool {
     let folder = Path::new(spelling);
-    if moved_from.iter().any(|old| components_equal(folder, old)) {
+    if moved_from
+        .iter()
+        .any(|step| components_equal(folder, &step.from))
+    {
         return true;
     }
     if components_equal(folder, carry.moved_to()) {
@@ -511,24 +441,10 @@ fn read_uncarried_mounts(
                 repo_mount_id: text_column(row, 0, |text| RepoMountId::new(&text))?,
                 moved_from: row.get(1)?,
                 moved_to: row.get(2)?,
-                is_attached: row.get(3)?,
-                lineage_id: text_column(row, 4, |text| RepoMountId::new(&text))?,
+                lineage_id: text_column(row, 3, |text| RepoMountId::new(&text))?,
             })
         })?
         .collect::<rusqlite::Result<_>>()?)
-}
-
-// Whether a row holds the mount no longer attached.
-fn read_is_mount_ended(
-    connection: &Connection,
-    repo_mount_id: RepoMountId,
-) -> Result<bool, CaptureCarryError> {
-    Ok(connection
-        .prepare_cached(&SELECT_IS_MOUNT_ENDED_SQL)?
-        .query_row(
-            named_params! { "@repo_mount_id": repo_mount_id.text().as_str() },
-            |row| row.get(0),
-        )?)
 }
 
 // The mount's record and the stored common folders of the rows of the lineage `lineage_id`, or

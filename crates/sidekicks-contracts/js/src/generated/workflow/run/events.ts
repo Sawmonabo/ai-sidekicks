@@ -11,12 +11,17 @@ import type {
   WorkflowNodeId,
   WorkflowVersionId,
 } from "../definition/document.js";
-import type { WorkflowPinnedItem, WorkflowStepError } from "../definition/item.js";
+import type {
+  WorkflowBinaryRef,
+  WorkflowPinnedItem,
+  WorkflowStepError,
+} from "../definition/item.js";
 import type { WorkflowCancelReason, WorkflowNodeExecuteScope } from "./control.js";
 import type { WorkflowRunId } from "./id.js";
 import type { WorkflowRunEpoch } from "./snapshot.js";
+import type { WorkflowRunStatus } from "./status.js";
 import type { WorkflowReadiedStep, WorkflowReusedStep } from "./step/events.js";
-import type { WorkflowPayloadRef } from "./step/record.js";
+import type { WorkflowPayloadRef, WorkflowStepKey } from "./step/record.js";
 import type {
   WorkflowRunChainPlace,
   WorkflowRunMode,
@@ -107,6 +112,10 @@ export interface WorkflowRunStartedPayload {
    * Who or what started it.
    */
   startedBy: WorkflowStartedBy;
+  /**
+   * The exact execution that asked for this child run.
+   */
+  parentStep?: WorkflowStepKey;
   /**
    * The trigger node that started it.
    */
@@ -577,7 +586,27 @@ export interface WorkflowResultsPostedPayload {
    */
   workflowRunId: WorkflowRunId;
   /**
-   * The run's summary line as the post found it; absent where the run wrote none.
+   * Name from the version the run used, kept even if the run is deleted.
+   */
+  name: string;
+  /**
+   * The outcome at the end of the run.
+   */
+  status: WorkflowRunStatus;
+  /**
+   * Elapsed time from start to finish in milliseconds.
+   */
+  durationMs: number;
+  /**
+   * Whether this completes a run in the conversation that asked for it.
+   */
+  automatic: boolean;
+  /**
+   * Files saved by the run for the person, in creation order.
+   */
+  files: WorkflowBinaryRef[];
+  /**
+   * The run's summary, falling back to the cause of a failure.
    */
   summary?: string;
 }

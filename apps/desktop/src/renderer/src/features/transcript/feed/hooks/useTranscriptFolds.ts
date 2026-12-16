@@ -1,5 +1,6 @@
 import { useCallback, useMemo } from "react";
 
+import { HeldValueKey, type HeldValues } from "#renderer/store/session/held-values.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import {
@@ -59,33 +60,40 @@ export interface TranscriptFolds {
 /**
  * Hold one session's folds and long-run windows. `TranscriptFoldState` owns the folds and
  * `RunCallWindows` the windows; this hook publishes copies of the four fold sets, and a count of
- * the window moves, so a press repaints. Both are held per bridge for the feed's mount, which is
- * one session's: the feed mounts again for another session.
+ * the window moves, so a press repaints. A child keeps both across visits to the pane list.
  */
-export function useTranscriptFolds(): TranscriptFolds {
+export function useTranscriptFolds(kept?: HeldValues): TranscriptFolds {
   const bridge = usePlatformBridge();
-  const held = useSubjectScopedState(bridge, undefined, () => new TranscriptFoldState());
+  const held = useSubjectScopedState(
+    bridge,
+    undefined,
+    () => kept?.valueOf(CHILD_FOLDS, () => new TranscriptFoldState()) ?? new TranscriptFoldState(),
+  );
   const foldedRunGroupKeysState = useSubjectScopedState<ReadonlySet<string>>(
     bridge,
     undefined,
-    () => new Set<string>(),
+    () => new Set(held.value.foldedRunGroupKeys),
   );
   const foldedCallRowIdsState = useSubjectScopedState<ReadonlySet<string>>(
     bridge,
     undefined,
-    () => new Set<string>(),
+    () => new Set(held.value.foldedCallRowIds),
   );
   const openedOutputRowIdsState = useSubjectScopedState<ReadonlySet<string>>(
     bridge,
     undefined,
-    () => new Set<string>(),
+    () => new Set(held.value.openedOutputRowIds),
   );
   const openedSummaryRowIdsState = useSubjectScopedState<ReadonlySet<string>>(
     bridge,
     undefined,
-    () => new Set<string>(),
+    () => new Set(held.value.openedSummaryRowIds),
   );
-  const runCallWindows = useSubjectScopedState(bridge, undefined, () => new RunCallWindows()).value;
+  const runCallWindows = useSubjectScopedState(
+    bridge,
+    undefined,
+    () => kept?.valueOf(CHILD_WINDOWS, () => new RunCallWindows()) ?? new RunCallWindows(),
+  ).value;
   const runWindowMoveCountState = useSubjectScopedState(bridge, undefined, () => 0);
   const foldState = held.value;
   const publishFoldedRunGroupKeys = foldedRunGroupKeysState.publish;
@@ -218,3 +226,6 @@ export function useTranscriptFolds(): TranscriptFolds {
     ],
   );
 }
+
+const CHILD_FOLDS = new HeldValueKey<TranscriptFoldState>();
+const CHILD_WINDOWS = new HeldValueKey<RunCallWindows>();

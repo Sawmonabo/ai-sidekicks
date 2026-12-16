@@ -12,7 +12,7 @@ use std::sync::Arc;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
-use sidekicks_contracts::orchestration::OrchestrationRunConfig;
+use sidekicks_contracts::orchestration::{AgentRunRejectedPayload, OrchestrationRunConfig};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
@@ -88,6 +88,8 @@ pub(crate) enum SendRoute {
     },
     /// The live run the send goes into.
     LiveRun,
+    /// A child held on its next steer.
+    InterruptedChild,
     /// The interrupted lead run the send continues.
     InterruptedRun,
     /// The waiting item the send edits, which reads superseded in the same write.
@@ -219,6 +221,22 @@ impl QueueRecorder {
         }
     }
 
+    /// Records an admission refusal alone, before any item or run exists.
+    pub(crate) async fn record_rejection(
+        &self,
+        rejected: AgentRunRejectedPayload,
+    ) -> Result<(), QueueRecordError> {
+        let draft = SessionEventDraft::of_session(
+            rejected.session_id,
+            &SessionEvent::AgentRunRejected(rejected),
+        )
+        .map_err(QueueRecordError::Draft)?;
+        self.appender
+            .append(draft, SessionEventLinkage::default())
+            .await?;
+        Ok(())
+    }
+
     /// Records `send` in one write and returns its row as read back. Fails with
     /// [`RecordSendError::Refused`] naming the guard that refused it, writing nothing, and
     /// otherwise as [`QueueRecordError`] says; only a failed read back follows the commit.
@@ -237,9 +255,13 @@ impl QueueRecorder {
             session_takes_messages_statement(&item.session_id),
         ];
         let mut preceding_events = Vec::new();
+        let mut is_child = false;
         let edit_replaces = match route {
             SendRoute::NewRun { queued } => {
-                statements.push(no_live_lead_run_statement(&item.session_id));
+                is_child = queued.parent_run_id().is_some();
+                if !is_child {
+                    statements.push(no_live_lead_run_statement(&item.session_id));
+                }
                 statements.push(insert_queued_run_statement(&queued));
                 preceding_events.push(
                     SessionEventDraft::of_session(
@@ -252,6 +274,12 @@ impl QueueRecorder {
             }
             SendRoute::LiveRun => {
                 statements.push(run_live_statement(&item.target_run_id));
+                None
+            }
+            SendRoute::InterruptedChild => {
+                statements.push(sidekicks_session::queue_store::interrupted_child_statement(
+                    &item.target_run_id,
+                ));
                 None
             }
             SendRoute::InterruptedRun => {
@@ -302,7 +330,7 @@ impl QueueRecorder {
             );
         }
         let (draft, correlation_id) = match &item.body {
-            QueueItemBody::Message(body) => {
+            QueueItemBody::Message(body) if item.device_id.is_some() => {
                 preceding_events.extend(item_events);
                 let first_words = message_first_words(body.content.as_str(), &attachment_kinds);
                 sent_message_draft(
@@ -326,9 +354,10 @@ impl QueueRecorder {
                     Some(plan_message.clone()),
                 )?
             }
-            // A review or a compaction has no words, so its own events carry the write, the last
-            // of them last.
-            QueueItemBody::Review { .. } | QueueItemBody::Compaction {} => {
+            // The daemon's own opening has no user message.
+            QueueItemBody::Message(_)
+            | QueueItemBody::Review { .. }
+            | QueueItemBody::Compaction {} => {
                 let last = item_events
                     .pop()
                     .expect("an item's events hold its creation");
@@ -351,14 +380,15 @@ impl QueueRecorder {
                 None => QueueRecordError::Append(error).into(),
             });
         }
-        // A send goes to the lead's queue, which holds the item it replaces too.
-        self.signals.raise_change(
-            &QueueKey {
-                session_id: item.session_id,
-                child_handle: None,
-            },
-            false,
-        );
+        if !is_child || item.child_handle.is_some() {
+            self.signals.raise_change(
+                &QueueKey {
+                    session_id: item.session_id,
+                    child_handle: item.child_handle,
+                },
+                false,
+            );
+        }
         let item_id = item.id;
         let recorded = self
             .pool
@@ -553,9 +583,8 @@ impl QueueRecorder {
         }
     }
 
-    // Appends `draft` with `statements` before it in the same write.
-    // Appends `drafts`, in order, after `statements` in one write.
-    async fn append_all(
+    /// Appends the events in order after the statements in one write.
+    pub(crate) async fn append_all(
         &self,
         mut drafts: Vec<SessionEventDraft>,
         statements: Vec<WriteStatement>,
@@ -665,6 +694,7 @@ fn moved_message_drafts(
                 item.body,
                 QueueItemBody::Message(_) | QueueItemBody::PlanMessage { .. }
             ) && item.target_run_id != Some(run_id)
+                && item.child_handle.is_none()
         })
         .map(|item| {
             let moved = SessionEvent::UserMessageMoved(UserMessageMovedPayload {
@@ -707,7 +737,12 @@ fn sent_message_draft(
         client_idempotency_key: item
             .body
             .client_send_key(item.client_idempotency_key.clone()),
-        run_id: Some(item.target_run_id),
+        run_id: Some(
+            item.body
+                .as_message()
+                .and_then(|body| body.followup.as_ref())
+                .map_or(item.target_run_id, |followup| followup.child_run_id),
+        ),
         actor: FreeFormText::new(device_id.as_str().to_owned())
             .expect("a device id is non-blank, NUL-free text within an event field's cap"),
         device_id: Some(device_id),

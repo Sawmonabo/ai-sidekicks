@@ -26,6 +26,7 @@ use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
 use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::native_helpers::BridgeListing;
 use sidekicks_provider::driver::{DriverServices, ProviderRegistration};
 use sidekicks_provider::port::in_process_tool_servers::{
     InProcessToolServerError, InProcessToolServerOutbound, SpawnInProcessToolServers,
@@ -137,7 +138,10 @@ async fn a_started_daemon_lists_the_tools_it_answers_on_both_routes() {
         &json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"}),
     )
     .await;
-    assert_eq!(listed_names(&listed), ANSWERED_TOOLS);
+    // This route marks deferred tools instead of listing them on a separate server.
+    let mut expected = ANSWERED_TOOLS.to_vec();
+    expected.extend(crate::agent_tools::workflow::tools().map(|tool| tool.description.name));
+    assert_eq!(listed_names(&listed), expected);
 
     let codex = bind_spawn(host, sidekicks_provider_codex::DESCRIPTOR.provider_id());
     let opened = ports
@@ -233,6 +237,7 @@ impl BoundSpawn {
             conversation: ToolServerConversation::of_session(self.session_id),
             provider: self.provider.clone(),
             dispatcher: Arc::clone(self.binding.dispatcher()),
+            bridge: BridgeListing::default(),
             hook_tools: None,
         }
     }

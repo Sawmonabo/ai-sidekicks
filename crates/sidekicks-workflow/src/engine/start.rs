@@ -30,7 +30,7 @@ use sidekicks_contracts::workflow::run::events::{
     WorkflowChainRunJoinedPayload, WorkflowNodeRun, WorkflowRunStartedPayload,
 };
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_contracts::workflow::run::step::record::WorkflowPayloadRef;
+use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, WorkflowStepKey};
 use sidekicks_contracts::workflow::run::trigger::{
     WorkflowRunChainPlace, WorkflowRunMode, WorkflowRunTrigger, WorkflowStartedBy,
     WorkflowTriggerKind,
@@ -54,7 +54,7 @@ use sidekicks_workspace::working_folder::{
 };
 use tokio_util::sync::CancellationToken;
 
-use crate::definitions::kept_values::{WorkflowKeptValue, WorkflowKeptValueStore};
+use crate::definitions::kept_values::WorkflowKeptValueStore;
 use crate::engine::chain::read_chain_question;
 use crate::engine::event_record::{EndedRunFaults, EngineFault, EngineRecorder};
 use crate::engine::partial_run::PARTIAL_RUN_PLAN_STATEMENT_CAPACITY;
@@ -69,10 +69,13 @@ use crate::runs::creation::{
 };
 use crate::runs::deletion::remove_run_folder;
 use crate::secrets::redaction::RunRedaction;
+use sidekicks_contracts::workflow::kept_values::WorkflowKeptValue;
 
 use self::folder::{PreparedStart, RunFolder};
 use self::pins::started_pins;
 use self::retry::RetriedRun;
+pub(super) use self::retry::WorkflowRunRetry;
+use super::commands::RunReceipt;
 
 mod check;
 mod errors;
@@ -98,25 +101,17 @@ pub(crate) use self::stored_payloads::StartPayloads;
 /// session's working folder, the workflow's pins and provider, a named project's folder, its
 /// project's environment rows, the session's project and a joining run's chain's first run; a
 /// retry's reads of its source run, the named node's latest step and the trigger's first input;
+/// the start's receipt, its session and trigger, the source of a re-run,
 /// and a partial run's plan, whose read of each node's steps a retry shares.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 pub(crate) const WORKFLOW_RUN_START_STATEMENT_CAPACITY: usize =
-    10 + PARTIAL_RUN_PLAN_STATEMENT_CAPACITY;
+    13 + PARTIAL_RUN_PLAN_STATEMENT_CAPACITY;
 
 // The project the session works in, NULL for a chat.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 static SESSION_PROJECT_SQL: LazyLock<String> =
     LazyLock::new(|| format!("SELECT {}", session_project_sql("?1")));
 
 /// How a start reached the engine, which decides whether the workflow start rule judges it here.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "the engine's run start handlers")]
 pub(crate) enum WorkflowStartArrival {
     /// The person's own start, from any of their devices, which no rule judges.
     Person,
@@ -129,39 +124,35 @@ pub(crate) enum WorkflowStartArrival {
 /// One start: the version it pins, the session it lives in, the project it names, how and by whom
 /// it was started, its place in its chain and the items it was given.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 pub(crate) struct WorkflowRunStart {
+    /// The command the start answers, absent on a start made without a client.
+    pub(crate) receipt: Option<RunReceipt>,
     /// The version the run pins.
-    pub(crate) workflow_version_id: WorkflowVersionId,
+    pub workflow_version_id: WorkflowVersionId,
     /// The session the run lives in.
-    pub(crate) session_id: SessionId,
+    pub session_id: SessionId,
     /// The project whose repository the start names; `None` where it names none.
-    pub(crate) project_id: Option<ProjectId>,
+    pub project_id: Option<ProjectId>,
     /// How it was started.
-    pub(crate) mode: WorkflowRunMode,
+    pub mode: WorkflowRunMode,
     /// The kind of trigger it is recorded under.
-    pub(crate) trigger_kind: WorkflowTriggerKind,
+    pub trigger_kind: WorkflowTriggerKind,
     /// How the start reached the engine.
-    pub(crate) arrival: WorkflowStartArrival,
+    pub arrival: WorkflowStartArrival,
     /// Who or what started it.
-    pub(crate) started_by: WorkflowStartedBy,
+    pub started_by: WorkflowStartedBy,
+    /// The exact execution that asked for this child run.
+    pub parent_step: Option<WorkflowStepKey>,
     /// Its place in its chain.
-    pub(crate) chain: WorkflowRunChainPlace,
+    pub chain: WorkflowRunChainPlace,
     /// The items it was given, whose first item's `json` fills the trigger's declared inputs;
     /// `None` reads as no items on a whole run, and on a node run as its trigger's earlier data.
-    pub(crate) input: Option<Vec<WorkflowItem>>,
+    pub input: Option<Vec<WorkflowItem>>,
 }
 
 /// A run the start wrote: the scope its steps share, which holds the folder it works in, the graph
 /// of its pinned version, the input its trigger step starts on where it runs, what a node run
 /// covers and reuses, and the sequence of its started event's write.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 pub(crate) struct StartedRun {
     /// What the run's steps share, built once here.
     pub(crate) scope: Arc<RunScope>,
@@ -181,10 +172,6 @@ pub(crate) struct StartedRun {
 }
 
 /// The input a run's trigger step starts on, as its `pending` row stores it and as items.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 pub(crate) struct StartedTrigger {
     /// The input as stored.
     pub(crate) input_ref: WorkflowPayloadRef,
@@ -194,10 +181,6 @@ pub(crate) struct StartedTrigger {
 
 /// How a start that passed its checks ended.
 #[derive(Debug)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 pub(crate) enum WorkflowStartOutcome {
     /// The run and its started event were written.
     Started(StartedRun),
@@ -211,11 +194,8 @@ pub(crate) enum WorkflowStartOutcome {
 
 /// What a start's checks read: the workflow with its stored pins and provider, its version's body
 /// as the run needs it, the session's working folder and the named project's folder.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 struct CheckedStart {
+    fire: Option<crate::triggers::FireReceipt>,
     definition_id: WorkflowDefinitionId,
     workflow_name: WorkflowName,
     trigger_node: WorkflowRunTrigger,
@@ -238,10 +218,6 @@ struct CheckedStart {
 
 /// What a run's scope reads beside its version and its workflow's row: the session's project and
 /// that project's environment rows, and the workflow's kept values.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 struct ScopeReads {
     environment_rows: Vec<EnvironmentRow>,
     project: Option<ProjectId>,
@@ -252,10 +228,6 @@ struct ScopeReads {
 }
 
 /// What a [`WorkflowRunStarter`] reads, writes and asks through.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 pub(crate) struct WorkflowRunStarterDependencies {
     /// The read pool every read of a start goes through.
     pub(crate) pool: Arc<DatabaseReadPool>,
@@ -290,10 +262,6 @@ pub(crate) struct WorkflowRunStarterDependencies {
 
 /// Starts workflow runs: checks each start, prepares the run's folder, reads the scope its steps
 /// share, builds its trigger input, and writes the run's row with its started event in one write.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 pub(crate) struct WorkflowRunStarter {
     pool: Arc<DatabaseReadPool>,
     appender: SessionEventAppender,
@@ -310,12 +278,31 @@ pub(crate) struct WorkflowRunStarter {
     runs_under_way: Arc<RunsUnderWay>,
 }
 
+impl super::WorkflowEngine {
+    /// Commits the cursor and fired event with the run. A chain awaiting approval has no run yet.
+    pub(crate) async fn fire(
+        &self,
+        start: WorkflowRunStart,
+        receipt: crate::triggers::FireReceipt,
+    ) -> Result<Option<WorkflowRunId>, sidekicks_ipc::registry::HandlerError> {
+        let permit = self.reserve().await?;
+        let mut checked = self.starter.check(&start, None, start.mode).await?;
+        checked.fire = Some(receipt);
+        let outcome = self
+            .starter
+            .start_checked(start, checked, None, (None, None))
+            .await?;
+        match outcome {
+            WorkflowStartOutcome::HeldOnChain { .. } => Ok(None),
+            started @ WorkflowStartOutcome::Started(_) => {
+                Ok(Some(super::submit(permit, started)?.workflow_run_id))
+            }
+        }
+    }
+}
+
 impl WorkflowRunStarter {
     /// The starter over `dependencies`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     pub(crate) fn new(dependencies: WorkflowRunStarterDependencies) -> Self {
         let WorkflowRunStarterDependencies {
             pool,
@@ -367,10 +354,6 @@ impl WorkflowRunStarter {
     /// project's binding made go with every outcome but a start. A held start whose folder, stored
     /// input or workspace cannot be removed is still answered held, the removal's failure going to
     /// the engine's record.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     pub(crate) async fn start(
         &self,
         start: WorkflowRunStart,
@@ -382,10 +365,6 @@ impl WorkflowRunStarter {
     // Starts `start`'s run once its checks passed, as `start` says, retrying `retried` where one
     // is given, naming the node run's target where it is one, and replaying the earlier steps
     // `replayed` holds, a node run's or a retry's.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     async fn start_checked(
         &self,
         start: WorkflowRunStart,
@@ -485,10 +464,6 @@ impl WorkflowRunStarter {
     // Deletes the workspace a named project's binding made for run `workflow_run_id`, which no
     // start made; a held start whose workspace cannot be deleted is still answered held, the
     // failure going to `faults`.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     async fn discard_run_workspace(
         &self,
         workflow_run_id: WorkflowRunId,
@@ -517,10 +492,6 @@ impl WorkflowRunStarter {
     // project's environment rows, by the bound workspace's mount where the run is bound, the
     // session's project and a joining run's chain's first run, then the workflow's kept values.
     // Fails with `ChainRootMissing` for a chain whose first run is not a stored first run.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     async fn read_scope(
         &self,
         session_id: SessionId,
@@ -573,10 +544,6 @@ impl WorkflowRunStarter {
     // start. The scope is read first, so a failed read leaves no stored payload behind; each
     // payload it stores, its pins past the inline cap among them, is reserved in `stored` under the
     // run, which the run's write forgets and the start deletes when no run is made.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     async fn write(
         &self,
         start: WorkflowRunStart,
@@ -590,8 +557,10 @@ impl WorkflowRunStarter {
             workflow_version_id,
             session_id,
             project_id,
+            receipt,
             mode,
             started_by,
+            parent_step,
             chain,
             ..
         } = start;
@@ -627,6 +596,7 @@ impl WorkflowRunStarter {
             mode,
             trigger: checked.trigger_node.clone(),
             started_by: started_by.clone(),
+            parent_step: parent_step.clone(),
             chain: chain.clone(),
             execution_context: prepared
                 .binding
@@ -647,6 +617,7 @@ impl WorkflowRunStarter {
                 workflow_version_id,
                 mode,
                 started_by,
+                parent_step,
                 trigger: checked.trigger_node.clone(),
                 chain: chain.clone(),
                 provider: checked.provider.clone(),
@@ -670,11 +641,20 @@ impl WorkflowRunStarter {
         let mut transactional_prelude =
             workflow_run_creation_statements(&creation, chain_ask_after);
         transactional_prelude.push(stored.forget_statement());
+        let own_folder = (checked.fire.is_some() && project_id.is_none())
+            || receipt.as_ref().is_some_and(|receipt| receipt.own_folder);
+        if let Some(receipt) = receipt {
+            transactional_prelude.push(receipt.statement(workflow_run_id, session_id));
+        }
         let mut linkage = SessionEventLinkage {
             occurred_at: Some(prepared.started_at.clone()),
             transactional_prelude,
             ..SessionEventLinkage::default()
         };
+        if let Some(fire) = checked.fire {
+            linkage.transactional_prelude.extend(fire.statements);
+            linkage.preceding_events.push(fire.event);
+        }
         // A joining run's count on its chain's first run is that first run's session's event, so
         // a rebuild of that session counts it; it shares the run's write and its instant.
         let joined = match (&chain, scope_reads.chain_root_session) {
@@ -749,7 +729,11 @@ impl WorkflowRunStarter {
                     environment_rows: Arc::from(scope_reads.environment_rows),
                     kept_values: Arc::from(scope_reads.kept_values),
                     // A named project is the run's; else the session's own, if any.
-                    project: project_id.or(scope_reads.project),
+                    project: if own_folder {
+                        None
+                    } else {
+                        project_id.or(scope_reads.project)
+                    },
                     working_folder: prepared.folder.path().to_path_buf(),
                     is_bound: prepared.binding.is_some(),
                     provider: checked.provider,
@@ -810,10 +794,6 @@ impl fmt::Debug for StartedRun {
 }
 
 // The project `session_id` works in; `None` for a chat or a session not bound to a project yet.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 fn read_session_project(
     connection: &Connection,
     session_id: &SessionId,

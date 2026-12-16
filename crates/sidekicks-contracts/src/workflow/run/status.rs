@@ -91,7 +91,7 @@ pub enum WorkflowStepStatus {
 }
 
 /// What a waiting step waits on: a person's approval, form or chat reply, its chain's question, or
-/// a spent provider account. Only the account wait needs nobody.
+/// a spent provider account or a timer.
 #[derive(
     Clone,
     Copy,
@@ -118,6 +118,8 @@ pub enum WorkflowWaitCause {
     Account,
     /// The chain's question.
     Chain,
+    /// A timer armed by a Wait step.
+    Timer,
 }
 
 ts_constants! {

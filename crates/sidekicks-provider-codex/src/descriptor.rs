@@ -206,6 +206,12 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     takes_session_tool_servers: true,
     // Codex's own limit on a skill's name.
     skill_name_max_length: Some(64),
+    skill_call_sigil: "$",
+    agent_call_prefix: "",
+    agent_roots: &[".codex/agents"],
+    agent_file_extension: "toml",
+    skill_files: Some(crate::skills::FILES),
+    tool_stand_ins: crate::tools::TOOL_STAND_INS,
     written_name_forms: &CODEX_WRITTEN_NAME_FORMS,
     permission_identifiers: &[
         "sandbox_permissions",

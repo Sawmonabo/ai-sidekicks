@@ -1,0 +1,283 @@
+//! Provider-owned plugin installation and discovery. Only the provider knows its catalog,
+//! installation paths, connection state and how changes reach an account.
+
+use std::path::{Path, PathBuf};
+
+use futures::future::BoxFuture;
+use serde_json::json;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::plugin::{
+    PluginAppListRequest, PluginAppListResponse, PluginCarriedCounts, PluginCarriedItems,
+    PluginCatalogEntry, PluginCatalogListResponse, PluginInstallRequest, PluginMarketplaceSource,
+    PluginOptionValues, PluginOptionsResponse, PluginReadResponse, PluginSection, PluginSource,
+    PluginSummary, PluginToken,
+};
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
+use sidekicks_ipc::domain_error::DomainError;
+use url::Url;
+
+use super::contract::error::{DriverError, read_provider_words};
+use crate::account::registry::RegisteredAccount;
+
+pub mod inventory;
+
+/// Files reported by a provider for one enabled installation. Paths belong to the provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PluginRoot {
+    /// The provider's plugin id.
+    pub id: PluginToken,
+    /// The owning provider.
+    pub provider: ProviderId,
+    /// The name used as a namespace on skills and agents.
+    pub name: NonEmptyText,
+    /// The plugin's installation folder.
+    pub folder: PathBuf,
+    /// Absolute paths of the individual skill folders.
+    pub skills: Vec<PathBuf>,
+    /// Absolute paths of the agent files.
+    pub agents: Vec<PathBuf>,
+}
+
+/// A single read of the installation, including disabled or unloadable items in the list.
+#[derive(Default)]
+pub struct InstalledPlugins {
+    /// All installed plugins.
+    pub plugins: Vec<PluginSummary>,
+    /// The installations contributing files to the libraries.
+    pub roots: Vec<PluginRoot>,
+}
+
+/// Access to a driver's optional marketplace and installed plugins.
+pub trait ProviderPluginAccess {
+    /// The provider's marketplace and installed plugin operations.
+    fn plugins(&self) -> Option<&dyn ProviderPlugins> {
+        None
+    }
+}
+
+impl<T: ProviderPlugins> ProviderPluginAccess for T {
+    fn plugins(&self) -> Option<&dyn ProviderPlugins> {
+        Some(self)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl ProviderPluginAccess for super::contract::MockProviderDriver {}
+
+/// Provider actions carried out for one installation, serialized with its file watcher.
+pub trait ProviderPlugins: Send + Sync {
+    /// Files whose changes require an installed-list refresh.
+    fn watch_paths(&self) -> Vec<PathBuf>;
+
+    /// The settings and installed revisions that affect loading. Ignore unrelated writes.
+    fn revision(&self) -> BoxFuture<'_, Result<Option<u64>, DriverError>>;
+
+    /// Reads the catalog and its marketplaces on opening the browser.
+    fn catalog(&self) -> BoxFuture<'_, Result<PluginCatalogListResponse, DriverError>>;
+
+    /// Reads only the installed list. Never fetches the full remote catalog.
+    fn installed(&self) -> BoxFuture<'_, Result<InstalledPlugins, DriverError>>;
+
+    /// Resolves an id against the provider's list before inspecting its contents.
+    fn read(&self, id: PluginToken) -> BoxFuture<'_, Result<PluginReadResponse, DriverError>>;
+
+    /// Saves optional answers on installation before publishing the new plugin.
+    fn install(&self, request: PluginInstallRequest) -> BoxFuture<'_, Result<(), DriverError>>;
+
+    /// Removes an installation through its provider.
+    fn uninstall(&self, id: PluginToken) -> BoxFuture<'_, Result<(), DriverError>>;
+
+    /// Adds a remote repository or a folder chosen by the host, returning its assigned name.
+    fn add_marketplace(&self, source: String) -> BoxFuture<'_, Result<PluginToken, DriverError>>;
+
+    /// Removes a named marketplace.
+    fn remove_marketplace(&self, name: PluginToken) -> BoxFuture<'_, Result<(), DriverError>>;
+
+    /// Saves supplied fields only and reads back their presence, never the stored values.
+    fn options(
+        &self,
+        id: PluginToken,
+        values: Option<PluginOptionValues>,
+    ) -> BoxFuture<'_, Result<PluginOptionsResponse, DriverError>>;
+
+    /// Reads connection status separately for each account.
+    fn apps(
+        &self,
+        request: PluginAppListRequest,
+        accounts: Vec<RegisteredAccount>,
+    ) -> BoxFuture<'_, Result<PluginAppListResponse, DriverError>>;
+
+    /// Follows the terminal installation in each account home.
+    fn refresh(
+        &self,
+        accounts: Vec<RegisteredAccount>,
+        configured: Option<(PluginToken, PluginOptionValues)>,
+    ) -> BoxFuture<'_, Result<(), DriverError>>;
+}
+
+/// A provider's own scrubbed failure for the plugin browser.
+pub fn plugin_failure(detail: &str) -> DriverError {
+    let mut refusal = DomainError::new(
+        "The provider could not complete this plugin request.",
+        RefusalCode::ProviderUnavailable,
+    );
+    if let Some(words) = read_provider_words(detail) {
+        refusal = refusal.with_detail(json!({ "providerFailureDetail": words }));
+    }
+    refusal.into()
+}
+
+/// The visible source of a plugin. Strip any Git credentials and signed query before display.
+pub fn plugin_source(
+    marketplace: &str,
+    repository: Option<&str>,
+    commit: Option<&str>,
+) -> Result<PluginSource, DriverError> {
+    let mut source = PluginSource {
+        marketplace: token(marketplace)?,
+        repository: None,
+        commit: None,
+    };
+    let (Some(address), Some(revision)) = (repository, commit) else {
+        return Ok(source);
+    };
+    let address = if let Ok(mut url) = Url::parse(address) {
+        if url.host_str().is_none()
+            || !matches!(url.scheme(), "http" | "https" | "ssh" | "git" | "git+ssh")
+        {
+            return Ok(source);
+        }
+        if url.set_username("").is_err() || url.set_password(None).is_err() {
+            return Ok(source);
+        }
+        url.set_query(None);
+        url.set_fragment(None);
+        url.to_string()
+    } else {
+        address
+            .split(['?', '#'])
+            .next()
+            .unwrap_or_default()
+            .rsplit('@')
+            .next()
+            .unwrap_or_default()
+            .to_owned()
+    };
+    if let Ok(repository) = FreeFormText::new(sidekicks_ipc::redaction::scrub_credentials(&address))
+    {
+        source.repository = Some(repository);
+        source.commit = Some(token(revision)?);
+    }
+    Ok(source)
+}
+
+/// A provider id, marketplace or plugin name that fits the wire.
+pub fn token(text: &str) -> Result<PluginToken, DriverError> {
+    PluginToken::new(text.to_owned())
+        .map_err(|_invalid_name| plugin_failure("The provider returned an invalid plugin name."))
+}
+
+/// The summary and counts on a catalog row.
+pub fn catalog_entry(
+    summary: PluginSummary,
+    section: PluginSection,
+    items: &PluginCarriedItems,
+) -> PluginCatalogEntry {
+    let count = |length: usize| SafeInt::new(length as u64).expect("plugin replies are bounded");
+    PluginCatalogEntry {
+        id: summary.id,
+        name: summary.name,
+        provider: summary.provider,
+        marketplace: summary.marketplace,
+        description: summary.description,
+        display_name: summary.display_name,
+        installed: summary.installed,
+        has_options: summary.has_options,
+        load_error: summary.load_error,
+        section,
+        carries: PluginCarriedCounts {
+            agents: count(items.agents.len()),
+            skills: count(items.skills.len()),
+            mcp_servers: count(items.mcp_servers.len()),
+            hooks: count(items.hooks.len()),
+        },
+    }
+}
+
+/// Only the folder arm can name a local path. Repository shorthand expands to a network
+/// address so even an existing relative folder with that name cannot be installed.
+pub fn marketplace_source(source: PluginMarketplaceSource) -> Result<String, DriverError> {
+    let invalid = || plugin_failure("Enter a repository address or choose a folder.");
+    let address = match source {
+        PluginMarketplaceSource::Folder { folder_path } => {
+            return Path::new(folder_path.as_str())
+                .is_absolute()
+                .then(|| folder_path.into_string())
+                .ok_or_else(invalid);
+        }
+        PluginMarketplaceSource::Repository { address } => address.into_string(),
+    };
+    if address.starts_with('-') || address.contains(['\\', '\r', '\n']) || address.trim() != address
+    {
+        return Err(invalid());
+    }
+    if address.contains("://") {
+        return Url::parse(&address)
+            .ok()
+            .filter(|url| {
+                matches!(url.scheme(), "https" | "http" | "git" | "ssh" | "git+ssh")
+                    && url.host_str().is_some()
+                    && !url.path().trim_matches('/').is_empty()
+            })
+            .map(|_| address)
+            .ok_or_else(invalid);
+    }
+    if let Some((host, path)) = address.split_once(':') {
+        if host.contains('/') || host.chars().any(char::is_whitespace) {
+            return Err(invalid());
+        }
+        let host = host.rsplit_once('@').map_or(host, |(_, name)| name);
+        if host.len() > 1
+            && !path.is_empty()
+            && !path.starts_with(':')
+            && host
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')
+            && !matches!(host, "." | "..")
+            && !host.eq_ignore_ascii_case("file")
+        {
+            return Ok(address);
+        }
+        return Err(invalid());
+    }
+    let (base, reference) = address
+        .split_once('#')
+        .or_else(|| address.rsplit_once('@'))
+        .unwrap_or((&address, ""));
+    let (owner, repo) = base.split_once('/').ok_or_else(invalid)?;
+    let component = |part: &str| {
+        !matches!(part, "" | "." | "..")
+            && part
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+    };
+    if !component(owner) || !component(repo) || reference.starts_with('-') {
+        return Err(invalid());
+    }
+    let suffix = if repo
+        .rsplit_once('.')
+        .is_some_and(|(_, extension)| extension.eq_ignore_ascii_case("git"))
+    {
+        ""
+    } else {
+        ".git"
+    };
+    let revision = if reference.is_empty() {
+        String::new()
+    } else {
+        format!("#{reference}")
+    };
+    Ok(format!("https://github.com/{base}{suffix}{revision}"))
+}

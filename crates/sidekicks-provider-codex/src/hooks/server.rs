@@ -33,8 +33,8 @@ static ANSWERER_FAILURE_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_
             .expect("the fallback is non-blank and within the cap")
     });
 
-/// The tools on the daemon's hooks entry, one per event, in [`CodexHook::ALL`]'s order.
-pub(super) const CODEX_HOOK_TOOLS: [HookTool; 4] = [
+/// The daemon's event tools and the gate for saved hooks.
+pub(super) const CODEX_HOOK_TOOLS: [HookTool; 5] = [
     HookTool {
         name: "pre_tool_use",
         description: "Answers the daemon's hook before a tool call runs.",
@@ -50,6 +50,10 @@ pub(super) const CODEX_HOOK_TOOLS: [HookTool; 4] = [
     HookTool {
         name: "post_model_request",
         description: "Releases the account after a model request ends.",
+    },
+    HookTool {
+        name: super::agents::AGENT_HOOK_TOOL,
+        description: "Answers a saved hook for the agent working on this event.",
     },
 ];
 

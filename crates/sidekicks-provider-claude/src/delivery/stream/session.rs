@@ -69,6 +69,8 @@ struct ClaudeContinueFramesHold(Arc<watch::Sender<bool>>);
 /// an await, and its queue.
 pub(crate) struct ClaudeSessionStream {
     pub(super) session_id: SessionId,
+    pub(super) turn_cap: Option<SafeInt<1>>,
+    pub(super) helper_caps: HashMap<String, SafeInt<1>>,
     // The account the process runs on, shared with its readers.
     account: ClaudeProcessAccount,
     pub(super) step_bound: Option<SafeInt<1>>,
@@ -132,6 +134,7 @@ impl ClaudeSessionStream {
         reason = "the account, the bound and each part of the process the stream reads and shares"
     )]
     pub(crate) fn new(
+        legs: &crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs,
         provider_account_id: ProviderAccountId,
         step_bound: Option<SafeInt<1>>,
         goal: ClaudeProcessGoal,
@@ -145,6 +148,16 @@ impl ClaudeSessionStream {
     ) -> Self {
         Self {
             session_id: arrivals.session_id(),
+            turn_cap: legs
+                .agent_settings
+                .as_ref()
+                .and_then(|agent| agent.turn_cap),
+            helper_caps: legs
+                .subagent_policy
+                .iter()
+                .flat_map(sidekicks_provider::driver::session_control::SubagentPolicy::definitions)
+                .filter_map(|agent| agent.turn_cap.map(|cap| (agent.name.clone(), cap)))
+                .collect(),
             readings: Mutex::new(ClaudeStreamSession::new()),
             account: ClaudeProcessAccount::new(Some(provider_account_id)),
             step_bound,
@@ -190,12 +203,7 @@ impl ClaudeSessionStream {
         // Taken before the turn is read, so an end taken in between still wakes the wait.
         let mut ends = self.lead_turn_ends.subscribe();
         let mark = *ends.borrow_and_update();
-        let is_open = self
-            .lock()
-            .turn
-            .as_ref()
-            .is_some_and(|turn| turn.run_id == run_id);
-        if is_open {
+        if self.has_open_turn(run_id) {
             // The deadline passed, or the signal gone with the stream, ends the wait as its end.
             drop(timeout(deadline, ends.wait_for(|count| *count != mark)).await);
         }
@@ -265,6 +273,14 @@ impl ClaudeSessionStream {
         let mut taken = before.taken;
         taken.append(&mut readings.taken_without_turn);
         readings.taken_without_turn = taken;
+    }
+
+    /// Whether an interrupt of this run reaches an open turn.
+    pub(crate) fn has_open_turn(&self, run_id: RunId) -> bool {
+        self.lock()
+            .turn
+            .as_ref()
+            .is_some_and(|turn| turn.run_id == run_id)
     }
 
     /// The turn the stream has open, and whether it already took a message.

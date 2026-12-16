@@ -1,0 +1,433 @@
+//! A conversation a workflow or another agent opens alongside the lead in the same session.
+//! A run holds the conversation through its close. Opening and last close serialize per agent.
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex};
+
+use futures::future::BoxFuture;
+use sidekicks_contracts::agent::definition::{AgentHooks, AgentId, ToolName};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_std::mutex_lock::lock;
+
+use crate::driver::contract::error::DriverError;
+use crate::driver::error_causes::session_process_unavailable;
+use crate::driver::session_control::{
+    CreateSessionParams, DriverGoalResult, DriverResumeResult, ProviderSessionHandle,
+    ResumeSessionParams,
+};
+
+pub mod memory;
+
+/// Operations on independent conversations opened for agents and workflow steps.
+pub trait AgentRunDriver {
+    /// Opens or resumes a conversation apart from the lead. Its binding precedes the first turn.
+    fn open_agent_run(
+        &self,
+        params: OpenAgentRunParams,
+    ) -> BoxFuture<'_, Result<ProviderSessionHandle, DriverError>>;
+
+    /// Waits out a relaunch and fails if the agent no longer has a live conversation.
+    fn settle_agent(&self, agent_id: AgentId) -> BoxFuture<'_, Result<(), DriverError>>;
+
+    /// Unbinds one run, closing the agent's conversation after its last run.
+    fn close_agent_run(&self, run_id: RunId) -> BoxFuture<'_, Result<(), DriverError>>;
+
+    /// Whether admitting this agent starts another process on the named account.
+    fn starts_agent_process(
+        &self,
+        agent_id: AgentId,
+        provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, bool>;
+
+    /// The live process to measure for this agent, when the driver can observe one.
+    fn agent_process_id(&self, agent_id: AgentId) -> Option<u32>;
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl AgentRunDriver for super::contract::MockProviderDriver {
+    fn open_agent_run(
+        &self,
+        _params: OpenAgentRunParams,
+    ) -> BoxFuture<'_, Result<ProviderSessionHandle, DriverError>> {
+        unreachable!("independent runs need an agent driver")
+    }
+
+    fn settle_agent(&self, _agent_id: AgentId) -> BoxFuture<'_, Result<(), DriverError>> {
+        unreachable!("no independent conversation was opened")
+    }
+
+    fn close_agent_run(&self, _run_id: RunId) -> BoxFuture<'_, Result<(), DriverError>> {
+        unreachable!("no independent conversation was opened")
+    }
+
+    fn starts_agent_process(
+        &self,
+        _agent_id: AgentId,
+        _account: ProviderAccountId,
+    ) -> BoxFuture<'_, bool> {
+        Box::pin(std::future::ready(false))
+    }
+
+    fn agent_process_id(&self, _agent_id: AgentId) -> Option<u32> {
+        None
+    }
+}
+
+/// The definition captured when the session or independent agent started.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AgentSettings {
+    /// The configured hooks.
+    pub hooks: Option<AgentHooks>,
+    /// The chosen scope and folder survive a restart even when memory is switched off.
+    pub memory: Option<memory::AgentMemory>,
+    /// Stops the agent after this many model rounds.
+    pub turn_cap: Option<SafeInt<1>>,
+    /// Absent allows defaults, empty allows no tools.
+    pub tool_allowlist: Option<Vec<ToolName>>,
+    /// Instructions from the saved definition, independent of the current memory switch.
+    pub instructions: String,
+}
+
+/// The admitted run and its fixed settings. The caller stores the returned handle before starting
+/// the turn and closes the run even if the binding write or turn start fails.
+pub struct OpenAgentRunParams {
+    /// The agent, owning session, admitted account, permission level and launch settings.
+    pub session: CreateSessionParams,
+    /// The run to route to this conversation.
+    pub run_id: RunId,
+    /// The binding the run starts under.
+    pub binding_id: RuntimeBindingId,
+    /// The root prepared for this run.
+    pub working_folder: PathBuf,
+    /// The run's common git folder, absent for a run outside git.
+    pub git_common_folder: Option<PathBuf>,
+    /// The goal to set on the first turn of a new conversation.
+    pub goal: Option<String>,
+    /// A previous binding of this agent to resume in place.
+    pub resume: Option<ProviderSessionHandle>,
+}
+
+/// The settings every launch of a conversation apart from the lead keeps.
+#[derive(Debug)]
+pub struct AgentRunSettings {
+    /// The agent holding the conversation.
+    pub agent_id: AgentId,
+    /// The prepared root that remains fixed even if the parent session moves.
+    pub working_folder: PathBuf,
+    /// The prepared root's repository, absent outside git.
+    pub git_common_folder: Option<PathBuf>,
+    /// Settings captured when the agent started.
+    pub agent_settings: Option<AgentSettings>,
+}
+
+// Instructions, memory and saved hooks can all carry private text.
+impl std::fmt::Debug for AgentSettings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgentSettings")
+            .field("turn_cap", &self.turn_cap)
+            .field("tool_allowlist", &self.tool_allowlist)
+            .finish_non_exhaustive()
+    }
+}
+
+impl AgentSettings {
+    /// The saved instructions with only the active memory head.
+    pub fn instructions(&self) -> std::borrow::Cow<'_, str> {
+        match &self.memory {
+            Some(memory) => memory.with_instructions(&self.instructions),
+            None => std::borrow::Cow::Borrowed(&self.instructions),
+        }
+    }
+
+    /// A writable folder only while notes are enabled.
+    pub fn memory_folder(&self) -> Option<&std::path::Path> {
+        self.memory
+            .as_ref()
+            .and_then(memory::AgentMemory::active_folder)
+    }
+
+    /// Aligns a relaunched conversation with the latest memory switch. Reads a missing head
+    /// only when enabling notes and propagates any failure to read it.
+    pub async fn apply_memory_switch(&mut self, enabled: bool) -> std::io::Result<()> {
+        if let Some(memory) = &mut self.memory {
+            if enabled {
+                memory.enable().await?;
+            } else {
+                memory.disable();
+            }
+        }
+        Ok(())
+    }
+
+    /// Whether the agent admits this tool, or uses provider defaults.
+    pub fn allows_tool(&self, name: &str) -> bool {
+        self.tool_allowlist
+            .as_ref()
+            .is_none_or(|list| list.iter().any(|tool| tool.as_str() == name))
+    }
+}
+
+/// Opening a conversation or resuming one, using the same paths as the session's own lead.
+pub enum AgentConversationStart {
+    /// Open a fresh conversation.
+    Create(Box<CreateSessionParams>),
+    /// Resume the agent's recorded conversation, keeping its provider id and metadata.
+    Resume(Box<(ResumeSessionParams, ProviderSessionHandle)>),
+}
+
+/// Converts the provider's resumed handle, failing without substitution when it did not resume.
+pub fn resumed_agent_handle(
+    mut handle: ProviderSessionHandle,
+    result: DriverResumeResult,
+) -> Result<ProviderSessionHandle, DriverError> {
+    match result {
+        DriverResumeResult::Resumed {
+            resume_handle,
+            spawned_version,
+            ..
+        } => {
+            resume_handle.as_str().clone_into(&mut handle.resume_handle);
+            handle.spawned_version = spawned_version;
+            Ok(handle)
+        }
+        DriverResumeResult::Failed {
+            failure,
+            provider_failure_detail,
+            ..
+        } => Err(DriverError::Internal(
+            provider_failure_detail
+                .map_or(
+                    failure,
+                    sidekicks_contracts::wire::text::FreeFormText::into_string,
+                )
+                .into(),
+        )),
+        DriverResumeResult::Deferred { .. } => Err(DriverError::Internal(
+            "The provider deferred the agent's conversation.".into(),
+        )),
+    }
+}
+
+/// A provider that did not set the requested goal cannot run the agent as configured.
+pub fn require_agent_goal(result: DriverGoalResult) -> Result<(), DriverError> {
+    match result {
+        DriverGoalResult::Applied {} => Ok(()),
+        DriverGoalResult::Degraded { fallback_action } => Err(DriverError::Internal(
+            fallback_action
+                .map_or_else(
+                    || "The provider did not set the agent's goal.".to_owned(),
+                    sidekicks_contracts::wire::text::FreeFormText::into_string,
+                )
+                .into(),
+        )),
+    }
+}
+
+struct Conversation<Parts> {
+    session_id: SessionId,
+    account: ProviderAccountId,
+    handle: ProviderSessionHandle,
+    parts: Arc<Parts>,
+    goal: Option<String>,
+}
+
+struct Routes<Parts> {
+    agents: HashMap<AgentId, Conversation<Parts>>,
+    runs: HashMap<RunId, (AgentId, RuntimeBindingId)>,
+}
+
+/// The running agents of one driver, each with its own live state and normalizer.
+pub struct AgentRuns<Parts> {
+    transitions: KeyedLock<AgentId>,
+    routes: Mutex<Routes<Parts>>,
+}
+
+impl<Parts> Default for AgentRuns<Parts> {
+    fn default() -> Self {
+        Self {
+            transitions: KeyedLock::new(),
+            routes: Mutex::new(Routes {
+                agents: HashMap::new(),
+                runs: HashMap::new(),
+            }),
+        }
+    }
+}
+
+impl<Parts> AgentRuns<Parts> {
+    /// Binds an admitted run to its agent's conversation. Fails as the prepared root's read,
+    /// launch or resume fails, or if a live conversation belongs to another session or account.
+    pub async fn open<Opening>(
+        &self,
+        params: OpenAgentRunParams,
+        launch: impl FnOnce(Arc<AgentRunSettings>, AgentConversationStart) -> Opening,
+    ) -> Result<ProviderSessionHandle, DriverError>
+    where
+        Opening: Future<Output = Result<(Arc<Parts>, ProviderSessionHandle), DriverError>>,
+    {
+        let OpenAgentRunParams {
+            session,
+            run_id,
+            binding_id,
+            goal,
+            working_folder,
+            git_common_folder,
+            resume,
+        } = params;
+        let agent_id = session.agent_id;
+        let session_id = session.session_id;
+        let _hold = self.transitions.acquire(agent_id).await;
+        let account = session.provider_account_id.clone();
+        {
+            let mut routes = lock(&self.routes);
+            if let Some(live) = routes.agents.get(&agent_id) {
+                if live.session_id != session_id || live.account != account {
+                    return Err(session_process_unavailable(session_id).into());
+                }
+                let handle = live.handle.clone();
+                routes.runs.insert(run_id, (agent_id, binding_id));
+                return Ok(handle);
+            }
+        }
+        let settings = Arc::new(AgentRunSettings {
+            agent_id,
+            working_folder,
+            git_common_folder,
+            agent_settings: session.agent_settings.clone(),
+        });
+        let goal = goal.filter(|_| resume.is_none());
+        let start = match resume {
+            None => AgentConversationStart::Create(Box::new(session)),
+            Some(handle) => AgentConversationStart::Resume(Box::new((
+                ResumeSessionParams {
+                    session_id,
+                    binding_id: binding_id.clone(),
+                    agent_id,
+                    resume_handle: handle.resume_handle.clone(),
+                    runtime_metadata: handle.runtime_metadata.clone(),
+                    model: session.model,
+                    larger_window: session.larger_window,
+                    mode: session.mode,
+                    execution_posture: session.execution_posture,
+                    output_speed: session.output_speed,
+                    effort: session.effort,
+                    options: session.options,
+                    row_values: session.row_values,
+                    callback_tools: session.callback_tools,
+                    agent_settings: session.agent_settings,
+                    agent_pack: session.agent_pack,
+                    subagent_policy: session.subagent_policy,
+                    auto_compact_percent: session.auto_compact_percent,
+                    tool_servers: session.tool_servers,
+                    output_schema: session.output_schema,
+                    provider_account_id: session.provider_account_id,
+                    on_mcp_server_status: session.on_mcp_server_status,
+                    kept_schedules: Vec::new(),
+                    live_runs: Vec::new(),
+                    held_run_continue: None,
+                },
+                handle,
+            ))),
+        };
+        let (parts, handle) = launch(settings, start).await?;
+        let mut routes = lock(&self.routes);
+        routes.agents.insert(
+            agent_id,
+            Conversation {
+                session_id,
+                account,
+                handle: handle.clone(),
+                parts,
+                goal,
+            },
+        );
+        routes.runs.insert(run_id, (agent_id, binding_id));
+        Ok(handle)
+    }
+
+    /// Releases the run if still bound. Only the final release waits for the conversation to close.
+    pub async fn close<Closing>(
+        &self,
+        run_id: RunId,
+        close: impl FnOnce(SessionId, Arc<Parts>) -> Closing,
+    ) where
+        Closing: Future<Output = ()>,
+    {
+        let Some(agent_id) = lock(&self.routes).runs.get(&run_id).map(|(id, _)| *id) else {
+            return;
+        };
+        let _hold = self.transitions.acquire(agent_id).await;
+        let live = {
+            let mut routes = lock(&self.routes);
+            if routes.runs.remove(&run_id).is_none() {
+                return;
+            }
+            if routes.runs.values().any(|(agent, _)| *agent == agent_id) {
+                return;
+            }
+            routes.agents.remove(&agent_id)
+        };
+        if let Some(live) = live {
+            close(live.session_id, live.parts).await;
+        }
+    }
+
+    /// Every run still bound, for shutdown.
+    pub fn bound_runs(&self) -> Vec<RunId> {
+        lock(&self.routes).runs.keys().copied().collect()
+    }
+
+    /// The agent's live conversation and the session it delivers into.
+    pub fn live(&self, agent_id: AgentId) -> Option<(SessionId, Arc<Parts>)> {
+        let routes = lock(&self.routes);
+        let live = routes.agents.get(&agent_id)?;
+        Some((live.session_id, Arc::clone(&live.parts)))
+    }
+
+    /// The conversation bound to this run, absent on the session's own provider leg.
+    pub fn running(&self, run_id: RunId) -> Option<Arc<Parts>> {
+        let routes = lock(&self.routes);
+        let (agent_id, _) = routes.runs.get(&run_id)?;
+        Some(Arc::clone(&routes.agents.get(agent_id)?.parts))
+    }
+
+    /// Command control arrives by binding even after a different agent started in this session.
+    pub fn for_binding(&self, binding_id: &RuntimeBindingId) -> Option<Arc<Parts>> {
+        let routes = lock(&self.routes);
+        let (agent_id, _) = routes
+            .runs
+            .values()
+            .find(|(_, binding)| binding == binding_id)?;
+        Some(Arc::clone(&routes.agents.get(agent_id)?.parts))
+    }
+
+    /// Finds the conversation that owns a provider's tool call or a native helper's run.
+    pub fn find(&self, mut matches: impl FnMut(&Parts) -> bool) -> Option<Arc<Parts>> {
+        self.find_map(|parts| matches(parts).then(|| Arc::clone(parts)))
+    }
+
+    /// Finds the first answer a live agent has for a native tool or thread.
+    pub fn find_map<Answer>(
+        &self,
+        mut read: impl FnMut(&Arc<Parts>) -> Option<Answer>,
+    ) -> Option<Answer> {
+        lock(&self.routes)
+            .agents
+            .values()
+            .find_map(|live| read(&live.parts))
+    }
+
+    /// Takes the new conversation's goal once its first turn has actually started.
+    pub fn take_goal(&self, run_id: RunId) -> Option<String> {
+        let mut routes = lock(&self.routes);
+        let agent_id = routes.runs.get(&run_id)?.0;
+        routes.agents.get_mut(&agent_id)?.goal.take()
+    }
+}

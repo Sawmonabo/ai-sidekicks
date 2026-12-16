@@ -33,10 +33,6 @@ pub(crate) type StartedPins = (
 /// The pins a run of `mode` honors, each node's items with their content hash taken once here: the
 /// stored `pin_data_json` parsed for a manual run, and none, unread, for any other. Refuses pins
 /// that do not parse or whose items do not canonicalize.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 pub(crate) fn hash_run_pins(
     pin_data_json: Option<&str>,
     mode: WorkflowRunMode,
@@ -54,10 +50,6 @@ pub(crate) fn hash_run_pins(
 
 /// The pins `pin_data` holds, each node's items with their content hash. Refuses items that do not
 /// canonicalize.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 pub(crate) fn hash_pin_data(
     pin_data: Record<String, Vec<WorkflowPinnedItem>>,
 ) -> Result<HashMap<WorkflowNodeId, RunPin>, WorkflowRunStartError> {
@@ -77,10 +69,6 @@ pub(crate) fn hash_pin_data(
 }
 
 /// The pin data a run's start event stores for `pins`, the pins it honors; `None` for none.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 pub(crate) fn started_pin_data(
     pins: &HashMap<WorkflowNodeId, RunPin>,
 ) -> Option<Record<String, Vec<WorkflowPinnedItem>>> {
@@ -98,10 +86,6 @@ pub(crate) fn started_pin_data(
 /// bytes, else stored through `stored` under the trigger step `trigger_step` as one payload,
 /// reserved under the run as its start's other payloads are. Fails as the store or its
 /// reservation fails.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 pub(crate) async fn started_pins(
     stored: &mut StartPayloads<'_>,
     trigger_step: &WorkflowStepKey,
@@ -136,13 +120,6 @@ pub(crate) async fn started_pins(
 /// The pins a started event carries, `pin_data` inline or `pin_data_ref` read back through
 /// `payloads`; none where it carries neither. Fails with [`StepPayloadReadError::Artifact`] when
 /// the stored pins do not read, and [`StepPayloadReadError::Json`] when they do not read as pins.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the daemon's restart and the workflow.run.retry handler"
-    )
-)]
 pub(crate) async fn read_started_pins(
     payloads: &dyn StepPayloadArtifacts,
     (pin_data, pin_data_ref): StartedPins,

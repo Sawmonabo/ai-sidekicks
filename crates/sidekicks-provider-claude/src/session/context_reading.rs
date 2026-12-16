@@ -29,7 +29,9 @@ use sidekicks_contracts::session::inspector::{
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::number::Percent;
 use sidekicks_contracts::wire::text::{ComposedText, FreeFormText};
-use sidekicks_provider::driver::context_window::{BOTTOM_STOP_HEADROOM_PERCENT, share_percent};
+use sidekicks_provider::driver::context_window::{
+    BOTTOM_STOP_HEADROOM_PERCENT, CompactionSetting, share_percent,
+};
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::lenient_json::{Lenient, LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
@@ -43,7 +45,7 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::oneshot;
 
 use crate::DESCRIPTOR;
-use crate::compaction::bound::ClaudeCompactionFigures;
+use crate::compaction::bound::{ClaudeCompaction, ClaudeCompactionFigures};
 use crate::delivery::stream::ClaudeSessionStreams;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::arrivals::deliver_in_session_order;
@@ -166,6 +168,7 @@ struct ClaudeSessionReads {
     waiting_runs: Vec<ClaudeBoundRun>,
     opening_waits: Vec<oneshot::Sender<()>>,
     mid_turn_message: Option<(String, UsageAxisCounts)>,
+    is_waiting_for_reply: bool,
 }
 
 /// Every live session's context reads, the latest of each, and where they go.
@@ -303,6 +306,7 @@ impl ClaudeContextReadings {
         let last = {
             let mut sessions = lock(&self.sessions);
             let reads = sessions.get_mut(&session_id)?;
+            reads.is_waiting_for_reply = false;
             let last = reads.last.clone()?;
             let message = (usage.message_id.clone(), *counts);
             if reads.mid_turn_message.as_ref() == Some(&message) {
@@ -328,7 +332,7 @@ impl ClaudeContextReadings {
             ..last.reading
         };
         if let Some(publisher) = self.publisher.port() {
-            publisher.publish_context_reading(DESCRIPTOR.provider_id(), reading.clone());
+            publisher.publish_context_reading(DESCRIPTOR.provider_id(), reading.clone(), None);
         }
         Some(window_row(
             &ClaudeContextRead {
@@ -364,7 +368,13 @@ impl ClaudeContextReadings {
     // last, which later mid-turn readings are made on; answers whether it did. A read whose
     // session was forgotten while it was under way, or whose task a later process's took over,
     // is neither published nor held.
-    fn hold_read(&self, session_id: SessionId, task: u64, read: ClaudeContextRead) -> bool {
+    fn hold_read(
+        &self,
+        session_id: SessionId,
+        task: u64,
+        read: ClaudeContextRead,
+        follows_turn: bool,
+    ) -> bool {
         let mut sessions = lock(&self.sessions);
         let Some(reads) = sessions
             .get_mut(&session_id)
@@ -372,14 +382,21 @@ impl ClaudeContextReadings {
         else {
             return false;
         };
+        reads.is_waiting_for_reply &= !follows_turn;
         if let Some(publisher) = self.publisher.port() {
-            publisher.publish_context_reading(DESCRIPTOR.provider_id(), read.reading.clone());
+            let mut reading = read.reading.clone();
+            // The startup read measures the fixed start before a new conversation has a reply.
+            if reads.is_waiting_for_reply {
+                reading.usage = None;
+            }
+            publisher.publish_context_reading(DESCRIPTOR.provider_id(), reading, None);
         }
         reads.last = Some(read);
         true
     }
 
     async fn read_once(&self, live: &LiveClaudeSession, task: u64, runs: &[ClaudeBoundRun]) {
+        let turn = live.compaction_changes.lock().await;
         let request = ClaudeControlRequest::GetContextUsage {
             detail: ClaudeContextUsageDetail::Summary,
         };
@@ -401,14 +418,25 @@ impl ClaudeContextReadings {
             config_folder: &config_folder,
             person_settings_file: &person_settings_file,
         };
-        let Some(read) =
-            compose_claude_context_read(live.session_id, reply.as_deref(), person_files)
-        else {
+        let Some(read) = compose_claude_context_read(
+            live.session_id,
+            reply.as_deref(),
+            person_files,
+            lock(&live.settings).compaction,
+        ) else {
             return;
         };
-        if !self.hold_read(live.session_id, task, read.clone()) {
+        if !self.hold_read(live.session_id, task, read.clone(), !runs.is_empty()) {
             return;
         }
+        if let Some(figures) = &mut lock(&live.settings).compaction.figures {
+            figures.bottom_stop_percent = read
+                .reading
+                .compaction
+                .bottom_stop_percent
+                .map(Percent::get);
+        }
+        drop(turn);
         self.inspector_reads
             .keep_memory_files(live.session_id, read.memory_files.clone());
         for run in runs {
@@ -438,16 +466,17 @@ impl ClaudeSessionReads {
     ) -> &'sessions mut Self {
         let reads = sessions
             .entry(live.session_id)
-            .or_insert_with(|| Self::new(live.process_identity));
+            .or_insert_with(|| Self::new(live));
         if reads.process != live.process_identity {
-            *reads = Self::new(live.process_identity);
+            *reads = Self::new(live);
         }
         reads
     }
 
-    fn new(process: ProviderProcessIdentity) -> Self {
+    fn new(live: &LiveClaudeSession) -> Self {
         Self {
-            process,
+            process: live.process_identity,
+            is_waiting_for_reply: live.is_new_conversation,
             last: None,
             reading_task: None,
             is_asked_again: false,
@@ -504,15 +533,13 @@ pub(crate) fn read_claude_draft_context(
     let reply = ClaudeContextReply::read_usage(reply)?;
     let mut compaction = reply
         .window()
-        .and_then(|window| reply.compaction(window.get()));
+        .and_then(|window| reply.compaction(window.get(), None));
     if let (Some(bound), Some(selected), Some(_)) = (
         &mut compaction,
         selected,
         count(reply.auto_compact_threshold.as_deref()),
     ) {
-        let bottom = bound.bottom_stop_percent.map_or(0.0, Percent::get);
-        bound.bound_percent =
-            Percent::new(f64::from(selected.get()).clamp(bottom, bound.top_stop_percent.get()))?;
+        CompactionSetting::apply(Some(CompactionSetting::Provider(selected)), bound);
     }
     Some(ClaudeDraftContext {
         window: count(reply.raw_max_tokens.as_deref()).and_then(SafeInt::new),
@@ -536,14 +563,16 @@ impl ClaudeContextReply {
         self.categories.as_ref().map_or(&[], |rows| &rows.0)
     }
 
-    fn compaction(&self, window: u64) -> Option<SessionCompactionBound> {
+    fn compaction(&self, window: u64, own_point: Option<u64>) -> Option<SessionCompactionBound> {
         // With no compaction point Claude Code does not compact, so the slider reaches the window.
-        let top = count(self.auto_compact_threshold.as_deref())
+        let top = own_point
+            .or_else(|| count(self.auto_compact_threshold.as_deref()))
             .map_or(100.0, |threshold| share_percent(threshold, window));
         let top_stop_percent = Percent::new(top)?;
         let bottom_stop_percent =
             bottom_stop(self.rows(), window).and_then(|bottom| Percent::new(bottom.min(top)));
         Some(SessionCompactionBound {
+            model_window_tokens: SafeInt::new(window)?,
             bound_percent: top_stop_percent,
             top_stop_percent,
             bottom_stop_percent,
@@ -556,18 +585,26 @@ impl ClaudeContextReply {
 /// window (`maxTokens`, else `rawMaxTokens`), the top stop where Claude Code compacts, the bottom
 /// stop the fixed start plus a tenth of the window, and the report's rows, each memory file the
 /// person's own where `person_files` stand in for it; `None` for a reply that names no window.
-pub(crate) fn compose_claude_context_read(
+fn compose_claude_context_read(
     session_id: SessionId,
     reply: Option<&RawValue>,
     person_files: ClaudePersonFiles<'_>,
+    applied: ClaudeCompaction,
 ) -> Option<ClaudeContextRead> {
     let mut reply = ClaudeContextReply::read_usage(reply)?;
     if let Some(memory_files) = reply.memory_files.as_mut() {
         name_memory_files_as_person(&mut memory_files.0, person_files);
     }
-    let window_tokens = reply.window()?;
+    let window_tokens = match applied.figures {
+        Some(figures) => SafeInt::new(figures.window_tokens)?,
+        None => reply.window()?,
+    };
     let window = window_tokens.get();
-    let compaction = reply.compaction(window)?;
+    let mut compaction =
+        reply.compaction(window, applied.figures.map(|model| model.own_point_tokens))?;
+    if applied.figures.is_some() {
+        CompactionSetting::apply(applied.setting, &mut compaction);
+    }
     let rows = reply.rows();
     let usage = count(reply.total_tokens.as_deref()).and_then(|used| {
         Some(SessionContextUsage {

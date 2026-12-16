@@ -84,6 +84,8 @@ use crate::session_lock::{QueueSessionLock, UnreleasedInterrupts};
 
 pub mod answer_continue;
 mod cancel;
+mod child;
+pub use child::AgentRunSender;
 pub mod compaction;
 mod interrupt;
 mod lead_hold;
@@ -92,12 +94,13 @@ pub mod undo;
 pub mod withdrawal;
 
 /// The statements the run queue's reads prepare that no other reading service's set holds: a queue
-/// item by its id, by a send's idempotency key and by the plan a plan message carries out, a
-/// session's newest lead run that has not ended and its current lead run, the sessions with a lead
-/// message waiting for a run that ended or has not started, a session's interrupts whose release
+/// item by id, by id within one public queue, by a send's idempotency key and by the plan it
+/// carries out, a session's live and current lead runs and waiting targets, its latest helper run,
+/// a run's public messages, the sessions with a message waiting for a run that ended or has not started, a session's interrupts whose release
 /// left their choice unsettled and the sessions holding one, the trigger of a run's newest
 /// interrupted end, the queue stream's reads of the changes after a cursor and of the waiting
-/// items from the first place and after a place, and an undo's reads: a checkpoint by its message
+/// items from the first place and after a place, the parent, opening and terminal of a workflow
+/// step's agent run, and an undo's reads: a checkpoint by its message
 /// and by its snapshot, and a session's lead runs after one. Its other reads (a session's queue,
 /// the messages waiting for a run, a run's row, its provider, its agent and account, a session's
 /// state, its lead and its step bound, a binding by its id, the events at a sequence, a run's
@@ -105,7 +108,7 @@ pub mod withdrawal;
 /// turn, whether a newer lead run took a run's turn) are in the idle sleep's, the run engine's,
 /// the run pause's, the binding store's, the snapshot list's, the session service's, the provider
 /// sessions' and the restart settle's sets.
-pub const RUN_QUEUE_STATEMENT_CAPACITY: usize = 15;
+pub const RUN_QUEUE_STATEMENT_CAPACITY: usize = 22;
 
 /// What the run queue reads, writes and calls.
 pub struct RunQueueDeps {
@@ -168,6 +171,7 @@ pub struct RunQueue {
     recorder: Arc<QueueRecorder>,
     delivery: QueueDelivery,
     admission: Arc<QueueAdmission>,
+    memory_gate: Arc<MemoryGate>,
     lifecycle: Arc<QueueRunLifecycle>,
     sends: QueueSends,
     session_lock: Arc<QueueSessionLock>,
@@ -273,7 +277,7 @@ impl RunQueue {
                     admission,
                     delivery,
                     provider_sessions: Arc::clone(&provider_sessions),
-                    memory_gate,
+                    memory_gate: Arc::clone(&memory_gate),
                     pauses: Arc::clone(&pauses),
                     session_lock: Arc::clone(&session_lock),
                     engine: Arc::clone(&engine),
@@ -317,6 +321,7 @@ impl RunQueue {
                 recorder,
                 delivery,
                 admission,
+                memory_gate,
                 lifecycle,
                 sends,
                 session_lock,
@@ -339,6 +344,11 @@ impl RunQueue {
     /// refused or gave back, and which holds the messages waiting for paused runs.
     pub fn delivery(&self) -> QueueDelivery {
         self.delivery.clone()
+    }
+
+    /// The single gate shared by provider starts and workflow steps.
+    pub fn memory_gate(&self) -> Arc<MemoryGate> {
+        Arc::clone(&self.memory_gate)
     }
 
     /// The queue's admission, which opens the binding of a turn the daemon starts.
@@ -386,7 +396,7 @@ impl RunQueue {
     /// lead leaves the run's resume to the release.
     pub async fn create(
         &self,
-        request: AgentQueueItemCreateRequest,
+        mut request: AgentQueueItemCreateRequest,
         device_id: DeviceId,
     ) -> Result<AgentQueueItemCreateResponse, QueueError> {
         let session_id = request.to.unwrap_or(request.session_id);
@@ -414,6 +424,7 @@ impl RunQueue {
                 provider_account_id.clone(),
                 driver.as_ref(),
                 request.skills.clone(),
+                &mut request.content,
             )
             .await?;
         let (written, is_lead_held) = {
@@ -426,6 +437,8 @@ impl RunQueue {
                 provider_account_id,
                 run_config,
                 body: QueueMessageBody {
+                    followup: None,
+                    bridge_task: None,
                     content: request.content,
                     attachments: request.attachments,
                     skills,
@@ -710,6 +723,20 @@ impl RunQueue {
         session_id: SessionId,
         key: &ClientUuid,
     ) -> Result<Option<QueueItemRecord>, QueueError> {
+        let saved = self.read_saved_item(session_id, key).await?;
+        if let Some(item) = &saved
+            && item.child_handle.is_some()
+        {
+            return Err(crate::refusals::queue_item_not_found(item.id).into());
+        }
+        Ok(saved)
+    }
+
+    async fn read_saved_item(
+        &self,
+        session_id: SessionId,
+        key: &ClientUuid,
+    ) -> Result<Option<QueueItemRecord>, QueueError> {
         let key = key.clone();
         self.pool
             .read(ReadLength::Short, move |reader| {
@@ -731,7 +758,7 @@ impl RunQueue {
     async fn read_waiting(&self, run_id: RunId) -> Result<Vec<QueueItemRecord>, QueueError> {
         self.pool
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(QueueItemReader::new(reader).list_waiting_for_run(&run_id)?)
+                Ok::<_, QueueError>(QueueItemReader::new(reader).public_waiting_for_run(&run_id)?)
             })
             .await
     }

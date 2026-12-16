@@ -14,6 +14,7 @@ use sidekicks_provider::command::askpass::command_askpass_program_path;
 use sidekicks_provider::command::channel::command_channel_root;
 use sidekicks_provider::command::wrapper::command_wrapper_program_path;
 use sidekicks_provider::compaction_wait::PendingCompactionRegistry;
+use sidekicks_provider::driver::agent_run::{AgentRunSettings, AgentRuns};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::session_messages::{
@@ -43,9 +44,9 @@ use crate::exec_relay::CodexExecRelayDependencies;
 use crate::goals::CodexSessionGoals;
 use crate::hooks::call_checks::runs::CodexEngineCallRuns;
 use crate::hooks::call_checks::{CodexCallChecks, CodexCallChecksDependencies};
+use crate::hooks::pause::CodexRunPauses;
 use crate::hooks::server::CodexHookAnswerer;
 use crate::hooks::tools::{CodexHookOnlyTools, CodexHookTools};
-use crate::intervention::CodexInterventionDispatcher;
 use crate::lifecycle::effects::{CodexDriverEffects, CodexDriverLink};
 use crate::lifecycle::intake::CodexSessionIntake;
 use crate::lifecycle::service_events::CodexDriverServiceEvents;
@@ -90,6 +91,7 @@ use crate::shells::read_codex_shells;
 use crate::telemetry::exports::CodexExports;
 
 pub(super) mod account_move;
+mod apart;
 mod controls;
 mod effects;
 mod inspector;
@@ -103,7 +105,7 @@ pub(super) mod sessions;
 mod views;
 
 /// The folder under the daemon's data folder that holds each session's helper role files.
-const CODEX_HELPER_ROLES_FOLDER_NAME: &str = "codex-helper-roles";
+pub(crate) const CODEX_HELPER_ROLES_FOLDER_NAME: &str = "codex-helper-roles";
 
 /// How long a service's start or redial has to dial and complete its handshake.
 pub(crate) const CODEX_SERVICE_STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
@@ -119,19 +121,14 @@ pub(crate) struct CodexDriver {
     runtime_bindings: Arc<dyn RuntimeBindingWriter>,
     shell_lines: Arc<sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound>,
     background_work: Arc<BackgroundWorkForms>,
-    // The shells Codex may start a command's line with, found as Codex finds them.
-    line_shells: Arc<[PathBuf]>,
+    /// The shell selected for a session command.
+    pub(crate) session_shell: PathBuf,
+    /// The shells Codex may start a command's line with, found as Codex finds them.
+    pub(super) line_shells: Arc<[PathBuf]>,
     pending_compactions: PendingCompactionRegistry,
-    /// The helpers stopped alone, whose later turns are interrupted at their start.
-    pub(crate) stopped_helpers: Arc<CodexStoppedHelpers>,
-    /// The daemon's own checks on a tool call at the pre-tool hook, whose held calls a card's
-    /// answer settles and a session's close refuses.
-    call_checks: Arc<CodexCallChecks>,
-    /// Answers the calls every conversation's hook rows make on its hooks entry, and the calls
-    /// of the daemon's `hook provider` mode.
-    pub(crate) hook_tools: Arc<CodexHookTools>,
     processes: Arc<ProviderProcessRegistry>,
-    ports: Arc<DriverPorts>,
+    /// Daemon services shared with each driver, including raw provider message recording.
+    pub(super) ports: Arc<DriverPorts>,
     helper_roles_folder: PathBuf,
     // The folder each session's command channel opens under.
     command_channel_root: PathBuf,
@@ -140,18 +137,10 @@ pub(crate) struct CodexDriver {
     /// The Codex service of each credential home.
     pub(super) registry: Arc<CodexServiceRegistry>,
     release: Arc<CodexConversationRelease>,
-    /// Every session's slot.
-    pub(super) slots: Arc<CodexSessionSlots>,
-    run_routes: Arc<CodexRunRoutes>,
-    config_forks: Arc<CodexConfigForks>,
     /// The switch of each session's own set of tool servers.
     pub(super) session_servers: Arc<CodexSessionServerSwitch>,
-    /// Each session's listing of Codex's commands, which its replies are composed from.
-    pub(super) provider_commands: Arc<CodexProviderCommandCache>,
     /// The project rule files the daemon edits, with the person's home folder.
     pub(super) project_rules: Arc<CodexProjectRuleFiles>,
-    /// Every live session's view.
-    pub(super) views: Arc<CodexSessionViews>,
     compaction_limits: Arc<CodexCompactionLimits>,
     /// Each home's model windows, with the calibration their catalogs are handed to.
     pub(super) model_windows: Arc<CodexModelWindowCache>,
@@ -174,12 +163,24 @@ pub(crate) struct CodexDriver {
     pricing: Arc<LivePricing>,
     /// The register of the driver's launches' exports, which the receiver hands each export to.
     pub(super) exports: Arc<CodexExports>,
+    /// The lead conversations on this driver.
+    pub(super) sessions: CodexSessions,
+    /// Independent conversations selected by a run or its binding.
+    pub(crate) agents: AgentRuns<CodexDriverParts>,
     parts: OnceLock<Arc<CodexDriverParts>>,
 }
 
 /// What every session shares once the daemon's run engine is registered; each session's task
 /// holds it.
 pub(crate) struct CodexDriverParts {
+    /// The active voice call and any start awaiting its answer.
+    pub(crate) voice_calls: Arc<crate::realtime::Calls>,
+    /// A separate agent conversation never owns the session's lead or its relay.
+    pub(crate) is_agent: bool,
+    /// The local hook requests awaiting the person's answers.
+    pub(crate) call_checks: Arc<CodexCallChecks>,
+    /// The helpers stopped in this set of conversations.
+    pub(crate) stopped_helpers: Arc<CodexStoppedHelpers>,
     /// The run engine each session's runs open and end in.
     pub(crate) engine: Arc<dyn RunHost>,
     /// The ports the daemon registers on the driver.
@@ -220,8 +221,6 @@ pub(crate) struct CodexDriverParts {
     pub(crate) run_control: Arc<CodexRunControl>,
     /// Retries held turns on a faster model.
     pub(crate) retries: Arc<CodexFasterModelRetries>,
-    /// Routes interventions onto Codex's own operations.
-    pub(crate) interventions: CodexInterventionDispatcher,
     /// Sets and clears each session's goal.
     pub(crate) goals: CodexSessionGoals,
     /// Sends `Allow once` on the blocks Codex's reviewer made.
@@ -251,6 +250,94 @@ pub(crate) struct CodexDriverParts {
     pub(crate) peer_delivery: Arc<CodexPeerDelivery>,
     /// The daemon's own messages each session was handed, which its task settles.
     pub(crate) peer_messages: Arc<CodexPeerMessages>,
+}
+
+/// Per-conversation state. Independent agents share the account service with the lead, but
+/// never its permission holds, command listings, run routes or live session slot.
+pub(super) struct CodexSessions {
+    /// The helpers stopped alone, whose later turns are interrupted at their start.
+    pub(crate) stopped_helpers: Arc<CodexStoppedHelpers>,
+    /// The holds and waiting messages of native helpers.
+    helper_pauses: Arc<CodexRunPauses>,
+    /// The daemon's own checks on a tool call at the pre-tool hook, whose held calls a card's
+    /// answer settles and a session's close refuses.
+    call_checks: Arc<CodexCallChecks>,
+    /// Answers the calls every conversation's hook rows make on its hooks entry, and the calls
+    /// of the daemon's `hook provider` mode.
+    pub(crate) hook_tools: Arc<CodexHookTools>,
+    /// Every session's slot.
+    pub(super) slots: Arc<CodexSessionSlots>,
+    run_routes: Arc<CodexRunRoutes>,
+    config_forks: Arc<CodexConfigForks>,
+    /// Each session's listing of Codex's commands, which its replies are composed from.
+    pub(super) provider_commands: Arc<CodexProviderCommandCache>,
+    /// Every live session's view.
+    pub(super) views: Arc<CodexSessionViews>,
+}
+
+impl CodexSessions {
+    fn new(
+        ports: &DriverPorts,
+        registry: &Arc<CodexServiceRegistry>,
+        shell_lines: &Arc<sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound>,
+        background_work: &Arc<BackgroundWorkForms>,
+        line_shells: &Arc<[PathBuf]>,
+        tasks: &TaskTracker,
+        agent: Option<Arc<AgentRunSettings>>,
+    ) -> Self {
+        let slots = Arc::new(CodexSessionSlots::new());
+        let config_forks = Arc::new(CodexConfigForks::new(Arc::clone(&slots), tasks.clone()));
+        let views = Arc::new(CodexSessionViews::new(Arc::clone(&ports.binding_reports)));
+        let source_views = Arc::clone(&views);
+        let provider_commands = CodexProviderCommandCache::new(
+            Arc::clone(&ports.server_prompts),
+            Arc::new(move |session_id: SessionId| -> Option<CodexCommandSource> {
+                source_views.command_source(session_id)
+            }),
+            Arc::clone(registry),
+            Arc::clone(&ports.spawn_contexts),
+            Arc::clone(&ports.provider_accounts),
+        );
+        let stopped_helpers = Arc::new(CodexStoppedHelpers::new(tasks.clone()));
+        let run_routes = Arc::new(CodexRunRoutes::default());
+        let runs = Arc::new(CodexEngineCallRuns::new(
+            Arc::clone(registry),
+            Arc::clone(&run_routes),
+            Arc::clone(&ports.run_engine),
+        ));
+        let helper_pauses = Arc::new(CodexRunPauses::for_runs(
+            ports,
+            &run_routes,
+            Arc::clone(&runs) as _,
+            tasks,
+        ));
+        let call_checks = Arc::new(CodexCallChecks::new(CodexCallChecksDependencies {
+            agent,
+            permission_asks: Arc::clone(&ports.permission_asks),
+            session_rules: Arc::clone(&ports.session_rules),
+            shell_lines: Arc::clone(shell_lines),
+            background_work: Arc::clone(background_work),
+            line_shells: Arc::clone(line_shells),
+            runs,
+            tasks: tasks.clone(),
+        }));
+        let hook_tools = Arc::new(CodexHookTools::new(compose_hook_answerers(
+            &stopped_helpers,
+            &helper_pauses,
+            &call_checks,
+        )));
+        Self {
+            stopped_helpers,
+            helper_pauses,
+            call_checks,
+            hook_tools,
+            slots,
+            run_routes,
+            config_forks,
+            provider_commands,
+            views,
+        }
+    }
 }
 
 impl CodexDriver {
@@ -301,6 +388,8 @@ impl CodexDriver {
         ));
         let model_windows = Arc::new(CodexModelWindowCache::new(Arc::clone(&compaction_limits)));
         let dependencies = Arc::new(CodexServiceDependencies {
+            agent_hooks: Arc::clone(&services.ports.agent_hooks),
+            session_packs: Arc::clone(&services.ports.session_packs),
             model_windows: Arc::clone(&model_windows),
             spawner: services.spawner.clone(),
             provider_services: Arc::clone(&services.provider_services),
@@ -346,40 +435,15 @@ impl CodexDriver {
             Arc::clone(&services.runtime_bindings),
             Arc::clone(&services.ports.account_home_lock),
         );
-        let slots = Arc::new(CodexSessionSlots::new());
-        let config_forks = Arc::new(CodexConfigForks::new(Arc::clone(&slots), tasks.clone()));
-        let views = Arc::new(CodexSessionViews::new(Arc::clone(
-            &services.ports.binding_reports,
-        )));
-        let source_views = Arc::clone(&views);
-        let provider_commands = CodexProviderCommandCache::new(
-            Arc::clone(&services.ports.server_prompts),
-            Arc::new(move |session_id: SessionId| -> Option<CodexCommandSource> {
-                source_views.command_source(session_id)
-            }),
-            Arc::clone(&registry),
-            Arc::clone(&services.ports.spawn_contexts),
-            Arc::clone(&services.ports.provider_accounts),
+        let sessions = CodexSessions::new(
+            &services.ports,
+            &registry,
+            &services.shell_lines,
+            &services.background_work,
+            &shells.line_shells,
+            &tasks,
+            None,
         );
-        let stopped_helpers = Arc::new(CodexStoppedHelpers::new(tasks.clone()));
-        let run_routes = Arc::new(CodexRunRoutes::default());
-        let call_checks = Arc::new(CodexCallChecks::new(CodexCallChecksDependencies {
-            permission_asks: Arc::clone(&services.ports.permission_asks),
-            session_rules: Arc::clone(&services.ports.session_rules),
-            shell_lines: Arc::clone(&services.shell_lines),
-            background_work: Arc::clone(&services.background_work),
-            line_shells: Arc::clone(&shells.line_shells),
-            runs: Arc::new(CodexEngineCallRuns::new(
-                Arc::clone(&registry),
-                Arc::clone(&run_routes),
-                Arc::clone(&services.ports.run_engine),
-            )),
-            tasks: tasks.clone(),
-        }));
-        let hook_tools = Arc::new(CodexHookTools::new(compose_hook_answerers(
-            &stopped_helpers,
-            &call_checks,
-        )));
         Self {
             base_environment: Arc::clone(&services.base_environment),
             reserved_names: Arc::clone(&services.reserved_names),
@@ -390,11 +454,9 @@ impl CodexDriver {
             runtime_bindings: Arc::clone(&services.runtime_bindings),
             shell_lines: Arc::clone(&services.shell_lines),
             background_work: Arc::clone(&services.background_work),
+            session_shell: shells.session_program,
             line_shells: shells.line_shells,
             pending_compactions: services.pending_compactions.clone(),
-            stopped_helpers,
-            call_checks,
-            hook_tools,
             processes: Arc::clone(&services.processes),
             ports: Arc::clone(&services.ports),
             helper_roles_folder: services.data_folder.join(CODEX_HELPER_ROLES_FOLDER_NAME),
@@ -408,14 +470,9 @@ impl CodexDriver {
             release,
             session_servers: Arc::new(CodexSessionServerSwitch {
                 runtime_bindings: Arc::clone(&services.runtime_bindings),
-                slots: Arc::clone(&slots),
-                config_forks: Arc::clone(&config_forks),
+                slots: Arc::clone(&sessions.slots),
+                config_forks: Arc::clone(&sessions.config_forks),
             }),
-            config_forks,
-            slots,
-            run_routes,
-            provider_commands,
-            views,
             model_windows,
             compaction_limits,
             rate_limits_read: Mutex::default(),
@@ -427,6 +484,8 @@ impl CodexDriver {
             link,
             pricing,
             exports,
+            sessions,
+            agents: AgentRuns::default(),
             parts: OnceLock::new(),
         }
     }
@@ -437,7 +496,7 @@ impl CodexDriver {
         if let Some(parts) = self.parts.get() {
             return Ok(parts);
         }
-        let composed = Arc::new(self.compose()?);
+        let composed = Arc::new(self.compose(&self.sessions, &self.ports, &self.link, None)?);
         // Two first calls may both compose; the one set first is kept and linked, and the other,
         // which started nothing, is dropped.
         let parts = self.parts.get_or_init(|| composed);
@@ -473,8 +532,27 @@ impl CodexDriver {
     }
 
     // Every piece a session shares, over the registered run engine.
-    fn compose(&self) -> Result<CodexDriverParts, DriverError> {
-        let ports = &self.ports;
+    fn compose(
+        &self,
+        sessions: &CodexSessions,
+        ports: &Arc<DriverPorts>,
+        link: &Arc<CodexDriverLink>,
+        agent: Option<Arc<AgentRunSettings>>,
+    ) -> Result<CodexDriverParts, DriverError> {
+        let is_agent = agent.is_some();
+        let (processes, release, pending_compactions) = if is_agent {
+            (
+                Arc::default(),
+                Arc::default(),
+                PendingCompactionRegistry::default(),
+            )
+        } else {
+            (
+                Arc::clone(&self.processes),
+                Arc::clone(&self.release),
+                self.pending_compactions.clone(),
+            )
+        };
         let engine = Arc::clone(ports.run_engine.require_port().map_err(internal)?);
         let dispatch = Arc::clone(ports.inbound_dispatch.require_port().map_err(internal)?);
         let daemon_turn_bindings = Arc::clone(
@@ -483,15 +561,17 @@ impl CodexDriver {
                 .require_port()
                 .map_err(internal)?,
         );
-        let effects = Arc::new(CodexDriverEffects::new(Arc::clone(&self.link)));
+        let effects = Arc::new(CodexDriverEffects::new(Arc::clone(link)));
+        let calls = Arc::new(crate::realtime::Calls::default());
         let delivery = Arc::new(CodexFrameDelivery::new(CodexFrameDeliveryDependencies {
+            calls: Arc::clone(&calls),
             engine: Arc::clone(&engine),
             dispatch: Arc::clone(&dispatch),
-            run_routes: Arc::clone(&self.run_routes),
+            run_routes: Arc::clone(&sessions.run_routes),
             reviewer_denials: Arc::clone(&ports.reviewer_denials),
             command_output: Arc::clone(&ports.command_output),
-            pending_compactions: self.pending_compactions.clone(),
-            stopped_helpers: Arc::clone(&self.stopped_helpers),
+            pending_compactions: pending_compactions.clone(),
+            stopped_helpers: Arc::clone(&sessions.stopped_helpers),
             effects,
             provider_accounts: Arc::clone(&ports.provider_accounts),
             pricing: Arc::clone(&self.pricing),
@@ -512,6 +592,7 @@ impl CodexDriver {
         }));
         let establishment = Arc::new(CodexSessionEstablishment::new(
             CodexSessionEstablishmentDependencies {
+                agent,
                 services: Arc::clone(&self.registry),
                 spawn_contexts: Arc::clone(&self.spawn_contexts),
                 execution_postures: Arc::clone(&self.execution_postures),
@@ -520,26 +601,26 @@ impl CodexDriver {
                 helper_roles_folder: self.helper_roles_folder.clone(),
                 tool_server_route: Arc::clone(&ports.tool_server_route),
                 callback_tool_host: Arc::clone(&ports.callback_tool_host),
-                hook_tools: Arc::clone(&self.hook_tools),
+                hook_tools: Arc::clone(&sessions.hook_tools),
                 delivery: Arc::clone(&delivery),
-                run_routes: Arc::clone(&self.run_routes),
-                provider_commands: Arc::clone(&self.provider_commands),
-                processes: Arc::clone(&self.processes),
+                run_routes: Arc::clone(&sessions.run_routes),
+                provider_commands: Arc::clone(&sessions.provider_commands),
+                processes,
                 reviewer_denials: Arc::clone(&ports.reviewer_denials),
                 command_channel_root: self.command_channel_root.clone(),
             },
         ));
         let rate_limits = self.rate_limits.clone();
         let run_start = Arc::new(CodexRunStart::new(CodexRunStartDependencies {
-            slots: Arc::clone(&self.slots),
-            config_forks: Arc::clone(&self.config_forks),
-            run_routes: Arc::clone(&self.run_routes),
+            slots: Arc::clone(&sessions.slots),
+            config_forks: Arc::clone(&sessions.config_forks),
+            run_routes: Arc::clone(&sessions.run_routes),
             engine: Arc::clone(&engine),
             attachments: Arc::clone(&self.attachments),
             dispatch: Arc::clone(&dispatch),
         }));
         let answer_steers = Arc::new(CodexAnswerSteers::new(CodexAnswerSteerDependencies {
-            run_routes: Arc::clone(&self.run_routes),
+            run_routes: Arc::clone(&sessions.run_routes),
             run_start: Arc::clone(&run_start),
             dispatch: Arc::clone(&dispatch),
             continue_given_back: Arc::clone(&ports.continue_given_back),
@@ -547,10 +628,10 @@ impl CodexDriver {
         }));
         let recovery = Arc::new(CodexServiceRecovery::new(
             CodexServiceRecoveryDependencies {
-                slots: Arc::clone(&self.slots),
+                slots: Arc::clone(&sessions.slots),
                 establishment: Arc::clone(&establishment),
                 services: Arc::clone(&self.registry),
-                release: Arc::clone(&self.release),
+                release: Arc::clone(&release),
                 run_ends: Arc::clone(&engine),
                 dispatch: Arc::clone(&dispatch),
                 answer_steers: Arc::clone(&answer_steers),
@@ -563,16 +644,17 @@ impl CodexDriver {
         ));
         let retries = Arc::new(CodexFasterModelRetries::new(
             CodexFasterModelRetryDependencies {
-                slots: Arc::clone(&self.slots),
-                run_routes: Arc::clone(&self.run_routes),
+                slots: Arc::clone(&sessions.slots),
+                run_routes: Arc::clone(&sessions.run_routes),
                 run_start: Arc::clone(&run_start),
                 dispatch: Arc::clone(&dispatch),
             },
         ));
         let run_control = Arc::new(CodexRunControl::new(CodexRunControlDependencies {
-            slots: Arc::clone(&self.slots),
-            config_forks: Arc::clone(&self.config_forks),
-            run_routes: Arc::clone(&self.run_routes),
+            helper_pauses: Arc::clone(&sessions.helper_pauses),
+            slots: Arc::clone(&sessions.slots),
+            config_forks: Arc::clone(&sessions.config_forks),
+            run_routes: Arc::clone(&sessions.run_routes),
             run_start: Arc::clone(&run_start),
             retries: Arc::clone(&retries),
             attachments: Arc::clone(&self.attachments),
@@ -584,17 +666,21 @@ impl CodexDriver {
         let adoptions = Arc::new(CodexBindingAdoptions::default());
         let peer_messages = Arc::new(CodexPeerMessages::default());
         let peer_delivery = Arc::new(CodexPeerDelivery::new(CodexPeerDeliveryDependencies {
-            slots: Arc::clone(&self.slots),
+            slots: Arc::clone(&sessions.slots),
             engine: Arc::clone(&engine),
             daemon_turn_bindings: Arc::clone(&daemon_turn_bindings),
             run_start: Arc::clone(&run_start),
             run_control: Arc::clone(&run_control),
-            run_routes: Arc::clone(&self.run_routes),
+            run_routes: Arc::clone(&sessions.run_routes),
             sent: Arc::clone(&peer_messages),
             readings: Arc::clone(&ports.session_message_readings),
             tasks: self.tasks.clone(),
         }));
         Ok(CodexDriverParts {
+            voice_calls: calls,
+            is_agent,
+            call_checks: Arc::clone(&sessions.call_checks),
+            stopped_helpers: Arc::clone(&sessions.stopped_helpers),
             peer_delivery,
             peer_messages,
             compaction_limits: Arc::clone(&self.compaction_limits),
@@ -602,43 +688,42 @@ impl CodexDriver {
             runtime_bindings: Arc::clone(&self.runtime_bindings),
             ask_intake: CodexAskIntake {
                 hand_off: Arc::clone(&hand_off),
-                run_routes: Arc::clone(&self.run_routes),
+                run_routes: Arc::clone(&sessions.run_routes),
             },
             side_questions: CodexSideQuestions::new(Arc::clone(&dispatch), self.tasks.clone()),
-            interventions: CodexInterventionDispatcher::new(Arc::clone(&run_control) as _),
             goals: CodexSessionGoals::new(
-                Arc::clone(&self.slots),
-                Arc::clone(&self.config_forks),
+                Arc::clone(&sessions.slots),
+                Arc::clone(&sessions.config_forks),
                 Arc::clone(&run_start),
-                Arc::clone(&self.run_routes),
+                Arc::clone(&sessions.run_routes),
                 Arc::clone(&engine),
                 Arc::clone(&daemon_turn_bindings),
             ),
-            controls: CodexSessionControls::new(Arc::clone(&self.slots)),
+            controls: CodexSessionControls::new(Arc::clone(&sessions.slots)),
             rewind: CodexConversationRewind::new(
-                Arc::clone(&self.slots),
-                Arc::clone(&self.config_forks),
+                Arc::clone(&sessions.slots),
+                Arc::clone(&sessions.config_forks),
                 Arc::clone(&run_start),
             ),
             calls: CodexSessionCallDependencies {
                 forks: CodexForkDependencies {
                     delivery: Arc::clone(&delivery),
-                    release: Arc::clone(&self.release),
+                    release: Arc::clone(&release),
                     bindings: Arc::clone(&self.runtime_bindings),
                     services: Arc::clone(&self.registry),
                     tool_server_route: Arc::clone(&ports.tool_server_route),
                     callback_tool_host: Arc::clone(&ports.callback_tool_host),
-                    hook_tools: Arc::clone(&self.hook_tools),
+                    hook_tools: Arc::clone(&sessions.hook_tools),
                     reviewer_denials: Arc::clone(&ports.reviewer_denials),
-                    pending_compactions: self.pending_compactions.clone(),
+                    pending_compactions: pending_compactions.clone(),
                     session_relaunched: Arc::clone(&ports.session_relaunched),
                 },
                 runs: CodexRunCallDependencies {
-                    run_routes: Arc::clone(&self.run_routes),
-                    config_forks: Arc::clone(&self.config_forks),
+                    run_routes: Arc::clone(&sessions.run_routes),
+                    config_forks: Arc::clone(&sessions.config_forks),
                     adoptions: Arc::clone(&adoptions),
                     bindings: Arc::clone(&self.runtime_bindings),
-                    disposal: Arc::new(CodexDriverEffects::new(Arc::clone(&self.link))),
+                    disposal: Arc::new(CodexDriverEffects::new(Arc::clone(link))),
                 },
             },
             self_started: CodexSelfStartedTurnDependencies {
@@ -650,13 +735,13 @@ impl CodexDriver {
             engine,
             ports: Arc::clone(ports),
             registry: Arc::clone(&self.registry),
-            release: Arc::clone(&self.release),
-            slots: Arc::clone(&self.slots),
-            run_routes: Arc::clone(&self.run_routes),
-            config_forks: Arc::clone(&self.config_forks),
-            provider_commands: Arc::clone(&self.provider_commands),
-            views: Arc::clone(&self.views),
-            pending_compactions: self.pending_compactions.clone(),
+            release: Arc::clone(&release),
+            slots: Arc::clone(&sessions.slots),
+            run_routes: Arc::clone(&sessions.run_routes),
+            config_forks: Arc::clone(&sessions.config_forks),
+            provider_commands: Arc::clone(&sessions.provider_commands),
+            views: Arc::clone(&sessions.views),
+            pending_compactions,
             delivery,
             hand_off,
             establishment,
@@ -735,11 +820,13 @@ impl CodexDriver {
 /// stop's sentence, then the daemon's own checks answer.
 pub(super) fn compose_hook_answerers(
     stopped_helpers: &Arc<CodexStoppedHelpers>,
+    helper_pauses: &Arc<CodexRunPauses>,
     call_checks: &Arc<CodexCallChecks>,
 ) -> Vec<Arc<dyn CodexHookAnswerer>> {
     vec![
         Arc::new(CodexHookOnlyTools),
         Arc::clone(stopped_helpers) as _,
+        Arc::clone(helper_pauses) as _,
         Arc::clone(call_checks) as _,
     ]
 }

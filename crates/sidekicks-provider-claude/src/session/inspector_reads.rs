@@ -144,15 +144,11 @@ impl ClaudeInspectorReads {
         }
     }
 
-    // The one listing of a process, sent after its start; it always settles the entry's listing.
-    // Claude Code's hooks are read once after each process start and kept for the session, so no
+    // The listing at process start settles even when its catalog cannot be read on retry.
+    // Claude Code's hooks are kept for the session, so no inspector
     // opening sends one; the control request's own deadline bounds the send.
     async fn list_hooks(&self, live: &LiveClaudeSession, sources: &ClaudeSpawnSources) {
-        let outcome = match live
-            .channel
-            .send_control_request(ClaudeControlRequest::GetHooksListing {})
-            .await
-        {
+        let outcome = match crate::hooks::interrupt::read_catalog(live, sources).await {
             Ok(answer) => {
                 let legs = &live.spawn_bound_legs;
                 // An unreadable reply is not recorded, as the context read leaves one.

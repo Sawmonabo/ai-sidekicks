@@ -3,16 +3,20 @@
 //! level asks, the person answers on the daemon's own card. The approval service answers it through
 //! [`StepActionApproval`].
 
+use crate::engine::ports::StepAdmissionTicket;
 use std::error::Error;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::mcp::server::{McpApprovalMode, McpServerName, McpToolName};
-use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
+use tokio_util::sync::CancellationToken;
 
 /// One action a workflow step takes that the daemon gates by the run's level.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -69,12 +73,18 @@ pub struct McpToolAnnotations {
 
 /// One step action to check: the session and run the card is raised on, the agent or step that
 /// asks on it, and the run's own level.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct StepActionCheck {
     /// The session the workflow runs in.
     pub session_id: SessionId,
-    /// The run the step belongs to.
-    pub run_id: RunId,
+    /// The step and its workflow run.
+    pub step: WorkflowStepKey,
+    /// The workflow's provider, when selected.
+    pub provider: Option<ProviderId>,
+    /// Ends the card when the step stops waiting.
+    pub cancel: CancellationToken,
+    /// Releases the reservation while an approval card is open.
+    pub admission: Option<Arc<dyn StepAdmissionTicket>>,
     /// Who asks on the card.
     pub requested_by: NonEmptyText,
     /// The run's level.

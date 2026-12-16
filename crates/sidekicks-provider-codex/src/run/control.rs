@@ -22,8 +22,7 @@ use sidekicks_provider::driver::attachments::AttachmentResolver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::delivery_dispatch::{DeliveryOrigin, dispatch_delivery};
 use sidekicks_provider::driver::run_control::{
-    InterruptRunRequest, PauseRunParams, ResumeRunOutcome, ResumeRunParams, SteerTurnEndedError,
-    WaitingMessage,
+    PauseRunParams, ResumeRunOutcome, ResumeRunParams, SteerTurnEndedError, WaitingMessage,
 };
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::run_pause::{ContinuedMessages, RunPauses};
@@ -35,9 +34,8 @@ use tokio_util::task::TaskTracker;
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{TURN_COMPLETED_METHOD, UserInput};
 use crate::attachments::{compose_codex_message_input, resolve_codex_turn_message};
-use crate::intervention::{
-    CodexInterventionRuntime, CodexSteerAcknowledgment, CodexSteerRunRequest,
-};
+use crate::hooks::pause::{CodexHookPause, CodexRunPauses};
+use crate::intervention::{CodexSteerAcknowledgment, CodexSteerRunRequest};
 use crate::run::control::record::{CodexContinuePlace, CodexRunControlCall};
 use crate::run::faster_model_retry::{CodexFasterModelRetries, CodexStoppedRetry};
 use crate::run::routes::CodexRunRoutes;
@@ -66,6 +64,8 @@ pub(crate) struct CodexRunControlDependencies {
     pub(crate) config_forks: Arc<CodexConfigForks>,
     /// The driver's run routes.
     pub(crate) run_routes: Arc<CodexRunRoutes>,
+    /// Native helpers stop on a hook while the parent's turn continues.
+    pub(crate) helper_pauses: Arc<CodexRunPauses>,
     /// The run start, which a continue starts its turn through and an interrupt withdraws a
     /// start in flight from.
     pub(crate) run_start: Arc<CodexRunStart>,
@@ -86,7 +86,8 @@ pub(crate) struct CodexRunControlDependencies {
 
 /// Interrupts, steers, pauses and continues runs on their live turns.
 pub(crate) struct CodexRunControl {
-    pub(super) dependencies: CodexRunControlDependencies,
+    /// The session routes and daemon ports used to deliver a control.
+    pub(crate) dependencies: CodexRunControlDependencies,
 }
 
 impl CodexRunControl {
@@ -156,9 +157,24 @@ impl CodexRunControl {
 
     /// Pauses the run at its live turn's next step end, where its turn is interrupted; the run is
     /// reported paused once that turn ended. Fails with `CodexError::Transport` for a run with no
-    /// live turn on the session, a helper's among them.
+    /// live turn on the session. A native helper pauses at its next tool call.
     pub(crate) async fn pause_run(&self, params: PauseRunParams) -> Result<(), CodexError> {
         let inbound = self.dependencies.slots.require_live(params.session_id)?;
+        if let Some(route) = self.dependencies.run_routes.helper_route(params.run_id) {
+            if !route.has_hooks {
+                self.interrupt_helper_run(params.run_id).await?;
+                return Ok(());
+            }
+            self.dependencies.helper_pauses.pause(
+                &route.thread_id,
+                sidekicks_provider::driver::hook_pauses::PausedRole::Helper,
+                CodexHookPause {
+                    session_id: params.session_id,
+                    run_id: params.run_id,
+                },
+            );
+            return Ok(());
+        }
         call_codex_session(&inbound, |reply| {
             CodexSessionCall::RunControl(CodexRunControlCall::MarkPause {
                 run_id: params.run_id,
@@ -173,13 +189,22 @@ impl CodexRunControl {
     /// interrupt is on its way continues once that turn ended, and a paused run starts its next
     /// turn with them, after Codex's continuation words where the daemon's restart cut the run's
     /// turn while it was pausing, so the cut work is taken up first. Fails as the steer or the
-    /// turn's start fails. No hold is lost: the run paused at its boundary interrupt, holding no
-    /// hook call.
+    /// turn's start fails. A native helper releases its calls and reports any lost hold.
     pub(crate) async fn resume_run(
         &self,
         params: ResumeRunParams,
     ) -> Result<ResumeRunOutcome, DriverError> {
         let session_id = params.session_id;
+        if let Some(route) = self.dependencies.run_routes.helper_route(params.run_id) {
+            return self
+                .send_helper_messages(
+                    params.run_id,
+                    route,
+                    params.messages,
+                    sidekicks_provider::driver::run_control::SteerRank::NextStep,
+                )
+                .await;
+        }
         self.dependencies.config_forks.join(session_id).await;
         let inbound = self.dependencies.slots.require_live(session_id)?;
         let place = call_codex_session(&inbound, |reply| {
@@ -579,22 +604,6 @@ pub(crate) async fn fail_codex_run(
         },
     ))
     .await;
-}
-
-impl CodexInterventionRuntime for CodexRunControl {
-    fn steer_run(
-        &self,
-        request: CodexSteerRunRequest,
-    ) -> BoxFuture<'_, Result<CodexSteerAcknowledgment, DriverError>> {
-        self.steer_run(request).boxed()
-    }
-
-    fn interrupt_run(
-        &self,
-        params: InterruptRunRequest,
-    ) -> BoxFuture<'_, Result<Vec<QueueItemId>, DriverError>> {
-        async move { Ok(self.interrupt_run(params.run_id).await?) }.boxed()
-    }
 }
 
 #[cfg(test)]

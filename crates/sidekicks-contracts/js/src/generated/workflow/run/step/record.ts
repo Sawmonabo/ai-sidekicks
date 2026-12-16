@@ -517,7 +517,7 @@ export type WorkflowStep =
            */
           waitAccount?: never;
           /**
-           * Never present: only an account wait resumes itself.
+           * Never present: only account waits and timers resume themselves.
            */
           resumeAt?: never;
           /**
@@ -525,9 +525,9 @@ export type WorkflowStep =
            */
           waitDeadlineAt?: WireInstant;
           /**
-           * The question the chat reply answers.
+           * The question, once its card has been posted.
            */
-          question: WorkflowStepQuestion;
+          question?: WorkflowStepQuestion;
           /**
            * Never present: a waiting step's process has not ended.
            */
@@ -615,7 +615,7 @@ export type WorkflowStep =
            */
           waitAccount?: never;
           /**
-           * Never present: only an account wait resumes itself.
+           * Never present: only account waits and timers resume themselves.
            */
           resumeAt?: never;
           /**
@@ -713,7 +713,7 @@ export type WorkflowStep =
            */
           waitAccount?: never;
           /**
-           * Never present: only an account wait resumes itself.
+           * Never present: only account waits and timers resume themselves.
            */
           resumeAt?: never;
           /**
@@ -811,9 +811,107 @@ export type WorkflowStep =
            */
           waitAccount?: never;
           /**
-           * Never present: only an account wait resumes itself.
+           * Never present: only account waits and timers resume themselves.
            */
           resumeAt?: never;
+          /**
+           * Never present: only a wait on a person gives up.
+           */
+          waitDeadlineAt?: never;
+          /**
+           * Never present: only a chat reply holds a question.
+           */
+          question?: never;
+          /**
+           * Never present: a waiting step's process has not ended.
+           */
+          processExit?: never;
+          /**
+           * Never present: nobody has answered a waiting step.
+           */
+          resolution?: never;
+        }
+      | {
+          waitCause: "timer";
+          /**
+           * The run.
+           */
+          workflowRunId: WorkflowRunId;
+          /**
+           * The node.
+           */
+          nodeId: WorkflowNodeId;
+          /**
+           * Which attempt at the step, counted from 1: each retry is a new attempt.
+           */
+          attempt: number;
+          /**
+           * Which execution of the node, increasing through the run.
+           */
+          executionIndex: number;
+          /**
+           * Per input slot, the feed that actually fed it, or `null` for a slot nothing fed.
+           */
+          source: (WorkflowStepSource | null)[];
+          /**
+           * When it started.
+           */
+          startedAt: WireInstant;
+          /**
+           * When it finished; absent while it has not.
+           */
+          finishedAt?: WireInstant;
+          /**
+           * The input it ran on.
+           */
+          inputRef: WorkflowPayloadRef;
+          /**
+           * The output it produced.
+           */
+          outputRef: WorkflowPayloadRef;
+          /**
+           * Its log.
+           */
+          logRef: WorkflowPayloadRef;
+          /**
+           * What it cost; absent where no provider was billed.
+           */
+          cost?: WorkflowCost;
+          /**
+           * Its error.
+           */
+          error?: WorkflowStepError;
+          /**
+           * Non-fatal hints the step attached; never errors.
+           */
+          advisories?: string[];
+          /**
+           * Every field of the agent it ran as actually applied, where it ran one.
+           */
+          resolvedConfiguration?: AgentResolvedConfiguration;
+          /**
+           * Present on an approval step of a run that captured its checkout: its pause's
+           * snapshot.
+           */
+          reviewPause?: WorkflowStepReviewPause;
+          /**
+           * Present on an `Execute workflow` step once it started its child run, which it
+           * links to.
+           */
+          childWorkflowRunId?: WorkflowRunId;
+          /**
+           * The milliseconds the memory gate held the step before it started, summed over
+           * every hold; `0` where it was never held.
+           */
+          totalMemoryWaitMs: number;
+          /**
+           * Never present: only an account wait names an account.
+           */
+          waitAccount?: never;
+          /**
+           * When the timer fires.
+           */
+          resumeAt: WireInstant;
           /**
            * Never present: only a wait on a person gives up.
            */
@@ -1462,8 +1560,8 @@ export interface WorkflowCost {
   providerAccountId: ProviderAccountId;
 }
 /**
- * A spent provider account as a wait names it: its id, its provider and the label every surface
- * names an account by, so no account id reaches the screen.
+ * A wait names its account by provider and label while the account is still registered.
+ * Its id groups waits even when the account has since been removed.
  */
 export interface WorkflowSpentAccount {
   /**
@@ -1471,13 +1569,13 @@ export interface WorkflowSpentAccount {
    */
   providerAccountId: ProviderAccountId;
   /**
-   * Its provider.
+   * Its provider while registered.
    */
-  provider: ProviderId;
+  provider?: ProviderId;
   /**
-   * Its label.
+   * Its label while registered.
    */
-  label: string;
+  label?: string;
 }
 /**
  * One input slot's feed: the node, its output and which execution of it fed the slot.

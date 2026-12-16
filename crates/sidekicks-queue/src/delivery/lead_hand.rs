@@ -25,19 +25,16 @@ pub(crate) struct LeadHand {
 impl LeadHand {
     /// The hand of `item` at `rank`: a lead message whose message `is_handed` accepts, or, for
     /// after the turn, a review of the working tree or the branch, which the turn the provider then
-    /// starts runs as its own run; `None` for a helper's item, a review of the staged set, which
+    /// starts runs as its own run; `None` for a review of the staged set, which
     /// runs in a process of its own, any other review, a compaction or a plan message.
     pub(crate) fn of(
         item: QueueItemRecord,
         rank: SteerRank,
         is_handed: impl FnOnce(&QueueMessageBody) -> bool,
     ) -> Option<Self> {
-        if item.child_handle.is_some() {
-            return None;
-        }
         let opening = match &item.body {
             QueueItemBody::Message(message) if is_handed(message) => RunOpeningItem::Message {
-                content: message.content.clone(),
+                content: message.provider_words().clone(),
                 attachments: message.attachment_ids(),
                 skills: message.skills.clone().unwrap_or_default(),
             },

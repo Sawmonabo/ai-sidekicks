@@ -1,0 +1,143 @@
+//! The provider's view of stored conversations. Only the driver knows its file layout and rows.
+
+use std::path::PathBuf;
+
+use futures::future::BoxFuture;
+use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::MessageText;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::text::is_blank;
+use sidekicks_store::events::session::appender::SessionEventDraft;
+
+use crate::driver::contract::error::DriverError;
+use crate::run::state_entry::{RunStateEntry, RunStateReport};
+
+/// One scan of the person's own conversations, including files that could not be opened.
+#[derive(Default)]
+pub struct ConversationListing {
+    /// Each importable conversation, with its source folder.
+    pub conversations: Vec<StoredConversation>,
+    /// Files that could not be opened or whose conversation header was unreadable.
+    pub unreadable: Vec<PathBuf>,
+    /// Keep a service shared by the listed conversations until this read finishes.
+    pub service_hold: Option<Box<dyn Send + Sync>>,
+}
+
+/// Enough to identify one record and preview its project without reading the full transcript.
+pub struct StoredConversation {
+    /// The provider's id, used to skip a conversation the daemon already holds.
+    pub provider_session_id: String,
+    /// The record to name if the read fails.
+    pub file: PathBuf,
+    /// Where the provider ran.
+    pub directory: PathBuf,
+    /// A name the provider gave it.
+    pub title: Option<String>,
+}
+
+/// Which provider store holds a record the person asked to copy.
+pub enum ConversationSource {
+    /// A file the driver discovered in the person's own home.
+    Local(PathBuf),
+    /// A conversation brought into a worktree on the named account.
+    Account(ProviderAccountId),
+}
+
+/// The identifiers the driver's ordinary transcript row mapper needs for its new destination.
+pub struct ConversationRead {
+    /// The new session.
+    pub session_id: SessionId,
+    /// Its lead.
+    pub agent_id: AgentId,
+    /// The provider's conversation.
+    pub provider_session_id: String,
+    /// Where to read it.
+    pub source: ConversationSource,
+}
+
+/// One prompt or provider event in delivery order. A prompt can also arrive mid-turn.
+pub enum ImportedRow {
+    /// A prompt the person sent and its timestamp, where recorded.
+    Prompt(MessageText, Option<WireInstant>),
+    /// An assistant or tool event, with its stored body.
+    Event(Box<SessionEventDraft>),
+}
+
+/// A historical turn, reported in the same row format as a live run.
+pub struct ImportedTurn {
+    /// The run shared by this turn's events.
+    pub run_id: RunId,
+    /// The provider's timestamp when known.
+    pub occurred_at: Option<WireInstant>,
+    /// The driver's rows in delivery order.
+    pub rows: Vec<ImportedRow>,
+    /// The recorded end of the run, including provider errors.
+    pub end: RunStateReport,
+}
+
+impl ImportedTurn {
+    /// Allocate the run before the driver maps any of its rows.
+    pub fn new(occurred_at: Option<WireInstant>) -> Self {
+        let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
+        Self {
+            run_id,
+            occurred_at,
+            rows: Vec::new(),
+            end: RunStateReport::new(
+                run_id,
+                RunStateEntry::Completed {
+                    intended_close: None,
+                },
+            ),
+        }
+    }
+
+    /// Record a text prompt at the position the provider received it.
+    pub fn prompt(&mut self, message: MessageText, at: Option<WireInstant>) {
+        if !is_blank(message.as_str()) {
+            self.rows.push(ImportedRow::Prompt(message, at));
+        }
+    }
+
+    /// Retain a transcript event and the provider's recorded time when supplied.
+    pub fn record(&mut self, row: SessionEventDraft, at: Option<WireInstant>) {
+        let row = match at.or_else(|| self.occurred_at.clone()) {
+            Some(at) => row.with_occurred_at(at),
+            None => row,
+        };
+        self.rows.push(ImportedRow::Event(Box::new(row)));
+    }
+}
+
+/// Access to conversations saved by the provider outside the daemon.
+pub trait ProviderConversationAccess {
+    /// The provider's own conversation store, where it keeps sessions outside the daemon.
+    fn conversation_reader(&self) -> Option<&dyn ConversationReader> {
+        None
+    }
+}
+
+impl<T: ConversationReader> ProviderConversationAccess for T {
+    fn conversation_reader(&self) -> Option<&dyn ConversationReader> {
+        Some(self)
+    }
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl ProviderConversationAccess for super::contract::MockProviderDriver {}
+
+/// A provider that can copy its existing local conversations.
+pub trait ConversationReader: Send + Sync {
+    /// Read the current list, failing when the provider's own store cannot be listed.
+    fn list_conversations(&self) -> BoxFuture<'_, Result<ConversationListing, DriverError>>;
+
+    /// Read one active chain from oldest to newest. A missing or damaged record fails this copy.
+    fn read_conversation(
+        &self,
+        request: ConversationRead,
+    ) -> BoxFuture<'_, Result<Vec<ImportedTurn>, DriverError>>;
+}

@@ -12,7 +12,6 @@ use sidekicks_provider::driver::contract::sign_in::{
     McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading, ProviderSignInTakeover,
     ProviderSignInTakeoverRequest,
 };
-use sidekicks_store::data_folder::plugin_home;
 
 use crate::DESCRIPTOR;
 use crate::lifecycle::ClaudeDriver;
@@ -144,7 +143,7 @@ impl ClaudeDriver {
     }
 
     /// Where an MCP sign-in reads its server's entry and saved sign-in: the person's files as the
-    /// base environment places them, the plugin home, and `managed_mcp_servers`, the servers of
+    /// base environment places them, the terminal config folder, and `managed_mcp_servers`, the servers of
     /// the administrator's MCP file, `None` where none is deployed, with no managed settings
     /// folder.
     pub(crate) async fn sign_in_sources_for(
@@ -157,7 +156,7 @@ impl ClaudeDriver {
                 &self.sources.home_folder,
             )
             .await,
-            plugin_home: plugin_home(&self.sources.home_folder, &DESCRIPTOR.provider_id()),
+            plugin_home: self.sources.plugin_folder(),
             managed_mcp_servers,
             administrator_settings_folder: None,
             data_folder: &self.sources.data_folder,

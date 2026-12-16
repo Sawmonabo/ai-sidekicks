@@ -2,6 +2,7 @@
 //! ways, as a fold over stored events for a rebuild and as the statements that apply the same
 //! change inside the event's own write, so the `sessions` row and a rebuild cannot drift.
 
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use std::borrow::Cow;
 use std::sync::LazyLock;
 
@@ -194,6 +195,7 @@ enum DirectoryChange {
     Create {
         shape: SessionShape,
         scratch_for_definition_id: Option<AgentDefinitionId>,
+        workflow_definition_id: Option<WorkflowDefinitionId>,
         parent_session_id: Option<SessionId>,
         place: Option<Place>,
     },
@@ -235,6 +237,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
             DirectoryChange::Create {
                 shape: created.shape,
                 scratch_for_definition_id: created.scratch_for_definition_id,
+                workflow_definition_id: created.workflow_definition_id,
                 parent_session_id: created.parent.map(|parent| parent.session_id),
                 place: created.place,
             }
@@ -305,6 +308,8 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::AgentRunContextWindowExceeded
         | SessionEventType::AgentRunStepLimitReached
         | SessionEventType::AgentRunTokenLimitReached
+        | SessionEventType::AgentRunRecoveryRequested
+        | SessionEventType::AgentRunRecoveryStepsUnseen
         | SessionEventType::AgentRunRecoveryStepsAdded
         | SessionEventType::AgentRunRecoveryResolved
         | SessionEventType::AgentRunRefusalChoiceRequested
@@ -371,6 +376,7 @@ fn change_of(event: &DirectoryEvent<'_>) -> Result<Option<DirectoryChange>, Dire
         | SessionEventType::SessionWaitingChangesChanged
         | SessionEventType::SessionAddedFoldersChanged
         | SessionEventType::TerminalControlChanged
+        | SessionEventType::CloudTaskCheckpointed
         | SessionEventType::CloudTaskUpdated
         | SessionEventType::ApprovalRequested
         | SessionEventType::ApprovalApproved
@@ -520,6 +526,7 @@ pub(crate) fn open_directory_row(
     let Some(DirectoryChange::Create {
         shape,
         scratch_for_definition_id,
+        workflow_definition_id,
         parent_session_id,
         place,
     }) = update.change
@@ -538,6 +545,7 @@ pub(crate) fn open_directory_row(
         pinned_at: None,
         muted_at: None,
         scratch_for_definition_id,
+        workflow_definition_id,
         parent_session_id,
         place,
         last_run_outcome: SessionActivity::Idle,
@@ -582,9 +590,9 @@ static INSERT_CREATED_ROW_SQL: LazyLock<String> = LazyLock::new(|| {
     let provisioning = <&'static str>::from(SessionState::Provisioning);
     format!(
         "INSERT INTO sessions
-        (id, shape, state, scratch_for_definition_id, parent_session_id, place,
+        (id, shape, state, scratch_for_definition_id, workflow_definition_id, parent_session_id, place,
          created_at, updated_at, last_activity_at)
-      VALUES (?, ?, '{provisioning}', ?, (SELECT id FROM sessions WHERE id = ?), ?, ?, ?, ?)"
+      VALUES (?, ?, '{provisioning}', ?, ?, (SELECT id FROM sessions WHERE id = ?), ?, ?, ?, ?)"
     )
 });
 
@@ -605,6 +613,7 @@ pub fn directory_statements_for(
         Some(DirectoryChange::Create {
             shape,
             scratch_for_definition_id,
+            workflow_definition_id,
             parent_session_id,
             place,
         }) => {
@@ -614,6 +623,7 @@ pub fn directory_statements_for(
                     SqlValue::Text(event.session_id.to_string()),
                     SqlValue::Text(<&'static str>::from(shape).to_owned()),
                     SqlValue::from(scratch_for_definition_id.map(|id| id.to_string())),
+                    SqlValue::from(workflow_definition_id.map(|id| id.to_string())),
                     SqlValue::from(parent_session_id.map(|id| id.to_string())),
                     place_value(place.as_ref()),
                     SqlValue::Text(update.occurred_at.clone()),
@@ -665,16 +675,17 @@ pub fn directory_statements_for(
 // The parent is written as the create's write writes it: only while the parent has a row.
 const UPSERT_ROW_SQL: &str = "INSERT INTO sessions
         (id, shape, state, name, first_message_preview, branch, pinned_at, muted_at,
-         scratch_for_definition_id, parent_session_id, place, last_run_outcome, created_at,
+         scratch_for_definition_id, workflow_definition_id, parent_session_id, place, last_run_outcome, created_at,
          updated_at, last_activity_at)
       VALUES (@id, @shape, @state, @name, @firstMessagePreview, @branch, @pinnedAt, @mutedAt,
-              @scratchForDefinitionId, (SELECT id FROM sessions WHERE id = @parentSessionId),
+              @scratchForDefinitionId, @workflowDefinitionId, (SELECT id FROM sessions WHERE id = @parentSessionId),
               @place, @lastRunOutcome, @createdAt, @updatedAt, @lastActivityAt)
       ON CONFLICT (id) DO UPDATE SET
         shape = excluded.shape, state = excluded.state, name = excluded.name,
         first_message_preview = excluded.first_message_preview, branch = excluded.branch,
         pinned_at = excluded.pinned_at, muted_at = excluded.muted_at,
         scratch_for_definition_id = excluded.scratch_for_definition_id,
+        workflow_definition_id = excluded.workflow_definition_id,
         parent_session_id = excluded.parent_session_id, place = excluded.place,
         last_run_outcome = excluded.last_run_outcome, created_at = excluded.created_at,
         updated_at = excluded.updated_at, last_activity_at = excluded.last_activity_at";
@@ -714,6 +725,10 @@ pub(crate) fn directory_row_statement(row: &SessionDirectoryRow) -> WriteStateme
                         .as_ref()
                         .map(UuidText::as_str),
                 ),
+            ),
+            (
+                Cow::Borrowed("@workflowDefinitionId"),
+                SqlValue::from(row.workflow_definition_id.map(|id| id.to_string())),
             ),
             (
                 Cow::Borrowed("@parentSessionId"),

@@ -34,8 +34,9 @@ use crate::workflow::definition::document::{
     WorkflowVersionId,
 };
 use crate::workflow::definition::versions::{
-    WorkflowVersionDiffReadRequest, WorkflowVersionDiffReadResponse, WorkflowVersionListRequest,
-    WorkflowVersionListResponse, WorkflowVersionReadRequest, WorkflowVersionReadResponse,
+    WorkflowCodePackageWarning, WorkflowVersionDiffReadRequest, WorkflowVersionDiffReadResponse,
+    WorkflowVersionListRequest, WorkflowVersionListResponse, WorkflowVersionReadRequest,
+    WorkflowVersionReadResponse,
 };
 use crate::workflow::run::id::WorkflowRunId;
 use crate::workflow::run::status::WorkflowRunStatus;
@@ -58,8 +59,8 @@ pub enum WorkflowCreateOrigin {
     FileImport {},
     /// A Duplicate, which clears no draft. The daemon names the copy the first free `<name> copy`,
     /// `<name> copy 2` and on after the document's name, and its first version keeps the copied
-    /// version's package locks while the document holds that version's content. A version not in
-    /// the library is refused `workflow.version.notFound`.
+    /// version's package locks for unchanged programs. A version outside the library is refused
+    /// `workflow.version.notFound`.
     Duplicate {
         /// The version copied; the document is that version's, under its own name.
         copied_version_id: WorkflowVersionId,
@@ -94,6 +95,8 @@ pub struct WorkflowDefinitionCreateResponse {
     pub content_hash: WorkflowContentHash,
     /// That version's id, the one a run start takes.
     pub workflow_version_id: WorkflowVersionId,
+    /// Each Code step without a package lock and why. Empty when all packages are locked.
+    pub package_warnings: Vec<WorkflowCodePackageWarning>,
     /// When it was saved.
     #[garde(dive)]
     pub created_at: WireInstant,
@@ -185,6 +188,8 @@ macro_rules! workflow_definition_read {
             /// That version's document.
             #[garde(dive)]
             pub document: WorkflowDocument,
+            /// The Code steps without package locks and why.
+            pub package_warnings: Vec<WorkflowCodePackageWarning>,
             /// The workflow's own level, which every run of it uses and the builder's level pill
             /// reads.
             pub permission_level: PermissionLevel,
@@ -452,7 +457,7 @@ pub struct WorkflowDefinitionListResponse {
 
 /// The `workflow.definition.update` input (Save, Restore, a schedule change): it writes a new
 /// version only while `expectedVersionNumber` is the latest, else refuses `workflow.version.stale`,
-/// and a document identical to the latest writes none and answers with that version. A Restore
+/// and identical content and locks keep the current version. A Restore
 /// names the version it repeats in `restoredVersionNumber`, whose package locks it keeps, and a
 /// name another workflow holds, compared ignoring case, is refused with
 /// `workflow.definition.refused`, finding `nameTaken`.
@@ -478,7 +483,7 @@ pub struct WorkflowDefinitionUpdateRequest {
 }
 
 /// The `workflow.definition.update` result: the new version of the requested definition, or its
-/// latest where the document was identical to it.
+/// latest where both the document and its locks are unchanged.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -491,6 +496,8 @@ pub struct WorkflowDefinitionUpdateResponse {
     pub workflow_version_id: WorkflowVersionId,
     /// The hash of its hashed body.
     pub content_hash: WorkflowContentHash,
+    /// Each Code step without a package lock and why. Empty when all packages are locked.
+    pub package_warnings: Vec<WorkflowCodePackageWarning>,
     /// When it was saved.
     #[garde(dive)]
     pub created_at: WireInstant,
@@ -690,7 +697,7 @@ methods! {
             mutating: true,
             params: WorkflowProviderUpdateRequest,
             result: WorkflowProviderUpdateResponse,
-            refusals: [WorkflowDefinitionNotFound],
+            refusals: [WorkflowDefinitionNotFound, ProviderNotFound],
         },
         /// Pins or unpins a node's test data without a new version.
         WorkflowPinDataUpdate = mutation "workflow.pinData.update" {

@@ -17,7 +17,7 @@ use crate::ingest_worker::first_page::{DrawnFirstPage, FirstPageMeasure};
 use crate::ingest_worker::{INGEST_DRAW_STEP, INGEST_MEASURE_STEP, INGEST_MODE};
 
 /// How long one worker run may take before the child is ended and its preview refused; a daemon
-/// figure of its own, so a file that stalls PDFium cannot hold the one worker.
+/// figure of its own, so a file that stalls `PDFium` cannot hold the one worker.
 pub const INGEST_WORKER_TIME_BOUND: Duration = Duration::from_secs(30);
 
 // The error output kept for a failed run's refusal.

@@ -14,6 +14,7 @@ use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_workspace::project::records::session_project_sql;
 
@@ -47,7 +48,7 @@ impl ListRowSql {
                 (SELECT mount.document_count FROM managed_folder_holds AS hold
                    JOIN repo_mounts AS mount ON mount.id = hold.repo_mount_id
                   WHERE hold.session_id = s.id) AS document_count,
-                s.work_started_at
+                s.work_started_at, s.workflow_definition_id
            FROM sessions AS s LEFT JOIN session_groups AS g ON g.id = s.group_id",
             session_project_sql("s.id"),
             session_activity_sql(
@@ -124,8 +125,11 @@ fn row_of(row: &Row<'_>) -> rusqlite::Result<SessionListRow> {
     };
     // Stamped at the read; each emission stamps its own send.
     let activity_renewed_at = WireInstant::now();
+    let workflow_definition_id =
+        optional_text_column(row, 16, |id| WorkflowDefinitionId::new(&id))?;
     let entry = match shape {
         SessionShape::Chat => Some(SessionListEntry::Chat(SessionListChatEntry {
+            workflow_definition_id,
             session_id,
             name,
             first_message_preview,
@@ -155,6 +159,7 @@ fn row_of(row: &Row<'_>) -> rusqlite::Result<SessionListRow> {
                             }),
                         };
                     Some(SessionListEntry::Project(SessionListProjectEntry {
+                        workflow_definition_id,
                         session_id,
                         name,
                         first_message_preview,

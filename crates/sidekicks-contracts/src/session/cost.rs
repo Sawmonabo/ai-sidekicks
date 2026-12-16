@@ -114,8 +114,10 @@ pub struct SessionCostReceiptAccountRow {
 pub struct SessionCostReceiptVoiceRow {
     /// How long the calls ran, in seconds.
     pub seconds: SafeInt<0>,
-    /// What the calls cost.
-    pub usd_micros: UsdMicros,
+    /// The priced calls' value, or null when none has a published duration rate.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<UsdMicros>")]
+    pub usd_micros: Option<UsdMicros>,
 }
 
 /// One provider the session spent on: a row per account it spent on, its voice row where the

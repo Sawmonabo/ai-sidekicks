@@ -6,6 +6,7 @@ import type {
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionRecord } from "@ai-sidekicks/contracts/session/methods";
 
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { ReadScope } from "#renderer/lib/reads/scope.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
@@ -17,7 +18,7 @@ import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { SessionDraft } from "./destination-acts.js";
 import type { SessionStartFlight } from "./hooks/useSessionStartFlight.js";
-import { UnsettledCreateKeys, type PendingCreate } from "./new-session/create.js";
+import { UnsettledCreate, type PendingCreate } from "./new-session/create.js";
 import { readAfterClone } from "./services/activation.js";
 
 /** Everything held by one first send, even if another screen takes focus before it settles. */
@@ -36,7 +37,7 @@ export interface SessionStart {
 /** Which project to follow, and the readiness check shared by messages sent while it clones. */
 export interface CloningSession {
   readonly projectId: ProjectId;
-  readonly waitForProject: () => Promise<DaemonReply<void>>;
+  readonly waitForProject?: () => Promise<DaemonReply<void>>;
 }
 
 /** Create once, hand the draft to the real composer and release a send at the chosen controls. */
@@ -47,8 +48,8 @@ export async function startSession(start: SessionStart): Promise<DaemonReply<voi
   }
   let refusal: ExtendedRefusal | undefined;
   try {
-    const keys = draft.held.valueOf(CREATE_KEYS, () => new UnsettledCreateKeys());
-    const created = await callDaemon(context.bridge, "session.create", keys.requestFor(request));
+    const create = draft.held.valueOf(CREATE, () => new UnsettledCreate());
+    const created = await create.submit(context.bridge, request, () => ownsDraft(start));
     if (!ownsDraft(start)) {
       return refusedStart("draft-unavailable", "Draft unavailable");
     }
@@ -58,7 +59,7 @@ export async function startSession(start: SessionStart): Promise<DaemonReply<voi
       refusal = created.refusal;
       return created;
     }
-    return await settleSessionStart(start, created.value);
+    return await settleSessionStart(start, created.value.session, created.value.original);
   } catch (failure: unknown) {
     recordRejectedRequest("features/sessions", "session-start-failed", failure);
     refusal = normalizeWireRejection("sessions", failure, {
@@ -79,15 +80,15 @@ export function cloningSessionFor(
 ): CloningSession | undefined {
   const held = store.heldValues.valueOf(CLONE, (): HeldClone => ({}));
   if (held.current === undefined && entry?.shape === "project" && entry.state === "provisioning") {
-    held.current = followClone(context, store, entry.projectId, entry.sessionId, {});
+    held.current = followClone(context, store, entry.projectId, entry.sessionId);
   }
   return held.current;
 }
 
 type ActivationContext = Pick<ScreenContext, "bridge" | "sessionStoreRegistry">;
-type StartingControls = Pick<PendingCreate, "permissionLevel" | "sessionMode">;
+type SessionControls = Pick<SessionRecord, "state" | "permissionLevel" | "sessionMode">;
 
-const CREATE_KEYS = new HeldValueKey<UnsettledCreateKeys>();
+const CREATE = new HeldValueKey<UnsettledCreate>();
 type HeldClone = { current?: CloningSession };
 const CLONE = new HeldValueKey<HeldClone>();
 
@@ -101,17 +102,31 @@ function ownsDraft({ context, draft }: SessionStart): boolean {
 async function settleSessionStart(
   start: SessionStart,
   session: SessionCreateResponse,
+  original: PendingCreate | undefined,
 ): Promise<DaemonReply<void>> {
   const { context, draft, request, promote, recheckDirectory } = start;
   const { frameStore, sessionStoreRegistry } = context;
   const { sessionId } = session;
   const store = sessionStoreRegistry.open(sessionId);
+  const { bridge } = context;
+  const verify = (current: SessionControls) =>
+    reconcileStart(bridge, session, request, current, original);
   const clone =
-    request.binding.kind === "project" && (draft.isClone || session.state === "provisioning")
-      ? followClone(context, store, request.binding.projectId, sessionId, request)
+    request.binding.kind === "project" && session.state === "provisioning"
+      ? followClone(context, store, request.binding.projectId, sessionId, verify)
       : undefined;
+  // Clone has no first message to hold back. Finish edits to an already attached session
+  // before opening its composer, and leave large-file progress independent of sending.
+  const attached = draft.isClone && clone === undefined ? await verify(session) : undefined;
+  if (!ownsDraft(start)) {
+    return refusedStart("draft-unavailable", "Draft unavailable");
+  }
   if (clone !== undefined) {
     store.heldValues.valueOf(CLONE, (): HeldClone => ({})).current = clone;
+  } else if (draft.isClone) {
+    store.heldValues.valueOf(CLONE, (): HeldClone => ({})).current = {
+      projectId: draft.project.projectId,
+    };
   }
   recheckDirectory();
   // Reserve the first position before the new screen can accept another message.
@@ -121,12 +136,18 @@ async function settleSessionStart(
     frameStore.replaceRoute({ kind: "session", sessionId });
   }
 
-  if (clone !== undefined && session.state === "provisioning") {
-    // An explicit Clone creates the session before a message exists. Each subsequent press
-    // waits in the session's ordinary send order, including after the screen has been left.
-    return draft.isClone ? { status: "served", value: undefined } : await clone.waitForProject();
+  if (draft.isClone) {
+    if (attached?.status === "refused") {
+      frameStore.raiseBanner({
+        id: draft.draftId,
+        code: "session-start-failed",
+        detail: refusedActWords("apply session settings", attached.refusal),
+        dismissible: true,
+      });
+    }
+    return attached ?? { status: "served", value: undefined };
   }
-  return checkStartedSession(request, session);
+  return clone === undefined ? verify(session) : clone.waitForProject();
 }
 
 function followClone(
@@ -134,11 +155,12 @@ function followClone(
   store: SessionStore,
   projectId: ProjectId,
   sessionId: SessionId,
-  controls: StartingControls,
-): CloningSession {
+  verify?: (current: SessionControls) => Promise<DaemonReply<void>>,
+): Required<CloningSession> {
   // Once verified, later messages follow the live session's controls. A failed clone can be
   // retried from the working line, so the next press needs a fresh reading after a failure.
   let pending: Promise<DaemonReply<void>> | undefined;
+  let verifyStart = verify;
   return {
     projectId,
     waitForProject: () => (pending ??= wait()),
@@ -159,7 +181,18 @@ function followClone(
       if (sessionStoreRegistry.peek(sessionId) !== store) {
         return refusedStart("session-closed", "Session closed");
       }
-      const outcome = read.status === "refused" ? read : checkStartedSession(controls, read.value);
+      let outcome: DaemonReply<void>;
+      if (read.status === "refused") {
+        outcome = read;
+      } else if (read.value.state !== "active") {
+        outcome = refusedStart("session-inactive", "Session not active");
+      } else {
+        outcome =
+          verifyStart === undefined
+            ? { status: "served", value: undefined }
+            : await verifyStart(read.value);
+        verifyStart = undefined;
+      }
       if (outcome.status === "refused") {
         pending = undefined;
       }
@@ -171,23 +204,88 @@ function followClone(
   }
 }
 
-function checkStartedSession(
-  request: StartingControls,
-  session: Pick<SessionRecord, "state" | "permissionLevel" | "sessionMode">,
-): DaemonReply<void> {
-  if (session.state !== "active") {
+async function reconcileStart(
+  bridge: ActivationContext["bridge"],
+  session: SessionCreateResponse,
+  request: PendingCreate,
+  current: SessionControls,
+  original: PendingCreate | undefined,
+): Promise<DaemonReply<void>> {
+  if (current.state !== "active") {
     return refusedStart("session-inactive", "Session not active");
   }
+  const { sessionId, agentId, lead } = session;
+  const { binding, permissionLevel, sessionMode } = request;
   if (
-    request.permissionLevel !== undefined &&
-    session.permissionLevel !== request.permissionLevel
+    binding.kind !== session.shape ||
+    (binding.kind === "project" && binding.executionMode !== session.executionMode)
   ) {
-    return refusedStart("permission-changed", "Permission level changed");
+    return refusedStart("checkout-changed", "The session started in a different checkout");
   }
-  if (request.sessionMode !== undefined && session.sessionMode !== request.sessionMode) {
-    return refusedStart("mode-changed", "Session mode changed");
+  // Apply only edits made after the unanswered press. A change in another window must
+  // never silently move this message to a different model or a wider permission level.
+  if (session.isReplay && !sameLead(request.lead, lead)) {
+    if (original === undefined || sameLead(original.lead, request.lead)) {
+      return refusedStart("model-changed", "Model settings changed");
+    }
+    const { providerName, modelId, largerWindow, effort, outputSpeed, options } = request.lead;
+    const updated = await callDaemon(bridge, "agent.config.update", {
+      agentId,
+      providerName,
+      modelId,
+      largerWindow: largerWindow ?? null,
+      ...(effort === null ? {} : { effort }),
+      ...(outputSpeed === undefined ? {} : { outputSpeed }),
+      ...(options === undefined ? {} : { options }),
+    });
+    if (updated.status === "refused") {
+      return updated;
+    }
+  }
+  if (permissionLevel !== undefined && current.permissionLevel !== permissionLevel) {
+    if (original === undefined || original.permissionLevel === permissionLevel) {
+      return refusedStart("permission-changed", "Permission level changed");
+    }
+    const updated = await callDaemon(bridge, "session.permissionLevel.update", {
+      sessionId,
+      level: permissionLevel,
+    });
+    if (updated.status === "refused") {
+      return updated;
+    }
+    if (updated.value.level !== permissionLevel) {
+      return refusedStart("permission-changed", "Permission level changed");
+    }
+  }
+  if (sessionMode !== undefined && current.sessionMode !== sessionMode) {
+    if (original === undefined || original.sessionMode === sessionMode) {
+      return refusedStart("mode-changed", "Session mode changed");
+    }
+    const updated = await callDaemon(bridge, "session.mode.update", {
+      sessionId,
+      mode: sessionMode,
+    });
+    if (updated.status === "refused") {
+      return updated;
+    }
+    if (updated.value.mode !== sessionMode) {
+      return refusedStart("mode-changed", "Session mode changed");
+    }
   }
   return { status: "served", value: undefined };
+}
+
+function sameLead(expected: PendingCreate["lead"], actual: PendingCreate["lead"]): boolean {
+  return (
+    expected.providerName === actual.providerName &&
+    expected.modelId === actual.modelId &&
+    expected.largerWindow === actual.largerWindow &&
+    expected.effort === actual.effort &&
+    expected.outputSpeed === actual.outputSpeed &&
+    expected.options?.every((choice) =>
+      actual.options?.some((option) => option.id === choice.id && option.value === choice.value),
+    ) !== false
+  );
 }
 
 function refusedStart(code: string, detail: string): DaemonReply<never> {

@@ -11,13 +11,15 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::test_file::TestDatabase;
 use sidekicks_store::events::log_service::EVENT_LOG_STATEMENT_CAPACITY;
 use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
+use sidekicks_store::events::session::appender::SessionEventAppender;
+use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use tokio::sync::mpsc;
 
 use super::{WorkflowRunControlError, WorkflowRunControls};
 use crate::engine::event_record::EngineRecorder;
-use crate::engine::ports::KeptEngineRecords;
 use crate::engine::ports::noticed_sessions::NoticedSessions;
 use crate::engine::ports::withdrawn_cards::WithdrawnCards;
+use crate::engine::ports::{KeptEngineRecords, RefusingPorts};
 use crate::engine::tick::{EngineTickInput, RunCancelRefusal, RunResumeRefusal};
 use crate::schema::schema_parts;
 use crate::test_rows::{TEST_SESSION_ID, insert_chain_run, insert_workflow_version};
@@ -144,14 +146,21 @@ impl ControlsTest {
         ));
         let rows = database.reader();
         insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Nightly");
-        let run_controls = WorkflowRunControls::new(
-            refusing_tick(cancel, resume),
+        let run_controls = WorkflowRunControls {
+            inbox: refusing_tick(cancel, resume),
             pool,
-            service,
-            Arc::new(NoticedSessions::default()),
-            Arc::new(WithdrawnCards),
-            Arc::new(EngineRecorder::new(Arc::new(KeptEngineRecords::default()))),
-        );
+            appender: SessionEventAppender::new(service, SESSION_EVENT_VERSION.clone()),
+            release: crate::engine::release::RunRelease {
+                binder: Arc::new(NoticedSessions::default()),
+                packages: crate::packages::test_packages(
+                    database.path().with_extension("packages"),
+                ),
+            },
+            cards: Arc::new(WithdrawnCards),
+            recorder: Arc::new(EngineRecorder::new(Arc::new(KeptEngineRecords::default()))),
+            snapshots: Arc::new(RefusingPorts),
+            artifacts: Arc::new(crate::engine::ports::kept_payloads::KeptPayloads::default()),
+        };
         Self {
             run_controls,
             rows,

@@ -67,6 +67,7 @@ pub enum WorkflowRunAttentionEntry {
     /// The runs one spent provider account holds.
     Account {
         /// The account, named as the steps waiting on it name it.
+        #[garde(dive)]
         account: WorkflowSpentAccount,
         /// How many runs it holds.
         affected_run_count: SafeInt<1>,

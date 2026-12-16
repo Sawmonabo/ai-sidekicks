@@ -128,14 +128,14 @@ Results: `Valid: a save would accept this document.` · `2 findings a save would
 ```
 Set or turn off the schedule of a workflow's schedule trigger: a cron expression, every N minutes, hours or days, or off. It saves a new version of the workflow, so name the version you read; a save made since then refuses it.
 
-{"definition_id": "wf-7c1", "expected_version_number": 4, "expression": "0 8 * * 1-5", "time_zone": "America/New_York"}
+{"definition_id": "wf-7c1", "expected_version_number": 4, "expression": "0 0 8 * * 1-5", "time_zone": "America/New_York"}
 ```
 
 Fields (all but `time_zone` required):
 
 - `definition_id`: `The workflow's id, from workflow_list.`
 - `expected_version_number`: `The version number read before this change; refused if a newer version exists.`
-- `expression`: `A cron expression, such as 0 8 * * 1-5; every followed by a number and m, h or d, such as every 2h; or off, which stops the schedule.`
+- `expression`: `A cron expression, such as 0 0 8 * * 1-5; every followed by a number and m, h or d, such as every 2h; or off, which stops the schedule.`
 - `time_zone` (optional): `The IANA time zone a cron expression is read in, such as America/New_York. Required with a cron expression.`
 
 Results: `nightly-deps runs weekdays at 8:00 AM · next Oct 16 at 8:00 AM · saved as version 5.` · `nightly-deps runs every 2 hours · next Oct 15 at 10:00 PM · saved as version 5.` · `nightly-deps's schedule is off · saved as version 5.`

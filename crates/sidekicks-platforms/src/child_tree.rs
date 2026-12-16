@@ -80,14 +80,21 @@ impl<Pipe: AsyncRead + std::os::windows::io::AsRawHandle + Unpin> ChildPipe for 
 /// handle does not end. Runs on the daemon's spawner thread. Fails with the spawn's error, or on
 /// Windows the job's.
 pub fn start_child_tree(command: Command, daemon_pid: u32) -> io::Result<ChildTree> {
-    Ok(ChildTree {
-        process: Some(spawn_child_tree_process(command, daemon_pid)?),
-        pinned: None,
-        is_reaped: false,
-    })
+    Ok(ChildTree::from_process(spawn_child_tree_process(
+        command, daemon_pid,
+    )?))
 }
 
 impl ChildTree {
+    /// Takes ownership of a freshly spawned group or job leader, including a recorded child.
+    pub fn from_process(process: Box<dyn ChildWrapper>) -> Self {
+        Self {
+            process: Some(process),
+            pinned: None,
+            is_reaped: false,
+        }
+    }
+
     /// Writes `input` to the child's standard input, if the command piped it, and closes it; reads
     /// its standard output and error, each up to `bound` bytes; and waits for the child alone. The
     /// reads end at the child's exit with what it wrote, so a process it left holding a stream
@@ -101,6 +108,22 @@ impl ChildTree {
         input: Option<Vec<u8>>,
         bound: usize,
     ) -> Result<ChildTreeOutput, ChildTreeOutputError> {
+        let (stdout, stderr) = self.read_output_until_exit(input, bound).await?;
+        let status = self.wait().await.map_err(ChildTreeOutputError::Io)?;
+        Ok(ChildTreeOutput {
+            status,
+            stdout,
+            stderr,
+        })
+    }
+
+    /// Exchanges the child's input and bounded output and waits for its exit without reaping it.
+    /// The caller can then end survivors while the leader still holds the group's id.
+    pub async fn read_output_until_exit(
+        &mut self,
+        input: Option<Vec<u8>>,
+        bound: usize,
+    ) -> Result<(Vec<u8>, Vec<u8>), ChildTreeOutputError> {
         let process = self.process();
         let stdin = process.stdin().take();
         let mut stdout = process.stdout().take();
@@ -109,14 +132,16 @@ impl ChildTree {
         let mut stderr_bytes = Vec::new();
         let is_output_read_to_end = {
             let output = async {
-                let (written, read) = tokio::join!(write_input(stdin, input), async {
-                    tokio::try_join!(
-                        read_bounded_to_end(stdout.as_mut(), &mut stdout_bytes, bound),
-                        read_bounded_to_end(stderr.as_mut(), &mut stderr_bytes, bound),
-                    )
-                });
-                written.map_err(ChildTreeOutputError::Io)?;
-                read.map(|((), ())| ())
+                // A full output pipe can stop the child from ever reading its input.
+                tokio::try_join!(
+                    async {
+                        write_input(stdin, input)
+                            .await
+                            .map_err(ChildTreeOutputError::Io)
+                    },
+                    read_bounded_to_end(stdout.as_mut(), &mut stdout_bytes, bound),
+                    read_bounded_to_end(stderr.as_mut(), &mut stderr_bytes, bound),
+                )
             };
             let exited = self.wait_for_exit();
             tokio::pin!(output, exited);
@@ -124,6 +149,7 @@ impl ChildTree {
                 biased;
                 read = &mut output => {
                     read?;
+                    exited.await.map_err(ChildTreeOutputError::Io)?;
                     true
                 }
                 exited = &mut exited => {
@@ -138,12 +164,7 @@ impl ChildTree {
             read_left_at_exit(stdout.as_mut(), &mut stdout_bytes, bound).await?;
             read_left_at_exit(stderr.as_mut(), &mut stderr_bytes, bound).await?;
         }
-        let status = self.wait().await.map_err(ChildTreeOutputError::Io)?;
-        Ok(ChildTreeOutput {
-            status,
-            stdout: stdout_bytes,
-            stderr: stderr_bytes,
-        })
+        Ok((stdout_bytes, stderr_bytes))
     }
 
     /// Takes the child's standard output, if the command piped it and it was not taken before, so

@@ -52,10 +52,14 @@ describe("a queued item is canceled once", () => {
       queueRow(QUEUE_ITEM_A, "queued", AT, 0),
       queueRow(QUEUE_ITEM_B, "queued", AT, 1),
     ]);
+    let handBacks = 0;
+    const handBack = async () => {
+      handBacks += 1;
+    };
     let firstCancel: Promise<void> | undefined;
     act(() => {
-      firstCancel = latest().cancelItem(QUEUE_ITEM_A);
-      void latest().cancelItem(QUEUE_ITEM_A);
+      firstCancel = latest().cancelItem(QUEUE_ITEM_A, handBack);
+      void latest().cancelItem(QUEUE_ITEM_A, handBack);
       void latest().cancelItem(QUEUE_ITEM_B);
     });
     expect(canceledItemIds).toStrictEqual([QUEUE_ITEM_A, QUEUE_ITEM_B]);
@@ -63,6 +67,7 @@ describe("a queued item is canceled once", () => {
     await act(async () => {
       await firstCancel;
     });
+    expect(handBacks).toBe(1);
     await act(async () => {
       await latest().cancelItem(QUEUE_ITEM_A);
     });
@@ -75,11 +80,13 @@ describe("a not-delivered item is retried once", () => {
   // new message beside the failed one, which stays not delivered.
   it("replaces the row's message in its own words, keyed by its id, for two presses", async () => {
     const failed = queueRow(QUEUE_ITEM_ID, "notDelivered", "2026-09-02T09:00:00.000Z");
-    const { latest, retryRequests } = await openFeed([failed]);
+    const { latest, retryRequests, canceledItemIds } = await openFeed([failed]);
     act(() => {
       void latest().retryItem(QUEUE_ITEM_ID);
       void latest().retryItem(QUEUE_ITEM_ID);
+      void latest().cancelItem(QUEUE_ITEM_ID);
     });
+    expect(canceledItemIds).toStrictEqual([]);
     expect(retryRequests).toStrictEqual([
       {
         sessionId: SESSION_ID,

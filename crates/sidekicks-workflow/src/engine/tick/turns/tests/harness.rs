@@ -226,7 +226,7 @@ impl Harness {
             limits: &limits,
             runs_under_way: &runs_under_way,
         });
-        let tick_task = tokio::spawn(tick.run());
+        let tick_task = tokio::spawn(tick.run(tokio_util::sync::CancellationToken::new()));
         Self {
             tick_task,
             rows: database.reader(),
@@ -388,6 +388,7 @@ impl Harness {
             | WorkflowRunMode::SubWorkflow => panic!("the harness starts manual and chat runs"),
         };
         let creation = WorkflowRunCreation {
+            parent_step: None,
             workflow_run_id: base.run_id,
             workflow_version_id: base.workflow_version_id,
             session_id: base.session_id,
@@ -405,6 +406,7 @@ impl Harness {
         let draft = SessionEventDraft::of_session(
             base.session_id,
             &SessionEvent::WorkflowRunStarted(WorkflowRunStartedPayload {
+                parent_step: None,
                 session_id: base.session_id,
                 workflow_run_id: base.run_id,
                 definition_id: base.workflow_id,

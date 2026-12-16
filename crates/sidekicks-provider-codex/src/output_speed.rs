@@ -84,21 +84,36 @@ pub(crate) async fn resolve_codex_output_speed_level<CatalogRead>(
 where
     CatalogRead: Future<Output = Result<Vec<ProviderModel>, DriverError>>,
 {
-    let Some(level) = level else {
-        return Ok(None);
-    };
-    if level == DESCRIPTOR.standard_output_speed || level == "flex" {
-        return Ok(Some(level));
+    if !needs_speed_catalog(level.as_deref()) {
+        return Ok(level);
     }
     let catalog = read_catalog().await?;
-    let is_listed = find_codex_model_row(&catalog, model)
+    Ok(choose_speed(&catalog, model, level))
+}
+
+/// Whether the requested tier depends on the model’s advertised choices.
+pub(crate) fn needs_speed_catalog(level: Option<&str>) -> bool {
+    level.is_some_and(|level| level != DESCRIPTOR.standard_output_speed && level != "flex")
+}
+
+/// Resolves a tier from the turn’s catalog, falling back to standard for an unavailable speed.
+pub(crate) fn choose_speed(
+    catalog: &[ProviderModel],
+    model: &str,
+    level: Option<String>,
+) -> Option<String> {
+    if !needs_speed_catalog(level.as_deref()) {
+        return level;
+    }
+    let level = level?;
+    let is_listed = find_codex_model_row(catalog, model)
         .and_then(|row| row.output_speed_levels.as_ref())
         .is_some_and(|levels| levels.iter().any(|listed| listed.as_str() == level));
-    Ok(Some(if is_listed {
+    Some(if is_listed {
         level
     } else {
         DESCRIPTOR.standard_output_speed.to_owned()
-    }))
+    })
 }
 
 /// The tier a `thread/start`, `thread/resume` or `thread/fork` reply declares; `None` when the

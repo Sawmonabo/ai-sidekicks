@@ -14,6 +14,8 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_policy::ask_rule::ProviderAskRule;
+use sidekicks_provider::driver::native_helpers::PackAgent;
+use sidekicks_provider::driver::session_control::SubagentPolicy;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::session::transport::control::{ClaudePermissionsDocument, ClaudeSandboxSettings};
@@ -64,14 +66,23 @@ pub(crate) struct ClaudeLaunchHeld {
     owed: Mutex<ClaudeOwedRelaunch>,
 }
 
-// Whether the relaunch is owed, and whether it is owed before the next turn even while background
-// work runs, since the process may run looser than the session shows; whether the process holds
-// the file tools to the working directories, which a send turns on and only its end turns off;
-// and each change that waits for the relaunch, oldest first.
+// A move that could leave the process too permissive must land before the next turn.
+// A stricter rule can wait for background work to finish.
+#[derive(Debug, Default, PartialEq, Eq)]
+enum RuleRelaunch {
+    #[default]
+    None,
+    AfterBackgroundWork,
+    BeforeNextTurn,
+}
+
 #[derive(Debug, Default)]
 struct ClaudeOwedRelaunch {
-    is_owed: bool,
-    is_owed_before_next_turn: bool,
+    rules: RuleRelaunch,
+    // The latest saved definitions for the next spawn, only while they differ from this one's.
+    next_agents: Option<Vec<PackAgent>>,
+    next_policy: Option<SubagentPolicy>,
+    is_agent_refresh_owed: bool,
     blocks_writes_outside: bool,
     waiting: Vec<ClaudeWaitingChange>,
 }
@@ -146,11 +157,17 @@ impl ClaudeLaunchHeld {
             .is_some();
         let blocks_below_sandboxed =
             owed.blocks_writes_outside && level != Some(PermissionLevel::Sandboxed);
-        owed.is_owed = owed.is_owed_before_next_turn
-            || !missing.is_empty()
-            || keeps_out_below_sandboxed
-            || blocks_below_sandboxed
-            || is_kept_out_in_place;
+        if owed.rules != RuleRelaunch::BeforeNextTurn {
+            owed.rules = if !missing.is_empty()
+                || keeps_out_below_sandboxed
+                || blocks_below_sandboxed
+                || is_kept_out_in_place
+            {
+                RuleRelaunch::AfterBackgroundWork
+            } else {
+                RuleRelaunch::None
+            };
+        }
         for waiting in &mut owed.waiting {
             waiting.denies.retain(|deny| missing.contains(&deny));
             waiting.keeps_out_stdio_servers &= keeps_out_below_sandboxed;
@@ -241,9 +258,44 @@ impl ClaudeLaunchHeld {
     /// which only a relaunch at the session's level settles: owed before the next turn, even while
     /// background work runs, since the process may run looser than the session shows.
     pub(crate) fn record_unsettled_level(&self) {
+        lock(&self.owed).rules = RuleRelaunch::BeforeNextTurn;
+    }
+
+    /// Replaces a pending pack, dropping the need to relaunch if the last edit was undone.
+    pub(crate) fn update_agents(
+        &self,
+        active: &[PackAgent],
+        agents: Vec<PackAgent>,
+        active_policy: Option<&SubagentPolicy>,
+        next_policy: Option<SubagentPolicy>,
+    ) -> bool {
         let mut owed = lock(&self.owed);
-        owed.is_owed = true;
-        owed.is_owed_before_next_turn = true;
+        if owed.next_agents.as_deref().unwrap_or(active) == agents
+            && owed.next_policy.as_ref().or(active_policy) == next_policy.as_ref()
+        {
+            return false;
+        }
+        owed.next_agents = (active != agents).then_some(agents);
+        owed.next_policy = next_policy.filter(|policy| Some(policy) != active_policy);
+        owed.is_agent_refresh_owed = owed.next_agents.is_some() || owed.next_policy.is_some();
+        true
+    }
+
+    /// Keeps the active limits and picks up changed native definitions at the next relaunch.
+    pub(crate) fn next_subagent_policy(
+        &self,
+        active: Option<&SubagentPolicy>,
+    ) -> Option<SubagentPolicy> {
+        lock(&self.owed).next_policy.as_ref().or(active).cloned()
+    }
+
+    /// The latest agent list for any relaunch, including a change of account or build.
+    pub(crate) fn next_agent_pack(&self, active: &[PackAgent]) -> Vec<PackAgent> {
+        lock(&self.owed)
+            .next_agents
+            .as_deref()
+            .unwrap_or(active)
+            .to_vec()
     }
 
     /// Takes the owed relaunch where it is due: never while `is_turn_held` answers `true`, and
@@ -255,12 +307,12 @@ impl ClaudeLaunchHeld {
         has_background_work: impl FnOnce() -> bool,
     ) -> bool {
         let mut owed = lock(&self.owed);
-        let is_due = owed.is_owed
+        let is_due = (owed.rules != RuleRelaunch::None || owed.is_agent_refresh_owed)
             && !is_turn_held()
-            && (owed.is_owed_before_next_turn || !has_background_work());
+            && (owed.rules == RuleRelaunch::BeforeNextTurn || !has_background_work());
         if is_due {
-            owed.is_owed = false;
-            owed.is_owed_before_next_turn = false;
+            owed.rules = RuleRelaunch::None;
+            owed.is_agent_refresh_owed = false;
         }
         is_due
     }

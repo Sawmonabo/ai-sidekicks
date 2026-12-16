@@ -62,6 +62,7 @@ use tempfile::TempDir;
 use tokio::sync::mpsc;
 
 use super::{SessionCreateError, SessionCreation, SessionCreationDeps};
+use crate::agents::projection::agents_projection_statements;
 use crate::directory::row::{DirectoryEvent, directory_statements_for};
 use crate::questions::schema::schema_parts;
 
@@ -125,7 +126,8 @@ pub(super) struct Fixture {
 impl Fixture {
     /// The fixture as the type's doc says.
     pub(super) async fn new() -> Self {
-        let database = TestDatabase::new(schema_parts());
+        let database =
+            TestDatabase::new(schema_parts().with_parts(crate::agents::schema::schema_parts()));
         let writer = Arc::new(
             DatabaseWriter::open(database.opener(), DatabaseWriterOptions::default())
                 .await
@@ -139,7 +141,9 @@ impl Fixture {
             )),
             followers: Arc::new(SessionEventFollowers::default()),
             projection_statements: Some(Box::new(|envelope: &UnsequencedEventEnvelope| {
-                Ok(directory_statements_for(&DirectoryEvent::from(envelope))?)
+                let mut statements = directory_statements_for(&DirectoryEvent::from(envelope))?;
+                statements.extend(agents_projection_statements(envelope)?);
+                Ok(statements)
             })),
             refuse_session_write: None,
             read_damaged_from_sequence: None,
@@ -225,6 +229,7 @@ impl Fixture {
                 .map_err(Into::into)
         });
         let creation = Arc::new(SessionCreation::new(SessionCreationDeps {
+            writer: Arc::clone(&writer),
             reads,
             appender: Arc::new(SessionEventAppender::new(
                 Arc::clone(&event_log),

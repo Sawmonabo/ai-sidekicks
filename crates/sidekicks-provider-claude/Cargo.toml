@@ -14,6 +14,7 @@ doctest = false
 base16ct.workspace = true
 base64.workspace = true
 blake3.workspace = true
+bytes.workspace = true
 diffy.workspace = true
 # Reads the Agent SDK tarball's gzip.
 flate2.workspace = true
@@ -31,6 +32,8 @@ regex.workspace = true
 # is read from.
 reqwest.workspace = true
 rusqlite.workspace = true
+rustls.workspace = true
+rustls-platform-verifier.workspace = true
 secrecy.workspace = true
 semver.workspace = true
 serde.workspace = true
@@ -51,8 +54,10 @@ sonic-rs.workspace = true
 strum.workspace = true
 # Reads the Agent SDK tarball's one entry, its `sdk.mjs`.
 tar.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 unicode-normalization.workspace = true
@@ -79,7 +84,6 @@ sidekicks-store = { workspace = true, features = ["test-support"] }
 # The scratch repository a staged review's test opens its worktree from, and the test git runner
 # the scripted sessions use.
 sidekicks-workspace = { workspace = true, features = ["test-support"] }
-tempfile.workspace = true
 # The paused clock the driver's tests drive.
 tokio = { workspace = true, features = ["test-util"] }
 

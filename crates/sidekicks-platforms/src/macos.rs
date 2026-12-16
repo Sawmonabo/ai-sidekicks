@@ -18,7 +18,7 @@ use std::io;
 use std::path::PathBuf;
 use std::process::Stdio;
 
-use sidekicks_contracts::workflow::run::failures::WorkflowStepValueMeasure;
+use sidekicks_contracts::machine::settings::EnvironmentValueMeasure;
 use tokio::process::Command;
 
 use crate::environment_value_limits::EnvironmentValueLimits;
@@ -151,6 +151,6 @@ pub fn read_environment_value_limits() -> io::Result<EnvironmentValueLimits> {
     Ok(EnvironmentValueLimits {
         per_value: space,
         total: Some(space),
-        measure: WorkflowStepValueMeasure::Bytes,
+        measure: EnvironmentValueMeasure::Bytes,
     })
 }

@@ -6,6 +6,7 @@ use std::sync::LazyLock;
 use rusqlite::{Connection, Row, named_params};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::BoundedVec;
@@ -20,6 +21,7 @@ use sidekicks_contracts::workflow::definition::versions::{
 };
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, safe_int_column, text_column,
 };
@@ -30,10 +32,11 @@ use crate::definitions::stored_document::{
 };
 use crate::definitions::versions::difference::{count_workflow_changes, diff_workflow_bodies};
 use crate::not_found::{WorkflowNotFound, WorkflowVersionAddress};
+use crate::packages::locks::CodeLocks;
 
 /// The statements a `WorkflowVersions` prepares on a read connection: a version by number, a
-/// version by id, and a version's whole workflow.
-pub const WORKFLOW_VERSIONS_STATEMENT_CAPACITY: usize = 3;
+/// version by id, a version's whole workflow and its package locks.
+pub const WORKFLOW_VERSIONS_STATEMENT_CAPACITY: usize = 7;
 
 // The columns of one version, in the order `version_from_row` reads them.
 const VERSION_COLUMNS: &str = "id, definition_id, version_number, content_hash, schema_version,
@@ -60,6 +63,18 @@ static SELECT_WORKFLOW_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+// Read the lock only when installing, carrying a lock or checking a start. A list of versions
+// must not load the dependency graphs of every version into memory.
+const LOCKS_BY_ID: &str = "SELECT code_locks_json FROM workflow_versions WHERE id = ?1";
+const COPY_SOURCE: &str = "SELECT version.code_locks_json, definition.provider
+    FROM workflow_versions version
+    JOIN workflow_definitions definition ON definition.id = version.definition_id
+    WHERE version.id = ?1";
+const INSTALLATION: &str = "SELECT code_locks_json, definition_id, version_number
+    FROM workflow_versions WHERE id = ?1";
+const LOCKS_BY_NUMBER: &str = "SELECT code_locks_json FROM workflow_versions
+    WHERE definition_id = ?1 AND version_number = ?2";
+
 /// Why a version read failed.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum WorkflowVersionsError {
@@ -75,6 +90,9 @@ pub(crate) enum WorkflowVersionsError {
         /// The version compared to.
         to_workflow_version_id: WorkflowVersionId,
     },
+    /// The library's read connection could not be acquired.
+    #[error(transparent)]
+    Pool(#[from] DatabaseReadError),
     /// A stored document did not read as its contract type.
     #[error("the stored workflow version does not read")]
     StoredDocument(#[from] StoredDocumentError),
@@ -100,28 +118,67 @@ pub(crate) struct VersionRow {
 
 /// Reads a workflow's saved versions on one of the daemon's read connections, a deleted workflow's
 /// included, since runs pin them.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the workflow.version.read, workflow.version.list and workflow.version.diff.read \
-                  handlers and the run engine's start"
-    )
-)]
 pub(crate) struct WorkflowVersions<'connection> {
     /// A read-only connection.
     reader: &'connection Connection,
 }
 
-#[expect(
-    dead_code,
-    reason = "the workflow.version.read, workflow.version.list and workflow.version.diff.read \
-              handlers"
-)]
 impl<'connection> WorkflowVersions<'connection> {
     /// Versions reading through `reader`, one of the daemon's read-only connections.
     pub(crate) fn new(reader: &'connection Connection) -> Self {
         Self { reader }
+    }
+
+    /// The locks of one version, only when a caller needs the dependency graph. Fails on a
+    /// missing row or unreadable lock.
+    pub(crate) fn locks(&self, version: WorkflowVersionId) -> rusqlite::Result<CodeLocks> {
+        self.reader
+            .prepare_cached(LOCKS_BY_ID)?
+            .query_row([version.text().as_str()], locks_from_row)
+    }
+
+    /// The source version's locks and its workflow's provider, read together for Duplicate.
+    pub(crate) fn copy_source(
+        &self,
+        version: WorkflowVersionId,
+    ) -> rusqlite::Result<(CodeLocks, Option<ProviderId>)> {
+        self.reader
+            .prepare_cached(COPY_SOURCE)?
+            .query_row([version.text().as_str()], |row| {
+                Ok((
+                    locks_from_row(row)?,
+                    optional_text_column(row, 1, closed_word)?,
+                ))
+            })
+    }
+
+    /// The version's folder address and locks, without loading a second copy of the workflow
+    /// document. Fails on an unknown version or unreadable stored data.
+    pub(crate) fn installation(
+        &self,
+        version: WorkflowVersionId,
+    ) -> rusqlite::Result<(WorkflowDefinitionId, SafeInt<1>, CodeLocks)> {
+        self.reader
+            .prepare_cached(INSTALLATION)?
+            .query_row([version.text().as_str()], |row| {
+                Ok((
+                    text_column(row, 1, |text| WorkflowDefinitionId::new(&text))?,
+                    safe_int_column(row, 2)?,
+                    locks_from_row(row)?,
+                ))
+            })
+    }
+
+    /// The source locks of a save or Restore. Fails on a missing row or unreadable lock.
+    pub(crate) fn locks_by_number(
+        &self,
+        definition: WorkflowDefinitionId,
+        number: SafeInt<1>,
+    ) -> rusqlite::Result<CodeLocks> {
+        self.reader.prepare_cached(LOCKS_BY_NUMBER)?.query_row(
+            rusqlite::params![definition.text().as_str(), i64::from(number)],
+            locks_from_row,
+        )
     }
 
     /// One version's document, with the layout it was saved with. Fails with
@@ -152,6 +209,9 @@ impl<'connection> WorkflowVersions<'connection> {
             tags_json: None,
         })?;
         Ok(WorkflowVersionReadResponse {
+            package_warnings: self
+                .locks(version.workflow_version_id)?
+                .warnings(&document.nodes),
             definition_id,
             version_number: version.version_number,
             workflow_version_id: version.workflow_version_id,
@@ -265,10 +325,18 @@ impl From<WorkflowVersionsError> for HandlerError {
                         to_workflow_version_id,
                     }),
             ),
-            fault @ (WorkflowVersionsError::StoredDocument(_)
+            fault @ (WorkflowVersionsError::Pool(_)
+            | WorkflowVersionsError::StoredDocument(_)
             | WorkflowVersionsError::Database(_)) => Self::Internal(Box::new(fault)),
         }
     }
+}
+
+fn locks_from_row(row: &Row<'_>) -> rusqlite::Result<CodeLocks> {
+    text_column(row, 0, |text| {
+        serde_json::from_str(&text)
+            .map_err(sidekicks_store::database::stored_column::StoredJsonFault::from)
+    })
 }
 
 fn version_from_row(row: &Row<'_>) -> rusqlite::Result<VersionRow> {

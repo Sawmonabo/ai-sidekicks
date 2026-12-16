@@ -6,6 +6,7 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::document::WorkflowVersionId;
@@ -18,6 +19,7 @@ use tokio::sync::oneshot;
 
 use super::reports::{lift_account_wait, run_again};
 use super::{EngineTick, RunTurn};
+use crate::engine::event_record::EngineDecision;
 use crate::engine::tick::RunScope;
 use crate::engine::tick::live_runs::{LiveRun, LiveStep, ParkCanceledStep};
 
@@ -32,10 +34,6 @@ pub(crate) type RunResumeReply =
     oneshot::Sender<Result<Option<WorkflowVersionId>, RunResumeRefusal>>;
 
 /// A person's Resume of a run, as it reaches the tick.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the run controls, which send it")
-)]
 pub(crate) struct RunResumeIntake {
     /// The run.
     pub(crate) run_id: WorkflowRunId,
@@ -110,11 +108,20 @@ impl EngineTick {
                     .steps
                     .values()
                     .all(|live_step| live_step.status == WorkflowStepStatus::Waiting);
-            let refusal = if is_awaiting_answer {
-                RunResumeRefusal::AwaitsAnswer
+            let (refusal, code) = if is_awaiting_answer {
+                (
+                    RunResumeRefusal::AwaitsAnswer,
+                    RefusalCode::WorkflowRunResumeAwaitsAnswer,
+                )
             } else {
-                RunResumeRefusal::NotParked
+                (
+                    RunResumeRefusal::NotParked,
+                    RefusalCode::WorkflowRunResumeNotParked,
+                )
             };
+            live.record
+                .decision(None, EngineDecision::Refused(code))
+                .await;
             let _unheard = reply.send(Err(refusal));
             return;
         }
@@ -141,6 +148,7 @@ impl EngineTick {
                 SafeInt::new(live.epoch.0.get() + 1)
                     .expect("a run's executions are far below the largest safe integer"),
             );
+            live.needs_start_point = live.scope.is_bound;
             live.approval_pauses = 0;
             let kept: Vec<WorkflowStepKey> = repin
                 .iter()

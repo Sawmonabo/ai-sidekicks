@@ -12,16 +12,17 @@ use crate::wire::integer::SafeInt;
 use crate::wire::record::Record;
 use crate::wire::text::NonEmptyText;
 use crate::workflow::definition::document::{
-    WorkflowContentHash, WorkflowNodeId, WorkflowVersionId,
+    WorkflowContentHash, WorkflowName, WorkflowNodeId, WorkflowVersionId,
 };
-use crate::workflow::definition::item::{WorkflowPinnedItem, WorkflowStepError};
+use crate::workflow::definition::item::{WorkflowBinaryRef, WorkflowPinnedItem, WorkflowStepError};
 use crate::workflow::run::control::{
     WorkflowCancelReason, WorkflowNodeExecuteScope, names_whole_repin,
 };
 use crate::workflow::run::id::WorkflowRunId;
 use crate::workflow::run::snapshot::WorkflowRunEpoch;
+use crate::workflow::run::status::WorkflowRunStatus;
 use crate::workflow::run::step::events::{WorkflowReadiedStep, WorkflowReusedStep};
-use crate::workflow::run::step::record::{WorkflowPayloadRef, workflow_step_key};
+use crate::workflow::run::step::record::{WorkflowPayloadRef, WorkflowStepKey, workflow_step_key};
 use crate::workflow::run::trigger::{
     WorkflowRunChainPlace, WorkflowRunMode, WorkflowRunTrigger, WorkflowStartedBy,
 };
@@ -124,6 +125,15 @@ workflow_run_event! {
         pub mode: WorkflowRunMode,
         /// Who or what started it.
         pub started_by: WorkflowStartedBy,
+        /// The exact execution that asked for this child run.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WorkflowStepKey")]
+        #[garde(dive)]
+        pub parent_step: Option<WorkflowStepKey>,
         /// The trigger node that started it.
         pub trigger: WorkflowRunTrigger,
         /// Its place in its chain.
@@ -527,7 +537,17 @@ pub struct WorkflowResultsPostedPayload {
     pub session_id: SessionId,
     /// The run.
     pub workflow_run_id: WorkflowRunId,
-    /// The run's summary line as the post found it; absent where the run wrote none.
+    /// Name from the version the run used, kept even if the run is deleted.
+    pub name: WorkflowName,
+    /// The outcome at the end of the run.
+    pub status: WorkflowRunStatus,
+    /// Elapsed time from start to finish in milliseconds.
+    pub duration_ms: SafeInt<0>,
+    /// Whether this completes a run in the conversation that asked for it.
+    pub automatic: bool,
+    /// Files saved by the run for the person, in creation order.
+    pub files: Vec<WorkflowBinaryRef>,
+    /// The run's summary, falling back to the cause of a failure.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

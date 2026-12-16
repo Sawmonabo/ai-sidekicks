@@ -223,7 +223,7 @@ impl PlanHandOff {
         within_bound(
             deadline,
             step_under_way,
-            self.send_seed(hand_off, &planning),
+            Box::pin(self.send_seed(hand_off, &planning)),
         )
         .await
     }

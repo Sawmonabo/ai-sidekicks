@@ -400,17 +400,16 @@ export function formatDateTime(iso: string, locale: string): string {
 }
 
 /**
- * The time an instant stands for, as a hover label reads it: {@link formatDateTime} on the
- * machine's own clock with its zone, `Oct 7, 2026, 7:28 PM EDT`. A relative time and every other
+ * An instant in its chosen zone, defaulting to the machine's own clock, `Oct 7, 2026, 7:28 PM EDT`. A relative time and every other
  * timestamp carry it in their hover label; the exact stamp the daemon sent is read in the
  * inspector.
  */
-export function formatZonedDateTime(iso: string, locale: string): string {
+export function formatZonedDateTime(iso: string, locale: string, timeZone?: string): string {
   const instant = parseInstant(iso);
   if (instant.kind === "malformed") {
     return UNREADABLE_FIGURE;
   }
-  return dateTimeFormatFor("zonedDateTime", locale).format(instant.epochMilliseconds);
+  return dateTimeFormatFor("zonedDateTime", locale, timeZone).format(instant.epochMilliseconds);
 }
 
 /** A calendar day with no time, with the same day fields as {@link formatDateTime}. */
@@ -467,7 +466,7 @@ export function formatUsdMicros(usdMicros: number): string {
 }
 
 /** How many micro-dollars make a dollar. */
-const MICROS_PER_DOLLAR = 1_000_000;
+export const MICROS_PER_DOLLAR = 1_000_000;
 
 /** The units a relative time is written in, each used while the gap is under its threshold. */
 const RELATIVE_TIME_STEPS = [

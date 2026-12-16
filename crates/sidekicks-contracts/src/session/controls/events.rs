@@ -477,6 +477,13 @@ pub enum SessionNotice {
         #[schemars(with = "FreeFormText<ERROR_MESSAGE_MAX_LEN>")]
         error: Option<FreeFormText<ERROR_MESSAGE_MAX_LEN>>,
     },
+    /// A project moved without its undo history. New captures start at its destination.
+    CapturesLeftBehind {
+        /// The affected session.
+        session_id: SessionId,
+        /// The old project folder whose captures remain in place.
+        path: FilesystemPath,
+    },
     /// A run's setup rebuilt the session's own worktree folder, deleted outside the app, from its
     /// branch at the same place before the run started; drawn as one quiet row at the message that
     /// started the run.
@@ -548,6 +555,7 @@ impl SessionNotice {
             | Self::DistributionRemoved { .. }
             | Self::WslNotAnswering { .. }
             | Self::DistributionRestartFailed { .. }
+            | Self::CapturesLeftBehind { .. }
             | Self::WorktreeRebuilt { .. }
             | Self::ChromiumFetching { .. } => Ok(()),
         }

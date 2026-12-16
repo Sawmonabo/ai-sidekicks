@@ -12,6 +12,7 @@ use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_platforms::{ChildExit, Spawner, read_child_exit, wrap_child_command};
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
+use tokio::io::AsyncWriteExt;
 
 use super::arguments::CLAUDE_SETTINGS_FLAG;
 use super::command::compose_claude_command;
@@ -25,6 +26,17 @@ pub(crate) const CLAUDE_MCP_WRITE_TIMEOUT: Duration = Duration::from_secs(30);
 /// What a one-shot command's caller hands each chunk of the command's output to, as it arrives,
 /// free to borrow the caller's own values for `'output`.
 pub(crate) type ClaudeOneShotOutputTaker<'output> = dyn FnMut(&[u8]) + Send + 'output;
+
+/// Standard input and error capture for a command. A command receiving sensitive
+/// answers can never have its diagnostics retained.
+pub(crate) enum ClaudeCommandInput<'a> {
+    /// Close stdin and discard errors.
+    Closed,
+    /// Close stdin and keep the tail of stderr.
+    KeepErrors,
+    /// Write a single JSON object to stdin without retaining errors.
+    Secrets(&'a [u8]),
+}
 
 /// How a one-shot command ended.
 pub(crate) struct ClaudeOneShotExit {
@@ -82,7 +94,7 @@ pub(crate) async fn compose_claude_subcommand_settings(
 /// runs on `account_home`, in `working_folder`, in the build's environment alone, started on
 /// `spawner`'s thread as every child of the daemon starts, and reads its exit. Its output is read
 /// to its end, each chunk of its bytes handed to `take_output` as it arrives, where the caller
-/// gives one, and its error output is kept to its tail where `is_error_output_kept`; neither is
+/// gives one, and its error output is kept to its tail for `KeepErrors`; neither is
 /// read otherwise. A caller bounds the run by
 /// dropping it, which kills the command. Fails as the settings copy cannot be read, the command
 /// cannot start or the wait for its exit fails.
@@ -93,7 +105,7 @@ pub(crate) async fn run_claude_one_shot(
     account_home: Option<&Path>,
     working_folder: &Path,
     take_output: Option<&mut ClaudeOneShotOutputTaker<'_>>,
-    is_error_output_kept: bool,
+    input: ClaudeCommandInput<'_>,
 ) -> Result<ClaudeOneShotExit, ClaudeOneShotError> {
     let settings = compose_claude_subcommand_settings(&executable.environment, account_home)
         .await
@@ -105,13 +117,17 @@ pub(crate) async fn run_claude_one_shot(
         working_folder,
     );
     command
-        .stdin(Stdio::null())
+        .stdin(if matches!(input, ClaudeCommandInput::Secrets(_)) {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(if take_output.is_some() {
             Stdio::piped()
         } else {
             Stdio::null()
         })
-        .stderr(if is_error_output_kept {
+        .stderr(if matches!(input, ClaudeCommandInput::KeepErrors) {
             Stdio::piped()
         } else {
             Stdio::null()
@@ -122,6 +138,13 @@ pub(crate) async fn run_claude_one_shot(
         .await
         .and_then(|spawned| spawned)
         .map_err(ClaudeOneShotError::Start)?;
+    let stdin = child.stdin().take();
+    let send_input = async move {
+        if let (Some(mut stdin), ClaudeCommandInput::Secrets(bytes)) = (stdin, input) {
+            stdin.write_all(bytes).await?;
+        }
+        Ok::<(), io::Error>(())
+    };
     let output = child.stdout().take();
     let error_output = child.stderr().take();
     // Both outputs are read beside the wait, so a command that fills its pipe still exits.
@@ -141,7 +164,9 @@ pub(crate) async fn run_claude_one_shot(
         .await;
         Some(tail.into_text())
     };
-    let (status, (), error_output) = tokio::join!(child.wait(), read_output, read_error_output);
+    let (status, sent, (), error_output) =
+        tokio::join!(child.wait(), send_input, read_output, read_error_output);
+    sent.map_err(ClaudeOneShotError::Wait)?;
     let status = status.map_err(ClaudeOneShotError::Wait)?;
     Ok(ClaudeOneShotExit {
         exit: read_child_exit(&status, None),
@@ -179,7 +204,7 @@ pub(crate) async fn run_claude_one_shot_reply(
         account_home,
         working_folder,
         Some(&mut take_reply),
-        true,
+        ClaudeCommandInput::KeepErrors,
     )
     .await?;
     Ok((ended, reply))

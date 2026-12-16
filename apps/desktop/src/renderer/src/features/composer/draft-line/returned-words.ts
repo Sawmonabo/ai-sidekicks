@@ -20,21 +20,16 @@ export function wordsAheadOf(words: string, typedSince: string): string {
       : `${words}\n${typedSince}`;
 }
 
-/**
- * Leaves the edit the draft holds, if any: the draft gets back what it held before the edit and
- * the row its words. Answers whether an edit was open, so Escape is taken only when it was.
- */
-export function leaveWaitingMessageEdit(
-  sessionStore: SessionStore,
-  draftStore: DraftStore,
-  draftKey: string,
-): boolean {
+/** Escape leaves a waiting edit, but a changed historical message requires explicit discard. */
+export function leaveMessageEdit(sessionStore: SessionStore): boolean {
   const edit = sessionStore.composerRequests.editSnapshot();
   if (edit === undefined) {
     return false;
   }
-  draftStore.write(draftKey, edit.draftBefore);
-  edit.restoreFiles();
-  sessionStore.composerRequests.publishEdit(undefined);
+  if (edit.resend !== undefined && (edit.discardRequested === true || edit.hasChanges())) {
+    sessionStore.composerRequests.publishEdit({ ...edit, discardRequested: true });
+    return true;
+  }
+  sessionStore.composerRequests.publishEdit(undefined, true);
   return true;
 }

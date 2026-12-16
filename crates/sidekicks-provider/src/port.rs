@@ -1,6 +1,7 @@
 //! The ports between the drivers and the rest of the daemon: those other parts register for the
 //! drivers to call once they are built, and those a driver answers for the rest of the daemon.
 
+pub mod agent_hook;
 pub mod agent_tree_lookup;
 pub mod bun_program;
 pub mod command_capture;

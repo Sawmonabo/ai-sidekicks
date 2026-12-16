@@ -18,7 +18,7 @@ use sidekicks_contracts::workflow::run::step::events::{
     WorkflowPhaseCancellationReason, WorkflowReusedStep,
 };
 use sidekicks_contracts::workflow::run::step::record::{
-    WorkflowCost, WorkflowPayloadRef, WorkflowStepKey, WorkflowStepSource,
+    WorkflowCost, WorkflowPayloadRef, WorkflowStepKey, WorkflowStepProcessExit, WorkflowStepSource,
 };
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
@@ -120,7 +120,8 @@ static FAIL_STEP_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE workflow_steps
   SET status = '{failed}', finished_at = @finished_at, error_json = @error_json,
-      decline_reason = @decline_reason, output_ref = COALESCE(@output_ref, output_ref),
+      process_exit_json = @process_exit_json,
+      declined_at = @declined_at, decline_reason = @decline_reason, output_ref = COALESCE(@output_ref, output_ref),
       output_item_counts_json = COALESCE(@output_item_counts_json, output_item_counts_json),
       log_ref = @log_ref, total_memory_wait_ms = total_memory_wait_ms + @memory_wait_ms,
       {CLEAR_WAIT_COLUMNS_SQL}
@@ -150,12 +151,11 @@ static WAIT_ON_ACCOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-static WAIT_ON_CHAIN_SQL: LazyLock<String> = LazyLock::new(|| {
+static WAIT_ON_CHAIN_OR_TIMER_SQL: LazyLock<String> = LazyLock::new(|| {
     let waiting = <&'static str>::from(WorkflowStepStatus::Waiting);
-    let chain = <&'static str>::from(WorkflowWaitCause::Chain);
     format!(
         "UPDATE workflow_steps
-  SET status = '{waiting}', wait_cause = '{chain}', wait_started_at = @wait_started_at
+  SET status = '{waiting}', wait_cause = @wait_cause, wait_started_at = @wait_started_at, resume_at = @resume_at
   WHERE {STEP_KEY_SQL}"
     )
 });
@@ -168,6 +168,10 @@ pub(crate) struct FailedStepRow<'row> {
     pub(crate) error: &'row WorkflowStepError,
     /// The words typed with the Decline that failed it.
     pub(crate) decline_reason: Option<&'row NonEmptyText>,
+    /// The instant a person declined this action, even if they gave no reason.
+    pub(crate) declined_at: Option<&'row WireInstant>,
+    /// The failed process's exit and scrubbed output tail.
+    pub(crate) process_exit: Option<&'row WorkflowStepProcessExit>,
     /// The input it passed on as its output, beside how many items each of its output lists
     /// holds; `None` keeps the stored output.
     pub(crate) output: Option<(&'row WorkflowPayloadRef, &'row [usize])>,
@@ -367,6 +371,15 @@ pub(crate) fn fail_step(step: &WorkflowStepKey, row: &FailedStepRow<'_>) -> Writ
             text_binding("@finished_at", row.finished_at.as_str()),
             text_binding("@error_json", &error_json),
             nullable_text_binding(
+                "@process_exit_json",
+                row.process_exit
+                    .map(|exit| {
+                        serde_json::to_string(exit).expect("an exit holds only text and integers")
+                    })
+                    .as_deref(),
+            ),
+            nullable_text_binding("@declined_at", row.declined_at.map(WireInstant::as_str)),
+            nullable_text_binding(
                 "@decline_reason",
                 row.decline_reason.map(NonEmptyText::as_str),
             ),
@@ -432,16 +445,25 @@ pub(crate) fn wait_step_on_account(
     )
 }
 
-/// Moves `step` to `waiting` on its chain's question since `started_at`; the question belongs to
-/// the chain's first run, so the step holds no wait id.
-pub(crate) fn wait_step_on_chain(
+/// A step waiting on its chain's question or on a timer has no question of its own.
+pub(crate) fn wait_step_on_chain_or_timer(
     step: &WorkflowStepKey,
     started_at: &WireInstant,
+    timer: Option<&WireInstant>,
 ) -> WriteStatement {
+    let cause = if timer.is_some() {
+        WorkflowWaitCause::Timer
+    } else {
+        WorkflowWaitCause::Chain
+    };
     keyed_statement(
-        &WAIT_ON_CHAIN_SQL,
+        &WAIT_ON_CHAIN_OR_TIMER_SQL,
         step,
-        vec![text_binding("@wait_started_at", started_at.as_str())],
+        vec![
+            text_binding("@wait_started_at", started_at.as_str()),
+            text_binding("@wait_cause", <&'static str>::from(cause)),
+            nullable_text_binding("@resume_at", timer.map(WireInstant::as_str)),
+        ],
     )
 }
 

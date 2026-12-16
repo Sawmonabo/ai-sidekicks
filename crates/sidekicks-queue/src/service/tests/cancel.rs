@@ -1,21 +1,26 @@
 //! A person's removal of an item, answered by what it reads: a waiting one is canceled, a queued
-//! run left with none ending `stopped`; a lead item read not delivered is canceled, a helper's
-//! message refused; and a late admission landing first answers it taken.
+//! run left with none ending `stopped`; a failed delivery can be removed for editing.
+//! An admission landing first answers it taken.
 
 use rstest::rstest;
+use rusqlite::params;
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::tree::ChildHandle;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::run::children::AgentChildRunSteerRequest;
 use sidekicks_contracts::run::queue::{
-    AgentQueueItemCancelRequest, QueueItemDeliveryFailureCause, QueueItemId,
+    AgentQueueItemCancelRequest, AgentQueueItemCreateResponse, MessageContent,
+    QueueItemDeliveryFailureCause, QueueItemId,
 };
+use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::MockProviderDriver;
+use sidekicks_session::agent_tree::agent_queue_handle;
+use sidekicks_session::interventions::interrupt_queue::InterruptQueue;
 use sidekicks_session::queue_store::RecordedQueueItemState;
 
-use super::{Fixture, fixture};
-use crate::delivery::run_end::{failed_delivery, failed_delivery_reason};
-use crate::error::QueueError;
+use super::{Fixture, client_key, fixture};
+use crate::delivery::run_end::failed_delivery;
 use crate::service::withdrawal::CancelOutcome;
 use crate::test_items::Form;
 
@@ -32,36 +37,14 @@ enum Removed {
     AdmittedFirst,
 }
 
-/// How the removal answered.
-#[derive(Debug, PartialEq, Eq)]
-enum Answer {
-    Canceled,
-    /// Refused with this change-refused reason.
-    Refused(&'static str),
-}
-
-// Cancel a not-delivered lead message or plan build, refuse a helper message, and keep any
-// admission that lands first. Removing the last queued item stops its run in the same write.
 #[rstest]
-#[case::a_lead_message_not_delivered(
-    Removed::LeadNotDelivered(Form::Words("Look again")),
-    Answer::Canceled
-)]
-#[case::a_lead_plan_message_not_delivered(
-    Removed::LeadNotDelivered(Form::PlanMessage),
-    Answer::Canceled
-)]
-#[case::a_helpers_message_not_delivered(
-    Removed::HelperNotDelivered,
-    Answer::Refused("notDelivered")
-)]
-#[case::the_last_message_of_a_queued_run(Removed::LastOfQueuedRun, Answer::Canceled)]
-#[case::a_late_admission_first(Removed::AdmittedFirst, Answer::Refused("alreadyTaken"))]
+#[case::a_lead_message_not_delivered(Removed::LeadNotDelivered(Form::Words("Look again")))]
+#[case::a_lead_plan_message_not_delivered(Removed::LeadNotDelivered(Form::PlanMessage))]
+#[case::a_helpers_message_not_delivered(Removed::HelperNotDelivered)]
+#[case::the_last_message_of_a_queued_run(Removed::LastOfQueuedRun)]
+#[case::a_late_admission_first(Removed::AdmittedFirst)]
 #[tokio::test]
-async fn a_removal_answers_by_what_the_item_reads(
-    #[case] removed: Removed,
-    #[case] expected: Answer,
-) {
+async fn a_removal_answers_by_what_the_item_reads(#[case] removed: Removed) {
     let fixture = fixture(MockProviderDriver::new()).await;
     let run_state = match removed {
         Removed::LastOfQueuedRun => "queued",
@@ -84,7 +67,7 @@ async fn a_removal_answers_by_what_the_item_reads(
         fixture.fail_delivery(item_id).await;
     }
 
-    let answered = match removed {
+    match removed {
         // The cancel's own write, from the not-delivered read it was given, after the admission.
         Removed::AdmittedFirst => {
             let not_delivered = fixture.stored_item(item_id);
@@ -99,58 +82,48 @@ async fn a_removal_answers_by_what_the_item_reads(
                 .cancel_undelivered(&not_delivered)
                 .await
                 .expect("a refused cancel re-reads as taken");
-            match taken {
-                CancelOutcome::Canceled => Answer::Canceled,
-                CancelOutcome::Taken => Answer::Refused("alreadyTaken"),
-            }
+            assert!(matches!(taken, CancelOutcome::Taken));
+            assert_eq!(
+                fixture.stored_state(item_id),
+                RecordedQueueItemState::Admitted
+            );
+            assert_eq!(
+                fixture.count_events(Some("agent.queueItem.canceled"), None),
+                0
+            );
         }
         Removed::LeadNotDelivered(_) | Removed::HelperNotDelivered | Removed::LastOfQueuedRun => {
-            let cancel = fixture
+            if child_handle.is_some() {
+                fixture
+                    .queue
+                    .cancel(AgentQueueItemCancelRequest {
+                        queue_item_id: item_id,
+                        child_handle: None,
+                    })
+                    .await
+                    .expect_err("the lead cannot remove the helper's words");
+            }
+            fixture
                 .queue
                 .cancel(AgentQueueItemCancelRequest {
                     queue_item_id: item_id,
                     child_handle,
                 })
-                .await;
-            answer_of(cancel.map(|_response| ()))
-        }
-    };
-
-    assert_eq!(answered, expected);
-    let canceled_events = fixture.count_events(Some("agent.queueItem.canceled"), None);
-    match removed {
-        Removed::LeadNotDelivered(_) => {
+                .await
+                .expect("the person can remove this item");
             assert_eq!(
                 fixture.stored_state(item_id),
                 RecordedQueueItemState::Canceled
             );
-            assert_eq!(canceled_events, 1);
-        }
-        Removed::HelperNotDelivered => {
             assert_eq!(
-                fixture.stored_state(item_id),
-                RecordedQueueItemState::NotDelivered {
-                    reason: failed_delivery_reason(QueueItemDeliveryFailureCause::HandFailed, None),
-                }
+                fixture.count_events(Some("agent.queueItem.canceled"), None),
+                1
             );
-            assert_eq!(canceled_events, 0);
-        }
-        Removed::LastOfQueuedRun => {
-            assert_eq!(
-                fixture.stored_state(item_id),
-                RecordedQueueItemState::Canceled
-            );
-            assert_eq!(canceled_events, 1);
-            assert_eq!(fixture.run_state(run_id), "stopped");
-            assert_eq!(fixture.count_stopped_by_removal(), 1);
-            assert_eq!(fixture.count_events(Some("agent.run.failed"), None), 0);
-        }
-        Removed::AdmittedFirst => {
-            assert_eq!(
-                fixture.stored_state(item_id),
-                RecordedQueueItemState::Admitted
-            );
-            assert_eq!(canceled_events, 0);
+            if matches!(removed, Removed::LastOfQueuedRun) {
+                assert_eq!(fixture.run_state(run_id), "stopped");
+                assert_eq!(fixture.count_stopped_by_removal(), 1);
+                assert_eq!(fixture.count_events(Some("agent.run.failed"), None), 0);
+            }
         }
     }
 }
@@ -170,21 +143,92 @@ impl Fixture {
     }
 }
 
-// The answer of a refusal, by its change-refused reason.
-fn answer_of(answered: Result<(), QueueError>) -> Answer {
-    match answered {
-        Ok(()) => Answer::Canceled,
-        Err(QueueError::Refused(DomainError { code, detail, .. })) => {
-            assert_eq!(code, RefusalCode::AgentQueueItemChangeRefused);
-            let reason = detail
-                .and_then(|detail| detail.get("reason").cloned())
-                .expect("a change refusal names its reason");
-            match reason.as_str() {
-                Some("notDelivered") => Answer::Refused("notDelivered"),
-                Some("alreadyTaken") => Answer::Refused("alreadyTaken"),
-                other => panic!("an unexpected reason {other:?}"),
-            }
-        }
-        Err(error) => panic!("the removal fails, got {error:?}"),
-    }
+// A stopped child must leave neither a stranded opening nor a route into the lead's turn.
+#[tokio::test]
+async fn stopping_a_queued_helper_cancels_its_edited_opening_alone() {
+    let fixture = fixture(MockProviderDriver::new()).await;
+    let lead = fixture.insert_run("paused").await;
+    let lead_message = fixture.queue_message(lead).await;
+    let child = fixture.insert_run("queued").await;
+    let agent = AgentId::try_from(mint_uuid_v7()).expect("a minted agent id");
+    let reader = fixture.database.reader();
+    reader
+        .execute(
+            "UPDATE runs SET parent_run_id = ?1, reached_by = 'bridgeRun' WHERE run_id = ?2",
+            params![lead.text().as_str(), child.text().as_str()],
+        )
+        .expect("the queued run belongs to the lead");
+    reader
+        .execute(
+            "UPDATE session_events SET payload = json_set(payload, '$.agentId', ?1)
+           WHERE run_id = ?2 AND type = 'agent.run.queued'",
+            params![agent.text().as_str(), child.text().as_str()],
+        )
+        .expect("the queued run names its agent");
+    let request = AgentChildRunSteerRequest {
+        session_id: fixture.session_id,
+        child_handle: agent_queue_handle(agent),
+        content: MessageContent::new("Check the change".to_owned()).expect("an instruction"),
+        client_idempotency_key: client_key(),
+        replaces_queue_item_id: None,
+    };
+    let device = DeviceId::new("device-1".to_owned()).expect("a device");
+    let original = fixture
+        .queue
+        .steer_child(request.clone(), device.clone())
+        .await
+        .expect("the steer waits");
+    let AgentQueueItemCreateResponse::Queued {
+        queue_item_id: first,
+        ..
+    } = original
+    else {
+        panic!("the helper has not started");
+    };
+    let edit = AgentChildRunSteerRequest {
+        content: MessageContent::new("Check the latest change".to_owned()).expect("an edit"),
+        client_idempotency_key: client_key(),
+        replaces_queue_item_id: Some(first),
+        ..request
+    };
+    let changed = fixture
+        .queue
+        .steer_child(edit.clone(), device.clone())
+        .await
+        .expect("the edit replaces the steer");
+    assert_eq!(
+        fixture
+            .queue
+            .steer_child(edit, device)
+            .await
+            .expect("a resend"),
+        changed
+    );
+    let AgentQueueItemCreateResponse::Queued {
+        queue_item_id: second,
+        ..
+    } = changed
+    else {
+        panic!("the edited message still waits");
+    };
+    assert!(
+        fixture
+            .queue
+            .stop_queued_child(child)
+            .await
+            .expect("the helper stops before admission")
+    );
+    assert_eq!(fixture.run_state(child), "stopped");
+    assert_eq!(
+        fixture.stored_state(first),
+        RecordedQueueItemState::Superseded
+    );
+    assert_eq!(
+        fixture.stored_state(second),
+        RecordedQueueItemState::Canceled
+    );
+    assert_eq!(
+        fixture.stored_state(lead_message),
+        RecordedQueueItemState::Queued
+    );
 }

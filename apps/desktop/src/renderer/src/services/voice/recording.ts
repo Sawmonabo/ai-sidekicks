@@ -1,0 +1,43 @@
+import type { VoiceMode } from "@ai-sidekicks/contracts/machine/settings";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { VoiceDictationFailure } from "@ai-sidekicks/contracts/voice";
+import type { Clock } from "#renderer/lib/clock.js";
+import type { PlatformBridge } from "../platform/bridge.js";
+
+/** A recording's service failure or the window's local capture or permission failure. */
+export type VoiceFailure =
+  | VoiceDictationFailure
+  | { reason: "microphone" | "notEntitled" | "notOn" };
+
+/** A voice operation is tied to its originating conversation through every asynchronous step. */
+export interface RecordingTarget {
+  readonly sessionId: SessionId;
+  readonly bridge: PlatformBridge;
+  readonly clock: Clock;
+  readonly onLevel: (level: number) => void;
+  readonly onWords: (committed: string, interim: string) => void;
+  readonly onListening: (mode: VoiceMode | undefined) => void;
+  readonly onFailure: (failure: VoiceFailure) => void;
+}
+
+/** How the service declined to start. All other failures have the same retry control. */
+export function startFailure(code: string): VoiceFailure {
+  switch (code) {
+    case "voice.accountNotEntitled":
+      return { reason: "notEntitled" };
+    case "voice.notOn":
+      return { reason: "notOn" };
+    case "provider.account.notAuthenticated":
+      return { reason: "signInRefused" };
+    default:
+      return { reason: "notSent" };
+  }
+}
+
+/** The host denied access, or the input is missing or could not be read. */
+export function captureFailure(error: unknown): VoiceFailure {
+  return error instanceof DOMException &&
+    (error.name === "NotAllowedError" || error.name === "SecurityError")
+    ? { reason: "microphone" }
+    : { reason: "noSound" };
+}

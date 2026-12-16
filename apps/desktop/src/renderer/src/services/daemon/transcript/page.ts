@@ -3,7 +3,7 @@
 // shape, so this is the second decode boundary after `session/event/payload.ts`.
 //
 // The app takes the daemon's stamps rather than projecting them: a row of a run carries its turn
-// position, epoch and superseded marker onto the event as its run stamp, exactly as a stream change
+// position, epoch and history markers onto the event as its run stamp, exactly as a stream change
 // carries the stamp the daemon gave it, so a row read and a row streamed say the same thing. The
 // row's body rides onto the event too, packed, so a reply read from history draws its text and
 // the reply's string of it is let go with the reply. The decode is
@@ -17,6 +17,7 @@ import type {
 } from "@ai-sidekicks/contracts/transcript/operations";
 import type { TranscriptReadRow, TranscriptRunStamp } from "@ai-sidekicks/contracts/transcript/row";
 
+import { withEventFileRefs } from "../session/event/payload.js";
 import { projectedContentOf } from "#renderer/store/session/entities/projected-content.js";
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import type { TranscriptWindowPage } from "#renderer/store/session/transcript-window.js";
@@ -37,16 +38,15 @@ export function transcriptPageReadThroughDaemon(bridge: PlatformBridge): Transcr
   return (request, options) => callDaemon(bridge, "transcript.read", request, options);
 }
 
-/**
- * Reads one `transcript.read` window into the app's event log. It takes the parsed response
- * because `callDaemon` has already held the reply to the registered schema. The rows are not
- * re-sorted, since the store's merges order what they admit; the edge relays `nextCursor` and
- * `hasMore` verbatim, `hasMore` never derived from the cursor, since the terminal arm may carry
- * one too.
- */
-export function readTranscriptPage(response: TranscriptReadResponse): TranscriptWindowPage {
+/** Preserve the page's own file tokens and edge, including a cursor on a terminal page. */
+export function readTranscriptPage(
+  reply: Extract<DaemonReply<TranscriptReadResponse>, { status: "served" }>,
+): TranscriptWindowPage {
+  const response = reply.value;
   return {
-    events: response.entries.map(readTranscriptReadRowAsEvent),
+    events: response.entries.map((row) =>
+      withEventFileRefs(readTranscriptReadRowAsEvent(row), reply.fileRefs),
+    ),
     edge: { cursor: response.nextCursor, hasMore: response.hasMore },
     runs: response.runs,
   };
@@ -60,7 +60,7 @@ export function readTranscriptPage(response: TranscriptReadResponse): Transcript
  * `payload` is spread, not carried by reference, because the rollback arm's payload is a typed
  * event while the store's log holds a keyed record.
  */
-function readTranscriptReadRowAsEvent(row: TranscriptReadRow): ProjectedSessionEvent {
+export function readTranscriptReadRowAsEvent(row: TranscriptReadRow): ProjectedSessionEvent {
   const runStamp = runStampOf(row);
   return {
     id: row.id,
@@ -86,5 +86,6 @@ function runStampOf(row: TranscriptReadRow): TranscriptRunStamp | undefined {
     position: row.position,
     epoch: row.epoch,
     ...(row.superseded === undefined ? {} : { superseded: row.superseded }),
+    ...(row.unseen === undefined ? {} : { unseen: row.unseen }),
   };
 }

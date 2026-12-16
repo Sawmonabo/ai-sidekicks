@@ -118,7 +118,7 @@ async fn a_retried_item_finds_its_first_answer() {
         .await
         .expect("the read is no fault")
         .expect("the folder has an answer");
-    assert!(refused.staged.is_empty());
+    assert_eq!(refused.staged, Vec::new());
     assert_eq!(refused.refused, [refusal]);
     let other_session = SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
     let unrelated = staging
@@ -191,7 +191,7 @@ async fn each_refused_file_carries_its_own_cause() {
             if full.available_bytes.get() == SMALL_VOLUME_FREE_BYTES
     ));
 
-    assert!(set_of(&staging, &store).await.is_empty());
+    assert_eq!(set_of(&staging, &store).await, Vec::new());
     assert_eq!(
         store.count_rows("artifact_manifests"),
         0,

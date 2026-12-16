@@ -191,7 +191,7 @@ export class RepoMountsReader implements ReadTriggerTarget {
         kind: "repo-mounts-read-refused",
         detail: `session ${this.#sessionId}: ${refusal.code}: ${refusal.detail}`,
       });
-      this.#sessionStore.failedDependentReads.markFailed(this);
+      this.#sessionStore.failedDependentReads.markFailed(this, this.#clock);
       this.#publish({ ...this.#reading, status: statusBeforePass === "read" ? "read" : "failed" });
     }
   }

@@ -16,6 +16,7 @@ use sidekicks_contracts::wire::text::BoundedText;
 
 use super::{ArtifactIngestService, SPOOL_FILE_MODE, file_name_metadata, remove_spool};
 use crate::id::mint_artifact_id;
+use crate::ingest::limits::COPY_BUFFER_BYTES;
 use crate::manifest_write::{
     PublishedManifest, check_artifact_owner, manifest_created_at, write_published_manifest,
 };
@@ -24,9 +25,6 @@ use crate::refusals::ArtifactError;
 use crate::validation::{
     SpooledPayload, Utf8Check, keep_leading_bytes, normalize_file_name, validate_and_store,
 };
-
-// How much of the source one read copies into the spool.
-const COPY_BUFFER_BYTES: usize = 64 * 1024;
 
 /// What the daemon's own ingest came to, short of a fault of the daemon.
 pub(crate) enum InProcessIngest<Refusal> {

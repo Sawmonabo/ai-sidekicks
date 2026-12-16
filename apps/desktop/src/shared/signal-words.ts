@@ -23,12 +23,12 @@ export function signalWords(signal: string): string {
 
 /**
  * A provider process's end in words: what became of the provider by its name, then why
- * (`Claude Code ended unexpectedly`, `killed by the system`), parted by a middle dot when drawn.
+ * (`Claude Code ended unexpectedly`, `Killed by the system`), parted by a middle dot when drawn.
  */
 export function processEndWords(providerName: string, end: ProcessEnd): readonly [string, string] {
   const happened =
     end.kind === "silence" ? `${providerName} stopped answering` : providerEndWords(providerName);
-  return [happened, processEndCause(end)];
+  return [happened, processEndLine(end)];
 }
 
 /**
@@ -49,7 +49,7 @@ export function processEndLine(end: ProcessEnd): string {
 }
 
 /** Why a process ended, in lower case: `exited with code 1`, `no reply for 2 minutes`. */
-export function processEndCause(end: ProcessEnd): string {
+function processEndCause(end: ProcessEnd): string {
   switch (end.kind) {
     case "exitCode":
       return `exited with code ${String(end.exitCode)}`;

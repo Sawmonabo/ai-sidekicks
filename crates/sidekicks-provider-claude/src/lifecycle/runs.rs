@@ -41,9 +41,12 @@ impl ClaudeDriver {
     /// is relaunched on its conversation first. Applies any changes to the live model, effort,
     /// speed and options before sending the turn. Fails if the relaunch, apply or start fails.
     pub(crate) async fn start_run(&self, params: StartRunParams) -> Result<(), DriverError> {
-        let parts = self.parts()?;
+        let parts = self.run_parts(params.run_id)?;
         let session_id = params.opening.session_id;
         if let Some(live) = parts.slots().live_session(session_id) {
+            if live.agent_id != params.opening.agent_id {
+                return Err(session_process_unavailable(session_id).into());
+            }
             let started_bound = parts
                 .establishment
                 .streams
@@ -73,7 +76,16 @@ impl ClaudeDriver {
                     .start_queued_review(&params, *target)
                     .await
             }
+        }?;
+        if let Some(goal) = self.agents.take_goal(params.run_id) {
+            let live = parts.run_start.live_session(session_id)?;
+            let answer = parts
+                .goals
+                .send(session_id, Some(&live), &parts.run_controls, Some(&goal))
+                .await?;
+            sidekicks_provider::driver::agent_run::require_agent_goal(answer)?;
         }
+        Ok(())
     }
 
     /// Answers the person's verdict on a plan: the request Claude Code holds open for it with the
@@ -87,7 +99,16 @@ impl ClaudeDriver {
         if !params.holds_request {
             return answer_plan_holding_no_request(self, params).await;
         }
-        let parts = self.parts()?;
+        let parts = match self.agents.find(|parts| {
+            parts
+                .run_controls
+                .requests
+                .held_plan_request(params.session_id, params.plan_id)
+                .is_some()
+        }) {
+            Some(parts) => parts,
+            None => Arc::clone(self.parts()?),
+        };
         let requests = &parts.run_controls.requests;
         let Some((request_id, admission)) =
             requests.held_plan_request(params.session_id, params.plan_id)

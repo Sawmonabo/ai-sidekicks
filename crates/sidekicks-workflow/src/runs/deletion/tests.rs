@@ -14,8 +14,8 @@ use sidekicks_store::events::log_service::test_fixture::open_log;
 use sidekicks_workspace::git::worktree::test_rows::{RunContextRow, insert_worktree_rows};
 
 use super::{
-    DeletedWorkflowRun, RUNS_PER_DELETE_WRITE, RunGuard, WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY,
-    WorkflowRunDeletion, WorkflowRunDeletionError, WorkflowRunNotDeletable, read_removable_runs,
+    RUNS_PER_DELETE_WRITE, RunGuard, WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY, WorkflowRunDeletion,
+    WorkflowRunDeletionError, WorkflowRunNotDeletable, read_removable_runs,
 };
 use crate::test_rows::{TestStep, insert_run, insert_step, insert_workflow_version};
 
@@ -99,13 +99,7 @@ async fn a_delete_refuses_a_going_run_and_removes_an_ended_one_with_its_event() 
         .delete(workflow_run_id(2))
         .await
         .expect("an ended run is deleted");
-    assert_eq!(
-        deleted,
-        DeletedWorkflowRun {
-            workflow_run_id: workflow_run_id(2),
-            git_common_dir: Some(PathBuf::from(GIT_COMMON_DIR)),
-        }
-    );
+    assert_eq!(deleted, workflow_run_id(2));
     assert_eq!(run_row_count(&rows, &ended), 0);
     assert_eq!(deleted_event_runs(&rows), vec![ended]);
     let runs_folder = ended_folder.parent().expect("the runs folder");
@@ -218,8 +212,7 @@ async fn a_bulk_delete_removes_what_its_preview_counted() {
         .delete_older_than(&instant(CUTOFF))
         .await
         .expect("the bulk delete commits");
-    let mut deleted_ids: Vec<WorkflowRunId> =
-        deleted.iter().map(|run| run.workflow_run_id).collect();
+    let mut deleted_ids = deleted;
     deleted_ids.sort_by_key(|id| id.text().as_str().to_owned());
     let ids: Vec<_> = older_runs.iter().copied().map(workflow_run_id).collect();
     assert_eq!(deleted_ids, ids);
@@ -278,10 +271,7 @@ async fn a_cutoff_between_milliseconds_takes_the_runs_started_before_it() {
     let deleted: Vec<WorkflowRunId> = deletion
         .delete_older_than(&instant(cutoff))
         .await
-        .expect("the bulk delete commits")
-        .iter()
-        .map(|run| run.workflow_run_id)
-        .collect();
+        .expect("the bulk delete commits");
     assert_eq!(deleted, [workflow_run_id(1)]);
     assert_eq!(run_row_count(&rows, &run_id(2)), 1);
 }
@@ -346,7 +336,15 @@ async fn open_deletion(database: &TestDatabase) -> (WorkflowRunDeletion, Connect
     insert_worktree_rows(&rows);
     insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Nightly");
     let data_folder = data_folder(database);
-    (WorkflowRunDeletion::new(pool, event_log, data_folder), rows)
+    (
+        WorkflowRunDeletion::new(
+            Arc::clone(&pool),
+            event_log,
+            data_folder,
+            super::test_snapshot_service(pool),
+        ),
+        rows,
+    )
 }
 
 /// The data folder the test's deletion removes runs' folders from.

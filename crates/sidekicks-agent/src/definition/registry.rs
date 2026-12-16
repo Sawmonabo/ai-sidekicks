@@ -1,0 +1,238 @@
+//! One serial order for file changes, editor writes and the whole lists sent to subscribers.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use sidekicks_contracts::agent::definition::refusal::AgentDefinitionUpdateRefusedDetails;
+use sidekicks_contracts::agent::definition::{
+    AgentDefinitionListEntry, AgentDefinitionOrigin, AgentDefinitionScope,
+};
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::HandlerError;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::writer::DatabaseWriter;
+use tokio::sync::{Mutex, broadcast, watch};
+use tokio_util::sync::CancellationToken;
+
+use super::memory::memory_folder;
+use super::store::{
+    AgentDefinitionStore, AgentDefinitionStoreError, DefinitionOrigin, StoredDefinition,
+};
+use crate::errors::AgentDefinitionRefusal;
+use crate::skill::SkillLibrary;
+
+mod files;
+mod scan;
+mod transfer;
+mod write;
+
+type Entries = Arc<Vec<AgentDefinitionListEntry>>;
+
+/// The saved agents on this machine, using the skill library's home and project watch.
+pub struct DefinitionRegistry {
+    store: AgentDefinitionStore,
+    data_folder: PathBuf,
+    library: Arc<SkillLibrary>,
+    writes: Mutex<()>,
+    entries: watch::Sender<Entries>,
+}
+
+impl DefinitionRegistry {
+    /// Reads the attached roots before serving edits. A lost notice triggers a complete rescan.
+    pub async fn start(
+        library: Arc<SkillLibrary>,
+        pool: Arc<DatabaseReadPool>,
+        writer: Arc<DatabaseWriter>,
+        data_folder: PathBuf,
+        stop: CancellationToken,
+    ) -> Result<Arc<Self>, HandlerError> {
+        let mut notices = library.observe_definitions();
+        let registry = Arc::new(Self {
+            store: AgentDefinitionStore::new(pool, writer),
+            data_folder,
+            library,
+            writes: Mutex::new(()),
+            entries: watch::Sender::new(Arc::default()),
+        });
+        registry.refresh(&[]).await?;
+        let weak = Arc::downgrade(&registry);
+        tokio::spawn(async move {
+            loop {
+                let paths = tokio::select! {
+                    ()=stop.cancelled()=>break,
+                    notice=notices.recv()=>match notice {
+                        Ok(paths)=>paths,
+                        Err(broadcast::error::RecvError::Lagged(_))=>Vec::new(),
+                        Err(broadcast::error::RecvError::Closed)=>break,
+                    }
+                };
+                let Some(registry) = weak.upgrade() else {
+                    break;
+                };
+                if let Err(error) = registry.refresh(&paths).await {
+                    tracing::error!(%error,"Could not refresh saved agents");
+                }
+            }
+        });
+        Ok(registry)
+    }
+
+    /// Follows complete, ordered snapshots, including the one already available.
+    pub fn subscribe(&self) -> watch::Receiver<Entries> {
+        self.entries.subscribe()
+    }
+
+    /// Rereads both libraries before asking the providers to reload their lists.
+    pub async fn reload(&self) -> Result<(), HandlerError> {
+        self.refresh(&[]).await?;
+        self.library.refresh().await?;
+        let refreshes = self
+            .library
+            .providers()
+            .drivers()
+            .map(|(_, driver)| driver.refresh_skills());
+        let outcomes = futures::future::join_all(refreshes).await;
+        for outcome in outcomes {
+            outcome.map_err(internal)?;
+        }
+        Ok(())
+    }
+
+    async fn publish(&self) -> Result<(), HandlerError> {
+        let rows = AgentDefinitionStore::list(&self.store.pool, None)
+            .await
+            .map_err(store_error)?;
+        let roots = self.roots().await?;
+        let entries = rows
+            .into_iter()
+            .filter(|row| {
+                row.place.project_id.is_none() || roots.iter().any(|root| root.place == row.place)
+            })
+            .map(|row| self.entry(row))
+            .collect::<Result<Vec<_>, _>>()?;
+        let changed = self.entries.send_if_modified(|current| {
+            if **current == entries {
+                return false;
+            }
+            *current = Arc::new(entries);
+            true
+        });
+        if changed {
+            self.library.refresh_packs();
+        }
+        Ok(())
+    }
+
+    fn entry(&self, row: StoredDefinition) -> Result<AgentDefinitionListEntry, HandlerError> {
+        let call_forms = super::pack::call_forms(self.library.providers(), &row);
+        let memory_name = super::memory::memory_name(&row.place.origin, &row.fields.name);
+        let (origin, origin_provider, plugin_name) = match row.place.origin {
+            DefinitionOrigin::Ours => (AgentDefinitionOrigin::Ours, None, None),
+            DefinitionOrigin::Provider(provider) => {
+                (AgentDefinitionOrigin::Provider, Some(provider), None)
+            }
+            DefinitionOrigin::Plugin(plugin) => (
+                AgentDefinitionOrigin::Plugin,
+                None,
+                Some(
+                    sidekicks_contracts::agent::definition::ToolName::new(
+                        plugin.as_str().to_owned(),
+                    )
+                    .map_err(internal)?,
+                ),
+            ),
+        };
+        let fields = row.fields;
+        let memory_path = fields
+            .memory_scope
+            .map(|scope| {
+                let root = row
+                    .place
+                    .project_id
+                    .and_then(|_| row.source_path.ancestors().nth(3))
+                    .unwrap_or(Path::new(""));
+                filesystem_path(&memory_folder(&self.data_folder, root, &memory_name, scope))
+            })
+            .transpose()?;
+        Ok(AgentDefinitionListEntry {
+            definition_id: row.definition_id,
+            call_forms,
+            name: fields.name,
+            description: fields.description,
+            icon: fields.icon,
+            accent_hue: fields.accent_hue,
+            bindings: fields.bindings,
+            instructions: fields.instructions,
+            goal: fields.goal,
+            tool_allowlist: fields.tool_allowlist,
+            turn_cap: fields.turn_cap,
+            hooks: fields.hooks,
+            memory_scope: fields.memory_scope,
+            memory_path,
+            created_at: row.created_at,
+            updated_at: row.updated_at,
+            origin,
+            origin_provider,
+            plugin_name,
+            scope: if row.place.project_id.is_some() {
+                AgentDefinitionScope::Project
+            } else {
+                AgentDefinitionScope::Global
+            },
+            project_id: row.place.project_id,
+            source_path: filesystem_path(&row.source_path)?,
+            place: None,
+            orphaned: row.is_orphaned,
+            disabled_in_provider: false,
+            load_errors: row.load_errors,
+        })
+    }
+}
+
+fn filesystem_path(path: &Path) -> Result<FilesystemPath, HandlerError> {
+    FilesystemPath::new(path.to_string_lossy().into_owned()).map_err(internal)
+}
+
+fn store_error(error: AgentDefinitionStoreError) -> HandlerError {
+    match error {
+        AgentDefinitionStoreError::Refused(refusal) => refused(refusal),
+        AgentDefinitionStoreError::Database(_) | AgentDefinitionStoreError::Pool(_) => {
+            let unreadable = AgentDefinitionRefusal::Unreadable;
+            DomainError::new(unreadable.to_string(), unreadable.code())
+                .with_source(error)
+                .into()
+        }
+        AgentDefinitionStoreError::Write(_)
+        | AgentDefinitionStoreError::Json(_)
+        | AgentDefinitionStoreError::DeleteFile { .. } => internal(error),
+    }
+}
+
+fn refused(refusal: AgentDefinitionRefusal) -> HandlerError {
+    let failure = DomainError::new(refusal.to_string(), refusal.code());
+    match refusal {
+        AgentDefinitionRefusal::UpdateRefused {
+            definition_id,
+            reason,
+        } => failure.with_detail(AgentDefinitionUpdateRefusedDetails {
+            definition_id,
+            reason,
+        }),
+        AgentDefinitionRefusal::NotFound { definition_id } => {
+            failure.with_detail(serde_json::json!({"definitionId":definition_id}))
+        }
+        AgentDefinitionRefusal::NameConflict {
+            name,
+            existing_definition_id,
+        } => failure.with_detail(
+            serde_json::json!({"name":name,"existingDefinitionId":existing_definition_id}),
+        ),
+        AgentDefinitionRefusal::Unreadable => failure,
+    }
+    .into()
+}
+
+fn internal(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> HandlerError {
+    HandlerError::Internal(error.into())
+}

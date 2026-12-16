@@ -29,8 +29,10 @@ use sidekicks_provider::port::run_pause::{
     ContinuedMessages, ContinuedMessagesError, ContinuedRead, SessionOpening,
 };
 use sidekicks_session::queue_store::{QueueItemRecord, RecordedQueueItemState};
+use sidekicks_session::run::read::RunStateReader;
 use sidekicks_session::run::state_change::RunWriteCompanions;
 use sidekicks_std::keyed_lock::KeyHold;
+use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use crate::delivery::run_end::{failed_delivery, not_delivered_ends};
 use crate::delivery::state::{HandRoute, HandedMessage, is_kept_by_process};
@@ -58,7 +60,21 @@ impl QueueDelivery {
         run_id: RunId,
         handing: MessageHanding,
     ) -> Result<ContinuedRead, DeliveryError> {
-        if self.lock_state().owe_resume_after_hold(session_id, run_id) {
+        if self.is_lead_held(session_id)
+            && self
+                .shared
+                .deps
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, DeliveryError>(
+                        RunStateReader::new(reader)
+                            .read_run_parentage(&run_id)?
+                            .is_some_and(|run| run.parent_run_id.is_none()),
+                    )
+                })
+                .await?
+            && self.lock_state().owe_resume_after_hold(session_id, run_id)
+        {
             return Ok(ContinuedRead::LeadHeld);
         }
         // Taken before the read, which leaves a reserved item out as an opening.
@@ -71,6 +87,7 @@ impl QueueDelivery {
             let items = state.unhanded_of(lead_waiting, true);
             let route = HandRoute::Continue {
                 is_kept: false,
+                waits_for_hook: false,
                 handing,
             };
             state.mark_handed(&items, run_id, route, process);
@@ -85,7 +102,7 @@ impl QueueDelivery {
                         id: item.id,
                         attachments: message.attachment_ids(),
                         skills: message.skills.clone().unwrap_or_default(),
-                        content: message.content.clone(),
+                        content: message.provider_words().clone(),
                     })
                 })
                 .collect(),
@@ -95,7 +112,21 @@ impl QueueDelivery {
     // Admits the messages this resume of `run_id` read; one an earlier resume keeps waits for its
     // own settle.
     async fn admit_continued(&self, run_id: RunId) -> Result<(), DeliveryError> {
-        let continued = self.lock_state().continued_of(run_id, false);
+        let continued = {
+            let mut state = self.lock_state();
+            // A successful helper resume can precede the hook. Its message is still withdrawable.
+            for handed in state.hands_mut().filter(|handed| handed.run_id == run_id) {
+                if let HandRoute::Continue {
+                    is_kept: false,
+                    waits_for_hook: true,
+                    handing,
+                } = handed.route
+                {
+                    handed.route = HandRoute::Driver(handing);
+                }
+            }
+            state.continued_of(run_id, false)
+        };
         for item_id in continued {
             if let Some(item) = self.read_item(item_id).await? {
                 self.record_admission(&item, run_id).await?;
@@ -182,7 +213,10 @@ impl QueueDelivery {
                     &message.attachment_ids(),
                 )
                 .await?;
-                texts.push(compose_message_text(message.content.as_str(), &files));
+                texts.push(compose_message_text(
+                    message.provider_words().as_str(),
+                    &files,
+                ));
             }
             words.insert(
                 run_id,
@@ -384,16 +418,10 @@ impl ContinuedMessages for QueueDelivery {
 
     fn keep(&self, _hold: &KeyHold<'_, SessionId>, run_id: RunId) {
         for handed in self.lock_state().hands_mut() {
-            if let HandRoute::Continue {
-                is_kept: false,
-                handing,
-            } = handed.route
+            if let HandRoute::Continue { is_kept, .. } = &mut handed.route
                 && handed.run_id == run_id
             {
-                handed.route = HandRoute::Continue {
-                    is_kept: true,
-                    handing,
-                };
+                *is_kept = true;
             }
         }
     }

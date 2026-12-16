@@ -100,11 +100,40 @@ impl ApprovalFixture {
         Self::build(false, crate::schema::schema_parts()).await
     }
 
-    /// The fixture over the workflow tables too, which a workflow gate's card reads.
-    pub(crate) async fn with_workflow_tables() -> Self {
+    /// The fixture over the workflow tables too, with the chosen run holds.
+    pub(crate) async fn with_workflow_tables(is_engine_reached: bool) -> Self {
         let schema =
             crate::schema::schema_parts().with_parts(sidekicks_workflow::schema::schema_parts());
-        Self::build(true, schema).await
+        Self::build(is_engine_reached, schema).await
+    }
+
+    /// A workflow step in this session, with an id distinct from the agent's.
+    pub(crate) fn action_step(
+        &self,
+    ) -> sidekicks_contracts::workflow::run::step::record::WorkflowStepKey {
+        use sidekicks_contracts::workflow::run::status::WorkflowRunStatus;
+        use sidekicks_workflow::test_rows::{insert_run, insert_workflow_version};
+        let connection = self.database.reader();
+        let version = mint_uuid_v7().to_string();
+        let run = mint_uuid_v7().to_string();
+        insert_workflow_version(&connection, &mint_uuid_v7().to_string(), &version, &version);
+        insert_run(
+            &connection,
+            &run,
+            &version,
+            WorkflowRunStatus::Running,
+            "2026-10-02T00:00:00Z",
+            None,
+        );
+        connection
+            .execute(
+                "UPDATE workflow_runs SET session_id = ?1 WHERE id = ?2",
+                [self.session_id.text().as_str(), &run],
+            )
+            .expect("the workflow belongs to this session");
+        from_json(
+            json!({ "workflowRunId": run, "nodeId": "approve", "attempt": 1, "executionIndex": 0 }),
+        )
     }
 
     async fn build(is_engine_reached: bool, schema: SchemaParts) -> Self {
@@ -230,7 +259,9 @@ impl ApprovalFixture {
             .create(
                 ApprovalRequestCreateRequest {
                     session_id: self.session_id,
-                    run_id: self.run_id,
+                    holder: ApprovalHolder::Run {
+                        run_id: self.run_id,
+                    },
                     requested_by: from_json(json!("agent")),
                     category: ApprovalCategory::ToolExecution,
                     scope: from_json(json!("Bash")),
@@ -680,7 +711,9 @@ async fn a_card_offers_the_project_scope_only_for_a_providers_ask_on_a_project(
         .create(
             ApprovalRequestCreateRequest {
                 session_id: fixture.session_id,
-                run_id: fixture.run_id,
+                holder: ApprovalHolder::Run {
+                    run_id: fixture.run_id,
+                },
                 requested_by: from_json(json!("agent")),
                 category: ApprovalCategory::ToolExecution,
                 scope: from_json(json!("npm test")),

@@ -76,3 +76,23 @@
 :where(.meridian-text-box:has(.meridian-text-box__field:focus-visible)) {
   outline: auto 1px -webkit-focus-ring-color;
 }
+
+.meridian-text-box__scroller:has(.meridian-text-box__overlay) {
+  display: grid;
+}
+
+.meridian-text-box__overlay,
+.meridian-text-box__overlay + textarea {
+  grid-area: 1 / 1;
+}
+
+.meridian-text-box__overlay {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  color: var(--meridian-text);
+  pointer-events: none;
+}
+
+.meridian-text-box__overlay + textarea {
+  color: transparent;
+}

@@ -20,6 +20,7 @@ use sidekicks_provider::port::tool_server_route::OpenedToolServerRoute;
 use sidekicks_provider::tool_server_name::{DAEMON_TOOL_SERVER_NAMES, McpServerNameRefusal};
 
 use crate::config_read::{CodexConfigLayerSource, CodexConfigRead};
+use crate::mcp::config::attribution::PLUGINS_KEY;
 use crate::mcp::config::server_entry::{
     APP_LINKS_MEMBER, APPROVALS_REVIEWER_MEMBER, ARGS_MEMBER, COMMAND_MEMBER, ENV_MEMBER,
     read_approval_members,
@@ -27,9 +28,10 @@ use crate::mcp::config::server_entry::{
 use crate::mcp::sandbox_wrap::{CodexSandboxWrap, wrap_codex_stdio_server};
 use crate::mcp::server_name::CODEX_MCP_SERVER_NAMES;
 use crate::permission_level::compose_codex_approvals_reviewer;
-use crate::thread::settings::MCP_SERVERS_KEY;
+use crate::plugins::InstalledServers;
 use crate::thread::settings::memories::is_codex_legacy_memories_key_set;
 use crate::thread::settings::tool_servers::insert_codex_daemon_tool_servers;
+use crate::thread::settings::{CodexThreadSettings, MCP_SERVERS_KEY};
 
 const APPS_KEY: &str = "apps";
 
@@ -39,9 +41,13 @@ const APPS_KEY: &str = "apps";
 /// nowhere.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CodexLoadedServers {
+    /// The default for a new conversation from the same config read.
+    pub(crate) daybreak_enabled: Option<bool>,
     servers: BTreeMap<String, McpServerEntry>,
     home_approvals: Map<String, Value>,
     connector_approvals: Map<String, Value>,
+    plugins: Vec<InstalledServers>,
+    plugin_switches: Map<String, Value>,
     // Whether one of the read's layers sets the memories feature's legacy name.
     is_legacy_memories_key_set: bool,
 }
@@ -85,6 +91,7 @@ impl CodexLoadedServers {
     pub(crate) fn of_read(read: CodexConfigRead<Value>) -> Self {
         let is_legacy_memories_key_set = is_codex_legacy_memories_key_set(&read);
         let mut loaded = Self {
+            daybreak_enabled: read.config.get("daybreak").and_then(Value::as_bool),
             is_legacy_memories_key_set,
             ..Self::of_config(read.config)
         };
@@ -113,6 +120,95 @@ impl CodexLoadedServers {
         loaded
     }
 
+    /// Starts with every plugin server off, so copies and restricted conversations can
+    /// only run the entries explicitly granted to them.
+    pub(crate) fn note_plugins(&mut self, plugins: Vec<InstalledServers>) {
+        self.plugins = plugins;
+        for plugin in &self.plugins {
+            let switches: Map<_, _> = plugin
+                .servers
+                .iter()
+                .map(|name| (name.clone(), json!({ENTRY_SWITCH_MEMBER:false})))
+                .collect();
+            self.plugin_switches
+                .insert(plugin.id.clone(), json!({MCP_SERVERS_KEY:switches}));
+        }
+    }
+
+    /// Switches a plugin's server at the plugin key. Only a sandboxed stdio command needs a
+    /// replacement transport in the top-level table, with the original disabled.
+    pub(crate) async fn switch_plugins(
+        &mut self,
+        home: &Path,
+        settings: &CodexThreadSettings,
+        wrap: Option<&CodexSandboxWrap>,
+        servers: &mut Map<String, Value>,
+    ) {
+        let declarations = if wrap.is_some() {
+            crate::mcp::config::plugins::server_entries(home, &self.plugins).await
+        } else {
+            Vec::new()
+        };
+        for selected in &settings.tool_servers {
+            let McpServerBindingRef::Plugin {
+                scope_ref,
+                server_name,
+                ..
+            } = &selected.binding
+            else {
+                continue;
+            };
+            let name = server_name.as_str();
+            if !selected.is_enabled
+                || is_kept_by_codex(name)
+                || settings
+                    .agent_settings
+                    .as_ref()
+                    .is_some_and(|agent| !agent.allows_tool(name))
+            {
+                continue;
+            }
+            let Some(plugin) = self
+                .plugins
+                .iter()
+                .find(|plugin| plugin.name == scope_ref.as_str() && plugin.servers.contains(name))
+            else {
+                continue;
+            };
+            if let Some(wrap) = wrap {
+                let Some(server) = declarations.iter().find(|server| {
+                    server.plugin_key == plugin.id && server.declaration.binding == selected.binding
+                }) else {
+                    continue;
+                };
+                let entry = server.compose_codex_entry();
+                if entry.contains_key(COMMAND_MEMBER) {
+                    servers.insert(
+                        name.to_owned(),
+                        Value::Object(wrap_codex_stdio_server(wrap, &entry)),
+                    );
+                    continue;
+                }
+            }
+            if let Some(entry) = self.plugin_switches.get_mut(&plugin.id) {
+                entry[MCP_SERVERS_KEY][name][ENTRY_SWITCH_MEMBER] = Value::Bool(true);
+            }
+        }
+    }
+
+    /// Merges only the plugin server switches, preserving the session pack's exclusions.
+    pub(crate) fn apply_plugin_switches(&self, config: &mut Map<String, Value>) {
+        if self.plugin_switches.is_empty() {
+            return;
+        }
+        let plugins = config
+            .entry(PLUGINS_KEY.to_owned())
+            .or_insert_with(|| json!({}));
+        for (id, settings) in &self.plugin_switches {
+            plugins[id.as_str()][MCP_SERVERS_KEY] = settings[MCP_SERVERS_KEY].clone();
+        }
+    }
+
     /// Whether one of the read's layers sets the memories feature's legacy name, which the
     /// session's memory switch then sets too.
     pub(crate) fn is_legacy_memories_key_set(&self) -> bool {
@@ -127,8 +223,8 @@ impl CodexLoadedServers {
     }
 
     /// Takes the home, machine and organization approval values Codex reports with no project.
-    pub(crate) fn with_home_approvals(mut self, config: Value) -> Self {
-        self.note_approvals(&config, true);
+    pub(crate) fn with_home_approvals(mut self, config: &Value) -> Self {
+        self.note_approvals(config, true);
         self
     }
 
@@ -169,6 +265,7 @@ impl CodexLoadedServers {
     /// table switches a loaded server by its name and never sends its members.
     pub(crate) fn has_same_names(&self, other: &Self) -> bool {
         self.servers.keys().eq(other.servers.keys())
+            && self.plugin_switches == other.plugin_switches
     }
 
     /// The entry the read loads under `name`, its members as Codex merged them.
@@ -207,6 +304,9 @@ pub(crate) fn compose_codex_session_table(table: CodexSessionTableInput<'_>) -> 
         return servers;
     }
     for binding in switched_on_here(table.tool_servers, table.repository_root) {
+        if matches!(binding, McpServerBindingRef::Plugin { .. }) {
+            continue;
+        }
         let name = binding.server_name().as_str();
         if is_kept_by_codex(name) {
             continue;
@@ -262,7 +362,9 @@ pub(crate) fn codex_unloaded_bindings<'servers>(
 ) -> impl Iterator<Item = &'servers McpServerBindingRef> {
     switched_on_here(tool_servers, repository_root).filter(|binding| {
         let name = binding.server_name().as_str();
-        !loaded.is_loaded(name) && !is_kept_by_codex(name)
+        !matches!(binding, McpServerBindingRef::Plugin { .. })
+            && !loaded.is_loaded(name)
+            && !is_kept_by_codex(name)
     })
 }
 
@@ -333,6 +435,7 @@ fn is_kept_by_codex(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
+    use std::sync::Arc;
 
     use serde_json::{Map, Value, json};
     use sidekicks_contracts::mcp::server::McpServerBindingRef;
@@ -422,9 +525,14 @@ mod tests {
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),
+            memory_folders: Vec::new(),
             command_channel_folder: PathBuf::from("/work/channel"),
         };
         let settings = CodexThreadSettings {
+            skill_pack: Arc::default(),
+            agent: None,
+            agent_hooks: None,
+            agent_settings: None,
             working_directory: folders.working_directory.clone(),
             model: "gpt-5".to_owned(),
             model_context_window: None,
@@ -432,7 +540,7 @@ mod tests {
             effort: None,
             level: PermissionLevel::Sandboxed,
             profile_folders: folders,
-            command_environment: Vec::new(),
+            command_environment: Arc::default(),
             subagent_policy: None,
             helper_roles: Vec::new(),
             tool_servers: vec![
@@ -481,7 +589,7 @@ mod tests {
             }))
             .expect("the service reports its project layer"),
         )
-        .with_home_approvals(json!({
+        .with_home_approvals(&json!({
             "mcp_servers": { "notes": { "default_tools_approval_mode": "prompt" } },
         }));
         let repository_root = codex_repository_root(&settings.profile_folders);
@@ -609,6 +717,7 @@ mod tests {
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),
+            memory_folders: Vec::new(),
             command_channel_folder: PathBuf::from("/work/channel"),
         };
         let repository_root = codex_repository_root(&folders);

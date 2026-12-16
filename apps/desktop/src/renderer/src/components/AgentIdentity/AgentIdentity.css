@@ -1,0 +1,35 @@
+.meridian-agent-mark {
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+}
+.meridian-agent-identity {
+  display: flex;
+  align-items: baseline;
+  gap: var(--meridian-space-2);
+  inline-size: 100%;
+  min-inline-size: 0;
+}
+.meridian-agent-identity .meridian-agent-mark {
+  align-self: flex-start;
+}
+.meridian-agent-identity__body {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-1);
+  min-inline-size: 0;
+  flex: 1;
+}
+.meridian-agent-identity__role {
+  min-block-size: 1lh;
+  color: var(--meridian-text-muted);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.meridian-agent-identity__source {
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+  max-inline-size: 45%;
+  overflow-wrap: anywhere;
+}

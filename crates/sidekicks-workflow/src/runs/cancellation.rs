@@ -13,7 +13,6 @@ use sidekicks_contracts::question::{QuestionWaitOutcome, QuestionWaitSettledPayl
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowDefinitionId, WorkflowVersionId,
 };
@@ -21,6 +20,7 @@ use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
 use sidekicks_contracts::workflow::run::control::WorkflowCancelReason;
 use sidekicks_contracts::workflow::run::events::WorkflowRunCanceledPayload;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_contracts::workflow::run::snapshot::WorkflowRunEpoch;
 use sidekicks_contracts::workflow::run::status::{
     WorkflowRunStatus, WorkflowStepStatus, WorkflowWaitCause,
 };
@@ -29,9 +29,12 @@ use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_contracts::workflow::run::trigger::WorkflowRunMode;
 use sidekicks_store::database::sql_list::sql_list_of;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_text_column, safe_int_column, text_column,
+};
 
-use crate::engine::results::{results_posted_event, run_posts_results};
+use crate::engine::ports::StepPayloadArtifacts;
+use crate::engine::results::{RunResults, run_posts_results};
 use crate::engine::waits::step_key;
 use crate::runs::record::{FIRST_NON_RETRY_MODE_SQL, end_run_statements};
 use crate::runs::step_rows::CLEAR_WAIT_COLUMNS_SQL;
@@ -62,19 +65,21 @@ static CANCEL_STEPS_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// The session a run's results post into, its mode and its summary line, the definition and
+// The session a run's results post into, its mode, the definition and
 // version its events name, how the first run of its retries that is not a retry was started, and
 // whether it holds an execution context.
 static RUN_CANCELLATION_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT run.session_id, run.mode, run.summary,
+        "SELECT run.session_id, run.mode,
     version.definition_id, run.workflow_version_id, {first_mode},
     EXISTS (SELECT 1 FROM run_execution_contexts AS context
-             WHERE context.run_id = run.id AND context.released_at IS NULL)
+             WHERE context.run_id = run.id AND context.released_at IS NULL),
+    {epoch}
   FROM workflow_runs AS run
   JOIN workflow_versions AS version ON version.id = run.workflow_version_id
   WHERE run.id = @run_id",
         first_mode = FIRST_NON_RETRY_MODE_SQL.as_str(),
+        epoch = crate::runs::record::RUN_EPOCH_SQL,
     )
 });
 
@@ -96,13 +101,6 @@ const CANCELED_EVENT_SQL: &str = "SELECT id FROM session_events
   ORDER BY sequence LIMIT 1";
 
 /// A cancel as the run's rows record it.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the run engine's cancel, which writes them with the run's canceled event"
-    )
-)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct WorkflowRunCancellation {
     /// The run canceled.
@@ -117,16 +115,13 @@ pub(crate) struct WorkflowRunCancellation {
 
 /// What a cancel of a run the engine's tick does not hold writes beside its
 /// `workflow.run.canceled`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the run engine's cancel, which writes them with the run's canceled event"
-    )
-)]
 pub(crate) struct WorkflowRunCancellationWrite {
     /// The session whose log takes the write.
     pub(crate) session_id: SessionId,
+    /// The workflow that owns the run's snapshots.
+    pub(crate) definition_id: WorkflowDefinitionId,
+    /// The execution its end point belongs to.
+    pub(crate) epoch: WorkflowRunEpoch,
     /// The statements that apply the cancel.
     pub(crate) statements: [WriteStatement; 4],
     /// The run's `workflow.run.canceled`, carrying the cancel's reason and error.
@@ -145,7 +140,7 @@ pub(crate) struct WorkflowRunCancellationWrite {
     pub(crate) is_bound: bool,
 }
 
-/// The write of `cancellation`, the run's session, mode, summary, definition, version and open
+/// The write of `cancellation`, the run's session, mode, definition, version and open
 /// waits read on `connection`; `None` when no row has the run. Its `workflow.run.canceled` carries
 /// the cancel's reason and error, and each form or reply wait the cancel ends has its question
 /// settled `ended` after it, while each approval wait's card is named for withdrawal once the write
@@ -158,41 +153,28 @@ pub(crate) struct WorkflowRunCancellationWrite {
 /// write commits, as the tick's ending does. A run whose mode posts its results posts them as its
 /// ending in the tick would, a retry as the first run of its retries that is not a retry would.
 /// Fails as the read does.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the run engine's cancel, which writes them with the run's canceled event"
-    )
-)]
 pub(crate) fn workflow_run_cancellation_statements(
     connection: &Connection,
     cancellation: &WorkflowRunCancellation,
+    artifacts: &dyn StepPayloadArtifacts,
 ) -> rusqlite::Result<Option<WorkflowRunCancellationWrite>> {
     let workflow_run_id = cancellation.workflow_run_id;
     let run_text = workflow_run_id.text();
-    let Some((
-        session_id,
-        mode,
-        summary,
-        definition_id,
-        workflow_version_id,
-        retried_mode,
-        is_bound,
-    )) = connection
-        .prepare_cached(RUN_CANCELLATION_SQL.as_str())?
-        .query_row(named_params! { "@run_id": run_text.as_str() }, |row| {
-            Ok((
-                text_column(row, 0, |text| SessionId::new(&text))?,
-                text_column(row, 1, closed_word::<WorkflowRunMode>)?,
-                optional_text_column(row, 2, closed_word::<NonEmptyText>)?,
-                text_column(row, 3, |text| WorkflowDefinitionId::new(&text))?,
-                text_column(row, 4, |text| WorkflowVersionId::new(&text))?,
-                optional_text_column(row, 5, closed_word::<WorkflowRunMode>)?,
-                row.get::<_, bool>(6)?,
-            ))
-        })
-        .optional()?
+    let Some((session_id, mode, definition_id, workflow_version_id, retried_mode, is_bound, epoch)) =
+        connection
+            .prepare_cached(RUN_CANCELLATION_SQL.as_str())?
+            .query_row(named_params! { "@run_id": run_text.as_str() }, |row| {
+                Ok((
+                    text_column(row, 0, |text| SessionId::new(&text))?,
+                    text_column(row, 1, closed_word::<WorkflowRunMode>)?,
+                    text_column(row, 2, |text| WorkflowDefinitionId::new(&text))?,
+                    text_column(row, 3, |text| WorkflowVersionId::new(&text))?,
+                    optional_text_column(row, 4, closed_word::<WorkflowRunMode>)?,
+                    row.get::<_, bool>(5)?,
+                    WorkflowRunEpoch(safe_int_column(row, 6)?),
+                ))
+            })
+            .optional()?
     else {
         return Ok(None);
     };
@@ -218,7 +200,7 @@ pub(crate) fn workflow_run_cancellation_statements(
                 ));
             }
             WorkflowWaitCause::Approval => withdrawn_cards.push((step, wait_id)),
-            WorkflowWaitCause::Account | WorkflowWaitCause::Chain => {}
+            WorkflowWaitCause::Account | WorkflowWaitCause::Timer | WorkflowWaitCause::Chain => {}
         }
     }
     let canceled = SessionEvent::WorkflowRunCanceled(WorkflowRunCanceledPayload {
@@ -229,10 +211,23 @@ pub(crate) fn workflow_run_cancellation_statements(
         reason: cancellation.reason.clone(),
         error: cancellation.error.clone(),
     });
-    let results_posted = run_posts_results(mode, retried_mode)
-        .then(|| results_posted_event(session_id, workflow_run_id, summary));
+    let results_posted = if run_posts_results(mode, retried_mode) {
+        let results = RunResults::from_snapshot(connection, artifacts, workflow_run_id)?
+            .ok_or(rusqlite::Error::QueryReturnedNoRows)?;
+        Some(results.at_end(
+            session_id,
+            WorkflowRunStatus::Canceled,
+            &cancellation.finished_at,
+            cancellation.error.as_ref(),
+            None,
+        ))
+    } else {
+        None
+    };
     Ok(Some(WorkflowRunCancellationWrite {
         session_id,
+        definition_id,
+        epoch,
         statements: cancellation_statements(cancellation),
         canceled,
         questions_settled,
@@ -244,13 +239,6 @@ pub(crate) fn workflow_run_cancellation_statements(
 
 /// The id of the first `workflow.run.canceled` of the run `workflow_run_id` in the log of
 /// `session_id`, its session, read on `connection`; `None` when the log holds none.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the run controls, which answer a second cancel with it"
-    )
-)]
 pub(crate) fn read_canceled_event_id(
     connection: &Connection,
     session_id: SessionId,
@@ -303,6 +291,7 @@ mod tests {
     use rusqlite::{Connection, OptionalExtension as _};
     use sidekicks_contracts::wire::instant::WireInstant;
     use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+
     use sidekicks_contracts::workflow::run::status::{
         WorkflowRunStatus, WorkflowStepStatus, WorkflowWaitCause,
     };
@@ -381,11 +370,15 @@ mod tests {
 
     /// The statements of the cancel of `run_id`, its row read on `rows`.
     fn statements(rows: &Connection, run_id: &str) -> Vec<WriteStatement> {
-        workflow_run_cancellation_statements(rows, &cancellation(run_id))
-            .expect("the run's row reads")
-            .expect("the run is stored")
-            .statements
-            .into()
+        workflow_run_cancellation_statements(
+            rows,
+            &cancellation(run_id),
+            &crate::engine::ports::kept_payloads::KeptPayloads::default(),
+        )
+        .expect("the run's row reads")
+        .expect("the run is stored")
+        .statements
+        .into()
     }
 
     /// The cancel's write also releases the going run's execution context at its end. Mutations:

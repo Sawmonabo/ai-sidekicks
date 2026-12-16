@@ -46,8 +46,6 @@ sidekicks-provider = { workspace = true, features = ["test-support"] }
 sidekicks-provider-codex = { workspace = true, features = ["test-support"] }
 # The pause point a test holds a write at before its hand-over.
 sidekicks-std = { workspace = true, features = ["test-support"] }
-# The filter that keeps the real terminal's output.
-sidekicks-terminal = { workspace = true, features = ["test-support"] }
 tempfile.workspace = true
 
 [features]

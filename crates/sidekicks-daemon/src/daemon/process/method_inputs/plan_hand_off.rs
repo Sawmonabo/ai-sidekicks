@@ -36,6 +36,7 @@ pub(super) fn build_plan_hand_off(
             data_folder.to_path_buf(),
         ),
         names: WriterVocabularyReader::new(
+            Arc::clone(reads),
             Arc::clone(&providers.registry),
             Arc::clone(&providers.ports.provider_accounts),
         ),

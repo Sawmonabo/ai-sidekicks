@@ -80,8 +80,7 @@ export function useHeldDraft(
     if (wireSessionId === undefined) {
       return undefined;
     }
-    const stopFollowing = followSessionDraft(bridge, wireSessionId, heldDraft.take);
-    heldDraft.start();
+    heldDraft.start(() => followSessionDraft(bridge, wireSessionId, heldDraft.take));
     const ownerWindow = globalThis.window;
     const saveOnClose = (): void => {
       heldDraft.saveNow();
@@ -89,7 +88,6 @@ export function useHeldDraft(
     ownerWindow.addEventListener("pagehide", saveOnClose);
     return () => {
       ownerWindow.removeEventListener("pagehide", saveOnClose);
-      stopFollowing();
       heldDraft.stop();
     };
   }, [bridge, sessionId, heldDraft]);

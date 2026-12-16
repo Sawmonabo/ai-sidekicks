@@ -5,7 +5,7 @@ use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::run::queue::QueuedSkillPick;
+use sidekicks_contracts::run::queue::{MessageText, QueuedSkillPick};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -34,10 +34,20 @@ impl QueueAdmission {
         provider_account_id: ProviderAccountId,
         driver: &dyn ProviderDriver,
         picks: Option<Vec<QueuedSkillPick>>,
+        text: &mut MessageText,
     ) -> Result<Option<Vec<PickedSkill>>, QueueError> {
         let Some(picks) = picks.filter(|picks| !picks.is_empty()) else {
             return Ok(None);
         };
+        let source = self
+            .deps
+            .providers
+            .session_packs
+            .require_port()
+            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        let pack = source.skills(session_id, provider.clone()).await?;
+        sidekicks_agent::skill::picks::apply_picks(&pack, &picks, text)
+            .map_err(skill_not_listed)?;
         let live_run_id = self
             .deps
             .pool
@@ -67,6 +77,7 @@ impl QueueAdmission {
                 &self.deps.providers,
                 provider,
                 false,
+                None,
             )?);
             let mut admitted = place.admitted();
             let waited = tokio::time::timeout(

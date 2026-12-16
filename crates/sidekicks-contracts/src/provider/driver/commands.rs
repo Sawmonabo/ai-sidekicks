@@ -27,6 +27,24 @@ pub struct ProviderCommandBinding {
     pub provider_account_id: ProviderAccountId,
 }
 
+/// An input a tool server requests before it can supply a prompt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderPromptArgument {
+    /// The argument key used in the server request.
+    pub name: String,
+    /// Whether the server requires a value.
+    pub required: bool,
+    /// The server's explanation of this input.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub description: Option<String>,
+}
+
 /// Declares [`ProviderCommandEntry`]: per kind, the members every entry carries, then the kind's
 /// own server and title members.
 macro_rules! provider_command_entry {
@@ -127,6 +145,12 @@ provider_command_entry! {
     }
     /// A working tool server's prompt, grouped under the server that publishes it.
     Prompt {
+        /// The provider's own invocation, absent when the client reads the prompt over MCP.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[schemars(with = "ComposedText")]
+        call_form: Option<ComposedText>,
+        /// Inputs to the prompt read, in the server's order.
+        arguments: Vec<ProviderPromptArgument>,
         /// The tool server that publishes the prompt.
         server: FreeFormText<PROVIDER_MCP_SERVER_NAME_MAX_LEN>,
         /// The prompt's title for people, where the server gives one.
@@ -171,6 +195,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           provider listed, grouped by the binding it was read under.",
     definitions: &[
         Definition::read::<ProviderCommandBinding>(),
+        Definition::read::<ProviderPromptArgument>(),
         Definition::read::<ProviderCommandEntry>(),
         Definition::read::<ProviderCommandBindingGroup>(),
         Definition::read::<ProviderCommandListResponse>(),

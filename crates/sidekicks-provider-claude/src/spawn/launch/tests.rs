@@ -229,8 +229,8 @@ cp "$last" "$RECORD/settings"
 
 // Killed by a sign-in or routing variable of the person's shell reaching the process, by one of
 // the copy's sign-in, routing or helper settings left unpinned, which would bill the person's key
-// or send the account's requests to their gateway, by the copy's own telemetry endpoint or plugin
-// left on, and by the token's descriptor pinned in the document, where it would blank the pipe the
+// or send the account's requests to their gateway, by a telemetry endpoint left on,
+// by an override that hides installed plugins, and by the token's descriptor pinned in the document, where it would blank the pipe the
 // account's token arrives on.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_account_process_signs_in_as_the_account_over_the_persons_settings_copy() {
@@ -344,10 +344,8 @@ async fn an_account_process_signs_in_as_the_account_over_the_persons_settings_co
         "the person's opt-out stays"
     );
     assert_eq!(settings["apiKeyHelper"], "");
-    assert_eq!(
-        settings["enabledPlugins"],
-        json!({"person-plugin@market": false})
-    );
+    assert!(settings.get("enabledPlugins").is_none());
+    assert!(environment.contains("CLAUDE_CODE_SYNC_PLUGIN_INSTALL=1"));
     assert_eq!(settings["disableRemoteControl"], true);
 }
 

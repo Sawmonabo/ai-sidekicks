@@ -20,6 +20,7 @@ pub mod capability;
 #[cfg(any(test, feature = "test-support"))]
 pub mod captured_logs;
 pub mod child_ending;
+pub mod cloud;
 pub mod command;
 pub mod command_search;
 pub mod compaction_wait;
@@ -58,3 +59,4 @@ pub mod tool_call_arguments;
 pub mod tool_server_name;
 pub mod turn_evidence;
 pub mod usage_delta_accountant;
+pub mod voice;

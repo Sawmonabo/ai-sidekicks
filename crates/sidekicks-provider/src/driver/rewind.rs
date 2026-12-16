@@ -6,20 +6,31 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use tokio::sync::watch;
 
 use crate::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 
-/// Params of `rewind_conversation` (gated on `rollback`). `target_message_id` is the stable id of
-/// the person's message the cut lands before: that message and everything after it leave the
-/// conversation. The driver maps it to its provider's own anchor, so no position crosses this seam.
-/// `binding_id` is the session's live binding, resolved by the daemon at dispatch.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// Where a cut ends the provider's history.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RewindBoundary {
+    /// Remove the selected message and everything after it.
+    BeforeMessage,
+    /// Retain the agreed turn and remove later turns, even those the daemon never saw.
+    AfterTurn,
+    /// Remove every turn when the two histories never agreed.
+    Start,
+}
+
+/// The driver resolves this boundary against the bound conversation's own history.
+#[derive(Clone, Debug)]
 pub struct RewindConversationParams {
     /// The session.
     pub session_id: SessionId,
     /// The session's live binding.
     pub binding_id: RuntimeBindingId,
-    /// The person's message the cut lands before.
+    /// What the provider keeps.
+    pub boundary: RewindBoundary,
+    /// The selected message or the agreed turn's opener. Ignored at the start.
     pub target_message_id: String,
     /// The person's message that opened the turn the target rode in, where that is another
     /// message, so a driver whose provider keeps only a turn's first message id finds the turn.
@@ -27,10 +38,9 @@ pub struct RewindConversationParams {
     /// The provider's id of the turn that message opened or steered, as the daemon's log recorded
     /// its start, so a driver whose own record lost the message finds its turn by id.
     pub target_turn_id: Option<ProviderTurnId>,
-    /// Whether the person agreed to restart the provider at the message, which ends every command
-    /// and agent the session runs: the cut in place is always sent first, and only a refusal the
-    /// driver can answer by restarting on a copy of the conversation goes on to that restart.
-    pub is_restart_agreed: bool,
+    /// Permission to restart if the cut in place fails. The new process delivers only after
+    /// the queue records its binding and sets this to true. A closed sender abandons the fork.
+    pub restart: Option<watch::Receiver<bool>>,
 }
 
 /// What a rewind did: a cut landed in place or on a fork the session restarts on, a fallback the
@@ -42,10 +52,11 @@ pub enum RewindConversationResult {
         /// The binding the cut's restart runs under when the provider cut by forking, for the
         /// daemon to record in the cut's own write; `None` for a cut in place.
         fork: Option<ForkedBinding>,
-        /// The text of the message the cut removed, for the composer, where the provider returned
-        /// it.
-        cut_message_text: Option<String>,
     },
+    /// The source lost the message before the restart. The reason is for the person.
+    MessageMissing(&'static str),
+    /// The source file disappeared before the restart. The reason is for the person.
+    FileGone(&'static str),
     /// The driver was invoked and took a fallback instead.
     Degraded {
         /// The fallback it took.
@@ -70,8 +81,8 @@ pub enum RewindConversationResult {
 pub enum RewindTargetAsk {
     /// Before the cut is sent, since a cut sent for a message already cut away would cut again.
     BeforeCut,
-    /// Only once the cut came back [`RewindConversationResult::TargetNotHeld`], since the
-    /// provider checks every cut against its own live conversation first.
+    /// Read the record again on [`RewindConversationResult::TargetNotHeld`], since the
+    /// provider checks the live conversation on each cut.
     AfterRefusal,
 }
 
@@ -81,6 +92,12 @@ pub enum RewindTargetAsk {
 pub enum RewindTargetPresence {
     /// The conversation still holds the message, or the record does not show it cut.
     Held,
+    /// The record holds the message before a compaction. The cut may require a restart.
+    BeforeCompaction,
+    /// The record has no entry for the message. The reason is for the person.
+    MessageMissing(&'static str),
+    /// The conversation file is gone. The reason is for the person.
+    FileGone(&'static str),
     /// The conversation held the message and a cut took it: it already ends before it.
     CutAway,
     /// The provider's listing does not show the message, which may lag the record its cut reads,

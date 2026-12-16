@@ -21,6 +21,9 @@ export function encodePaneEntity(entity: EntityRef): PaneEntityRecord {
   return {
     entityKind: entity.kind,
     entityId: entity.id,
+    ...(entity.kind === "cloud-task" && "attempt" in entity && typeof entity.attempt === "number"
+      ? { attempt: entity.attempt }
+      : {}),
     ...(isWorkflowRunComparisonRef(entity)
       ? { ...encodePoint("from", entity.from), ...encodePoint("to", entity.to) }
       : {}),
@@ -36,6 +39,9 @@ export function readPaneEntityCandidate(entry: Readonly<Record<string, unknown>>
   const id = entry["entityId"];
   if (kind === undefined && id === undefined) {
     return undefined;
+  }
+  if (kind === "cloud-task") {
+    return { kind, id, attempt: entry["attempt"] };
   }
   return entry["fromPoint"] === undefined && entry["toPoint"] === undefined
     ? { kind, id }

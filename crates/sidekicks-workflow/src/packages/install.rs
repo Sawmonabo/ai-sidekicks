@@ -1,0 +1,304 @@
+//! The version folder is disposable. Write the completion marker last so a canceled install or
+//! a crash leaves a folder the next run knows to replace.
+
+use std::ffi::OsString;
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+use serde_json::json;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::ComposedText;
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use sidekicks_contracts::workflow::run::failures::{
+    WorkflowCodeInstallFailedDetails, WorkflowCodeInstallFailedReason,
+};
+use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
+use sidekicks_platforms::{PerSystem, volume_free_bytes};
+use sidekicks_std::error_description::describe_error;
+use sidekicks_std::missing_entry::MissingEntry as _;
+use sidekicks_store::data_folder::{workflow_folder, workflow_run_folder};
+use tokio_util::sync::CancellationToken;
+
+use super::CodePackages;
+use super::locks::{LockedPackages, write_manifest};
+use crate::engine::ports::{PortError, ScriptRuntime};
+use crate::kinds::code::Program;
+use crate::kinds::{StepFailure, coded_step_error};
+
+const UNPIN: &str = r"
+import {plugin} from 'bun';
+import imports from './imports.json';
+plugin({
+  name: 'step-imports',
+  setup(build) {
+    build.onResolve({filter: /@/}, ({path}) => {
+      if (Object.hasOwn(imports, path)) {
+        return {path: imports[path]};
+      }
+    });
+  }
+});
+";
+
+const PYTHON: PerSystem<&str> = PerSystem {
+    linux: "bin/python",
+    macos: "bin/python",
+    windows: "Scripts/python.exe",
+};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "kebab-case")]
+struct PythonLock {
+    requires_python: String,
+}
+
+/// The paths the approval, installer and sandbox must agree on.
+pub(crate) struct Installation {
+    folder: PathBuf,
+    definition: WorkflowDefinitionId,
+    /// The writable scratch folder for this execution alone.
+    pub(crate) temporary: tempfile::TempDir,
+    /// The command to authorize before installing.
+    pub(crate) argv: Vec<OsString>,
+}
+
+impl CodePackages {
+    /// Computes the interpreter and script paths without starting an install. Fails if the
+    /// daemon's Bun is unavailable.
+    pub(crate) async fn installation(
+        &self,
+        definition: WorkflowDefinitionId,
+        version: SafeInt<1>,
+        step: &WorkflowStepKey,
+        program: Program<'_>,
+    ) -> Result<Installation, PortError> {
+        // A node id is arbitrary text, including separators, parent references and device names.
+        let node = blake3::hash(step.node_id.as_str().as_bytes()).to_hex();
+        let folder = workflow_folder(&self.data_folder, &definition)
+            .join("versions")
+            .join(version.get().to_string())
+            .join("steps")
+            .join(node.as_str());
+        let run_folder = workflow_run_folder(&self.data_folder, &definition, &step.workflow_run_id);
+        tokio::fs::create_dir_all(&run_folder).await?;
+        // A run can write its own working folder. Create the step's directory exclusively so
+        // a symlink left there by another step cannot add a writable folder to the sandbox.
+        let temporary = tokio::task::spawn_blocking(move || {
+            tempfile::Builder::new()
+                .prefix(node.as_str())
+                .tempdir_in(run_folder)
+        })
+        .await??;
+        tokio::fs::create_dir(temporary.path().join("tmp")).await?;
+        let script = folder.join(program.file_name()).into_os_string();
+        let argv = match program.runtime {
+            ScriptRuntime::Bun => {
+                let mut config = OsString::from("--config=");
+                config.push(folder.join("bunfig.toml"));
+                vec![
+                    self.tools.bun().await?.into_os_string(),
+                    config,
+                    "--no-env-file".into(),
+                    "--no-install".into(),
+                    "--preload".into(),
+                    folder.join("unpin.js").into_os_string(),
+                    script,
+                ]
+            }
+            ScriptRuntime::Python => vec![
+                folder.join(".venv").join(PYTHON.native()).into_os_string(),
+                "-I".into(),
+                "-B".into(),
+                script,
+            ],
+        };
+        Ok(Installation {
+            folder,
+            definition,
+            temporary,
+            argv,
+        })
+    }
+
+    /// Installs once under the cache lock. On failure the next run starts clean, and no cache
+    /// is evicted to make room.
+    pub(crate) async fn install(
+        &self,
+        installation: &Installation,
+        program: Program<'_>,
+        packages: &LockedPackages,
+        cancel: &CancellationToken,
+    ) -> Result<(), PortError> {
+        let _folder = tokio::select! {
+            guard = self.folders.acquire(installation.definition) => guard,
+            () = cancel.cancelled() => return Err("package setup was canceled".into()),
+        };
+        let folder = installation.folder.as_path();
+        let marker = folder.join(".complete");
+        let fingerprint = program.fingerprint();
+        if tokio::fs::read_to_string(&marker)
+            .await
+            .none_if_missing()?
+            .as_ref()
+            == Some(&fingerprint)
+            && tokio::fs::try_exists(folder.join(program.file_name())).await?
+        {
+            return Ok(());
+        }
+        let _guard = tokio::select! {
+            guard = self.cache_lock(program.runtime).lock() => guard,
+            () = cancel.cancelled() => return Err("package setup was canceled".into()),
+        };
+        tokio::fs::remove_dir_all(folder).await.none_if_missing()?;
+        let install = async {
+            tokio::fs::create_dir_all(folder).await?;
+            program.write(folder).await?;
+            match packages {
+                LockedPackages::Bun { lock } => {
+                    self.install_bun(folder, program, lock, cancel).await?;
+                }
+                LockedPackages::Uv { lock } => self.install_python(folder, lock, cancel).await?,
+            }
+            tokio::fs::write(marker, fingerprint).await?;
+            Ok::<_, PortError>(())
+        }
+        .await;
+        if let Err(error) = install {
+            tokio::fs::remove_dir_all(folder)
+                .await
+                .none_if_missing()
+                .map_err(|cleanup| {
+                    format!("{error}. Removing the partial install failed. {cleanup}")
+                })?;
+            return Err(error);
+        }
+        self.apply_cache_limit(program.runtime).await
+    }
+
+    /// The step's install refusal, including free space only after the tool reported no room.
+    pub(crate) async fn install_failure(&self, error: PortError) -> StepFailure {
+        let detail = describe_error(&*error);
+        let lower = detail.to_ascii_lowercase();
+        let no_room = error
+            .downcast_ref::<std::io::Error>()
+            .is_some_and(|error| error.kind() == std::io::ErrorKind::StorageFull)
+            || [
+                "enospc",
+                "no space left",
+                "not enough space",
+                "disk full",
+                "disk is full",
+            ]
+            .iter()
+            .any(|message| lower.contains(message));
+        let (reason, message) = if no_room {
+            let folder = self.data_folder.clone();
+            let reading = tokio::task::spawn_blocking(move || volume_free_bytes(&folder)).await;
+            let free = match reading {
+                Ok(Ok(bytes)) => format!("{} MB free.", bytes / 1_000_000),
+                Ok(Err(error)) => format!("Free space could not be read. {error}"),
+                Err(error) => format!("Free space could not be read. {error}"),
+            };
+            (
+                WorkflowCodeInstallFailedReason::DiskSpace,
+                format!(
+                    "Not enough disk space to install this step's packages. {free} Free up space or \
+                 clear the package caches in Settings › Runtime, then retry."
+                ),
+            )
+        } else {
+            (
+                WorkflowCodeInstallFailedReason::ToolError,
+                format!("Package install failed. {detail}"),
+            )
+        };
+        let details = WorkflowCodeInstallFailedDetails {
+            reason,
+            detail: ComposedText::new(detail).expect("the install error has a message"),
+        };
+        StepFailure::Failed(Box::new(coded_step_error(
+            RefusalCode::WorkflowCodeInstallFailed,
+            message,
+            json!(details),
+            None,
+        )))
+    }
+
+    async fn install_bun(
+        &self,
+        folder: &Path,
+        program: Program<'_>,
+        lock: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), PortError> {
+        let scan = self.scan_bun(program, folder, cancel).await?;
+        if scan.dependencies.is_empty() != lock.is_empty() {
+            return Err("The Bun lock does not match the program's imports.".into());
+        }
+        write_manifest(folder, &scan.dependencies).await?;
+        tokio::fs::write(
+            folder.join("imports.json"),
+            serde_json::to_vec(&scan.imports)?,
+        )
+        .await?;
+        tokio::fs::write(folder.join("unpin.js"), UNPIN).await?;
+        if !lock.is_empty() {
+            tokio::fs::write(folder.join("bun.lock"), lock).await?;
+            self.command(
+                ScriptRuntime::Bun,
+                folder,
+                &["install", "--frozen-lockfile"],
+                cancel,
+            )
+            .await?;
+        }
+        Ok(())
+    }
+
+    async fn install_python(
+        &self,
+        folder: &Path,
+        lock: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), PortError> {
+        let python: PythonLock = toml::from_str(lock)?;
+        tokio::fs::write(folder.join("step.py.lock"), lock).await?;
+        let runtime = ScriptRuntime::Python;
+        self.command(
+            runtime,
+            folder,
+            &[
+                "export",
+                "--script",
+                "step.py",
+                "--locked",
+                "--output-file",
+                "requirements.txt",
+            ],
+            cancel,
+        )
+        .await?;
+        self.command(
+            runtime,
+            folder,
+            &["venv", "--python", &python.requires_python, ".venv"],
+            cancel,
+        )
+        .await?;
+        self.command(
+            runtime,
+            folder,
+            &[
+                "pip",
+                "sync",
+                "--require-hashes",
+                "--allow-empty-requirements",
+                "requirements.txt",
+            ],
+            cancel,
+        )
+        .await?;
+        Ok(())
+    }
+}

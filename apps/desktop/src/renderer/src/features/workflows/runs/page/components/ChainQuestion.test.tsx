@@ -6,8 +6,6 @@
 import { act, fireEvent, render, screen, waitFor } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
-import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
-
 import { bridgeWrapper } from "#test/helpers/app/frame-fixtures.js";
 import { bridgeAnswering } from "#test/helpers/fixture/bridge.js";
 import { WORKFLOW_FIXTURE_NOW_MS } from "#fixtures/data/workflow/clock.js";
@@ -28,14 +26,14 @@ const GATE_RESOLVE_DELAY_MS = 200;
 /** A day after the chain started, so its start names its day. */
 const NEXT_DAY_MS = WORKFLOW_FIXTURE_NOW_MS + MILLISECONDS_PER_DAY;
 
-function heldChainRun(): WorkflowRunReadResponse {
+function heldChainRun() {
   const record = WORKFLOW_RUN_RECORDS.find(
     (run) => run.read.workflowRunId === WORKFLOW_RUN_IDS.chainHeld,
   );
-  if (record?.read.chainQuestion === undefined) {
+  if (record?.read.chainQuestion === undefined || record.read.chainRoot === undefined) {
     throw new Error("the fixture's held chain carries no question");
   }
-  return record.read;
+  return { chainRoot: record.read.chainRoot, startedAt: record.read.startedAt };
 }
 
 describe("the chain's question", () => {

@@ -12,8 +12,6 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::Map;
-use sidekicks_contracts::agent::definition::AgentId;
-use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::approval::ApprovalRequestId;
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::question::QuestionId;
@@ -21,7 +19,6 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::id::mint_uuid_v7;
 #[cfg(test)]
 use sidekicks_contracts::wire::text::FreeFormText;
 #[cfg(test)]
@@ -37,17 +34,19 @@ use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_provider::run::posture::{ExecutionPostureService, compose_execution_posture};
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
-use sidekicks_session::directory::provider_port::{OpeningToolServers, SessionProviderOpening};
+use sidekicks_session::directory::provider_port::{OpeningSource, SessionProviderOpening};
 use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
+use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
 use sidekicks_session::run::epochs::ExecutionEpochs;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::appender::SessionEventAppender;
+use sidekicks_store::events::session::read::session_read_bound;
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use tokio_util::sync::CancellationToken;
 
@@ -103,65 +102,67 @@ pub(crate) fn read_notices(
         .collect()
 }
 
-/// Composes every session's opening on the table's first provider, read-only in a plain project, on
-/// the account it is given, with the stored tool servers it is handed and none composed.
-pub fn test_opening_composer() -> ProviderSessionOpeningComposer {
-    Arc::new(|session_id, lead, provider_account_id, tool_servers| {
+/// Composes the requested or stored lead read-only in a plain project, with the given account
+/// and tool servers. Fails when no lead can be read for a resume.
+pub fn test_opening_composer(pool: Arc<DatabaseReadPool>) -> ProviderSessionOpeningComposer {
+    Arc::new(move |session_id, lead, provider_account_id, tool_servers| {
+        let pool = Arc::clone(&pool);
         async move {
-            let mut opening = SessionProviderOpening {
-                provider: first_provider(),
+            let lead = match lead {
+                Some(lead) => lead,
+                None => pool
+                    .read(ReadLength::Short, move |reader| {
+                        let bound = session_read_bound(|_| None, &session_id, None);
+                        Ok::<_, Box<dyn Error + Send + Sync>>(read_session_lead(
+                            reader,
+                            &session_id,
+                            bound,
+                        )?)
+                    })
+                    .await?
+                    .ok_or("the test session has no lead")?,
+            };
+            let binding = lead.binding;
+            Ok(SessionProviderOpening {
+                provider: binding.provider_name,
                 git_folder: None,
                 create_params: CreateSessionParams {
                     session_id,
-                    agent_id: AgentId::new(&mint_uuid_v7().to_string())
-                        .expect("a minted UUID is an agent id"),
+                    agent_id: lead.agent_id,
                     config: Map::new(),
-                    model: ProviderToken::new("test-model".to_owned()).expect("a model token"),
-                    effort: Some(RequestedEffort::Level(
-                        ProviderToken::new("high".to_owned()).expect("an effort token"),
-                    )),
-                    larger_window: None,
+                    model: binding.model_id,
+                    effort: binding.effort.map(RequestedEffort::from_token),
+                    larger_window: binding.larger_window,
                     execution_posture: Some(compose_execution_posture(
                         PermissionLevel::Readonly,
                         None,
                     )),
                     mode: SessionMode::Build,
-                    output_speed: None,
-                    options: Vec::new(),
+                    output_speed: binding.output_speed,
+                    options: binding
+                        .options
+                        .map_or_default(|values| values.as_slice().to_vec()),
                     row_values: ProviderRowValues::default(),
                     callback_tools: None,
                     subagent_policy: None,
                     auto_compact_percent: None,
                     tool_servers: match tool_servers {
-                        OpeningToolServers::Stored(stored) => stored,
-                        OpeningToolServers::Composed => None,
+                        OpeningSource::Stored(stored) => stored,
+                        OpeningSource::Composed | OpeningSource::Workflow(_) => None,
                     },
+                    agent_pack: Vec::new(),
+                    agent_settings: None,
                     output_schema: None,
                     provider_account_id,
-                    account_pin: SessionAccountPin::Pinned,
+                    account_pin: if binding.provider_account_id.is_some() {
+                        SessionAccountPin::Pinned
+                    } else {
+                        SessionAccountPin::FollowsCurrent
+                    },
                     on_mcp_server_status: None,
                 },
                 function_legs_for: Arc::new(|_| ResumeFunctionLegs::default()),
-            };
-            if let Some(lead) = lead {
-                opening.provider = lead.binding.provider_name;
-                let params = &mut opening.create_params;
-                params.agent_id = lead.agent_id;
-                params.model = lead.binding.model_id;
-                params.effort = lead.binding.effort.map(RequestedEffort::from_token);
-                params.larger_window = lead.binding.larger_window;
-                params.output_speed = lead.binding.output_speed;
-                params.options = lead
-                    .binding
-                    .options
-                    .map_or_default(|values| values.as_slice().to_vec());
-                params.account_pin = if lead.binding.provider_account_id.is_some() {
-                    SessionAccountPin::Pinned
-                } else {
-                    SessionAccountPin::FollowsCurrent
-                };
-            }
-            Ok(opening)
+            })
         }
         .boxed()
     })
@@ -334,14 +335,15 @@ pub fn test_provider_sessions(
         ))),
     ));
     Arc::new(ProviderSessions::new(ProviderSessionsDeps {
-        pool,
+        data_folder: std::path::PathBuf::new(),
+        pool: Arc::clone(&pool),
         appender: Arc::new(SessionEventAppender::new(
             event_log,
             SESSION_EVENT_VERSION.clone(),
         )),
         binding_cursors,
         providers,
-        compose_opening: test_opening_composer(),
+        compose_opening: test_opening_composer(pool),
         read_git_folder: test_git_folder_reader(),
         transition_lock: Arc::new(KeyedLock::new()),
         process_follower: Arc::new(RecordedProcessFollowing::default()),

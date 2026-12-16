@@ -153,6 +153,9 @@ fn refused_turn_error(error: ConversationCutError) -> QueueError {
         | ConversationCutError::MessageNotQueued
         | ConversationCutError::TurnOpen { .. }
         | ConversationCutError::CompanionRefused { .. }
+        | ConversationCutError::MessageMissing(_)
+        | ConversationCutError::FileGone(_)
+        | ConversationCutError::Damaged
         | ConversationCutError::CutPastPoint
         | ConversationCutError::NoLiveBinding
         | ConversationCutError::Fence(_)

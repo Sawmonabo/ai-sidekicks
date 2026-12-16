@@ -13,7 +13,11 @@ use std::time::Duration;
 
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::ProjectId;
-use sidekicks_contracts::repo::clone::{CloneLine, ProjectCloneFailedStep, ProjectCloneStatus};
+use sidekicks_contracts::repo::clone::{
+    CloneLine, ClonePullId, ProjectCloneCancelRequest, ProjectCloneCanceledStep,
+    ProjectCloneFailedStep, ProjectCloneStatus,
+};
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_platforms::ChildExit;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -25,7 +29,7 @@ use tokio_util::task::TaskTracker;
 use tracing::warn;
 
 use crate::clone::askpass::broker::{AskpassBroker, AskpassBrokerError, AskpassOwnerIdError};
-use crate::clone::card::{ActivityStep, CloneActivity, CloneCards, clone_line, status_of_outcome};
+use crate::clone::card::{CloneActivity, CloneCards, clone_line, status_of_outcome};
 use crate::clone::destination::{
     DestinationState, StagedClone, StagedCloneError, StagedFolder, address_without_credentials,
     make_staged_clone, move_staged_clone_into_place, name_staged_clone, read_destination_state,
@@ -78,6 +82,8 @@ pub(crate) struct CutShortFolder {
 
 /// A clone to run: its project, the address as typed, and the destination it is moved to.
 pub(crate) struct CloneJob {
+    /// The submission that owns this run, independent of later starts naming the same project.
+    pub(crate) key: ClientUuid,
     /// The cloning project.
     pub(crate) project_id: ProjectId,
     /// The address, handed to git as typed.
@@ -176,7 +182,9 @@ impl CloneRuns {
     /// Starts `clone` on a task of its own, its card cloning; a clone or pull already running on
     /// the card keeps it, and nothing starts.
     pub(crate) fn start_clone(self: &Arc<Self>, clone: CloneJob) {
-        let activity = CloneActivity::new(ActivityStep::Clone);
+        let activity = CloneActivity::new(ProjectCloneCancelRequest::Start {
+            client_idempotency_key: clone.key.clone(),
+        });
         let (cancel, ended) = (activity.cancel().clone(), activity.ended().clone());
         if !self.cards.begin(
             clone.project_id,
@@ -201,7 +209,10 @@ impl CloneRuns {
         root: PathBuf,
         place: Option<Place>,
     ) {
-        let activity = CloneActivity::new(ActivityStep::LargeFiles);
+        let activity = CloneActivity::new(ProjectCloneCancelRequest::LargeFiles {
+            project_id,
+            pull_id: ClonePullId::try_from(mint_uuid_v7()).expect("a minted UUID is a pull id"),
+        });
         let (cancel, ended) = (activity.cancel().clone(), activity.ended().clone());
         if !self.cards.begin(project_id, activity, None) {
             return;
@@ -214,7 +225,10 @@ impl CloneRuns {
                 .await
             {
                 Ok(()) => ProjectCloneStatus::Done { project_id },
-                Err(CloneRunError::Canceled) => ProjectCloneStatus::Canceled { project_id },
+                Err(CloneRunError::Canceled) => ProjectCloneStatus::Canceled {
+                    project_id,
+                    step: ProjectCloneCanceledStep::LargeFiles,
+                },
                 Err(error) => ProjectCloneStatus::Failed {
                     project_id,
                     step: ProjectCloneFailedStep::LargeFiles,
@@ -382,6 +396,7 @@ impl CloneRuns {
         cancel: &CancellationToken,
         staged: &mut Option<StagedFolder>,
     ) -> Result<bool, CloneRunError> {
+        check_canceled(cancel)?;
         let has_large_files = is_large_files_installed(&self.git, None).await?;
         // The folder may have filled since the start looked; what is there now is not the clone's.
         if read_destination_state(&clone.destination).await? == DestinationState::Taken {
@@ -413,9 +428,7 @@ impl CloneRuns {
         let ran = self
             .run_git_followed(clone.project_id, None, call, cancel)
             .await;
-        if cancel.is_cancelled() {
-            return Err(CloneRunError::Canceled);
-        }
+        check_canceled(cancel)?;
         match ran {
             Ok(()) => {}
             // A clone the service's stop ended reads as one a restart cut short, with no line.
@@ -426,6 +439,7 @@ impl CloneRuns {
         }
         if has_large_files {
             for repository in clone_repositories(&self.git, None, &made.path).await? {
+                check_canceled(cancel)?;
                 self.git
                     .run(
                         None,
@@ -436,10 +450,12 @@ impl CloneRuns {
         }
         let is_missing_large_files =
             !has_large_files && keeps_large_files(&self.git, None, &made.path).await?;
+        check_canceled(cancel)?;
         let placed = move_staged_clone_into_place(&made, &clone.destination)
             .await?
             .ok_or(CloneRunError::DestinationFilled)?;
         *staged = Some(StagedFolder::Made(placed));
+        check_canceled(cancel)?;
         // The last step that can fail: once attached, the folder is the project's and stays.
         self.projects
             .attach_cloned_project(clone.project_id, &clone.destination)
@@ -486,6 +502,7 @@ impl CloneRuns {
         cancel: &CancellationToken,
     ) -> Result<(), CloneRunError> {
         for repository in clone_repositories(&self.git, place, root).await? {
+            check_canceled(cancel)?;
             self.git
                 .run(
                     place,
@@ -500,9 +517,7 @@ impl CloneRuns {
                     cancel,
                 )
                 .await;
-            if cancel.is_cancelled() {
-                return Err(CloneRunError::Canceled);
-            }
+            check_canceled(cancel)?;
             ran?;
         }
         Ok(())
@@ -517,6 +532,7 @@ impl CloneRuns {
         call: GitCall,
         cancel: &CancellationToken,
     ) -> Result<(), CloneRunError> {
+        check_canceled(cancel)?;
         let owner = {
             let askpass = lock(&self.askpass);
             let Some(broker) = askpass.as_ref() else {
@@ -553,6 +569,13 @@ impl CloneRuns {
             .expect("an exit's description has words");
         Err(CloneRunError::GitFailed(line))
     }
+}
+
+fn check_canceled(cancel: &CancellationToken) -> Result<(), CloneRunError> {
+    if cancel.is_cancelled() {
+        return Err(CloneRunError::Canceled);
+    }
+    Ok(())
 }
 
 // The failure line of a clone whose staged folder could not be removed.
@@ -601,4 +624,5 @@ fn status_of_end(project_id: ProjectId, end: &CloneEnd) -> ProjectCloneStatus {
         CloneEnd::Canceled => status_of_outcome(project_id, CloneOutcome::Canceled, None),
         CloneEnd::Interrupted => status_of_outcome(project_id, CloneOutcome::Interrupted, None),
     }
+    .expect("a clone end is never a running record")
 }

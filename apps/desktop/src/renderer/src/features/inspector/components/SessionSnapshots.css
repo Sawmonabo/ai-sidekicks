@@ -1,0 +1,20 @@
+.meridian-snapshots {
+  margin-block-start: var(--meridian-space-3);
+  font-size: var(--meridian-text-sm);
+  overflow-wrap: anywhere;
+}
+
+.meridian-snapshots__list {
+  display: grid;
+  gap: var(--meridian-space-2);
+  margin-block: var(--meridian-space-2);
+  list-style: none;
+  padding: 0;
+}
+
+.meridian-snapshots__row {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--meridian-space-2);
+}

@@ -288,6 +288,11 @@ impl QueuedMarksWrite {
 }
 
 impl TurnCapture {
+    /// Reads saved turn trees during recovery, through the same service that wrote them.
+    pub(crate) fn snapshots(&self) -> &TurnSnapshotService {
+        &self.snapshots
+    }
+
     /// The capture reading runs and their logs through `pool`, no log read passing where
     /// `read_damaged_from_sequence` stops a damaged session, capturing through `snapshots` into
     /// each session's storage folder under `data_folder`, and recording each turn end it could not

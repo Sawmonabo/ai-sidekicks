@@ -25,7 +25,6 @@ import {
 } from "../../helpers/session/store/fixtures.js";
 import {
   createWorkflowCommandTargets,
-  registerWorkflowPanes,
   registerWorkflowScreens,
 } from "#renderer/features/workflows/index.js";
 import { PaneRegistry } from "#renderer/registries/panes/registry.js";
@@ -34,13 +33,6 @@ import { UPDATE_NOT_READ } from "#test/helpers/update-reading.js";
 import { resolvedScreenBody } from "./pane-body-resolution.js";
 import { COMPOSED_ENTITY_PROJECTORS } from "./projector-composition.js";
 import { type MountedView } from "./queries.js";
-
-/** A registry carrying exactly this feature's pane claims, built per call so no state is shared. */
-function workflowPaneRegistry(): PaneRegistry {
-  const registry = new PaneRegistry();
-  registerWorkflowPanes(registry);
-  return registry;
-}
 
 /** The UI-state store over the page's database a mount hands its view, closed at test end. */
 function openUiStateStore(): UiStateStore {
@@ -81,7 +73,7 @@ function screenContext(bridge: PlatformBridge, route: AppRoute): ScreenContext {
       projectors: COMPOSED_ENTITY_PROJECTORS,
     }),
     hasServiceAnswered: true,
-    paneRegistry: workflowPaneRegistry(),
+    paneRegistry: new PaneRegistry(),
     uiStateStore,
     draftStore: new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT }),
     lastSettingsPage: new LastSettingsPage(uiStateStore),

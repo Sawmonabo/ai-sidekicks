@@ -1,7 +1,7 @@
 //! The read of the person's own Codex MCP config: one `config/read` per attached root on the
 //! person's own Codex folder, each server's view taken from Codex's own merge, or from its own
 //! layer where another binding takes its place, and its bindings from the layers that declare it,
-//! plus the servers of the plugins in the daemon's plugin home. Every credential-bearing value is
+//! plus the servers of the plugins in the terminal's Codex folder. Every credential-bearing value is
 //! dropped at the read: a declaration keeps names only.
 
 use std::path::{Path, PathBuf};
@@ -15,7 +15,7 @@ use sidekicks_provider::driver::mcp_server::read::{
 
 use crate::config_read::{CodexConfigRead, read_codex_config};
 use crate::mcp::config::attribution::{attribute_codex_mcp_servers, find_plugin_switch_offs};
-use crate::mcp::config::plugins::read_plugin_server_entries;
+use crate::mcp::config::plugins::{CodexPluginServer, read_plugin_server_entries};
 use crate::mcp::config::server_entry::CodexServerTransport;
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
@@ -23,7 +23,7 @@ use crate::transport::connection::CodexAppServerConnection;
 pub(super) mod attribution;
 pub(super) mod compose;
 pub(super) mod observe;
-pub(super) mod plugins;
+pub(crate) mod plugins;
 mod project_file;
 pub(crate) mod server_entry;
 mod write;
@@ -110,14 +110,14 @@ impl CodexMcpConfigReading {
 
 /// Reads the person's Codex MCP config over `connection`, a service on the person's own Codex
 /// folder: one `config/read` with its layers at each of `roots`, or once at `home` when none is
-/// attached, then the servers of the plugins in `plugin_home`, the daemon's plugin home. Fails as a
+/// attached, then the servers of the plugins in `plugin_home`, the terminal's Codex folder. Fails as a
 /// read fails; a plugin whose files cannot be read is logged and skipped.
 pub(crate) async fn read_codex_mcp_config(
     connection: &CodexAppServerConnection,
     home: &Path,
     plugin_home: &Path,
     roots: &[CodexMcpRoot],
-) -> Result<CodexMcpConfigReading, CodexError> {
+) -> Result<(CodexMcpConfigReading, Vec<CodexPluginServer>), CodexError> {
     let mut reads = Vec::with_capacity(roots.len().max(1));
     if roots.is_empty() {
         reads.push(CodexRootConfigRead {
@@ -132,7 +132,8 @@ pub(crate) async fn read_codex_mcp_config(
         });
     }
     let mut reading = attribute_codex_mcp_servers(&reads);
-    for mut server in read_plugin_server_entries(plugin_home).await {
+    let mut servers = read_plugin_server_entries(connection, plugin_home).await?;
+    for server in &mut servers {
         server.declaration.disabled_in = find_plugin_switch_offs(
             &reads,
             &server.plugin_key,
@@ -143,12 +144,13 @@ pub(crate) async fn read_codex_mcp_config(
                 .transports
                 .push((server.declaration.binding.clone(), transport));
         }
-        reading
-            .plugin_keys
-            .push((server.declaration.binding.clone(), server.plugin_key));
-        reading.declarations.push(server.declaration);
+        reading.plugin_keys.push((
+            server.declaration.binding.clone(),
+            server.plugin_key.clone(),
+        ));
+        reading.declarations.push(server.declaration.clone());
     }
-    Ok(reading)
+    Ok((reading, servers))
 }
 
 #[cfg(test)]

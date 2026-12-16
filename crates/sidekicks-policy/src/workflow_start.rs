@@ -1,10 +1,11 @@
-//! Whether a workflow run that an agent or a trigger asks for may start. The person's own starts,
-//! from any of their devices, pass no policy check and never come here.
+//! Rules for a workflow call from an agent or trigger. A person's own starts bypass these checks.
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::session::id::UserId;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 
 use crate::authorizer::{Authorizer, PolicyDecision, PolicyRequest, PolicyResource};
 
@@ -25,30 +26,66 @@ pub struct WorkflowStart<'a> {
 /// a trigger was armed still stops its next run; a start whose owner did not resolve is denied
 /// without evaluation, and a posture that does not convert to the rules' context is a deny.
 pub fn check_workflow_start(authorizer: &Authorizer, start: WorkflowStart<'_>) -> PolicyDecision {
-    let Some(owner) = start.owner else {
-        return PolicyDecision::Deny {
-            errors: vec!["the machine's owning user did not resolve".to_owned()],
+    WorkflowAction::Start(*start.workflow_id).check(authorizer, start.owner, start.posture)
+}
+
+/// Checks each arming against the owning user's authoring policy.
+pub fn check_workflow_author(authorizer: &Authorizer, start: WorkflowStart<'_>) -> PolicyDecision {
+    WorkflowAction::Author(*start.workflow_id).check(authorizer, start.owner, start.posture)
+}
+
+/// The action requested by the caller and the precise resource it affects.
+#[derive(Clone, Copy, Debug)]
+pub enum WorkflowAction {
+    /// Change a workflow or share its results.
+    Author(WorkflowDefinitionId),
+    /// Start a run or a node run.
+    Start(WorkflowDefinitionId),
+    /// Cancel one run.
+    Cancel(WorkflowRunId),
+    /// Resume one run.
+    Resume(WorkflowRunId),
+}
+
+impl WorkflowAction {
+    /// Checks the action against the owner's rules. A missing owner or invalid context denies it.
+    pub fn check(
+        self,
+        authorizer: &Authorizer,
+        owner: Option<&UserId>,
+        posture: Option<&ExecutionPosture>,
+    ) -> PolicyDecision {
+        let (action, entity_type, id) = match self {
+            Self::Start(id) => ("workflow::start", "Workflow", id.text()),
+            Self::Author(id) => ("workflow::author", "Workflow", id.text()),
+            Self::Cancel(id) => ("workflow::cancel", "WorkflowRun", id.text()),
+            Self::Resume(id) => ("workflow::resume", "WorkflowRun", id.text()),
         };
-    };
-    // The posture's wire form is the rules' `Posture` type.
-    let context = match start.posture.map(serde_json::to_value).transpose() {
-        Ok(Some(posture)) => Value::Object(Map::from_iter([("posture".to_owned(), posture)])),
-        Ok(None) => Value::Object(Map::new()),
-        Err(error) => {
+        let Some(owner) = owner else {
             return PolicyDecision::Deny {
-                errors: vec![error.to_string()],
+                errors: vec!["the machine's owning user did not resolve".to_owned()],
             };
-        }
-    };
-    authorizer.decide(PolicyRequest {
-        principal: owner,
-        action: "workflow::start",
-        resource: PolicyResource {
-            entity_type: "Workflow",
-            id: start.workflow_id.text().as_str(),
-        },
-        context,
-    })
+        };
+        // The posture's wire form is the rules' `Posture` type.
+        let context = match posture.map(serde_json::to_value).transpose() {
+            Ok(Some(posture)) => Value::Object(Map::from_iter([("posture".to_owned(), posture)])),
+            Ok(None) => Value::Object(Map::new()),
+            Err(error) => {
+                return PolicyDecision::Deny {
+                    errors: vec![error.to_string()],
+                };
+            }
+        };
+        authorizer.decide(PolicyRequest {
+            principal: owner,
+            action,
+            resource: PolicyResource {
+                entity_type,
+                id: id.as_str(),
+            },
+            context,
+        })
+    }
 }
 
 #[cfg(test)]

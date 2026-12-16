@@ -23,6 +23,9 @@ import { resolveAddressedRun } from "./addressed-run.js";
 /** A composer addressed at the session, while the lead has no live run. */
 export interface ComposerSessionTarget {
   readonly kind: "session";
+  /** A resting session still has a lead and offers its commands. */
+  readonly providerName?: ProviderId | undefined;
+  readonly agentId?: string | undefined;
   readonly sessionId: string;
 }
 
@@ -72,7 +75,12 @@ export function resolveComposerTarget(input: ComposerTargetInput): ComposerTarge
       targetRunId: run.id,
     };
   }
-  return { kind: "session", sessionId: input.sessionId };
+  return {
+    kind: "session",
+    sessionId: input.sessionId,
+    agentId: leadAgentId,
+    providerName: readLeadProviderId(input.standingEvents),
+  };
 }
 
 /**

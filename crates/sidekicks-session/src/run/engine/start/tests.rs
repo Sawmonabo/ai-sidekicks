@@ -54,7 +54,7 @@ async fn a_provider_report_during_a_start_waits_for_its_running_write() {
         running_statements: None,
     };
 
-    let report_during_start = async {
+    let report_during_start = Box::pin(async {
         driver_has_started
             .await
             .expect("the driver's start is reached");
@@ -73,7 +73,7 @@ async fn a_provider_report_during_a_start_waits_for_its_running_write() {
                 .expect("the start still waits in its driver");
         };
         tokio::join!(report, release).0
-    };
+    });
     let (started, reported) = tokio::time::timeout(SETTLE_WAIT, async {
         tokio::join!(Box::pin(engine.start_run(request)), report_during_start)
     })

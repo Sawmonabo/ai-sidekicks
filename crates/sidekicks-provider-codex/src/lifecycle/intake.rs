@@ -1,24 +1,5 @@
-//! One Codex session's task, the only reader of its queue: it holds the session's record, routing
-//! band and turn waits, and handles each frame, ask and call in arrival order. A frame first opens
-//! the run of a turn Codex started by itself, then feeds the speed, effort and profile readings,
-//! then is routed and delivered; what its delivery reports is applied after: each context-window
-//! reading filed on its turn's run, the queue told of each steer Codex echoed, each ended turn's
-//! route retired, its end recorded where no run moved, its pause or continue acted on and its owed
-//! fork let go, each turn's readings and the session's context reading published, and the spend it
-//! metered recorded in metering order. Each settled step publishes the session's context reading
-//! again with no usage when its model or window changed, and whether a compaction item is open on
-//! its conversation when that changed. The driver's own calls on the record take their place among
-//! the frames too. Each completed response the export or a rollout file states is priced as it
-//! arrives, with its sighting, which the usage record passes over where another sighting of the
-//! same request was priced first; one the session cannot file, its record let go or no run's
-//! binding to file on, is charged as its account's spend outside any session through the session's
-//! recorder, after the spend metered before it, at the region its rows are stamped with, read
-//! before the charge goes out.
-//!
-//! A full usage queue holds the task until the sink takes a batch, so no spend is lost: while the
-//! database writer stalls, this session's frames, asks and calls wait behind it, as every other
-//! write of the session would. Its inbound queue stays unbounded, since the connection's reader
-//! serves every session of the service, and is logged as it grows past each depth mark.
+//! One session's task processes frames and calls in arrival order. It records usage before
+//! retiring each turn's routes and waits for space in the recorder so no charge is lost.
 
 use std::error::Error;
 use std::path::PathBuf;
@@ -27,9 +8,7 @@ use std::sync::{Arc, Weak};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::value::RawValue;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::port::usage_sink::{MeteredUsage, UsageSink};
@@ -41,12 +20,10 @@ use crate::app_server_protocol::{
     ITEM_COMPLETED_METHOD, SKILLS_CHANGED_METHOD, THREAD_SETTINGS_UPDATED_METHOD,
     TURN_COMPLETED_METHOD, TURN_STARTED_METHOD,
 };
-use crate::compaction::turn::CodexCompaction;
-use crate::delivery::frames::turns::codex_compaction_wait_key;
+use crate::delivery::failure_cause::settle_window_cuts;
 use crate::lifecycle::CodexDriverParts;
 use crate::lifecycle::account_move::CodexBindingMove;
 use crate::lifecycle::intake::routed_frames::{CodexRoutedFramesIntake, apply_codex_routed_frames};
-use crate::mcp::live_switch::switch_codex_session_servers;
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
 use crate::output_speed::observe_codex_output_speed_frame;
 use crate::pricing::CodexRecorderPricing;
@@ -56,28 +33,23 @@ use crate::server_requests::{CodexInboundServerRequest, CodexServerRequestDecisi
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::calls::{CodexSessionTask, run_codex_session_call};
 use crate::session::context_reading::{CodexContextStart, CodexSessionContextReadings};
-use crate::session::controls::{
-    move_codex_permission_level, observe_codex_reasoning_effort, update_codex_session_mode,
-};
-use crate::session::establishment::continuation::settle_owed_codex_continuation;
+use crate::session::controls::observe_codex_reasoning_effort;
 use crate::session::inbound::{
     CodexAccountMove, CodexSessionCall, CodexSessionInboundHandler, CodexSessionInboundReceiver,
     drain_codex_session_inbound,
 };
 use crate::session::level_fallback::follow_owed_fallback_level;
-use crate::session::lifecycle_call::{
-    CodexConversationReading, CodexLifecycleCall, CodexRunningCommandReading,
-};
+use crate::session::lifecycle_call::CodexLifecycleCall;
 use crate::session::slots::{CodexSessionLetGo, let_go_codex_session};
 use crate::session::state::CodexSessionRecord;
 use crate::session::thread_turns::{CodexSettledTurn, CodexThreadTurns, TurnFrame};
 use crate::telemetry::exported_response::CodexExportedResponse;
 use crate::telemetry::sessionless_spend::{CodexSessionlessSpend, CodexSightedResponse};
 use crate::thread::permission_profiles;
-use crate::thread::settings::choose_codex_mode_effort;
 use crate::transport::connection::{CodexForgottenRequest, read_codex_object};
 use crate::transport::diagnostics::{CodexDeliveryPort, CodexTransportDiagnostic};
 
+mod controls;
 mod exported_responses;
 pub(crate) mod routed_frames;
 
@@ -153,10 +125,8 @@ impl CodexUnfiledPlace {
 }
 
 impl CodexSessionIntake {
-    /// The task of `record`'s session, routing through `routing`, its context reading starting as
-    /// `context_start` says, with the record's view shown now, so the session reads live as soon
-    /// as its opening returns, before the task first runs, and a level Codex fell back to handed
-    /// to the daemon's follow.
+    /// Publishes the session's live view and any fallback level before its opening returns,
+    /// then creates its task with the current routing and context readings.
     pub(crate) fn new(
         mut record: CodexSessionRecord,
         routing: CodexSessionRouting,
@@ -190,7 +160,7 @@ impl CodexSessionIntake {
         routed: CodexRoutedFrames,
     ) {
         self.apply(routed).await;
-        self.settle();
+        self.settle().await;
         drain_codex_session_inbound(receiver, &mut self).await;
     }
 
@@ -209,10 +179,21 @@ impl CodexSessionIntake {
 
     // What a delivery reported, applied in delivery order; the session's context reading
     // published from each usage report, and the spend it metered recorded.
-    async fn apply(&mut self, routed: CodexRoutedFrames) {
+    async fn apply(&mut self, mut routed: CodexRoutedFrames) {
         let Some(record) = self.record.as_mut() else {
             return;
         };
+        settle_window_cuts(
+            &mut routed,
+            CodexSessionTask {
+                record,
+                routing: &mut self.routing,
+                waiters: &mut self.waiters,
+                context_readings: &self.context_readings,
+            },
+            &self.parts.calls.forks,
+        )
+        .await;
         let parts = &self.parts;
         for reading in &routed.context_windows {
             self.context_readings.publish_report(parts, record, reading);
@@ -387,8 +368,13 @@ impl CodexSessionIntake {
 
     // The waits each item may have answered settled, the record's view shown as it stands, and a
     // level Codex fell back to handed to the daemon's follow.
-    fn settle(&mut self) {
+    async fn settle(&mut self) {
         if let Some(record) = &mut self.record {
+            if let Some(kept_turns) = record.pending_context_cut.take() {
+                self.context_readings
+                    .restore_after_cut(&self.parts, kept_turns)
+                    .await;
+            }
             self.waiters.settle(record);
             self.parts.views.show(record);
             follow_owed_fallback_level(&self.parts, record);
@@ -451,6 +437,9 @@ impl CodexSessionIntake {
         )
         .await;
         if method == SKILLS_CHANGED_METHOD {
+            if let Some(packs) = parts.ports.session_packs.port() {
+                packs.skills_changed();
+            }
             parts.provider_commands.refresh(self.session_id);
         }
         observe_codex_session_frame(record, &method, &params);
@@ -497,139 +486,6 @@ impl CodexSessionIntake {
         }
     }
 
-    async fn handle_lifecycle(&mut self, call: CodexLifecycleCall) {
-        let Some(record) = self.record.as_mut() else {
-            // A dropped reply tells the caller the record is gone.
-            return;
-        };
-        let parts = Arc::clone(&self.parts);
-        match call {
-            CodexLifecycleCall::BeginClose { reply } => {
-                self.routing.gate().signal_intended_close();
-                let _unheard = reply.send(read_held_runs(record));
-            }
-            CodexLifecycleCall::LetGo { exit, reply } => {
-                self.let_go(exit).await;
-                let _unheard = reply.send(());
-            }
-            CodexLifecycleCall::MoveLevel { params, reply } => {
-                let mut task = CodexSessionTask {
-                    record,
-                    routing: &mut self.routing,
-                    waiters: &mut self.waiters,
-                    context_readings: &self.context_readings,
-                };
-                let moved = move_codex_permission_level(&mut task, &parts, &params).await;
-                let _unheard = match moved {
-                    Ok(routed) => {
-                        self.apply(routed).await;
-                        reply.send(Ok(()))
-                    }
-                    Err(error) => reply.send(Err(error)),
-                };
-            }
-            CodexLifecycleCall::SwitchToolServers {
-                tool_servers,
-                reply,
-            } => {
-                let switched =
-                    switch_codex_session_servers(record, &parts.config_forks, tool_servers);
-                let _unheard = reply.send(switched);
-            }
-            CodexLifecycleCall::SettleOwedContinuation { run_id, reply } => {
-                let engine = parts.self_started.engine.as_ref();
-                settle_owed_codex_continuation(&parts.calls, engine, record, run_id).await;
-                let _unheard = reply.send(());
-            }
-            CodexLifecycleCall::MoveMode { mode, reply } => {
-                // A service on its way back resumes the conversation in the mode the record holds.
-                let moved = if record.service.is_coming_back() {
-                    Ok(())
-                } else {
-                    match record.service.connection() {
-                        Ok(connection) => update_codex_session_mode(
-                            &connection,
-                            &record.thread_id,
-                            mode,
-                            &record.thread_settings.model,
-                            choose_codex_mode_effort(
-                                record.thread_settings.effort.as_ref(),
-                                record.reasoning_effort.as_deref(),
-                            ),
-                        )
-                        .await
-                        .map_err(|error| {
-                            error.refused_as(
-                                RefusalCode::SessionModeNotOffered,
-                                "Codex refused the mode",
-                            )
-                        }),
-                        Err(error) => Err(error),
-                    }
-                };
-                if moved.is_ok() {
-                    // A resume and a move send the mode again.
-                    record.session_mode = mode;
-                }
-                let _unheard = reply.send(moved);
-            }
-            CodexLifecycleCall::AskSideQuestion { params, reply } => {
-                let services = &parts.calls.forks.services;
-                let asked = parts.side_questions.ask(record, services, &params).await;
-                let _unheard = reply.send(asked);
-            }
-            CodexLifecycleCall::BeginCompaction {
-                compaction_id,
-                reply,
-            } => {
-                // The turn check, the conversation's reading and the mark are made together; a
-                // goal's run waiting for the next turn Codex starts counts as a turn in flight.
-                let begun = if record.is_turn_in_flight(None)
-                    || parts.run_routes.has_goal_turn_claim(record.session_id)
-                {
-                    None
-                } else {
-                    let reading = read_conversation(record);
-                    if reading.connection.is_ok() {
-                        record.delivery.compaction = Some(CodexCompaction::Requested {
-                            compaction_id,
-                            given_back_failure: None,
-                            running_given_back_turn: None,
-                        });
-                    }
-                    Some(reading)
-                };
-                let _unheard = reply.send(begun);
-            }
-            CodexLifecycleCall::WithdrawCompaction {
-                compaction_id,
-                withdrawal,
-                reply,
-            } => {
-                let withdrawn = parts
-                    .delivery
-                    .withdraw_compaction(record, compaction_id, withdrawal)
-                    .await;
-                let _unheard = reply.send(withdrawn);
-            }
-            CodexLifecycleCall::ReadConversation { reply } => {
-                let _unheard = reply.send(read_conversation(record));
-            }
-            CodexLifecycleCall::ReadRunningCommand { item_id, reply } => {
-                let reading = record
-                    .delivery
-                    .running_command_by_item_id
-                    .get(&item_id)
-                    .map(|command| CodexRunningCommandReading {
-                        connection: record.service.connection(),
-                        thread_id: command.thread_id.clone(),
-                        terminal_process_id: command.terminal_process_id.clone(),
-                    });
-                let _unheard = reply.send(reading);
-            }
-        }
-    }
-
     // Lets the record go on the task: its routes, waits and conversation, then its place on every
     // service it was attached to and its view.
     async fn let_go(&mut self, exit: CodexRecordExit) {
@@ -663,9 +519,11 @@ impl CodexSessionIntake {
         )
         .await;
         parts.establishment.let_go_service_process(self.session_id);
-        record.service.detach_session(&self.session_id);
-        for service in parts.registry.services() {
-            service.detach_session(&self.session_id);
+        if !parts.is_agent {
+            record.service.detach_session(&self.session_id);
+            for service in parts.registry.services() {
+                service.detach_session(&self.session_id);
+            }
         }
         // No turn of a record that left will end, so nothing waits on one, nor its compaction.
         self.waiters.abandon(self.session_id, exit);
@@ -678,7 +536,7 @@ impl CodexSessionInboundHandler for CodexSessionIntake {
     fn frame(&mut self, method: String, params: Box<RawValue>) -> BoxFuture<'_, ()> {
         async move {
             self.handle_frame(method, params).await;
-            self.settle();
+            self.settle().await;
         }
         .boxed()
     }
@@ -760,7 +618,7 @@ impl CodexSessionInboundHandler for CodexSessionIntake {
             ))
             .await;
             self.apply(routed).await;
-            self.settle();
+            self.settle().await;
         }
         .boxed()
     }
@@ -768,7 +626,7 @@ impl CodexSessionInboundHandler for CodexSessionIntake {
     fn lifecycle(&mut self, call: CodexLifecycleCall) -> BoxFuture<'_, ()> {
         async move {
             self.handle_lifecycle(call).await;
-            self.settle();
+            self.settle().await;
         }
         .boxed()
     }
@@ -822,51 +680,6 @@ pub(crate) fn observe_codex_session_frame(
             );
         }
         _ => {}
-    }
-}
-
-// Every run the record still holds a turn of, live, starting or ending, each once.
-fn read_held_runs(record: &CodexSessionRecord) -> Vec<RunId> {
-    let mut runs: Vec<RunId> = Vec::new();
-    let held = record
-        .active_turns
-        .iter()
-        .map(|(_, run_id)| *run_id)
-        .chain(
-            record
-                .interrupted_run_by_turn_id
-                .iter()
-                .map(|(_, run_id)| *run_id),
-        )
-        .chain(
-            record
-                .paused_run_id_by_interrupted_turn_id
-                .values()
-                .copied(),
-        )
-        .chain(record.delivery.retried_run_id_by_turn_id.values().copied())
-        .chain(
-            record
-                .delivery
-                .starting_turns
-                .iter()
-                .map(|starting| starting.run_id),
-        );
-    for run_id in held {
-        if !runs.contains(&run_id) {
-            runs.push(run_id);
-        }
-    }
-    runs
-}
-
-// The record's live conversation, with the key its compaction waits on.
-fn read_conversation(record: &CodexSessionRecord) -> CodexConversationReading {
-    CodexConversationReading {
-        connection: record.service.connection(),
-        provider_account_id: record.provider_account_id.clone(),
-        thread_id: record.thread_id.clone(),
-        wait_key: codex_compaction_wait_key(record, &record.thread_id),
     }
 }
 

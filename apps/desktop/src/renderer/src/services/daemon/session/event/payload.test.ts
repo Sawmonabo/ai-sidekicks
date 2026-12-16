@@ -170,7 +170,11 @@ describe("readSessionStreamFrame — the files a frame's events name", () => {
       changes: [
         {
           cursor: CHANGE_CURSOR,
-          event: registeredEnvelope({ payload: { notice: { file: settingsPath } } }),
+          event: registeredEnvelope({
+            type: "session.notice.posted",
+            category: SESSION_EVENT_CATEGORY_BY_TYPE.get("session.notice.posted"),
+            payload: { kind: "settingsIgnored", file: settingsPath },
+          }),
         },
         { cursor: "stream-position-42", event: registeredEnvelope({ id: USER_ID, sequence: 8 }) },
       ],

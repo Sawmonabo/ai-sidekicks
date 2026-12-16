@@ -1,0 +1,150 @@
+import { useRef, useState } from "react";
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+
+import type { PickedFolder } from "#shared/preload-api.js";
+import { useInlineConfirm } from "#renderer/hooks/useInlineConfirm.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import { takeWriteOnlyValue } from "#renderer/lib/write-only-field.js";
+import { pickFolder } from "#renderer/services/daemon/folder.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { PluginRefusal } from "../components/PluginRefusal.js";
+
+/** Repository text and a folder token are separate choices. Only main can supply a folder path. */
+export function AddMarketplace({
+  onAdded,
+  onCancel,
+}: {
+  readonly onAdded: (provider: ProviderId, name: string) => void;
+  readonly onCancel: () => void;
+}): React.JSX.Element {
+  const bridge = usePlatformBridge();
+  const sections = useProviderSections();
+  const [provider, setProvider] = useState(sections[0]?.provider);
+  const address = useRef<HTMLInputElement>(null);
+  const [hasAddress, setHasAddress] = useState(false);
+  const [folder, setFolder] = useState<PickedFolder>();
+  const [pending, setPending] = useState(false);
+  const [failure, setFailure] = useState<ExtendedRefusal>();
+  const confirmation = useInlineConfirm(() => {
+    if (!pending) onCancel();
+  });
+
+  async function chooseFolder(): Promise<void> {
+    if (pending) return;
+    setFailure(undefined);
+    setPending(true);
+    const chosen = await pickFolder(bridge);
+    setPending(false);
+    if (chosen.status === "refused") setFailure(chosen.refusal);
+    else if (chosen.value !== null) {
+      setFolder(chosen.value);
+      setHasAddress(false);
+    }
+  }
+
+  async function add(): Promise<void> {
+    if (!provider || pending || (!folder && !hasAddress)) return;
+    setPending(true);
+    setFailure(undefined);
+    setHasAddress(false);
+    const reply = await callDaemon(bridge, "plugin.marketplace.add", {
+      provider,
+      source: folder
+        ? { kind: "folder", folderPath: folder.ref }
+        : { kind: "repository", address: takeWriteOnlyValue(address.current).trim() },
+    });
+    setPending(false);
+    if (reply.status === "refused") {
+      setFailure(reply.refusal);
+      return;
+    }
+    onAdded(provider, reply.value.name);
+  }
+
+  return (
+    <div {...confirmation} className="meridian-plugins__marketplace">
+      <form
+        className="meridian-plugins__actions"
+        aria-label="Add a marketplace"
+        onSubmit={(event) => {
+          event.preventDefault();
+          void add();
+        }}
+      >
+        <select
+          aria-label="Provider"
+          className="meridian-form__input"
+          value={provider}
+          disabled={pending}
+          onChange={(event) => {
+            setFailure(undefined);
+            setProvider(
+              sections.find((option) => option.provider === event.currentTarget.value)?.provider,
+            );
+          }}
+        >
+          {sections.map(({ provider, name }) => (
+            <option key={provider} value={provider}>
+              {name}
+            </option>
+          ))}
+        </select>
+        {folder ? (
+          <>
+            <span>{folder.name}</span>
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              disabled={pending}
+              onClick={() => {
+                setFolder(undefined);
+                setFailure(undefined);
+              }}
+            >
+              Use a repository
+            </button>
+          </>
+        ) : (
+          <input
+            className="meridian-form__input meridian-form__input--wire meridian-plugins__address"
+            type="text"
+            aria-label="Repository address"
+            placeholder="Repository address"
+            ref={address}
+            autoComplete="off"
+            spellCheck={false}
+            disabled={pending}
+            required
+            onChange={(event) => setHasAddress(event.currentTarget.value.trim() !== "")}
+          />
+        )}
+        <button
+          type="button"
+          className="meridian-link-button"
+          disabled={pending}
+          onClick={() => void chooseFolder()}
+        >
+          {folder ? "Change folder" : "Choose folder"}
+        </button>
+        <button
+          type="button"
+          className="meridian-clickable-word"
+          disabled={pending}
+          onClick={onCancel}
+        >
+          Cancel
+        </button>
+        <button
+          type="submit"
+          className="meridian-action-button meridian-action-button--compact meridian-action-button--raised"
+          disabled={pending || !provider || (!folder && !hasAddress)}
+        >
+          Add
+        </button>
+      </form>
+      {failure && <PluginRefusal refusal={failure} />}
+    </div>
+  );
+}

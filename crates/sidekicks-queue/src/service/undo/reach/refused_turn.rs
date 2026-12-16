@@ -21,7 +21,7 @@ use sidekicks_store::events::session::read::{
 use super::cut_messages::{ReachedRow, read_cut_messages, read_reached_rows};
 use super::{
     AskedMessage, PressedGroup, ReachRead, UndoReach, cut_error_of, read_later_run_ids,
-    read_provider_turn_id, read_reach, read_run_driver,
+    read_provider_message_id, read_provider_turn_id, read_reach, read_run_driver,
 };
 use crate::error::QueueError;
 use crate::service::undo::ConversationCutError;
@@ -168,7 +168,9 @@ pub(crate) fn read_refused_turn_cut(
         session_id,
         checkpoint,
         pressed_group,
-        opening_id.to_string(),
+        read_provider_message_id(reader, opening_id)
+            .map_err(QueueError::from)?
+            .to_string(),
     )
     .map(Some)
 }
@@ -186,7 +188,7 @@ fn read_turn_reach(
     message_id: String,
 ) -> Result<ReachRead, ConversationCutError> {
     let run_id = checkpoint.run_id;
-    let later_run_ids = read_later_run_ids(reader, session_id, run_id)?;
+    let later_run_ids = read_later_run_ids(reader, session_id, run_id).map_err(QueueError::from)?;
     let driver = read_run_driver(reader, providers, run_id)?;
     let read = read_cut_messages(
         reader,
@@ -195,11 +197,12 @@ fn read_turn_reach(
         &checkpoint,
         &later_run_ids,
         &pressed_group,
-        true,
     )?;
     let cut_target = AskedMessage {
+        boundary: super::RewindBoundary::BeforeMessage,
         message_id,
-        turn_id: read_provider_turn_id(reader, read_damaged, session_id, &checkpoint)?,
+        turn_id: read_provider_turn_id(reader, read_damaged, session_id, &checkpoint)
+            .map_err(QueueError::from)?,
         turn_opener_id: None,
     };
     Ok(ReachRead {
@@ -210,8 +213,7 @@ fn read_turn_reach(
             cut_messages: read.cut_messages,
         },
         later_run_ids,
-        driver: Some(driver),
-        cut_target,
+        provider: Some((driver, cut_target)),
         pressed_group,
     })
 }

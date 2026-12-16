@@ -299,6 +299,15 @@ pub struct WorkflowGateResolveResponse {
 pub struct WorkflowHumanFormDraft {
     /// The form's values as typed.
     pub form_state: JsonRecord,
+    /// The `path` fields' answers, one per field at most.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowHumanFormPathAnswers")]
+    #[garde(dive)]
+    pub paths: Option<WorkflowHumanFormPathAnswers>,
     /// The draft's revision, counted from 1.
     pub revision: SafeInt<1>,
     /// When it was saved.
@@ -331,14 +340,23 @@ pub struct WorkflowHumanFormReadResponse {
 }
 
 workflow_step_key! {
-    /// The `workflow.humanForm.draft.update` input: the form as it is typed. With
-    /// `expectedRevision`, a save over a newer draft is refused rather than overwriting it.
+    /// The form as typed. Each save names the revision it replaces. An absent
+    /// `expectedRevision` creates a draft only where there is none.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
     #[garde(allow_unvalidated)]
     pub struct WorkflowHumanFormDraftUpdateRequest {
         /// The form's values as typed.
         pub form_state: JsonRecord,
+        /// The `path` fields' answers, one per field at most.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WorkflowHumanFormPathAnswers")]
+        #[garde(dive)]
+        pub paths: Option<WorkflowHumanFormPathAnswers>,
         /// The draft revision the save was typed over.
         #[serde(
             default,

@@ -3,6 +3,7 @@
 // (`main/services/renderer/protocol.ts`); a hash carries state after the `#` without asking it
 // for another path. A malformed hash resolves to the not-found route, never a blank screen.
 
+import { SKILL_ENTRY_PATH } from "#renderer/lib/skill-entry.js";
 /** Where the app currently is. A closed union: every arm renders something. */
 export type AppRoute =
   | { readonly kind: "sessions" }
@@ -12,11 +13,15 @@ export type AppRoute =
   // cursor, a bare string because the daemon issued it and only the transcript reads it; the
   // transcript decides what an unknown one shows.
   | { readonly kind: "session"; readonly sessionId: string; readonly messageAnchorCursor?: string }
-  // Two arms, as Settings has: `#/workflows` names no tab, and `#/workflows/runs` names the Runs
-  // tab, with one run's page under it. A run id is a bare string because the run page decides
-  // what an unknown one shows.
+  // Only the builder takes a definition id and only Runs takes a run id.
+  | { readonly kind: "workflows"; readonly tab: "builder"; readonly definitionId?: string }
   | { readonly kind: "workflows"; readonly tab?: undefined }
-  | { readonly kind: "workflows"; readonly tab: "runs"; readonly runId?: string }
+  | {
+      readonly kind: "workflows";
+      readonly tab: "runs";
+      readonly runId?: string;
+      readonly definitionId?: string;
+    }
   // Three arms: the library at `#/sidekicks`, a new definition at `#/sidekicks/new` and a saved
   // one at `#/sidekicks/<definitionId>`, so `new` is never an id. The id is a bare string because
   // the agents feature decides what an unknown one shows; ids are daemon-minted UUIDs, so neither
@@ -163,6 +168,11 @@ export function formatRoute(route: AppRoute): string {
       if (route.tab === undefined) {
         return "#/workflows";
       }
+      if (route.tab === "builder") {
+        return route.definitionId === undefined
+          ? "#/workflows/builder"
+          : `#/workflows/builder/${encodeURIComponent(route.definitionId)}`;
+      }
       return route.runId === undefined
         ? "#/workflows/runs"
         : `#/workflows/runs/${encodeURIComponent(route.runId)}`;
@@ -243,11 +253,18 @@ function parseSessionRoute(rest: readonly string[], hash: string): AppRoute {
     : { kind: "session", sessionId, messageAnchorCursor };
 }
 
-/** `#/workflows`, `#/workflows/runs` and `#/workflows/runs/<runId>`, and nothing deeper. */
+/** A workflow tab may carry a single escaped subject. */
 function parseWorkflowsRoute(rest: readonly string[], hash: string): AppRoute {
   const [tabSegment, runSegment] = rest;
   if (tabSegment === undefined) {
     return { kind: "workflows" };
+  }
+  if (tabSegment === "builder" && rest.length <= 2) {
+    if (runSegment === undefined) return { kind: "workflows", tab: "builder" };
+    const definitionId = decodeSegment(runSegment);
+    return definitionId === undefined
+      ? notFound(hash)
+      : { kind: "workflows", tab: "builder", definitionId };
   }
   if (tabSegment !== "runs" || rest.length > 2) {
     return notFound(hash);
@@ -302,7 +319,10 @@ function parseSkillsRoute(rest: readonly string[], hash: string): AppRoute {
     return { kind: "skills", folder: "existing", skillId };
   }
   const fileNames = fileSegments.map(decodeSegment);
-  if (fileNames.some((fileName) => fileName === undefined)) {
+  if (
+    fileNames.some((fileName) => fileName === undefined) ||
+    (fileNames.length === 1 && fileNames[0] === SKILL_ENTRY_PATH)
+  ) {
     return notFound(hash);
   }
   return { kind: "skills", folder: "existing", skillId, filePath: fileNames.join("/") };

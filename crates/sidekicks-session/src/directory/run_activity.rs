@@ -75,6 +75,8 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::AgentRunContextWindowExceeded
         | SessionEventType::AgentRunStepLimitReached
         | SessionEventType::AgentRunTokenLimitReached
+        | SessionEventType::AgentRunRecoveryRequested
+        | SessionEventType::AgentRunRecoveryStepsUnseen
         | SessionEventType::AgentRunRecoveryStepsAdded
         | SessionEventType::AgentRunRecoveryResolved
         | SessionEventType::AgentRunRefusalChoiceRequested
@@ -154,6 +156,7 @@ pub(crate) fn run_outcome_of(
         | SessionEventType::SessionWaitingChangesChanged
         | SessionEventType::SessionAddedFoldersChanged
         | SessionEventType::TerminalControlChanged
+        | SessionEventType::CloudTaskCheckpointed
         | SessionEventType::CloudTaskUpdated
         | SessionEventType::ApprovalRequested
         | SessionEventType::ApprovalApproved

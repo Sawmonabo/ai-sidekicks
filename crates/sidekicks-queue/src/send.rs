@@ -299,10 +299,10 @@ impl QueueSends {
         }
     }
 
-    /// Replaces the lead's item `replaces_queue_item_id`: a message still waiting is edited in its
+    /// Replaces an item routed through the lead `replaces_queue_item_id`: a message still waiting is edited in its
     /// place, and an item not delivered is sent again, a message with its own words and files, a
     /// review as the same review and a compaction as a compaction, the send's words unread, and a
-    /// plan message as the same plan message. Called under `hold`; refuses an item the lead's queue
+    /// plan message as the same plan message. Called under `hold`; refuses an item the chosen queue
     /// of the session does not hold, an edit of a waiting review, compaction or plan message, one
     /// that has left the queue otherwise, a retry of a message or a plan message in other words
     /// than its own, and a review's, a compaction's or a plan message's retry that carries files,
@@ -315,10 +315,22 @@ impl QueueSends {
         device_id: DeviceId,
     ) -> Result<WrittenSend, QueueError> {
         let session_id = *hold.key();
+        let handle = message
+            .body
+            .followup
+            .as_ref()
+            .map(|followup| followup.child_handle.clone());
         let replaces = self
-            .read_item(replaces_queue_item_id)
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, QueueError>(
+                    QueueItemReader::new(reader)
+                        .get_in_queue(&replaces_queue_item_id, handle.as_ref())?,
+                )
+            })
             .await?
-            .filter(|item| item.session_id == session_id && item.child_handle.is_none())
+            .filter(|item| item.session_id == session_id)
             .ok_or_else(|| queue_item_not_found(replaces_queue_item_id))?;
         match (&replaces.body, &replaces.state) {
             (QueueItemBody::Review { target }, RecordedQueueItemState::NotDelivered { .. }) => {
@@ -418,6 +430,7 @@ impl QueueSends {
                 // it no second time.
                 let body = QueueMessageBody {
                     answers_question_id: None,
+                    followup: message.body.followup.clone(),
                     ..replaced.clone()
                 };
                 let message = QueueSendMessage { body, ..message };
@@ -425,12 +438,18 @@ impl QueueSends {
                 self.send(hold, item, Some(replaces)).await
             }
             (QueueItemBody::Message(_), RecordedQueueItemState::Queued) => {
+                if !replaces.goes_to_lead() {
+                    return Err(run_changed(session_id).into());
+                }
                 // An edit goes into its message's run; a waiting message the daemon wrote for no
                 // run has none.
                 let run_id = replaces
                     .target_run_id
                     .ok_or_else(|| queue_item_not_found(replaces_queue_item_id))?;
-                let edited = self.edit(hold, &replaces, run_id, message, device_id).await;
+                let item = QueueSendItem::Message { message, device_id };
+                let attachment_kinds = self.read_attachment_kinds(session_id, &item).await?;
+                let item = new_item(session_id, &item, run_id, Some(replaces.id), false);
+                let edited = self.edit(hold, &replaces, item, attachment_kinds).await;
                 // What was taken back goes again, edited or not.
                 self.deps.lifecycle.hand_or_continue(hold, run_id).await?;
                 Ok(WrittenSend {
@@ -451,6 +470,69 @@ impl QueueSends {
         }
     }
 
+    /// Writes words for a specific helper. An edit stays in its position and a retry can only
+    /// repeat that helper's own undelivered message. The caller starts a newly queued run.
+    pub(crate) async fn send_child(
+        &self,
+        hold: &KeyHold<'_, SessionId>,
+        mut item: NewQueueItem,
+        replaces: Option<QueueItemId>,
+        route: SendRoute,
+    ) -> Result<QueueItemRecord, QueueError> {
+        let session_id = *hold.key();
+        let run_id = item.target_run_id;
+        let retries = if let Some(id) = replaces {
+            let old = self
+                .read_item(id)
+                .await?
+                .filter(|old| old.session_id == session_id && old.child_handle == item.child_handle)
+                .ok_or_else(|| queue_item_not_found(id))?;
+            match old.state {
+                RecordedQueueItemState::Queued if old.target_run_id == Some(run_id) => {
+                    if let (QueueItemBody::Message(edited), Some(original)) =
+                        (&mut item.body, old.body.as_message())
+                    {
+                        edited.bridge_task.clone_from(&original.bridge_task);
+                    }
+                    item.replaces_queue_item_id = Some(id);
+                    let edited = self.edit(hold, &old, item, Vec::new()).await;
+                    self.deps.lifecycle.hand_or_continue(hold, run_id).await?;
+                    return edited;
+                }
+                RecordedQueueItemState::NotDelivered { .. } => {
+                    if old.body.as_message().map(|body| &body.content)
+                        != item.body.as_message().map(|body| &body.content)
+                    {
+                        return Err(not_own_words_refusal(id).into());
+                    }
+                    Some(old)
+                }
+                RecordedQueueItemState::Queued
+                | RecordedQueueItemState::Admitted
+                | RecordedQueueItemState::Superseded
+                | RecordedQueueItemState::Canceled
+                | RecordedQueueItemState::HandedBack { .. } => {
+                    return Err(left_queue_refusal(&old).into());
+                }
+            }
+        } else {
+            None
+        };
+        let send = RecordedSend {
+            item,
+            route,
+            retries,
+            attachment_kinds: Vec::new(),
+        };
+        match self.record(send).await {
+            Ok(recorded) => Ok(recorded),
+            Err(SendFailure::RouteChanged | SendFailure::RetryChanged) => {
+                Err(run_changed(session_id).into())
+            }
+            Err(SendFailure::Error(error)) => Err(*error),
+        }
+    }
+
     // An edit: the message takes the waiting one's place, which reads `superseded`. A provider that
     // holds handed messages gives back the old one and every one after it first, and they go again
     // in order after.
@@ -458,12 +540,10 @@ impl QueueSends {
         &self,
         hold: &KeyHold<'_, SessionId>,
         replaces: &QueueItemRecord,
-        run_id: RunId,
-        message: QueueSendMessage,
-        device_id: DeviceId,
+        item: NewQueueItem,
+        attachment_kinds: Vec<AttachmentKind>,
     ) -> Result<QueueItemRecord, QueueError> {
-        let item = QueueSendItem::Message { message, device_id };
-        let attachment_kinds = self.read_attachment_kinds(*hold.key(), &item).await?;
+        let run_id = item.target_run_id;
         let mut taken_back = vec![replaces.clone()];
         taken_back.extend(
             self.read_waiting(run_id)
@@ -483,7 +563,7 @@ impl QueueSends {
             return Err(unreturned_refusal(replaces.id, reason).into());
         }
         let send = RecordedSend {
-            item: new_item(*hold.key(), &item, run_id, Some(replaces.id), false),
+            item,
             route: SendRoute::Edit {
                 replaces: Box::new(replaces.clone()),
             },
@@ -626,7 +706,7 @@ impl QueueSends {
         self.deps
             .pool
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(QueueItemReader::new(reader).list_waiting_for_run(&run_id)?)
+                Ok::<_, QueueError>(QueueItemReader::new(reader).public_waiting_for_run(&run_id)?)
             })
             .await
     }
@@ -715,6 +795,16 @@ fn new_item(
         id,
         session_id,
         body,
+        child_handle: match item {
+            QueueSendItem::Message { message, .. } => message
+                .body
+                .followup
+                .as_ref()
+                .map(|followup| followup.child_handle.clone()),
+            QueueSendItem::Review { .. }
+            | QueueSendItem::Compaction { .. }
+            | QueueSendItem::PlanMessage { .. } => None,
+        },
         target_run_id: run_id,
         device_id,
         client_idempotency_key,
@@ -737,7 +827,7 @@ fn message_extras(body: &QueueMessageBody) -> Vec<&'static str> {
     .collect()
 }
 
-// The refusal of a retry of `queue_item_id`, read not delivered, in other words than its own.
+/// The refusal of a retry of `queue_item_id`, read not delivered, in other words than its own.
 fn not_own_words_refusal(queue_item_id: QueueItemId) -> DomainError {
     change_refused(
         AgentQueueItemChangeRefusedReason::NotDelivered,
@@ -750,7 +840,7 @@ fn not_own_words_refusal(queue_item_id: QueueItemId) -> DomainError {
 // The refusal of a send whose session's lead run kept changing under every attempt.
 fn run_changed(session_id: SessionId) -> DomainError {
     DomainError::new(
-        "The session's lead run kept changing while the message was queued; nothing was queued",
+        "The target run changed while the message was queued. Nothing was queued.",
         RefusalCode::AgentQueueItemRunChanged,
     )
     .with_detail(json!({ "sessionId": session_id }))

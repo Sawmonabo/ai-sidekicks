@@ -5,7 +5,7 @@ use bytes::Bytes;
 use sidekicks_terminal::TerminalExit;
 
 use crate::helpers::{read_past_line, read_to_exit, request, terminals};
-use crate::test_support::{KeepAllOutput, NoListener};
+use sidekicks_terminal::raw::{KeepAllOutput, NoListener};
 
 /// More input than a terminal holds unread, so the write never finishes.
 const FILLING_INPUT_BYTES: usize = 128 * 1024;

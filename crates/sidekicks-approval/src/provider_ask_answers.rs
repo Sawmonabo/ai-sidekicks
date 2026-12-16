@@ -30,7 +30,7 @@ pub(crate) enum ProviderAskAnswer {
 }
 
 /// The daemon's own answer to an ask for `action`, or `None` when it has none and the ask goes on
-/// to the person. `command_refusal` is what `refuse_background_work` read from a command action's
+/// to the person. `command_refusal` is what `refuse_shell_command` read from a command action's
 /// line on the ask's reader. `agent_memory_folder` is the one all-projects agent-memory folder; a
 /// file is in it when its path, every link resolved, lies beneath that folder's, so a configuration
 /// home's link to the folder counts and a link out of it does not, and a change is allowed only

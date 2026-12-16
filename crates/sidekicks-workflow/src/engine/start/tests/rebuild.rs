@@ -39,13 +39,15 @@ async fn a_deleted_run_and_a_run_past_the_rebuilds_end_are_left_out() {
             [deleted.text().as_str()],
         )
         .expect("the test ends the run it deletes");
+    let pool = Arc::new(DatabaseReadPool::new(
+        fixture.roots.database.path(),
+        EVENT_LOG_STATEMENT_CAPACITY + WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY,
+    ));
     let deletion = WorkflowRunDeletion::new(
-        Arc::new(DatabaseReadPool::new(
-            fixture.roots.database.path(),
-            EVENT_LOG_STATEMENT_CAPACITY + WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY,
-        )),
+        Arc::clone(&pool),
         Arc::clone(&fixture.roots.log.service),
         fixture.data_folder(),
+        crate::runs::deletion::test_snapshot_service(pool),
     );
     deletion
         .delete(deleted)

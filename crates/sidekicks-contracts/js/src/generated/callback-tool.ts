@@ -8,7 +8,7 @@ import type { EmptyPayload } from "./method-descriptor.js";
 /**
  * One callback tool. `name` is the name a provider sees; `label` is the words a person reads, the
  * one label the picker and the transcript both draw, and a tool without one is drawn as its name
- * in sentence case.
+ * in PascalCase.
  */
 export interface CallbackToolEntry {
   /**

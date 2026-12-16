@@ -15,6 +15,7 @@ use sidekicks_contracts::workflow::definition::item::WorkflowPinnedItem;
 use sidekicks_contracts::workflow::run::control::{
     WorkflowRunStillRunningDetails, WorkflowRunStillRunningReason,
 };
+use sidekicks_contracts::workflow::run::events::WorkflowRunStartedPayload;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::status::{
     GOING_RUN_STATUSES, WorkflowRunStatus, WorkflowStepStatus,
@@ -49,8 +50,11 @@ static SOURCE_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
        JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
       WHERE workspace.workflow_run_id = run.id),
     {started}'$.pinData'{started_end},
-    {started}'$.pinDataRef'{started_end}
-  FROM workflow_runs AS run WHERE run.id = @run_id",
+    {started}'$.pinDataRef'{started_end},
+    COALESCE(receipt.own_folder, 0)
+  FROM workflow_runs AS run
+  LEFT JOIN workflow_run_receipts AS receipt ON receipt.workflow_run_id = run.id
+  WHERE run.id = @run_id",
         first_mode = FIRST_NON_RETRY_MODE_SQL.as_str(),
         started = "(SELECT json_extract(event.payload, ",
         started_end = ") FROM session_events AS event
@@ -73,25 +77,19 @@ const FIRST_STEP_INPUT_SQL: &str = "SELECT input_ref FROM workflow_steps
 /// A retry from a named step: the run it retries, the node whose failed step runs again, and who
 /// asked for it.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.run.retry handler")
-)]
 pub(crate) struct WorkflowRunRetry {
+    /// The command the retry answers, absent on a start made without a client.
+    pub(in crate::engine) receipt: Option<super::RunReceipt>,
     /// The run retried.
-    pub(crate) source_run_id: WorkflowRunId,
+    pub source_run_id: WorkflowRunId,
     /// The node whose latest step in the source run failed, which runs again with what it feeds.
-    pub(crate) from_node_id: WorkflowNodeId,
+    pub from_node_id: WorkflowNodeId,
     /// Who asked for the retry.
-    pub(crate) started_by: WorkflowStartedBy,
+    pub started_by: WorkflowStartedBy,
 }
 
 /// The run a retry's write retries: its id, and how the first run of its retries that is not a
 /// retry was started (`None` where that run is gone).
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.run.retry handler")
-)]
 pub(super) struct RetriedRun {
     /// The run retried.
     pub(super) workflow_run_id: WorkflowRunId,
@@ -101,10 +99,6 @@ pub(super) struct RetriedRun {
 
 // Why a pooled read of a retry's source run failed: the pool, or the read itself.
 #[derive(Debug, thiserror::Error)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.run.retry handler")
-)]
 enum RetryReadError {
     #[error(transparent)]
     Pool(#[from] DatabaseReadError),
@@ -113,10 +107,6 @@ enum RetryReadError {
 }
 
 // What a retry reads of its source run before anything is made.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.run.retry handler")
-)]
 struct SourceRun {
     workflow_version_id: WorkflowVersionId,
     session_id: SessionId,
@@ -127,9 +117,76 @@ struct SourceRun {
     pin_data: Option<Record<String, Vec<WorkflowPinnedItem>>>,
     pin_data_ref: Option<WorkflowPayloadRef>,
     latest_step_status: Option<WorkflowStepStatus>,
+    own_folder: bool,
 }
 
 impl WorkflowRunStarter {
+    /// Starts a whole run with the original run's input, mode, version and session. A partial
+    /// run that reused the trigger carries its input on the replayed step instead.
+    pub(in crate::engine) async fn rerun(
+        &self,
+        workflow_run_id: WorkflowRunId,
+        started_by: WorkflowStartedBy,
+        mut receipt: super::RunReceipt,
+    ) -> Result<WorkflowStartOutcome, WorkflowRunStartError> {
+        let (source, started) = self
+            .pool
+            .read(ReadLength::Short, move |connection| {
+                let source = read_source_run(connection, workflow_run_id, None)
+                    .map_err(WorkflowRunStartError::SourceRun)?
+                    .ok_or_else(|| DomainError::from(WorkflowNotFound::Run { workflow_run_id }))?;
+                let started: WorkflowRunStartedPayload = connection
+                    .prepare_cached(
+                        "SELECT payload FROM session_events
+                  WHERE session_id = ?1 AND workflow_run_id = ?2 AND type = 'workflow.run.started'
+                  ORDER BY sequence LIMIT 1",
+                    )?
+                    .query_row(
+                        [
+                            source.session_id.text().as_str(),
+                            workflow_run_id.text().as_str(),
+                        ],
+                        |row| text_column(row, 0, |json| serde_json::from_str(&json)),
+                    )?;
+                Ok::<_, WorkflowRunStartError>((source, started))
+            })
+            .await?;
+        let input_ref = started.input_ref.or_else(|| {
+            started
+                .reused_steps
+                .into_iter()
+                .find(|step| step.node_id == started.trigger.node_id)
+                .map(|step| step.input_ref)
+        });
+        let input = match input_ref {
+            Some(reference) => read_step_payload(&*self.payloads, &reference)
+                .await
+                .map_err(WorkflowRunStartError::ReusedOutput)?,
+            None => Vec::new(),
+        };
+        receipt.own_folder = source.own_folder;
+        let start = WorkflowRunStart {
+            receipt: Some(receipt),
+            workflow_version_id: source.workflow_version_id,
+            session_id: source.session_id,
+            project_id: source.project_id,
+            mode: started.mode,
+            trigger_kind: source.trigger.kind,
+            arrival: WorkflowStartArrival::Person,
+            started_by,
+            parent_step: None,
+            chain: WorkflowRunChainPlace::Starts {},
+            input: Some(input),
+        };
+        let checked = self.check(&start, None, start.mode).await?;
+        let retried = (start.mode == WorkflowRunMode::Retry).then_some(RetriedRun {
+            workflow_run_id,
+            first_mode: source.first_mode,
+        });
+        self.start_checked(start, checked, retried.as_ref(), (None, None))
+            .await
+    }
+
     /// Retries `retry`: a new run in `retry` mode of the source run's pinned version, in its
     /// session, its project's workspace or the project's folder it worked in, recording the source
     /// run as the run it retries, and honoring the pins the source run's start event stores.
@@ -144,16 +201,13 @@ impl WorkflowRunStarter {
     /// [`WorkflowRunStartError::SourceRun`], [`WorkflowRunStartError::SourcePins`] or
     /// [`WorkflowRunStartError::ReusedOutput`] when the source run, its stored pins or a reused
     /// output does not read.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the workflow.run.retry handler")
-    )]
     pub(crate) async fn retry(
         &self,
         retry: WorkflowRunRetry,
     ) -> Result<StartedRun, WorkflowRunStartError> {
         let WorkflowRunRetry {
             source_run_id,
+            mut receipt,
             from_node_id,
             started_by,
         } = retry;
@@ -161,12 +215,16 @@ impl WorkflowRunStarter {
         let source = self
             .pool
             .read(ReadLength::Short, move |connection| {
-                read_source_run(connection, source_run_id, &node_id)
+                read_source_run(connection, source_run_id, Some(&node_id))
                     .map_err(WorkflowRunStartError::SourceRun)
             })
             .await?;
         let mut source = refuse_unretriable(source_run_id, &from_node_id, source)?;
+        if let Some(command) = &mut receipt {
+            command.own_folder = source.own_folder;
+        }
         let start = WorkflowRunStart {
+            receipt,
             workflow_version_id: source.workflow_version_id,
             session_id: source.session_id,
             project_id: source.project_id,
@@ -174,6 +232,7 @@ impl WorkflowRunStarter {
             trigger_kind: source.trigger.kind,
             arrival: WorkflowStartArrival::Person,
             started_by,
+            parent_step: None,
             chain: WorkflowRunChainPlace::Starts {},
             input: None,
         };
@@ -239,14 +298,10 @@ impl WorkflowRunStarter {
 
 // The source run `run_id` as a retry reads it, with the status of node `node_id`'s latest step in
 // it; `None` where no run has the id.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.run.retry handler")
-)]
 fn read_source_run(
     connection: &Connection,
     run_id: WorkflowRunId,
-    node_id: &WorkflowNodeId,
+    node_id: Option<&WorkflowNodeId>,
 ) -> rusqlite::Result<Option<SourceRun>> {
     let run_text = run_id.text();
     let source = connection
@@ -262,11 +317,15 @@ fn read_source_run(
                 pin_data: optional_text_column(row, 6, |text| serde_json::from_str(&text))?,
                 pin_data_ref: optional_text_column(row, 7, |text| serde_json::from_str(&text))?,
                 latest_step_status: None,
+                own_folder: row.get(8)?,
             })
         })
         .optional()?;
     let Some(mut source) = source else {
         return Ok(None);
+    };
+    let Some(node_id) = node_id else {
+        return Ok(Some(source));
     };
     source.latest_step_status = connection
         .prepare_cached(LATEST_STEP_STATUS_SQL)?
@@ -279,10 +338,6 @@ fn read_source_run(
 }
 
 // The input node `node_id`'s first step in run `run_id` started on.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.run.retry handler")
-)]
 fn read_first_step_input(
     connection: &Connection,
     run_id: WorkflowRunId,
@@ -297,10 +352,6 @@ fn read_first_step_input(
 // The source run, unless a retry of node `node_id` from run `run_id` is refused: no such run,
 // a run still going, no step of the node, or a node whose latest step neither failed nor
 // stopped, in that order.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.run.retry handler")
-)]
 fn refuse_unretriable(
     run_id: WorkflowRunId,
     node_id: &WorkflowNodeId,

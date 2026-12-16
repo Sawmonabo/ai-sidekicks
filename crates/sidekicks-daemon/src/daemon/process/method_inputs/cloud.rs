@@ -1,0 +1,104 @@
+//! The method inputs that cloud submissions, task lists and bring-backs share.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
+use sidekicks_provider::cloud::store::CloudStore;
+use sidekicks_provider::cloud::terminal::CloudTerminal;
+use sidekicks_provider::driver::ProviderAccountReader;
+use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_std::scheduler::Scheduler;
+use sidekicks_store::events::session::followers::SessionEventFollowers;
+use sidekicks_store::events::session::read::DamagedFromSequenceReader;
+use sidekicks_terminal::CommandLine;
+use sidekicks_workspace::git::process::GitRunner;
+use sidekicks_workspace::git::worktree::creation::WorktreeCreator;
+use tokio_util::sync::CancellationToken;
+
+use super::MethodInputsStart;
+use crate::daemon::process::session_services::SessionServices;
+use crate::daemon::process::shell_table::{ShellTableStartError, shell_mode};
+use crate::daemon::process::workspace_services::WorkspaceServices;
+use crate::ipc::handlers::cloud::bring_back::BringBack;
+use crate::ipc::handlers::cloud::poll::CloudPoller;
+use crate::ipc::handlers::cloud::{CloudMethods, register_cloud};
+use crate::ipc::handlers::session::import::SessionImports;
+
+/// Shared inputs held until the sessions and worktrees are ready.
+pub(super) struct CloudStart {
+    store: CloudStore,
+    read_bound: Arc<DamagedFromSequenceReader>,
+    followers: Arc<SessionEventFollowers>,
+    providers: Arc<ProviderRegistry>,
+    accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
+    shell_start: CommandLine,
+    scheduler: Arc<Scheduler>,
+    stop: CancellationToken,
+    git: GitRunner,
+    data_folder: PathBuf,
+    checkout_lock: Arc<KeyedLock<PathBuf>>,
+}
+
+impl CloudStart {
+    /// Takes the daemon's existing handles. Fails if the terminal cannot name this daemon.
+    pub(super) fn new(start: &MethodInputsStart<'_>) -> Result<Self, ShellTableStartError> {
+        Ok(Self {
+            store: CloudStore {
+                reads: Arc::clone(&start.database.pool),
+            },
+            read_bound: Arc::clone(&start.database.read_damaged_from_sequence),
+            followers: Arc::clone(&start.database.followers),
+            providers: Arc::clone(&start.providers.registry),
+            accounts: Arc::clone(&start.providers.ports.provider_accounts),
+            shell_start: shell_mode(start.daemon_program.to_path_buf())?,
+            scheduler: Arc::clone(&start.scheduler),
+            stop: start.work_stop.clone(),
+            git: start.git.clone(),
+            data_folder: start.data_folder.to_path_buf(),
+            checkout_lock: Arc::clone(&start.repo.checkout_lock),
+        })
+    }
+
+    /// Registers the cloud methods and returns the poller for startup after recovery.
+    pub(super) fn register(
+        self,
+        builder: &mut MethodRegistryBuilder,
+        session: &SessionServices,
+        workspace: &WorkspaceServices,
+        creator: &Arc<WorktreeCreator>,
+        imports: &Arc<SessionImports>,
+    ) -> Result<Arc<CloudPoller>, RegistrationError> {
+        let poller = CloudPoller::new(
+            self.store,
+            Arc::clone(&session.appender),
+            self.providers,
+            self.scheduler,
+            self.stop,
+        );
+        register_cloud(
+            builder,
+            Arc::new(CloudMethods {
+                poller: Arc::clone(&poller),
+                read_bound: self.read_bound,
+                accounts: self.accounts,
+                followers: self.followers,
+                terminal: CloudTerminal {
+                    terminals: Arc::clone(&session.terminals),
+                    shell_start: self.shell_start,
+                },
+                bring_back: BringBack {
+                    git: self.git,
+                    data_folder: self.data_folder,
+                    checkout_lock: self.checkout_lock,
+                    creator: Arc::clone(creator),
+                    removal: Arc::clone(&workspace.worktree_methods.removal),
+                    imports: Arc::clone(imports),
+                },
+            }),
+        )?;
+        Ok(poller)
+    }
+}

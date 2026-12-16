@@ -21,10 +21,12 @@ export const ROW_HEIGHT_KINDS = [
   "user-message",
   "agent-message",
   "thinking",
+  "workflow",
   "tool-call-collapsed",
   "tool-call-expanded",
   "tool-call-output-opened",
   "system-message",
+  "system-message-detail",
   "system-message-last-lines",
   "system-message-summary-opened",
   "run-group-header",
@@ -66,6 +68,11 @@ export const ROW_HEIGHT_SEED_REM: Readonly<Record<RowHeightKind, number>> = {
     6 * READING_LINE_REM + TRANSCRIPT_ROW_GAP_REM / 2 + FIGURE_LINE_REM + TRANSCRIPT_ROW_GAP_REM,
   // Two lines of reasoning, a `space-2` apart from its control.
   thinking: 2 * READING_LINE_REM + scaleStep(SPACE_SCALE_REM, "space-2") + TRANSCRIPT_ROW_GAP_REM,
+  // A run's facts over its summary, or its current step.
+  workflow:
+    2 * READING_LINE_REM +
+    scaleStep(SPACE_SCALE_REM, "space-2") +
+    2 * scaleStep(SPACE_SCALE_REM, "space-3"),
   // One line of tool header, shorter than the gutter beside it.
   "tool-call-collapsed": Math.max(AUTHORED_GUTTER_REM, READING_LINE_REM) + TRANSCRIPT_ROW_GAP_REM,
   "tool-call-expanded": OPEN_CALL_SEED_REM,
@@ -73,10 +80,13 @@ export const ROW_HEIGHT_SEED_REM: Readonly<Record<RowHeightKind, number>> = {
   "tool-call-output-opened": OPEN_CALL_SEED_REM,
   // One line naming the act, beside the time alone.
   "system-message": Math.max(FIGURE_LINE_REM, READING_LINE_REM) + TRANSCRIPT_ROW_GAP_REM,
-  // The line naming the act over ten lines a dead process printed; the tail is cut by size, not
+  "system-message-detail": Math.max(FIGURE_LINE_REM, 2 * READING_LINE_REM) + TRANSCRIPT_ROW_GAP_REM,
+  // The act and detail over ten lines a dead process printed; the tail is cut by size, not
   // by lines, so ten is a start the measured height replaces.
   "system-message-last-lines":
-    Math.max(FIGURE_LINE_REM, READING_LINE_REM) + 10 * PRINTED_LINE_REM + TRANSCRIPT_ROW_GAP_REM,
+    Math.max(FIGURE_LINE_REM, 2 * READING_LINE_REM) +
+    10 * PRINTED_LINE_REM +
+    TRANSCRIPT_ROW_GAP_REM,
   // The line naming the act over the summary it opened to, padded by `space-2` and a `space-1`
   // apart; the panel is cut at a share of the flow, so six lines is a start the measured height
   // replaces.

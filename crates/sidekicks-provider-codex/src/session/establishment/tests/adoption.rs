@@ -66,7 +66,7 @@ pub(super) const CUT_TURN_NUMBER: u64 = 2;
 // `turn/start` and `thread/unsubscribe` it sent.
 pub(super) struct Adoption {
     pub(super) result: DriverResumeResult,
-    pub(super) established: Option<CodexEstablishedSession>,
+    pub(super) established: Option<Box<CodexEstablishedSession>>,
     pub(super) resumes: Vec<Value>,
     pub(super) turn_starts: Vec<Value>,
     pub(super) unsubscribes: Vec<Value>,

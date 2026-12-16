@@ -1,4 +1,4 @@
-// The runs table's four filters — workflow, status, trigger and date range — and nothing else:
+// The runs table keeps four filters, with a temporary version from the builder.
 // the request each set asks the daemon, the note a set matching nothing reads in its own words,
 // and the record they are kept in on this device so they come back the way they were left.
 
@@ -11,7 +11,11 @@ import {
   WORKFLOW_TRIGGER_KINDS,
   type WorkflowTriggerKind,
 } from "@ai-sidekicks/contracts/workflow/run/trigger";
-import type { WorkflowDefinitionId } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type { WorkflowVersionsHandoff } from "../handoffs.js";
+import type {
+  WorkflowDefinitionId,
+  WorkflowVersionId,
+} from "@ai-sidekicks/contracts/workflow/definition/document";
 
 import { MILLISECONDS_PER_DAY } from "#renderer/lib/instant.js";
 import { RUN_STATUS_WORDS, TRIGGER_KIND_WORDS } from "../words.js";
@@ -28,6 +32,7 @@ export type RunDateRange = (typeof RUN_DATE_RANGES)[number];
  */
 export interface RunFilters {
   readonly definitionId?: string;
+  readonly versionFilter?: WorkflowVersionsHandoff;
   readonly status?: WorkflowRunStatus;
   readonly triggerKind?: WorkflowTriggerKind;
   readonly dateRange: RunDateRange;
@@ -65,6 +70,9 @@ export function runListRequestFor(filters: RunFilters, nowMs: number): WorkflowR
     ...(filters.definitionId === undefined
       ? {}
       : { definitionId: filters.definitionId as WorkflowDefinitionId }),
+    ...(filters.versionFilter === undefined
+      ? {}
+      : { workflowVersionId: filters.versionFilter.versionId as WorkflowVersionId }),
     ...(filters.status === undefined ? {} : { status: [filters.status] }),
     ...(filters.triggerKind === undefined ? {} : { triggerKind: [filters.triggerKind] }),
     startedAfter: new Date(nowMs - days * MILLISECONDS_PER_DAY).toISOString(),
@@ -79,6 +87,9 @@ export function runListRequestFor(filters: RunFilters, nowMs: number): WorkflowR
 export function noRunMatchSentence(filters: RunFilters, workflowName: string | undefined): string {
   const named = [
     filters.definitionId === undefined ? undefined : (workflowName ?? "this workflow"),
+    filters.versionFilter === undefined
+      ? undefined
+      : `version v${filters.versionFilter.versionNumber}`,
     filters.status === undefined ? undefined : RUN_STATUS_WORDS[filters.status],
     filters.triggerKind === undefined ? undefined : TRIGGER_KIND_WORDS[filters.triggerKind],
   ].filter((word): word is string => word !== undefined);

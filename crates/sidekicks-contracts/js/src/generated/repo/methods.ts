@@ -35,6 +35,7 @@ import type {
 import type { WorktreeSetupRequest, WorktreeSetupStatus } from "../worktree/setup.js";
 import type {
   ProjectCloneAnswerRequest,
+  ProjectCloneCancelRequest,
   ProjectCloneFolderReadRequest,
   ProjectCloneFolderReadResponse,
   ProjectCloneRequest,
@@ -332,7 +333,7 @@ export interface RepoMethodTypes {
     readonly result: EmptyPayload;
   };
   readonly "project.clone.cancel": {
-    readonly params: ProjectCloneRequest;
+    readonly params: ProjectCloneCancelRequest;
     readonly result: EmptyPayload;
   };
   readonly "project.clone.folder.read": {

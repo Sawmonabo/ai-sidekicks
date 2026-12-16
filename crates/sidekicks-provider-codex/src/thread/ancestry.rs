@@ -60,13 +60,14 @@ pub(crate) enum CodexUnplacedThread {
     Loop,
 }
 
-// The members of a `thread/list` page the walk reads; an absent or empty `nextCursor` ends the
-// listing.
+/// One page of the provider's thread index.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct ThreadListPage {
-    data: Vec<Box<RawValue>>,
-    next_cursor: Option<String>,
+pub(crate) struct ThreadListPage {
+    /// The entries in provider order, decoded by each listing's reader.
+    pub(crate) data: Vec<Box<RawValue>>,
+    /// The continuation to send back. Missing or empty ends the listing.
+    pub(crate) next_cursor: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -95,7 +96,7 @@ pub(crate) struct CodexListedThread {
 pub(crate) async fn list_recent_helper_threads(
     connection: &CodexAppServerConnection,
 ) -> Result<Vec<CodexListedThread>, CodexError> {
-    let page = read_thread_list_page(connection, None).await?;
+    let page = read_thread_list_page(connection, None, ThreadListing::Helpers).await?;
     Ok(page
         .data
         .iter()
@@ -132,7 +133,8 @@ pub(crate) async fn place_codex_thread(
                     CodexUnplacedThread::NotListed,
                 ));
             }
-            let page = read_thread_list_page(connection, cursor.clone()).await?;
+            let page =
+                read_thread_list_page(connection, cursor.clone(), ThreadListing::Helpers).await?;
             pages_read += 1;
             let mut unread_threads = 0_usize;
             for entry in page.data {
@@ -176,16 +178,31 @@ pub(crate) async fn place_codex_thread(
     }
 }
 
-// One page of every sub-agent thread on the service, the most recently updated first, from
-// `cursor`, read from Codex's state database alone: the walk reads only ids and parents, which the
-// database holds, and the rollout scan it skips costs most of a page's time.
-async fn read_thread_list_page(
+/// An ancestry walk needs only ids from the index. Imports also need rollout metadata.
+#[derive(Clone, Copy)]
+pub(crate) enum ThreadListing {
+    /// All sub-agent kinds.
+    Helpers,
+    /// The person's own conversations in one of the two stores.
+    Interactive {
+        /// Whether to list archived conversations.
+        archived: bool,
+    },
+}
+
+/// One page in descending order of activity. Fails if the service cannot supply the listing.
+pub(crate) async fn read_thread_list_page(
     connection: &CodexAppServerConnection,
     cursor: Option<String>,
+    listing: ThreadListing,
 ) -> Result<ThreadListPage, CodexError> {
+    let (source_kinds, archived) = match listing {
+        ThreadListing::Helpers => (Some(SUB_AGENT_SOURCE_KINDS.to_vec()), None),
+        ThreadListing::Interactive { archived } => (None, Some(archived)),
+    };
     let params = ThreadListParams {
         ancestor_thread_id: None,
-        archived: None,
+        archived,
         attached_to_thread_id: None,
         cursor,
         cwd: None,
@@ -199,8 +216,8 @@ async fn read_thread_list_page(
         section_id: None,
         sort_direction: None,
         sort_key: Some(ThreadSortKey::UpdatedAt),
-        source_kinds: Some(SUB_AGENT_SOURCE_KINDS.to_vec()),
-        use_state_db_only: Some(true),
+        source_kinds,
+        use_state_db_only: Some(matches!(listing, ThreadListing::Helpers)),
     };
     let reply = connection.request(THREAD_LIST_METHOD, &params).await?;
     read_codex_object::<ThreadListPage>(reply.get()).ok_or_else(|| CodexError::Transport {

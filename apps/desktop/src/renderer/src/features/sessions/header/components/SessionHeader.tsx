@@ -3,6 +3,7 @@ import "./SessionHeader.css";
 import type { SessionShape } from "@ai-sidekicks/contracts/session/methods";
 
 import { useSessionHeaderRead } from "../hooks/useSessionHeaderRead.js";
+import { SessionMenu } from "./SessionMenu.js";
 import { SessionTitle } from "./SessionTitle.js";
 
 /** A draft already knows its shape. An open session reads its title from the live directory. */
@@ -19,6 +20,7 @@ export function SessionHeader(props: SessionHeaderProps): React.JSX.Element {
       <span className="meridian-session-header__identity">
         {title === undefined ? null : <SessionTitle title={title} />}
       </span>
+      {props.sessionId === undefined ? null : <SessionMenu />}
     </header>
   );
 }

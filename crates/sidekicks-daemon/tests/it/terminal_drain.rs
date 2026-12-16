@@ -31,7 +31,7 @@ use sidekicks_store::data_folder::data_folder;
 use sidekicks_store::database::connection::writer_open::{
     DAEMON_DATABASE_FILE_NAME, open_database,
 };
-use sidekicks_terminal::test_support::{KeepAllOutput, NoListener};
+use sidekicks_terminal::raw::{KeepAllOutput, NoListener};
 use sidekicks_terminal::{
     CommandLine, DrainResult, ShellCommand, SpawnRequest, TerminalError, TerminalEvent, Terminals,
 };

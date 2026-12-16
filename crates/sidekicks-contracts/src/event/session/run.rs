@@ -2,9 +2,6 @@
 //! them: the rules the session event table gives each type, and the reads of the payloads whose
 //! arms name their run differently.
 
-use crate::approval::events::{
-    ApprovalCanceledPayload, ApprovalRequestedPayload, ApprovalResolvedPayload,
-};
 use crate::approval::holder::ApprovalHolder;
 use crate::event::declared_variants::AgentOutputPayload;
 use crate::git::local::GitSettledPayload;
@@ -32,7 +29,7 @@ pub struct EventRun {
 /// then the run read from it, as the arm's rule in the registration table says: `versioned` for a
 /// `runId` and a `runVersion`, `turn` for those and a `turnNumber`, `required` for a `runId`
 /// alone, `optional` for an optional `runId`, `read(function)` for a payload union whose arms
-/// differ, and no rule for no run.
+/// differ, `held` or `held_if_present` for an approval holder, and no rule for no run.
 macro_rules! event_run {
     (@binding $payload:ident) => {
         _
@@ -70,6 +67,15 @@ macro_rules! event_run {
             run_version: None,
             turn_number: None,
         })
+    };
+    ($payload:ident held) => {
+        $crate::event::session::run::approval_holder_run(&$payload.holder)
+    };
+    ($payload:ident held_if_present) => {
+        $payload
+            .holder
+            .as_ref()
+            .and_then($crate::event::session::run::approval_holder_run)
     };
     ($payload:ident read($read:ident)) => {
         $read($payload)
@@ -117,6 +123,9 @@ pub(super) fn phase_suspended_run(payload: &WorkflowPhaseSuspendedPayload) -> Wo
     | WorkflowPhaseSuspendedPayload::Reply {
         workflow_run_id, ..
     }
+    | WorkflowPhaseSuspendedPayload::Timer {
+        workflow_run_id, ..
+    }
     | WorkflowPhaseSuspendedPayload::Chain {
         workflow_run_id, ..
     }) = payload;
@@ -136,27 +145,12 @@ pub(super) fn agent_output_run(payload: &AgentOutputPayload) -> Option<EventRun>
 }
 
 /// The run that holds an ask; a workflow wait's card names none.
-fn approval_holder_run(holder: &ApprovalHolder) -> Option<EventRun> {
+pub(super) fn approval_holder_run(holder: &ApprovalHolder) -> Option<EventRun> {
     holder.run_id().map(|run_id| EventRun {
         run_id,
         run_version: None,
         turn_number: None,
     })
-}
-
-/// The run that holds a raised ask.
-pub(super) fn approval_requested_run(payload: &ApprovalRequestedPayload) -> Option<EventRun> {
-    approval_holder_run(&payload.holder)
-}
-
-/// The run that held an answered ask.
-pub(super) fn approval_resolved_run(payload: &ApprovalResolvedPayload) -> Option<EventRun> {
-    approval_holder_run(&payload.holder)
-}
-
-/// The run that held a canceled ask.
-pub(super) fn approval_canceled_run(payload: &ApprovalCanceledPayload) -> Option<EventRun> {
-    approval_holder_run(&payload.holder)
 }
 
 /// The run that holds a question; a workflow wait's question names none.

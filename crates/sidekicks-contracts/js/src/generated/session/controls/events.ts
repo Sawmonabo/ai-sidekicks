@@ -369,6 +369,17 @@ export type SessionNoticePostedPayload =
           error?: string;
         }
       | {
+          kind: "capturesLeftBehind";
+          /**
+           * The affected session.
+           */
+          sessionId: SessionId;
+          /**
+           * The old project folder whose captures remain in place.
+           */
+          path: string;
+        }
+      | {
           kind: "worktreeRebuilt";
           /**
            * The session.

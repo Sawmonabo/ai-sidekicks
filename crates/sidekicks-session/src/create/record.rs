@@ -18,6 +18,7 @@ use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 
+use crate::agents::projection::read_agent_row;
 use crate::create::provisioning::SessionToFinish;
 use crate::create::{SessionCreateError, SessionCreation};
 use crate::run::agent::read_session_lead;
@@ -45,7 +46,9 @@ static SELECT_RECORDED_CREATE_SQL: LazyLock<String> = LazyLock::new(|| {
    JOIN sessions AS session ON session.id = request.session_id
    JOIN session_events AS created
      ON created.session_id = request.session_id AND created.type = '{session_created}'
-  WHERE request.client_idempotency_key = @key"
+  WHERE request.session_id = coalesce(
+        (SELECT session_id FROM session_create_requests WHERE client_idempotency_key = @key),
+        (SELECT session_id FROM scratch_session_keys WHERE client_idempotency_key = @key))"
     )
 });
 
@@ -112,6 +115,10 @@ impl SessionCreation {
                 let bound = session_read_bound(|_| None, &session_id, None);
                 let lead = read_session_lead(&snapshot, &session_id, bound)?
                     .ok_or_else(|| session_not_found(&session_id))?;
+                let resolved_configuration = read_agent_row(&snapshot, &lead.agent_id)?
+                    .filter(|agent| agent.session_id == session_id)
+                    .ok_or(rusqlite::Error::QueryReturnedNoRows)?
+                    .resolved_configuration;
                 snapshot.commit()?;
                 Ok::<_, SessionCreateError>(SessionCreateResponse {
                     session_id,
@@ -122,6 +129,7 @@ impl SessionCreation {
                     execution_mode: session.execution_mode,
                     is_replay,
                     lead: lead.binding,
+                    resolved_configuration,
                     permission_level: current.permission_level,
                     session_mode: current.session_mode,
                 })

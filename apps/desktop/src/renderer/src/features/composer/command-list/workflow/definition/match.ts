@@ -27,8 +27,6 @@ export function matchWorkflowDefinition(
 
 /**
  * The definitions a partially typed name could still become; an empty prefix offers all.
- *
- * @consumedBy the definitions a `/workflow run` name autocompletes over
  */
 export function workflowDefinitionCandidates(
   definitions: readonly WorkflowDefinitionSummary[],

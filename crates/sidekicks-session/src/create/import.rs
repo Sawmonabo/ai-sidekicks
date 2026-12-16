@@ -1,0 +1,331 @@
+//! Commit the conversation, session, workspace and provider identity as one write. A failed read
+//! or workspace admission never leaves a partial session for a later import to skip.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::path::PathBuf;
+
+use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId};
+use sidekicks_contracts::run::queue::UserMessageSentPayload;
+use sidekicks_contracts::run::queued::{
+    AgentRunQueuedNewState, AgentRunQueuedPayload, RunQueuedSessionAgentPayload,
+};
+use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::directory::SessionLead;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionShape;
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::{FreeFormText, TextError};
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::params_and_results::LeadReadParams;
+use sidekicks_provider::driver::import::{
+    ConversationRead, ConversationSource, ImportedRow, ImportedTurn,
+};
+use sidekicks_provider::run::state_entry::{RunStateEntry, RunStateReport};
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
+use sidekicks_store::events::session::appender::{
+    SessionEventDraft, SessionEventDraftError, SessionEventLinkage,
+};
+
+use super::provisioning::activation_events;
+use super::{CreateTarget, SessionCreateError, SessionCreation, created_event};
+use crate::auto_title::{first_words_of, message_first_words};
+use crate::changes::session_name_of;
+use crate::run::projection::{RunStateSwap, insert_queued_run_statement, swap_run_state_statement};
+use crate::run::state_change::RunStateChange;
+
+type Append = (SessionEventDraft, SessionEventLinkage);
+
+/// The record to copy and the project folder the new session adopts.
+pub struct SessionImport {
+    /// Its provider.
+    pub provider: ProviderId,
+    /// The provider's conversation id.
+    pub provider_session_id: String,
+    /// The provider store the record belongs to.
+    pub source: ConversationSource,
+    /// The project already attached for this import.
+    pub project_id: ProjectId,
+    /// Its attached folder.
+    pub repo_mount_id: RepoMountId,
+    /// The provider's working folder or the tree the caller created.
+    pub directory: PathBuf,
+    /// A supplied title takes precedence over the first message.
+    pub title: Option<String>,
+}
+
+/// Why the new session could not be imported. No session or transcript was written.
+#[derive(Debug, thiserror::Error)]
+pub enum SessionImportError {
+    /// The provider has no local conversation store.
+    #[error("This provider has no local conversations")]
+    NoStore,
+    /// The conversation had no transcript rows.
+    #[error("The conversation is empty")]
+    Empty,
+    /// The selected provider account changed while the import was running.
+    #[error("The provider account changed")]
+    AccountChanged,
+    /// An imported name did not fit the session name contract.
+    #[error("The conversation name could not be read")]
+    Name(#[from] TextError),
+    /// The driver could not read this conversation.
+    #[error(transparent)]
+    Driver(#[from] DriverError),
+    /// The new session could not be prepared or written.
+    #[error(transparent)]
+    Create(#[from] SessionCreateError),
+}
+
+/// The provider's lead settings for each distinct folder and account within one import.
+#[derive(Default)]
+pub struct ImportLeads {
+    readings: HashMap<(ProviderId, ProviderAccountId, PathBuf), ProviderLeadReadResponse>,
+}
+
+/// The new session's lead identifies each turn.
+struct ImportedLead<'a> {
+    session_id: SessionId,
+    agent_id: AgentId,
+    account: &'a ProviderAccountId,
+}
+
+impl SessionCreation {
+    /// Read and append a provider's saved conversation in its own folder. A duplicate provider
+    /// identity, an unreadable conversation or a failed bind aborts the whole write.
+    pub async fn import_conversation(
+        &self,
+        import: SessionImport,
+        leads: &mut ImportLeads,
+    ) -> Result<SessionId, SessionImportError> {
+        let session_id =
+            SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
+        let key = ClientUuid::new(session_id.to_string()).expect("a session id is a UUID");
+        let provider = &import.provider;
+        let driver = self
+            .providers
+            .lookup(provider)
+            .map_err(SessionCreateError::Refused)?;
+        let reader = driver
+            .conversation_reader()
+            .ok_or(SessionImportError::NoStore)?;
+        let account = self.resolve_account(provider).await?.provider_account_id;
+        let binding = self
+            .workspaces
+            .bind_import(session_id, import.repo_mount_id, &import.directory)
+            .await
+            .map_err(SessionCreateError::Workspace)?;
+        let folder_key = (provider.clone(), account.clone(), import.directory.clone());
+        let reading = if let Some(reading) = leads.readings.get(&folder_key) {
+            reading.clone()
+        } else {
+            let settings = self
+                .settings
+                .read_machine_settings()
+                .await
+                .map_err(SessionCreateError::Settings)?;
+            let knobs = settings.provider_knobs.knobs_of(provider);
+            let reading = driver
+                .read_lead(LeadReadParams {
+                    provider_account_id: account.clone(),
+                    working_folder: Some(import.directory.clone()),
+                    model_id: None,
+                    larger_window: None,
+                    auto_compact_percent: knobs.auto_compact_percent,
+                })
+                .await?;
+            leads.readings.insert(folder_key, reading.clone());
+            reading
+        };
+        let lead = SessionLead {
+            provider_name: provider.clone(),
+            model_id: reading.model_id,
+            effort: reading.effort,
+            larger_window: reading.larger_window,
+            options: None,
+            output_speed: None,
+        };
+        let target = CreateTarget {
+            key: &key,
+            lead: &lead,
+            permission_level: None,
+            session_mode: None,
+            shape: SessionShape::Project,
+            project_id: Some(import.project_id),
+            execution_mode: ExecutionMode::BoundRoot,
+            group_id: None,
+            directory: Some(import.directory.to_string_lossy().into_owned()),
+        };
+        let (mut session, resolved) = self.prepare_birth(target, session_id, None).await?;
+        if resolved.provider_account_id != account {
+            return Err(SessionImportError::AccountChanged);
+        }
+        let mut turns = reader
+            .read_conversation(ConversationRead {
+                session_id,
+                agent_id: session.agent.agent_id,
+                provider_session_id: import.provider_session_id.clone(),
+                source: import.source,
+            })
+            .await?;
+        turns.retain(|turn| !turn.rows.is_empty());
+        if turns.is_empty() {
+            return Err(SessionImportError::Empty);
+        }
+        let title = import.title.or_else(|| {
+            turns
+                .iter()
+                .flat_map(|turn| &turn.rows)
+                .find_map(|row| match row {
+                    ImportedRow::Prompt(text, _) => Some(first_words_of(text.as_str())),
+                    ImportedRow::Event(_) => None,
+                })
+        });
+        session.name = title.as_deref().map(session_name_of).transpose()?.flatten();
+        session.place = self.read_project_place(import.project_id).await?;
+        let (_, draft, mut linkage) = created_event(&session, &resolved)?;
+        linkage.transactional_prelude.push(WriteStatement {
+            sql: Cow::Borrowed(
+                "INSERT INTO session_imports
+                (provider_name, provider_session_id, session_id) VALUES (?, ?, ?)",
+            ),
+            bindings: StatementBindings::Positional(vec![
+                provider.as_str().to_owned().into(),
+                import.provider_session_id.into(),
+                session_id.to_string().into(),
+            ]),
+            expected_row_count: Some(1),
+        });
+        let mut appends = vec![(draft, linkage), binding.append];
+        appends.extend(activation_events(
+            session_id,
+            None,
+            reading.permission_level,
+            reading.session_mode,
+            None,
+        )?);
+        let lead = ImportedLead {
+            session_id,
+            agent_id: session.agent.agent_id,
+            account: &account,
+        };
+        for turn in turns {
+            lead.append_turn(turn, &mut appends)
+                .map_err(SessionCreateError::Draft)?;
+        }
+        self.appender
+            .append_together(appends)
+            .await
+            .map_err(SessionCreateError::Append)?;
+        Ok(session_id)
+    }
+}
+
+impl ImportedLead<'_> {
+    fn append_turn(
+        &self,
+        turn: ImportedTurn,
+        appends: &mut Vec<Append>,
+    ) -> Result<(), SessionEventDraftError> {
+        let session_id = self.session_id;
+        let run_id = turn.run_id;
+        let queued = AgentRunQueuedPayload::SessionAgent(RunQueuedSessionAgentPayload {
+            session_id,
+            run_id,
+            run_version: SafeInt::ZERO,
+            new_state: AgentRunQueuedNewState::Value,
+            agent_id: self.agent_id,
+            resolved_agent: None,
+            provider_child: None,
+            parent_run_id: None,
+            reached_by: None,
+            effective_run_config: None,
+            admitted_model_family: None,
+            admitted_provider_account_id: self.account.clone(),
+        });
+        let insert = insert_queued_run_statement(&queued);
+        let link = || SessionEventLinkage {
+            occurred_at: turn.occurred_at.clone(),
+            ..SessionEventLinkage::default()
+        };
+        appends.push((
+            SessionEventDraft::of_session(session_id, &SessionEvent::AgentRunQueued(queued))?,
+            SessionEventLinkage {
+                transactional_prelude: vec![insert],
+                ..link()
+            },
+        ));
+        let change = |previous_state,
+                      run_version,
+                      report: RunStateReport|
+         -> Result<Append, SessionEventDraftError> {
+            let swap = RunStateSwap {
+                session_id,
+                run_id,
+                previous_state,
+                new_state: report.entry.state(),
+                run_version,
+            };
+            let event = RunStateChange::from(report).into_event(&swap);
+            Ok((
+                SessionEventDraft::of_session(session_id, &event)?,
+                SessionEventLinkage {
+                    transactional_prelude: vec![swap_run_state_statement(&swap)],
+                    ..link()
+                },
+            ))
+        };
+        appends.push(change(
+            RunState::Queued,
+            1,
+            RunStateReport::new(run_id, RunStateEntry::Starting),
+        )?);
+        appends.push(change(
+            RunState::Starting,
+            2,
+            RunStateReport::new(
+                run_id,
+                RunStateEntry::Running {
+                    execution_posture: None,
+                },
+            ),
+        )?);
+        for row in turn.rows {
+            match row {
+                ImportedRow::Event(draft) => appends.push((*draft, SessionEventLinkage::default())),
+                ImportedRow::Prompt(message, occurred_at) => {
+                    let sent = UserMessageSentPayload {
+                        session_id,
+                        queue_item_id: None,
+                        client_idempotency_key: None,
+                        run_id: Some(run_id),
+                        actor: FreeFormText::new("person".to_owned()).expect("a short actor name"),
+                        device_id: None,
+                        first_words: message_first_words(message.as_str(), &[]),
+                        message,
+                        origin: None,
+                        answers_question_id: None,
+                        plan_message: None,
+                        cloud_task: None,
+                    };
+                    appends.push((
+                        SessionEventDraft::new(sent, SessionEvent::UserMessageSent)?,
+                        SessionEventLinkage {
+                            occurred_at,
+                            ..SessionEventLinkage::default()
+                        },
+                    ));
+                }
+            }
+        }
+        appends.push(change(RunState::Running, 3, turn.end)?);
+        Ok(())
+    }
+}

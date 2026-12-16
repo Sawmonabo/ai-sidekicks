@@ -1,29 +1,28 @@
 // The run's nodes and edges in the shapes the graph library reads. Each node carries its stated
 // size, so the picture is complete on its first commit rather than waiting on a measurement, and
-// each edge joins two nodes left to right. This module imports the library for values, so only
+// tools join their callers vertically. This module imports the library for values, so only
 // the lazy canvas chunk reaches it.
 
 import { createElement } from "react";
 import { MarkerType, Position, type Edge, type Node } from "@xyflow/react";
 
+import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import type {
+  WorkflowCanvasPoint,
   WorkflowDocument,
-  WorkflowNode,
 } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowHandleType } from "@ai-sidekicks/contracts/workflow/definition/handle";
+import { deriveWorkflowHandles } from "@ai-sidekicks/contracts/workflow/definition/check";
 import { parseWorkflowHandle } from "@ai-sidekicks/contracts/workflow/definition/handle-parsing";
 import type { WorkflowEdgeItemCount } from "@ai-sidekicks/contracts/workflow/run/records";
 
-import type { CanvasPoint } from "./layout.js";
-import {
-  deriveNodeBoxSize,
-  type NodeBoxSize,
-} from "#renderer/features/workflows/canvas/node-box.js";
+import { deriveNodeBoxSize } from "#renderer/features/workflows/canvas/node-box.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { formatCompactCount } from "#renderer/lib/wire/figures.js";
 import { joinFigureSentence } from "#renderer/lib/figure-sentence.js";
 import { itemCountWords, nodeKindWords } from "#renderer/features/workflows/words.js";
-import { EDGE_LABEL_PADDING } from "#renderer/features/workflows/canvas/column-gap.js";
+import { workflowHandlePlacement } from "#renderer/features/workflows/canvas/handles.js";
+import { EDGE_LABEL_PADDING } from "#renderer/features/workflows/canvas/measures.js";
 import type { RunGraphNodeView } from "./node-views.js";
 
 /**
@@ -34,18 +33,31 @@ import type { RunGraphNodeView } from "./node-views.js";
  */
 export type RunGraphNodeData = {
   readonly view: RunGraphNodeView;
-  /** The node's handle ids the document's edges name, inputs on the left, outputs on the right. */
-  readonly handles: NodeHandleIds;
+  readonly kindWords: string;
+  readonly kind: WorkflowNodeKindSpec | undefined;
+  /** The port geometry used for both edge anchors and visible handles. */
+  readonly handles: readonly PlacedHandle[];
 };
 
-/** The handle ids on each side of one node, in the order they stand top to bottom. */
+/** The ports on one node, grouped by type in index order. */
 export interface NodeHandleIds {
   readonly inputs: readonly string[];
   readonly outputs: readonly string[];
 }
 
+interface PlacedHandle {
+  readonly id: string;
+  readonly type: "source" | "target";
+  readonly position: Position;
+  readonly x: number;
+  readonly y: number;
+  readonly width: number;
+  readonly height: number;
+  readonly style: React.CSSProperties;
+}
+
 /** A node no edge touches, with no handle on either side. */
-export const NO_HANDLES: NodeHandleIds = { inputs: [], outputs: [] };
+const NO_HANDLES: NodeHandleIds = { inputs: [], outputs: [] };
 
 /** The one node kind this graph draws; the string is the `nodeTypes` key. */
 export const RUN_GRAPH_NODE_TYPE = "run-node" as const;
@@ -56,24 +68,28 @@ export type RunGraphFlowNode = Node<RunGraphNodeData, typeof RUN_GRAPH_NODE_TYPE
 /**
  * The library's nodes for one run: every node at its place, carrying its state. Each node
  * states what the library would otherwise measure — its size and a handle for each id the
- * document's edges name, spread down its left and right sides — so a node rebuilt by a step
+ * catalog or document names — so a node rebuilt by a step
  * update is drawn whole on that commit and its edges never drop out while it is measured again.
  */
 export function toRunGraphFlowNodes(
   views: readonly RunGraphNodeView[],
   handlesByNode: ReadonlyMap<string, NodeHandleIds>,
-  positions: ReadonlyMap<string, CanvasPoint>,
+  positions: ReadonlyMap<string, WorkflowCanvasPoint>,
   selectedNodeId: string | undefined,
   countFigure: string,
+  kinds: ReadonlyMap<string, WorkflowNodeKindSpec>,
 ): RunGraphFlowNode[] {
   return views.map((view) => {
     const handles = handlesByNode.get(view.node.id) ?? NO_HANDLES;
-    const { width, height } = runGraphNodeBox(
-      view.node,
+    const kind = kinds.get(view.node.id);
+    const kindWords = kind?.displayName ?? nodeKindWords(view.node.kind);
+    const { width, height } = deriveNodeBoxSize({
+      kindWords,
       handles,
       countFigure,
-      view.errorLine !== undefined || view.resumeFigure !== undefined,
-    );
+      hasExtraLine: view.errorLine !== undefined || view.resumeFigure !== undefined,
+    });
+    const ports = placePorts(handles, width, height);
     return {
       id: view.node.id,
       type: RUN_GRAPH_NODE_TYPE,
@@ -81,40 +97,24 @@ export function toRunGraphFlowNodes(
       width,
       height,
       measured: { width, height },
-      handles: [
-        ...handles.inputs.map((id, index) => ({
-          id,
-          type: "target" as const,
-          position: Position.Left,
-          x: 0,
-          y: handleOffset(height, index, handles.inputs.length),
-          width: 0,
-          height: 0,
-        })),
-        ...handles.outputs.map((id, index) => ({
-          id,
-          type: "source" as const,
-          position: Position.Right,
-          x: width,
-          y: handleOffset(height, index, handles.outputs.length),
-          width: 0,
-          height: 0,
-        })),
-      ],
+      handles: ports,
       sourcePosition: Position.Right,
       targetPosition: Position.Left,
       selected: view.node.id === selectedNodeId,
-      ariaLabel: view.accessibleName,
-      data: { view, handles },
+      ariaLabel: `${view.accessibleName} · ${kindWords}`,
+      data: { view, handles: ports, kindWords, kind },
     };
   });
 }
 
 /**
- * Each node's handle ids, read from the edges that name them and kept in handle-id order, so a
+ * Each node's ports, including any an older kind left connected, in handle-id order so a
  * node's `outputs/main/0` stands above its `outputs/main/1`.
  */
-export function nodeHandleIds(document: WorkflowDocument): ReadonlyMap<string, NodeHandleIds> {
+export function nodeHandleIds(
+  document: WorkflowDocument,
+  kinds: ReadonlyMap<string, WorkflowNodeKindSpec>,
+): ReadonlyMap<string, NodeHandleIds> {
   const inputs = new Map<string, Set<string>>();
   const outputs = new Map<string, Set<string>>();
   for (const edge of document.edges) {
@@ -123,40 +123,24 @@ export function nodeHandleIds(document: WorkflowDocument): ReadonlyMap<string, N
   }
   const byNode = new Map<string, NodeHandleIds>();
   for (const node of [document.trigger, ...document.nodes]) {
+    const kind = kinds.get(node.id);
+    const inlets = inputs.get(node.id) ?? new Set<string>();
+    const outlets = outputs.get(node.id) ?? new Set<string>();
+    if (kind !== undefined) {
+      const handles = deriveWorkflowHandles(kind, node);
+      for (const { id } of handles.inputs) inlets.add(id);
+      for (const { id } of handles.outputs) outlets.add(id);
+    }
     byNode.set(node.id, {
-      inputs: [...(inputs.get(node.id) ?? [])].sort(byHandle),
-      outputs: [...(outputs.get(node.id) ?? [])].sort(byHandle),
+      inputs: [...inlets].sort(byHandle),
+      outputs: [...outlets].sort(byHandle),
     });
   }
   return byNode;
 }
 
-/**
- * The box one node takes on this run's canvas: its kind's words and the run's widest count
- * across, its busier side's handles down, and one line more for a failure or a resume instant.
- * Every node of one kind comes out the same width.
- */
-export function runGraphNodeBox(
-  node: WorkflowNode,
-  handles: NodeHandleIds,
-  countFigure: string,
-  hasExtraLine: boolean,
-): NodeBoxSize {
-  return deriveNodeBoxSize({
-    kindWords: nodeKindWords(node.kind),
-    countFigure,
-    handleCount: Math.max(handles.inputs.length, handles.outputs.length),
-    hasExtraLine,
-  });
-}
-
-/** Where the `index`th of `count` handles stands down a side `height` tall, evenly spaced. */
-export function handleOffset(height: number, index: number, count: number): number {
-  return (height * (index + 1)) / (count + 1);
-}
-
 /** A placed node's center, the point the view centers on when it follows or reveals it. */
-export function runGraphNodeCenter(node: RunGraphFlowNode): CanvasPoint {
+export function runGraphNodeCenter(node: RunGraphFlowNode): WorkflowCanvasPoint {
   return {
     x: node.position.x + (node.width ?? 0) / 2,
     y: node.position.y + (node.height ?? 0) / 2,
@@ -200,11 +184,43 @@ export function toRunGraphFlowEdges(
   });
 }
 
-// Where each handle type stands down a side: the item ports above the port an agent calls tools on.
+function placePorts(handles: NodeHandleIds, width: number, height: number): PlacedHandle[] {
+  const ports: PlacedHandle[] = [];
+  for (const side of ["inputs", "outputs"] as const) {
+    const groups: Record<WorkflowHandleType, string[]> = { main: [], tool: [] };
+    for (const id of handles[side]) {
+      groups[parseWorkflowHandle(id).type].push(id);
+    }
+    for (const type of ["main", "tool"] as const) {
+      const peers = groups[type];
+      peers.forEach((id, index) => {
+        const { offset, position, style } = workflowHandlePlacement(
+          side,
+          type,
+          index,
+          peers.length,
+        );
+        ports.push({
+          id,
+          position,
+          style,
+          type: side === "inputs" ? "target" : "source",
+          x: type === "tool" ? width * offset : side === "inputs" ? 0 : width,
+          y: type === "main" ? height * offset : side === "inputs" ? height : 0,
+          width: 0,
+          height: 0,
+        });
+      });
+    }
+  }
+  return ports;
+}
+
+// Keep each side's ports together before laying out their edges.
 const HANDLE_TYPE_RANK: Readonly<Record<WorkflowHandleType, number>> = { main: 0, tool: 1 };
 
 /**
- * Handle ids by type, `main` above `tool`, then in index order, so `outputs/main/2` stands above
+ * Handle ids by type then index, so `outputs/main/2` stands above
  * `outputs/main/10`; ids the parse reads alike keep the order of their spelling.
  */
 function byHandle(left: string, right: string): number {

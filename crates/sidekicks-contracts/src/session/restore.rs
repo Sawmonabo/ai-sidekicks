@@ -12,11 +12,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::agent::definition::binding::ProviderToken;
 use crate::agent::tree::AgentTreeMember;
-use crate::artifacts::attachment_reference::AttachmentReferenceList;
+use crate::artifacts::attachment_reference::{AttachmentReferenceList, MessageAttachmentSummary};
 use crate::command::CommandId;
 use crate::free_form_string::FilesystemPath;
+use crate::jsonrpc::refusal::RefusalCode;
 use crate::method::KeyedRequest;
 use crate::method::methods;
+use crate::provider::tool_call::ToolCallId;
 use crate::run::id::RunId;
 use crate::run::queue::{
     MessageText, QueueItemId, QueuedSkillPick, add_words_or_a_file_rule, check_words_or_a_file,
@@ -82,6 +84,16 @@ pub enum SessionRestoreTarget {
     Message {
         /// The message's cursor in the session's history.
         anchor_cursor: EventCursor,
+    },
+    /// After the turn the named message opened.
+    AfterTurn {
+        /// The opening message's cursor in the session's history.
+        anchor_cursor: EventCursor,
+    },
+    /// Before bringing a cloud task's changes back into the working folder.
+    BringBack {
+        /// The checkpoint taken before applying the changes.
+        snapshot_id: SnapshotId,
     },
     /// A snapshot.
     Snapshot {
@@ -168,6 +180,8 @@ pub enum SessionRestoreSkipReason {
     /// A command that moved the branch changed it; putting it back would turn the branch's commits
     /// into uncommitted reversals.
     BranchMovedByCommand,
+    /// Another session changed this file and the person left it out of the restore.
+    AlsoChanged,
 }
 
 /// A file an undo leaves as it is, and why. A skip is always named and never stops the undo.
@@ -226,6 +240,58 @@ pub struct SessionRestorePreviewRequest {
     pub scope: SessionRestoreScope,
 }
 
+/// An action whose changes the checkpoint store could not establish.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum SessionRestoreUncoveredWork {
+    /// A command whose window did not capture its changes.
+    Command {
+        /// The command as run.
+        command: String,
+        /// The tool call where a provider named it.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ToolCallId")]
+        tool_call_id: Option<ToolCallId>,
+    },
+    /// An edit whose original file was not copied.
+    Edit {
+        /// The affected path.
+        path: FilesystemPath,
+        /// The file change item or tool call that wrote it.
+        tool_call_id: ToolCallId,
+    },
+    /// A turn end whose capture the service lacks or could not check.
+    Turn {
+        /// The run whose turn this was.
+        run_id: RunId,
+        /// Its turn number on the run.
+        turn_number: SafeInt<1>,
+        /// The prompt that opened this turn.
+        opening_words: String,
+        /// The former working folder when the turn stayed behind on a move.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "FilesystemPath")]
+        left_in: Option<FilesystemPath>,
+        /// Whether the capture could not be checked, so its absence is uncertain.
+        unchecked: bool,
+    },
+    /// A command whose window could not be recorded at all.
+    UnrecordedCommand {},
+}
+
 /// What an undo would do. `fileCount` and `lineCount` are the files it would put back and the
 /// lines across them; `stops` names the agents and commands started after the point that are still
 /// running, which the undo stops first. `ignoredFolders` and `commandsRanAfterPoint` feed the
@@ -244,6 +310,8 @@ pub struct SessionRestorePreviewResponse {
     /// The agents and commands started after the point that are still running, and the lead's
     /// live turn where a restore of the files alone ends it.
     pub stops: SessionRestoreStops,
+    /// Whether stopped agents will be unable to resume once the conversation is cut.
+    pub cannot_resume: bool,
     /// The folders the project ignores, never put back.
     pub ignored_folders: Vec<FilesystemPath>,
     /// Whether a command ran after the point.
@@ -254,6 +322,50 @@ pub struct SessionRestorePreviewResponse {
     /// provider together, from the group's first, in send order, which the ask counts; empty
     /// where the undo goes back to the target alone.
     pub undone_together: Vec<QueueItemId>,
+    /// The number of messages the cut takes, including those past the pressed group.
+    pub undone_message_count: SafeInt<0>,
+    /// The original pressed message, for an edit before resending.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionRestoreResend")]
+    #[garde(dive)]
+    pub pressed_message: Option<SessionRestoreResend>,
+    /// The pressed message's files in staging order.
+    pub pressed_files: Vec<MessageAttachmentSummary>,
+    /// Words at the opening when a cut reaches past the pressed message.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub opening_words: Option<String>,
+    /// Edits, commands and turn ends with no confirmed capture.
+    pub uncovered_work: Vec<SessionRestoreUncoveredWork>,
+}
+
+impl Default for SessionRestorePreviewResponse {
+    fn default() -> Self {
+        Self {
+            file_count: SafeInt::ZERO,
+            line_count: SafeInt::ZERO,
+            stops: SessionRestoreStops::default(),
+            cannot_resume: false,
+            skipped: Vec::new(),
+            ignored_folders: Vec::new(),
+            commands_ran_after_point: false,
+            also_changed_by: Vec::new(),
+            uncovered_work: Vec::new(),
+            pressed_message: None,
+            pressed_files: Vec::new(),
+            undone_message_count: SafeInt::ZERO,
+            undone_together: Vec::new(),
+            opening_words: None,
+        }
+    }
 }
 
 /// The edited message an edit and resend sends once the undo has applied, with its files, the
@@ -321,6 +433,14 @@ pub struct SessionRestoreRequest {
     pub include_also_changed: bool,
     /// The commands and agents the person agreed the undo stops, as the dry run named them.
     pub stops: SessionRestoreStops,
+    /// The person agreed to restart with these stops after the driver offered it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "bool")]
+    pub restart_agreed: Option<bool>,
     /// The edited message to send once the undo has applied.
     #[serde(
         default,
@@ -348,6 +468,9 @@ impl KeyedRequest for SessionRestoreRequest {}
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionRestoreFailure {
+    /// The refusal code, for choosing the line the caller shows.
+    #[schemars(with = "String")]
+    pub code: RefusalCode,
     /// The reason.
     pub reason: NonEmptyText,
 }
@@ -476,6 +599,11 @@ pub enum SessionRestoreOutcome {
         },
     ]))]
     RestoreFinished {
+        /// The pressed message and its group in send order, empty when the conversation stayed.
+        #[garde(dive)]
+        draft: Vec<SessionRestoreResend>,
+        /// The files of the draft messages, in message and staging order.
+        draft_files: Vec<MessageAttachmentSummary>,
         /// What was asked.
         requested: SessionRestoreScope,
         /// What went back.
@@ -499,8 +627,18 @@ pub enum SessionRestoreOutcome {
     },
     /// An edit and resend whose undo applied and whose send failed.
     ResendUnapplied {
+        /// The refusal of the edited send.
+        #[schemars(with = "String")]
+        code: RefusalCode,
         /// The send's reason.
         reason: NonEmptyText,
+    },
+    /// An in-place cut was refused. A restart needs consent for every affected command and agent.
+    RestartRequired {
+        /// Whether the refusal left an earlier cut unconfirmed.
+        interrupted: bool,
+        /// The full set of running work, including work started before the undo point.
+        stops: SessionRestoreStops,
     },
     /// An undo that moved nothing because more started after its point than the person agreed to
     /// stop, with what it would stop now, for the person to agree to again.
@@ -520,13 +658,16 @@ impl SessionRestoreOutcome {
                 restored,
                 files,
                 failures,
+                ..
             } => require_every_part_accounted(
                 *requested,
                 *restored,
                 files.as_ref(),
                 failures.as_ref(),
             ),
-            Self::ResendUnapplied { .. } | Self::StopsChanged { .. } => Ok(()),
+            Self::ResendUnapplied { .. }
+            | Self::RestartRequired { .. }
+            | Self::StopsChanged { .. } => Ok(()),
         }
     }
 }
@@ -541,6 +682,8 @@ pub struct SessionRestoreCompletedPayload {
     pub session_id: SessionId,
     /// The point the undo went back to.
     pub target: SessionRestoreTarget,
+    /// The name the inspector shows at this point, including its opening words.
+    pub snapshot_name: NonEmptyText,
     /// What it reported.
     #[garde(dive)]
     pub result: SessionRestoreOutcome,
@@ -558,6 +701,9 @@ methods! {
                 SessionNotFound,
                 SessionEventCursorUnresolvable,
                 SessionCheckpointSuperseded,
+                SessionCheckpointNotFound,
+                SessionCheckpointDamaged,
+                SessionRestoreFailed,
             ],
         },
         /// Undoes to a point, with an optional edit and resend.
@@ -566,9 +712,14 @@ methods! {
             params: SessionRestoreRequest,
             result: SessionRestoreOutcome,
             refusals: [
+                SessionRestoreMessageMissing,
+                SessionRestoreFileGone,
                 SessionNotFound,
                 SessionEventCursorUnresolvable,
                 SessionCheckpointSuperseded,
+                SessionCheckpointNotFound,
+                SessionCheckpointDamaged,
+                SessionRestoreFailed,
             ],
         },
         /// Lists a session's snapshots.
@@ -600,6 +751,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionRestoreAlsoChanged>(),
         Definition::read::<SessionRestoreStops>(),
         Definition::read::<SessionRestorePreviewRequest>(),
+        Definition::read::<SessionRestoreUncoveredWork>(),
         Definition::read::<SessionRestorePreviewResponse>(),
         Definition::read::<SessionRestoreResend>(),
         Definition::read::<SessionRestoreRequest>(),

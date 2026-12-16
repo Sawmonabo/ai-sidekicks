@@ -48,17 +48,30 @@ pub async fn read_queue_item_summaries<Hasher: BuildHasher>(
         .flat_map(QueueMessageBody::attachment_ids)
         .filter(|artifact_id| seen.insert(*artifact_id))
         .collect();
-    let files: HashMap<ArtifactId, MessageAttachmentSummary> =
-        resolve_message_attachments(resolver, session_id, &artifact_ids)
-            .await
-            .map_err(QueueItemSummaryReadError)?
-            .into_iter()
-            .map(attachment_summary_of)
-            .collect();
+    let files = read_attachment_summaries(resolver, session_id, &artifact_ids)
+        .await?
+        .into_iter()
+        .collect();
     Ok(records
         .into_iter()
         .map(|record| summary_of(record, &files, compacting))
         .collect())
+}
+
+/// A message's files in staging order with missing files represented in place.
+pub async fn read_attachment_summaries(
+    resolver: &dyn AttachmentResolver,
+    session_id: &SessionId,
+    artifact_ids: &[ArtifactId],
+) -> Result<Vec<(ArtifactId, MessageAttachmentSummary)>, QueueItemSummaryReadError> {
+    Ok(
+        resolve_message_attachments(resolver, session_id, artifact_ids)
+            .await
+            .map_err(QueueItemSummaryReadError)?
+            .into_iter()
+            .map(attachment_summary_of)
+            .collect(),
+    )
 }
 
 // A bound file as its row draws it, under its own artifact id; the path the provider reads stays

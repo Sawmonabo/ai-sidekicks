@@ -12,7 +12,6 @@ use super::{RunWalk, WalkTurn};
 
 /// A first-to-arrive node took its first main input with items: the step that readied, and the
 /// live steps on its losing branches, which are to be canceled.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct FirstToArriveWin {
     /// The node's step the win readied.
     pub(crate) deciding: WorkflowStepKey,
@@ -21,7 +20,6 @@ pub(crate) struct FirstToArriveWin {
 }
 
 /// A first-to-arrive win the walk decided: the node that won and which places lost.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(super) struct DecidedWin {
     /// The won node's place.
     pub(super) place: usize,
@@ -34,7 +32,6 @@ pub(super) struct DecidedWin {
 /// followed along forward edges only, so inside a loop the pass that comes back round never counts
 /// the losing branch as feeding the winner. The trigger, the node itself and every ancestor of the
 /// winning slot never lose.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn losing_places(graph: &RunGraph, place: usize, winning_slot: usize) -> Vec<bool> {
     let node_count = graph.node_count();
     let slots = &graph.node(place).slots;
@@ -84,7 +81,6 @@ fn losing_places(graph: &RunGraph, place: usize, winning_slot: usize) -> Vec<boo
 
 /// Marks in `marked` every node reached from `starts` by walking back along forward main edges,
 /// entering only the nodes `may_enter` accepts.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn mark_ancestors(
     graph: &RunGraph,
     starts: impl Iterator<Item = usize>,
@@ -113,7 +109,6 @@ impl RunWalk {
     /// readied on `winning_slot`, its lowest slot with items, as `decide_round` describes it: the
     /// win overtakes what it reaches, cancels its losers readied earlier in this turn, and readies
     /// the node's step on that slot alone.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) fn decide_win(
         &mut self,
         place: usize,
@@ -137,6 +132,8 @@ impl RunWalk {
             is_losing: Arc::clone(&is_losing),
         });
         let passes = &lineage.passes;
+        self.loops
+            .retain(|&node, (_, active)| !is_losing[node] || !passes.is_same_as(&active.passes));
         let mut losers: Vec<WorkflowStepKey> = self
             .live
             .values()
@@ -188,7 +185,6 @@ impl RunWalk {
     /// feeds: every slot not yet fed is fed only from places on a losing branch of such a win,
     /// whose steps of the round's pass that win cancels. A slot settled empty counts as not yet
     /// fed while a feeder of it has a live step on the round's pass, whose items it still takes.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) fn is_spent(&self, place: usize, round: &Round) -> bool {
         let wins = round.won.iter().chain(&round.lineage.overtaken_by);
         round
@@ -215,7 +211,6 @@ impl RunWalk {
     }
 
     /// Whether the node at `place` is on a losing branch of one of the wins `overtaken_by`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) fn is_overtaken_loser(&self, place: usize, overtaken_by: &BTreeSet<usize>) -> bool {
         overtaken_by
             .iter()
@@ -228,7 +223,6 @@ impl RunWalk {
     /// leads into the node only through such a loop node is not reached, since its feeds into that
     /// loop node start the loop's next pass rather than straggle on this one; a loop node before
     /// the node that does not hold it is reached like any other place.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) fn reached_places_of(&mut self, place: usize, winning_slot: usize) -> Arc<[bool]> {
         let is_losing = self.losing_places_of(place, winning_slot);
         let graph = &self.graph;
@@ -255,7 +249,6 @@ impl RunWalk {
     }
 
     /// Which places lose when the node at `place` wins on `winning_slot`, by place.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) fn losing_places_of(&mut self, place: usize, winning_slot: usize) -> Arc<[bool]> {
         let graph = &self.graph;
         Arc::clone(
@@ -270,7 +263,6 @@ impl RunWalk {
     /// waits only on such a win's losers. A round still waiting on a live step of its own pass
     /// stays open, and the pass check keeps the new pass's feeds out of it. A won round closes
     /// silently; any other is decided as the flush decides it, so a loser's is canceled.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) fn close_passed_rounds(&mut self, loop_place: usize, turn: &mut WalkTurn) {
         let walk = &*self;
         let graph = &walk.graph;

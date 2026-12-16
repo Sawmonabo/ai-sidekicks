@@ -1,14 +1,11 @@
 import "./SessionFrame.css";
 
 import type { SessionShape } from "@ai-sidekicks/contracts/session/methods";
-import { useMemo, type ReactNode } from "react";
+import type { ReactNode } from "react";
 
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
 import { observeElementResize } from "#renderer/lib/element-resize.js";
-import { SessionDestinationsContext } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
-import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { sessionDestinationActs } from "./destination-acts.js";
 import { SessionHeader } from "./header/components/SessionHeader.js";
 import {
   SessionPaneLayout,
@@ -17,7 +14,6 @@ import {
 
 /** The conversation, with side panes only once there is a session to open them on. */
 export interface SessionFrameProps {
-  readonly context: Pick<ScreenContext, "frameStore" | "draftStore">;
   readonly sessionId: string | undefined;
   readonly draftShape?: SessionShape;
   readonly transcript: ReactNode;
@@ -30,11 +26,6 @@ export interface SessionFrameProps {
 /** The same header, conversation and composer space before and after the first send. */
 export function SessionFrame(props: SessionFrameProps): React.JSX.Element {
   const clock = useClock();
-  const { frameStore, draftStore } = props.context;
-  const destinations = useMemo(
-    () => sessionDestinationActs({ frameStore, draftStore }),
-    [frameStore, draftStore],
-  );
   const workingLine = (
     <ErrorBoundary regionName="status" clock={clock}>
       {props.workingLine}
@@ -66,19 +57,17 @@ export function SessionFrame(props: SessionFrameProps): React.JSX.Element {
     </div>
   );
   return (
-    <SessionDestinationsContext value={destinations}>
-      <div className="meridian-session-screen" ref={carryFlowHeight}>
-        {props.panes === undefined ? (
-          conversation
-        ) : (
-          <SessionPaneLayout
-            {...props.panes}
-            sessionId={props.sessionId}
-            conversation={conversation}
-          />
-        )}
-      </div>
-    </SessionDestinationsContext>
+    <div className="meridian-session-screen" ref={carryFlowHeight}>
+      {props.panes === undefined ? (
+        conversation
+      ) : (
+        <SessionPaneLayout
+          {...props.panes}
+          sessionId={props.sessionId}
+          conversation={conversation}
+        />
+      )}
+    </div>
   );
 }
 

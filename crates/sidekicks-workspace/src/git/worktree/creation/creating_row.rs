@@ -21,7 +21,7 @@ use crate::git::worktree::rows::{
 /// The row of one creation, written at the first name git is handed.
 pub(super) struct CreatingRow<'a> {
     writer: &'a DatabaseWriter,
-    events: &'a WorktreeEventEmitter,
+    events: Option<&'a WorktreeEventEmitter>,
     input: &'a CreateWorktreeInput,
     base_ref: &'a GitRefName,
     is_written: bool,
@@ -40,7 +40,7 @@ impl<'a> CreatingRow<'a> {
     /// The row of `input`'s tree, cut from `base_ref`, not yet written.
     pub(super) fn new(
         writer: &'a DatabaseWriter,
-        events: &'a WorktreeEventEmitter,
+        events: Option<&'a WorktreeEventEmitter>,
         input: &'a CreateWorktreeInput,
         base_ref: &'a GitRefName,
     ) -> Self {
@@ -92,8 +92,23 @@ impl<'a> CreatingRow<'a> {
             git_worktree_id: None,
             now: now.clone(),
         };
-        let recorded = self
-            .events
+        let Some(events) = self.events else {
+            // A session that does not yet exist cannot take lifecycle events. Its birth later
+            // records both events together, but the name reservation must precede git as usual.
+            return match self
+                .writer
+                .write(vec![insert_worktree_statement(&row)])
+                .await
+            {
+                Ok(_) => {
+                    self.is_written = true;
+                    Ok(NameHold::Held)
+                }
+                Err(failure) if is_unique_refusal(&failure) => Ok(NameHold::BranchTaken),
+                Err(failure) => Err(WorktreeCreationError::RowWrite(failure)),
+            };
+        };
+        let recorded = events
             .emit_worktree_created(
                 event_input(self.input, worktree_id),
                 None,

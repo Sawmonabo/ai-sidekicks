@@ -259,8 +259,14 @@ pub(crate) fn compose_claude_relaunch(live: &LiveClaudeSession) -> Option<Resume
         options: relaunch_claude_options(settings.ultracode_requested),
         row_values: live.requested_spawn.row_values.clone(),
         callback_tools: live.requested_spawn.callback_tools.clone(),
-        subagent_policy: legs.subagent_policy.clone(),
-        auto_compact_percent: legs.auto_compact_percent,
+        agent_pack: live
+            .launch_held
+            .next_agent_pack(&live.requested_spawn.agent_pack),
+        agent_settings: legs.agent_settings.clone(),
+        subagent_policy: live
+            .launch_held
+            .next_subagent_policy(legs.subagent_policy.as_ref()),
+        auto_compact_percent: settings.compaction.setting,
         tool_servers: Some(legs.tool_servers.clone()),
         output_schema: legs.output_schema.clone(),
         provider_account_id: live.admitted_provider_account_id(),

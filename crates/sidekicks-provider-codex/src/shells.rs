@@ -32,6 +32,8 @@ pub(crate) enum CodexShellKind {
 pub(crate) struct CodexShells {
     /// The kind of the session's shell, which runs the session's hook commands.
     pub(crate) session_kind: CodexShellKind,
+    /// The selected session shell executable.
+    pub(crate) session_program: PathBuf,
     /// Every path Codex may start a command's `-c` shell at: the zsh, bash and sh it finds, which
     /// a command's `shell` argument picks among and the session's shell is one of when it is of
     /// those kinds, and the ultimate fallback, which an unknown `shell` argument takes.
@@ -110,7 +112,7 @@ impl CodexShellKind {
 
 impl<S: Fn(&str) -> Option<PathBuf>, F: Fn(&Path) -> bool> ShellSearch<'_, S, F> {
     fn codex_shells(&self) -> CodexShells {
-        let (session_kind, _) = self.session_shell();
+        let (session_kind, session_program) = self.session_shell();
         let mut line_shells: Vec<PathBuf> = CodexShellKind::LINE_KINDS
             .into_iter()
             .filter_map(|kind| self.find_kind(kind))
@@ -121,6 +123,7 @@ impl<S: Fn(&str) -> Option<PathBuf>, F: Fn(&Path) -> bool> ShellSearch<'_, S, F>
         }
         CodexShells {
             session_kind,
+            session_program,
             line_shells: line_shells.into(),
         }
     }

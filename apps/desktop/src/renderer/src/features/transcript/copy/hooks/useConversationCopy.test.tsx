@@ -34,7 +34,7 @@ import { ViewportSelectionTracker } from "../../viewport/selection/tracker.js";
 import { deriveTranscriptWindow } from "../../window/transcript-window.js";
 import { type SelectedPart } from "../conversation-selection.js";
 import { useConversationCopy } from "./useConversationCopy.js";
-import { fixtureProviderNameOf } from "../../system-messages/provider-names.test-support.js";
+import { fixtureMessageContext } from "../../system-messages/kinds.test-support.js";
 
 const USER_MESSAGE = "please rename the reader";
 const REPLY = "Here is **the plan**:\n\n- rename the reader\n- keep its callers";
@@ -89,7 +89,7 @@ const MIDDLE_ROW_PARTS: ReadonlyMap<string, SelectedPart> = new Map([
 ]);
 
 /** No log behind the rows: the store holds both, so nothing is read back. */
-const NO_WINDOW = deriveTranscriptWindow([], {}, fixtureProviderNameOf);
+const NO_WINDOW = deriveTranscriptWindow([], {}, fixtureMessageContext);
 
 function Conversation(props: { readonly rows: typeof ROWS }): React.JSX.Element {
   const rowKeys = props.rows.map((row) => row.id);

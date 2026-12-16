@@ -55,7 +55,7 @@ import {
   createMcpInventoryRead,
   type ListMcpInventory,
   type SubscribeMcpInventoryChanges,
-} from "./inventory-reading.js";
+} from "#renderer/services/daemon/mcp/inventory.js";
 import { mcpBindingKeyOf } from "./binding-key.js";
 import {
   IDLE_MCP_MUTATION,

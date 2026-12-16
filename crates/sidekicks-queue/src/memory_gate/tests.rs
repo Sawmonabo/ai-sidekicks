@@ -2,6 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::workflow::definition::document::{WorkflowDefinitionId, WorkflowNodeId};
+use sidekicks_workflow::engine::ports::{StepAdmission, StepAdmissionWork, WorkflowNodeKey};
 use tokio::sync::watch;
 use tokio::time::timeout;
 
@@ -29,7 +32,7 @@ async fn the_head_alone_is_weighed_against_memory_and_no_room_still_admits_one()
         "with nothing admitted the head starts on a full machine"
     );
     let large = gate.enqueue(ingest(500 * MEBIBYTE));
-    let small = gate.enqueue(quick(50 * MEBIBYTE));
+    let small = gate.enqueue(AdmissionWork::Step(quick(50 * MEBIBYTE)));
     assert!(!is_admitted_within(large.admitted(), Duration::from_secs(3)).await);
     assert_eq!(
         small.state(),
@@ -59,7 +62,7 @@ async fn estimated_starts_are_spaced_and_a_node_reserves_the_peak_it_reached() {
     let second = gate.enqueue(provider("workflow-node-2"));
     assert!(!is_admitted_within(second.admitted(), Duration::from_millis(1_400)).await);
     assert!(is_admitted_within(second.admitted(), Duration::from_millis(200)).await);
-    let quick_step = gate.enqueue(quick(50 * MEBIBYTE));
+    let quick_step = StepAdmission::enqueue(&gate, quick(50 * MEBIBYTE));
     assert!(
         is_admitted_within(quick_step.admitted(), Duration::from_millis(1)).await,
         "a start whose size is known waits for no spacing"
@@ -107,12 +110,15 @@ fn ingest(file_bytes: u64) -> AdmissionWork {
     }
 }
 
-fn quick(budget_bytes: u64) -> AdmissionWork {
-    AdmissionWork::QuickCode {
+fn quick(budget_bytes: u64) -> StepAdmissionWork {
+    StepAdmissionWork::QuickCode {
         budget_bytes,
         input_bytes: 0,
         output_max_bytes: 0,
-        workflow_node_key: "workflow-quick".to_owned(),
+        node_key: WorkflowNodeKey::new(
+            WorkflowDefinitionId::try_from(mint_uuid_v7()).expect("a valid definition id"),
+            &WorkflowNodeId::new("quick".to_owned()).expect("a valid node id"),
+        ),
     }
 }
 

@@ -31,7 +31,7 @@ impl EngineTick {
     ) -> bool {
         let step = live_step.step.clone();
         match row.wait_cause {
-            Some(WorkflowWaitCause::Account) => {
+            Some(WorkflowWaitCause::Account | WorkflowWaitCause::Timer) => {
                 match &row.resume_at {
                     Some(Ok(resume_at)) => live_step.resume_at = Some(resume_at.clone()),
                     Some(Err(unreadable)) => {
@@ -41,6 +41,9 @@ impl EngineTick {
                         self.deadlines.skip_run(live.scope.run_id);
                     }
                     None => {}
+                }
+                if row.wait_cause == Some(WorkflowWaitCause::Timer) {
+                    return live_step.resume_at.is_some();
                 }
                 let reattached = self.dispatch.reattach_agent_run(&step).await;
                 let error = match reattached {
@@ -86,7 +89,11 @@ impl EngineTick {
                 self.ask_again(live, step, row, asked);
                 true
             }
-            Some(WorkflowWaitCause::Chain) | None => true,
+            Some(WorkflowWaitCause::Chain) => {
+                live.needs_chain_check = true;
+                true
+            }
+            None => true,
         }
     }
 

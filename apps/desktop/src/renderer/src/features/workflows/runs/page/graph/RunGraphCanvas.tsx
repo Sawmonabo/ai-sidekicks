@@ -14,6 +14,7 @@ import {
   type NodeTypes,
 } from "@xyflow/react";
 
+import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
 import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/record";
 import type { WorkflowEdgeItemCount } from "@ai-sidekicks/contracts/workflow/run/records";
@@ -31,6 +32,7 @@ import { useInViewMarks } from "../../hooks/useInViewMarks.js";
 /** What the canvas draws: the workflow's document, the run's steps and counts, the selection. */
 export interface RunGraphCanvasProps {
   readonly document: WorkflowDocument;
+  readonly kinds: readonly WorkflowNodeKindSpec[];
   readonly steps: readonly WorkflowStep[];
   /** How many items went through each edge, which the edge carries. */
   readonly edgeItemCounts: readonly WorkflowEdgeItemCount[];
@@ -81,6 +83,7 @@ function RunGraphFlow(props: RunGraphCanvasProps): React.JSX.Element {
     edgeItemCounts,
     selectedNodeId,
     nowMs,
+    props.kinds,
   );
   const follow = useLiveStepFollow(liveCenter, canvasRef);
   const markInView = useInViewMarks();

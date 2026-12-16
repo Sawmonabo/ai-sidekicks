@@ -9,7 +9,7 @@ use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
-use super::{CODEX_NAMING_DEADLINE, TitleRequest, draw_title};
+use super::{CODEX_NAMING_DEADLINE, Pass, PassRequest, run_pass};
 use crate::pricing::{CodexRecorderPricing, compose_codex_live_pricing};
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::test_service::{
@@ -111,7 +111,8 @@ fn start_filed_pass(
     ScriptedService,
 ) {
     let (connection, script, frames) = scripted_connection();
-    let request = TitleRequest {
+    let request = PassRequest {
+        purpose: Pass::Title,
         session_id: filing.session_id,
         service,
         thread_id: Some("thread-1".to_owned()),
@@ -121,7 +122,7 @@ fn start_filed_pass(
     };
     let pass = tokio::spawn(async move {
         let deadline = Instant::now() + CODEX_NAMING_DEADLINE;
-        draw_title(connection, frames, &request, filing, &cancel, deadline).await
+        run_pass(connection, frames, &request, filing, &cancel, deadline).await
     });
     (pass, script)
 }

@@ -1,0 +1,59 @@
+.meridian-cost {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--meridian-space-2);
+  margin-block-start: var(--meridian-space-3);
+  font-size: var(--meridian-text-sm);
+  font-variant-numeric: tabular-nums;
+}
+
+.meridian-cost h3,
+.meridian-cost h4 {
+  margin: 0;
+  font-size: inherit;
+  font-weight: 500;
+}
+
+.meridian-cost h4 {
+  color: var(--meridian-text-faint);
+  text-transform: uppercase;
+  letter-spacing: var(--meridian-tracking-caps);
+  font-size: var(--meridian-text-xs);
+}
+
+.meridian-cost__row,
+.meridian-cost__figures,
+.meridian-cost__limit {
+  display: flex;
+  align-items: baseline;
+  gap: var(--meridian-space-2);
+}
+
+.meridian-cost__row,
+.meridian-cost__figures {
+  flex-wrap: wrap;
+  justify-content: space-between;
+}
+
+.meridian-cost__name {
+  max-inline-size: 100%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meridian-cost__figures {
+  margin-inline-start: auto;
+  justify-content: flex-end;
+  gap: var(--meridian-space-3);
+}
+
+.meridian-cost__amount {
+  field-sizing: content;
+  min-inline-size: 8ch;
+  max-inline-size: 100%;
+  color: var(--meridian-text);
+  background: transparent;
+  border: 0;
+  font: inherit;
+}

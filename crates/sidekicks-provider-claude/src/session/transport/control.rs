@@ -334,6 +334,12 @@ pub(crate) struct ClaudeAgentDefinition {
     pub(crate) description: String,
     /// The helper's instructions.
     pub(crate) prompt: String,
+    /// The helper's own hooks run only in its conversation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) hooks: Option<sidekicks_contracts::agent::definition::AgentHooks>,
+    /// The helper's native memory scope when automatic memory is on.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) memory: Option<sidekicks_contracts::agent::definition::AgentMemoryScope>,
     /// The helper's model; absent, the lead's.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) model: Option<String>,
@@ -424,9 +430,12 @@ pub(crate) struct ClaudeBackgroundTasksReply {
     pub(crate) backgrounded: Option<bool>,
 }
 
-/// A `generate_session_title` answer.
+/// A `generate_session_title` answer or the name on a `session_title_changed` frame.
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct ClaudeSessionTitleReply {
+    /// The conversation the frame names.
+    #[serde(default, deserialize_with = "read_lenient")]
+    pub(crate) session_id: Option<String>,
     /// The title Claude Code wrote.
     #[serde(default, deserialize_with = "read_lenient")]
     pub(crate) title: Option<String>,
@@ -617,6 +626,9 @@ struct ClaudeAllowedMcpServer {
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClaudeFlagSettings {
+    /// Replaces the session's native overrides, an empty map to restore the provider's defaults.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) skill_overrides: Option<BTreeMap<String, &'static str>>,
     /// Whether fast output is on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) fast_mode: Option<bool>,

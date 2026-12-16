@@ -23,10 +23,6 @@ use crate::not_found::WorkflowNotFound;
 const SOFT_DELETE_SQL: &str = "UPDATE workflow_definitions SET deleted_at = @at, updated_at = @at
   WHERE id = @definition_id AND deleted_at IS NULL";
 
-// A deleted workflow arms nothing; a trigger with no schedule armed has no next fire.
-const DISARM_TRIGGERS_SQL: &str = "UPDATE workflow_triggers SET enabled = 0, next_fire_at = NULL
-  WHERE definition_id = @definition_id";
-
 const COUNT_PINNED_RUNS_SQL: &str = "SELECT COUNT(*) FROM workflow_runs
   WHERE workflow_version_id IN (
     SELECT id FROM workflow_versions WHERE definition_id = @definition_id
@@ -34,8 +30,8 @@ const COUNT_PINNED_RUNS_SQL: &str = "SELECT COUNT(*) FROM workflow_runs
 
 // Where the kept values' statements start, and the position of the pinned runs' count, among a
 // delete's statements.
-const KEPT_VALUES_WRITE_INDEX: usize = 2;
-const PINNED_RUN_COUNT_INDEX: usize = 5;
+const KEPT_VALUES_WRITE_INDEX: usize = 3;
+const PINNED_RUN_COUNT_INDEX: usize = 6;
 
 impl WorkflowDefinitionStore {
     /// Marks the workflow deleted, disarms its triggers, and deletes its kept values and its draft,
@@ -44,13 +40,6 @@ impl WorkflowDefinitionStore {
     /// Fails with [`WorkflowDefinitionStoreError::NotFound`] for a workflow not in the library,
     /// and with [`WorkflowDefinitionStoreError::KeptArtifactsLeftBehind`], the delete kept, when
     /// an artifact could not be deleted.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the workflow definition handlers and the workflow agent tools"
-        )
-    )]
     pub(crate) async fn delete(
         &self,
         definition_id: WorkflowDefinitionId,
@@ -63,21 +52,15 @@ impl WorkflowDefinitionStore {
                 definition_text.as_str(),
             )])
         };
-        let mut statements = vec![
-            WriteStatement {
-                sql: Cow::Borrowed(SOFT_DELETE_SQL),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@at", deleted_at.as_str()),
-                    text_binding("@definition_id", definition_text.as_str()),
-                ]),
-                expected_row_count: Some(1),
-            },
-            WriteStatement {
-                sql: Cow::Borrowed(DISARM_TRIGGERS_SQL),
-                bindings: of_definition(),
-                expected_row_count: None,
-            },
-        ];
+        let mut statements = vec![WriteStatement {
+            sql: Cow::Borrowed(SOFT_DELETE_SQL),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@at", deleted_at.as_str()),
+                text_binding("@definition_id", definition_text.as_str()),
+            ]),
+            expected_row_count: Some(1),
+        }];
+        statements.extend(crate::triggers::disarm_statements(definition_id));
         let clear = clear_kept_values_statements(definition_id);
         let mut kept_reads = KeptArtifactReads::default();
         kept_reads.extend_at(KEPT_VALUES_WRITE_INDEX, clear.reads);
@@ -97,6 +80,7 @@ impl WorkflowDefinitionStore {
             }
             Err(error) => return Err(error.into()),
         };
+        self.changes.send_replace(());
         let retained_run_count = match results
             .get(PINNED_RUN_COUNT_INDEX)
             .and_then(|count| count.rows.first())
@@ -113,9 +97,14 @@ impl WorkflowDefinitionStore {
         };
         let left_behind =
             remove_dropped(&*self.payloads, &kept_reads.unnamed_artifact_ids(&results)).await;
+        let cleanup = self.packages.prune(&self.pool, definition_id).await;
         if left_behind.is_empty() {
+            cleanup.map_err(WorkflowDefinitionStoreError::CodeCleanup)?;
             Ok(deleted)
         } else {
+            if let Err(error) = cleanup {
+                tracing::error!(%error, "removing installed code for the deleted workflow failed");
+            }
             Err(WorkflowDefinitionStoreError::KeptArtifactsLeftBehind {
                 deleted,
                 left_behind: KeptArtifactsLeftBehind(left_behind),

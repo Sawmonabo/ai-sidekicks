@@ -10,6 +10,14 @@
 // entities, so new run facts over the same log seal again only the groups whose header they move.
 // A whole derivation carries each stretch's count of the rows the store let go to the next one.
 
+import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
+import type {
+  WorkflowResultsPostedPayload,
+  WorkflowRunStartedPayload,
+} from "@ai-sidekicks/contracts/workflow/run/events";
+import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
+import { TOOL_CALL_OPENING_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/row";
+import { transcriptToolCallIdOf } from "@ai-sidekicks/contracts/transcript/turn-attribution";
 import {
   type ProjectedSessionEvent,
   type ProjectedTranscriptRow,
@@ -25,7 +33,7 @@ import {
   SystemMessageClassifier,
   type SystemMessageReading,
 } from "../system-messages/classifier.js";
-import { type ProviderNameOf } from "../system-messages/kinds.js";
+import { type SystemMessageContext } from "../system-messages/kinds.js";
 import { type ViewportRow } from "../viewport/snapshot.js";
 import { PublishedKeyedList } from "./published-keyed-list.js";
 import { ReplyIndex } from "./reply-rows.js";
@@ -37,6 +45,11 @@ import { hasSameMembers } from "./row-retention.js";
  * did not change keeps its identity, and so does every row and identity object that did not.
  */
 export interface TranscriptWindowModel {
+  /** Disclosures that stand in for the rows cut from the conversation. */
+  readonly undone?: {
+    readonly labelByKey: ReadonlyMap<string, string>;
+    readonly hidingKeyByRowId: ReadonlyMap<string, string>;
+  };
   /** The virtualizer's identity list; the viewport keys its reconcile on it. */
   readonly viewportRows: readonly ViewportRow[];
   readonly rowsByKey: ReadonlyMap<string, ProjectedTranscriptRow>;
@@ -81,6 +94,7 @@ export interface TranscriptWindowModel {
 export class TranscriptWindowDerivation {
   #transcript: readonly ProjectedSessionEvent[] = [];
   #runEntities: RunEntitiesByRunId | undefined;
+  #messageContext: SystemMessageContext | undefined;
   /** The row each held event was last published as, kept across whole derivations. */
   readonly #rowByEvent = new WeakMap<ProjectedSessionEvent, ProjectedTranscriptRow>();
   /** The last window published, and the indexes it was published from. */
@@ -88,28 +102,29 @@ export class TranscriptWindowDerivation {
 
   /**
    * The window of `transcript`, which may be any log: grown, rewritten or another altogether, its
-   * run groups reading `runEntities`, the store's run entities, and its system messages naming a
-   * provider through `providerNameOf`, a crashed run's by the provider its run entity names.
+   * run groups reading the store's run entities. Resolving a name or path updates held rows too.
    */
   public derive(
     transcript: readonly ProjectedSessionEvent[],
     runEntities: RunEntitiesByRunId,
-    providerNameOf: ProviderNameOf,
+    messageContext: SystemMessageContext,
   ): TranscriptWindowModel {
     const held = this.#held;
     const isSameRunEntities = runEntities === this.#runEntities;
     this.#runEntities = runEntities;
+    const contextChanged = messageContext !== this.#messageContext;
     const appended =
-      held === undefined
+      held === undefined || contextChanged
         ? undefined
         : transcript === this.#transcript
           ? []
           : appendedStretchOf(this.#transcript, transcript);
     this.#transcript = transcript;
+    this.#messageContext = messageContext;
     if (held === undefined || appended === undefined) {
       const accumulation = new WindowAccumulation(this.#rowByEvent, runEntities);
       this.#held = {
-        model: accumulation.admitWholeLog(transcript, held?.model, providerNameOf),
+        model: accumulation.admitWholeLog(transcript, held?.model, messageContext, contextChanged),
         accumulation,
       };
       return this.#held.model;
@@ -119,7 +134,7 @@ export class TranscriptWindowDerivation {
         appended,
         runEntities,
         held.model,
-        providerNameOf,
+        messageContext,
       );
     } else if (!isSameRunEntities) {
       held.model = held.accumulation.admitRunEntities(runEntities, held.model);
@@ -132,9 +147,9 @@ export class TranscriptWindowDerivation {
 export function deriveTranscriptWindow(
   transcript: readonly ProjectedSessionEvent[],
   runEntities: RunEntitiesByRunId,
-  providerNameOf: ProviderNameOf,
+  messageContext: SystemMessageContext,
 ): TranscriptWindowModel {
-  return new TranscriptWindowDerivation().derive(transcript, runEntities, providerNameOf);
+  return new TranscriptWindowDerivation().derive(transcript, runEntities, messageContext);
 }
 
 /**
@@ -150,8 +165,6 @@ class WindowAccumulation {
   /** The identity list under construction, or `undefined` while the published one stands. */
   #viewportRows: ViewportRow[] | undefined;
   readonly #runGroupIndex: RunGroupIndex;
-  /** The store's run entities the rows now joining read, which name a crashed run's provider. */
-  #runEntities: RunEntitiesByRunId;
   readonly #runGroups = new PublishedKeyedList<RunGroup, RunGroup>(
     (runGroup) => runGroup.key,
     (runGroup) => runGroup,
@@ -164,6 +177,8 @@ class WindowAccumulation {
     (systemMessage) => systemMessage,
   );
   readonly #childRunIndex = new ChildRunIndex();
+  readonly #workflowStarts = new Map<string, number>();
+  readonly #callOpenings = new Map<string, number>();
   readonly #replyIndex = new ReplyIndex();
   #supersededRowIds: ReadonlySet<string> = new Set<string>();
   /** The superseded set this stretch is adding to, copied from the published one on first need. */
@@ -179,7 +194,6 @@ class WindowAccumulation {
   ) {
     this.#projector = new TranscriptRowProjector(rowByEvent);
     this.#runGroupIndex = new RunGroupIndex(runEntities);
-    this.#runEntities = runEntities;
   }
 
   /**
@@ -190,7 +204,8 @@ class WindowAccumulation {
   public admitWholeLog(
     transcript: readonly ProjectedSessionEvent[],
     previous: TranscriptWindowModel | undefined,
-    providerNameOf: ProviderNameOf,
+    messageContext: SystemMessageContext,
+    contextChanged: boolean,
   ): TranscriptWindowModel {
     const previousIdentityByKey = new Map(
       (previous?.viewportRows ?? []).map((identity) => [identity.key, identity]),
@@ -205,8 +220,17 @@ class WindowAccumulation {
     if (previous !== undefined) {
       this.#runGroupIndex.followPrevious(previous);
     }
-    for (const row of this.#projector.project(transcript, retain).rows) {
-      this.#admitRow(row, providerNameOf);
+    for (const projected of this.#projector.project(transcript, retain).rows) {
+      // Find and the feed reuse a row's reading by identity. A resolved agent, name or folder
+      // can change the words of a held message or make a notice visible for the first time.
+      const row =
+        contextChanged &&
+        previous !== undefined &&
+        (projected.type === "session.notice.posted" ||
+          previous.systemMessageByRowId.has(projected.id))
+          ? { ...projected }
+          : projected;
+      this.#admitRow(row, messageContext);
       admittedRows.push(row);
     }
     if (previous !== undefined) {
@@ -234,11 +258,10 @@ class WindowAccumulation {
     events: readonly ProjectedSessionEvent[],
     runEntities: RunEntitiesByRunId,
     previous: TranscriptWindowModel,
-    providerNameOf: ProviderNameOf,
+    messageContext: SystemMessageContext,
   ): TranscriptWindowModel {
     // Read first, so a run the stretch first names takes its facts as they stand now.
     this.#runGroupIndex.admitRunEntities(runEntities);
-    this.#runEntities = runEntities;
     const batch = this.#projector.project(events);
     // A child run the stretch moved restamps its creation row, which an earlier stretch projected.
     for (const eventId of batch.movedSummaryEventIds) {
@@ -253,7 +276,7 @@ class WindowAccumulation {
     }
     for (const row of batch.rows) {
       this.#viewportRows ??= [...previous.viewportRows];
-      this.#viewportRows.push(identityOf(row, this.#admitRow(row, providerNameOf), undefined));
+      this.#viewportRows.push(identityOf(row, this.#admitRow(row, messageContext), undefined));
     }
     return this.#publish(previous);
   }
@@ -270,8 +293,12 @@ class WindowAccumulation {
   }
 
   /** Join `row` to every index, answering the key of the run group it joined, if any. */
-  #admitRow(row: ProjectedTranscriptRow, providerNameOf: ProviderNameOf): string | undefined {
-    const systemMessage = this.#classifier.classify(row, providerNameOf, this.#runEntities);
+  #admitRow(
+    projected: ProjectedTranscriptRow,
+    messageContext: SystemMessageContext,
+  ): string | undefined {
+    const row = this.#pairWorkflow(this.#pairCommand(projected));
+    const systemMessage = this.#classifier.classify(row, messageContext);
     // The group is decided here, before anything is drawn, so every stage and the window cap read
     // one membership.
     const parentKey = this.#runGroupIndex.admit(row, systemMessage !== undefined);
@@ -286,6 +313,74 @@ class WindowAccumulation {
       this.#growingSupersededRowIds.add(row.id);
     }
     return parentKey;
+  }
+
+  // Only an automatic post replaces the progress row. An explicit request to post the same
+  // results always has its own row, as does a post whose start lies outside this window.
+  #pairWorkflow(row: ProjectedTranscriptRow): ProjectedTranscriptRow {
+    if (row.type === "workflow.run.started") {
+      const start = projectedPayload(row) as unknown as WorkflowRunStartedPayload;
+      if (start.mode !== "chat" && start.mode !== "agent" && start.mode !== "retry") return row;
+      this.#workflowStarts.set(start.workflowRunId, this.#rows.length);
+      return { ...row, workflow: { kind: "progress", start, sequence: row.sequence } };
+    }
+    if (row.type === "workflow.results.posted") {
+      const posted = projectedPayload(row) as unknown as WorkflowResultsPostedPayload;
+      const workflow = { kind: "result", posted } as const;
+      const position = posted.automatic
+        ? this.#workflowStarts.get(posted.workflowRunId)
+        : undefined;
+      if (position === undefined) return { ...row, workflow };
+      this.#workflowStarts.delete(posted.workflowRunId);
+      this.#rows.set(position, { ...this.#rows.at(position)!, workflow });
+      return row;
+    }
+    if (
+      this.#workflowStarts.size > 0 &&
+      (row.type.startsWith("workflow.run.") ||
+        row.type.startsWith("workflow.step.") ||
+        row.type === "workflow.phase.suspended" ||
+        row.type === "workflow.phase.resumed")
+    ) {
+      const id = projectedPayload(row)["workflowRunId"];
+      const position = typeof id === "string" ? this.#workflowStarts.get(id) : undefined;
+      if (position !== undefined) {
+        const start = this.#rows.at(position);
+        if (start?.workflow?.kind === "progress") {
+          this.#rows.set(position, {
+            ...start,
+            workflow: { ...start.workflow, sequence: row.sequence },
+          });
+        }
+      }
+    }
+    return row;
+  }
+
+  // A command can outlive the tool result and the turn. Its own ending freezes the opening's
+  // timer. A late ending names its original epoch, so it cannot settle a rerun of that call.
+  #pairCommand(row: ProjectedTranscriptRow): ProjectedTranscriptRow {
+    if (
+      row.kind !== "run" ||
+      (row.type !== TOOL_CALL_OPENING_EVENT_TYPE && row.type !== "agent.command.ended")
+    )
+      return row;
+    const callId = transcriptToolCallIdOf(row.category, row.payload);
+    if (callId === undefined) return row;
+    const key = `${row.runId}:${row.epoch}:${callId}`;
+    if (row.type === TOOL_CALL_OPENING_EVENT_TYPE) {
+      this.#callOpenings.set(key, this.#rows.length);
+      return row;
+    }
+    const position = this.#callOpenings.get(key);
+    if (position === undefined) return row;
+    const opening = this.#rows.at(position)!;
+    this.#rows.set(position, {
+      ...opening,
+      commandEnd: row.payload as unknown as AgentCommandEndedPayload,
+    });
+    this.#callOpenings.delete(key);
+    return { ...row, hasCommandOpening: true };
   }
 
   #publish(previous: TranscriptWindowModel | undefined): TranscriptWindowModel {

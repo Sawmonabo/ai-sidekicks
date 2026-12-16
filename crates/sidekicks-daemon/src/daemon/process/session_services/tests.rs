@@ -342,6 +342,9 @@ async fn fixture() -> Fixture {
     )
     .await;
     let session = build_session_services(SessionServiceStart {
+        resumed_runs: Arc::new(sidekicks_std::port_registration::PortRegistration::new(
+            "resumed runs",
+        )),
         reads: Arc::clone(&reads),
         writer: Arc::clone(&log.writer),
         event_log: Arc::clone(&log.service),
@@ -358,11 +361,14 @@ async fn fixture() -> Fixture {
         binding_cursors: Arc::new(RunBindingCursors::new(
             Arc::clone(&reads),
             Arc::new(|_: &SessionId| None),
-            Arc::new(RuntimeBindingStore::new(reads, Arc::clone(&log.writer))),
+            Arc::new(RuntimeBindingStore::new(
+                Arc::clone(&reads),
+                Arc::clone(&log.writer),
+            )),
             Arc::clone(&epochs),
         )),
         epochs: Arc::clone(&epochs),
-        compose_opening: test_opening_composer(),
+        compose_opening: test_opening_composer(reads),
         read_git_folder: test_git_folder_reader(),
         processes: Arc::new(NoProcess),
         memory_gate: Arc::new(MemoryGate::new(

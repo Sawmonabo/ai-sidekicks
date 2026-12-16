@@ -14,16 +14,26 @@ use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 
 use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun};
 use crate::notification_routing::CodexRoutedFrames;
-use crate::run::routes::CodexRunRoutes;
+use crate::run::routes::{CodexHelperRoute, CodexRunRoutes};
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::calls::{CodexSessionCallDependencies, CodexSessionTask};
+use crate::session::errors::CodexError;
+use crate::session::history::read_codex_newest_turn;
 use crate::session::history::{CodexListedTurn, read_codex_resumed_newest_turn};
 use crate::session::state::CodexSessionRecord;
-use crate::thread::view::read_codex_multi_agent_version;
+use crate::thread::settings::hook_rows::sends_codex_daemon_hook_rows;
+use crate::thread::settings::tool_servers::CodexDaemonToolServers;
+use crate::thread::view::{
+    read_codex_multi_agent_version, read_thread_reading, request_thread_reading,
+};
+use crate::tools::CodexBuiltInAccess;
+use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
 use crate::transport::connection::{read_codex_given_text, read_codex_object};
 
 /// A helper Codex reopened, as its resume's reply names it.
 pub(crate) struct CodexReopenedHelper {
+    /// The original role recorded on the thread.
+    pub(crate) role: Option<String>,
     /// Its newest turn, `None` where it holds none.
     pub(crate) newest_turn: Option<CodexListedTurn>,
     /// The model it runs on, `None` where the reply names none or a blank one.
@@ -33,9 +43,27 @@ pub(crate) struct CodexReopenedHelper {
 }
 
 impl CodexReopenedHelper {
+    /// Reads the newest turn and role of an unloaded helper without starting a conversation.
+    pub(super) async fn read_unloaded(
+        connection: &CodexAppServerConnection,
+        thread_id: &str,
+    ) -> Result<Self, CodexError> {
+        let newest_turn = read_codex_newest_turn(connection, thread_id).await?;
+        let reading = request_thread_reading(connection, thread_id, CODEX_REQUEST_TIMEOUT).await?;
+        Ok(Self {
+            multi_agent_version: reading
+                .as_ref()
+                .map_or(CodexMultiAgentVersion::V1, |view| view.multi_agent_version),
+            role: reading.and_then(|view| view.agent_role),
+            model: None,
+            newest_turn,
+        })
+    }
+
     /// Reads the helper's newest turn, model and tool generation from its resume reply.
     pub(crate) fn of_reply(reply: &RawValue) -> Self {
         Self {
+            role: read_thread_reading(reply).and_then(|reading| reading.agent_role),
             newest_turn: read_codex_resumed_newest_turn(reply),
             model: read_resumed_model(reply),
             multi_agent_version: read_codex_multi_agent_version(reply),
@@ -53,7 +81,27 @@ pub(crate) fn bind_codex_helper_run(
     child: CodexChildRun,
 ) {
     if let Some(bound) = &child.bound {
-        run_routes.bind_helper_run(bound.child_run_id, record.session_id, &thread_id);
+        let tools = record
+            .thread_settings
+            .helper_definition(child.role.as_deref())
+            .and_then(CodexBuiltInAccess::for_helper);
+        run_routes.bind_helper_run(
+            bound.child_run_id,
+            CodexHelperRoute {
+                session_id: record.session_id,
+                thread_id: thread_id.clone(),
+                binding_id: child.binding_id.clone(),
+                provider_account_id: record.provider_account_id.clone(),
+                tools,
+                has_hooks: sends_codex_daemon_hook_rows(
+                    record
+                        .daemon_tool_servers
+                        .as_ref()
+                        .map(CodexDaemonToolServers::route),
+                ) || record.service.hook_commands().is_some(),
+                is_interrupted_by_daemon: false,
+            },
+        );
     }
     record
         .delivery
@@ -73,6 +121,7 @@ pub(crate) async fn restore_reattached_codex_helper(
     helper: ReattachedHelper,
     prior_emitted: UsageAxisCounts,
     model: Option<String>,
+    role: Option<String>,
     multi_agent_version: CodexMultiAgentVersion,
 ) -> CodexRoutedFrames {
     let thread_id = helper.subagent_id.as_str().to_owned();
@@ -81,7 +130,14 @@ pub(crate) async fn restore_reattached_codex_helper(
     }
     if let Some(binding_id) = task.record.binding_id.clone() {
         let child = CodexChildRun {
+            turn_cap: task
+                .record
+                .thread_settings
+                .helper_definition(role.as_deref())
+                .and_then(|agent| agent.turn_cap),
+            role,
             bound: Some(CodexBoundChildRun {
+                turn_number: None,
                 child_run_id: helper.run_id,
                 parent_run_id: helper.parent_run_id,
                 start_row_event_id: None,

@@ -5,12 +5,12 @@
 //! pairing cannot route another ask's answer.
 
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::approval::{ApprovalCategory, ApprovalScope};
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::mcp::server::{McpServerName, McpToolName};
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::release_manifest::Sha256Hex;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
@@ -80,8 +80,8 @@ pub(crate) struct ToolServerTool {
 pub(crate) struct ApprovalRequestCreateRequest {
     /// The session.
     pub(crate) session_id: SessionId,
-    /// The run.
-    pub(crate) run_id: RunId,
+    /// The agent run or workflow step asking for approval.
+    pub(crate) holder: ApprovalHolder,
     /// The agent's actor id, or the device a person's request came from.
     pub(crate) requested_by: NonEmptyText,
     /// What the ask is about.

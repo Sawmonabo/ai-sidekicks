@@ -54,7 +54,8 @@
   margin: 0;
 }
 
-/* Reasoning is an aside, and reads as one: the same layout, one step quieter. */
+/* The played answer and the reasoning sit one step quieter than a written reply. */
+.meridian-message-card--voice,
 .meridian-message-card--thinking {
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-sm);
@@ -77,4 +78,18 @@
   margin: 0;
   color: var(--meridian-text-faint);
   font-size: var(--meridian-text-xs);
+}
+
+.meridian-message-card__body > * {
+  transition: opacity var(--meridian-motion-quick) var(--meridian-ease-settle);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .meridian-message-card__body > * {
+    transition: none;
+  }
+}
+
+.meridian-message-card--dimmed .meridian-message-card__body > * {
+  opacity: 0.6;
 }

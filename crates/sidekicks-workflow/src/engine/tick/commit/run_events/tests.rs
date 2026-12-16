@@ -143,7 +143,9 @@ async fn an_answer_resumes_its_step_only_while_its_wait_holds(#[case] case: Answ
         .report(settled, harness.reported(sequence(0), None))
         .await
         .expect("the answer's settlement writes its payloads");
-    let appended = commit.append(&harness.appender, &harness.record, []).await;
+    let appended = commit
+        .append(&harness.appender, &harness.pool, &harness.record, [])
+        .await;
 
     let gate_rows = || -> i64 {
         harness
@@ -288,7 +290,7 @@ async fn keep_going_moves_every_held_step_in_one_write() {
     };
 
     let turns = keep_going_write(&keep_going(1), card(), fresh_turns(), &held, &at);
-    RunTurnCommit::append_together(writes(turns), &harness.appender)
+    RunTurnCommit::append_together(writes(turns), &harness.appender, &harness.pool)
         .await
         .expect("Keep going's write commits");
 
@@ -335,7 +337,7 @@ async fn keep_going_moves_every_held_step_in_one_write() {
     assert_eq!(kept_going, 1);
 
     let again = keep_going_write(&keep_going(2), card(), fresh_turns(), &held, &at);
-    let failure = RunTurnCommit::append_together(writes(again), &harness.appender)
+    let failure = RunTurnCommit::append_together(writes(again), &harness.appender, &harness.pool)
         .await
         .expect_err("a chain answered once refuses a second Keep going");
     assert_eq!(

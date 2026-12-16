@@ -20,7 +20,6 @@ use sidekicks_provider::driver::mcp_server::read::{
 use sidekicks_provider::driver::mcp_server::status::{
     FAILURE_TEXT_MAX_CODE_POINTS, McpServerReading,
 };
-use sidekicks_store::data_folder::plugin_home;
 use tokio::sync::mpsc;
 
 use self::config::{
@@ -32,7 +31,6 @@ use self::machine_probe::{
 };
 use self::organization::{ClaudeManagedMcpFile, read_managed_mcp_file, take_managed_entries};
 use self::precedence::{ClaudeMcpAccountServers, rank_claude_mcp_servers};
-use crate::DESCRIPTOR;
 use crate::lifecycle::ClaudeDriver;
 use crate::session::account_servers::ClaudeAccountReadAsk;
 use crate::session::transport::channel::ClaudeProcessChannel;
@@ -73,7 +71,7 @@ pub(crate) struct ClaudeMcpProcess {
 /// where accounts were asked. A root's switched-off servers are those the person's own config
 /// switches off there. An organization server the administrator's MCP file declares is listed and
 /// probed as the file's entry, as Claude Code loads it. Where the request asks for plugin verdicts
-/// and the plugin home lists a plugin, Claude Code's own plugin list runs beside the config and
+/// and the terminal config folder lists a plugin, Claude Code's own plugin list runs beside the config and
 /// account reads, this read answered only by a run that began after it asked, one at a time, and
 /// each server of a plugin it did not report loaded carries its verdict for this read and is not
 /// probed; a plugin the list leaves out, or a list that could not be read, gives `Unread` and fails
@@ -94,7 +92,7 @@ pub(crate) async fn read_claude_mcp_servers(
         }
     };
     let has_managed_mcp_file = managed_mcp_servers.is_some();
-    let plugin_home = plugin_home(&sources.home_folder, &DESCRIPTOR.provider_id());
+    let plugin_home = sources.plugin_folder();
     let roots: Vec<ClaudeMcpRoot> = request
         .attached_roots
         .iter()

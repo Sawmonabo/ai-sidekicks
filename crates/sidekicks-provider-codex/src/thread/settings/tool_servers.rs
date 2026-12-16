@@ -5,15 +5,18 @@
 
 use std::sync::Arc;
 
+use crate::agent_list::CodexCallbackTools;
 use serde_json::{Map, Value, json};
-use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::callback_tools::host::{CallbackToolHost, CallbackToolSpawnRequest};
+use sidekicks_provider::callback_tools::host::{
+    CallbackToolAdmission, CallbackToolHost, CallbackToolSpawnRequest,
+};
 use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
+use sidekicks_provider::driver::native_helpers::BridgeListing;
 use sidekicks_provider::port::hook_tool_server::HookToolServer;
 use sidekicks_provider::port::tool_server_route::{
     OpenedToolServerRoute, ToolServerConversation, ToolServerRoute, ToolServerSpawn,
@@ -50,7 +53,7 @@ const MODEL_SURFACES: [&str; 3] = ["direct", DEFERRED_SURFACE, "code_mode"];
 /// this is kept.
 pub(crate) struct CodexDaemonToolServers {
     /// The callback tools the session asked for, which every later spawn installs again.
-    callback_tools: Vec<SessionCallbackTool>,
+    pub(crate) callback_tools: CodexCallbackTools,
     /// The spawn's entries.
     route: OpenedToolServerRoute,
     /// The spawn's installation, whose dispatcher the entries answer calls through.
@@ -69,12 +72,12 @@ impl CodexDaemonToolServers {
         hook_tools: &Arc<CodexHookTools>,
         service: &Arc<CodexService>,
         session_id: SessionId,
-        callback_tools: Vec<SessionCallbackTool>,
+        callback_tools: CodexCallbackTools,
     ) -> Result<Option<Self>, CodexError> {
         Self::open_on(
             route,
             host,
-            hook_tools.for_session(session_id, service),
+            hook_tools.for_session(session_id, service, Arc::clone(&callback_tools.agent_hooks)),
             session_id,
             callback_tools,
             |route, spawn| route.open(spawn, DAEMON_TOOL_SERVER_NAMES),
@@ -90,21 +93,16 @@ impl CodexDaemonToolServers {
         hook_tools: &Arc<CodexHookTools>,
         service: &Arc<CodexService>,
         session_id: SessionId,
-        callback_tools: Vec<SessionCallbackTool>,
+        callback_tools: CodexCallbackTools,
     ) -> Result<Option<Self>, CodexError> {
         Self::open_on(
             route,
             host,
-            hook_tools.for_session(session_id, service),
+            hook_tools.for_session(session_id, service, Arc::clone(&callback_tools.agent_hooks)),
             session_id,
             callback_tools,
             |route, spawn| route.adopt(spawn, DAEMON_TOOL_SERVER_NAMES),
         )
-    }
-
-    /// The callback tools the session asked for.
-    pub(crate) fn callback_tools(&self) -> &[SessionCallbackTool] {
-        &self.callback_tools
     }
 
     /// The spawn's entries.
@@ -125,7 +123,7 @@ impl CodexDaemonToolServers {
         host: &PortRegistration<Arc<CallbackToolHost>>,
         hook_tools: Arc<dyn HookToolServer>,
         session_id: SessionId,
-        callback_tools: Vec<SessionCallbackTool>,
+        callback_tools: CodexCallbackTools,
         open_entries: impl FnOnce(&dyn ToolServerRoute, ToolServerSpawn) -> OpenedToolServerRoute,
     ) -> Result<Option<Self>, CodexError> {
         let Some(route) = route.port() else {
@@ -139,7 +137,7 @@ impl CodexDaemonToolServers {
             CallbackToolSpawnRequest {
                 session_id,
                 provider: DESCRIPTOR.provider_id(),
-                requested_tools: callback_tools.clone(),
+                requested_tools: callback_tools.tools.clone(),
                 provider_registration_unavailable: None,
             },
         );
@@ -152,6 +150,12 @@ impl CodexDaemonToolServers {
                 conversation: ToolServerConversation::mint(),
                 provider: DESCRIPTOR.provider_id(),
                 dispatcher: Arc::clone(binding.dispatcher()),
+                bridge: match binding.admission() {
+                    CallbackToolAdmission::Admitted { tools } => {
+                        BridgeListing::for_spawn(tools, None, callback_tools.agents.clone())
+                    }
+                    CallbackToolAdmission::Withheld { .. } => BridgeListing::default(),
+                },
                 hook_tools: Some(hook_tools),
             },
         );

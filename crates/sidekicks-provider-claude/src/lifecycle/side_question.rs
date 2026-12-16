@@ -126,8 +126,8 @@ async fn compose_resting_side_question_copy(
     resume: ResumeSessionParams,
 ) -> Result<ClaudeSideQuestionCopy, Box<dyn Error + Send + Sync>> {
     let context = resolve_claude_spawn_context(
-        &sources.ports.spawn_contexts,
-        &sources.pool,
+        &sources,
+        None,
         resume.session_id,
         resume.provider_account_id.clone(),
         &resume.row_values,

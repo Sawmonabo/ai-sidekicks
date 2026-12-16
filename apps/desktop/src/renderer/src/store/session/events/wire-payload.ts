@@ -9,6 +9,7 @@
 // on an object would show `[object Object]` as a tool name. The string rule lives in
 // `lib/wire/strings.ts`; a caller reads `readWireString(projectedPayload(row)["toolName"])`.
 
+import type { CloudTaskLink } from "@ai-sidekicks/contracts/cloud";
 import type { ProjectedTranscriptRow } from "../entities/vocabulary.js";
 
 /** The empty record a row with no open payload reads as; frozen for memoized callers. */
@@ -23,6 +24,13 @@ const NO_PAYLOAD: Readonly<Record<string, unknown>> = Object.freeze({});
  */
 export function projectedPayload(row: ProjectedTranscriptRow): Readonly<Record<string, unknown>> {
   return row.kind === "rollbackBoundary" ? NO_PAYLOAD : row.payload;
+}
+
+/** The service's durable link on a message sent to the provider's cloud. */
+export function cloudTaskLinkOf(
+  payload: Readonly<Record<string, unknown>>,
+): CloudTaskLink | undefined {
+  return payload["cloudTask"] as CloudTaskLink | undefined;
 }
 
 /**

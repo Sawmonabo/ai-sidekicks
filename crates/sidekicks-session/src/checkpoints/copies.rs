@@ -31,6 +31,8 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::random_hex::random_hex;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::CAPTURES_SEGMENT;
 
+use super::put_back::LineCount;
+
 /// The folder under the captures folder that holds the copies.
 const COPIES_SEGMENT: &str = "copies";
 
@@ -86,6 +88,8 @@ pub enum FileCopyOutcome {
         hash: Sha256Hex,
         /// Its permission bits as a Unix mode (the low twelve), which a put-back gives it again.
         mode: u32,
+        /// The lines in the copy, including its last line if unterminated.
+        line_count: u64,
     },
     /// Nothing: the path, or a folder on its way, was not found.
     Gone,
@@ -156,44 +160,40 @@ impl CopyStore {
         };
         let mode = file_mode_of(&file).map_err(FileCopyError::Io)?;
         let temporary = self.temporary_path()?;
-        let hash = match clone_open_file(&file, &temporary) {
+        let (hash, line_count) = match clone_open_file(&file, &temporary) {
             Ok(()) => self.keep_clone(&temporary)?,
-            Err(CloneOpenFileError::Refused(_)) => self.keep_byte_copy(&mut &file)?,
+            Err(CloneOpenFileError::Refused(_)) => self.keep_copy_from(&file)?,
             // A failed clone leaves nothing at the temporary path.
             Err(CloneOpenFileError::Failed(error)) => return Err(FileCopyError::Clone(error)),
         };
-        Ok(FileCopyOutcome::Copied { hash, mode })
+        Ok(FileCopyOutcome::Copied {
+            hash,
+            mode,
+            line_count,
+        })
     }
 
-    /// Keeps a copy of every byte `reader` gives, as a byte copy, and answers its hash.
-    pub fn keep_copy_from(&self, mut reader: impl Read) -> Result<Sha256Hex, FileCopyError> {
-        self.keep_byte_copy(&mut reader)
-    }
-
-    // Hashes the clone at `temporary` and gives it its hash's name. The clone carries its source's
-    // read-only bit, so it is flushed by path, which opens it for writing where a flush needs that.
-    fn keep_clone(&self, temporary: &Path) -> Result<Sha256Hex, FileCopyError> {
-        let hashed =
-            File::open(temporary).and_then(|clone| copy_hashing(&mut &clone, &mut io::sink()));
-        match hashed {
-            Ok(hash) => self.publish(temporary, hash, || flush_file(temporary)),
-            Err(failure) => Err(FileCopyError::TemporaryFile(remove_file_after_failure(
-                failure, temporary, KEEPING,
-            ))),
-        }
-    }
-
-    // Copies `reader`'s bytes into a new temporary file, hashing them, and gives it its hash's
-    // name.
-    fn keep_byte_copy(&self, reader: &mut impl Read) -> Result<Sha256Hex, FileCopyError> {
+    /// Keeps every byte of `reader`, returning the copy's hash and line count.
+    pub fn keep_copy_from(&self, mut reader: impl Read) -> Result<(Sha256Hex, u64), FileCopyError> {
         let temporary = self.temporary_path()?;
         let mut copy = create_new_file(&temporary, BYTE_COPY_MODE).map_err(FileCopyError::Io)?;
-        match copy_hashing(reader, &mut copy) {
-            Ok(hash) => self.publish(&temporary, hash, move || flush_open_file(&copy)),
-            Err(failure) => Err(FileCopyError::TemporaryFile(remove_file_after_failure(
-                failure, &temporary, KEEPING,
-            ))),
-        }
+        let (hash, line_count) = copy_hashing(&mut reader, &mut copy).map_err(|failure| {
+            FileCopyError::TemporaryFile(remove_file_after_failure(failure, &temporary, KEEPING))
+        })?;
+        self.publish(&temporary, &hash, move || flush_open_file(&copy))?;
+        Ok((hash, line_count))
+    }
+
+    // The clone carries its source's read-only bit, so it is flushed by path, which opens it for
+    // writing where a flush needs that.
+    fn keep_clone(&self, temporary: &Path) -> Result<(Sha256Hex, u64), FileCopyError> {
+        let (hash, line_count) = File::open(temporary)
+            .and_then(|clone| copy_hashing(&mut &clone, &mut io::sink()))
+            .map_err(|failure| {
+                FileCopyError::TemporaryFile(remove_file_after_failure(failure, temporary, KEEPING))
+            })?;
+        self.publish(temporary, &hash, || flush_file(temporary))?;
+        Ok((hash, line_count))
     }
 
     // Gives the whole file at `temporary` its hash's name, or removes it when a copy already has
@@ -202,10 +202,10 @@ impl CopyStore {
     fn publish(
         &self,
         temporary: &Path,
-        hash: Sha256Hex,
+        hash: &Sha256Hex,
         flush: impl FnOnce() -> io::Result<()>,
-    ) -> Result<Sha256Hex, FileCopyError> {
-        let target = self.copy_path(&hash);
+    ) -> Result<(), FileCopyError> {
+        let target = self.copy_path(hash);
         match target.try_exists() {
             Ok(true) => {
                 fs::remove_file(temporary).map_err(|removal_failure| {
@@ -216,7 +216,7 @@ impl CopyStore {
                     ))
                 })?;
                 flush_folder(&self.folder).map_err(FileCopyError::Io)?;
-                return Ok(hash);
+                return Ok(());
             }
             Ok(false) => {}
             Err(failure) => {
@@ -235,7 +235,7 @@ impl CopyStore {
             blocking_publish_without_replacing(temporary, &target)
                 .map_err(FileCopyError::TemporaryFile)?;
         flush_folder(&self.folder).map_err(FileCopyError::Io)?;
-        Ok(hash)
+        Ok(())
     }
 
     // A new name in the copies folder: `.<random>` and the temporary suffix.
@@ -258,11 +258,13 @@ pub fn is_copy_temporary(name: &OsStr) -> bool {
         .is_some_and(|name| name.starts_with('.') && name.ends_with(TEMPORARY_SUFFIX))
 }
 
-// Writes every byte of `reader` to `writer` and answers their SHA-256 in lowercase hex.
-fn copy_hashing(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<Sha256Hex> {
-    let digest = copy_with_sha256(reader, writer, |_| {})?;
-    Ok(Sha256Hex::new(base16ct::lower::encode_string(&digest))
-        .expect("a SHA-256 in lowercase hex matches its pattern"))
+// Writes every byte of `reader` to `writer` and counts the lines as they pass.
+fn copy_hashing(reader: &mut impl Read, writer: &mut impl Write) -> io::Result<(Sha256Hex, u64)> {
+    let mut count = LineCount::default();
+    let digest = copy_with_sha256(reader, writer, |chunk| count.observe(chunk))?;
+    let hash = Sha256Hex::new(base16ct::lower::encode_string(&digest))
+        .expect("a SHA-256 in lowercase hex matches its pattern");
+    Ok((hash, count.lines()))
 }
 
 #[cfg(test)]

@@ -43,8 +43,10 @@ const STILL_READING: ProviderImportProgress = { ...WHILE_READING, read: 31 };
  */
 function callsReading(stream: DrivenProgressStream): ProviderImportCalls {
   return {
+    preview: async ({ provider }) =>
+      await Promise.resolve({ provider, previewId: IMPORT_ID, projectsToAttach: 0 }),
     begin: async () => await Promise.resolve({ importId: IMPORT_ID }),
-    subscribe: async () => await Promise.resolve(stream),
+    subscribe: (_request, receive, refused) => stream.follow(receive, refused),
     stop: async () => {
       await Promise.resolve();
     },

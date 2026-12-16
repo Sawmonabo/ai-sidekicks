@@ -4,21 +4,14 @@
 //! joined with it, the lead's path being `/root`. A spawn or a wait names no helper. A call aimed
 //! at a helper a pause holds, the person's or an interrupt's, is denied before the caller's own
 //! hold, since a held call is later let go with no second check.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "Codex run control pauses and continues runs through the pauses"
-    )
-)]
-
 use std::error::Error;
 
 use serde::Deserialize;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::hook_pauses::{HELD_TARGET_REASON, PausedRole};
+use sidekicks_provider::driver::native_helpers::side_question_denial;
 use sidekicks_provider::driver::session_messages::target_unread_reason;
-use sidekicks_provider::port::agent_tree_lookup::AgentTreeLookup;
+use sidekicks_provider::port::agent_tree_lookup::{AgentTreeHelper, AgentTreeLookup};
 use sidekicks_std::error_description::describe_error;
 use uuid::Uuid;
 
@@ -35,6 +28,13 @@ pub(crate) const CODEX_FOLLOWUP_TASK_TOOL: &str = "collaborationfollowup_task";
 
 /// The tool Codex names an interrupt of another agent by at its hooks.
 pub(crate) const CODEX_INTERRUPT_AGENT_TOOL: &str = "collaborationinterrupt_agent";
+
+/// Collaboration calls a read-only copy must check before acting on the session's helpers.
+pub(crate) const AIMED_TOOLS: [&str; 3] = [
+    CODEX_SEND_MESSAGE_TOOL,
+    CODEX_FOLLOWUP_TASK_TOOL,
+    CODEX_INTERRUPT_AGENT_TOOL,
+];
 
 /// The path Codex gives the session's lead.
 const ROOT_PATH: &str = "/root";
@@ -60,32 +60,49 @@ enum PathReference {
 impl CodexRunPauses {
     /// Denies a collaboration call aimed at a helper a pause holds with [`HELD_TARGET_REASON`],
     /// and one whose target could not be read with the read's cause; `None` for any other call.
-    /// A path is read from the agent tree only while a helper of the call's session is paused.
+    /// A side question must also check the most recent run of a resting helper.
     pub(super) async fn answer_aimed_call(
         &self,
         input: &CodexHookInput,
     ) -> Option<CodexHookAnswer> {
-        let thread_id = match aimed_target(input)? {
-            AimedTarget::Thread(thread_id) => thread_id,
+        let target = aimed_target(input)?;
+        let is_copy = self.call_runs.is_side_question(&input.thread_id);
+        if let AimedTarget::Thread(thread_id) = &target
+            && (!is_copy || self.is_helper_held(thread_id))
+        {
+            return self.held_denial(thread_id);
+        }
+        let session_id = self.call_runs.find_call_session(&input.thread_id)?;
+        if !is_copy && !self.holds_helper_of(session_id) {
+            return None;
+        }
+        let lookup = self.agent_tree.port()?;
+        let found = match target {
+            AimedTarget::Thread(thread_id) => {
+                lookup
+                    .helper_by_subagent_id(session_id, DESCRIPTOR.provider_id(), thread_id)
+                    .await
+            }
             AimedTarget::Path(reference) => {
-                // A side question's copy runs no run, so the call's session is read from its
-                // conversation alone.
-                let session_id = self.call_runs.find_call_session(&input.thread_id)?;
-                if !self.holds_helper_of(session_id) {
-                    return None;
-                }
-                let lookup = self.agent_tree.port()?;
-                match find_target_thread(lookup.as_ref(), session_id, input, reference).await {
-                    Ok(thread_id) => thread_id?,
-                    Err(error) => {
-                        return Some(CodexHookAnswer::Deny {
-                            reason: target_unread_reason(&describe_error(&*error)),
-                        });
-                    }
-                }
+                find_target_helper(lookup.as_ref(), session_id, input, reference).await
             }
         };
-        self.is_helper_held(&thread_id)
+        match found {
+            Ok(Some(helper)) => {
+                if is_copy && let Some(reason) = side_question_denial(&helper) {
+                    return Some(CodexHookAnswer::Deny { reason });
+                }
+                self.held_denial(&helper.subagent_id)
+            }
+            Ok(None) => None,
+            Err(error) => Some(CodexHookAnswer::Deny {
+                reason: target_unread_reason(&describe_error(&*error)),
+            }),
+        }
+    }
+
+    fn held_denial(&self, thread_id: &str) -> Option<CodexHookAnswer> {
+        self.is_helper_held(thread_id)
             .then(|| CodexHookAnswer::Deny {
                 reason: HELD_TARGET_REASON.to_owned(),
             })
@@ -116,12 +133,7 @@ impl CodexRunPauses {
 // or empty, which Codex refuses itself, and the lead's path.
 fn aimed_target(input: &CodexHookInput) -> Option<AimedTarget> {
     let tool_name = input.tool_name.as_deref()?;
-    let is_aimed = [
-        CODEX_SEND_MESSAGE_TOOL,
-        CODEX_FOLLOWUP_TASK_TOOL,
-        CODEX_INTERRUPT_AGENT_TOOL,
-    ]
-    .contains(&tool_name);
+    let is_aimed = AIMED_TOOLS.contains(&tool_name);
     if !is_aimed {
         return None;
     }
@@ -140,12 +152,12 @@ fn aimed_target(input: &CodexHookInput) -> Option<AimedTarget> {
 
 // The thread of the helper `reference` names in `session_id`, `None` where no node holds its
 // path or the caller of a relative reference has no known path. Fails when a read fails.
-async fn find_target_thread(
+async fn find_target_helper(
     lookup: &dyn AgentTreeLookup,
     session_id: SessionId,
     input: &CodexHookInput,
     reference: PathReference,
-) -> Result<Option<String>, Box<dyn Error + Send + Sync>> {
+) -> Result<Option<AgentTreeHelper>, Box<dyn Error + Send + Sync>> {
     let path = match reference {
         PathReference::Absolute(path) => path,
         PathReference::Relative(reference) => {
@@ -167,10 +179,7 @@ async fn find_target_thread(
             format!("{caller_path}/{reference}")
         }
     };
-    Ok(lookup
-        .helper_by_provider_path(session_id, path)
-        .await?
-        .map(|helper| helper.subagent_id))
+    lookup.helper_by_provider_path(session_id, path).await
 }
 
 #[cfg(test)]
@@ -321,6 +330,10 @@ mod tests {
     struct CopyRuns;
 
     impl CodexCallRuns for CopyRuns {
+        fn is_side_question(&self, _thread_id: &str) -> bool {
+            true
+        }
+
         fn find_call_session(&self, _thread_id: &str) -> Option<SessionId> {
             Some(fixed_session_id())
         }
@@ -353,6 +366,7 @@ mod tests {
             Arc::new(RecordingRunControl::default()),
             agent_tree,
             Arc::new(CopyRuns),
+            Arc::default(),
         );
         pauses.pause(HELD_CHILD, PausedRole::Helper, pause());
         let mut copys_message = aimed_call(CODEX_SEND_MESSAGE_TOOL, "/root/caller/worker");

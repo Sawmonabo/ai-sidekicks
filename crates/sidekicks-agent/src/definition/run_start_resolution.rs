@@ -1,0 +1,345 @@
+//! Resolve a saved agent or a General step before the start is recorded. A running agent uses the
+//! resulting snapshot even if someone edits its definition.
+
+use std::error::Error;
+use std::path::Path;
+
+use serde_json::{Map, Value};
+use sidekicks_contracts::agent::definition::refusal::AgentDefinitionResolutionRefusedCode;
+use sidekicks_contracts::agent::definition::{
+    AgentDefinitionId, AgentId, AgentResolvedConfiguration, ToolName,
+};
+use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::place::PlacedPath;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_contracts::workflow::definition::item::{
+    WorkflowStepAgentResolutionError, WorkflowStepAgentResolutionRefusedDetails, WorkflowStepError,
+    WorkflowStepUncodedError,
+};
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::mcp_server::read::{McpProbeScope, McpServersReadRequest};
+use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::session_control::{CreateSessionParams, SessionAccountPin};
+use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
+
+use super::resolver::resolve_binding;
+use super::store::{AgentDefinitionStore, AgentDefinitionStoreError};
+use super::tool_catalog::find_unlisted_tools;
+use crate::errors::AgentDefinitionRefusal;
+
+/// Why an agent could not start. A resolution refusal identifies the exact input it could not use.
+#[derive(Debug, thiserror::Error)]
+pub enum AgentResolutionError {
+    /// The saved definition is absent or its file is gone.
+    #[error(transparent)]
+    Definition(#[from] AgentDefinitionRefusal),
+    /// The registry or one of its stored fields could not be read.
+    #[error("The saved sidekicks could not be read.")]
+    Unreadable(#[source] Box<dyn Error + Send + Sync>),
+    /// A provider, model, account or tool is unavailable.
+    #[error("{}", resolution_message(.0))]
+    Refused(WorkflowStepAgentResolutionRefusedDetails),
+    /// A binding override is malformed.
+    #[error("The sidekick's provider settings could not be read.")]
+    InvalidBinding(#[source] serde_json::Error),
+    /// General has no saved provider.
+    #[error("Choose a provider for General.")]
+    MissingProvider,
+    /// The account registry could not be read.
+    #[error("The provider accounts could not be read.")]
+    Account(#[from] rusqlite::Error),
+    /// The database could not serve the account read.
+    #[error("The provider accounts could not be read.")]
+    Pool(#[from] DatabaseReadError),
+    /// The driver could not supply the requested settings.
+    #[error(transparent)]
+    Provider(#[from] DriverError),
+    /// The run's folder cannot be sent to the driver.
+    #[error("The sidekick's folder could not be read.")]
+    Folder(#[from] sidekicks_contracts::wire::text::TextError),
+}
+
+impl AgentResolutionError {
+    /// Keeps actionable resolution details on a refused session or agent start.
+    pub fn into_refusal(self) -> DomainError {
+        let refusal = DomainError::new(self.to_string(), self.code());
+        if let Self::Refused(details) = self {
+            refusal.with_detail(details)
+        } else if let Self::Provider(DriverError::Refused(reason)) = self {
+            *reason
+        } else {
+            refusal.with_source(self)
+        }
+    }
+
+    /// The refusal code for a request that starts this agent.
+    pub fn code(&self) -> RefusalCode {
+        match self {
+            Self::Definition(reason) => reason.code(),
+            Self::Unreadable(_) => RefusalCode::AgentDefinitionUnreadable,
+            Self::Refused(_) => RefusalCode::AgentDefinitionResolutionRefused,
+            Self::MissingProvider
+            | Self::InvalidBinding(_)
+            | Self::Provider(DriverError::ProviderAxisInvalid(_)) => {
+                RefusalCode::AgentProviderAxisInvalid
+            }
+            Self::Provider(DriverError::Refused(refusal)) => refusal.code,
+            Self::Provider(_) | Self::Folder(_) | Self::Account(_) | Self::Pool(_) => {
+                RefusalCode::ProviderUnavailable
+            }
+        }
+    }
+
+    /// Keeps the refusal and its details together on the step that requested the agent.
+    pub fn into_step_error(self) -> WorkflowStepError {
+        let message =
+            NonEmptyText::new(self.to_string()).expect("each resolution error has a message");
+        if let Self::Refused(details) = self {
+            WorkflowStepError::AgentResolution(WorkflowStepAgentResolutionError {
+                message,
+                node_id: None,
+                item_index: None,
+                code: AgentDefinitionResolutionRefusedCode::Value,
+                details,
+            })
+        } else {
+            WorkflowStepError::Uncoded(WorkflowStepUncodedError {
+                message,
+                node_id: None,
+                item_index: None,
+                code: None,
+                details: None,
+            })
+        }
+    }
+}
+
+/// An independent run takes its resolved account for the run. A session keeps only an explicit
+/// account pin in its live binding so it can follow a later change to the current account.
+#[derive(Clone, Copy)]
+pub enum AgentResolutionTarget {
+    /// The saved definition leading a new conversation.
+    Lead(AgentDefinitionId),
+    /// An independent helper or workflow step, including General.
+    Run(Option<AgentDefinitionId>),
+}
+
+/// Resolves the provider, model and paying account and snapshots the instructions, goal and tool
+/// list. Check the list against the composed opening with [`prepare_agent_tools`] before writing.
+pub async fn resolve_agent(
+    pool: &DatabaseReadPool,
+    providers: &ProviderRegistry,
+    start: AgentResolutionTarget,
+    binding: Option<Map<String, Value>>,
+) -> Result<AgentSubscribeEntry, AgentResolutionError> {
+    let definition = match start {
+        AgentResolutionTarget::Lead(id) => Some(id),
+        AgentResolutionTarget::Run(id) => id,
+    };
+    let agent_id = AgentId::try_from(mint_uuid_v7()).expect("a minted UUID is an agent id");
+    let saved = match definition {
+        Some(definition_id) => {
+            let stored = AgentDefinitionStore::read_existing(pool, definition_id)
+                .await
+                .map_err(|error| match error {
+                    AgentDefinitionStoreError::Refused(reason) => {
+                        AgentResolutionError::Definition(reason)
+                    }
+                    failure @ (AgentDefinitionStoreError::Pool(_)
+                    | AgentDefinitionStoreError::Database(_)
+                    | AgentDefinitionStoreError::Json(_)
+                    | AgentDefinitionStoreError::Write(_)
+                    | AgentDefinitionStoreError::DeleteFile { .. }) => {
+                        AgentResolutionError::Unreadable(Box::new(failure))
+                    }
+                })?;
+            if stored.is_orphaned {
+                return Err(AgentDefinitionRefusal::NotFound { definition_id }.into());
+            }
+            if !stored.load_errors.as_slice().is_empty() {
+                return Err(AgentDefinitionRefusal::Unreadable.into());
+            }
+            Some(stored)
+        }
+        None => None,
+    };
+    let (mut binding, pin) =
+        resolve_binding(pool, providers, agent_id, saved.as_ref(), binding).await?;
+    let (name, resolved_configuration) = match saved {
+        Some(stored) => (
+            stored.fields.name.clone(),
+            Some(AgentResolvedConfiguration {
+                resolved_from_definition_id: stored.definition_id,
+                resolved_binding: binding.clone(),
+                accent_hue: stored.fields.accent_hue,
+                tool_allowlist: stored.fields.tool_allowlist,
+                hooks: stored.fields.hooks,
+                memory_scope: stored.fields.memory_scope,
+                memory_name: stored
+                    .fields
+                    .memory_scope
+                    .map(|_| super::memory::memory_name(&stored.place.origin, &stored.fields.name)),
+                turn_cap: stored.fields.turn_cap,
+                instructions: stored.fields.instructions,
+                goal: stored.fields.goal,
+            }),
+        ),
+        None => (
+            ToolName::new("General".to_owned()).expect("General is a valid name"),
+            None,
+        ),
+    };
+    if matches!(start, AgentResolutionTarget::Lead(_)) && pin == SessionAccountPin::FollowsCurrent {
+        binding.provider_account_id = None;
+    }
+    Ok(AgentSubscribeEntry {
+        agent_id,
+        name,
+        binding,
+        observed_effort: None,
+        observed_output_speed: None,
+        observed_options: None,
+        pending_switch: None,
+        resolved_configuration,
+        ancestry: Vec::new(),
+        created_at: WireInstant::now(),
+    })
+}
+
+/// Checks the saved list against the complete catalog before restricting callback tools.
+/// Fails when a tool is missing or the driver cannot read the catalog.
+pub async fn prepare_agent_tools(
+    providers: &ProviderRegistry,
+    agent: &AgentSubscribeEntry,
+    opening: &mut CreateSessionParams,
+    working_directory: &Path,
+) -> Result<(), AgentResolutionError> {
+    let Some(saved) = &agent.resolved_configuration else {
+        return Ok(());
+    };
+    let Some(allowed) = saved.tool_allowlist.as_deref() else {
+        return Ok(());
+    };
+    if !allowed.is_empty() {
+        check_agent_tools(
+            providers,
+            &agent.binding.provider_name,
+            saved.resolved_from_definition_id,
+            opening,
+            working_directory,
+            allowed,
+        )
+        .await?;
+    }
+    if let Some(tools) = &mut opening.callback_tools {
+        tools.retain(|tool| allowed.iter().any(|name| name.as_str() == tool.name));
+    }
+    Ok(())
+}
+
+async fn check_agent_tools(
+    providers: &ProviderRegistry,
+    provider: &sidekicks_contracts::provider::id::ProviderId,
+    definition: AgentDefinitionId,
+    opening: &CreateSessionParams,
+    working_directory: &Path,
+    allowlist: &[ToolName],
+) -> Result<(), AgentResolutionError> {
+    let descriptor = providers.descriptor(provider).map_err(DriverError::from)?;
+    let callbacks = opening.callback_tools.as_deref().unwrap_or_default();
+    let mut servers = Vec::new();
+    if let Some(composed) = &opening.tool_servers {
+        servers.extend(
+            composed
+                .iter()
+                .map(|server| server.binding.server_name().clone()),
+        );
+    } else {
+        if find_unlisted_tools(allowlist, descriptor, callbacks, &servers).is_none() {
+            return Ok(());
+        }
+        // Providers that load servers themselves have no composed table. Ask for declarations
+        // only if the list contains a name outside the built-in and callback tool sets.
+        let driver = providers.lookup(provider).map_err(DriverError::from)?;
+        let reading = driver
+            .read_mcp_servers(McpServersReadRequest {
+                attached_roots: vec![PlacedPath {
+                    path: FilesystemPath::new(working_directory.to_string_lossy().into_owned())?,
+                    place: None,
+                }],
+                provider_account_ids: vec![opening.provider_account_id.clone()],
+                is_refresh: false,
+                asks_plugin_verdicts: false,
+                probe: McpProbeScope::None,
+                emulated_local_bindings: Vec::new(),
+            })
+            .await?;
+        for server in reading.declarations.iter().chain(
+            reading
+                .account_servers
+                .iter()
+                .flat_map(|account| &account.declarations),
+        ) {
+            let name = server.binding.server_name();
+            if !servers.contains(name) {
+                servers.push(name.clone());
+            }
+        }
+    }
+    if let Some(missing) = find_unlisted_tools(allowlist, descriptor, callbacks, &servers) {
+        return Err(AgentResolutionError::Refused(
+            WorkflowStepAgentResolutionRefusedDetails::AllowlistUnrealizable {
+                definition_id: Some(definition),
+                tool_names: missing.tool_names,
+                supported_tool_names: missing.supported_tool_names,
+            },
+        ));
+    }
+    Ok(())
+}
+
+fn resolution_message(reason: &WorkflowStepAgentResolutionRefusedDetails) -> String {
+    match reason {
+        WorkflowStepAgentResolutionRefusedDetails::ProviderUnsupported {
+            unsupported_provider_name,
+            ..
+        } => format!(
+            "This sidekick names {}, which this app doesn't run. Use another provider instead?",
+            unsupported_provider_name.as_str(),
+        ),
+        WorkflowStepAgentResolutionRefusedDetails::ModelUnavailable {
+            provider_name,
+            model_id: Some(model),
+            ..
+        } => {
+            format!("{provider_name} doesn't offer {}.", model.as_str())
+        }
+        WorkflowStepAgentResolutionRefusedDetails::ModelUnavailable {
+            provider_name,
+            model_id: None,
+            ..
+        } => {
+            format!("Choose a model for {provider_name}.")
+        }
+        WorkflowStepAgentResolutionRefusedDetails::AccountUnavailable {
+            provider_account_id,
+            ..
+        } => {
+            format!("Account {} is unavailable.", provider_account_id.as_str())
+        }
+        WorkflowStepAgentResolutionRefusedDetails::AllowlistUnrealizable { tool_names, .. } => {
+            let names = tool_names
+                .as_slice()
+                .iter()
+                .map(ToolName::as_str)
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("The following tools are unavailable. {names}")
+        }
+    }
+}

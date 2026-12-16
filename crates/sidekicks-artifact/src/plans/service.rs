@@ -27,6 +27,7 @@ use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
 
+use crate::id::mint_artifact_id;
 use crate::manifest_write::{
     PublishedManifestWrite, manifest_write_failure, published_manifest_write,
 };
@@ -105,6 +106,7 @@ impl PlansService {
             None => JsonRecord::default(),
         };
         let payload = DaemonPayload {
+            artifact_id: mint_artifact_id(),
             session_id: plan.session_id,
             run_id: Some(plan.run_id),
             artifact_type: ArtifactType::Summary,

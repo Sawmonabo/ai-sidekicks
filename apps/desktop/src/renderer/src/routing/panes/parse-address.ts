@@ -1,6 +1,7 @@
 // Admits one pane address that arrived untyped, or refuses it by name. `address.ts` owns
 // which pane kind is a view of which entity; this file is the boundary check against that table.
 
+import { CLOUD_TASK_ATTEMPTS_MAX } from "@ai-sidekicks/contracts/cloud";
 import {
   IDENTIFIER_MAX_LENGTH,
   isSingleNameIdentifierShaped,
@@ -12,6 +13,7 @@ import {
   paneEntityScopeFor,
   type PaneAddress,
   type WorkflowRunComparisonRef,
+  type CloudTaskComparisonRef,
 } from "./address.js";
 import { PANE_KINDS, isPaneKind } from "./kinds.js";
 import { readSnapshotPoint } from "./entity-record.js";
@@ -106,13 +108,21 @@ export function parsePaneAddress(
  */
 function readEntityRefCandidate(
   candidate: unknown,
-): EntityRef | WorkflowRunComparisonRef | undefined {
+): EntityRef | WorkflowRunComparisonRef | CloudTaskComparisonRef | undefined {
   if (typeof candidate !== "object" || candidate === null) {
     return undefined;
   }
-  const { kind, id, from, to } = candidate as Readonly<Record<string, unknown>>;
+  const { kind, id, from, to, attempt } = candidate as Readonly<Record<string, unknown>>;
   if (typeof kind !== "string" || typeof id !== "string" || !isSingleNameIdentifierShaped(id)) {
     return undefined;
+  }
+  if (kind === "cloud-task") {
+    return typeof attempt === "number" &&
+      Number.isInteger(attempt) &&
+      attempt >= 1 &&
+      attempt <= CLOUD_TASK_ATTEMPTS_MAX
+      ? { kind, id, attempt }
+      : undefined;
   }
   if (kind !== "workflow-run") {
     return { kind, id } as EntityRef;

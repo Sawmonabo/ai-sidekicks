@@ -497,7 +497,7 @@ impl CodexExecRelay {
                     && executor
                         .session_environment_of(connection)
                         .is_some_and(|environment| {
-                            environment.kind == SessionEnvironmentKind::Conversation
+                            environment.kind != SessionEnvironmentKind::Copy
                         });
                 let held = is_held
                     .then(|| relay.hold_session_start(connection, &line))

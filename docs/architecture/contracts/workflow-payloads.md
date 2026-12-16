@@ -275,26 +275,24 @@ type WorkflowRunReadResponse = WorkflowRun & {
   // waits on and when it resumes itself on its own record, so one workflow.run.read renders why the
   // run waits, per branch, with no rebuild from the transcript (Spec-015 §Park surfacing on the
   // read model). A `waiting` run always carries at least one `waiting` step: a run waits only while
-  // a step does.
+  // a step does. An account wait keeps the account's id for grouping after removal and
+  // carries its provider and label together only while the account remains registered.
   steps: WorkflowStep[];
   // The first run of this run's chain; its own id for a first run. A run started by an Execute
   // workflow step, by an error trigger, or by a session-event or file-watch trigger on something a
   // run of a chain did joins that chain, and the header names the chain's first run only when
   // `chainRoot.runId` is not this run's own id. `runCount` is how many runs the chain has started
   // from that first run, the first run included, which the chain's question and a held step's live
-  // line both read.
-  chainRoot: {
+  // line both read. Once the first run is deleted, its link is absent.
+  chainRoot?: {
     runId: WorkflowRunId;
     definitionId: WorkflowDefinitionId;
     workflowName: string;
     startedAt: string;
     runCount: number;
   };
-  // Whether the daemon captured this run's execution context and pins its snapshot points at the
-  // start, at each approval pause and at the end. True for a run that works in a project's
-  // repository, a chat's run naming a project among them; false for a chat's run in the chat's own
-  // folder or a `None` run, which has no Review. It decides whether `Open in Review` opens what the
-  // run changed.
+  // Repository runs pin snapshots at start, at each approval pause and at the end.
+  // Only these runs can open in Review, including a chat run that names a project.
   executionContextCaptured: boolean;
   // The session a failed step's `Fix in a fresh session` opened, which the header links to for the
   // life of the run.
@@ -530,6 +528,8 @@ interface WorkflowRunEventPayload {
 interface WorkflowRunStartedPayload extends WorkflowRunEventPayload {
   mode: WorkflowRunMode;
   startedBy: WorkflowStartedBy;
+  // the step that started this child run, including the execution and attempt
+  parentStep?: WorkflowStepKey;
   trigger: WorkflowRunTrigger;
   chain: WorkflowRunChainPlace;
   // the provider the run's command steps use; absent when the workflow names none
@@ -724,7 +724,7 @@ interface WorkflowPhaseFailedPayload extends WorkflowStepEventPayload {
 // log the step wrote before it waited, and `prompt`, what it asks, with a form's `inputSchema`, so
 // a restart that finds the ask gone asks again. An `account` wait carries the log and the run
 // variables its step recorded before it waited, so its settlement after a restart keeps them. A
-// `chain` wait names none of these.
+// `chain` wait names none of these. A timer carries the instant the engine will resume it.
 type WorkflowPhaseSuspendedPayload = WorkflowStepEventPayload &
   (
     | {
@@ -744,6 +744,7 @@ type WorkflowPhaseSuspendedPayload = WorkflowStepEventPayload &
         inputSchema?: Record<string, unknown>;
       }
     | { waitCause: "chain" }
+    | { waitCause: "timer"; resumeAt: string }
   );
 // workflow.phase.waitingOnMemory — diagnostic, for a step the engine's one memory gate holds
 // before it starts (`waitingMemory`). The gate weighs memory alone: there is no step count and no
@@ -780,10 +781,15 @@ interface WorkflowStepCompletedPayload extends WorkflowStepEventPayload {
   // list ends in the items outputRef stores joined
   readied: WorkflowReadiedStep[];
 }
+type WorkflowStepProcessExit =
+  | { exitCode: number; outputTail: string }
+  | { signal: string; outputTail: string };
 interface WorkflowStepFailedPayload extends WorkflowStepEventPayload {
   error: WorkflowStepError;
   failedItemIndex?: number;
+  declinedAt?: string;
   declineReason?: string; // only where words were typed on the `Decline`
+  processExit?: WorkflowStepProcessExit;
   logRef: WorkflowPayloadRef;
   passedOn?: { outputRef: WorkflowPayloadRef; outputItemCounts: number[] }; // only on a pass-on
   readied: WorkflowReadiedStep[];
@@ -878,7 +884,8 @@ Daemon JSON-RPC; the `workflow` root, each name following the wire-name grammar,
 | `workflow.secret.create` | `mutation` | `WorkflowSecretCreateRequest` → `WorkflowSecretSummary` | Seals a new secret's value in the credential store, or the daemon's `secrets.json` on Linux and on a Mac whose secrets are in it, under a scope and name; refuses `workflow.secret.nameInvalid`, `workflow.secret.nameTaken` or `workflow.secret.storeUnavailable` |
 | `workflow.secret.update` | `mutation` | `WorkflowSecretUpdateRequest` → `WorkflowSecretActResponse` | Replaces a secret's value in its store; refuses `workflow.secret.storeUnavailable` |
 | `workflow.secret.delete` | `mutation` | `WorkflowSecretDeleteRequest` → `WorkflowSecretActResponse` | Deletes a secret's record and its stored value |
-| `workflow.keptValue.clear` | `mutation` | `WorkflowKeptValueClearRequest` → `WorkflowKeptValueClearResponse` | Clears the values `Keep for later runs` kept for one workflow |
+| `workflow.keptValue.list` | `query` | `WorkflowKeptValueRequest` → `WorkflowKeptValueListResponse` | Lists the values kept for this workflow and the runs that kept them |
+| `workflow.keptValue.clear` | `mutation` | `WorkflowKeptValueRequest` → `WorkflowKeptValueClearResponse` | Clears the values `Keep for later runs` kept for one workflow |
 
 The canonical file form of a definition ([Workflow Graph Model §Definition file form — export and import (C-17)](../../domain/workflow-graph-model.md#definition-file-form--export-and-import-c-17)) is a serialization of these same shapes — the file the authoring rule (C-1) names, carrying the schema-version marker, whose canonical bytes are the JCS-canonicalized JSON of the parsed document. It is not a second dialect and has no contract types of its own. `layout` is an optional top-level section of that document, outside the hashed body, and it is persisted in a column beside the definition body and carried by the file, so moving a node mints no version ([Workflow Graph Model §Canvas layout is not definition bytes (SA-32)](../../domain/workflow-graph-model.md#canvas-layout-is-not-definition-bytes-sa-32)). Export and import are the operations in workflow-builder-and-runs-payloads.md rather than client-side work over the create and version reads: the canonical bytes and their content hash belong to the store, a round trip in either direction must reproduce them exactly, and an import must run the create path's whole validation so it can carry no governance state. Both act on the file the person picked with the platform's own dialog: the renderer hands the daemon the dialog's `FilePathRef` token, main's relay turns it into the path, and the daemon alone reads or writes the file, so no path string and no file text crosses the bridge ([Preload Bridge Contract](preload-bridge-contract.md)). `workflow.definition.import` submits through `workflow.definition.create`'s own path for that reason and adds no second parse.
 

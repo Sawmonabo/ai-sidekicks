@@ -17,6 +17,7 @@ import {
   useDependentReadFailedPassCount,
   useSessionDegradedCause,
   useSessionInitialized,
+  useSessionReadRetrying,
 } from "#renderer/store/session/hooks/useSessionInitialized.js";
 import { type SessionStoreState } from "#renderer/store/session/state.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
@@ -42,6 +43,7 @@ export function SessionCatchUpLine(props: SessionCatchUpLineProps): React.JSX.El
   const lastReadFailed = useSessionStore(props.sessionStore, readLastReadFailed);
   const readFailureCount = useSessionStore(props.sessionStore, readReadFailureCount);
   const raisedAgainCauseCount = useSessionStore(props.sessionStore, readRaisedAgainCauseCount);
+  const isRetrying = useSessionReadRetrying(props.sessionStore);
   const dependentReadFailed = useDependentReadFailed(props.sessionStore);
   const dependentFailedPassCount = useDependentReadFailedPassCount(props.sessionStore);
   const words = useCatchUpLineWords(
@@ -59,6 +61,12 @@ export function SessionCatchUpLine(props: SessionCatchUpLineProps): React.JSX.El
   }
   const failureWords = FAILURE_WORDS[words];
   const isFailed = failureWords !== undefined;
+  const canRetry =
+    isFailed &&
+    !isRetrying &&
+    (lastReadFailed ||
+      dependentReadFailed ||
+      (degradedCause !== undefined && isRaisedAgainOnReplay(degradedCause)));
   return (
     // `Try again` beside the failure is not read out.
     <AnnouncedLine
@@ -70,12 +78,12 @@ export function SessionCatchUpLine(props: SessionCatchUpLineProps): React.JSX.El
       // that failed or a replay that failed on the same row. The counts only grow, so a read
       // landing beside a standing failure says nothing.
       attempt={
-        isFailed
+        canRetry
           ? [readFailureCount, raisedAgainCauseCount, dependentFailedPassCount].join(":")
           : undefined
       }
     >
-      {isFailed ? (
+      {canRetry ? (
         <>
           {`${failureWords} · `}
           <TryAgainButton
@@ -86,7 +94,7 @@ export function SessionCatchUpLine(props: SessionCatchUpLineProps): React.JSX.El
           />
         </>
       ) : (
-        "Catching up…"
+        (failureWords ?? "Catching up…")
       )}
     </AnnouncedLine>
   );

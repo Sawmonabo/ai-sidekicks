@@ -24,11 +24,13 @@ use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::ports::MessageTakenListener;
 use sidekicks_provider::driver::run_control::{
     ApplyInterventionParams, ApplyInterventionResponse, InterruptPayload, InterruptPendingChoice,
     InterventionResultStatus,
 };
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_std::port_registration::PortRegistration;
 use tokio::time::{Instant, timeout_at};
 
 use self::held_steers::ClaudeHeldSteers;
@@ -82,6 +84,7 @@ pub(crate) struct ClaudeInterventions {
     writer: ClaudeSteerWriter,
     requests: Arc<ClaudeInboundRequests>,
     helper_steers: Arc<Mutex<ClaudeHelperSteers>>,
+    message_taken: Arc<PortRegistration<Arc<dyn MessageTakenListener>>>,
     // Each live session's routing band, whose router knows the calls the session's thread waits
     // on, its foreground helpers, and whose accountant the usage the thread was last metered at.
     routing_bands: Mutex<HashMap<SessionId, Arc<Mutex<ClaudeSessionRoutingBand>>>>,
@@ -148,7 +151,15 @@ pub(crate) async fn interrupt_claude_turn(
     if let Some(stream) = stream {
         stream.mark_interrupted(run_id);
     }
+    let is_running = stream.is_some_and(|stream| stream.has_open_turn(run_id));
     let sent = send_claude_interrupt(live, false).await;
+    if is_running && let Ok(outcome) = &sent {
+        live.interrupt_hooks.notify(
+            live,
+            None,
+            matches!(outcome, ClaudeInterruptOutcome::Stopped),
+        );
+    }
     if let (Err(_), Some(stream)) = (&sent, stream) {
         stream.unmark_interrupted(run_id);
     }
@@ -166,6 +177,7 @@ impl ClaudeInterventions {
         requests: Arc<ClaudeInboundRequests>,
         helper_steers: Arc<Mutex<ClaudeHelperSteers>>,
         pauses: Arc<Mutex<ClaudeRunPauses>>,
+        message_taken: Arc<PortRegistration<Arc<dyn MessageTakenListener>>>,
     ) -> Self {
         Self {
             writer: ClaudeSteerWriter {
@@ -175,6 +187,7 @@ impl ClaudeInterventions {
             },
             requests,
             helper_steers,
+            message_taken,
             routing_bands: Mutex::new(HashMap::new()),
             steer_order: Mutex::new(HashMap::new()),
             pauses,
@@ -302,6 +315,9 @@ impl ClaudeInterventions {
         let can_cancel_queued = self.declares_cancel_queued(&live);
         // Every request the Stop sends, a write that stalls included, goes within the answer's
         // deadline; `None` where a refusal's cancel settled the run instead.
+        let is_running = stream
+            .as_ref()
+            .is_some_and(|stream| stream.has_open_turn(run_id));
         let sent = timeout_at(answer_by, async {
             if settle_claude_choice(
                 &self.writer.dialogs,
@@ -371,6 +387,9 @@ impl ClaudeInterventions {
             }
         }
         let is_stopped = matches!(outcome, Ok(ClaudeInterruptOutcome::Stopped));
+        if is_running && outcome.is_ok() {
+            live.interrupt_hooks.notify(&live, None, is_stopped);
+        }
         let mut response = match outcome {
             Ok(ClaudeInterruptOutcome::Answered(receipt)) => {
                 let mut response = applied();
@@ -462,6 +481,10 @@ impl ClaudeInterventions {
             .into_iter()
             .all(|is_stopped| is_stopped);
         if is_every_command_stopped {
+            if lock(&self.pauses).mark_helper_interrupt(&route.session_id, route.agent_id.as_str())
+            {
+                live.interrupt_hooks.notify(&live, Some(route), false);
+            }
             return Ok(applied());
         }
         Ok(ApplyInterventionResponse {

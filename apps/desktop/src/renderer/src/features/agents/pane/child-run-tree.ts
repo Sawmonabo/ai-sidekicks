@@ -3,6 +3,7 @@
 // as one a lead run dispatched, is a root. Each child has exactly one parent, so walking down from
 // the roots never meets a cycle.
 
+import type { AgentTreeMember } from "@ai-sidekicks/contracts/agent/tree";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 
 /** One child as the tree draws it: the link, its stable key and how deep it sits. */
@@ -42,19 +43,31 @@ export function childRunTreeRows(children: readonly ChildRunLink[]): readonly Ch
   return rows;
 }
 
-/** A run child by its run; a provider's helper by its run and handle, unique only within it. */
-function keyOf(link: ChildRunLink): string {
-  return link.kind === "run" ? runKey(link.childRunId) : helperKey(link.runId, link.childHandle);
-}
-
 /** The key of the run or helper that dispatched this child. */
-function parentKeyOf(link: ChildRunLink): string {
+export function parentKeyOf(link: ChildRunLink): string {
   if (link.kind === "run") {
     return runKey(link.parentRunId);
   }
   return link.parentChildHandle === undefined
     ? runKey(link.runId)
     : helperKey(link.runId, link.parentChildHandle);
+}
+
+/** A tree member's key: an agent by its id, a provider's helper by its run and handle. */
+export function memberKeyOf(member: AgentTreeMember): string {
+  return member.kind === "providerChild"
+    ? `helper:${member.runId}:${member.childHandle}`
+    : `agent:${member.agentId}`;
+}
+
+/** The member key of the child a link draws, matching `memberKeyOf`. */
+export function linkMemberKeyOf(link: ChildRunLink): string {
+  return link.kind === "run" ? `agent:${link.agentId}` : `helper:${link.runId}:${link.childHandle}`;
+}
+
+/** A run child by its run; a provider's helper by its run and handle, unique only within it. */
+function keyOf(link: ChildRunLink): string {
+  return link.kind === "run" ? runKey(link.childRunId) : helperKey(link.runId, link.childHandle);
 }
 
 function runKey(runId: string): string {

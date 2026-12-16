@@ -41,7 +41,7 @@ use crate::output_speed::{
 use crate::service::home::CodexConversationHome;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
-use crate::service::trust::confirm_codex_daemon_hook_rows;
+use crate::service::trust::confirm_codex_hook_rows;
 use crate::session::calls::CodexSessionTask;
 use crate::session::context_reading::CodexSessionContextReadings;
 use crate::session::controls::update_codex_session_mode;
@@ -118,7 +118,7 @@ struct CodexForkReply {
     reply: Box<RawValue>,
     thread_id: String,
     settings: CodexThreadSettings,
-    has_hook_rows: bool,
+    has_daemon_hook_rows: bool,
 }
 
 impl CodexForkReply {
@@ -127,6 +127,9 @@ impl CodexForkReply {
         record: &mut CodexSessionRecord,
         fallback: Option<CodexProfileFallback>,
     ) -> CodexThreadSettings {
+        if let Some(hooks) = &self.settings.agent_hooks {
+            hooks.bind_lead(&self.thread_id);
+        }
         record.thread_id = self.thread_id;
         let previous = std::mem::replace(&mut record.thread_settings, self.settings);
         record.note_running_profile(fallback);
@@ -183,9 +186,9 @@ impl CodexRecoveryFork {
         Ok(Self { forked, turn_ids })
     }
 
-    /// The new conversation and its position, for the directory's relaunch write.
-    pub(super) fn binding(&self) -> (&str, usize) {
-        (&self.forked.thread_id, self.turn_ids.len())
+    /// The conversation id for the directory's relaunch write.
+    pub(super) fn thread_id(&self) -> &str {
+        &self.forked.thread_id
     }
 
     /// Moves onto the prepared fork and retains the original while its commands still run.
@@ -319,6 +322,7 @@ pub(crate) async fn move_codex_session_to_fork(
     } else {
         task.record.turn_boundaries = turn_ids;
     }
+    task.record.pending_context_cut = Some(task.record.turn_boundaries.len());
     Ok((
         MoveSessionToForkResult::Applied {
             session_position: params.position,
@@ -372,13 +376,28 @@ pub(crate) async fn bind_codex_first_run(
 // Read the permissions once per fork, including a retry after a tool server changes.
 async fn request_codex_fork(
     record: &CodexSessionRecord,
-    next: CodexThreadSettings,
+    mut next: CodexThreadSettings,
     services: &CodexServiceRegistry,
     tool_servers: Option<&CodexDaemonToolServers>,
     service: &CodexService,
     connection: &CodexAppServerConnection,
     boundary: CodexForkBoundary<'_>,
 ) -> Result<CodexForkReply, CodexError> {
+    // A recovery fork keeps the already staged resume's tool servers and saved handlers.
+    if tool_servers
+        .and_then(|servers| servers.callback_tools.agent_hooks.get())
+        .is_none()
+    {
+        crate::agent_list::refresh_native_agents(record, &mut next).await?;
+        crate::hooks::agents::prepare(
+            &mut next,
+            service,
+            record.session_id,
+            &record.provider_account_id,
+            tool_servers,
+        )
+        .await?;
+    }
     let settings = &next;
     let output_speed = resolve_codex_output_speed_level(
         || read_codex_service_model_catalog(connection),
@@ -395,11 +414,12 @@ async fn request_codex_fork(
         connection,
         &settings.working_directory,
         CodexServerRead::Session,
-        move |loaded| {
+        move |mut loaded| {
             let service_tier = service_tier.clone();
             async move {
                 let table =
-                    compose_codex_call_table(services, service, settings, route, &loaded).await?;
+                    compose_codex_call_table(services, service, settings, route, &mut loaded)
+                        .await?;
                 let mut fork = compose_codex_thread_fork_params(
                     settings,
                     table,
@@ -435,7 +455,7 @@ async fn request_codex_fork(
         reply,
         thread_id,
         settings: next,
-        has_hook_rows: sends_codex_daemon_hook_rows(route),
+        has_daemon_hook_rows: sends_codex_daemon_hook_rows(route),
     })
 }
 
@@ -449,9 +469,12 @@ async fn read_codex_fork_or_let_go(
     let settings = &forked.settings;
     let read = async {
         // A malformed reply could name the source. Only release a verified new conversation.
-        if forked.has_hook_rows {
-            confirm_codex_daemon_hook_rows(connection, &forked.thread_id).await?;
-        }
+        confirm_codex_hook_rows(
+            connection,
+            &forked.thread_id,
+            &settings.hook_rows(forked.has_daemon_hook_rows),
+        )
+        .await?;
         if require_profile {
             let asked = crate::permission_level::compose_codex_profile_name(
                 settings.level,
@@ -542,6 +565,9 @@ pub(super) async fn fork_onto_settings(
         )
         .await?;
         task.record.turn_boundaries = turn_ids;
+        if before_turn_id.is_some() {
+            task.record.pending_context_cut = Some(task.record.turn_boundaries.len());
+        }
         Ok::<_, CodexError>(routed)
     }
     .await;

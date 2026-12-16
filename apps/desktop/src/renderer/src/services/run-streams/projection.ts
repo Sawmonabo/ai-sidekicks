@@ -4,10 +4,7 @@
 // changes only when the shape of a refusal does. The types live here, not beside the arms, because
 // every helper returns one and declaring them in the arms module would close an import cycle.
 
-import type {
-  AgentRunRolledBackEvent,
-  RunStateChangeEvent,
-} from "@ai-sidekicks/contracts/run/control";
+import type { RunStateStreamEvent } from "@ai-sidekicks/contracts/run/control";
 import type { QueueItemSummary } from "@ai-sidekicks/contracts/run/queue";
 import type { SchemaCheck } from "@ai-sidekicks/contracts/schema-check";
 
@@ -17,7 +14,7 @@ import { readWireString } from "#renderer/lib/wire/strings.js";
 import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 
 /** One registered payload a narrowed run stream delivers inside a frame's change. */
-export type RunStreamDelivery = RunStateChangeEvent | AgentRunRolledBackEvent | QueueItemSummary;
+export type RunStreamDelivery = RunStateStreamEvent | QueueItemSummary;
 
 /** A beat its stream cannot deliver, and why in words a scenario author can act on. */
 export interface RunStreamUnprojectable {

@@ -6,6 +6,7 @@
 //! may go. The program implements each and hands the ones the dispatch reads to the engine as one
 //! bundle.
 
+pub mod artifacts;
 #[cfg(test)]
 pub(crate) mod kept_payloads;
 #[cfg(test)]
@@ -29,18 +30,22 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::daemon::config::{RunTimeLimitMinutes, WorkflowChainAskAfterRuns};
 use sidekicks_contracts::git::local::WorkflowRunSnapshotPoint;
+use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::question::QuestionId;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidTextForm;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::text::ComposedText;
+use sidekicks_contracts::wire::text::{ComposedText, NonEmptyText};
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowDefinitionId, WorkflowName, WorkflowNodeId,
 };
-use sidekicks_contracts::workflow::definition::item::{WorkflowItem, WorkflowStepError};
+use sidekicks_contracts::workflow::definition::item::{
+    WorkflowBinaryRef, WorkflowItem, WorkflowStepError,
+};
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::step::record::{
     WorkflowCost, WorkflowStepKey, WorkflowStepProcessExit,
@@ -48,11 +53,18 @@ use sidekicks_contracts::workflow::run::step::record::{
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+pub use crate::kinds::step_context::step_timeout_error;
+pub use crate::kinds::uncoded_step_error;
 use crate::runs::step_action::StepActionApproval;
 use crate::secrets::redaction::RunRedaction;
 
 /// Why a port's call failed, as its implementer reports it.
 pub type PortError = Box<dyn Error + Send + Sync>;
+
+/// A refusal to create an agent run that the step can report with its own code and details.
+#[derive(Debug, thiserror::Error)]
+#[error("agent resolution failed")]
+pub struct AgentStepRefusal(pub WorkflowStepError);
 
 /// A workflow node as the memory gate learns its peak: `<definition id>/<node id>`, unique across
 /// workflows. It names the definition, not a version, so a peak learned survives an edit.
@@ -73,7 +85,7 @@ impl WorkflowNodeKey {
 
 /// The interpreter a script step runs in.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum StepScriptRuntime {
+pub enum ScriptRuntime {
     /// Bun.
     Bun,
     /// Python.
@@ -83,6 +95,10 @@ pub enum StepScriptRuntime {
 /// The ports the tick's dispatch reads, which the program's workflow engine builds and hands it.
 #[derive(Clone)]
 pub struct EnginePorts {
+    /// Shared with session checkpoints for file-trigger attribution.
+    pub file_writes: super::files::WorkflowFileWrites,
+    /// Compares the checkout around work performed by another process.
+    pub process_captures: Arc<dyn ProcessCaptures>,
     /// The memory gate a script or quick Code step waits at.
     pub admission: Arc<dyn StepAdmission>,
     /// Starts and reattaches the agent runs agent steps make.
@@ -97,13 +113,28 @@ pub struct EnginePorts {
     pub records: Arc<dyn EngineRecordSink>,
 }
 
+/// The after-capture, called when a process exits even if the process failed or was canceled.
+pub type FinishProcessCapture =
+    Box<dyn FnOnce() -> BoxFuture<'static, Result<(), PortError>> + Send>;
+
+/// The session capture service for commands the workflow engine runs itself.
+pub trait ProcessCaptures: Send + Sync {
+    /// Captures the checkout and opens its attribution window until the returned call completes.
+    fn begin(
+        &self,
+        session_id: SessionId,
+        step: WorkflowStepKey,
+        writes: super::files::WorkflowFileWrites,
+    ) -> BoxFuture<'_, Result<FinishProcessCapture, PortError>>;
+}
+
 /// What a step the memory gate weighs runs, which sets its reservation.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepAdmissionWork {
     /// A bun or Python step, reserved at its node's learned peak, else its runtime's estimate.
     Script {
         /// Its interpreter.
-        runtime: StepScriptRuntime,
+        runtime: ScriptRuntime,
         /// The node it runs.
         node_key: WorkflowNodeKey,
     },
@@ -122,7 +153,7 @@ pub enum StepAdmissionWork {
 
 /// How a wait at the memory gate ended: admitted, or released before its turn came.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum StepAdmissionOutcome {
+pub enum AdmissionOutcome {
     /// Admitted, holding its reservation.
     Admitted,
     /// Released before its turn came.
@@ -143,7 +174,7 @@ pub trait StepAdmission: Send + Sync {
 /// One step's place at the memory gate; dropping it releases the place and its reservation.
 pub trait StepAdmissionTicket: Send + Sync {
     /// The outcome of the latest wait in the line, `None` while the step is waiting at the gate.
-    fn admitted(&self) -> watch::Receiver<Option<StepAdmissionOutcome>>;
+    fn admitted(&self) -> watch::Receiver<Option<AdmissionOutcome>>;
 
     /// Gives up the reservation while the step waits on a person or a spent account. Fails unless
     /// admitted.
@@ -171,6 +202,8 @@ pub struct AgentStepRequest {
     pub step: WorkflowStepKey,
     /// The node the step runs, whose learned peak the run's place at the gate takes.
     pub node_key: WorkflowNodeKey,
+    /// The workflow's working directory, even when it has no checkout.
+    pub working_folder: PathBuf,
     /// The level the run asks to run at.
     pub permission_level: PermissionLevel,
     /// The node's params, each template evaluated.
@@ -230,7 +263,7 @@ pub trait AgentStepRunner: Send + Sync {
 pub trait AgentStepRun: Send + Sync {
     /// Where the run stands at the memory gate: `None` while it is waiting at the gate, then its
     /// outcome.
-    fn admission(&self) -> watch::Receiver<Option<StepAdmissionOutcome>>;
+    fn admission(&self) -> watch::Receiver<Option<AdmissionOutcome>>;
 
     /// How many turn ends and tool calls the run has passed, which the step reports as progress.
     fn progressed(&self) -> watch::Receiver<u64>;
@@ -251,26 +284,51 @@ pub trait AgentStepRun: Send + Sync {
 }
 
 /// What a step process runs.
-#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StepCommand {
-    /// A command line run by a shell program.
+    /// A shell line. Its text and values stay separate until the shell expands the references.
     Shell {
-        /// The shell program.
-        shell: PathBuf,
-        /// The line it runs.
-        line: String,
+        /// The author's command, including its template delimiters.
+        template: String,
+        /// Each expression's string value in source order.
+        fills: Vec<SecretString>,
     },
-    /// A program and its arguments, the program first.
-    Program {
-        /// The program and its arguments.
-        argv: Vec<OsString>,
-    },
+    /// A program checked before installing the packages it needs.
+    Program(ApprovedProgram),
+}
+
+/// A program and its own scratch directory after the run's action check.
+pub struct ApprovedProgram {
+    /// The program and arguments the check saw.
+    pub(crate) argv: Vec<OsString>,
+    /// The only writable directory outside the working folder.
+    pub(crate) temporary_folder: PathBuf,
+}
+
+impl ApprovedProgram {
+    /// Consumes the approval for a single launch of the checked program.
+    pub fn into_parts(self) -> (Vec<OsString>, PathBuf) {
+        (self.argv, self.temporary_folder)
+    }
 }
 
 /// One process a step launches.
 pub struct StepLaunch {
-    /// The provider whose driver's sandbox the process runs in.
-    pub provider: ProviderId,
+    /// The session holding the approval card.
+    pub session_id: SessionId,
+    /// The step whose action is checked before each launch.
+    pub step: WorkflowStepKey,
+    /// The name to show on that card.
+    pub requested_by: NonEmptyText,
+    /// The daemon's check of the command the step will run.
+    pub approval: Arc<dyn StepActionApproval>,
+    /// The memory reservation to park if the action needs an approval card.
+    pub admission: Option<Arc<dyn StepAdmissionTicket>>,
+    /// The provider whose shell and sandbox the step uses, absent for an unbound workflow.
+    pub provider: Option<ProviderId>,
+    /// The run's snapshot of the machine and project environment.
+    pub environment_rows: Arc<[EnvironmentRow]>,
+    /// Bytes for the program's standard input.
+    pub input: Option<Vec<u8>>,
     /// The run's level.
     pub permission_level: PermissionLevel,
     /// What the process runs.
@@ -283,6 +341,16 @@ pub struct StepLaunch {
     pub cancel: CancellationToken,
     /// The run's redaction, which scrubs the process's stdout and stderr.
     pub redaction: Arc<RunRedaction>,
+}
+
+/// A step the person declined on its card. The step driver keeps the answer and never retries it.
+#[derive(Debug, thiserror::Error)]
+#[error("The step was declined.")]
+pub struct StepDeclined {
+    /// Why, when the person gave a reason.
+    pub words: Option<NonEmptyText>,
+    /// The recorded time of the decision.
+    pub at: WireInstant,
 }
 
 /// How a step process ended.
@@ -299,9 +367,6 @@ pub struct StepProcessEnd {
 /// Launches the processes steps run, inside the provider's sandbox; the Code and command step
 /// launcher implements it.
 pub trait StepProcessLauncher: Send + Sync {
-    /// The shell program `provider`'s driver runs command lines in, `None` when it names none.
-    fn command_shell(&self, provider: &ProviderId) -> Option<PathBuf>;
-
     /// Starts `launch`. Fails when the process cannot be started.
     fn launch(&self, launch: StepLaunch) -> BoxFuture<'_, Result<Box<dyn StepProcess>, PortError>>;
 }
@@ -315,9 +380,38 @@ pub trait StepProcess: Send + Sync {
     fn finish(self: Box<Self>) -> BoxFuture<'static, Result<StepProcessEnd, PortError>>;
 }
 
-/// Stores the step payloads too large to carry inline as artifacts; the step payload store
-/// implements it.
+/// Publishes item attachments and stores step payloads too large to carry inline.
 pub trait StepPayloadArtifacts: Send + Sync {
+    /// Lists a run's saved files in publication order. Fails on a database read or bad row.
+    fn saved_outputs(
+        &self,
+        connection: &rusqlite::Connection,
+        run_id: WorkflowRunId,
+    ) -> rusqlite::Result<Vec<WorkflowBinaryRef>>;
+
+    /// Gives a post's files their own references in the destination session. Write the returned
+    /// statements in the transaction that appends the post with those updated references.
+    fn post_files(
+        &self,
+        files: &mut [WorkflowBinaryRef],
+        session_id: SessionId,
+    ) -> Vec<sidekicks_store::database::statement::WriteStatement>;
+
+    /// Opens exactly the referenced artifact, checking access in the run's session.
+    fn open(
+        &self,
+        session_id: SessionId,
+        artifact_id: ArtifactId,
+    ) -> BoxFuture<'_, Result<artifacts::ArtifactStream, PortError>>;
+
+    /// Publishes one output on the daemon's behalf and returns its item reference.
+    fn publish<'call>(
+        &'call self,
+        session_id: SessionId,
+        step: &'call WorkflowStepKey,
+        output: artifacts::StepArtifact,
+    ) -> BoxFuture<'call, Result<WorkflowBinaryRef, PortError>>;
+
     /// Stores `bytes`, a payload of `item_count` items `step` wrote in `session_id`, as
     /// `artifact_id`, an id the caller minted, so a reservation can name it before the write.
     /// Fails when the artifact cannot be written, with part of it possibly stored.
@@ -385,8 +479,8 @@ pub trait ApprovalCardRaiser: Send + Sync {
 /// A snapshot point a workflow run takes.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WorkflowRunSnapshotPointRequest {
-    /// The session the run belongs to.
-    pub session_id: SessionId,
+    /// The workflow that owns the run's capture folder.
+    pub definition_id: WorkflowDefinitionId,
     /// The run whose checkout is recorded.
     pub workflow_run_id: WorkflowRunId,
     /// The point taken, in the execution it belongs to.
@@ -404,6 +498,14 @@ pub trait RunSnapshotPoints: Send + Sync {
         &self,
         request: WorkflowRunSnapshotPointRequest,
     ) -> BoxFuture<'static, Result<(), PortError>>;
+
+    /// Captures the checkout once the last branch in a canceled wave stops, without writing a
+    /// ref. Returns no tree for a run without a checkout and fails if the capture cannot be kept.
+    fn capture_wave(
+        &self,
+        definition_id: WorkflowDefinitionId,
+        workflow_run_id: WorkflowRunId,
+    ) -> BoxFuture<'_, Result<Option<GitObjectId>, PortError>>;
 }
 
 /// A form question a step waiting on a person opens.
@@ -531,10 +633,6 @@ impl StepActionApproval for RefusingPorts {
 
 #[cfg(test)]
 impl StepProcessLauncher for RefusingPorts {
-    fn command_shell(&self, _provider: &ProviderId) -> Option<PathBuf> {
-        None
-    }
-
     fn launch(
         &self,
         _launch: StepLaunch,
@@ -544,7 +642,71 @@ impl StepProcessLauncher for RefusingPorts {
 }
 
 #[cfg(test)]
+impl ProcessCaptures for RefusingPorts {
+    fn begin(
+        &self,
+        _: SessionId,
+        _: WorkflowStepKey,
+        _: super::files::WorkflowFileWrites,
+    ) -> BoxFuture<'_, Result<FinishProcessCapture, PortError>> {
+        Box::pin(async { Err(REFUSED_PORT_CALL.into()) })
+    }
+}
+
+#[cfg(test)]
+impl RunSnapshotPoints for RefusingPorts {
+    fn take(
+        &self,
+        _request: WorkflowRunSnapshotPointRequest,
+    ) -> BoxFuture<'static, Result<(), PortError>> {
+        Box::pin(async { Err(REFUSED_PORT_CALL.into()) })
+    }
+
+    fn capture_wave(
+        &self,
+        _definition_id: WorkflowDefinitionId,
+        _workflow_run_id: WorkflowRunId,
+    ) -> BoxFuture<'_, Result<Option<GitObjectId>, PortError>> {
+        Box::pin(async { Err(REFUSED_PORT_CALL.into()) })
+    }
+}
+
+#[cfg(test)]
 impl StepPayloadArtifacts for RefusingPorts {
+    fn saved_outputs(
+        &self,
+        _connection: &rusqlite::Connection,
+        _run_id: sidekicks_contracts::workflow::run::id::WorkflowRunId,
+    ) -> rusqlite::Result<Vec<WorkflowBinaryRef>> {
+        Ok(Vec::new())
+    }
+
+    fn post_files(
+        &self,
+        files: &mut [WorkflowBinaryRef],
+        _session_id: SessionId,
+    ) -> Vec<sidekicks_store::database::statement::WriteStatement> {
+        assert_eq!(files, []);
+        Vec::new()
+    }
+
+    fn open(
+        &self,
+        _session_id: SessionId,
+        _artifact_id: ArtifactId,
+    ) -> BoxFuture<'_, Result<artifacts::ArtifactStream, PortError>> {
+        Box::pin(async { Err(REFUSED_PORT_CALL.into()) })
+    }
+
+    fn publish<'call>(
+        &'call self,
+        _session_id: SessionId,
+        _step: &'call WorkflowStepKey,
+        _output: artifacts::StepArtifact,
+    ) -> BoxFuture<'call, Result<WorkflowBinaryRef, PortError>> {
+        Box::pin(async { Err(REFUSED_PORT_CALL.into()) })
+    }
+
     fn write<'call>(
         &'call self,
         _session_id: SessionId,
@@ -595,7 +757,7 @@ impl EngineRecordSink for KeptEngineRecords {
 /// A memory gate whose test tickets stay waiting until their steps are canceled.
 #[cfg(test)]
 pub(crate) struct ScriptedGate {
-    outcome: watch::Sender<Option<StepAdmissionOutcome>>,
+    outcome: watch::Sender<Option<AdmissionOutcome>>,
 }
 
 #[cfg(test)]
@@ -623,12 +785,12 @@ impl StepAdmission for ScriptedGate {
 #[cfg(test)]
 struct ScriptedTicket {
     /// The gate's outcome.
-    outcome: watch::Receiver<Option<StepAdmissionOutcome>>,
+    outcome: watch::Receiver<Option<AdmissionOutcome>>,
 }
 
 #[cfg(test)]
 impl StepAdmissionTicket for ScriptedTicket {
-    fn admitted(&self) -> watch::Receiver<Option<StepAdmissionOutcome>> {
+    fn admitted(&self) -> watch::Receiver<Option<AdmissionOutcome>> {
         self.outcome.clone()
     }
 
@@ -654,6 +816,8 @@ impl StepAdmissionTicket for ScriptedTicket {
 pub(crate) fn refusing_engine_ports() -> EnginePorts {
     let ports = Arc::new(RefusingPorts);
     EnginePorts {
+        file_writes: super::files::WorkflowFileWrites::default(),
+        process_captures: Arc::clone(&ports) as Arc<dyn ProcessCaptures>,
         admission: Arc::clone(&ports) as Arc<dyn StepAdmission>,
         agent_steps: Arc::clone(&ports) as Arc<dyn AgentStepRunner>,
         processes: Arc::clone(&ports) as Arc<dyn StepProcessLauncher>,

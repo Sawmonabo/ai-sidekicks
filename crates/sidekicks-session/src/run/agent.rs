@@ -69,6 +69,31 @@ static SELECT_RUN_ACCOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+// The first running turn consumes the saved lead's goal. A fork already has a conversation,
+// and a goal the person changed or cleared takes precedence over the original definition.
+static NEEDS_INITIAL_GOAL_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT NOT EXISTS (
+             SELECT 1 FROM session_events AS started
+               JOIN runs ON runs.run_id = started.run_id
+              WHERE started.session_id = @session_id AND started.type = '{running}'
+                AND runs.parent_run_id IS NULL
+         ) AND NOT EXISTS (
+             SELECT 1 FROM session_events
+              WHERE session_id = @session_id AND type IN ('{updated}', '{cleared}')
+                AND json_extract(payload, '$.agentId') = @agent_id
+         ) AND NOT EXISTS (
+             SELECT 1 FROM session_events
+              WHERE session_id = @session_id AND type = '{created}'
+                AND json_extract(payload, '$.parent') IS NOT NULL
+         )",
+        running = SessionEventType::AgentRunRunning.as_str(),
+        updated = SessionEventType::SessionGoalUpdated.as_str(),
+        cleared = SessionEventType::SessionGoalCleared.as_str(),
+        created = SessionEventType::SessionCreated.as_str(),
+    )
+});
+
 static SELECT_LEAD_AGENT_SQL: LazyLock<String> = LazyLock::new(|| {
     let session_created = SessionEventType::SessionCreated.as_str();
     format!(
@@ -117,7 +142,7 @@ static SELECT_SESSION_LEAD_SQL: LazyLock<String> = LazyLock::new(|| {
   {bindings}
 SELECT lead.agent_id,
        (SELECT binding FROM bindings ORDER BY sequence DESC LIMIT 1)
-  FROM lead"
+  FROM lead WHERE lead.agent_id IS NOT NULL"
     )
 });
 
@@ -282,8 +307,8 @@ pub(crate) fn is_agent_named(
 }
 
 /// The statements [`RunAgentReader`] runs: the run's agent, its row, its admitted account and the
-/// session's lead.
-pub const RUN_AGENT_STATEMENT_CAPACITY: usize = 4;
+/// session's lead and whether its first turn should set the saved goal.
+pub const RUN_AGENT_STATEMENT_CAPACITY: usize = 5;
 
 /// Why the agent of a run, or a session's lead, could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -422,10 +447,35 @@ impl<'connection> RunAgentReader<'connection> {
         run_id: &RunId,
     ) -> Result<AgentRow, RunAgentReadError> {
         let agent_id = self.read_agent(session_id, run_id)?;
-        read_agent_row(self.reader, &agent_id)?.ok_or(RunAgentReadError::NoAgentBinding {
-            session_id: *session_id,
-            agent_id,
-        })
+        read_agent_row(self.reader, &agent_id)?
+            .filter(|row| row.session_id == *session_id)
+            .ok_or(RunAgentReadError::NoAgentBinding {
+                session_id: *session_id,
+                agent_id,
+            })
+    }
+
+    /// A saved lead's goal for the first actual turn. A start refused before running still
+    /// leaves it for the next attempt. Fails if the session's history cannot be read.
+    pub fn read_initial_goal(&self, lead: &AgentRow) -> rusqlite::Result<Option<String>> {
+        let Some(goal) = lead
+            .resolved_configuration
+            .as_ref()
+            .and_then(|saved| saved.goal.as_ref())
+        else {
+            return Ok(None);
+        };
+        let needed: bool = self
+            .reader
+            .prepare_cached(&NEEDS_INITIAL_GOAL_SQL)?
+            .query_row(
+                named_params! {
+                    "@session_id": lead.session_id.text().as_str(),
+                    "@agent_id": lead.agent_id.text().as_str(),
+                },
+                |row| row.get(0),
+            )?;
+        Ok(needed.then(|| goal.clone()))
     }
 
     /// The account the run was admitted against, as its `agent.run.queued` names it. Fails with

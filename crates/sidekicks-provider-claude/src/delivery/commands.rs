@@ -501,6 +501,7 @@ impl ClaudeCommandTasks {
 
 /// The command wrapper's and the command askpass's links, absolute, which every session process's
 /// commands run under.
+#[derive(Clone)]
 pub(crate) struct ClaudeCommandPrograms {
     /// The command wrapper's link, Claude Code's shell prefix.
     pub(crate) wrapper_program: PathBuf,
@@ -544,6 +545,20 @@ impl ClaudeSessionChannel {
 }
 
 impl ClaudeCommandChannels {
+    /// Separate watches for an agent whose process and commands can outlive the lead's.
+    pub(crate) fn for_agent(&self, line_capture: LineCapture) -> Self {
+        Self {
+            root: self.root.clone(),
+            programs: self.programs.clone(),
+            caller_processes: Arc::clone(&self.caller_processes),
+            input_waits: Arc::clone(&self.input_waits),
+            command_output: Arc::clone(&self.command_output),
+            line_capture,
+            sessions: Mutex::default(),
+            apart: Mutex::default(),
+        }
+    }
+
     /// The channels of a daemon whose data folder is `data_folder`, its commands run under
     /// `programs`.
     pub(crate) fn new(

@@ -2,13 +2,6 @@
 //! or else until the tick ends the run, and from a take-back until the tick ends the run, so the
 //! leftover sweep of a session reloaded beside them leaves alone what a start or a turn still
 //! holds: a workspace bound and a payload reserved ahead of the write that names them.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the engine's run start handlers and the daemon's restart"
-    )
-)]
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};

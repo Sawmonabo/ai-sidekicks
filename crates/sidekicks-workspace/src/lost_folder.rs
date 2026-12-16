@@ -19,7 +19,8 @@
 //!   re-attach moved keeps its root unread: the gate prepares it again.
 //! - A session's own worktree folder that is gone is followed or rebuilt at the run's setup while
 //!   its branch is free or held by the tree itself where it moved, so the send goes on; where the
-//!   branch stands is read as the run's setup reads it. Only git's own answer that the branch is
+//!   branch stands is read as the run's setup reads it. A move can retire a tree while its folder
+//!   stays on disk. The retired tree is unavailable for a send too. Only git's answer that a branch is
 //!   gone refuses `session.worktree.branchGone`. A branch checked out in another folder, the
 //!   repository's own checkout included, a gone root with no tree of the daemon's at it, a bound
 //!   folder that is gone and a git that could not answer refuse `session.workingFolder.missing`.
@@ -197,14 +198,7 @@ impl LostFolderCheck {
         let Some(checkout_root) = workspace.cut_tree_preparation().map(Path::to_path_buf) else {
             return Ok(());
         };
-        let folder = checkout_root.clone();
-        let tree = self
-            .reads
-            .read(ReadLength::Short, move |connection| {
-                Ok::<_, LostFolderError>(read_tree_at(connection, &folder)?)
-            })
-            .await?;
-        if tree.is_none() {
+        if self.standing_tree(&checkout_root).await?.is_none() {
             return Ok(());
         }
         self.refuse_lost_root(session_id, workspace, checkout_root)
@@ -244,11 +238,26 @@ impl LostFolderCheck {
             }
         }
         // A root being made by a preparation under way is not read; a cut one has none.
-        if (workspace.state == WorkspaceState::Preparing && workspace.fs_root.is_some())
-            || probe_filesystem_path(&root, workspace.place.as_ref())
-                .await
-                .is_reachable
+        if workspace.state == WorkspaceState::Preparing && workspace.fs_root.is_some() {
+            return Ok(());
+        }
+        if probe_filesystem_path(&root, workspace.place.as_ref())
+            .await
+            .is_reachable
         {
+            // A move retires unlisted trees without deleting the person's files. No
+            // standing tree means setup cannot rebuild this workspace on its branch.
+            if workspace.state == WorkspaceState::RootLost
+                && workspace.execution_mode == ExecutionMode::ProvisionedWorktree
+                && self.standing_tree(&root).await?.is_none()
+            {
+                return Err(folder_gone(
+                    session_id,
+                    Some(&workspace.canonical_root),
+                    TREE_GONE_MESSAGE,
+                )?
+                .into());
+            }
             return Ok(());
         }
         let project_folder = self
@@ -288,6 +297,15 @@ impl LostFolderCheck {
         }
     }
 
+    async fn standing_tree(&self, root: &Path) -> Result<Option<TreeBranch>, LostFolderError> {
+        let folder = root.to_path_buf();
+        self.reads
+            .read(ReadLength::Short, move |connection| {
+                Ok::<_, LostFolderError>(read_tree_at(connection, &folder)?)
+            })
+            .await
+    }
+
     // The worktree folder `root` of `workspace` is gone while the project's own folder,
     // `project_folder`, stands: the send goes on while its branch is free or held by the tree
     // itself, for the run's setup to rebuild the tree or follow it.
@@ -301,18 +319,11 @@ impl LostFolderCheck {
         let Some(project_folder) = project_folder else {
             return Err(folder_gone(session_id, None, TREE_GONE_MESSAGE)?.into());
         };
-        let folder = root.to_path_buf();
-        let tree = self
-            .reads
-            .read(ReadLength::Short, move |connection| {
-                Ok::<_, LostFolderError>(read_tree_at(connection, &folder)?)
-            })
-            .await?;
         let Some(TreeBranch {
             branch,
             git_worktree_id,
             ..
-        }) = tree
+        }) = self.standing_tree(root).await?
         else {
             return Err(folder_gone(session_id, Some(&project_folder), TREE_GONE_MESSAGE)?.into());
         };

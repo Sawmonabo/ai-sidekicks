@@ -267,6 +267,15 @@ pub struct ResolvedFolder {
     common_folder: Option<PathBuf>,
 }
 
+impl ResolvedFolder {
+    /// The common repository or plain folder whose attachment would create one project.
+    pub fn repository_key(&self) -> &Path {
+        self.common_folder
+            .as_deref()
+            .unwrap_or(&self.canonical_root)
+    }
+}
+
 /// One mount's stored facts, in any state; the `repoMount.read` reply adds a fresh health
 /// verdict, the folder's origin, its project's name and the sessions using it.
 #[derive(Clone, Debug, PartialEq, Eq)]

@@ -48,7 +48,9 @@ export const projectRunLifecycleEvent: EntityProjector = (
   if (isMisstatedStateChange({ type: event.kind, payload })) {
     return [];
   }
-  const body = readRunEntityBody(event.kind, payload);
+  const fields = readRunEntityBody(event.kind, payload);
+  const body =
+    event.kind === "agent.turn.started" ? { ...fields, turnStartedAt: event.occurredAt } : fields;
   return [
     {
       operation: "upsert",
@@ -88,6 +90,7 @@ export function projectLiveRun(run: SessionLiveRun, readThroughSequence: number)
     touchedAt: run.touchedAt,
     body: {
       runVersion: run.runVersion,
+      ...(run.turnStartedAt === undefined ? {} : { turnStartedAt: run.turnStartedAt }),
       ...(run.parentRunId === undefined ? {} : { parentRunId: run.parentRunId }),
       agentId: run.agentId,
     },

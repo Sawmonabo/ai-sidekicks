@@ -67,8 +67,7 @@ pub(in crate::service::undo) struct CutMessagesRead {
 /// and the whole of each of `later_run_ids`, read from the daemon's own queue items, with what
 /// opened the turn the undo goes back to the start of, as `pressed_group` names them: read with
 /// the reach, and again under the cut's hold, so a member of the pressed message's group that
-/// landed since goes with the group's words. `has_conversation` says the conversation is in
-/// scope. Fails with `MessageNotQueued` for a message no queue item holds, or a read's failure.
+/// landed since goes with the group's words.
 pub(in crate::service::undo) fn read_cut_messages(
     reader: &Connection,
     read_damaged: &DamagedFromSequenceReader,
@@ -76,7 +75,6 @@ pub(in crate::service::undo) fn read_cut_messages(
     checkpoint: &Checkpoint,
     later_run_ids: &[RunId],
     pressed_group: &PressedGroup,
-    has_conversation: bool,
 ) -> Result<CutMessagesRead, ConversationCutError> {
     let PressedGroup {
         pressed,
@@ -117,7 +115,7 @@ pub(in crate::service::undo) fn read_cut_messages(
         (Some((turn_number, start)), _) if checkpoint.checkpoint_id != pressed.checkpoint_id => {
             group_members(*turn_number, start)?
         }
-        (None, Some(pressed_message_id)) if has_conversation => {
+        (None, Some(pressed_message_id)) => {
             let led = group_members(
                 pressed.turn_number,
                 &GroupStart::Message(pressed_message_id),
@@ -244,7 +242,9 @@ pub(crate) fn read_reached_rows(
                     .ok_or(ConversationCutError::MessageNotQueued)?,
             )),
             Some(CheckpointEvent::TurnStart) => ReachedRow::TurnStart,
-            Some(CheckpointEvent::Sent(None)) | None => {
+            Some(CheckpointEvent::Cloud) => continue,
+            None => return Err(ConversationCutError::Damaged),
+            Some(CheckpointEvent::Sent(None)) => {
                 return Err(ConversationCutError::MessageNotQueued);
             }
         };

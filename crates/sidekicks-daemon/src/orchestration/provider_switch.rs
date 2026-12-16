@@ -466,8 +466,8 @@ mod tests {
             };
             Self {
                 database,
-                event_log,
                 switches,
+                event_log,
                 session_id,
                 agent_id,
                 settings_folder,

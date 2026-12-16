@@ -6,9 +6,8 @@
 //! follows reads held too. A turn after a cut writes `user` and `assistant` entries. So the cuts
 //! that stand are the rows after the last such entry and the last such row, and a message is cut
 //! away only where one of them began at the newest entry holding it, found among those rows where
-//! no turn's entry followed it (a prompt taken mid-turn) or before them. No chain is followed and
-//! none of Claude Code's rules for where a conversation ends is read: leaf rows, compactions and
-//! parallel tool results leave a message held.
+//! no turn's entry followed it (a prompt taken mid-turn) or before them. A later compaction
+//! can require a restart, but never proves a cut.
 
 use std::fs::File;
 use std::io::{self, Read as _, Seek as _};
@@ -23,8 +22,17 @@ use sidekicks_provider::lenient_object;
 
 use crate::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES;
 
+/// Why undo cannot use a conversation whose source message is absent.
+pub(crate) const MESSAGE_MISSING: &str = "Claude Code no longer has this message";
+
+/// Why undo cannot use a conversation missing from the provider's home.
+pub(crate) const FILE_GONE: &str = "Conversation file gone";
+
 /// How much of the file one read takes, from its end back.
 const BLOCK_BYTES: u64 = 1024 * 1024;
+
+// The row marking where Claude Code replaced earlier turns with a summary.
+const COMPACT_BOUNDARY: &str = "compact_boundary";
 
 /// The entry kinds a cut can begin at.
 const CONVERSATION_ENTRY_TYPES: [&str; 5] =
@@ -36,6 +44,9 @@ struct CutRowsRead<'id> {
     message_id: &'id str,
     // Finds the message's id in the file's bytes, from the end back.
     message_finder: FinderRev<'id>,
+    // Once a newer compaction is known, the search needs only the message.
+    boundary_finder: FinderRev<'static>,
+    has_newer_compaction: bool,
     // The entries the standing cuts began at, as their rows name them.
     cut_starts: Vec<String>,
     // Whether every row of the tail, after the last turn's entry or explicit row with no
@@ -60,6 +71,8 @@ struct ConversationEntry {
     entry_type: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     uuid: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    subtype: Option<String>,
     #[serde(rename = "isSidechain", default, deserialize_with = "read_lenient")]
     is_sidechain: Option<bool>,
     #[serde(rename = "explicit", default, deserialize_with = "read_lenient")]
@@ -83,17 +96,9 @@ struct EntryAttachment {
     source_uuid: Option<String>,
 }
 
-/// Whether a cut Claude Code made took the person's message `message_id` from the conversation
-/// `file`: `CutAway` where a standing cut began at the entry holding it, as its own uuid, as a
-/// prompt Claude Code took mid-turn by its `source_uuid`, or among a merged command's
-/// `mergedSendUuids`; `Held` wherever the rows do not show that: a cut row with no `cutUuid`, a cut
-/// a later explicit row with no `rewound` ended, an entry holding the message newer than every cut
-/// row, an unreadable line among the rows after the last turn's entry, or a line past the ceiling.
-/// Reads from the end on a blocking thread: every line after the last turn's entry or explicit row
-/// with no `rewound`, then only the lines a search of the bytes finds naming the message, where one
-/// that does not read is passed over, since any line after a standing cut's start was cut with it.
-/// A line spanning reads is held whole up to the ceiling plus one block, its peak. Fails as the
-/// file cannot be opened or read.
+/// Checks the newest entry holding a prompt, steer or merged message for a standing cut and
+/// a later compaction. Reads the tail in full, then only lines naming the message or a boundary.
+/// Fails on an open or read error. Memory for a split line is bounded by its ceiling plus a block.
 pub(crate) async fn read_claude_cut_rows(
     file: &Path,
     message_id: &str,
@@ -161,9 +166,7 @@ fn read_cut_rows(
                     tail.clear();
                     tail_bytes = 0;
                     is_skipping = true;
-                    if let Some(answer) = read.pass_unread_line() {
-                        return Ok(answer);
-                    }
+                    read.pass_unread_line();
                 } else {
                     tail.push(std::mem::take(&mut block));
                 }
@@ -184,16 +187,14 @@ fn read_cut_rows(
             let head = &block[..lines_start - 1];
             if head.len() > line_max_bytes {
                 is_skipping = true;
-                if let Some(answer) = read.pass_unread_line() {
-                    return Ok(answer);
-                }
+                read.pass_unread_line();
             } else {
                 tail_bytes = head.len();
                 tail.push(head.to_vec());
             }
         }
     }
-    Ok(RewindTargetPresence::Held)
+    Ok(RewindTargetPresence::MessageMissing(MESSAGE_MISSING))
 }
 
 impl<'id> CutRowsRead<'id> {
@@ -201,22 +202,29 @@ impl<'id> CutRowsRead<'id> {
         Self {
             message_id,
             message_finder: FinderRev::new(message_id),
+            boundary_finder: FinderRev::new(COMPACT_BOUNDARY),
+            has_newer_compaction: false,
             cut_starts: Vec::new(),
             is_tail_read: false,
         }
     }
 
     // Takes `block`'s whole lines from its end back: every line until the tail is read, then
-    // only the lines a search of the bytes finds naming the message, so the rest is never parsed.
+    // only lines naming the message or a compaction, so the rest is never parsed.
     // Answers once the rows settle where the message stands.
     fn read_block(&mut self, block: &[u8]) -> Option<RewindTargetPresence> {
         // Where the lines not yet taken end.
         let mut cursor = block.len();
         let mut message_at = LastHit::default();
+        let mut boundary_at = LastHit::default();
         while cursor > 0 {
             let region = &block[..cursor];
             let (line_start, line_end) = if self.is_tail_read {
-                let hit = message_at.before(&self.message_finder, region)?;
+                let mut hit = message_at.before(&self.message_finder, region);
+                if !self.has_newer_compaction {
+                    hit = hit.max(boundary_at.before(&self.boundary_finder, region));
+                }
+                let hit = hit?;
                 let line_end = memchr::memchr(b'\n', &region[hit..])
                     .map_or(region.len(), |newline| hit + newline);
                 (line_start_before(region, hit), line_end)
@@ -230,6 +238,13 @@ impl<'id> CutRowsRead<'id> {
                 continue;
             }
             let entry = read_entry(line);
+            if entry.as_ref().is_some_and(|entry| {
+                entry.entry_type.as_deref() == Some("system")
+                    && entry.subtype.as_deref() == Some(COMPACT_BOUNDARY)
+                    && entry.is_sidechain != Some(true)
+            }) {
+                self.has_newer_compaction = true;
+            }
             let answer = if self.is_tail_read {
                 entry.and_then(|entry| self.take_holding(&entry))
             } else {
@@ -248,12 +263,14 @@ impl<'id> CutRowsRead<'id> {
     // entry holding the message answers where it stands: held unless a newer cut began at it.
     fn take_tail_row(&mut self, entry: Option<ConversationEntry>) -> Option<RewindTargetPresence> {
         let Some(entry) = entry else {
-            return self.end_tail();
+            self.is_tail_read = true;
+            return None;
         };
         match entry.entry_type.as_deref() {
             Some("last-prompt") if entry.is_explicit == Some(true) => {
                 if entry.is_rewound != Some(true) {
-                    return self.end_tail();
+                    self.is_tail_read = true;
+                    return None;
                 }
                 match entry.cut_uuid {
                     // The cut began at the message's own entry.
@@ -265,7 +282,10 @@ impl<'id> CutRowsRead<'id> {
                     None => None,
                 }
             }
-            Some("user" | "assistant") => self.end_tail().or_else(|| self.take_holding(&entry)),
+            Some("user" | "assistant") => {
+                self.is_tail_read = true;
+                self.take_holding(&entry)
+            }
             Some(_) | None => self.take_holding(&entry),
         }
     }
@@ -284,26 +304,17 @@ impl<'id> CutRowsRead<'id> {
         }
         Some(if self.cut_starts.iter().any(|start| start == uuid) {
             RewindTargetPresence::CutAway
+        } else if self.has_newer_compaction {
+            RewindTargetPresence::BeforeCompaction
         } else {
             RewindTargetPresence::Held
         })
     }
 
-    // The tail is read: with no standing cut the message is held.
-    fn end_tail(&mut self) -> Option<RewindTargetPresence> {
+    // A skipped line might hold the message, so no older row can prove a standing cut.
+    fn pass_unread_line(&mut self) {
         self.is_tail_read = true;
-        self.cut_starts
-            .is_empty()
-            .then_some(RewindTargetPresence::Held)
-    }
-
-    // A line past the ceiling went by unread: in the tail it may take a cut back or be a turn's
-    // entry, and past it it may hold the message, so nothing past it shows the message cut.
-    fn pass_unread_line(&mut self) -> Option<RewindTargetPresence> {
-        if self.is_tail_read {
-            return Some(RewindTargetPresence::Held);
-        }
-        self.end_tail()
+        self.cut_starts.clear();
     }
 }
 
@@ -357,10 +368,11 @@ impl ConversationEntry {
                 attachment.attachment_type.as_deref() == Some("queued_command")
                     && attachment.source_uuid.as_deref() == Some(message_id)
             })
-            || self
-                .merged_send_uuids
-                .as_ref()
-                .is_some_and(|LenientList(members)| members.iter().any(|id| id == message_id))
+            || self.entry_type.as_deref() == Some("user")
+                && self
+                    .merged_send_uuids
+                    .as_ref()
+                    .is_some_and(|LenientList(members)| members.iter().any(|id| id == message_id))
     }
 }
 

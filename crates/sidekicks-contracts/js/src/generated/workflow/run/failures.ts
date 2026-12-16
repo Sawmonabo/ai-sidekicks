@@ -65,10 +65,6 @@ export type WorkflowStepTimedOutCause = "stepTimeout" | "runCap";
  */
 export type WorkflowStepThreadFailedReason = "startFailed";
 /**
- * The unit a filled value's or an environment's bound counts in.
- */
-export type WorkflowStepValueMeasure = "bytes" | "utf16Units";
-/**
  * Why a full-tier Code step's package install failed: too little disk to hold it, or any other
  * install error, a stale lock included.
  */

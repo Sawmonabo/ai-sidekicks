@@ -360,6 +360,25 @@ pub fn current_shadows(
         .collect()
 }
 
+/// The copy a version refers to, even after the next capture retired the shadow.
+pub(super) fn read_shadow(
+    connection: &Connection,
+    session_id: SessionId,
+    shadow_id: ShadowId,
+) -> rusqlite::Result<Shadow> {
+    connection
+        .prepare_cached(select_shadows!(
+            "WHERE shadows.session_id = @sessionId AND shadows.shadow_id = @shadowId"
+        ))?
+        .query_row(
+            named_params! {
+                "@sessionId": session_id.text().as_str(),
+                "@shadowId": shadow_id.text().as_str(),
+            },
+            shadow_of,
+        )
+}
+
 /// The shadows `window_id`'s before-capture stood on, current or retired since, by path. Fails as
 /// SQLite does, or when a stored column does not read.
 pub fn window_shadows(

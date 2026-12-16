@@ -18,6 +18,7 @@ import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { RefusalWithRemedy } from "../../components/RefusalWithRemedy/RefusalWithRemedy.js";
 import { useRefusalBannerEscalation } from "../../hooks/useRefusalBannerEscalation.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
+import { leadChangeFor } from "../../chips/lead-change.js";
 import { carriesNothing } from "../send/router.js";
 import { composerDraftKey } from "../draft-key.js";
 import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
@@ -47,6 +48,8 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
   // which codes qualify and raises each condition once.
   useRefusalBannerEscalation(props.frameStore, refusal);
   const isSending = status === "sending";
+  const change = leadChangeFor(props.sessionStore);
+  const { isWriting } = useSyncExternalStore(change.subscribe, change.snapshot);
   // Subscribed so the circle dims and lights as the line empties and fills.
   const draft = useComposerDraftText(
     props.draftStore,
@@ -63,6 +66,7 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
         size="regular"
         isEmpty={props.hasPendingFiles !== true && carriesNothing(draft.text, held.extras)}
         isSending={isSending}
+        isDisabled={isWriting}
         onPress={() => {
           void controller.send();
         }}

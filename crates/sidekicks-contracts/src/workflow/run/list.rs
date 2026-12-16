@@ -201,7 +201,7 @@ workflow_run_summary! {
         )]
         #[schemars(with = "Never")]
         pub wait_cause: Option<Never>,
-        /// Never present: only an account wait resumes itself.
+        /// Never present: only account waits and timers resume themselves.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -242,6 +242,30 @@ workflow_run_summary! {
         pub resume_at: Option<WireInstant>,
     }
 
+    /// A waiting timer always names the instant that will release it.
+    pub struct WorkflowTimerWaitingRunSummary {
+        /// Never present: a waiting run has not ended.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Never")]
+        pub duration_ms: Option<Never>,
+        /// The step it is on.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WorkflowLiveStep")]
+        #[garde(dive)]
+        pub live_step: Option<WorkflowLiveStep>,
+        /// When the timer fires.
+        #[garde(dive)]
+        pub resume_at: WireInstant,
+    }
+
     /// A row of a run waiting on a person's approval, form or chat reply, or on its chain's
     /// question: its live step, and no instant, since only a person resumes it.
     pub struct WorkflowPersonWaitingRunSummary {
@@ -262,7 +286,7 @@ workflow_run_summary! {
         #[schemars(with = "WorkflowLiveStep")]
         #[garde(dive)]
         pub live_step: Option<WorkflowLiveStep>,
-        /// Never present: only an account wait resumes itself.
+        /// Never present: only account waits and timers resume themselves.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -299,7 +323,7 @@ workflow_run_summary! {
         )]
         #[schemars(with = "Never")]
         pub wait_cause: Option<Never>,
-        /// Never present: only an account wait resumes itself.
+        /// Never present: only account waits and timers resume themselves.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -336,7 +360,7 @@ workflow_run_summary! {
         )]
         #[schemars(with = "Never")]
         pub wait_cause: Option<Never>,
-        /// Never present: only an account wait resumes itself.
+        /// Never present: only account waits and timers resume themselves.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -367,7 +391,7 @@ workflow_run_summary! {
         )]
         #[schemars(with = "Never")]
         pub wait_cause: Option<Never>,
-        /// Never present: only an account wait resumes itself.
+        /// Never present: only account waits and timers resume themselves.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
@@ -394,6 +418,8 @@ pub enum WorkflowWaitingRunSummary {
     Account(#[garde(dive)] WorkflowAccountWaitingRunSummary),
     /// The chain's question.
     Chain(#[garde(dive)] WorkflowPersonWaitingRunSummary),
+    /// A timer.
+    Timer(#[garde(dive)] WorkflowTimerWaitingRunSummary),
 }
 
 /// One row of the runs table, told apart by its `status`, carrying no version (the run's own page

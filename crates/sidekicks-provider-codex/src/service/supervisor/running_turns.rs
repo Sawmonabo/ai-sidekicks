@@ -158,18 +158,15 @@ impl CodexRunningTurns {
 
     /// Releases a conversation on unload and all routed conversations on disconnect.
     pub(super) fn end(&mut self, thread_id: Option<&str>) {
-        match thread_id {
-            Some(thread_id) => {
-                self.adopting.remove(thread_id);
-                self.unobserved.remove(thread_id);
-                self.attempts
-                    .retain(|attempt, _| attempt.thread_id != thread_id);
-            }
-            None => {
-                self.adopting.clear();
-                self.unobserved.clear();
-                self.attempts.clear();
-            }
+        if let Some(thread_id) = thread_id {
+            self.adopting.remove(thread_id);
+            self.unobserved.remove(thread_id);
+            self.attempts
+                .retain(|attempt, _| attempt.thread_id != thread_id);
+        } else {
+            self.adopting.clear();
+            self.unobserved.clear();
+            self.attempts.clear();
         }
         self.publish();
     }
@@ -241,7 +238,7 @@ impl CodexService {
         };
         loop {
             tokio::select! {
-                _ = token.cancelled() => return false,
+                () = token.cancelled() => return false,
                 _ = held.wait_for(|held| !*held) => {}
             }
             let turns = &mut self.lock_routing().running_turns;

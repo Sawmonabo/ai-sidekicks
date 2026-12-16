@@ -11,6 +11,7 @@ import type {
   WorkflowDocument,
   WorkflowEdge,
   WorkflowNode,
+  WorkflowNodeId,
   WorkflowTriggerNode,
   WorkflowVersionId,
 } from "./document.js";
@@ -39,6 +40,19 @@ export type WorkflowVersionSavedBy =
  */
 export type WorkflowVersionNode = WorkflowNode | WorkflowTriggerNode;
 
+/**
+ * A full Code step whose packages could not be locked. The version was saved and cannot run.
+ */
+export interface WorkflowCodePackageWarning {
+  /**
+   * The step to mark in the editor.
+   */
+  nodeId: WorkflowNodeId;
+  /**
+   * The package tool's explanation.
+   */
+  detail: string;
+}
 /**
  * The `workflow.version.read` input: a version is addressed by its definition and number.
  */
@@ -77,6 +91,10 @@ export interface WorkflowVersionReadResponse {
    * The document.
    */
   document: WorkflowDocument;
+  /**
+   * Each Code step without a package lock and why. Empty when all packages are locked.
+   */
+  packageWarnings: WorkflowCodePackageWarning[];
   /**
    * When it was saved.
    */

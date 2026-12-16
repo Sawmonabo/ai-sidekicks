@@ -9,6 +9,7 @@ import type { ProviderAccountId } from "./provider/account/record.js";
 import type { ProviderId } from "./provider/id.js";
 import type { SessionId } from "./session/id.js";
 import type { SessionTargetRequest } from "./session/methods.js";
+import type { SnapshotId } from "./session/restore.js";
 
 /** The longest cloud task id the daemon accepts. */
 export const CLOUD_TASK_ID_MAX_LEN = 256 as const;
@@ -38,9 +39,17 @@ export type CloudAccountNotEntitledReason = "signInKindNotEntitled";
 export type CloudBringBack =
   | {
       outcome: "applied";
+      /**
+       * The file checkpoint immediately before this attempt was applied.
+       */
+      snapshotId: SnapshotId;
     }
   | {
       outcome: "partial";
+      /**
+       * The file checkpoint immediately before this attempt was applied.
+       */
+      snapshotId: SnapshotId;
       /**
        * The paths it skipped.
        */
@@ -152,6 +161,10 @@ export type CloudWork =
        */
       kind: "session";
       /**
+       * The name the provider gave the conversation, also used when importing it.
+       */
+      title: string;
+      /**
        * The cloud session.
        */
       taskId: CloudTaskId;
@@ -173,6 +186,10 @@ export type CloudWork =
       url: string;
     };
 /**
+ * Which controls the composer shows for this provider's cloud.
+ */
+export type CloudWorkKind = "task" | "session";
+/**
  * Whether the session can send to its provider's cloud, read from stored data with no process:
  * absent, unavailable for one of two reasons, or available.
  */
@@ -190,12 +207,20 @@ export type CloudTaskAvailability =
        * The session's provider, whose own sentence the row draws.
        */
       provider: ProviderId;
+      /**
+       * The driver's explanation of which sign-in to use.
+       */
+      message: string;
     }
   | {
       state: "githubRemoteRequired";
     }
   | {
       state: "available";
+      /**
+       * Which controls the composer offers.
+       */
+      kind: CloudWorkKind;
     };
 /**
  * What bringing cloud work back did: for a task, what the apply reported; for a cloud session,
@@ -277,6 +302,31 @@ export interface CloudTaskLink {
    * The account it runs under.
    */
   providerAccountId: ProviderAccountId;
+  /**
+   * What to follow until a task first appears in its provider's list. Sessions need no poll.
+   */
+  submission?: CloudTaskSubmission;
+}
+/**
+ * A submitted task's launch details, so polling can resume even before its first report.
+ */
+export interface CloudTaskSubmission {
+  /**
+   * The provider the task was started on.
+   */
+  provider: ProviderId;
+  /**
+   * Its address as printed by the provider.
+   */
+  url: string;
+  /**
+   * The environment the task runs in.
+   */
+  environment: string;
+  /**
+   * How many attempts were requested.
+   */
+  attempts: number;
 }
 /**
  * The environment labels the composer offers.
@@ -346,6 +396,19 @@ export interface CloudTaskDiffReadResponse {
   diff: string;
 }
 /**
+ * A file checkpoint saved for a cloud task before Git changes the checkout.
+ */
+export interface CloudTaskCheckpointedPayload {
+  /**
+   * Which task is being brought back.
+   */
+  taskId: CloudTaskId;
+  /**
+   * The checkpoint that can undo this application.
+   */
+  snapshotId: SnapshotId;
+}
+/**
  * The `cloud.task.updated` payload: cloud work was sent, its provider reported a new state, or it
  * was brought back. It carries the whole work as it now stands, so the session's record of its
  * cloud work is the latest of these per id.
@@ -359,9 +422,11 @@ export interface CloudTaskUpdatedPayload {
 
 export {
   validateCloudBringBack,
+  validateCloudTaskCheckpointedPayload,
   validateCloudTaskId,
   validateCloudTaskLink,
   validateCloudTaskState,
+  validateCloudTaskSubmission,
   validateCloudTaskUpdatedPayload,
   validateCloudWork,
 } from "./checks/cloud.js";

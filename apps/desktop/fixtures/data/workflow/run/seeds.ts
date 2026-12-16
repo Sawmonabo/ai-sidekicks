@@ -282,6 +282,7 @@ const TRIGGER_KIND_BY_STARTER: Readonly<Record<WorkflowStartedBy["kind"], Workfl
   agent: "trigger.manual",
   webhook: "trigger.webhook",
   fileEvent: "trigger.fileWatch",
+  sessionEvent: "trigger.sessionEvent",
   parentWorkflow: "trigger.subWorkflow",
 };
 

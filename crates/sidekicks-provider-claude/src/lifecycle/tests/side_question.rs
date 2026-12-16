@@ -226,6 +226,9 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         environment,
     };
     let legs = ClaudeSpawnBoundLegs {
+        skill_pack: Arc::default(),
+        agent: None,
+        agent_settings: None,
         session_id: new_session_id(),
         model: "haiku".to_owned(),
         effort: None,
@@ -235,6 +238,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         callback_tools: None,
         subagent_policy: None,
         auto_compact_percent: None,
+        language: None,
         tool_servers: Vec::new(),
         output_schema: None,
         on_callback_tool_call: None,
@@ -258,6 +262,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         &executable,
         ClaudeOneTurnRequest {
             spawn: ClaudeSessionSpawn {
+                agent_pack: &[],
                 legs: &legs,
                 session_rules: &[],
                 step_bound: None,

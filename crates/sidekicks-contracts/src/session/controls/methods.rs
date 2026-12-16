@@ -19,7 +19,6 @@ use crate::method::KeyedRequest;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::provider::declaration::ProviderDeclarationText;
-use crate::provider::driver::commands::ProviderCommandEntry;
 use crate::provider::driver::compaction::SessionContextCompactResponse;
 use crate::provider::id::ProviderId;
 use crate::run::queue::AgentQueueItemCreateResponse;
@@ -31,6 +30,13 @@ use crate::wire::integer::SafeInt;
 use crate::wire::named_scalar;
 use crate::wire::number::number;
 use crate::wire::text::{ComposedText, FreeFormText};
+
+mod commands;
+pub use commands::{
+    SessionCommandAnswer, SessionCommandChoice, SessionMcpPromptReadRequest,
+    SessionMcpPromptReadResponse, SessionProviderCommandList, SessionProviderCommandRequest,
+    SessionServerPrompt,
+};
 
 /// The one input every session read takes: the session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -335,48 +341,6 @@ pub struct McpResourceListResponse {
     pub complete: bool,
 }
 
-/// One prompt a working tool server publishes, listed under the server's name.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SessionServerPrompt {
-    /// The server.
-    pub server_name: McpServerName,
-    /// The prompt's name.
-    pub name: ComposedText,
-    /// Its title, where the server gives one.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "ComposedText")]
-    pub title: Option<ComposedText>,
-    /// Its description, where the server gives one.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "ComposedText")]
-    pub description: Option<ComposedText>,
-}
-
-/// The `/` list's provider half: the live process's slash commands, or while none runs the list
-/// read at rest, as its provider publishes them, and each working server's prompts. It is sent
-/// whole on every change: a new process, the provider's own list-changed push, a server coming up
-/// or going down.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct SessionProviderCommandList {
-    /// The session.
-    pub session_id: SessionId,
-    /// The provider's commands.
-    pub commands: Vec<ProviderCommandEntry>,
-    /// The working servers' prompts.
-    pub server_prompts: Vec<SessionServerPrompt>,
-}
-
 branded_uuid_id! {
     /// The daemon-minted id of one side question, echoed on its answer.
     SideQuestionId
@@ -627,7 +591,14 @@ methods! {
             mutating: true,
             params: SessionAutoCompactUpdateRequest,
             result: SessionAutoCompactUpdateResponse,
-            refusals: [SessionNotFound],
+            refusals: [
+                SessionNotFound,
+                SessionAlreadyClosed,
+                SessionChangeRefused,
+                ProviderNotFound,
+                ProviderUnavailable,
+                ProviderTimeout,
+            ],
         },
         /// Streams the session's tool server list.
         SessionMcpServerSubscribe = subscription "session.mcpServer.subscribe" {
@@ -644,12 +615,26 @@ methods! {
             result: SessionMcpServerEnabledUpdateResponse,
             refusals: [SessionNotFound, McpServerNotRunning, ProviderUnavailable, ProviderTimeout],
         },
+        /// Reads one prompt from a working server, including its arguments.
+        SessionMcpPromptRead = query "session.mcpPrompt.read" {
+            mutating: false,
+            params: SessionMcpPromptReadRequest,
+            result: SessionMcpPromptReadResponse,
+            refusals: [SessionNotFound, McpServerNotRunning, ProviderUnavailable, ProviderTimeout],
+        },
         /// Lists one working server's resources.
         McpResourceList = query "mcp.resource.list" {
             mutating: false,
             params: McpResourceListRequest,
             result: McpResourceListResponse,
             refusals: [SessionNotFound, McpServerNotRunning, ProviderUnavailable, ProviderTimeout],
+        },
+        /// Applies a provider's session-only command without sending the message to the model.
+        SessionProviderCommandAnswer = mutation "session.providerCommand.answer" {
+            mutating: true,
+            params: SessionProviderCommandRequest,
+            result: SessionCommandAnswer,
+            refusals: [SessionNotFound,SessionChangeRefused,ProviderNotFound,ProviderUnavailable,ProviderTimeout,ProviderCapabilityUnsupported],
         },
         /// Streams the `/` list's provider half, idle or busy.
         SessionProviderCommandSubscribe = subscription "session.providerCommand.subscribe" {
@@ -777,8 +762,13 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<McpResourceListRequest>(),
         Definition::read::<SessionMcpResource>(),
         Definition::read::<McpResourceListResponse>(),
+        Definition::read::<SessionMcpPromptReadRequest>(),
+        Definition::read::<SessionMcpPromptReadResponse>(),
         Definition::read::<SessionServerPrompt>(),
         Definition::read::<SessionProviderCommandList>(),
+        Definition::read::<SessionProviderCommandRequest>(),
+        Definition::read::<SessionCommandChoice>(),
+        Definition::read::<SessionCommandAnswer>(),
         Definition::read::<SideQuestionId>(),
         Definition::read::<SideQuestionText>(),
         Definition::read::<SessionSideQuestionAskRequest>(),

@@ -1,0 +1,37 @@
+.meridian-project-scope-stack,
+.meridian-project-scope-inline {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  flex-wrap: wrap;
+  min-inline-size: 0;
+}
+.meridian-project-scope-stack {
+  flex-direction: column;
+  align-items: stretch;
+}
+.meridian-project-scope-choice {
+  font: inherit;
+  cursor: pointer;
+  color: var(--meridian-text);
+  background: var(--meridian-surface);
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+}
+.meridian-project-scope-choice:hover {
+  background: var(--meridian-hover);
+}
+.meridian-project-scope-choice[aria-pressed="true"] {
+  border-color: var(--meridian-accent);
+  color: var(--meridian-accent-text);
+  background: color-mix(in srgb, var(--meridian-accent) 10%, var(--meridian-surface));
+}
+.meridian-project-scope-choice[aria-disabled="true"],
+.meridian-project-scope-note {
+  color: var(--meridian-text-muted);
+  cursor: default;
+}
+.meridian-project-scope-note {
+  font-size: var(--meridian-text-xs);
+}

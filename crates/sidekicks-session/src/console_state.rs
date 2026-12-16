@@ -14,7 +14,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use rusqlite::types::{Type, Value};
 use rusqlite::{Connection, OptionalExtension};
-use sidekicks_contracts::session::controls::methods::SessionMode;
+use sidekicks_contracts::session::controls::methods::{AutoCompactPercent, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -22,7 +22,9 @@ use sidekicks_provider::port::session_advisor_store::SessionAdvisorStore;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
-use sidekicks_store::database::stored_column::{closed_word, safe_int_column, text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_real_column, safe_int_column, text_column,
+};
 use sidekicks_store::database::writer::DatabaseWriter;
 
 use crate::directory::lookups::write_while_session_exists;
@@ -181,6 +183,47 @@ pub fn auto_memory_change_statement(
                 Value::Integer(i64::from(is_enabled)),
             ),
             text_binding("@updatedAt", updated_at),
+        ]),
+        expected_row_count: None,
+    }
+}
+
+/// The session's selected compaction point. Fails on a bad stored value or a failed read.
+pub(crate) fn read_auto_compact(
+    reader: &Connection,
+    session_id: &SessionId,
+) -> rusqlite::Result<Option<AutoCompactPercent>> {
+    reader
+        .prepare_cached(
+            "SELECT auto_compact_percent FROM session_console_state WHERE session_id = ?",
+        )?
+        .query_row([session_id.text().as_str()], |row| {
+            optional_real_column(row, 0, "auto compact percent", AutoCompactPercent::new)
+        })
+        .optional()
+        .map(Option::flatten)
+}
+
+/// The session's own compaction point, or `None` to follow its provider again.
+pub(crate) fn auto_compact_change_statement(
+    session_id: &SessionId,
+    percent: Option<AutoCompactPercent>,
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "INSERT INTO session_console_state
+          (session_id, auto_compact_percent, updated_at) VALUES (@sessionId, @percent, @updatedAt)
+          ON CONFLICT(session_id) DO UPDATE
+            SET auto_compact_percent = excluded.auto_compact_percent,
+                updated_at = excluded.updated_at",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@sessionId", session_id.text().as_str()),
+            (
+                Cow::Borrowed("@percent"),
+                Value::from(percent.map(AutoCompactPercent::get)),
+            ),
+            text_binding("@updatedAt", WireInstant::now().as_str()),
         ]),
         expected_row_count: None,
     }

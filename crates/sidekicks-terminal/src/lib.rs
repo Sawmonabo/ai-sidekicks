@@ -32,11 +32,10 @@ mod input;
 mod kill;
 mod osc_limit;
 mod pty;
+pub mod raw;
 mod read_loop;
 mod screen;
 mod scrollback;
-#[cfg(feature = "test-support")]
-pub mod test_support;
 
 pub use exit::TerminalExit;
 pub use input::answers::{ANSWER_BYTES_LIMIT, TerminalAnswers};

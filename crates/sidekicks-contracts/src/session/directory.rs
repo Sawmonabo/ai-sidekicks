@@ -5,6 +5,7 @@
 //! `session.event.subscribe`, whose frames carry each event as its envelope, so a type the wire has
 //! no payload variant for still parses.
 
+use crate::workflow::definition::document::WorkflowDefinitionId;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::IntoStaticStr;
@@ -13,7 +14,6 @@ use crate::free_form_string::FilesystemPath;
 use crate::git::shared::GitRefName;
 use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
 use crate::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
-use crate::method::KeyedRequest;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::project::ProjectId;
@@ -21,7 +21,6 @@ use crate::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
 use crate::provider::id::ProviderId;
 use crate::repo::mount::RepoMountId;
 use crate::session::convert::{SessionConvertRequest, SessionConvertResponse};
-use crate::session::event_cursor::EventCursor;
 use crate::session::groups::SessionGroupId;
 use crate::session::id::SessionId;
 use crate::session::methods::{
@@ -29,20 +28,22 @@ use crate::session::methods::{
 };
 use crate::session::name::SESSION_NAME_MAX_LEN;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
-use crate::wire::id::ClientUuid;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
 use crate::wire::text::FreeFormText;
-use crate::worktree::lifecycle::WorktreeId;
 
 mod creation;
+mod fork;
 
 pub use creation::{
     ChatBindingKind, ProjectBindingKind, SessionBinding, SessionChatBinding,
-    SessionCreateChatRequest, SessionCreateProjectRequest, SessionCreateReadRequest,
-    SessionCreateReadResponse, SessionCreateRequest, SessionCreateResponse, SessionLead,
-    SessionProjectBinding,
+    SessionCreateChatRequest, SessionCreateDefinitionRequest, SessionCreateProjectRequest,
+    SessionCreateReadRequest, SessionCreateReadResponse, SessionCreateRequest,
+    SessionCreateResponse, SessionLead, SessionProjectBinding,
+};
+pub use fork::{
+    SessionForkPreviewRequest, SessionForkPreviewResponse, SessionForkRequest, SessionForkResponse,
 };
 
 /// What a session is doing, as the daemon derives it: exactly one of five, and no client invents a
@@ -128,6 +129,10 @@ macro_rules! session_list_entry_arm {
         pub struct $name {
             /// The session.
             pub session_id: SessionId,
+            /// The workflow whose unattended runs this session holds.
+            #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+            #[schemars(with = "WorkflowDefinitionId")]
+            pub workflow_definition_id: Option<WorkflowDefinitionId>,
             /// Its name; absent while untitled, when the row shows `firstMessagePreview`.
             #[serde(
                 default,
@@ -303,55 +308,6 @@ pub enum SessionListChange {
         session_id: SessionId,
         /// The chats in the live list.
         chat_count: SafeInt<0>,
-    },
-}
-
-/// Forks a session from a message: a new session of the same shape carrying every row up to and
-/// including `anchorCursor`. Absent `name` leaves the fork untitled.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct SessionForkRequest {
-    /// The session.
-    pub session_id: SessionId,
-    /// The last message the fork carries.
-    pub anchor_cursor: EventCursor,
-    /// The fork's name.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "FreeFormText<SESSION_NAME_MAX_LEN>")]
-    pub name: Option<FreeFormText<SESSION_NAME_MAX_LEN>>,
-    /// The key that makes a repeated fork one fork.
-    pub client_idempotency_key: ClientUuid,
-}
-
-impl KeyedRequest for SessionForkRequest {}
-
-/// The fork. A project fork lands on a new worktree cut from the parent's current one; a chat fork
-/// gets its own managed workspace and has no worktree.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(
-    tag = "shape",
-    rename_all = "camelCase",
-    rename_all_fields = "camelCase",
-    deny_unknown_fields
-)]
-#[garde(allow_unvalidated)]
-pub enum SessionForkResponse {
-    /// A project fork.
-    Project {
-        /// The fork.
-        session_id: SessionId,
-        /// Its worktree.
-        worktree_id: WorktreeId,
-    },
-    /// A chat fork.
-    Chat {
-        /// The fork.
-        session_id: SessionId,
     },
 }
 
@@ -583,6 +539,9 @@ methods! {
                 ProjectNotFound,
                 RepoMountNotFound,
                 SessionGroupRefused,
+                AgentDefinitionNotFound,
+                AgentDefinitionUnreadable,
+                AgentDefinitionResolutionRefused,
                 ProviderAccountNotRegistered,
                 AgentProviderAxisInvalid,
                 ProviderUnavailable,
@@ -633,12 +592,22 @@ methods! {
                 RepoMountAlreadyAttached,
             ],
         },
+        /// Previews a fork without creating a worktree or contacting the provider.
+        SessionForkPreview = query "session.fork.preview" {
+            mutating: false,
+            params: SessionForkPreviewRequest,
+            result: SessionForkPreviewResponse,
+            refusals: [SessionNotFound, SessionChangeRefused, SessionEventCursorUnresolvable, SessionWorkingFolderMissing],
+        },
         /// Forks a session from a message.
         SessionFork = mutation "session.fork" {
             mutating: true,
             params: SessionForkRequest,
             result: SessionForkResponse,
-            refusals: [SessionNotFound],
+            refusals: [
+                SessionNotFound, SessionChangeRefused, SessionEventCursorUnresolvable, SessionWorkingFolderMissing,
+                ProviderUnavailable, WorktreeCreateFailed, RepoMountNotFound, SessionCheckpointDamaged,
+            ],
         },
         /// Moves a project session's working folder.
         SessionWorkingFolderUpdate = mutation "session.workingFolder.update" {
@@ -688,6 +657,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionCreateResponse>(),
         Definition::read::<SessionCreateReadRequest>(),
         Definition::read::<SessionCreateReadResponse>(),
+        Definition::read::<SessionForkPreviewRequest>(),
+        Definition::read::<SessionForkPreviewResponse>(),
         Definition::read::<SessionForkRequest>(),
         Definition::read::<SessionForkResponse>(),
         Definition::read::<SessionWorkingFolderUpdateRequest>(),

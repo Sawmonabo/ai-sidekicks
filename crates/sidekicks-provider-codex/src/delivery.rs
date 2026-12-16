@@ -6,7 +6,7 @@ mod ask_action;
 pub(super) mod asks;
 pub(super) mod children;
 pub(super) mod commands;
-mod failure_cause;
+pub(super) mod failure_cause;
 mod file_tool_writes;
 pub(super) mod frames;
 pub(super) mod memory;

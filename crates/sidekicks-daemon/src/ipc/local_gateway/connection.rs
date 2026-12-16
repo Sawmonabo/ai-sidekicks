@@ -1,16 +1,7 @@
-//! One connection of the local socket: the reader, which returns each message's credit as it takes
-//! it and holds every request to its gates in order (the id's bound, the envelope's
-//! `protocolVersion`, a call slot, the subscription limit) before it dispatches it; the table of
-//! calls a `$/cancelRequest` can reach; each reply routed to the daemon's own call it names; and
-//! the close every path ends in, which fails the daemon's calls and ends the page host. At most
-//! `SLOTLESS_REPLIES_MAX` replies to messages that took no slot wait unsent; past it the reader
-//! takes no message, though it reads every frame. A subscription cancel, a stop, a ping or one of
-//! main's per-event Preview reports takes a running count, at most `MAX_CALLS_IN_FLIGHT`, and one
-//! that finds none waits, in arrival order, while every other message is taken; a
-//! `terminal.write` is bounded instead by its handler's per-shell window, past which it answers
-//! `terminal.write.limitReached`. What a client can make a connection hold meanwhile is lane 0's
-//! window, the only lane the daemon admits: a waiting message keeps its credit, and credit owed
-//! for a partial message goes back only once no message waits.
+//! One local connection admits and dispatches requests in arrival order. Waiting messages keep
+//! their credit on lane 0. The reader holds at most `SLOTLESS_REPLIES_MAX` unsent replies from
+//! calls that took no slot and `MAX_CALLS_IN_FLIGHT` running slotless calls. Terminal writes use
+//! their own per-shell window. Closing the connection fails outbound calls and ends the page host.
 
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
@@ -611,6 +602,7 @@ impl ConnectionReader {
             transport_id: self.transport,
             device_id: self.services.device_id.clone(),
             caller_process: self.caller_process.clone(),
+            hook_provider: None,
             cancellation,
             recorded_call: None,
             after_reply: after_reply.clone(),

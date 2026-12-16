@@ -21,8 +21,9 @@ import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
-import { refusalCause } from "#renderer/lib/code-words.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -30,12 +31,13 @@ import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import { DeleteOlderRuns } from "./components/DeleteOlderRuns.js";
 import { RunAttentionSection } from "./components/RunAttentionSection.js";
 import { RunFilterBar } from "./components/RunFilterBar.js";
+import { OlderRuns } from "./components/OlderRuns.js";
 import { RunsTable } from "./components/RunsTable.js";
 import { useHaveBothSettled } from "./hooks/useHaveBothSettled.js";
 import type { RunFiltersHold } from "./hooks/useRunFilters.js";
 import { useRunTimesNow } from "../hooks/useRunTimesNow.js";
 import { isGoing } from "./controls.js";
-import type { PayerReading } from "./cost.js";
+import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
 import { NO_RUN_FILTERS, hasRunFilters, noRunMatchSentence } from "./filters.js";
 import type { RunListAnswer, RunListAsk } from "./list-pages.js";
 import { runCountWords } from "../words.js";
@@ -115,7 +117,9 @@ export function RunsTab(props: RunsTabProps): React.JSX.Element {
           <DeleteOlderRuns bridge={props.bridge} />
         </span>
       </div>
-      {props.namingRefusal === undefined ? null : <InlineRefusal {...props.namingRefusal} />}
+      {props.namingRefusal === undefined ? null : (
+        <WorkflowRefusal action="load names" refusal={props.namingRefusal} />
+      )}
       {filters.lastRefusal === undefined ? null : (
         <InlineRefusal
           code={filters.lastRefusal.code}
@@ -162,12 +166,7 @@ function RunsList(
       <Nothing
         kind="error"
         placement="block"
-        title="Couldn't load runs"
-        detail={refusalCause(
-          listState.refusal.code,
-          listState.refusal.reason,
-          listState.refusal.detail,
-        )}
+        title={refusedActWords("load runs", listState.refusal)}
         action={<TryAgainButton onPress={props.readListAgain} />}
         attempt={listState.refusal}
       />
@@ -200,26 +199,12 @@ function renderAnsweredRuns(
           onRunDeleted={props.readListAgain}
           nowMs={props.nowMs}
         />
-        {answer.earlierRefusal === undefined ? (
-          response.nextCursor === undefined ? null : (
-            <ActionButton disabled={isLoadingEarlier} onClick={props.onLoadEarlier}>
-              Load older runs
-            </ActionButton>
-          )
-        ) : (
-          <Nothing
-            kind="error"
-            placement="block"
-            title="Couldn't load older runs"
-            detail={refusalCause(
-              answer.earlierRefusal.code,
-              answer.earlierRefusal.reason,
-              answer.earlierRefusal.detail,
-            )}
-            action={<TryAgainButton onPress={props.readListAgain} />}
-            attempt={answer.earlierRefusal}
-          />
-        )}
+        <OlderRuns
+          answer={answer}
+          isLoading={isLoadingEarlier}
+          onLoadEarlier={props.onLoadEarlier}
+          onRetry={props.readListAgain}
+        />
       </div>
     );
   }

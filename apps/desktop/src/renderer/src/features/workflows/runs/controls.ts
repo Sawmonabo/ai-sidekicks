@@ -12,7 +12,7 @@ import type { WorkflowStep } from "@ai-sidekicks/contracts/workflow/run/step/rec
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 import { GOING_RUN_STATUSES } from "@ai-sidekicks/contracts/workflow/run/status";
 
-import { isLaterStep, isPersonWaitCause } from "./steps.js";
+import { isLaterStep } from "./steps.js";
 
 /** Whether a control may act now, or the sentence saying why not. */
 export type RunControlAvailability =
@@ -24,9 +24,9 @@ export type RunHeaderControl = "rerun" | "cancel" | "resume";
 
 const ALLOWED: RunControlAvailability = { kind: "allowed" };
 
-/** The header controls drawn on this run, in order: `Cancel` alone on a run that waits on you. */
+/** The header controls drawn on this run, in order: `Cancel` alone while a timer or an answer is pending. */
 export function runHeaderControls(run: WorkflowRunReadResponse): readonly RunHeaderControl[] {
-  return isAwaitingAnswer(run) ? WAITING_ON_YOU_CONTROLS : EVERY_HEADER_CONTROL;
+  return hasQuietWait(run) ? WAIT_CONTROLS : EVERY_HEADER_CONTROL;
 }
 
 /** Whether a header control may act on this run. */
@@ -74,18 +74,9 @@ export function isGoing(status: WorkflowRunStatus): boolean {
   return GOING_RUN_STATUSES.some((going) => going === status);
 }
 
-/**
- * Whether a run waits on you: waiting, and every waiting step waits on a person's answer or its
- * chain's question, which the answer lifts and a Resume does not. A spent account's wait and a
- * park on a failed or stopped step can be resumed.
- */
-export function isAwaitingAnswer(run: WorkflowRunReadResponse): boolean {
-  return (
-    run.status === "waiting" &&
-    run.steps
-      .filter((step) => step.status === "waiting")
-      .every((step) => isPersonWaitCause(step.waitCause))
-  );
+/** Spent accounts are the only waits a person can lift by resuming the run. */
+export function hasQuietWait(run: WorkflowRunReadResponse): boolean {
+  return run.status === "waiting" && !run.steps.some((step) => step.waitCause === "account");
 }
 
 /** A stopped run is always parked. A failed run can also have ended. */
@@ -123,5 +114,5 @@ const RESUME_REFUSED: RunControlAvailability = {
 /** Every header control, in the order the header draws them. */
 const EVERY_HEADER_CONTROL: readonly RunHeaderControl[] = ["rerun", "cancel", "resume"];
 
-/** The one header control a run that waits on you draws. */
-const WAITING_ON_YOU_CONTROLS: readonly RunHeaderControl[] = ["cancel"];
+/** A person’s answer or a timer can lift these waits. A manual resume cannot. */
+const WAIT_CONTROLS: readonly RunHeaderControl[] = ["cancel"];

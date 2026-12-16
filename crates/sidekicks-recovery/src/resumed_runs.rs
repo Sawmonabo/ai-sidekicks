@@ -1,21 +1,12 @@
-//! The runs a session's resume named, settled as the provider answered for each before the
-//! resumed binding is recorded. For each lead run the answer names that is still live and has
-//! started, the session's waiting messages are first looked up by their ids in the provider's own
-//! record of the conversation, read through the driver that resumed it, since after a restart
-//! nothing remembers which were handed: one it holds is admitted into the run, so no hand sends it
-//! again, one it lacks waits for the queue's own hand under the same id, and an unreadable record
-//! has the run finalized as gone with the messages still waiting for it ended not delivered in the
-//! same write, or in one of their own where the finalize leaves the run as it is. Each named run
-//! still live is finalized from the state it was stored in before the restart, and one its provider
-//! runs on has each of its pending interrupts handed again, a person's or a limit's, so a stop
-//! asked before the restart still reaches its turn. A live run the answer leaves out is left to the
-//! restart settle; one a start in this daemon is opening with no binding yet is left to that start.
-//! A run the resume's continue carries on from a wait whose asks are all answered is moved to
-//! running before its runs are taken.
+//! Settles the queue's pending sends against the resumed record, then compares each live run.
+//! A halt owns the run until a person answers. Otherwise the provider's answer decides whether
+//! to continue, end, or pause the run. An interrupted send that reached the provider is admitted
+//! once, and a running turn receives any interrupts still owed from before the restart.
 
 use std::error::Error;
 use std::sync::Arc;
 
+use crate::divergence::{RecoveryDecisionError, RecoveryDecisions};
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::run::id::RunId;
@@ -31,26 +22,20 @@ use sidekicks_queue::delivery::{DeliveryError, QueueDelivery};
 use sidekicks_queue::provider_session::resumed_runs::{ResumedRuns, ResumedRunsIngress};
 use sidekicks_session::interventions::service::InterventionService;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
-use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::engine::errors::RunEngineError;
 use sidekicks_session::run::read::{RunStateReader, read_run_provider};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_session::run::restart::ResumedRunMove;
 use sidekicks_session::run::state_change::{RunStateChange, RunWriteCompanions};
-use sidekicks_store::database::connection::read_pool::{
-    DatabaseReadError, DatabaseReadPool, ReadLength,
-};
+use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 
-/// The statements the finalize's own reads run: the one-session listing of its live runs, the
-/// binding of a run a start is opening, and the session's waiting messages.
-pub const RESUMED_RUNS_STATEMENT_CAPACITY: usize = 3;
+/// The run, queue and recovery history statements the resumed runs share.
+pub const RESUMED_RUNS_STATEMENT_CAPACITY: usize = 6;
 
 /// What the resumed runs' finalize reads, writes and calls through.
 pub struct ResumedRunsFinalizeDeps {
-    /// The reads of the session's live runs and its waiting messages.
-    pub reads: Arc<DatabaseReadPool>,
-    /// The finalize of each run.
-    pub run_engine: Arc<RunEngine>,
+    /// Compares each resumed record, sharing the reads and engine with the finalize.
+    pub decisions: Arc<RecoveryDecisions>,
     /// The queue's delivery, which admits a message a run's provider took and reads the ends of
     /// those whose record could not be read.
     pub delivery: QueueDelivery,
@@ -74,6 +59,9 @@ pub struct ResumedRunsFinalize {
 /// Why the runs a resume named were not all settled; what was settled before is kept.
 #[derive(Debug, thiserror::Error)]
 pub enum ResumedRunsFinalizeError {
+    /// The session's record could not be compared with its provider's.
+    #[error(transparent)]
+    Compare(#[from] RecoveryDecisionError),
     /// SQLite refused a read of the session's live runs or its waiting messages.
     #[error("the session's runs or waiting messages could not be read")]
     Read(#[from] rusqlite::Error),
@@ -94,18 +82,9 @@ impl ResumedRunsFinalize {
         Self { deps }
     }
 
-    /// Settles each run of `resumed` the session still holds live, in the answer's order: a lead
-    /// run that has started has the session's waiting messages settled first against the record
-    /// `driver`, which resumed the conversation, keeps of it, whatever the answer, then every named
-    /// run is finalized from the state it is stored in, which nothing moves before the resumed
-    /// binding is recorded, and the provider's answer for it, or as gone where its record could not
-    /// be read, the messages still waiting for it then ended not delivered in the finalize's write,
-    /// or in one of their own where the finalize's write did not land, and one the finalize leaves
-    /// running has its pending interrupts, a person's or a limit's, handed again on a task of their
-    /// own; a named run that has ended is skipped, and so is one a start in this daemon is opening
-    /// with no binding yet, read after the runs' states, since the provider holds nothing of it and
-    /// its own start follows. Writes take the session's append hold themselves, since the caller
-    /// holds only its transition lock. Fails at the first read, record or finalize that fails.
+    /// Compares each live run before its new binding is recorded, excluding starts that have no
+    /// binding yet. A deferred resume opens no conversation. Fails at the first refused read,
+    /// finalize or delivery release.
     pub async fn finalize(
         &self,
         driver: &dyn ProviderDriver,
@@ -114,6 +93,7 @@ impl ResumedRunsFinalize {
         let session_id = resumed.session_id;
         let live_runs = self
             .deps
+            .decisions
             .reads
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, ResumedRunsFinalizeError>(
@@ -122,11 +102,16 @@ impl ResumedRunsFinalize {
             })
             .await?;
         let being_opened = self.read_unbound_runs_being_opened(&resumed).await?;
+        let mut written = std::collections::BTreeSet::new();
+        let release = resumed.has_process && !resumed.runs.is_empty();
         for answer in resumed.runs {
             let Some(live_run) = live_runs.iter().find(|live| live.run_id == answer.run_id) else {
                 continue;
             };
             if being_opened.contains(&answer.run_id) {
+                continue;
+            }
+            if !resumed.has_process && self.deps.decisions.refresh_halt(live_run).await? {
                 continue;
             }
             // A run still queued never ran a conversation, so no message went into it.
@@ -136,10 +121,22 @@ impl ResumedRunsFinalize {
             } else {
                 (answer.turn, None)
             };
+            if resumed.has_process
+                && unread.is_none()
+                && live_run.run.state != RunState::Queued
+                && self
+                    .deps
+                    .decisions
+                    .reconcile(driver, live_run, &turn, &mut written)
+                    .await?
+            {
+                continue;
+            }
             let (unread_items, companions) = unread.unwrap_or_default();
             let finalized = self
                 .deps
-                .run_engine
+                .decisions
+                .engine
                 .finalize_resumed_run(live_run, live_run.run.state, turn, companions, None)
                 .await?;
             if !unread_items.is_empty() {
@@ -159,6 +156,12 @@ impl ResumedRunsFinalize {
                     .hand_pending_interrupts_again(live_run.run_id);
             }
         }
+        if release {
+            driver
+                .release_resumed_deliveries(session_id, written)
+                .await
+                .map_err(RecoveryDecisionError::from)?;
+        }
         Ok(())
     }
 
@@ -174,12 +177,13 @@ impl ResumedRunsFinalize {
             .runs
             .iter()
             .map(|answer| answer.run_id)
-            .filter(|run_id| self.deps.run_engine.is_start_in_flight(*run_id))
+            .filter(|run_id| self.deps.decisions.engine.is_start_in_flight(*run_id))
             .collect();
         if being_opened.is_empty() {
             return Ok(Vec::new());
         }
         self.deps
+            .decisions
             .reads
             .read(ReadLength::Short, move |reader| {
                 let mut unbound = Vec::new();
@@ -254,6 +258,7 @@ impl ResumedRunsFinalize {
         session_id: SessionId,
     ) -> Result<Vec<QueueItemId>, ResumedRunsFinalizeError> {
         self.deps
+            .decisions
             .reads
             .read(ReadLength::Short, move |reader| {
                 let waiting = QueueItemReader::new(reader).list(
@@ -289,7 +294,8 @@ impl ResumedRunsIngress for ResumedRunsFinalize {
             for (run_id, waiting) in runs {
                 let moved = self
                     .deps
-                    .run_engine
+                    .decisions
+                    .engine
                     .transition(
                         RunStateChange {
                             expected_state: Some(waiting),
@@ -422,7 +428,8 @@ mod tests {
         _home: tempfile::TempDir,
     }
 
-    async fn fixture(driver: MockProviderDriver) -> Fixture {
+    async fn fixture(mut driver: MockProviderDriver) -> Fixture {
+        crate::test_pass::expect_agreement(&mut driver);
         let database = TestDatabase::new(schema_parts().with_parts(agents_schema_parts()));
         let log = open_log(&database, None).await;
         let home = tempfile::tempdir().expect("the test makes a home folder");
@@ -468,11 +475,22 @@ mod tests {
             Arc::clone(&providers),
         );
         let finalize = ResumedRunsFinalize::new(ResumedRunsFinalizeDeps {
-            reads: Arc::new(DatabaseReadPool::new(
-                database.path(),
-                RESUMED_RUNS_STATEMENT_CAPACITY,
+            decisions: Arc::new(crate::divergence::RecoveryDecisions::new(
+                Arc::new(DatabaseReadPool::new(
+                    database.path(),
+                    RESUMED_RUNS_STATEMENT_CAPACITY,
+                )),
+                engine,
+                Arc::new(
+                    sidekicks_store::events::session::appender::SessionEventAppender::new(
+                        Arc::clone(&log.service),
+                        sidekicks_store::events::session::version::SESSION_EVENT_VERSION.clone(),
+                    ),
+                ),
+                Arc::new(crate::status::RecoveryStatusTracker::new()),
+                std::sync::Weak::new(),
+                std::sync::Weak::new(),
             )),
-            run_engine: engine,
             delivery: delivery.clone(),
             interventions,
         });
@@ -503,7 +521,7 @@ mod tests {
             }))
             .expect("the test's turn start reads as an event");
             append(
-                self.finalize.deps.run_engine.as_ref(),
+                self.finalize.deps.decisions.engine.as_ref(),
                 self.session_id,
                 &started,
             )
@@ -589,13 +607,18 @@ mod tests {
         let unbound_item = queue_message(&fixture.log.writer, fixture.session_id, unbound).await;
         insert_run(&fixture.database, fixture.session_id, opening, "queued");
         let (start_driver, opening_has_begun, release_opening) = held_driver();
-        let start = fixture.finalize.deps.run_engine.start_run(RunStartRequest {
-            turn: turn_start(opening, start_driver),
-            opening_words: None,
-            provider: test_provider(),
-            output_speed: None,
-            running_statements: None,
-        });
+        let start = fixture
+            .finalize
+            .deps
+            .decisions
+            .engine
+            .start_run(RunStartRequest {
+                turn: turn_start(opening, start_driver),
+                opening_words: None,
+                provider: test_provider(),
+                output_speed: None,
+                running_statements: None,
+            });
         let answer = |run_id, turn| ResumedRunAnswer { run_id, turn };
 
         // The finalize runs while the start's driver is opening the run, as a wake's resume does.
@@ -608,6 +631,7 @@ mod tests {
                 .finalize(
                     fixture.driver.as_ref(),
                     ResumedRuns {
+                        has_process: true,
                         session_id: fixture.session_id,
                         runs: vec![
                             answer(ended, ProviderTurnAnswer::Gone),
@@ -760,6 +784,7 @@ mod tests {
             .finalize(
                 fixture.driver.as_ref(),
                 ResumedRuns {
+                    has_process: true,
                     session_id: fixture.session_id,
                     runs: vec![ResumedRunAnswer { run_id, turn }],
                 },
@@ -826,6 +851,7 @@ mod tests {
             .finalize(
                 fixture.driver.as_ref(),
                 ResumedRuns {
+                    has_process: true,
                     session_id: fixture.session_id,
                     runs: vec![ResumedRunAnswer {
                         run_id,

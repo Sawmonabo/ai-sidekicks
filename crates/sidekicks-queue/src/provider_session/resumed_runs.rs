@@ -18,6 +18,8 @@ use sidekicks_provider::driver::session_control::ResumedRunAnswer;
 pub struct ResumedRuns {
     /// The session.
     pub session_id: SessionId,
+    /// Whether a process resumed. A deferred resume leaves no running conversation to compare.
+    pub has_process: bool,
     /// The provider's answer for each run the resume named, lead and children alike, in the
     /// provider's order.
     pub runs: Vec<ResumedRunAnswer>,

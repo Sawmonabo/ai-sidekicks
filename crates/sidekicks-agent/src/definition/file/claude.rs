@@ -6,9 +6,7 @@
 use std::path::Path;
 
 use serde::Deserialize;
-use sidekicks_contracts::agent::definition::binding::{
-    AgentListedBindings, AgentListedProviderBinding, ProviderToken, SupportedListedBinding,
-};
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::definition::{
     AgentHooks, AgentMemoryScope, ProviderLoadError, ToolName,
 };
@@ -72,27 +70,12 @@ pub fn read_claude_agent_file(
                 .collect::<Result<Vec<_>, _>>()?,
         ),
     };
-    // `inherit` is Claude Code's word for the lead's model, the same as naming none.
-    let model = read.model.filter(|model| model.as_str() != "inherit");
-    let bindings = model.map(|model_id| AgentListedBindings {
-        default: AgentListedProviderBinding::Supported(SupportedListedBinding {
-            provider_name: provider.clone(),
-            unsupported_provider_name: None,
-            model_id,
-            provider_account_id: None,
-            effort: read.effort,
-            output_speed: None,
-            options: None,
-            larger_window: None,
-        }),
-        overrides: Vec::new(),
-    });
     Ok(AgentFileRecord {
         name: read.name,
         description: read.description,
         icon: None,
         accent_hue: None,
-        bindings,
+        bindings: super::native_binding(provider, read.model, read.effort),
         instructions: front_matter.body.to_owned(),
         goal: None,
         tool_allowlist,
@@ -205,8 +188,7 @@ mod tests {
             "maxTurns is Claude Code's own and never the cap"
         );
         assert_eq!(record.instructions, "Review the change.\n");
-        let bindings = record.bindings.expect("the file names a model");
-        assert_eq!(bindings.default.provider_name(), Some(&claude()));
+        assert_eq!(record.bindings.default.provider_name(), Some(&claude()));
     }
 
     #[test]

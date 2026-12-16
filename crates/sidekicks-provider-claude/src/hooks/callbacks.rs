@@ -16,7 +16,7 @@ use sidekicks_contracts::run::queue::MessageContent;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
-use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_background_work};
+use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
@@ -43,6 +43,8 @@ use crate::session::transport::inbound::{
     ClaudeHookCallback, ClaudeInboundRequestBody, ClaudeInboundRequestEvent,
 };
 use crate::session::transport::user_message::ClaudeWriteAttempt;
+use crate::tools::ClaudeAgentTools;
+use sidekicks_provider::driver::native_helpers::HelperMessages;
 
 pub(crate) mod helper_calls;
 
@@ -66,6 +68,15 @@ pub(crate) enum ClaudeRequestRoute {
         request_id: String,
         /// The answer.
         answer: ClaudeHookAnswer,
+    },
+    /// Answer a helper with the waiting words, keeping their ids until the write succeeds.
+    HelperMessages {
+        /// The waiting hook's request.
+        request_id: String,
+        /// The words to deliver at the tool boundary or the helper's stop.
+        answer: ClaudeHookAnswer,
+        /// The queued messages to mark as taken once the write succeeds.
+        messages: HelperMessages,
     },
     /// Leave it unanswered until the caller continues.
     Held {
@@ -308,8 +319,10 @@ pub(crate) fn route_claude_request(
     event: ClaudeInboundRequestEvent,
     session_id: &SessionId,
     level: Option<PermissionLevel>,
+    agent_tools: Option<ClaudeAgentTools<'_>>,
     pauses: &mut ClaudeRunPauses,
     helper_steers: &mut ClaudeHelperSteers,
+    is_at_cap: impl FnOnce(Option<&str>) -> bool,
 ) -> (ClaudeRequestRoute, Option<ClaudeHelperEffort>) {
     let request = match event {
         ClaudeInboundRequestEvent::Cancel { request_id } => {
@@ -328,7 +341,33 @@ pub(crate) fn route_claude_request(
         return (route, None);
     };
     let input = read_hook_input(callback);
+    if matches!(hook, RegisteredHook::PauseBeforeTool)
+        && let Some(tools) = agent_tools
+        && !input
+            .as_ref()
+            .and_then(|input| input.tool_name.as_deref())
+            .is_some_and(|name| tools.allows(name))
+    {
+        let route = ClaudeRequestRoute::Answer {
+            request_id: request.request_id,
+            answer: ClaudeHookAnswer::Deny {
+                reason: "This tool is not in this agent's tool list.".to_owned(),
+            },
+        };
+        return (route, None);
+    }
     let agent_id = hook_agent_id(input.as_ref());
+    if matches!(hook, RegisteredHook::PauseBeforeTool) && is_at_cap(agent_id.as_deref()) {
+        return (
+            ClaudeRequestRoute::Answer {
+                request_id: request.request_id,
+                answer: ClaudeHookAnswer::Deny {
+                    reason: sidekicks_provider::port::run_host::TURN_CAP_REASON.to_owned(),
+                },
+            },
+            None,
+        );
+    }
     let helper_effort = if matches!(hook, RegisteredHook::PauseBeforeTool) {
         read_helper_effort(input.as_ref(), agent_id.as_deref())
     } else {
@@ -363,14 +402,15 @@ pub(crate) fn route_claude_request(
                 agent_id,
             }
         }
-        RegisteredHook::PauseBeforeTool => match message_to {
+        RegisteredHook::PauseBeforeTool => {
             // Checked before the pause for the same reason as a helper start.
-            Some(to) => ClaudeRequestRoute::CheckMessageTarget {
-                request_id: request.request_id,
-                agent_id,
-                to,
-            },
-            None => {
+            if let Some(to) = message_to {
+                ClaudeRequestRoute::CheckMessageTarget {
+                    request_id: request.request_id,
+                    agent_id,
+                    to,
+                }
+            } else {
                 let capture = read_hooked_capture(
                     session_id,
                     call_id.as_deref(),
@@ -379,7 +419,7 @@ pub(crate) fn route_claude_request(
                 );
                 route_before_tool(pauses, session_id, request.request_id, agent_id, capture)
             }
-        },
+        }
         RegisteredHook::PauseAfterBatch => pause_route(
             pauses.answer_after_batch(session_id, agent_id.as_deref()),
             request.request_id,
@@ -393,14 +433,32 @@ pub(crate) fn route_claude_request(
             request_id: request.request_id,
             agent_id,
         },
-        RegisteredHook::HelperSteerAfterTool => ClaudeRequestRoute::Answer {
-            answer: helper_steers.answer_after_tool(*session_id, agent_id.as_deref()),
-            request_id: request.request_id,
-        },
-        RegisteredHook::HelperSteerAtStop => ClaudeRequestRoute::Answer {
-            answer: helper_steers.answer_at_stop(*session_id, agent_id.as_deref()),
-            request_id: request.request_id,
-        },
+        RegisteredHook::HelperSteerAfterTool | RegisteredHook::HelperSteerAtStop => {
+            let waiting = agent_id
+                .as_deref()
+                .filter(|agent| !pauses.is_helper_held(session_id, agent))
+                .and_then(|agent| helper_steers.take(*session_id, agent))
+                .and_then(|messages| Some((messages.words()?, messages)));
+            let request_id = request.request_id;
+            match waiting {
+                Some((words, messages)) => ClaudeRequestRoute::HelperMessages {
+                    request_id,
+                    answer: if matches!(hook, RegisteredHook::HelperSteerAtStop) {
+                        ClaudeHookAnswer::Block { reason: words }
+                    } else {
+                        ClaudeHookAnswer::AddContext {
+                            hook_event_name: "PostToolUse",
+                            context: words,
+                        }
+                    },
+                    messages,
+                },
+                None => ClaudeRequestRoute::Answer {
+                    request_id,
+                    answer: ClaudeHookAnswer::Pass,
+                },
+            }
+        }
         RegisteredHook::PeerSend => match message_to {
             Some(to) => ClaudeRequestRoute::CheckPeerSend {
                 request_id: request.request_id,
@@ -466,7 +524,7 @@ pub(crate) async fn answer_background_work_check(
     let refusal = shell_lines
         .read(command.len(), move |reader| {
             let reading = reader.read(&command);
-            refuse_background_work(&background_work, reader, &reading)
+            refuse_shell_command(&background_work, &[], reader, &reading)
         })
         .await
         .expect("a shell-line read never panics, and a panic ends the daemon");
@@ -518,7 +576,7 @@ fn capture_after_tool_route(
     }
 }
 
-/// Answers one request Claude Code holds through `channel`. An answer that cannot be written
+/// Returns whether the answer reached Claude Code. An answer that cannot be written
 /// leaves Claude Code waiting on it for good, so it is recorded as `ControlAnswerFailed` and the
 /// process is stopped, for the restart path to bring the session back.
 pub(crate) async fn answer_claude_request(
@@ -527,14 +585,14 @@ pub(crate) async fn answer_claude_request(
     provider_account_id: &ProviderAccountId,
     request_id: String,
     answer: &impl Serialize,
-) {
+) -> bool {
     let answer = serde_json::value::to_raw_value(answer)
         .expect("an answer the daemon composes always serializes");
     let failure = match channel
         .answer_inbound_request(request_id.clone(), answer)
         .await
     {
-        ClaudeWriteAttempt::Written => return,
+        ClaudeWriteAttempt::Written => return true,
         ClaudeWriteAttempt::Failed { cause, .. } => cause,
     };
     emit_driver_diagnostic(&DriverDiagnosticRecord {
@@ -552,6 +610,7 @@ pub(crate) async fn answer_claude_request(
         ]),
     });
     channel.terminate().await;
+    false
 }
 
 /// Answers the callbacks a helper's continue `released`, in order: one carrying an edit once its

@@ -26,11 +26,13 @@ use self::first_to_arrive::{DecidedWin, FirstToArriveWin};
 use self::graph::SlotTarget;
 use self::lineage::StepLineage;
 use self::round::{NodeRounds, Round, RoundSlot, SlotOpenings};
-use crate::expressions::lineage::{StepKey, StepOutputs};
+use crate::expressions::lineage::StepOutputs;
+use crate::kinds::flow::loop_items::LoopPass;
 
 mod first_to_arrive;
 mod graph;
 mod lineage;
+mod loops;
 mod reuse;
 mod round;
 
@@ -41,7 +43,6 @@ pub(crate) use self::reuse::{KeptStep, ReusedSeedStep};
 /// wins it decided and the steps on a losing branch of a win of the turn that it canceled, each in
 /// the order it handed out their execution indices.
 #[derive(Default)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct WalkTurn {
     /// The steps readied to run.
     pub(crate) ready: Vec<WalkReady>,
@@ -55,7 +56,6 @@ pub(crate) struct WalkTurn {
 }
 
 /// A step the walk readied.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct WalkReady {
     /// The step at its own execution index: attempt 1, or a retry's next attempt.
     pub(crate) step: WorkflowStepKey,
@@ -66,7 +66,6 @@ pub(crate) struct WalkReady {
 }
 
 /// A step the walk skipped, settled as it is skipped.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct WalkSkip {
     /// The step: attempt 1 at its own execution index.
     pub(crate) step: WorkflowStepKey,
@@ -88,7 +87,6 @@ pub(crate) enum WalkSkipReason {
     /// Its node is disabled, so its input passes on.
     Disabled,
     /// An earlier step's data stands in for it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     Reused(ReusedStepRecord),
 }
 
@@ -109,7 +107,6 @@ pub(crate) struct ReusedStepRecord {
 }
 
 /// A step the walk readied and that has not settled.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 struct LiveStep {
     /// The step.
     step: WorkflowStepKey,
@@ -129,7 +126,6 @@ struct LiveStep {
 /// partial run the places it covers and the earlier steps it replays, and for a walk rebuilt on
 /// another version the steps it keeps and the attempts its steps run again carry. A node run's
 /// walk also seals its target, whose outputs feed nothing.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct RunWalk {
     /// The run's graph.
     graph: Arc<RunGraph>,
@@ -156,6 +152,8 @@ pub(crate) struct RunWalk {
     /// Each disabled skip that passed items on, by execution index: the feed of its first slot,
     /// which its first output carries on, since a skip records no outputs of its own.
     passed_on: BTreeMap<u64, Option<WorkflowStepSource>>,
+    /// Batches still to send and the enclosing passes a return belongs to.
+    loops: BTreeMap<usize, (Arc<LoopPass>, StepLineage)>,
     /// Every first-to-arrive win decided, by index, which the steps and rounds it overtook name.
     wins: Vec<DecidedWin>,
     /// The losing places of a win of the node at a place on a slot, by `(place, slot)`, worked out
@@ -168,7 +166,6 @@ pub(crate) struct RunWalk {
 
 impl RunWalk {
     /// The walk of `run_id` over `graph`, before any step.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn new(graph: Arc<RunGraph>, run_id: WorkflowRunId) -> Self {
         let rounds = (0..graph.node_count())
             .map(|place| NodeRounds {
@@ -193,6 +190,7 @@ impl RunWalk {
             live: BTreeMap::new(),
             rounds,
             passed_on: BTreeMap::new(),
+            loops: BTreeMap::new(),
             wins: Vec::new(),
             losing_places: BTreeMap::new(),
             reached_places: BTreeMap::new(),
@@ -200,7 +198,6 @@ impl RunWalk {
     }
 
     /// Readies the trigger at execution index 0 and run index 0, with no sources.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn start(&mut self) -> WalkTurn {
         let trigger = self.graph.trigger();
         self.rounds[trigger].next_run_index = 1;
@@ -221,7 +218,6 @@ impl RunWalk {
     /// answers the steps that readies or skips. An output past the end of `output_lengths` reads
     /// as empty, as a completed step's unused error output does; an empty output still settles
     /// the slots it feeds.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn settle(&mut self, step: &WorkflowStepKey, output_lengths: &[usize]) -> WalkTurn {
         let mut turn = WalkTurn::default();
         self.settle_into(step, output_lengths, &mut turn);
@@ -229,7 +225,6 @@ impl RunWalk {
     }
 
     /// Settles `step` as [`RunWalk::settle`] does, adding what that readies or skips to `turn`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn settle_into(
         &mut self,
         step: &WorkflowStepKey,
@@ -241,6 +236,7 @@ impl RunWalk {
             .live
             .remove(&execution_index.get())
             .expect("a settle names a step the walk readied and has not settled");
+        self.advance_loop(&settled, output_lengths);
         let fed = self.feed(
             settled.place,
             execution_index,
@@ -254,7 +250,6 @@ impl RunWalk {
     /// Readies the next attempt of the live `step` under the next execution index, with the same
     /// run index and sources, in its place among the live steps. A failed step's retry and a
     /// Resume both take it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn retry(&mut self, step: &WorkflowStepKey) -> WalkReady {
         let live_step = self
             .live
@@ -282,15 +277,15 @@ impl RunWalk {
     }
 
     /// Removes the live `step`, canceled or ended with no outputs, so it feeds nothing.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn drop_step(&mut self, step: &WorkflowStepKey) {
-        self.live
+        let dropped = self
+            .live
             .remove(&step.execution_index.get())
             .expect("a dropped step is one the walk readied and has not settled");
+        self.loops.remove(&dropped.place);
     }
 
     /// Each step the walk readied and has not settled, in execution order, as it was readied.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn unsettled(&self) -> impl Iterator<Item = WalkReady> + '_ {
         self.live.values().map(|live_step| WalkReady {
             step: live_step.step.clone(),
@@ -300,7 +295,6 @@ impl RunWalk {
     }
 
     /// Whether `step` is one the walk readied and has not settled.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn is_unsettled(&self, step: &WorkflowStepKey) -> bool {
         self.live
             .get(&step.execution_index.get())
@@ -315,7 +309,6 @@ impl RunWalk {
     /// skipped, feeding nothing. The flush ends at the first step it readies, since that step's
     /// outputs may still feed what waits after it; a flush that readies nothing also drops the won
     /// rounds still open. Answers nothing while a step is live.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn flush(&mut self) -> WalkTurn {
         let mut turn = WalkTurn::default();
         if !self.live.is_empty() {
@@ -335,13 +328,13 @@ impl RunWalk {
                 self.take_round(place, run_index);
             }
         }
+        self.continue_empty_loop(&mut turn);
         turn
     }
 
     /// The round the flush decides next: of the first node by `(order, id)` that has a round no
     /// win took while none of its ancestors does, that node's lowest such run index. A graph's
     /// forward edges hold no loop, so while any node waits, one of them has no waiting ancestor.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn next_flushed_round(&self) -> Option<(usize, u64)> {
         (0..self.graph.node_count())
             .filter_map(|place| Some((place, self.first_waiting_round(place)?)))
@@ -353,7 +346,6 @@ impl RunWalk {
     }
 
     /// The lowest run index of the node at `place`'s open rounds that no win took.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn first_waiting_round(&self, place: usize) -> Option<u64> {
         self.rounds[place]
             .open
@@ -365,9 +357,8 @@ impl RunWalk {
     /// Decides a `round` the flush took, every slot filled: run as a full round when it holds
     /// items, else skipped with all outputs empty, `disabled` on a disabled node and `noItems`
     /// on any other.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn decide_flushed(&mut self, place: usize, run_index: u64, round: &Round, turn: &mut WalkTurn) {
-        if round.first_slot_with_items().is_some() {
+        if round.first_slot_with_items().is_some() || self.loops.contains_key(&place) {
             self.run_round(place, run_index, round, turn);
             return;
         }
@@ -391,7 +382,6 @@ impl RunWalk {
     /// `lineage`: its outputs in order, each output's slots in the graph's order; a loop node's
     /// loop output feeds its pass under `run_index`. Answers the rounds the feeds entered, in
     /// visiting order.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn feed(
         &mut self,
         place: usize,
@@ -414,6 +404,12 @@ impl RunWalk {
                 _ => lineage,
             };
             let count = output_lengths.get(output_index).copied().unwrap_or(0);
+            if node.keeps_batches
+                && count == 0
+                && (node.loop_output == Some(output_index) || self.loops.contains_key(&place))
+            {
+                continue;
+            }
             let source = WorkflowStepSource {
                 node_id: node.id.clone(),
                 output_index: SafeInt::from_usize(output_index),
@@ -440,7 +436,6 @@ impl RunWalk {
     /// it whose slot is unfilled or settled empty; an empty feed the lowest admitting one whose
     /// slot is unfilled; with no such round the feed opens one. A won round admits only the feeds
     /// its win overtook, so the winner never runs again on its own pass.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn fill(
         &mut self,
         source_place: usize,
@@ -516,7 +511,6 @@ impl RunWalk {
 
     /// Opens a round of the node at `place` under its next run index, its unwired slots settled
     /// empty, and answers that run index.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn open_round(&mut self, place: usize) -> u64 {
         let node = self.graph.node(place);
         let rounds = &mut self.rounds[place];
@@ -547,7 +541,6 @@ impl RunWalk {
 
     /// Decides the `fed` rounds in visiting order: by the node's `(order, id)`, then lowest run
     /// index first.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn visit(&mut self, fed: BTreeSet<(usize, u64)>, turn: &mut WalkTurn) {
         for (place, run_index) in fed {
             self.decide_round(place, run_index, turn);
@@ -562,7 +555,6 @@ impl RunWalk {
     /// steps and canceled undispatched, and one the win overtook decided later, in this turn or
     /// another, is canceled. Any other node's round is run once every slot is filled and one holds
     /// items. A round decided already, or whose filled slots are all empty, is left as it is.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn decide_round(&mut self, place: usize, run_index: u64, turn: &mut WalkTurn) {
         let graph = Arc::clone(&self.graph);
         let node = graph.node(place);
@@ -596,7 +588,6 @@ impl RunWalk {
     /// Runs a decided `round` of the node at `place`: one on a losing branch of a win it was
     /// overtaken by is canceled; a disabled node is skipped, passing its first slot on as its
     /// first output and feeding onward depth first when that carries items; any other is readied.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn run_round(&mut self, place: usize, run_index: u64, round: &Round, turn: &mut WalkTurn) {
         if self.is_overtaken_loser(place, &round.lineage.overtaken_by) {
             self.cancel_round(place, run_index, round, turn);
@@ -644,7 +635,6 @@ impl RunWalk {
 
     /// Cancels a decided `round` of the node at `place` undispatched: its step takes its execution
     /// index and settles canceled, feeding nothing.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn cancel_round(&mut self, place: usize, run_index: u64, round: &Round, turn: &mut WalkTurn) {
         let step = self.take_step(place);
         turn.canceled.push(WalkReady {
@@ -656,7 +646,6 @@ impl RunWalk {
 
     /// Removes the open round of the node at `place` under `run_index` and every slot opening that
     /// names it, and answers it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn take_round(&mut self, place: usize, run_index: u64) -> Round {
         let rounds = &mut self.rounds[place];
         for openings in &mut rounds.openings {
@@ -676,7 +665,6 @@ impl RunWalk {
     /// leads to, so it closes the rounds of earlier passes nothing can fill, and no win at a node
     /// its body holds reaches it: such a win's pass is over, and the new pass's feeds open new
     /// rounds.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn ready(
         &mut self,
         place: usize,
@@ -729,7 +717,6 @@ impl RunWalk {
     }
 
     /// The key of the node at `place`'s next step: attempt 1 at the next execution index.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn take_step(&mut self, place: usize) -> WorkflowStepKey {
         WorkflowStepKey {
             workflow_run_id: self.run_id,
@@ -740,7 +727,6 @@ impl RunWalk {
     }
 
     /// The next execution index, which no other step of the run takes.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn take_execution_index(&mut self) -> SafeInt<0> {
         let execution_index = SafeInt::new(self.next_execution_index)
             .expect("a run's execution count is far below the largest safe integer");
@@ -755,7 +741,6 @@ impl RunWalk {
     /// and a tool input's or an unfed slot's list is empty. A disabled skip's first output reads
     /// as the feed of its first slot, through any chain of them, and its other outputs as empty;
     /// every other source is a step `outputs` recorded.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn ready_inputs(
         &self,
         step: &WorkflowStepKey,
@@ -765,25 +750,8 @@ impl RunWalk {
         let node = self.graph.node(self.graph.place(&step.node_id));
         let mut inputs = vec![Vec::new(); node.input_count];
         for (slot, source) in node.slots.iter().zip(sources) {
-            let mut source = source.as_ref();
-            while let Some((skip, passed)) = source
-                .and_then(|skip| Some((skip, self.passed_on.get(&skip.execution_index.get())?)))
-            {
-                source = passed.as_ref().filter(|_| skip.output_index.get() == 0);
-            }
-            let Some(source) = source else {
-                continue;
-            };
-            let source_step = outputs
-                .step(&StepKey {
-                    node_id: source.node_id.clone(),
-                    execution_index: source.execution_index.get(),
-                })
-                .expect("a ready step's sources settled, and the run recorded their outputs");
-            let output_index = usize::try_from(source.output_index.get())
-                .expect("an output index fits in a pointer-sized integer");
-            if let Some(items) = source_step.outputs.get(output_index) {
-                inputs[slot.spec_position].clone_from(items);
+            if let Some(source) = self.stored_source(source.as_ref()) {
+                inputs[slot.spec_position] = outputs.source_items(source).to_vec();
             }
         }
         inputs

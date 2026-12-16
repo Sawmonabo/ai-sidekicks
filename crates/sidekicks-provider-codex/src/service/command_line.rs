@@ -84,6 +84,9 @@ pub(crate) enum LastingServiceVerdict {
 /// Why the daemon's hook commands could not be written.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum HookCommandError {
+    /// The program is no longer the daemon answering this session.
+    #[error("the daemon's own program was replaced before its hook could run")]
+    ProgramReplaced,
     /// The daemon's program path is not UTF-8 text, which a command line carries.
     #[error("the daemon's program path is not UTF-8 text: {}", .0.display())]
     ProgramPathNotText(PathBuf),
@@ -296,16 +299,58 @@ fn compose_daemon_hook_command(
     event_name: &str,
     shell_kind: CodexShellKind,
 ) -> Result<String, ShellWordRefused> {
-    let words = [
-        program,
-        "hook",
-        "provider",
-        "--provider",
-        DESCRIPTOR.id,
-        "--event",
-        event_name,
-    ]
-    .into_iter();
+    quote_hook_words(
+        [
+            program,
+            "hook",
+            "provider",
+            "--provider",
+            DESCRIPTOR.id,
+            "--event",
+            event_name,
+        ],
+        shell_kind,
+    )
+}
+
+/// A helper command gate receives only the private path. The event arrives on standard input.
+pub(crate) fn compose_agent_hook_command(
+    file: &Path,
+    event_name: &str,
+    shell_kind: CodexShellKind,
+) -> Result<String, HookCommandError> {
+    let RunningProgramPath::OnDisk(program) =
+        read_running_program_path().map_err(HookCommandError::ProgramUnread)?
+    else {
+        return Err(HookCommandError::ProgramReplaced);
+    };
+    let program = program
+        .to_str()
+        .ok_or_else(|| HookCommandError::ProgramPathNotText(program.clone()))?;
+    let file = file
+        .to_str()
+        .ok_or_else(|| HookCommandError::ProgramPathNotText(file.to_owned()))?;
+    Ok(quote_hook_words(
+        [
+            program,
+            "hook",
+            "provider",
+            "--provider",
+            DESCRIPTOR.id,
+            "--event",
+            event_name,
+            "--hooks",
+            file,
+        ],
+        shell_kind,
+    )?)
+}
+
+fn quote_hook_words<const N: usize>(
+    words: [&str; N],
+    shell_kind: CodexShellKind,
+) -> Result<String, ShellWordRefused> {
+    let words = words.into_iter();
     let quoted = match shell_kind {
         CodexShellKind::Zsh | CodexShellKind::Bash | CodexShellKind::Sh => words
             .map(|word| PathRules::Posix.quote_shell_word(word))

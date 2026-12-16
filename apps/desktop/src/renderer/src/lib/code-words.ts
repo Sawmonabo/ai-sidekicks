@@ -9,19 +9,37 @@
 // never as the name of what failed.
 
 import {
+  AGENT_DEFINITION_RESOLUTION_REFUSED_CODE,
+  type AgentDefinitionResolutionRefusedDetails,
+} from "@ai-sidekicks/contracts/agent/definition";
+import {
   CONNECTION_UNAVAILABLE_CODE,
   type ConnectionUnavailableReason,
 } from "@ai-sidekicks/contracts/jsonrpc/message";
 import { PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE } from "@ai-sidekicks/contracts/provider/account/methods";
 import { PROJECT_CLONE_REFUSED_CODE } from "@ai-sidekicks/contracts/repo/clone";
 import {
+  WORKFLOW_RUN_NOT_CANCELABLE_CODE,
+  WORKFLOW_RUN_RESUME_NOT_PARKED_CODE,
+  WORKFLOW_RUN_RESUME_AWAITS_ANSWER_CODE,
+  WORKFLOW_RUN_STILL_RUNNING_CODE,
+} from "@ai-sidekicks/contracts/workflow/run/control";
+import { WORKFLOW_RUN_NOT_DELETABLE_CODE } from "@ai-sidekicks/contracts/workflow/run/records";
+import {
+  WORKFLOW_STEP_NOT_WAITING_CODE,
+  WORKFLOW_HUMAN_FORM_REVISION_STALE_CODE,
+} from "@ai-sidekicks/contracts/workflow/run/step/methods";
+import {
+  WORKFLOW_DEFINITION_NOT_FOUND_CODE,
+  WORKFLOW_VERSION_NOT_FOUND_CODE,
+  WORKFLOW_RUN_NOT_FOUND_CODE,
+  WORKFLOW_STEP_NOT_FOUND_CODE,
   WORKFLOW_SANDBOX_UNAVAILABLE_CODE,
   WORKFLOW_STEP_THREAD_FAILED_CODE,
   WORKFLOW_STEP_TIMED_OUT_CODE,
 } from "@ai-sidekicks/contracts/workflow/run/failures";
 
 import { readFrozenRecord } from "./frozen-record.js";
-import type { ExtendedRefusal } from "./refusal/extensions.js";
 
 /** Each code root whose screen word differs from its wire spelling, cased as a line starts it. */
 const ROOT_WORDS: Readonly<Record<string, string>> = {
@@ -33,6 +51,17 @@ const ROOT_WORDS: Readonly<Record<string, string>> = {
 
 /** The codes that read as their own label rather than as their words. */
 const CODE_LABELS: Readonly<Record<string, string>> = {
+  [WORKFLOW_DEFINITION_NOT_FOUND_CODE]: "Workflow not found",
+  [WORKFLOW_VERSION_NOT_FOUND_CODE]: "Version not found",
+  [WORKFLOW_RUN_NOT_FOUND_CODE]: "Run not found",
+  [WORKFLOW_STEP_NOT_FOUND_CODE]: "Step not found",
+  [WORKFLOW_STEP_NOT_WAITING_CODE]: "This step is no longer waiting",
+  [WORKFLOW_HUMAN_FORM_REVISION_STALE_CODE]: "The form changed",
+  [WORKFLOW_RUN_NOT_CANCELABLE_CODE]: "This run has already finished",
+  [WORKFLOW_RUN_NOT_DELETABLE_CODE]: "Cancel this run first",
+  [WORKFLOW_RUN_RESUME_NOT_PARKED_CODE]: "This run is not parked",
+  [WORKFLOW_RUN_RESUME_AWAITS_ANSWER_CODE]: "This run is waiting for an answer",
+  [WORKFLOW_RUN_STILL_RUNNING_CODE]: "This run is still going",
   [WORKFLOW_STEP_TIMED_OUT_CODE]: "Step timed out",
   [WORKFLOW_SANDBOX_UNAVAILABLE_CODE]: "Sandbox unavailable",
   [WORKFLOW_STEP_THREAD_FAILED_CODE]: "Step thread failed",
@@ -47,10 +76,21 @@ const CODE_LABELS: Readonly<Record<string, string>> = {
   "repoMount.git.alreadyInitialized": "Git already initialized",
 };
 
+const RESOLUTION_CAUSES: Readonly<
+  Record<AgentDefinitionResolutionRefusedDetails["reason"], string>
+> = {
+  accountUnavailable: "Account unavailable",
+  modelUnavailable: "Model unavailable",
+  allowlistUnrealizable: "Tools unavailable",
+  providerUnsupported: "Provider unavailable",
+};
+
 /**
  * A cause with a plain label, for a short action failure that omits unfamiliar causes.
  */
 export function knownRefusalCause(code: string, reason?: string): string | undefined {
+  if (code === AGENT_DEFINITION_RESOLUTION_REFUSED_CODE && reason !== undefined)
+    return readFrozenRecord(RESOLUTION_CAUSES, reason);
   return code === CONNECTION_UNAVAILABLE_CODE
     ? refusalCause(code, reason, "")
     : readFrozenRecord(CODE_LABELS, code);
@@ -102,16 +142,28 @@ export function refusalCause(
   return refusalWords(code, reason) ?? message;
 }
 
-/** A refused act names only the provider's own words or a known plain cause after the act. */
-export function refusedActWords(act: string, refusal: ExtendedRefusal): string {
+/** One cause suitable for a short refusal, without a service message or raw identifier. */
+export function refusedActCause(refusal: {
+  readonly code: string;
+  readonly reason?: string | undefined;
+  readonly providerFailureDetail?: string | undefined;
+}): string | undefined {
   const { code, reason, providerFailureDetail } = refusal;
   const words = providerFailureDetail === undefined ? "" : providerSentences(providerFailureDetail);
-  const label = knownRefusalCause(code, reason);
-  const cause = words.length > 0 ? words : label;
+  return words.length > 0 ? words : knownRefusalCause(code, reason);
+}
+
+/** A refused act names only the provider's own words or a known plain cause after the act. */
+export function refusedActWords(
+  act: string,
+  refusal: Parameters<typeof refusedActCause>[0],
+): string {
+  const cause = refusedActCause(refusal);
   return cause === undefined ? `Couldn't ${act}` : `Couldn't ${act} · ${cause}`;
 }
 
-function providerSentences(words: string): string {
+/** Preserve a provider's wording, separating sentences and line breaks with a middle dot. */
+export function providerSentences(words: string): string {
   const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" });
   return [...sentences.segment(words)]
     .map(({ segment }) => segment.trim().replace(/\.$/, ""))

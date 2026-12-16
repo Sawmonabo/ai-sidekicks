@@ -28,6 +28,7 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::time::timeout;
 
 use super::{DriverCalls, WAIT, fixture, recording_driver};
+use crate::test_items::Form;
 
 // A helper the restart cut, continued while its lead is held with no process, moves to `running`
 // and hands the lead's continue to the queue's task; the provider failing that continue halts the
@@ -86,7 +87,7 @@ async fn a_failed_helper_continue_halts_and_pauses_the_helper_with_its_message_w
             ],
         )
         .expect("the test writes the helper's cut");
-    let item_id = fixture.queue_message(helper).await;
+    let item_id = fixture.queue_form(helper, Form::Helper("Look again")).await;
 
     timeout(
         WAIT,

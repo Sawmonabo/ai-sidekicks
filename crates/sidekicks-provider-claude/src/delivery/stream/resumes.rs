@@ -43,6 +43,7 @@ pub(crate) struct ClaudeHelperResumes {
 /// A helper's newest own run.
 #[derive(Debug)]
 struct ClaudeHelperRecord {
+    role: Option<String>,
     /// The call its start named.
     start_call_id: Option<String>,
     /// The run.
@@ -58,6 +59,8 @@ struct ClaudeHelperRecord {
 /// helper's previous own run where it ended interrupted.
 #[derive(Debug)]
 pub(super) struct ClaudeHelperResume {
+    /// Role from the first start when a resume names only the helper.
+    pub(super) role: Option<String>,
     /// The run that sent the resuming message, else the previous own run's parent for a resume
     /// naming that run's start; `None` when the call is not read, or its run can carry no start.
     pub(super) carrier: Option<ClaudeBoundRun>,
@@ -127,10 +130,12 @@ impl ClaudeHelperResumes {
         start_call_id: Option<&str>,
         run_id: RunId,
         parent: ClaudeBoundRun,
+        role: Option<String>,
     ) {
         self.helpers.insert(
             agent_id.to_owned(),
             ClaudeHelperRecord {
+                role,
                 start_call_id: start_call_id.map(str::to_owned),
                 run_id,
                 parent,
@@ -217,6 +222,7 @@ impl ClaudeHelperRecord {
         is_awaiting_call: bool,
     ) -> ClaudeHelperResume {
         ClaudeHelperResume {
+            role: self.role.clone(),
             carrier: carrier.filter(|carrier| can_carry(routes, continuable_run, carrier.run_id)),
             is_awaiting_call,
             interrupted: self

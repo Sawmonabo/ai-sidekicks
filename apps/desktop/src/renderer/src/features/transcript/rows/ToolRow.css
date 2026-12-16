@@ -9,7 +9,11 @@
 }
 
 .meridian-tool-card__name {
-  flex: none;
+  flex: 0 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   font-family: var(--meridian-font-mono);
   font-size: var(--meridian-text-sm);
 }

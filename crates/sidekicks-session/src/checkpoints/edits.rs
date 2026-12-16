@@ -91,6 +91,8 @@ impl Drop for PendingCopy {
 /// The edit leg's checkpoint service: it keeps a copy of each file an agent's edit tool is about
 /// to write, in each session's storage folder under the daemon's data folder.
 pub struct EditCheckpoints {
+    /// The paths shared with file triggers, including repeat edits in one turn.
+    pub file_writes: sidekicks_workflow::engine::files::WorkflowFileWrites,
     /// The pool the newest checkpoint and the probe are read through.
     reads: Arc<DatabaseReadPool>,
     /// The writer each version is recorded through.
@@ -112,6 +114,7 @@ impl EditCheckpoints {
         folder_work: OwnerFolderWork,
     ) -> Self {
         Self {
+            file_writes: sidekicks_workflow::engine::files::WorkflowFileWrites::default(),
             reads,
             writer,
             data_folder,
@@ -234,8 +237,13 @@ impl EditCheckpoints {
             .map_err(EditCopyError::Unfinished)??;
         *pending = Some(guard);
         Ok(match copied {
-            FileCopyOutcome::Copied { hash, mode } => CheckpointVersionContent::Copy {
+            FileCopyOutcome::Copied {
                 hash,
+                mode,
+                line_count,
+            } => CheckpointVersionContent::Copy {
+                hash,
+                line_count,
                 mode: CopyMode::Permissions(mode),
             },
             FileCopyOutcome::Gone => CheckpointVersionContent::Created,
@@ -262,23 +270,28 @@ impl EditCheckpoints {
                 let Some(newest) = newest_checkpoint(reader, session_id)? else {
                     return Ok::<_, EditCheckpointReadError>(None);
                 };
+                let run_id = newest.checkpoint.run_id;
                 let checkpoint_id = newest.checkpoint.checkpoint_id;
                 let is_held = holds_path(reader, &checkpoint_id, &probed)?;
-                Ok(Some((checkpoint_id, is_held)))
+                Ok(Some((checkpoint_id, is_held, run_id)))
             })
             .await?;
-        match newest {
-            Some((checkpoint_id, false)) => Ok(Some(checkpoint_id)),
-            Some((_, true)) => Ok(None),
-            // An edit runs only inside a turn a prompt started, whose start wrote a checkpoint.
-            None => {
-                tracing::warn!(
-                    %session_id,
-                    "an edit ran in a session with no checkpoint, so it was not recorded"
-                );
-                Ok(None)
-            }
+        let Some((checkpoint_id, is_held, run_id)) = newest else {
+            // An edit runs inside a turn whose prompt wrote a checkpoint.
+            tracing::warn!(
+                %session_id,
+                "an edit ran in a session with no checkpoint, so it was not recorded"
+            );
+            return Ok(None);
+        };
+        if let Err(error) = self
+            .file_writes
+            .agent_edit(run_id, PathBuf::from(path.as_str()))
+            .await
+        {
+            tracing::warn!(%session_id, %error, "could not record the edit for workflow review");
         }
+        Ok((!is_held).then_some(checkpoint_id))
     }
 }
 

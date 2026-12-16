@@ -36,7 +36,7 @@ use std::collections::HashMap;
 use std::io;
 use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, Weak};
 use std::time::Duration;
 
 use notify::{RecommendedWatcher, Watcher};
@@ -238,6 +238,8 @@ struct WatcherShared {
     repository_changes: broadcast::Sender<PathBuf>,
     tree_moves: broadcast::Sender<MovedTree>,
     folder_changes: broadcast::Sender<FolderWatchChange>,
+    tree_paths: broadcast::Sender<Arc<[PathBuf]>>,
+    registry_paths: OnceLock<Arc<[PathBuf]>>,
     tasks: TaskTracker,
 }
 
@@ -319,6 +321,8 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
                 repository_changes: broadcast::channel(REPOSITORY_CHANGE_CAPACITY).0,
                 tree_moves: broadcast::channel(TREE_MOVE_CAPACITY).0,
                 folder_changes: broadcast::channel(FOLDER_CHANGE_CAPACITY).0,
+                tree_paths: broadcast::channel(FOLDER_CHANGE_CAPACITY).0,
+                registry_paths: OnceLock::new(),
                 tasks: TaskTracker::new(),
             }),
             backend: PhantomData,
@@ -469,6 +473,19 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
             TreeLocation::Elsewhere(moved) => Some(moved),
             TreeLocation::InPlace | TreeLocation::Gone => None,
         })
+    }
+
+    /// Paths touched beneath any held tree, before the status view merges bursts. A lag
+    /// means the receiver needs a fresh walk. A slow tick names the whole tree.
+    /// The first subscription declares the registry paths kept even when ignored by git.
+    pub fn changed_paths(
+        &self,
+        registry_paths: Vec<PathBuf>,
+    ) -> broadcast::Receiver<Arc<[PathBuf]>> {
+        self.shared
+            .registry_paths
+            .get_or_init(|| registry_paths.into());
+        self.shared.tree_paths.subscribe()
     }
 
     /// A receiver of each watched folder whose repository may have moved or gone, from now on;
@@ -703,6 +720,12 @@ impl WatcherShared {
             .filter_map(|(key, entry)| entry.mode.map(|mode| (key.clone(), mode)))
             .collect();
         FolderChangeFeed { modes, changes }
+    }
+
+    fn send_changed_paths(&self, paths: &[PathBuf]) {
+        if self.tree_paths.receiver_count() > 0 && self.tree_paths.send(Arc::from(paths)).is_err() {
+            tracing::debug!("the last registry stopped listening for working folder changes");
+        }
     }
 
     // Tells the folder-change receivers of `kind` at the folder `key`; its callers hold the

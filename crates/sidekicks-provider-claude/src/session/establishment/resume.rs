@@ -29,6 +29,7 @@ use sidekicks_provider::driver::session_control::{
 };
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistrationError;
+use tokio::sync::watch;
 
 use super::errors::ClaudeEstablishmentError;
 use super::{
@@ -38,7 +39,7 @@ use crate::output_speed::resolve_claude_output_speed;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoute, ClaudeRunRoutes, ClaudeTurnOpener};
 use crate::run::start::claude_session_unavailable;
 use crate::session::controls::claude_full_model_id;
-use crate::session::conversation_file::read_turn_count;
+use crate::session::conversation_file::read_resume_state;
 use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::errors::{
     ClaudeSessionError, ClaudeSessionSlotState, ClaudeSessionUnavailableReason,
@@ -63,39 +64,38 @@ pub(crate) struct ClaudeContinuedTurn {
 }
 
 /// How a resume's fresh process starts the conversation the resume names.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ClaudeResumedConversation {
     /// The conversation as kept.
     Kept,
     /// A copy just made of another conversation, which Claude Code is told is one, so it neither
     /// continues the last turn of the one it was copied from nor runs a tool call a hook deferred
     /// in it.
-    Copy,
+    Copy(watch::Receiver<bool>),
     /// A new conversation under the id the resume names, which no file holds yet.
-    New,
+    New(watch::Receiver<bool>),
 }
 
 impl ClaudeResumedConversation {
     // The spawn's start of the conversation `resume_handle`.
-    fn start(self, resume_handle: &str) -> ClaudeConversationStart {
+    fn start(&self, resume_handle: &str) -> ClaudeConversationStart {
         match self {
-            Self::Kept | Self::Copy => ClaudeConversationStart::Resume {
+            Self::Kept | Self::Copy(_) => ClaudeConversationStart::Resume {
                 resume_handle: resume_handle.to_owned(),
-                is_copy: self == Self::Copy,
+                is_copy: matches!(self, Self::Copy(_)),
             },
-            Self::New => ClaudeConversationStart::New {
+            Self::New(_) => ClaudeConversationStart::New {
                 provider_session_id: resume_handle.to_owned(),
             },
         }
     }
 
     // How the usage of the conversation `resume_handle` is counted from: fresh for a new one.
-    fn usage_establishment(self, resume_handle: &str) -> ClaudeUsageEstablishment {
+    fn usage_establishment(&self, resume_handle: &str) -> ClaudeUsageEstablishment {
         match self {
-            Self::Kept | Self::Copy => ClaudeUsageEstablishment::Resume {
+            Self::Kept | Self::Copy(_) => ClaudeUsageEstablishment::Resume {
                 prior_emitted_thread_id: resume_handle.to_owned(),
             },
-            Self::New => ClaudeUsageEstablishment::Fresh,
+            Self::New(_) => ClaudeUsageEstablishment::Fresh,
         }
     }
 }
@@ -196,7 +196,7 @@ impl ClaudeSessionEstablishment {
                         }
                     }
                     return Ok(ClaudeResumeAnswer {
-                        result: answer_came_up(&live, binding_id, runs).await?,
+                        result: answer_came_up(&live, binding_id, runs),
                         has_started_process: false,
                         has_process_ended: false,
                         live_turn_to_continue,
@@ -222,6 +222,8 @@ impl ClaudeSessionEstablishment {
             model: params.model.as_str().to_owned(),
             execution_posture: params.execution_posture,
             callback_tools: params.callback_tools,
+            agent_pack: params.agent_pack,
+            agent_settings: params.agent_settings,
             subagent_policy: params.subagent_policy,
             auto_compact_percent: params.auto_compact_percent,
             tool_servers: params.tool_servers,
@@ -236,10 +238,15 @@ impl ClaudeSessionEstablishment {
             began_at,
         };
         let output_speed = params.output_speed.map(FreeFormText::into_string);
-        let (started, session_position) = self
+        let started = self
             .spawn_on_command_channel(session_id, async |command_channel| {
-                let start = ClaudeSessionStart {
+                let mut start = ClaudeSessionStart {
                     resumed_binding_id: Some(binding_id.clone()),
+                    restart_fence: match &conversation {
+                        ClaudeResumedConversation::Kept => None,
+                        ClaudeResumedConversation::Copy(fence)
+                        | ClaudeResumedConversation::New(fence) => Some(fence.clone()),
+                    },
                     ..self
                         .compose_start(
                             claim,
@@ -254,9 +261,9 @@ impl ClaudeSessionEstablishment {
                 };
                 // Where the conversation stood when it was resumed, read before the process adds
                 // to it.
-                let session_position =
-                    match read_turn_count(&start.legs.spawn_environment, &resume_handle).await {
-                        Ok(session_position) => session_position,
+                let saved =
+                    match read_resume_state(&start.legs.spawn_environment, &resume_handle).await {
+                        Ok(saved) => saved,
                         Err(source) => {
                             start.callback_tools.roll_back();
                             return Err(ClaudeEstablishmentError::ConversationUnreadable {
@@ -265,6 +272,13 @@ impl ClaudeSessionEstablishment {
                             });
                         }
                     };
+                start.saved_title = saved.title;
+                if saved.is_copy
+                    && continued_run_id.is_none()
+                    && let ClaudeConversationStart::Resume { is_copy, .. } = &mut start.conversation
+                {
+                    *is_copy = true;
+                }
                 // Held before the process is read, so its first frames, the `system/init` among
                 // them, go to the run whose turn it continues and open no run of their own.
                 if let Some(run_id) = continued_run_id
@@ -299,11 +313,11 @@ impl ClaudeSessionEstablishment {
                 {
                     self.routes.unbind_run(run_id);
                 }
-                Ok((brought_up?, session_position))
+                brought_up
             })
             .await?;
         Ok(ClaudeResumeAnswer {
-            result: resumed(binding_id, session_position, resume_handle, started, runs),
+            result: resumed(binding_id, resume_handle, started, runs),
             has_started_process: true,
             has_process_ended: false,
             live_turn_to_continue: None,
@@ -340,13 +354,15 @@ fn runs_as_asked(live: &LiveClaudeSession, params: &ResumeSessionParams) -> bool
         && legs.tool_servers.as_slice() == params.tool_servers.as_deref().unwrap_or_default()
         && requested.callback_tools.as_deref().unwrap_or_default()
             == params.callback_tools.as_deref().unwrap_or_default()
+        && requested.agent_pack == params.agent_pack
+        && legs.agent_settings == params.agent_settings
         && requested.row_values == params.row_values
         && legs.subagent_policy == params.subagent_policy
         && legs.output_schema == params.output_schema
         && claude_full_model_id(&live.initialize, &settings.running_model)
             == claude_full_model_id(&live.initialize, params.model.as_str())
         && settings.effort == params.effort
-        && legs.auto_compact_percent == params.auto_compact_percent
+        && settings.compaction.setting == params.auto_compact_percent
         && settings.execution_posture == params.execution_posture
         && settings.session_mode == params.mode
         && settings.applied_output_speed.as_deref()
@@ -401,10 +417,8 @@ fn find_held_lead_turn(
     ))
 }
 
-// The sentence asking the lead to continue its helper `subagent_id` itself: the lead's own call to
-// it stays dropped from the continued turn, and a message to its id reaches that same helper with
-// everything it knew, where a new one would start empty.
-fn ask_helper_again(subagent_id: &SubagentId) -> String {
+/// Asks the lead to continue its helper by id, keeping the helper's existing context.
+pub(crate) fn ask_helper_again(subagent_id: &SubagentId) -> String {
     format!(
         "Continue that helper with SendMessage to its id {}, not by starting a new one.",
         subagent_id.as_str()
@@ -481,40 +495,29 @@ fn answer_held_turns(
 
 // The `Resumed` arm for the live process running the conversation asked for, on the binding its
 // resume answered, with `runs`; a create's process has none, so it is answered on `binding_id`.
-async fn answer_came_up(
+fn answer_came_up(
     live: &LiveClaudeSession,
     binding_id: RuntimeBindingId,
     runs: Vec<ResumedRunAnswer>,
-) -> Result<DriverResumeResult, ClaudeEstablishmentError> {
-    let resume_handle = live.provider_session_id.clone();
-    let session_position =
-        read_turn_count(&live.spawn_bound_legs.spawn_environment, &resume_handle)
-            .await
-            .map_err(|source| ClaudeEstablishmentError::ConversationUnreadable {
-                resume_handle: resume_handle.clone(),
-                source,
-            })?;
-    Ok(resumed(
+) -> DriverResumeResult {
+    resumed(
         live.resumed_binding_id.clone().unwrap_or(binding_id),
-        session_position,
-        resume_handle,
+        live.provider_session_id.clone(),
         live.spawned_version.clone(),
         runs,
-    ))
+    )
 }
 
 // The `Resumed` arm for a process running conversation `resume_handle`, on `binding_id`, with
 // what it holds of each run the resume named.
 fn resumed(
     binding_id: RuntimeBindingId,
-    session_position: SafeInt<0>,
     resume_handle: String,
     spawned_version: SpawnedVersionBindingCarriers,
     runs: Vec<ResumedRunAnswer>,
 ) -> DriverResumeResult {
     DriverResumeResult::Resumed {
         binding_id,
-        session_position,
         resume_handle: NonEmptyText::new(resume_handle)
             .expect("a resumed conversation's id is never empty"),
         spawned_version,

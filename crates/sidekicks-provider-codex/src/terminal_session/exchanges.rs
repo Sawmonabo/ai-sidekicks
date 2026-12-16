@@ -4,6 +4,8 @@
 //! hands back the end of a turn it started, and lets the conversation go once the exchange's turn
 //! ended and no command of it still runs.
 
+use std::sync::Arc;
+
 use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
@@ -221,6 +223,8 @@ async fn deliver_on_seat(
                 .request(
                     TURN_START_METHOD,
                     &CodexTurnStartParams {
+                        cyber_access_program: None,
+                        skill_pack: Arc::default(),
                         thread_id: seat.thread_id.clone(),
                         input: vec![compose_message_input(message, CodexArrivalMoment::Idle)],
                         approvals_reviewer: None,

@@ -5,10 +5,11 @@
 use std::collections::HashMap;
 use std::sync::LazyLock;
 
-use rusqlite::{Connection, named_params};
+use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::orchestration::{CHILD_RUN_RESULT_MAX_LEN, ChildRunFailureReason};
 use sidekicks_contracts::provider::tool_call::ToolCallAction;
+use sidekicks_contracts::run::control::StopTrigger;
 use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageContent, MessageText, read_message_words};
@@ -84,7 +85,8 @@ static SELECT_ENDS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT ended.run_id, MAX(ended.sequence), ended.occurred_at, ended.type,
        json_extract(ended.payload, '$.failureCause'),
-       json_extract(ended.payload, '$.providerFailureDetail')
+       json_extract(ended.payload, '$.providerFailureDetail'),
+       CASE WHEN ended.type = '{stopped}' THEN json_extract(ended.payload, '$.trigger') END
   FROM session_events AS ended
   WHERE ended.session_id = @session_id
     AND ended.type IN ({terminal})
@@ -92,6 +94,7 @@ static SELECT_ENDS_SQL: LazyLock<String> = LazyLock::new(|| {
     AND {readable}
   GROUP BY ended.run_id",
         terminal = *RUN_TERMINAL_EVENT_TYPES_SQL,
+        stopped = SessionEventType::AgentRunStopped.as_str(),
         readable = readable_event_sql("ended"),
     )
 });
@@ -145,6 +148,8 @@ const RESULT_MAX_BYTES: usize = CHILD_RUN_RESULT_MAX_LEN * 4;
 
 /// How a run ended: when, and why where it failed.
 pub(super) struct RunEnd {
+    /// A stop at a limit leaves the helper resumable.
+    pub(super) stop_trigger: Option<StopTrigger>,
     /// When its terminal record was written.
     pub(super) ended_at: WireInstant,
     /// Why it failed, `None` unless the record is a failure.
@@ -236,6 +241,11 @@ impl HeadLog {
                         RunEnd {
                             ended_at: text_column(row, 2, WireInstant::try_from)?,
                             failure_reason,
+                            stop_trigger: optional_text_column(
+                                row,
+                                6,
+                                sidekicks_store::database::stored_column::closed_word,
+                            )?,
                         },
                     ))
                 },
@@ -257,7 +267,7 @@ impl HeadLog {
         let rows = RowReads::new(&reads, reader, session_id);
         let mut results = HashMap::with_capacity(newest_messages.len());
         for (run_id, row_sequence) in newest_messages {
-            let text = message_opening(&rows, row_sequence, read_bound)?;
+            let text = message_text(&rows, row_sequence, read_bound, RESULT_MAX_BYTES)?;
             // A provider's NUL is shown as the replacement character, as a lossy read shows it.
             let opening =
                 cut_to_code_points(&text, CHILD_RUN_RESULT_MAX_LEN).replace('\0', "\u{FFFD}");
@@ -337,12 +347,36 @@ impl HeadLog {
     }
 }
 
-// The opening of the message row at `row_sequence`, its pieces before `read_bound` decoded in order
-// only until the bytes a cut result can hold.
-fn message_opening<DamagedFrom>(
+/// The full last reply of a completed run before the first unreadable event, pieces rejoined.
+pub fn read_run_final_message(
+    reader: &Connection,
+    session_id: &SessionId,
+    run_id: RunId,
+    read_bound: i64,
+) -> rusqlite::Result<Option<String>> {
+    let row_sequence = reader
+        .prepare_cached(&SELECT_NEWEST_MESSAGES_SQL)?
+        .query_row(
+            named_params! {
+                "@session_id": session_id.text().as_str(),
+                "@run_ids": run_ids_json(&[run_id]),
+                "@read_bound": read_bound,
+            },
+            |row| row.get::<_, i64>(1),
+        )
+        .optional()?;
+    let reads = SessionEventReads::new(reader, |_: &SessionId| Some(read_bound));
+    let rows = RowReads::new(&reads, reader, session_id);
+    row_sequence
+        .map(|sequence| message_text(&rows, sequence, read_bound, usize::MAX))
+        .transpose()
+}
+
+fn message_text<DamagedFrom>(
     rows: &RowReads<'_, '_, DamagedFrom>,
     row_sequence: i64,
     read_bound: i64,
+    max_bytes: usize,
 ) -> rusqlite::Result<String>
 where
     DamagedFrom: Fn(&SessionId) -> Option<i64>,
@@ -353,7 +387,7 @@ where
         .unwrap_or_default();
     let mut text = String::new();
     for member in members {
-        let room = RESULT_MAX_BYTES.saturating_sub(text.len());
+        let room = max_bytes.saturating_sub(text.len());
         if room == 0 {
             break;
         }

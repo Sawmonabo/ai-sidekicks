@@ -42,7 +42,6 @@ pub enum WaitAnswerError {
 /// A person's answer as the tick's inbox takes it: the wait it names, the answer, an approval
 /// card's gate answer and the card's own, when it was given and where the tick replies once the
 /// answer is settled.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct PersonWaitIntake {
     /// The wait the answer names.
     pub(crate) wait_id: UuidTextForm,
@@ -59,7 +58,6 @@ pub(crate) struct PersonWaitIntake {
 
 /// An answer that settles its step: the step's resume, an approval's card and gate answers before
 /// it, and the step's `Completed` settlement after.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct AnsweredStep {
     /// The waiting step the answer resumes.
     waiting: WaitingPersonStep,
@@ -73,7 +71,6 @@ pub(crate) struct AnsweredStep {
 
 impl EngineAnswers {
     /// The door over the tick's `inbox`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn new(inbox: mpsc::Sender<EngineTickInput>) -> Self {
         Self { inbox }
     }
@@ -133,7 +130,7 @@ impl EngineAnswers {
 
     // Sends `answer` to the wait `wait_id`, with an approval's gate and card answers, given at
     // `at`, and waits for the tick's reply.
-    async fn send_answer(
+    pub(super) async fn send_answer(
         &self,
         wait_id: UuidTextForm,
         answer: PersonWaitAnswer,
@@ -173,7 +170,6 @@ impl EngineAnswers {
 /// [`settle_person_wait`] refuses, and also when an approval comes without its gate and card
 /// answers or with a gate answer whose outcome differs from its decision, or a form or a reply
 /// comes with them.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) fn answered_step(
     waiting: &WaitingPersonStep,
     intake: &PersonWaitIntake,
@@ -203,7 +199,6 @@ impl AnsweredStep {
     /// on its wait id, then for a form or a reply its question settled `answered`; answers the
     /// step's settlement as its report, which the tick hands to the commit's `report` in the same
     /// turn.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn resume(self, commit: &mut RunTurnCommit) -> StepReport {
         let Self {
             waiting,
@@ -221,8 +216,10 @@ impl AnsweredStep {
                 commit.settle_wait_question(&waiting.wait_id, QuestionWaitOutcome::Answered, &at);
             }
             // An approval's card was settled with its gate answer above.
-            WorkflowWaitCause::Approval | WorkflowWaitCause::Account | WorkflowWaitCause::Chain => {
-            }
+            WorkflowWaitCause::Approval
+            | WorkflowWaitCause::Account
+            | WorkflowWaitCause::Timer
+            | WorkflowWaitCause::Chain => {}
         }
         StepReport {
             step: waiting.step,

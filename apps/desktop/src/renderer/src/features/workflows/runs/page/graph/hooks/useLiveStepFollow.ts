@@ -10,7 +10,7 @@ import {
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { prefersReducedMotion } from "#renderer/lib/reduced-motion.js";
 import { MOTION_DURATIONS_MS } from "#renderer/styles/motion.js";
-import type { CanvasPoint } from "../layout.js";
+import type { WorkflowCanvasPoint } from "@ai-sidekicks/contracts/workflow/definition/document";
 
 /** Whether the view follows the live step, and the ways a person stops and restarts it. */
 export interface LiveStepFollow {
@@ -30,7 +30,7 @@ export interface LiveStepFollow {
    * Brings a point into view when it stands outside the canvas as the view will rest, once any
    * slide this hook started ends, at that view's zoom.
    */
-  readonly revealPoint: (point: CanvasPoint) => void;
+  readonly revealPoint: (point: WorkflowCanvasPoint) => void;
 }
 
 /**
@@ -58,7 +58,7 @@ const FOLLOW_SLIDE_MS = MOTION_DURATIONS_MS["motion-thread"];
  * stops it, and only `resumeFollowing` starts it again.
  */
 export function useLiveStepFollow(
-  liveCenter: CanvasPoint | undefined,
+  liveCenter: WorkflowCanvasPoint | undefined,
   canvasRef: React.RefObject<HTMLElement | null>,
 ): LiveStepFollow {
   const { getNodes, getNodesBounds, getZoom, getViewport, setViewport } = useReactFlow();
@@ -167,7 +167,7 @@ export function useLiveStepFollow(
     }
   }, []);
   const revealPoint = useCallback(
-    (point: CanvasPoint) => {
+    (point: WorkflowCanvasPoint) => {
       const { x, y, zoom } = restingViewportRef.current ?? getViewport();
       const screenX = point.x * zoom + x;
       const screenY = point.y * zoom + y;
@@ -190,7 +190,7 @@ export function useLiveStepFollow(
 
 // The view that puts `point` at the canvas's center at `zoom`, as the library's own centering does.
 function viewportCenteredOn(
-  point: CanvasPoint,
+  point: WorkflowCanvasPoint,
   zoom: number,
   canvasWidth: number,
   canvasHeight: number,

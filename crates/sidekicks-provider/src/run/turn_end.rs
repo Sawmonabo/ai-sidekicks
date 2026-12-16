@@ -15,6 +15,32 @@ pub struct ProviderTurnEnd {
     pub outcome: TurnOutcome,
 }
 
+impl ProviderTurnEnd {
+    /// The provider's terminal report for a helper whose turn the engine numbered.
+    pub fn for_helper(
+        turn_number: Option<SafeInt<1>>,
+        entry: &super::state_entry::RunStateEntry,
+    ) -> Option<Self> {
+        use super::state_entry::RunStateEntry;
+        Some(Self {
+            turn_number: turn_number?,
+            outcome: match entry {
+                RunStateEntry::Completed { .. } => TurnOutcome::Completed,
+                RunStateEntry::Failed { .. } => TurnOutcome::Failed(None),
+                RunStateEntry::Stopped { .. } | RunStateEntry::Interrupted { .. } => {
+                    TurnOutcome::Interrupted(None)
+                }
+                RunStateEntry::Starting
+                | RunStateEntry::Running { .. }
+                | RunStateEntry::WaitingForApproval
+                | RunStateEntry::WaitingForInput
+                | RunStateEntry::Pausing
+                | RunStateEntry::Paused => return None,
+            },
+        })
+    }
+}
+
 /// A turn the engine opened: its number within its run and the id of its `run.turn_started` event,
 /// which a flag about the whole turn points at.
 #[derive(Clone, Debug, PartialEq, Eq)]

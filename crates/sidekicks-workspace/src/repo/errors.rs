@@ -343,6 +343,7 @@ fn root_resolution_message(reason: RepoMountRootResolutionReason) -> &'static st
 // Git's own line where there is one; neither message names a path.
 fn clone_refused_message(details: &ProjectCloneRefusedDetails) -> &str {
     match details {
+        ProjectCloneRefusedDetails::Canceled {} => "the clone was canceled",
         ProjectCloneRefusedDetails::NoDirectoryName { line } => line.as_str(),
         ProjectCloneRefusedDetails::DestinationNotEmpty {} => {
             "the clone's destination is already there and is not empty"

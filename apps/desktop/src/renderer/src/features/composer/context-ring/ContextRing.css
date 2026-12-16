@@ -1,12 +1,13 @@
 /* The context ring: one figure and one meter, gray on gray, never colored by how full it is. */
 
 .meridian-context-ring {
-  display: inline-flex;
-  gap: var(--meridian-space-1);
-  align-items: center;
+  display: inline-grid;
+  place-items: center;
+  font: inherit;
 }
 
 .meridian-context-ring__figure {
+  grid-area: 1 / 1;
   font-size: var(--meridian-text-xs);
   font-variant-numeric: tabular-nums;
   color: var(--meridian-text-muted);
@@ -14,8 +15,9 @@
 
 /* Turned a quarter back, so the arc starts at the top and runs clockwise. */
 .meridian-context-ring__meter {
-  inline-size: var(--meridian-space-4);
-  block-size: var(--meridian-space-4);
+  grid-area: 1 / 1;
+  inline-size: var(--meridian-space-6);
+  block-size: var(--meridian-space-6);
   transform: rotate(-90deg);
 }
 
@@ -23,7 +25,7 @@
 .meridian-context-ring__fill,
 .meridian-context-ring__notch {
   fill: none;
-  stroke-width: 2;
+  stroke-width: 1;
 }
 
 .meridian-context-ring__track {
@@ -39,4 +41,87 @@
 .meridian-context-ring__notch {
   stroke: var(--meridian-text-muted);
   stroke-opacity: 0.6;
+}
+
+button.meridian-context-ring {
+  padding: 0;
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+
+.meridian-composer-compaction {
+  display: grid;
+  gap: var(--meridian-space-1);
+  max-inline-size: var(--available-width);
+  padding: var(--meridian-space-3);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+  background: var(--meridian-surface-raised);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+  font-variant-numeric: tabular-nums;
+}
+
+.meridian-composer-compaction__label {
+  margin: 0;
+  font: inherit;
+}
+
+.meridian-composer-compaction__wait {
+  margin: 0;
+  color: var(--meridian-text-faint);
+}
+
+.meridian-composer-compaction__row {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+}
+
+.meridian-composer-compaction__slider {
+  flex: 1;
+  padding-inline: var(--meridian-space-2);
+  color: var(--meridian-accent);
+}
+
+.meridian-composer-compaction__slider[data-disabled] {
+  color: var(--meridian-text-faint);
+}
+
+.meridian-composer-compaction__control {
+  display: flex;
+  align-items: center;
+  block-size: var(--meridian-space-5);
+  touch-action: none;
+  user-select: none;
+}
+
+.meridian-composer-compaction__track {
+  position: relative;
+  flex: 1;
+  block-size: var(--meridian-space-1);
+  background: var(--meridian-edge);
+  border-radius: var(--meridian-radius-sm);
+}
+
+.meridian-composer-compaction__fill {
+  block-size: 100%;
+  background: currentColor;
+  border-radius: inherit;
+}
+
+.meridian-composer-compaction__thumb {
+  inline-size: var(--meridian-space-3);
+  block-size: var(--meridian-space-3);
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.meridian-composer-compaction__thumb:has(:focus-visible) {
+  outline: auto;
+}
+
+.meridian-composer-compaction__own {
+  color: var(--meridian-accent-text);
 }

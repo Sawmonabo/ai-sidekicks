@@ -11,7 +11,11 @@ import { type CommandDefinition } from "#renderer/registries/commands/definition
 import { WHEN_SESSION_ACTIVE } from "#renderer/registries/commands/when-clause/vocabulary.js";
 import type { DraftStore } from "#renderer/store/drafts.js";
 import { requestComposerFocus } from "#renderer/features/composer/focus-requests.js";
-import { WORKFLOW_COMMAND_ROOT, WORKFLOW_RUN_COMMAND_PREFILL } from "../grammar.js";
+import {
+  WORKFLOW_COMMAND_ROOT,
+  WORKFLOW_COMMAND_TITLE,
+  WORKFLOW_RUN_COMMAND_PREFILL,
+} from "../grammar.js";
 
 /** The owner this command is contributed under. One per feature, one live at a time. */
 const WORKFLOW_START_COMMAND_OWNER = "composer-workflow-start";
@@ -63,7 +67,7 @@ export function useWorkflowStartPrefill(options: {
     () => [
       {
         id: WORKFLOW_COMMAND_ROOT,
-        title: "Run a workflow",
+        title: WORKFLOW_COMMAND_TITLE,
         group: WORKFLOW_START_COMMAND_GROUP,
         when: WHEN_SESSION_ACTIVE,
         keywords: ["workflow", "start", "run"],

@@ -186,6 +186,20 @@ impl ClaudeRunPauses {
         self.helper_pauses.mark_taken_effect(&helper);
     }
 
+    /// Claims the interrupted helper's event. A subtree stop during this hold must not repeat it.
+    pub(crate) fn mark_helper_interrupt(&mut self, session_id: &SessionId, agent_id: &str) -> bool {
+        self.helper_pauses
+            .report_effect(&(*session_id, agent_id.to_owned()))
+            .is_some()
+    }
+
+    /// Whether a subtree stop follows a helper interrupt in the same hold.
+    pub(crate) fn has_reported_interrupt(&self, session_id: &SessionId, agent_id: &str) -> bool {
+        self.helper_pauses
+            .reported(&(*session_id, agent_id.to_owned()))
+            .is_some()
+    }
+
     /// Whether a pause holds the helper `agent_id`, the person's pause or an interrupt's hold.
     pub(crate) fn is_helper_held(&self, session_id: &SessionId, agent_id: &str) -> bool {
         self.helper_pauses

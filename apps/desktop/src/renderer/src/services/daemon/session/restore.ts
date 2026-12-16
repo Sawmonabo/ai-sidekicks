@@ -1,0 +1,349 @@
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type {
+  SessionRestoreOutcome,
+  SessionRestorePreviewRequest,
+  SessionRestoreRequest,
+  SessionRestoreResend,
+} from "@ai-sidekicks/contracts/session/restore";
+import { Emitter } from "#renderer/lib/emitter.js";
+import { refusalCause } from "#renderer/lib/code-words.js";
+import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import { HeldValueKey } from "#renderer/store/session/held-values.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
+import type { DraftHandBack } from "#renderer/store/session/composer-requests.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { heldIdAsWireId } from "../wire/identifiers.js";
+import { callDaemon } from "../reply.js";
+
+import {
+  undoFailureWords,
+  type RestorePoint,
+  type RestoreQuestion,
+  type RestoreReading,
+} from "#renderer/lib/restore.js";
+
+/** Single owner of the consent, exact retry key and draft returned by a restore. */
+export class SessionRestore {
+  readonly #changes = new Emitter<void>("session restore");
+  readonly #sessionStore: SessionStore;
+  readonly #bridge: PlatformBridge;
+  #reading: RestoreReading | undefined;
+  #preview: AbortController | undefined;
+  #retry: SessionRestoreRequest | undefined;
+
+  /** The active action, or nothing after a completed restore or dismissal. */
+  public snapshot = (): RestoreReading | undefined => this.#reading;
+
+  /** Watch changes to the active action. */
+  public subscribe = (listener: () => void): (() => void) => this.#changes.subscribe(listener);
+
+  public constructor(sessionStore: SessionStore, bridge: PlatformBridge) {
+    this.#sessionStore = sessionStore;
+    this.#bridge = bridge;
+  }
+
+  /** Preview exactly the target and scope that will be sent back on confirmation. */
+  public async begin(point: RestorePoint, edit = false): Promise<void> {
+    if (this.#reading?.phase === "restoring") {
+      return;
+    }
+    const composer = this.#sessionStore.composerRequests;
+    const previous = composer.editSnapshot();
+    if (previous?.resend !== undefined) {
+      // A replacement preview may fail or be canceled. Never strand an editor without its owner.
+      composer.publishEdit(undefined, !previous.hasChanges());
+    }
+    this.#preview?.abort();
+    const controller = new AbortController();
+    this.#preview = controller;
+    const { target, scope, location } = point;
+    const params: SessionRestorePreviewRequest = {
+      sessionId: heldIdAsWireId<SessionId>(this.#sessionStore.sessionId),
+      target,
+      scope,
+    };
+    this.#publish({ location, target, scope, phase: "previewing", edit });
+    const reply = await callDaemon(this.#bridge, "session.restore.preview", params, {
+      signal: controller.signal,
+    });
+    if (controller.signal.aborted) {
+      return;
+    }
+    this.#preview = undefined;
+    if (reply.status === "refused") {
+      this.#publish({
+        location,
+        target,
+        scope,
+        phase: "failed",
+        failure: failureOf(reply.refusal),
+      });
+      return;
+    }
+    const preview = reply.value;
+    const request: SessionRestoreRequest = {
+      ...params,
+      clientIdempotencyKey: crypto.randomUUID(),
+      includeAlsoChanged: false,
+      stops: preview.stops,
+    };
+    const hasDraft = scope !== "files" && !edit && composer.hasDraft();
+    const question: RestoreQuestion = { preview, request, interrupted: false, hasDraft };
+    const reading: RestoreReading = {
+      ...point,
+      question,
+      edit,
+      phase: edit ? "editing" : "asking",
+    };
+    if (edit) {
+      const message = preview.pressedMessage;
+      if (message === undefined) {
+        this.#publish({
+          location,
+          target,
+          scope,
+          phase: "failed",
+          failure: "Couldn't edit message",
+        });
+        return;
+      }
+      const mounted = composer.beginEdit({
+        rowKey: location,
+        content: message.content,
+        attachments: preview.pressedFiles,
+        original: message,
+        resend: (edited) => this.#resend(location, edited),
+        leave: () => this.#leaveEdit(location),
+      });
+      if (!mounted) {
+        this.#publish(undefined);
+        return;
+      }
+    }
+    this.#publish(reading);
+    if (
+      scope !== "conversationAndFiles" &&
+      target.kind === "message" &&
+      !hasDraft &&
+      !needsAgreement(question)
+    ) {
+      await this.confirm(reading);
+    }
+  }
+
+  /** Change only the opt-in for files another session also changed. */
+  public includeAlsoChanged(includeAlsoChanged: boolean): void {
+    const reading = this.#reading;
+    const question = reading?.question;
+    if (reading === undefined || question === undefined || reading.phase === "restoring") {
+      return;
+    }
+    this.#publish({
+      ...reading,
+      question: { ...question, request: { ...question.request, includeAlsoChanged } },
+    });
+  }
+
+  /** Confirm the actual displayed question. A stale press cannot agree to a new set of stops. */
+  public async confirm(reading: RestoreReading): Promise<void> {
+    const question = reading.question;
+    if (this.#reading !== reading || reading.phase !== "asking" || question === undefined) {
+      return;
+    }
+    const { request } = question;
+    if (
+      request.scope !== "files" &&
+      !reading.edit &&
+      !question.hasDraft &&
+      this.#sessionStore.composerRequests.hasDraft()
+    ) {
+      this.#publish({ ...reading, question: { ...question, hasDraft: true } });
+      return;
+    }
+    const busy: RestoreReading = { ...reading, phase: "restoring" };
+    this.#publish(busy);
+    const retry = this.#retry;
+    const sent =
+      retry !== undefined && sameRestore(request, retry)
+        ? { ...request, clientIdempotencyKey: retry.clientIdempotencyKey }
+        : request;
+    const composer = this.#sessionStore.composerRequests;
+    const edited = composer.editSnapshot()?.held;
+    const reply = await callDaemon(this.#bridge, "session.restore", sent);
+    const leftEdit = reading.edit && composer.editSnapshot()?.held !== edited;
+    if (reply.status === "refused") {
+      this.#retry = sent;
+      this.#publish({
+        ...busy,
+        phase: reading.edit && !leftEdit ? "editing" : "failed",
+        failure: failureOf(reply.refusal),
+      });
+      return;
+    }
+    this.#retry = undefined;
+    const result = reply.value;
+    if (result.outcome === "stopsChanged" || result.outcome === "restartRequired") {
+      // Leaving the editor has already moved the typed words back into that session's draft.
+      if (leftEdit) {
+        this.#publish(undefined);
+        return;
+      }
+      const restart = result.outcome === "restartRequired";
+      this.#publish({
+        ...reading,
+        question: {
+          ...question,
+          interrupted: question.interrupted || (restart && result.interrupted),
+          request: {
+            ...sent,
+            stops: result.stops,
+            ...(restart ? { restartAgreed: true } : {}),
+          },
+        },
+      });
+      return;
+    }
+    if (result.outcome === "restoreFinished" && result.restored === "nothing") {
+      this.#publish({
+        ...busy,
+        phase: reading.edit && !leftEdit ? "editing" : "failed",
+        failure: undoFailureWords(result.failures),
+      });
+      return;
+    }
+    // The stored completion draws partial results once. Only a successful edit consumes the line.
+    if (sent.resend !== undefined) {
+      const edit = composer.editSnapshot();
+      if (!leftEdit && edit?.rowKey === reading.location && edit.resend !== undefined) {
+        if (result.outcome === "restoreFinished" && result.restored === "conversationAndFiles") {
+          edit.sent(sent.resend);
+        }
+        composer.publishEdit(undefined);
+      }
+    } else if (result.outcome === "restoreFinished" && result.draft.length > 0) {
+      void composer.returnToDraft(returnedDraft(result));
+    }
+    this.#publish(undefined);
+  }
+
+  /** Decline without issuing a mutation. A canceled resend leaves its edit in the box. */
+  public cancel(): void {
+    const reading = this.#reading;
+    if (reading === undefined || reading.phase === "restoring") {
+      return;
+    }
+    this.#preview?.abort();
+    const failure = reading.question?.interrupted
+      ? { failure: "Undo failed · Interrupted by a restart" }
+      : {};
+    if (reading.edit && reading.question !== undefined) {
+      const { resend: _resend, restartAgreed: _restart, ...request } = reading.question.request;
+      this.#publish({
+        ...reading,
+        phase: "editing",
+        ...failure,
+        question: {
+          ...reading.question,
+          interrupted: false,
+          request: { ...request, stops: reading.question.preview.stops },
+        },
+      });
+    } else {
+      this.#publish(
+        failure.failure === undefined ? undefined : { ...reading, phase: "failed", ...failure },
+      );
+    }
+  }
+
+  #leaveEdit(location: string): void {
+    if (this.#reading?.location === location && this.#reading.phase !== "restoring") {
+      this.#publish(undefined);
+    }
+  }
+
+  async #resend(location: string, resend: SessionRestoreResend): Promise<void> {
+    const reading = this.#reading;
+    if (reading?.location !== location || reading.phase !== "editing" || !reading.question) {
+      return;
+    }
+    const { failure: _previous, ...current } = reading;
+    const { restartAgreed: _restart, ...request } = reading.question.request;
+    const question = {
+      ...reading.question,
+      interrupted: false,
+      request: { ...request, resend, clientIdempotencyKey: crypto.randomUUID() },
+    };
+    const asking: RestoreReading = { ...current, phase: "asking", question };
+    this.#publish(asking);
+    if (!needsAgreement(question)) {
+      await this.confirm(asking);
+    }
+  }
+
+  #publish(reading: RestoreReading | undefined): void {
+    this.#reading = reading;
+    this.#changes.emit();
+  }
+}
+
+const RESTORE = new HeldValueKey<SessionRestore>();
+
+/** The same transaction serves the session's messages, rewind menu and snapshots. */
+export function sessionRestore(sessionStore: SessionStore, bridge: PlatformBridge): SessionRestore {
+  return sessionStore.heldValues.valueOf(RESTORE, () => new SessionRestore(sessionStore, bridge));
+}
+
+function failureOf(refusal: ExtendedRefusal): string {
+  const { code, reason, detail } = refusal;
+  const cause = code.startsWith("session.restore.") ? detail : refusalCause(code, reason, detail);
+  return `Undo failed · ${cause}`;
+}
+
+function needsAgreement({ preview, request }: RestoreQuestion): boolean {
+  const { stops } = request;
+  return (
+    stops.agents.length > 0 ||
+    stops.commandIds.length > 0 ||
+    stops.unnamedCommandWrappers.length > 0 ||
+    stops.leadRunId !== undefined ||
+    preview.undoneTogether.length > 1 ||
+    preview.openingWords !== undefined ||
+    (request.scope === "files" && preview.alsoChangedBy.length > 0)
+  );
+}
+
+function sameRestore(left: SessionRestoreRequest, right: SessionRestoreRequest): boolean {
+  return (
+    left.scope === right.scope &&
+    left.includeAlsoChanged === right.includeAlsoChanged &&
+    JSON.stringify(left.target) === JSON.stringify(right.target) &&
+    JSON.stringify(left.resend) === JSON.stringify(right.resend)
+  );
+}
+
+function returnedDraft(
+  result: Extract<SessionRestoreOutcome, { outcome: "restoreFinished" }>,
+): DraftHandBack {
+  const files = [...new Map(result.draftFiles.map((file) => [file.artifactId, file])).values()];
+  const skills = result.draft.flatMap((message) => message.skills ?? []);
+  const outputSpeedForTurn = result.draft.findLast(
+    (message) => message.outputSpeedForTurn !== undefined,
+  )?.outputSpeedForTurn;
+  const words = result.draft
+    .map((message) => message.content)
+    .filter(Boolean)
+    .join("\n");
+  return {
+    words,
+    caret: { selectionStart: words.length, selectionEnd: words.length, textLength: words.length },
+    sent: {
+      files,
+      extras: {
+        ...(files.length === 0 ? {} : { attachments: files.map((file) => file.artifactId) }),
+        ...(skills.length === 0 ? {} : { skills }),
+        ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
+      },
+      callFormByPick: new Map(),
+    },
+  };
+}

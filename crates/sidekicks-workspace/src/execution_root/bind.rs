@@ -4,7 +4,7 @@
 //! preparation records.
 
 use std::borrow::Cow;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use futures::future::BoxFuture;
 use notify::Watcher;
@@ -159,22 +159,26 @@ pub(super) struct MaterializedRoot {
     pub(super) carried_stash: Option<CarriedStash>,
 }
 
-/// The starting files of a session on a plain project, shared by conversion and run setup.
-pub trait PlainFolderCapture: Send + Sync {
+/// The project files before a chat copies into them or a session starts its first turn.
+pub trait SessionStartCapture: Send + Sync {
     /// Saves the folder once per session and lineage. Fails if the mount moved or capture failed.
-    fn capture_plain_start(
-        &self,
+    fn capture_session_start<'a>(
+        &'a self,
         session_id: SessionId,
         repo_mount_id: RepoMountId,
-    ) -> BoxFuture<'_, std::io::Result<()>>;
+        execution_root: &'a Path,
+        checkout_root: &'a Path,
+    ) -> BoxFuture<'a, std::io::Result<()>>;
 }
 
-impl<W: Watcher + Send + 'static> PlainFolderCapture for ExecutionRootService<W> {
-    fn capture_plain_start(
-        &self,
+impl<W: Watcher + Send + 'static> SessionStartCapture for ExecutionRootService<W> {
+    fn capture_session_start<'a>(
+        &'a self,
         session_id: SessionId,
         repo_mount_id: RepoMountId,
-    ) -> BoxFuture<'_, std::io::Result<()>> {
+        execution_root: &'a Path,
+        checkout_root: &'a Path,
+    ) -> BoxFuture<'a, std::io::Result<()>> {
         Box::pin(async move {
             let mount = self
                 .workspaces
@@ -183,14 +187,18 @@ impl<W: Watcher + Send + 'static> PlainFolderCapture for ExecutionRootService<W>
                 .map_err(std::io::Error::other)?;
             let checkout = CheckoutCaptureInput {
                 owner_folder: session_storage_folder(&self.data_folder, &session_id),
-                execution_root: mount.canonical_root.clone(),
-                checkout_root: mount.canonical_root,
+                execution_root: execution_root.to_owned(),
+                checkout_root: checkout_root.to_owned(),
                 lineage_id: mount.lineage_id,
                 captured_at: jiff::Timestamp::now(),
-                is_plain: true,
+                is_plain: mount.vcs_type == VcsType::None,
             };
             self.snapshots
-                .capture_plain_start(mount.place.as_ref(), &checkout)
+                .capture_session_start(
+                    mount.place.as_ref(),
+                    &checkout,
+                    mount.common_folder_anchor.as_deref(),
+                )
                 .await
         })
     }

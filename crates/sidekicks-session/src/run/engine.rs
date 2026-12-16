@@ -412,7 +412,8 @@ impl RunEngine {
     /// queue's hold of a person's. Once a turn's end is written with the change, a step limit's
     /// interrupt a stop of the run could not hand is handed again, and once the provider reports
     /// the run back to `running` from a wait, a pause or `pausing`, the interrupt of every limit it
-    /// owes, each failure returned beside the run as the change left it.
+    /// owes, each failure returned beside the run as the change left it. A report arriving while
+    /// a recovery question is open leaves the run waiting and returns its unchanged state.
     pub async fn apply_provider_state_change(
         self: &Arc<Self>,
         mut change: RunStateChange,
@@ -424,6 +425,17 @@ impl RunEngine {
             change.expected_state = Some(RunState::Pausing);
         }
         let run_id = change.run_id;
+        // A capped agent finishes its report in its own words. Only its final state changes.
+        if matches!(change.entry, RunStateEntry::Completed { .. })
+            && lock(&self.live)
+                .agent_rounds
+                .get(&run_id)
+                .is_some_and(sidekicks_provider::port::run_host::AgentRounds::is_at_cap)
+        {
+            change.entry =
+                limits::limit_run_end(sidekicks_contracts::run::intervention::RunLimit::StepLimit);
+        }
+        change.park_spent_workflow(&self.pool).await?;
         let to_state = change.entry.state();
         let settling = lock(&self.live)
             .starting
@@ -463,6 +475,28 @@ impl RunEngine {
         if run.state.is_terminal() {
             drop(mark);
             return Err(self.refuse_ended(run_id, change, &run, turn_end).await);
+        }
+        // The provider can owe an end from before its restart. Only the person's answer can
+        // settle a run halted by the comparison, even when that end arrives after the halt.
+        if run.state == RunState::WaitingForInput {
+            let session_id = run.session_id;
+            let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
+            let halted = self
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, RunEngineError>(RunStateReader::new(reader).has_recovery_question(
+                        &session_id,
+                        &run_id,
+                        bound,
+                    )?)
+                })
+                .await?;
+            if halted {
+                return Ok(WriteWithResend {
+                    written: run,
+                    resend_failure: None,
+                });
+            }
         }
         let is_turn_ended = turn_end.is_some();
         // A turn its provider ended any other way than interrupted shows that an interrupt left

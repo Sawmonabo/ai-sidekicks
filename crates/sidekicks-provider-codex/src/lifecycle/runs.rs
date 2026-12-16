@@ -25,10 +25,10 @@ impl CodexDriver {
     /// live; fails `provider.unavailable` once it reads down.
     pub(crate) async fn settle_session(&self, session_id: SessionId) -> Result<(), DriverError> {
         loop {
-            if let Some(service) = self.views.service(session_id) {
+            if let Some(service) = self.sessions.views.service(session_id) {
                 service.when_back().await;
             }
-            self.slots.settle(session_id).await;
+            self.sessions.slots.settle(session_id).await;
             match self.session_process_state(session_id) {
                 SessionProcessState::Live => return Ok(()),
                 SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop => {
@@ -45,7 +45,7 @@ impl CodexDriver {
         &self,
         params: InterruptRunRequest,
     ) -> Result<(), DriverError> {
-        self.parts()?
+        self.run_parts(params.run_id)?
             .run_control
             .interrupt_run(params.run_id)
             .await?;
@@ -59,12 +59,12 @@ impl CodexDriver {
         &self,
         params: RespondToRequestParams,
     ) -> Result<(), DriverError> {
+        let parts = self.run_parts(params.run_id)?;
         if let ProviderRequestAnswer::Permission(answer) = &params.response
-            && self.call_checks.settle(&params.request_id, answer)
+            && parts.call_checks.settle(&params.request_id, answer)
         {
             return Ok(());
         }
-        let parts = self.parts()?;
         let not_live = || CodexError::Transport {
             detail: format!("No live Codex run for \"{}\".", params.run_id),
             cause: None,
@@ -96,7 +96,7 @@ impl CodexDriver {
     where
         Reading: Future<Output = Result<Answer, DriverError>>,
     {
-        if let Some(source) = self.views.command_source(session_id) {
+        if let Some(source) = self.sessions.views.command_source(session_id) {
             return read(source).await;
         }
         let run_folder = resolve_run_folder(&self.spawn_contexts, session_id).await?;
@@ -125,22 +125,44 @@ impl CodexDriver {
         provider_account_id: ProviderAccountId,
         picks: Vec<QueuedSkillPick>,
     ) -> Result<Vec<PickedSkill>, DriverError> {
-        let listed = self
+        let (pack, listed) = self
             .read_with_command_source(session_id, provider_account_id, |source| async move {
-                Ok::<_, DriverError>(self.provider_commands.read_skill_files(&source).await?)
+                let pack = source.service.load_skill_pack(session_id).await?;
+                let listing = self
+                    .sessions
+                    .provider_commands
+                    .read_listing(&source, &pack, true)
+                    .await?;
+                Ok::<_, DriverError>((pack, listing.skill_files))
             })
             .await?;
         picks
             .iter()
             .map(|pick| {
+                let grant = pack
+                    .grants
+                    .iter()
+                    .find(|grant| &grant.source == pick)
+                    .ok_or_else(|| DriverError::SkillNotListed(pick.clone()))?;
+                let expected_plugin = grant
+                    .plugin
+                    .as_ref()
+                    .map(|plugin| format!("{plugin}@{}", pack.name))
+                    .or_else(|| grant.installed_plugin_id.clone());
+                let expected_name = grant
+                    .command
+                    .strip_prefix(crate::DESCRIPTOR.skill_call_sigil)
+                    .expect("the registered call form carries this provider's sigil");
                 listed
                     .iter()
-                    .find(|skill| {
-                        skill.name.as_str() == pick.name.as_str()
-                            && Path::new(skill.path.as_str()).parent()
-                                == Some(Path::new(pick.folder_path.as_str()))
+                    .find(|(skill, plugin)| {
+                        skill.name.as_str() == expected_name
+                            && *plugin == expected_plugin
+                            && (plugin.is_some()
+                                || Path::new(skill.path.as_str()).parent()
+                                    == Some(Path::new(pick.folder_path.as_str())))
                     })
-                    .cloned()
+                    .map(|(skill, _)| skill.clone())
                     .ok_or_else(|| DriverError::SkillNotListed(pick.clone()))
             })
             .collect()

@@ -891,9 +891,9 @@ export interface ApprovalRuleRememberedPayload {
    */
   sessionId: SessionId;
   /**
-   * The run.
+   * The agent run or workflow action whose approval made the rule.
    */
-  runId: RunId;
+  holder: ApprovalHolder;
   /**
    * The ask.
    */
@@ -920,7 +920,7 @@ export interface ApprovalRuleRememberedPayload {
   rememberedScope: RememberedScope;
 }
 /**
- * The `approval.rule.revoked` payload. The run and the ask are absent where no ask was in flight,
+ * The `approval.rule.revoked` payload. The holder and ask are absent where no ask was in flight,
  * as when a project is detached or a tool server is removed.
  */
 export interface ApprovalRuleRevokedPayload {
@@ -945,9 +945,9 @@ export interface ApprovalRuleRevokedPayload {
    */
   invalidationTrigger: InvalidationTrigger;
   /**
-   * The run, where an ask was in flight.
+   * The holder, where an ask was in flight.
    */
-  runId?: RunId;
+  holder?: ApprovalHolder;
   /**
    * The ask, where one was in flight.
    */

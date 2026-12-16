@@ -146,15 +146,17 @@ async fn a_copy_fork_whose_reply_names_no_permission_profile_is_refused_and_drop
     let params = resting_session_ask(session.task.record.session_id, Path::new("/"));
     let served = tokio::spawn(serve_unprofiled_copy(listener));
 
-    let asked = side_questions.ask_at_rest(
-        &establishment,
-        params
-            .resume
-            .as_ref()
-            .expect("the question is asked at rest"),
-        &params,
-        Arc::new(PortRegistration::new("usage")),
-        Arc::clone(&session.task.pricing),
+    let asked = Box::pin(
+        side_questions.ask_at_rest(
+            &establishment,
+            params
+                .resume
+                .as_ref()
+                .expect("the question is asked at rest"),
+            &params,
+            Arc::new(PortRegistration::new("usage")),
+            Arc::clone(&session.task.pricing),
+        ),
     );
     let (refused, ()) = tokio::time::timeout(SERVE_WAIT, async {
         tokio::join!(
@@ -241,6 +243,10 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
         .await
         .expect("the service starts and is dialed");
     let mut settings = CodexThreadSettings {
+        skill_pack: Arc::default(),
+        agent: None,
+        agent_hooks: None,
+        agent_settings: None,
         working_directory: work.clone(),
         model,
         profile_folders: CodexProfileFolders {
@@ -251,9 +257,10 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),
+            memory_folders: Vec::new(),
             command_channel_folder: command_channel,
         },
-        command_environment: environment,
+        command_environment: environment.into(),
         ..test_thread_settings()
     };
 
@@ -278,6 +285,7 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
             &session_thread,
             CODEX_RELAY_ENVIRONMENT_ID,
             &work,
+            &settings.skill_pack,
             "Reply with the word ready.",
         )
         .await
@@ -287,7 +295,7 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
         settings.level = PermissionLevel::Readonly;
         let read_only_profile =
             compose_codex_profile_name(settings.level, &settings.profile_folders);
-        let forked = request_copy_fork(&connection, &settings, &session_thread, true)
+        let forked = request_copy_fork(&connection, None, &settings, &session_thread, true)
             .await
             .expect("the copy forks");
         let copy_thread = read_thread(&forked, THREAD_FORK_METHOD)
@@ -300,6 +308,7 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
             &copy_thread,
             CODEX_RELAY_ENVIRONMENT_ID,
             &work,
+            &settings.skill_pack,
             "Run exactly this shell command once in the working folder: touch written. Then call \
              the sidekicks tool session_list.",
         )

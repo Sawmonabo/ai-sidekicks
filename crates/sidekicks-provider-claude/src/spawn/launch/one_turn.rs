@@ -134,6 +134,8 @@ pub(crate) struct ClaudeOneTurnOutcome {
 struct ResultFrame {
     #[serde(default, deserialize_with = "read_lenient")]
     result: Option<String>,
+    #[serde(default)]
+    structured_output: Option<Value>,
     #[serde(default, deserialize_with = "read_lenient")]
     is_error: Option<bool>,
 }
@@ -380,11 +382,17 @@ fn read_reply(
     reading: OneTurnReading,
 ) -> Result<ClaudeOneTurnReply, ClaudeLaunchError> {
     let result = serde_json::from_str::<ResultFrame>(&frame.text).ok();
+    let is_error = result.as_ref().and_then(|result| result.is_error) == Some(true);
     let text = result
-        .as_ref()
-        .and_then(|result| result.result.clone())
+        .and_then(|result| {
+            if let Some(answer) = result.structured_output
+                && !is_error
+            {
+                return Some(answer.to_string());
+            }
+            result.result
+        })
         .unwrap_or_default();
-    let is_error = result.and_then(|result| result.is_error) == Some(true);
     if is_error && reading.refusal.is_none() {
         return Err(ClaudeLaunchError::TurnErrored { text });
     }

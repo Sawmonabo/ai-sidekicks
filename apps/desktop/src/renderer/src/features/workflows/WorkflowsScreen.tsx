@@ -1,14 +1,17 @@
-// The rail's workflows screen. `#/workflows` names the Workflows tab, which is not built, so it
-// draws the tab row alone: an unbuilt surface is absent, never stood in for. `#/workflows/runs`
-// draws the Runs tab — the list of runs, or one run's page at `#/workflows/runs/<runId>` — under
-// the tab's own strip, which stays drawn on both. An address naming a run the daemon does not
-// have opens the list with one line saying so. Before the background service first answers the
-// screen draws its tab row alone, with no count, and reads nothing.
-
+import { lazy, Suspense, useCallback, useContext, useState } from "react";
+import { Popover } from "@base-ui/react/popover";
+import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
+import { SessionDestinationsContext } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
+import type { PartialExecution } from "./start/RunNow.js";
+import type { WorkflowVersionsHandoff } from "./handoffs.js";
+import { WorkflowPopover } from "./components/WorkflowPopover.js";
+import { WorkflowLibrary } from "./definitions/WorkflowLibrary.js";
+import { useWorkflowFiles } from "./definitions/hooks/useWorkflowFiles.js";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import "./WorkflowsScreen.css";
 
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
-import type { AppRoute } from "#renderer/routing/routes.js";
+import { formatRoute, type AppRoute } from "#renderer/routing/routes.js";
 import { workflowsRunId } from "#renderer/routing/readers.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
@@ -23,6 +26,10 @@ import { useWorkflowsScreen } from "./hooks/useWorkflowsScreen.js";
 import { RunPage } from "./runs/page/RunPage.js";
 import { RunsTab } from "./runs/RunsTab.js";
 
+const WorkflowBuilder = lazy(async () => ({
+  default: (await import("./builder/WorkflowBuilder.js")).WorkflowBuilder,
+}));
+
 /** The workflows screen at the committed route, offering `commandTargets` to all it draws. */
 export function WorkflowsScreen(props: {
   readonly context: ScreenContext;
@@ -34,6 +41,7 @@ export function WorkflowsScreen(props: {
     <WorkflowsDestination
       route={props.context.route}
       frameStore={props.context.frameStore}
+      definitionCount={undefined}
       runCount={undefined}
     />
   );
@@ -44,7 +52,84 @@ function AnsweredWorkflowsScreen(props: {
   readonly context: ScreenContext;
   readonly commandTargets: WorkflowCommandTargets;
 }): React.JSX.Element {
-  const screen = useWorkflowsScreen(props.context, props.commandTargets.nextWaiting);
+  const { frameStore, bridge } = props.context;
+  const [missingRoute, setMissingRoute] = useState<ScreenContext["route"]>();
+  const missing = useCallback(() => {
+    frameStore.navigate(
+      { kind: "workflows" },
+      {
+        afterCommit: () => {
+          setMissingRoute(frameStore.getState().route);
+        },
+      },
+    );
+  }, [frameStore]);
+  const [pendingRun, setPendingRun] = useState<"manual" | PartialExecution>();
+  const consume = useCallback(() => {
+    setCopy(undefined);
+    setVersion(undefined);
+    setPendingRun(undefined);
+  }, []);
+  const [versionFilter, setVersionFilter] = useState<WorkflowVersionsHandoff>();
+  const [version, setVersion] = useState<WorkflowVersionsHandoff>();
+  const [copy, setCopy] = useState<WorkflowRunReadResponse>();
+  const clearFilter = useCallback(() => {
+    setVersionFilter(undefined);
+    const { route } = frameStore.getState();
+    if (route.kind === "workflows" && route.tab === "runs" && route.definitionId !== undefined)
+      frameStore.replaceRoute({ kind: "workflows", tab: "runs" });
+  }, [frameStore]);
+  const destinations = useContext(SessionDestinationsContext);
+  const screen = useWorkflowsScreen(
+    props.context,
+    props.commandTargets.nextWaiting,
+    versionFilter,
+    clearFilter,
+  );
+  function edit(
+    definitionId?: string,
+    selected?: WorkflowVersionsHandoff,
+    run?: WorkflowRunReadResponse,
+  ): void {
+    frameStore.navigate(
+      {
+        kind: "workflows",
+        tab: "builder",
+        ...(definitionId === undefined ? {} : { definitionId }),
+      },
+      {
+        afterCommit: () => {
+          setVersion(selected);
+          setCopy(run);
+        },
+      },
+    );
+  }
+  const files = useWorkflowFiles(bridge, (id) => {
+    screen.refreshDefinitions();
+    edit(id);
+  });
+  const ask = (): void => {
+    destinations?.openDraft(undefined, "/workflow create ");
+  };
+  const actions = (
+    <WorkflowPopover label="Workflows actions">
+      <Popover.Close
+        render={<button type="button" />}
+        onClick={() => {
+          edit();
+        }}
+      >
+        New workflow
+      </Popover.Close>
+      <Popover.Close disabled={files.busy} onClick={files.importWorkflow}>
+        Import…
+      </Popover.Close>
+      {destinations !== undefined && (
+        <Popover.Close onClick={ask}>Ask a sidekick to build one</Popover.Close>
+      )}
+    </WorkflowPopover>
+  );
   const { listState, runCountState, openRunId } = screen;
   const { route } = props.context;
   return (
@@ -52,52 +137,101 @@ function AnsweredWorkflowsScreen(props: {
       <WorkflowsDestination
         route={route}
         frameStore={props.context.frameStore}
+        actions={actions}
+        definitionCount={
+          screen.definitionsState.kind === "loaded" ? screen.definitions.length : undefined
+        }
         runCount={runCountState.kind === "loaded" ? runCountState.value : undefined}
       >
-        <RunsStrip
-          nextWaiting={screen.nextWaiting}
-          readAttentionAgain={screen.readAttentionAgain}
-          isRunPageOpen={openRunId !== undefined}
-          onOpenRun={screen.openRun}
-          feedState={screen.feedState}
-          pauseAct={screen.pauseAct}
-          onSetPaused={screen.setPaused}
-        />
-        {openRunId === undefined ? (
-          <RunsTab
-            listAsk={screen.listAsk}
-            listState={listState}
-            runCountState={runCountState}
-            readListAgain={screen.readListAgain}
-            onLoadEarlier={screen.loadEarlierRuns}
-            attentionState={screen.attentionState}
-            readAttentionAgain={screen.readAttentionAgain}
-            definitions={screen.definitions}
-            namingRefusal={screen.namingRefusal}
-            filters={screen.filters}
-            payerOf={screen.payerOf}
-            bridge={screen.sources.bridge}
-            onOpenRun={screen.openRun}
-            answeredCount={screen.answeredCount}
-            isRunMissing={screen.isRunMissing}
-            isLive={screen.feedState.kind === "open"}
-          />
+        {route === missingRoute && <p role="status">That workflow is not here.</p>}
+        {files.failure !== undefined && <p role="alert">{files.failure}</p>}
+        {route.kind === "workflows" && route.tab === "builder" ? (
+          <Suspense
+            fallback={<LoadingNotice clock={screen.sources.clock} title="Loading workflow…" />}
+          >
+            <WorkflowBuilder
+              key={route.definitionId ?? "new"}
+              definitionId={route.definitionId}
+              frameStore={frameStore}
+              sources={screen.sources}
+              definitions={screen.definitions}
+              files={files}
+              missing={missing}
+              refresh={screen.refreshDefinitions}
+              openRun={screen.openRun}
+              copy={copy?.definitionId === route.definitionId ? copy : undefined}
+              version={version?.definitionId === route.definitionId ? version : undefined}
+              pendingRun={pendingRun}
+              afterCreate={setPendingRun}
+              onConsume={consume}
+              showRuns={(filter) => {
+                frameStore.navigate(
+                  { kind: "workflows", tab: "runs" },
+                  {
+                    afterCommit: () => {
+                      setVersionFilter(filter);
+                    },
+                  },
+                );
+              }}
+            />
+          </Suspense>
+        ) : route.kind === "workflows" && route.tab === undefined ? (
+          <WorkflowLibrary screen={screen} edit={edit} ask={ask} files={files} />
         ) : (
-          <RunPage
-            key={openRunId}
-            sources={screen.sources}
-            workflowRunId={openRunId}
-            definitionNameFor={screen.definitionNameFor}
-            payerOf={screen.payerOf}
-            onOpenRun={screen.openRun}
-            onBackToList={screen.backToList}
-            onOpenSession={screen.openSession}
-            onOpenMessage={screen.openMessage}
-            onOpenWorkflow={screen.openWorkflow}
-            onOpenReview={screen.openReview}
-            onRunMissing={screen.onRunMissing}
-            onAnswered={screen.onAnswered}
-          />
+          <>
+            <RunsStrip
+              nextWaiting={screen.nextWaiting}
+              readAttentionAgain={screen.readAttentionAgain}
+              isRunPageOpen={openRunId !== undefined}
+              onOpenRun={screen.openRun}
+              feedState={screen.feedState}
+              pauseAct={screen.pauseAct}
+              onSetPaused={screen.setPaused}
+            />
+            {openRunId === undefined ? (
+              <RunsTab
+                listAsk={screen.listAsk}
+                listState={listState}
+                runCountState={runCountState}
+                readListAgain={screen.readListAgain}
+                onLoadEarlier={screen.loadEarlierRuns}
+                attentionState={screen.attentionState}
+                readAttentionAgain={screen.readAttentionAgain}
+                definitions={screen.definitions}
+                namingRefusal={screen.namingRefusal}
+                filters={screen.filters}
+                payerOf={screen.payerOf}
+                bridge={screen.sources.bridge}
+                onOpenRun={screen.openRun}
+                answeredCount={screen.answeredCount}
+                isRunMissing={screen.isRunMissing}
+                isLive={screen.feedState.kind === "open"}
+              />
+            ) : (
+              <RunPage
+                key={openRunId}
+                sources={screen.sources}
+                workflowRunId={openRunId}
+                definitionNameFor={screen.definitionNameFor}
+                payerOf={screen.payerOf}
+                onOpenRun={screen.openRun}
+                onBackToList={screen.backToList}
+                onOpenSession={screen.openSession}
+                onOpenMessage={screen.openMessage}
+                onOpenWorkflow={screen.openWorkflow}
+                onOpenReview={screen.openReview}
+                onShowVersion={(handoff) => {
+                  edit(handoff.definitionId, handoff);
+                }}
+                onCopyRun={(run) => {
+                  edit(run.definitionId, undefined, run);
+                }}
+                onRunMissing={screen.onRunMissing}
+                onAnswered={screen.onAnswered}
+              />
+            )}
+          </>
         )}
       </WorkflowsDestination>
     </WorkflowCommandTargetsContext.Provider>
@@ -113,7 +247,8 @@ function WorkflowsDestination(props: {
   readonly route: AppRoute;
   readonly frameStore: WindowStore;
   readonly runCount: number | undefined;
-  /** The Runs tab's strip and list or page, drawn only on that tab. */
+  readonly definitionCount: number | undefined;
+  readonly actions?: React.ReactNode;
   readonly children?: React.ReactNode;
 }): React.JSX.Element {
   const isOnRunsTab = props.route.kind === "workflows" && props.route.tab === "runs";
@@ -125,6 +260,34 @@ function WorkflowsDestination(props: {
   return (
     <div className="meridian-workflows-destination" ref={destinationScrollbarRef}>
       <nav className="meridian-workflows-tabs" aria-label="Workflows">
+        <h1>Workflows</h1>
+        <a
+          className="meridian-workflows-tabs__tab"
+          href={
+            props.route.kind === "workflows" && props.route.tab === "builder"
+              ? formatRoute(props.route)
+              : "#/workflows/builder"
+          }
+          aria-current={
+            props.route.kind === "workflows" && props.route.tab === "builder" ? "page" : undefined
+          }
+        >
+          Builder
+        </a>
+        <a
+          className="meridian-workflows-tabs__tab"
+          href="#/workflows"
+          aria-current={
+            props.route.kind === "workflows" && props.route.tab === undefined ? "page" : undefined
+          }
+        >
+          Workflows
+          {props.definitionCount !== undefined && (
+            <span className="meridian-workflows-tabs__count">
+              <WireFigure value={formatCount(props.definitionCount)} />
+            </span>
+          )}
+        </a>
         <a
           className="meridian-workflows-tabs__tab"
           href="#/workflows/runs"
@@ -137,6 +300,8 @@ function WorkflowsDestination(props: {
             </span>
           )}
         </a>
+        <span className="meridian-workflow-spacer" />
+        {props.actions}
       </nav>
       {bodyTopRaise === undefined ? null : (
         <div className="meridian-workflows-destination__gone-session">
@@ -144,7 +309,7 @@ function WorkflowsDestination(props: {
         </div>
       )}
       <GoneSessionStepBackContext.Provider value={stepBack}>
-        {isOnRunsTab ? props.children : null}
+        {props.children}
       </GoneSessionStepBackContext.Provider>
     </div>
   );

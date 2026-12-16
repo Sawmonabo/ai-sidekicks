@@ -5,7 +5,7 @@
 
 use std::error::Error;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Weak};
 
 use futures::future::BoxFuture;
 use sidekicks_contracts::event::usage::UsageSighting;
@@ -133,6 +133,18 @@ pub trait ProcessGoneListener: Send + Sync {
     fn process_gone(&self, session_id: SessionId);
 }
 
+/// The session's intake of a name the provider chose for its own conversation.
+pub trait SessionTitleListener: Send + Sync {
+    /// Records a provider's rename. A title replayed at startup can name an unnamed session.
+    /// Fails if the session cannot be read or the rename cannot be recorded.
+    fn session_title_changed(
+        &self,
+        session_id: SessionId,
+        title: String,
+        is_replayed: bool,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>>;
+}
+
 /// The session directory's intake of a resume a driver started on its own, after a crash or for a
 /// move to a new build, so the daemon opens the binding the driver minted before the resume runs
 /// and records it, or the failure, once the resume answered.
@@ -250,7 +262,12 @@ pub struct SessionPlace {
 /// The ports every driver reads, one registration per handle the daemon builds after the drivers,
 /// each registered once by the daemon's start; a driver that finds one absent refuses or waits as
 /// its own call says.
+#[derive(Clone)]
 pub struct DriverPorts {
+    /// Executes saved hook handlers the provider does not run on its own.
+    pub agent_hooks: crate::port::agent_hook::AgentHookPort,
+    /// The project packs the provider loads before a session or a skill pick.
+    pub session_packs: crate::driver::session_pack::SessionPacks,
     /// Where each session's provider process runs, resolved at every spawn; a driver that spawns
     /// before it is registered refuses the spawn.
     pub spawn_contexts: Arc<PortRegistration<Arc<dyn SessionSpawnContextResolver>>>,
@@ -279,6 +296,8 @@ pub struct DriverPorts {
     /// The run queue's run of a driver's own write outside every hold on a session's lead; while
     /// it is unregistered the write goes at once.
     pub lead_free_runs: Arc<PortRegistration<Arc<dyn LeadFreeRunner>>>,
+    /// The session's intake of provider names. The session changes own the drivers.
+    pub session_titles: Arc<PortRegistration<Weak<dyn SessionTitleListener>>>,
     /// The session directory's intake of a relaunch.
     pub session_relaunched: Arc<PortRegistration<Arc<dyn SessionRelaunchListener>>>,
     /// The run queue's intake of an ended process.
@@ -401,9 +420,33 @@ impl Default for DriverPorts {
 }
 
 impl DriverPorts {
+    /// Keeps the session's approval, tool and delivery ports, isolating reports and controls that
+    /// describe only its lead. Callback registrations belong to one live conversation.
+    pub fn for_agent(&self) -> Arc<Self> {
+        let callback_tool_host = Arc::new(PortRegistration::new("callback tool host"));
+        if let Some(host) = self.callback_tool_host.port() {
+            callback_tool_host
+                .register(Arc::new(host.for_agent()))
+                .expect("a new registration");
+        }
+        Arc::new(Self {
+            callback_tool_host,
+            binding_reports: Arc::new(PortRegistration::new("binding reports")),
+            session_level_followers: Arc::new(PortRegistration::new("session level followers")),
+            session_advisors: Arc::new(PortRegistration::new("session advisors")),
+            context_readings: Arc::new(PortRegistration::new("context readings")),
+            turn_readings: Arc::new(PortRegistration::new("turn readings")),
+            process_gone: Arc::new(PortRegistration::new("process gone")),
+            session_relaunched: Arc::new(PortRegistration::new("session relaunched")),
+            ..self.clone()
+        })
+    }
+
     /// Every port unregistered, for the daemon's start to register.
     pub fn new() -> Self {
         Self {
+            agent_hooks: Arc::new(PortRegistration::new("saved agent hooks")),
+            session_packs: Arc::new(PortRegistration::new("session packs")),
             spawn_contexts: Arc::new(PortRegistration::new("spawn contexts")),
             provider_accounts: Arc::new(PortRegistration::new("provider accounts")),
             provider_account_registry: Arc::new(PortRegistration::new("provider account registry")),
@@ -416,6 +459,7 @@ impl DriverPorts {
             message_given_back: Arc::new(PortRegistration::new("message given back")),
             continue_given_back: Arc::new(PortRegistration::new("continue given back")),
             lead_free_runs: Arc::new(PortRegistration::new("lead free runs")),
+            session_titles: Arc::new(PortRegistration::new("session titles")),
             session_relaunched: Arc::new(PortRegistration::new("session relaunched")),
             process_gone: Arc::new(PortRegistration::new("process gone")),
             usage: Arc::new(PortRegistration::new("usage")),

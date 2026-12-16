@@ -22,7 +22,6 @@ impl StepDispatch {
     /// `Progressed` each time the step marks progress, and answers the step's settlement. A step
     /// canceled while it ran settles canceled once its executor returns, whatever it answered.
     /// Answers `None` when the tick stopped taking reports, which cancels the step.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) async fn run_executor(
         &self,
         node: &WorkflowNode,
@@ -31,6 +30,34 @@ impl StepDispatch {
         inputs: Vec<Vec<WorkflowItem>>,
     ) -> Option<StepSettlement> {
         let main_input_lengths = main_input_lengths(&kind.spec, &inputs);
+        let captures_process = matches!(
+            node.kind.0.as_str(),
+            "developer.shell" | "developer.git" | "developer.runTests" | "developer.mcpTool"
+        ) || crate::kinds::code::Program::of(node).is_some();
+        let mut uncovered = None;
+        let finish = if captures_process {
+            let run_id = context.step.workflow_run_id;
+            match self
+                .ports
+                .process_captures
+                .begin(
+                    context.session_id,
+                    context.step.clone(),
+                    self.ports.file_writes.clone(),
+                )
+                .await
+            {
+                Ok(finish) => Some(finish),
+                Err(error) => {
+                    context.write_log(&format!("File tracking failed. {error}"));
+                    // Without a baseline, attribute any contemporaneous change conservatively.
+                    uncovered = Some(self.ports.file_writes.step_process(run_id, None));
+                    None
+                }
+            }
+        } else {
+            None
+        };
         let execution = execute(node, kind, context, inputs);
         tokio::pin!(execution);
         let mut log_lines = Vec::new();
@@ -51,6 +78,15 @@ impl StepDispatch {
                 }
             }
         };
+        drop(uncovered);
+        if let Some(finish) = finish
+            && let Err(error) = finish().await
+        {
+            context.write_log(&format!("File tracking failed. {error}"));
+        }
+        if let Err(error) = context.save_file_writes().await {
+            context.write_log(&format!("Could not record the files for Review. {error}"));
+        }
         let records = context.finish_records();
         log_lines.extend(records.log_lines);
         run_variables.extend(records.run_variables);
@@ -64,17 +100,26 @@ impl StepDispatch {
             });
         }
         let fill = |failure| fill_step_failure(failure, &node.id, &context.redaction);
-        Some(match answer {
-            Ok(StepOutcome::Outputs(mut outputs)) => {
+        let completed =
+            |mut outputs: Vec<Vec<WorkflowItem>>, publication, log_lines, run_variables| {
                 shape_outputs(node, &main_input_lengths, &mut outputs);
                 scrub_outputs(&mut outputs, &context.redaction);
                 StepSettlement::Completed {
                     outputs,
                     cost: None,
+                    publication,
                     log_lines,
                     run_variables,
                 }
-            }
+            };
+        Some(match answer {
+            Ok(StepOutcome::Outputs(outputs)) => completed(outputs, None, log_lines, run_variables),
+            Ok(StepOutcome::Publication {
+                outputs,
+                publication,
+            }) => completed(outputs, Some(publication), log_lines, run_variables),
+            Ok(StepOutcome::ChainHeld) => StepSettlement::ChainHeld,
+            Ok(StepOutcome::Timer(at)) => StepSettlement::Timer(at),
             Ok(StepOutcome::PersonWait(wait)) => StepSettlement::PersonWait {
                 wait,
                 admission: context.admission.clone(),
@@ -98,10 +143,9 @@ impl StepDispatch {
 /// Runs the step's executor over `inputs` on `node`: once, or for a per-item kind once per item of
 /// its one main input, in order, each call reading its own item as item 0, their outputs joined in
 /// call order. A failing call ends the step there, carrying the call's index, unless the node's
-/// `onError` goes on past it and the failure is a decline or a failure on the step's last try:
+/// `onError` goes on past it and the failure is a failure on the step's last try:
 /// then the call's outputs are what `onError` passes on, its error naming the call's item, and
 /// the next call runs.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(super) async fn execute(
     node: &WorkflowNode,
     kind: &NodeKind,
@@ -127,19 +171,21 @@ pub(super) async fn execute(
                 calls.push(outputs);
                 continue;
             }
-            Ok(StepOutcome::PersonWait(_) | StepOutcome::AgentRun(_)) => {
-                StepFailure::Failed(Box::new(uncoded_step_error(format!(
-                    "the per-item kind {} asked for a wait or an agent run, which a call over one \
-                     item cannot make",
-                    kind.spec.kind.0.as_str()
-                ))))
-            }
+            Ok(
+                StepOutcome::PersonWait(_)
+                | StepOutcome::AgentRun(_)
+                | StepOutcome::ChainHeld
+                | StepOutcome::Timer(_)
+                | StepOutcome::Publication { .. },
+            ) => StepFailure::Failed(Box::new(uncoded_step_error(format!(
+                "the per-item kind {} requested an action that needs the entire input",
+                kind.spec.kind.0.as_str()
+            )))),
             Err(failure) => failure,
         };
         let goes_on = match failure {
-            StepFailure::Failed(_) => is_last_try,
-            StepFailure::Declined { .. } => true,
-            StepFailure::EndsRun(_) => false,
+            StepFailure::Failed(_) | StepFailure::Process { .. } => is_last_try,
+            StepFailure::Declined { .. } | StepFailure::EndsRun(_) => false,
         };
         match kept_inputs.filter(|_| goes_on) {
             Some(call_inputs) => {
@@ -160,7 +206,6 @@ pub(super) async fn execute(
 /// The outputs `node`'s `onError` passes on for the per-item call `call_index` that failed with
 /// `failure` over `call_inputs`: its one item, carrying the error with the call's index as the
 /// error's item, since the call's own item 0 is the step's item `call_index`.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn passed_on_call_outputs(
     node: &WorkflowNode,
     kind: &NodeKind,
@@ -185,7 +230,6 @@ fn passed_on_call_outputs(
 
 /// `failure` carrying the index of the per-item call that failed, `call_index`, where it names no
 /// item. A decline passes through.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn fill_failed_call(mut failure: StepFailure, call_index: usize) -> StepFailure {
     if let Some(error) = failure.error_mut() {
         error_members(error)

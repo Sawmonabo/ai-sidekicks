@@ -41,6 +41,7 @@ use crate::service::supervisor::CodexServiceDependencies;
 
 pub(crate) mod api_key;
 pub(crate) mod auth_file;
+mod cloud;
 pub(super) mod helper_mode;
 mod limits;
 pub(crate) mod login;

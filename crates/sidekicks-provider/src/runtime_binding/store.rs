@@ -149,8 +149,8 @@ const SET_SPAWN_CONFIG_MEMBER_SQL: &str = "
          updated_at   = @updated_at
    WHERE id = @id";
 
-// The spawn record's member naming the account, as the record is serialized.
-const PROVIDER_ACCOUNT_MEMBER: &str = "providerAccountId";
+/// The spawn record's member naming the account, as the record is serialized.
+pub const PROVIDER_ACCOUNT_MEMBER: &str = "providerAccountId";
 
 // Only the server set of the run's newest resumable row changes, that row chosen as the leg read
 // chooses it and in the same statement, so a relaunch's row committed first is the one written.
@@ -373,6 +373,68 @@ pub fn mint_runtime_binding_id() -> RuntimeBindingId {
         .expect("a UUID's text is within the binding id's bound")
 }
 
+/// Validates and prepares a new binding for a write that can also create its run.
+pub fn compose_binding_insert(
+    input: CreateRuntimeBindingInput,
+) -> Result<(WriteStatement, RuntimeBinding), RuntimeBindingStoreError> {
+    check_contract_version(&input.contract_version).map_err(|error| {
+        ProviderOutputValidationError {
+            provider_name: Some(input.provider_name.clone()),
+            ..error
+        }
+    })?;
+    if let Some(resume_handle) = &input.resume_handle {
+        check_resume_handle(resume_handle)?;
+    }
+    let id = input.id;
+    let timestamp = WireInstant::now().as_str().to_owned();
+    let spawn_config_text = compose_spawn_config_text(
+        &input.spawn_config,
+        &input
+            .spawned_version
+            .resolved_executable_path
+            .to_string_lossy(),
+    );
+    // Read back with the read path's parser first, so a record the store cannot read never
+    // lands.
+    let (resolved_executable_path, spawn_config) =
+        spawn_config::parse_spawn_config(&id, &spawn_config_text)?;
+    let runtime_metadata_text = Value::Object(input.runtime_metadata.clone()).to_string();
+    let cli_version = input.spawned_version.cli_version;
+
+    let statement = WriteStatement {
+        sql: Cow::Borrowed(INSERT_BINDING_SQL),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@id", id.as_str()),
+            text_binding("@run_id", input.run_id.text().as_str()),
+            text_binding("@provider_name", input.provider_name.as_str()),
+            text_binding("@contract_version", input.contract_version.as_str()),
+            text_binding("@cli_version_raw", &cli_version.raw_version),
+            nullable_text_binding("@cli_version_semver", cli_version.parsed_version.as_deref()),
+            nullable_text_binding("@resume_handle", input.resume_handle.as_deref()),
+            text_binding("@spawn_config", &spawn_config_text),
+            text_binding("@runtime_metadata", &runtime_metadata_text),
+            text_binding("@created_at", &timestamp),
+            text_binding("@updated_at", &timestamp),
+        ]),
+        expected_row_count: None,
+    };
+    let binding = RuntimeBinding {
+        id,
+        run_id: input.run_id,
+        provider_name: input.provider_name,
+        contract_version: input.contract_version,
+        cli_version,
+        resume_handle: input.resume_handle,
+        resolved_executable_path,
+        spawn_config,
+        runtime_metadata: input.runtime_metadata,
+        created_at: timestamp.clone(),
+        updated_at: timestamp,
+    };
+    Ok((statement, binding))
+}
+
 impl RuntimeBindingStore {
     /// A store reading through `reads` and writing through `writer`.
     pub fn new(reads: Arc<DatabaseReadPool>, writer: Arc<DatabaseWriter>) -> Self {
@@ -387,67 +449,9 @@ impl RuntimeBindingStore {
         &self,
         input: CreateRuntimeBindingInput,
     ) -> Result<RuntimeBinding, RuntimeBindingStoreError> {
-        check_contract_version(&input.contract_version).map_err(|error| {
-            ProviderOutputValidationError {
-                provider_name: Some(input.provider_name.clone()),
-                ..error
-            }
-        })?;
-        if let Some(resume_handle) = &input.resume_handle {
-            check_resume_handle(resume_handle)?;
-        }
-        let id = input.id;
-        let timestamp = WireInstant::now().as_str().to_owned();
-        let spawn_config_text = compose_spawn_config_text(
-            &input.spawn_config,
-            &input
-                .spawned_version
-                .resolved_executable_path
-                .to_string_lossy(),
-        );
-        // Read back with the read path's parser first, so a record the store cannot read never
-        // lands.
-        let (resolved_executable_path, spawn_config) =
-            spawn_config::parse_spawn_config(&id, &spawn_config_text)?;
-        let runtime_metadata_text = Value::Object(input.runtime_metadata.clone()).to_string();
-        let cli_version = input.spawned_version.cli_version;
-
-        self.writer
-            .write(vec![WriteStatement {
-                sql: Cow::Borrowed(INSERT_BINDING_SQL),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@id", id.as_str()),
-                    text_binding("@run_id", input.run_id.text().as_str()),
-                    text_binding("@provider_name", input.provider_name.as_str()),
-                    text_binding("@contract_version", input.contract_version.as_str()),
-                    text_binding("@cli_version_raw", &cli_version.raw_version),
-                    nullable_text_binding(
-                        "@cli_version_semver",
-                        cli_version.parsed_version.as_deref(),
-                    ),
-                    nullable_text_binding("@resume_handle", input.resume_handle.as_deref()),
-                    text_binding("@spawn_config", &spawn_config_text),
-                    text_binding("@runtime_metadata", &runtime_metadata_text),
-                    text_binding("@created_at", &timestamp),
-                    text_binding("@updated_at", &timestamp),
-                ]),
-                expected_row_count: None,
-            }])
-            .await?;
-
-        Ok(RuntimeBinding {
-            id,
-            run_id: input.run_id,
-            provider_name: input.provider_name,
-            contract_version: input.contract_version,
-            cli_version,
-            resume_handle: input.resume_handle,
-            resolved_executable_path,
-            spawn_config,
-            runtime_metadata: input.runtime_metadata,
-            created_at: timestamp.clone(),
-            updated_at: timestamp,
-        })
+        let (statement, binding) = compose_binding_insert(input)?;
+        self.writer.write(vec![statement]).await?;
+        Ok(binding)
     }
 
     /// Patches binding `id`'s mutable columns and stamps its change, recording each conversation

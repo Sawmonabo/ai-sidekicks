@@ -31,7 +31,7 @@ pub(crate) struct ClaudeDeclaredEntry {
 pub(crate) struct ClaudePluginFolders {
     /// The plugin's install root.
     pub(crate) root: PathBuf,
-    /// Its data folder: `plugins/data/<folder>` in the plugin home, the folder named from the
+    /// Its data folder: `plugins/data/<folder>` in the terminal config folder, the folder named from the
     /// plugin's id as Claude Code names it.
     pub(crate) data: PathBuf,
 }

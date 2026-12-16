@@ -180,6 +180,8 @@ pub(crate) struct CodexProfileFolders {
     pub(crate) personal_denies: Vec<CodexPersonalDeny>,
     /// The extra folders the person made writable in their own Codex home.
     pub(crate) additional_writable_folders: Vec<FilesystemPath>,
+    /// The saved agents' own note folders at every permission level.
+    pub(crate) memory_folders: Vec<PathBuf>,
     /// The session's command channel folder, absolute, which the commands' wrapper and askpass
     /// write their records in at every level.
     pub(crate) command_channel_folder: PathBuf,
@@ -386,6 +388,12 @@ fn compose_codex_daemon_profile(
     if level == PermissionLevel::Sandboxed {
         entries.extend(compose_repository_entries(folders));
     }
+    entries.extend(
+        folders
+            .memory_folders
+            .iter()
+            .map(|path| (compose_path_key(path), CodexPathAccess::Write)),
+    );
     // The daemon alone writes its requests, so no command forges one to another party.
     let channel = [
         (
@@ -533,6 +541,7 @@ mod tests {
             deny_paths,
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),
+            memory_folders: Vec::new(),
             command_channel_folder: PathBuf::from(COMMAND_CHANNEL_FOLDER),
         }
     }

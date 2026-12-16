@@ -11,7 +11,7 @@ import { APPROVAL_CATEGORY_LABELS } from "#renderer/lib/approval-vocabulary.js";
 import { findApprovalCardAction } from "../components/ApprovalCard.js";
 
 /** The composer's root class. Focus moves to a new card only from inside it. */
-const COMPOSER_ROOT_SELECTOR = ".meridian-composer";
+const COMPOSER_ROOT_SELECTOR = ".meridian-session-screen__composer, .meridian-run-composer__foot";
 
 /**
  * Announces a newly pending card and moves focus to its action only when the composer had it.
@@ -43,7 +43,8 @@ export function useApprovalArrivalAnnouncement(
         : `${String(arrived.length)} approvals needed.`,
     );
     const focused = ownerDocument.activeElement;
-    if (!isHTMLElement(focused) || focused.closest(COMPOSER_ROOT_SELECTOR) === null) {
+    const root = cardRootRef.current?.closest(COMPOSER_ROOT_SELECTOR);
+    if (!isHTMLElement(focused) || root === null || root === undefined || !root.contains(focused)) {
       return;
     }
     // Scoped to this pane, since a pane layout may hold a second one. The focus move never

@@ -235,6 +235,14 @@ fn run_payload_run_id_rule() -> Value {
     })
 }
 
+/// A range the provider's conversation lacks, ending before the event that recorded the range.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UnseenMarker {
+    /// First event of this run outside the agent's context.
+    pub from_sequence: SafeInt<0>,
+}
+
 /// The superseded marker: present exactly when the row's run position is superseded.
 /// `targetPosition` is the rewind cutoff of the first accepted rollback in the run's lineage, at
 /// the row's epoch or later, that rewound the surviving history containing the row.
@@ -469,6 +477,10 @@ transcript_row_arm! {
         )]
         #[schemars(with = "SupersededMarker")]
         pub superseded: Option<SupersededMarker>,
+        /// Present on rows the provider no longer has in its context.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[schemars(with = "UnseenMarker")]
+        pub unseen: Option<UnseenMarker>,
         /// The event's payload, an open record whose echoed attribution agrees with the row's.
         #[garde(custom(|payload: &Map<String, Value>, (): &()| {
             self.require_payload_attribution_to_agree(payload)
@@ -563,6 +575,10 @@ transcript_row_arm! {
         )]
         #[schemars(with = "SupersededMarker")]
         pub superseded: Option<SupersededMarker>,
+        /// Present on rows the provider no longer has in its context.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[schemars(with = "UnseenMarker")]
+        pub unseen: Option<UnseenMarker>,
         /// The rollback, which names the row's run, session and position.
         #[garde(custom(|payload: &AgentRunRolledBackEvent, (): &()| {
             self.require_payload_to_agree(payload)
@@ -668,6 +684,14 @@ pub struct TranscriptRunStamp {
     )]
     #[schemars(with = "SupersededMarker")]
     pub superseded: Option<SupersededMarker>,
+    /// Present on rows the provider no longer has in its context.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "UnseenMarker")]
+    pub unseen: Option<UnseenMarker>,
 }
 
 /// The module's TypeScript face.
@@ -677,6 +701,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           and the run stamp of an event delivered without its row.",
     definitions: &[
         Definition::read::<SupersededMarker>(),
+        Definition::read::<UnseenMarker>(),
         Definition::read::<TranscriptOmittedPatch>(),
         Definition::read::<BlockCutFailure>(),
         Definition::read::<TranscriptRowContent>().checked(),

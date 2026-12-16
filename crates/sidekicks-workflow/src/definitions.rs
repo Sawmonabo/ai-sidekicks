@@ -5,8 +5,10 @@
 pub(crate) mod content_hash;
 pub mod drafts;
 pub(crate) mod errors;
+pub mod file;
 pub mod kept_values;
 pub mod library;
 pub mod store;
 pub(crate) mod stored_document;
+pub mod usage;
 pub mod versions;

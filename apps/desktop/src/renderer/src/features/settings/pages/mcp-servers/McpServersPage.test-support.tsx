@@ -144,7 +144,13 @@ export function operationsServing(
 ): McpServerOperations {
   return {
     listInventory: async () =>
-      await Promise.resolve({ servers, failedProviders: [], failedRoots: [] }),
+      await Promise.resolve({
+        servers,
+        failedProviders: [],
+        failedAccounts: [],
+        failedConfigFiles: [],
+        failedRoots: [],
+      }),
     subscribeInventoryChanges: () => () => undefined,
     sendEnabled: async () => await Promise.resolve(PARTIAL_APPLICATION),
     sendToolOverride: async () => await Promise.resolve(TOOL_SWITCHED_OFF),

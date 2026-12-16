@@ -7,8 +7,11 @@ use std::path::PathBuf;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::RepoMountId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_store::database::stored_column::{place_column, text_column};
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
+use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
 
 /// The statements [`read_run_checkout`] prepares on a pooled connection: the run's checkout, place,
 /// mount and lineage.
@@ -59,4 +62,30 @@ pub fn read_run_checkout(
             })
         })
         .optional()
+}
+
+/// The execution context or, for a chat without one, its managed checkout. Commands from
+/// workflow steps and commands from agents capture the same tree in either kind of session.
+pub fn read_command_checkout(
+    reader: &Connection,
+    session_id: SessionId,
+    run: RunContextKey,
+) -> Result<Option<RunCheckout>, WorkingFolderReadError> {
+    if let Some(checkout) = read_run_checkout(reader, run)? {
+        return Ok(Some(checkout));
+    }
+    let folder = read_working_folder(reader, &session_id)?;
+    Ok(
+        match (folder.shape, folder.working_folder, folder.repository) {
+            (SessionShape::Chat, Some(working_folder), Some(repository)) => Some(RunCheckout {
+                is_plain: false,
+                execution_root: working_folder.clone(),
+                checkout_root: working_folder,
+                place: folder.place,
+                repo_mount_id: repository.repo_mount_id,
+                lineage_id: repository.lineage_id,
+            }),
+            _ => None,
+        },
+    )
 }

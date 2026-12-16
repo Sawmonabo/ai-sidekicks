@@ -7,7 +7,7 @@
 //! the runs a page at a time and writes each page's runs of one session as one write, every run in
 //! it guarded and its event appended in that write. Once a run's write commits, the folder it
 //! worked in when its session had none goes too, with the workflow's runs folder when that leaves
-//! it empty. Each deleted run's git common folder is answered, so its snapshot refs can be pruned.
+//! it empty. The prune runs before that removal, using the context read with the run.
 
 use std::borrow::Cow;
 use std::error::Error;
@@ -22,6 +22,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use serde_json::json;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -41,13 +42,16 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::{safe_int_column, text_column};
+use sidekicks_store::database::stored_column::{place_column, safe_int_column, text_column};
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
 };
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
+use sidekicks_workspace::git::turn_snapshot::retention::RunContextRow;
+use sidekicks_workspace::git::turn_snapshot::service::TurnSnapshotService;
+use sidekicks_workspace::git::turn_snapshot::service::prune::RunContextReadError;
 use sidekicks_workspace::run_setup_gates::execution_root::context::run_workspace_delete_sql;
 
 use crate::not_found::WorkflowNotFound;
@@ -56,7 +60,14 @@ use crate::runs::record::{
     parked_run_condition, read_run_progress, stored_instant_bound,
 };
 
+mod folders;
 pub(crate) mod keep;
+mod methods;
+
+pub use self::folders::remove_captured_run_folder;
+pub(crate) use self::folders::remove_run_folder;
+#[cfg(test)]
+pub(crate) use self::folders::test_snapshot_service;
 
 /// The statements the deletion's reads run: the run a delete removes, the runs a bulk delete
 /// removes, the bulk delete's preview, and a refused run's status.
@@ -114,10 +125,12 @@ static PREVIEW_SQL: LazyLock<String> = LazyLock::new(|| {
 // What a run's deleted event and its answer carry, read before its write: the run's pinned
 // version and session never change, nor does the git common folder its execution context names.
 const SELECT_RUN_TO_DELETE: &str = "SELECT run.id, run.session_id, version.definition_id,
-    run.workflow_version_id, context.git_common_dir
+    run.workflow_version_id, context.git_common_dir, context.released_at, mount.lineage_id, mount.place
   FROM workflow_runs AS run
   JOIN workflow_versions AS version ON version.id = run.workflow_version_id
-  LEFT JOIN run_execution_contexts AS context ON context.run_id = run.id";
+  LEFT JOIN run_execution_contexts AS context ON context.run_id = run.id
+  LEFT JOIN workspaces AS workspace ON workspace.id = context.workspace_id
+  LEFT JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id";
 
 static RUN_TO_DELETE_SQL: LazyLock<String> =
     LazyLock::new(|| format!("{SELECT_RUN_TO_DELETE} WHERE run.id = @workflow_run_id"));
@@ -172,7 +185,9 @@ static UNLISTED_SESSION_RUN_DELETE_SQL: LazyLock<Vec<String>> = LazyLock::new(||
 // last.
 fn run_delete_sql(runs: &str) -> Vec<String> {
     [
+        ("workflow_step_files", "workflow_run_id"),
         ("workflow_steps", "workflow_run_id"),
+        ("workflow_fix_sessions", "workflow_run_id"),
         ("human_phase_form_state", "workflow_run_id"),
         ("workflow_gate_resolutions", "workflow_run_id"),
         ("run_execution_contexts", "run_id"),
@@ -182,16 +197,6 @@ fn run_delete_sql(runs: &str) -> Vec<String> {
     .chain(run_workspace_delete_sql(runs))
     .chain([format!("DELETE FROM workflow_runs WHERE id IN ({runs})")])
     .collect()
-}
-
-/// A run a delete removed, with the git common folder its execution context named, or `None` where
-/// it had none; the snapshot cleanup prunes the run's refs there after the rows are gone.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct DeletedWorkflowRun {
-    /// The run.
-    pub(crate) workflow_run_id: WorkflowRunId,
-    /// The repository's common git folder its execution context recorded.
-    pub(crate) git_common_dir: Option<PathBuf>,
 }
 
 /// Why a delete refused a run that is still needed; nothing was deleted. Each answers
@@ -260,12 +265,11 @@ pub(crate) enum WorkflowRunDeletionError {
     #[error("a run's delete or Keep mark was not kept")]
     Append(#[from] SessionEventAppendError),
     /// A delete's reads, writes or folder removals failed: `deleted` holds every run it did
-    /// delete, whose snapshot refs still need pruning, and the source the first failures and how
-    /// many there were.
+    /// delete. The source holds the first failures and how many there were.
     #[error("deleting runs failed after {} were deleted", .deleted.len())]
     Incomplete {
         /// Every run deleted.
-        deleted: Vec<DeletedWorkflowRun>,
+        deleted: Vec<WorkflowRunId>,
         /// The first failures, in the order they came, and their count.
         #[source]
         cause: Box<RunDeletionFailures>,
@@ -426,27 +430,22 @@ impl RunGuard<'_> {
 }
 
 /// One run a delete is about to remove, as read before its write.
-#[derive(Clone, Debug)]
+#[derive(Debug)]
 struct RunToDelete {
     workflow_run_id: WorkflowRunId,
     session_id: SessionId,
     definition_id: WorkflowDefinitionId,
     workflow_version_id: WorkflowVersionId,
-    git_common_dir: Option<PathBuf>,
+    /// Read with the run so the prune needs no context row after the delete commits.
+    context: Result<Option<RunContextRow>, RunContextReadError>,
+    /// The place where the prune runs git.
+    place: Option<Place>,
 }
 
 impl RunToDelete {
-    // The run's own folder in `data_folder`, which a run whose session had a working folder never
-    // made.
+    // The run owns its captures here even if its steps worked in a project checkout.
     fn folder(&self, data_folder: &Path) -> PathBuf {
         workflow_run_folder(data_folder, &self.definition_id, &self.workflow_run_id)
-    }
-
-    fn deleted(&self) -> DeletedWorkflowRun {
-        DeletedWorkflowRun {
-            workflow_run_id: self.workflow_run_id,
-            git_common_dir: self.git_common_dir.clone(),
-        }
     }
 
     fn deleted_event(&self) -> Result<SessionEventDraft, SessionEventDraftError> {
@@ -465,14 +464,8 @@ impl RunToDelete {
 /// Deletes runs, one or many, and sets the Keep mark that bulk delete leaves, reading through the
 /// daemon's read pool, appending each delete and each Keep mark through the event log and removing
 /// each deleted run's own folder from the daemon's data folder.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the workflow.run.delete, workflow.run.purge and workflow.run.keep.update handlers"
-    )
-)]
-pub(crate) struct WorkflowRunDeletion {
+pub struct WorkflowRunDeletion {
+    snapshots: Arc<TurnSnapshotService>,
     pool: Arc<DatabaseReadPool>,
     appender: SessionEventAppender,
     data_folder: PathBuf,
@@ -481,19 +474,14 @@ pub(crate) struct WorkflowRunDeletion {
 impl WorkflowRunDeletion {
     /// The deletion reading through `pool`, appending each delete and each Keep mark to
     /// `event_log` and removing runs' folders from `data_folder`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the workflow.run.delete and workflow.run.purge handlers"
-        )
-    )]
-    pub(crate) fn new(
+    pub fn new(
         pool: Arc<DatabaseReadPool>,
         event_log: Arc<EventLogService>,
         data_folder: PathBuf,
+        snapshots: Arc<TurnSnapshotService>,
     ) -> Self {
         Self {
+            snapshots,
             pool,
             appender: SessionEventAppender::new(event_log, SESSION_EVENT_VERSION.clone()),
             data_folder,
@@ -507,23 +495,19 @@ impl WorkflowRunDeletion {
     /// those, and with [`WorkflowRunDeletionError::NotFound`] for a run there is none of, writing
     /// nothing either way; and with [`WorkflowRunDeletionError::Incomplete`] holding the run when
     /// its folder could not be removed after its write.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the workflow.run.delete handler")
-    )]
     pub(crate) async fn delete(
         &self,
         workflow_run_id: WorkflowRunId,
-    ) -> Result<DeletedWorkflowRun, WorkflowRunDeletionError> {
+    ) -> Result<WorkflowRunId, WorkflowRunDeletionError> {
         let run = self.read_run(workflow_run_id).await?;
         match self.delete_runs(&[], &run, RunGuard::Deletable).await {
-            Ok(()) => match remove_run_folder(run.folder(&self.data_folder)).await {
-                Ok(()) => Ok(run.deleted()),
+            Ok(()) => match self.remove_files(run).await {
+                Ok(()) => Ok(workflow_run_id),
                 Err((folder, removal)) => {
                     let mut failures = RunDeletionFailures::default();
                     failures.push(WorkflowRunDeletionError::FolderLeft { folder, removal });
                     Err(WorkflowRunDeletionError::Incomplete {
-                        deleted: vec![run.deleted()],
+                        deleted: vec![workflow_run_id],
                         cause: Box::new(failures),
                     })
                 }
@@ -539,10 +523,6 @@ impl WorkflowRunDeletion {
     /// it would remove but for their Keep mark; and how many it leaves because they are waiting or
     /// parked. Fails with [`WorkflowRunDeletionError::Database`] or
     /// [`WorkflowRunDeletionError::Pool`] when the read does.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the workflow.run.purge.preview handler")
-    )]
     pub(crate) async fn preview_delete_older_than(
         &self,
         older_than: &WireInstant,
@@ -571,14 +551,10 @@ impl WorkflowRunDeletion {
     /// Fails with [`WorkflowRunDeletionError::Incomplete`], holding the first failures and their
     /// count, when a read, a write or a folder's removal fails: a failed write or removal leaves
     /// the later pages to be written, and a failed read ends the delete.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the workflow.run.purge handler")
-    )]
     pub(crate) async fn delete_older_than(
         &self,
         older_than: &WireInstant,
-    ) -> Result<Vec<DeletedWorkflowRun>, WorkflowRunDeletionError> {
+    ) -> Result<Vec<WorkflowRunId>, WorkflowRunDeletionError> {
         let bound = match stored_instant_bound(older_than) {
             StoredInstantBound::BeforeEvery => return Ok(Vec::new()),
             StoredInstantBound::At(instant) => Some(instant),
@@ -620,12 +596,13 @@ impl WorkflowRunDeletion {
                 match self.delete_still_removable_runs(chunk, guard).await {
                     Ok(chunk_deleted) => {
                         for run in chunk_deleted {
-                            let removed = remove_run_folder(run.folder(&self.data_folder)).await;
+                            let workflow_run_id = run.workflow_run_id;
+                            let removed = self.remove_files(run).await;
                             if let Err((folder, removal)) = removed {
                                 failures
                                     .push(WorkflowRunDeletionError::FolderLeft { folder, removal });
                             }
-                            deleted.push(run.deleted());
+                            deleted.push(workflow_run_id);
                         }
                     }
                     Err(error) => failures.push(error),
@@ -846,37 +823,9 @@ fn run_to_delete_from_row(row: &Row<'_>) -> rusqlite::Result<RunToDelete> {
         session_id: text_column(row, 1, |text| SessionId::new(&text))?,
         definition_id: text_column(row, 2, |text| WorkflowDefinitionId::new(&text))?,
         workflow_version_id: text_column(row, 3, |text| WorkflowVersionId::new(&text))?,
-        git_common_dir: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
+        context: RunContextRow::read(row, 4).map_err(RunContextReadError::from),
+        place: place_column(row, 7)?,
     })
-}
-
-/// Removes a run's own `folder`, where it has one, since a run whose session had a working folder
-/// made none, then its workflow's runs folder when that leaves it empty, so no empty folder stays
-/// for a workflow with no run folder left: a deleted run's, and a start's that made no run. Fails
-/// with the folder left and why.
-pub(crate) async fn remove_run_folder(folder: PathBuf) -> Result<(), (PathBuf, io::Error)> {
-    match tokio::fs::remove_dir_all(&folder).await {
-        Ok(()) => {}
-        Err(removal) if removal.kind() == io::ErrorKind::NotFound => return Ok(()),
-        Err(removal) => return Err((folder, removal)),
-    }
-    let runs_folder = folder
-        .parent()
-        .expect("a run's folder sits in its workflow's runs folder")
-        .to_path_buf();
-    match tokio::fs::remove_dir(&runs_folder).await {
-        Ok(()) => Ok(()),
-        // Another run of the workflow still has its folder there, or another removal took it.
-        Err(removal)
-            if matches!(
-                removal.kind(),
-                io::ErrorKind::DirectoryNotEmpty | io::ErrorKind::NotFound
-            ) =>
-        {
-            Ok(())
-        }
-        Err(removal) => Err((runs_folder, removal)),
-    }
 }
 
 #[cfg(test)]

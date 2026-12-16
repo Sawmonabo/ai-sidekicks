@@ -9,7 +9,8 @@ import { SteerBox } from "./SteerBox.js";
 import { inertBridge } from "../../Composer.test-support.js";
 import type { RunControlCalls } from "../../run/controls/services/dispatch.js";
 import { SESSION_ID } from "../../run/controls/commands.test-support.js";
-import { HeldValues } from "#renderer/store/session/held-values.js";
+import { SessionStore } from "#renderer/store/session/store.js";
+import { ManualClock } from "#renderer/lib/clock.js";
 import { DraftStore } from "#renderer/store/drafts.js";
 import { MAXIMUM_LIVE_DRAFT_COUNT } from "#renderer/store/persistence/caps.js";
 import { useRunControlDispatch } from "../../run/controls/hooks/useRunControlDispatch.js";
@@ -64,7 +65,8 @@ export function SteerBoxHarness(props: {
   // Pinned: the dispatch state keys its holders on the bridge, so a rebuilt stub would be a
   // new transport every render.
   const [bridge] = useState(inertBridge);
-  const [heldValues] = useState(() => new HeldValues());
+  const [sessionStore] = useState(() => new SessionStore({ sessionId: SESSION_ID }));
+  const [clock] = useState(() => new ManualClock(0));
   const [draftStore] = useState(
     () => new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT }),
   );
@@ -72,12 +74,12 @@ export function SteerBoxHarness(props: {
   const dispatchState = useRunControlDispatch(bridge, runControlCalls);
   return (
     <SteerBox
-      sessionId={SESSION_ID}
+      sessionStore={sessionStore}
+      clock={clock}
       childHandle={props.childHandle ?? STEERED_CHILD_HANDLE}
       agentName={STEERED_AGENT_NAME}
       dispatcher={dispatchState.dispatcher}
       draftStore={draftStore}
-      heldValues={heldValues}
     />
   );
 }

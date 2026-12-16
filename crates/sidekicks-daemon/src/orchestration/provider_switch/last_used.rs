@@ -101,7 +101,7 @@ mod tests {
     // written before the commit, or written for a move of neither model nor effort.
     #[rstest]
     #[case::lead_model_and_effort(
-        json!({ "modelId": "model-b", "largerWindow": 870000, "effort": "high" }),
+        json!({ "modelId": "model-b", "largerWindow": 870_000, "effort": "high" }),
         true,
         false,
         Some(LastLeadModel {

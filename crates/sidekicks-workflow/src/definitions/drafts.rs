@@ -66,25 +66,11 @@ pub(crate) enum WorkflowDraftError {
 /// Holds the builder's drafts in `workflow_drafts`, reading through the daemon's read pool and
 /// writing through its writer. Each update replaces the draft it names whole, so the last write
 /// wins and a retried update needs no key.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the workflow.draft.read and workflow.draft.update handlers"
-    )
-)]
 pub(crate) struct WorkflowDraftStore {
     pool: Arc<DatabaseReadPool>,
     writer: Arc<DatabaseWriter>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the workflow.draft.read and workflow.draft.update handlers"
-    )
-)]
 impl WorkflowDraftStore {
     /// The store reading through `pool` and writing through `writer`.
     pub(crate) fn new(pool: Arc<DatabaseReadPool>, writer: Arc<DatabaseWriter>) -> Self {
@@ -163,8 +149,8 @@ impl WorkflowDraftStore {
     }
 }
 
-// The held draft `definition_id` names, or the new workflow's with none.
-fn read_draft(
+/// The held draft `definition_id` names, or the new workflow's with none.
+pub(crate) fn read_draft(
     connection: &Connection,
     definition_id: Option<WorkflowDefinitionId>,
 ) -> rusqlite::Result<Option<WorkflowDraft>> {

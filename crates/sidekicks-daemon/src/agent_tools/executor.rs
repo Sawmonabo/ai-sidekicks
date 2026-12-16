@@ -10,6 +10,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value};
+use sidekicks_agent::tools::bridge;
 use sidekicks_agent::tools::group::AgentTool;
 use sidekicks_agent::tools::session::{self, list, options, read, search};
 use sidekicks_contracts::session::id::SessionId;
@@ -51,6 +52,8 @@ static ANSWERED_SESSION_TOOLS: LazyLock<Vec<AgentTool>> = LazyLock::new(|| {
     session::TOOLS
         .into_iter()
         .filter(|tool| handler_of(tool.description.name).is_some())
+        .chain(bridge::TOOLS)
+        .chain(super::workflow::tools())
         .collect()
 });
 
@@ -80,6 +83,8 @@ pub(crate) fn offered_session_tools(has_key: bool) -> &'static [AgentTool] {
 
 /// The reads the session tools' handlers answer from, and the host's executor over them.
 pub(crate) struct SessionToolExecutor {
+    /// The six agent tools share this session's callback host and approval gate.
+    pub(crate) bridge: Arc<super::bridge::AgentBridge>,
     /// Every session a tool can name.
     pub(crate) directory: Arc<SessionDirectory>,
     /// Each listed session's line.
@@ -96,6 +101,8 @@ pub(crate) struct SessionToolExecutor {
     pub(crate) branches: Arc<BranchListReader>,
     /// The sessions' transcripts.
     pub(crate) sessions: Arc<SessionService>,
+    /// Workflow tools for the calling turn.
+    pub(crate) workflows: super::workflow::WorkflowExecutor,
     /// The key `session_read`'s line cursors are drawn under; `None` where the tool-server key
     /// could not be read at the start, when no session is offered `session_read`.
     pub(crate) cursor_key: Option<LineCursorKey>,
@@ -125,6 +132,15 @@ impl CallbackToolExecutor for SessionToolExecutor {
     ) -> BoxFuture<'_, Result<CallbackToolResult, CallbackToolPortError>> {
         async move {
             let tool_name = invocation.tool_name.as_str();
+            if bridge::TOOLS
+                .iter()
+                .any(|tool| tool.description.name == tool_name)
+            {
+                return self.bridge.execute(invocation).await;
+            }
+            if let Some(answer) = super::workflow::handler_of(tool_name) {
+                return self.workflows.execute(&self.pool, invocation, answer).await;
+            }
             let handler = handler_of(tool_name)
                 .ok_or_else(|| SessionToolExecutorError::NoHandler(tool_name.to_owned()))?;
             match handler(self, invocation.session_id, invocation.arguments).await {

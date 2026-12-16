@@ -1,0 +1,476 @@
+//! Independent agents take their own provider session, binding and setup gates.
+//! Both a workflow step and the person's dispatch start through the same checked turn.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use futures::FutureExt as _;
+use sidekicks_agent::definition::run_start_resolution::{
+    AgentResolutionError, prepare_agent_tools,
+};
+use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason};
+use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::contract::params_and_results::{
+    ObservedBinding, RunOpening, StartRunParams,
+};
+use sidekicks_provider::driver::run_control::InterruptRunRequest;
+use sidekicks_provider::outbound_text::OutboundTextOrigin;
+use sidekicks_session::agents::entry::compose_agent_entry;
+use sidekicks_session::directory::provider_port::{OpeningSource, SessionProviderOpening};
+use sidekicks_session::driver_resolution::resolve_admitted_account;
+use sidekicks_session::queue_store::{BridgeTask, QueueItemRecord};
+use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
+use sidekicks_session::run::read::{RunStateReader, read_run_provider, read_run_through};
+use sidekicks_session::run::start_request::{RunContinueRequest, RunStartRequest, RunTurnStart};
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_workflow::engine::ports::PortError;
+use sidekicks_workspace::run_setup_gates::ParentRun;
+use sidekicks_workspace::working_folder::read_working_folder;
+
+use super::opening::{DriverOpening, read_step_bound};
+use super::{Placed, QueueAdmission, TIMED_OUT_DETAIL, opening_words};
+use crate::delivery::run_end::failed_delivery_reason;
+use crate::error::QueueError;
+
+/// The resolved provider and directory of a person's run, re-read on recovery.
+pub(crate) struct Dispatch {
+    /// The agent and the settings resolved for this dispatch.
+    pub(crate) agent: AgentSubscribeEntry,
+    /// The account that will run it.
+    pub(crate) account: ProviderAccountId,
+    working_folder: PathBuf,
+    prepared: Arc<SessionProviderOpening>,
+}
+
+/// The opening the provider receives after its memory admission.
+pub(super) struct AgentStart {
+    pub(super) admission: Arc<QueueAdmission>,
+    pub(super) driver: Arc<dyn ProviderDriver>,
+    pub(super) agent: AgentSubscribeEntry,
+    pub(super) session_id: SessionId,
+    pub(super) run_id: RunId,
+    pub(super) parent: RunId,
+    pub(super) workflow_run_id: Option<WorkflowRunId>,
+    pub(super) message: QueueItemRecord,
+    pub(super) working_folder: PathBuf,
+    pub(super) prepared: Arc<SessionProviderOpening>,
+}
+
+impl QueueAdmission {
+    /// Resolves the account and checks the tool list before a dispatch can write a run.
+    pub(crate) async fn prepare_dispatch(
+        &self,
+        session_id: SessionId,
+        mut agent: AgentSubscribeEntry,
+        admitted: Option<ProviderAccountId>,
+        task: Option<&BridgeTask>,
+    ) -> Result<Dispatch, QueueError> {
+        if let Some(task) = task {
+            if let Some(model) = &task.model {
+                agent.binding.model_id = model.clone();
+            }
+            if let Some(effort) = &task.effort {
+                agent.binding.effort = Some(effort.clone());
+            }
+        }
+        let binding = &agent.binding;
+        let account = match admitted {
+            Some(account) => account,
+            None => {
+                resolve_admitted_account(
+                    &self.deps.provider_accounts,
+                    &binding.provider_name,
+                    binding.provider_account_id.clone(),
+                )
+                .await?
+            }
+        };
+        let working_folder = self
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| -> Result<_, PortError> {
+                read_working_folder(reader, &session_id)?
+                    .working_folder
+                    .ok_or_else(|| "the session has no working folder".into())
+            })
+            .await
+            .map_err(QueueError::AgentStart)?;
+        let mut prepared = self
+            .deps
+            .provider_sessions
+            .compose(
+                session_id,
+                Some(SessionLead {
+                    agent_id: agent.agent_id,
+                    binding: binding.clone(),
+                }),
+                account.clone(),
+                OpeningSource::Composed,
+            )
+            .await?;
+        let session = &mut prepared.create_params;
+        session.output_schema = task.and_then(|task| task.output_schema.clone());
+        prepare_agent_tools(&self.deps.providers, &agent, session, &working_folder)
+            .await
+            .map_err(AgentResolutionError::into_refusal)?;
+        Ok(Dispatch {
+            agent,
+            account,
+            working_folder,
+            prepared: Arc::new(prepared),
+        })
+    }
+
+    /// A native helper interrupted at a tool hook still belongs to this process.
+    pub(crate) async fn has_held_helper(&self, run_id: RunId) -> Result<bool, QueueError> {
+        Ok(self
+            .bound_driver(run_id)
+            .await?
+            .is_some_and(|driver| driver.has_held_helper(run_id)))
+    }
+
+    /// Closes a dispatch after its last hand, also releasing a queued run with no binding yet.
+    pub(crate) async fn close_child(&self, run_id: RunId) -> Result<(), QueueError> {
+        let result = if let Some(driver) = self.bound_driver(run_id).await? {
+            driver.close_agent_run(run_id).await
+        } else {
+            Ok(())
+        };
+        self.release(run_id);
+        Ok(result?)
+    }
+
+    async fn bound_driver(
+        &self,
+        run_id: RunId,
+    ) -> Result<Option<Arc<dyn ProviderDriver>>, QueueError> {
+        let binding = self
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, QueueError>(read_run_provider(reader, &run_id)?)
+            })
+            .await?;
+        Ok(binding
+            .map(|binding| self.deps.providers.lookup(&binding.provider))
+            .transpose()?)
+    }
+
+    /// Starts or recovers a queued child independently of the lead's queue and holds.
+    pub(crate) fn start_child(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        run_id: RunId,
+        parent: RunId,
+        dispatch: Option<Dispatch>,
+    ) {
+        let Some(done) = self.begin(run_id) else {
+            return;
+        };
+        let admission = Arc::clone(self);
+        self.tasks.spawn(async move {
+            let result = admission
+                .start_dispatch(session_id, run_id, parent, dispatch)
+                .await;
+            if let Err(error) = result {
+                let run = read_run_through::<QueueError>(&admission.deps.pool, run_id).await;
+                if matches!(run, Ok(Some(ref run)) if run.state == RunState::Interrupted) {
+                    let hold = admission.deps.session_lock.hold_session(session_id).await;
+                    admission.release(run_id);
+                    let reason = failed_delivery_reason(
+                        QueueItemDeliveryFailureCause::ContinueFailed,
+                        Some(&error),
+                    );
+                    if let Err(settle) = admission
+                        .mark_waiting_undelivered(&hold, run_id, reason)
+                        .await
+                    {
+                        super::log_failure(
+                            session_id,
+                            run_id,
+                            &settle,
+                            "settling a helper's failed continue",
+                        );
+                    }
+                    super::log_failure(session_id, run_id, &error, "continuing a helper");
+                } else {
+                    admission
+                        .settle_failed_start(session_id, run_id, error)
+                        .await;
+                }
+            }
+            admission.finish(run_id, &done);
+        });
+    }
+
+    async fn start_dispatch(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        run_id: RunId,
+        parent: RunId,
+        dispatch: Option<Dispatch>,
+    ) -> Result<(), QueueError> {
+        let task = self
+            .read_waiting(run_id)
+            .await?
+            .into_iter()
+            .find_map(|item| {
+                let sidekicks_session::queue_store::QueueItemBody::Message(body) = item.body else {
+                    return None;
+                };
+                body.bridge_task
+            });
+        if let Some(previous) = task.as_ref().and_then(|task| task.after_run_id) {
+            let mut changes = self.run_changes.follow(session_id);
+            let mut stopping = self.stopping.subscribe();
+            loop {
+                let pending = read_run_through::<QueueError>(&self.deps.pool, previous)
+                    .await?
+                    .is_some_and(|run| !run.state.is_terminal());
+                if !pending {
+                    break;
+                }
+                if read_run_through::<QueueError>(&self.deps.pool, run_id)
+                    .await?
+                    .is_none_or(|run| run.state.is_terminal())
+                {
+                    return Ok(());
+                }
+                tokio::select! {
+                    _ = stopping.wait_for(|stopping| *stopping) => return Ok(()),
+                    changed = changes.changed() => if changed.is_err() { return Ok(()); },
+                }
+            }
+        }
+        let Dispatch {
+            agent,
+            account,
+            working_folder,
+            prepared,
+        } = if let Some(dispatch) = dispatch {
+            dispatch
+        } else {
+            let (agent, account) = self
+                .deps
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    let agents = RunAgentReader::new(reader);
+                    let agent = agents.read_agent_binding(&session_id, &run_id)?;
+                    let account = agents.read_admitted_account(&session_id, &run_id)?;
+                    Ok::<_, QueueError>((
+                        compose_agent_entry(agent, ObservedBinding::default()),
+                        account,
+                    ))
+                })
+                .await?;
+            self.prepare_dispatch(session_id, agent, Some(account), task.as_deref())
+                .await?
+        };
+        let is_continue = read_run_through::<QueueError>(&self.deps.pool, run_id)
+            .await?
+            .is_some_and(|run| run.state == RunState::Interrupted);
+        let provider = &agent.binding.provider_name;
+        let driver = self.deps.providers.lookup(provider)?;
+        let starts_process = driver.starts_agent_process(agent.agent_id, account).await;
+        match self
+            .wait_for_place(provider, starts_process, session_id, run_id)
+            .await?
+        {
+            Placed::Released => return Ok(()),
+            Placed::TimedOut => {
+                let hold = self.deps.session_lock.hold_session(session_id).await;
+                if is_continue {
+                    return self
+                        .mark_waiting_undelivered(
+                            &hold,
+                            run_id,
+                            QueueItemNotDeliveredReason::TimedOut {},
+                        )
+                        .await;
+                }
+                let waiting = self.read_waiting(run_id).await?;
+                return self
+                    .end_waiting_undelivered(
+                        &hold,
+                        run_id,
+                        waiting,
+                        QueueItemNotDeliveredReason::TimedOut {},
+                        TIMED_OUT_DETAIL.clone(),
+                    )
+                    .await;
+            }
+            Placed::Admitted => {}
+        }
+        let message = {
+            let _hold = self.deps.session_lock.hold_session(session_id).await;
+            let candidates = self.read_waiting(run_id).await?;
+            let Some(message) = self.take_opening(self.pending_reservation(run_id), &candidates)
+            else {
+                self.release(run_id);
+                return Ok(());
+            };
+            message
+        };
+        let turn = Arc::new(AgentStart {
+            admission: Arc::clone(self),
+            driver,
+            agent,
+            session_id,
+            run_id,
+            parent,
+            workflow_run_id: None,
+            message,
+            working_folder,
+            prepared,
+        });
+        if let Err(error) = turn.start(is_continue).await {
+            self.deps.openings.remove(run_id);
+            if read_run_through::<QueueError>(&self.deps.pool, run_id)
+                .await?
+                .is_some_and(|run| run.state == RunState::Failed)
+            {
+                self.record_failed_opening(
+                    &turn.message,
+                    error.as_ref(),
+                    QueueItemDeliveryFailureCause::StartFailed,
+                )
+                .await?;
+            }
+            return Err(QueueError::AgentStart(error));
+        }
+        // If recording fails the run's end settles this same opening. Nothing hands it twice.
+        self.record_admitted(&turn.message, run_id).await?;
+        self.deps.openings.remove(run_id);
+        Ok(())
+    }
+}
+
+impl AgentStart {
+    /// Runs setup and starts the provider before marking the opening delivered.
+    pub(super) async fn start(self: &Arc<Self>, is_continue: bool) -> Result<(), PortError> {
+        let run_id = self.run_id;
+        let deps = &self.admission.deps;
+        let parent = self.parent;
+        let workspace_id = deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, QueueError>(RunStateReader::new(reader).read_run_bound_workspace(&parent)?)
+            })
+            .await?;
+        let prepared = &self.prepared;
+        let execution_posture = prepared
+            .create_params
+            .execution_posture
+            .clone()
+            .expect("the agent's execution posture was resolved");
+        let turn = Arc::clone(self);
+        let driver = Arc::clone(&self.driver);
+        let turn = RunTurnStart {
+            run_id,
+            workspace_id,
+            parent_run: Some(ParentRun {
+                run_id: parent,
+                workspace_id,
+                workflow_run_id: self.workflow_run_id,
+            }),
+            execution_posture,
+            start_driver: Box::new(move |posture| {
+                let turn = Arc::clone(&turn);
+                async move { turn.open(posture).await }.boxed()
+            }),
+            interrupt_driver: Box::new(move || {
+                let driver = Arc::clone(&driver);
+                async move {
+                    driver
+                        .interrupt_run(InterruptRunRequest {
+                            run_id,
+                            reason: None,
+                        })
+                        .await
+                        .map_err(Into::into)
+                }
+                .boxed()
+            }),
+        };
+        let opening_words = opening_words(&self.message.body);
+        if is_continue {
+            deps.engine
+                .continue_run(RunContinueRequest {
+                    turn,
+                    opening_words,
+                })
+                .await?;
+        } else {
+            deps.engine
+                .start_run(RunStartRequest {
+                    turn,
+                    provider: self.agent.binding.provider_name.clone(),
+                    output_speed: self.agent.binding.output_speed.clone(),
+                    opening_words,
+                    running_statements: None,
+                })
+                .await?;
+        }
+        if !is_continue && self.workflow_run_id.is_some() {
+            self.admission
+                .record_admitted(&self.message, run_id)
+                .await?;
+        }
+        Ok(())
+    }
+
+    async fn open(&self, posture: ExecutionPosture) -> Result<(), PortError> {
+        let deps = &self.admission.deps;
+        let prepared = &self.prepared;
+        let binding_id = deps
+            .provider_sessions
+            .open_agent(
+                self.driver.as_ref(),
+                self.run_id,
+                &self.agent,
+                prepared,
+                self.working_folder.clone(),
+                posture.clone(),
+            )
+            .await?;
+        let item = DriverOpening::of(&self.message)
+            .ok_or("the agent's opening is not a message")?
+            .item;
+        let session = &prepared.create_params;
+        self.driver
+            .start_run(StartRunParams {
+                run_id: self.run_id,
+                opening: RunOpening {
+                    session_id: self.session_id,
+                    binding_id,
+                    agent_id: self.agent.agent_id,
+                    message_id: self.message.id,
+                    item,
+                },
+                origin: if self.workflow_run_id.is_some() {
+                    OutboundTextOrigin::SystemNarration
+                } else {
+                    OutboundTextOrigin::HumanText
+                },
+                model: Some(session.model.clone()),
+                larger_window: session.larger_window,
+                effort: session.effort.clone(),
+                conversation_history: None,
+                output_speed: session.output_speed.clone(),
+                options: session.options.clone(),
+                output_speed_for_turn: None,
+                execution_posture: Some(posture),
+                output_schema: session.output_schema.clone(),
+                step_bound: read_step_bound(&deps.pool, self.session_id).await?,
+            })
+            .await?;
+        Ok(())
+    }
+}

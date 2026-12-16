@@ -1,212 +1,227 @@
-// What a leading slash opens and what the popover lists: pure decisions over three sources. A
-// console entry is an act this client performs; a provider entry's word is written into the line
-// and sent as typed; a skill entry is picked into the message. The entry type is a union, so a
-// render cannot forget to ask which one it holds. Provider `description`, `scope` and `enabled`
-// are wire-verbatim or absent, never defaulted. Only one binding's group reaches the list,
-// because a command enumerated under one binding is never offered under another. A skill is never
-// a provider row: the daemon's skill list is the one inventory of skills, so a row the provider
-// marks as a skill is dropped by that mark, and the list offers only the skills the addressed
-// provider can run.
-
-import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
-import type { ProviderCommandBindingGroup } from "@ai-sidekicks/contracts/provider/driver/commands";
+import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { QueuedSkillPick } from "@ai-sidekicks/contracts/run/queue";
+import type {
+  SessionProviderCommandList,
+  SessionServerPrompt,
+} from "@ai-sidekicks/contracts/session/controls/methods";
 import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
 
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
-import type { ComposerTarget } from "../target.js";
+import { aliasesOf, consoleWord } from "./console/words.js";
 
-/** One act this console performs, offered where the composer is mounted. */
-export interface ConsoleCommandEntry {
-  readonly source: "console";
-  readonly key: string;
-  /** The command's id, which is both what it is called and what a person types. */
-  readonly name: string;
-  readonly description: string | undefined;
-  /** What the popover's action runs. Present on this arm and only on this arm. */
-  readonly commandId: string;
-}
-
-/** One command or tool server prompt the bound provider published, written into the line. */
-export interface ProviderCommandEntry {
-  readonly source: "provider";
-  readonly key: string;
-  readonly name: string;
-  readonly description: string | undefined;
-  readonly kind: Exclude<ProviderCommandBindingGroup["entries"][number]["kind"], "skill">;
-  readonly scope: string | undefined;
-  readonly enabled: boolean | undefined;
-  /** The binding this entry was read under, carried with the entry rather than beside it. */
-  readonly providerName: ProviderId;
-  readonly providerAccountId: ProviderAccountId;
-}
-
-/** One skill the addressed provider can run, picked into the message as its call form. */
-export interface SkillCommandEntry {
-  readonly source: "skill";
-  readonly key: string;
-  readonly name: string;
-  readonly description: string | undefined;
-  /** What the provider is called with, which the pick puts at the head of the line. */
-  readonly callForm: string;
-  /** What the send carries, so the folder picked is the one that runs. */
-  readonly pick: QueuedSkillPick;
-  readonly origin: SkillListEntry["origin"];
-  readonly originProvider: ProviderId | undefined;
-  readonly pluginName: string | undefined;
-  readonly scope: SkillListEntry["scope"];
-  /** Why the addressed provider could not load the skill, which grays the row. */
-  readonly loadError: string | undefined;
-}
-
-/** One row of the command list: a console act, a provider discovery entry or a skill. */
-export type CommandListEntry = ConsoleCommandEntry | ProviderCommandEntry | SkillCommandEntry;
-
-/**
- * The binding the composer is addressed to, as much of it as the console holds. Both members
- * are `undefined`-able because the projections answer with an incomplete target; an absent
- * member matches nothing rather than everything.
- */
-export interface AddressedProviderBinding {
-  readonly runId: string | undefined;
-  readonly providerName: ProviderId | undefined;
-}
-
-/** What this composer's target says about the binding a reply must be routed to. */
-export function addressedProviderBinding(target: ComposerTarget): AddressedProviderBinding {
-  if (target.kind !== "run") {
-    return { runId: undefined, providerName: undefined };
-  }
-  return { runId: target.targetRunId, providerName: target.providerName };
-}
-
-/**
- * The one group whose binding the addressed run is on, or `undefined`. Tried in order: a
- * group whose `runId` names the addressed run; otherwise the single group on the addressed
- * driver, since `runId` is `null` both when no run is live and when several are. Ambiguity
- * answers `undefined` rather than resolving by order, and the list then renders "published
- * nothing here" instead of falling back to another binding's entries.
- */
-export function selectAddressedBindingGroup(
-  groups: readonly ProviderCommandBindingGroup[],
-  addressed: AddressedProviderBinding,
-): ProviderCommandBindingGroup | undefined {
-  const namingThisRun =
-    addressed.runId === undefined ? [] : groups.filter((group) => group.runId === addressed.runId);
-  if (namingThisRun.length === 1) {
-    return namingThisRun[0];
-  }
-  if (namingThisRun.length > 1) {
-    return undefined;
-  }
-  const onThisDriver =
-    addressed.providerName === undefined
-      ? []
-      : groups.filter((group) => group.binding.providerName === addressed.providerName);
-  return onThisDriver.length === 1 ? onThisDriver[0] : undefined;
-}
-
-/**
- * Compose the three sources into one list: console acts, then the provider's other words with no
- * provider-marked skill, then the skills `providerName` can run. A provider word the console owns
- * is absent, since typed it runs the console's act; a skill another provider alone runs, or whose
- * folder is gone, is absent; with no addressed provider no skill is offered.
- */
-export function composeCommandList(input: {
-  readonly runnableCommands: readonly CommandDefinition[];
-  readonly providerGroups: readonly ProviderCommandBindingGroup[];
-  readonly skills: readonly SkillListEntry[];
-  readonly providerName: ProviderId | undefined;
-}): readonly CommandListEntry[] {
-  const consoleEntries: CommandListEntry[] = input.runnableCommands.map((command) => ({
-    source: "console",
-    key: `console:${command.id}`,
-    name: command.id,
-    description: command.title,
-    commandId: command.id,
-  }));
-  const consoleNames = new Set(input.runnableCommands.map((command) => command.id));
-  const providerEntries: CommandListEntry[] = [];
-  for (const group of input.providerGroups) {
-    for (const entry of group.entries) {
-      if (entry.kind === "skill" || consoleNames.has(entry.name)) {
-        continue;
+/** A local command, a provider word, a registry entry or a tool-server prompt. */
+export type CommandListEntry = Row &
+  (
+    | { readonly source: "console"; readonly commandId: string }
+    | {
+        readonly source: "provider";
+        readonly providerName: ProviderId;
+        readonly scope: string | undefined;
+        readonly enabled: boolean | undefined;
       }
-      providerEntries.push({
-        source: "provider",
-        // Keyed by the binding as well as the name: two bindings can each publish `review`, and
-        // a name-only key would collapse them into one row whose provenance depended on order.
-        key:
-          `provider:${group.binding.providerName}:` +
-          `${group.binding.providerAccountId}:${entry.name}`,
-        name: entry.name,
-        description: entry.description,
-        kind: entry.kind,
-        scope: entry.scope,
-        enabled: entry.enabled,
-        providerName: group.binding.providerName,
-        providerAccountId: group.binding.providerAccountId,
-      });
-    }
-  }
-  const skillEntries: CommandListEntry[] = [];
-  for (const skill of input.skills) {
-    const callForm = skill.callForms.find((form) => form.provider === input.providerName);
-    const isRunnable = skill.availability.some(
-      (availability) => availability.provider === input.providerName && availability.available,
-    );
-    if (skill.orphaned || !isRunnable || callForm === undefined) {
-      continue;
-    }
-    skillEntries.push({
-      source: "skill",
-      key: `skill:${skill.skillId}`,
-      name: skill.name,
-      description: skill.description ?? undefined,
-      callForm: callForm.callForm,
-      pick: { name: skill.name, folderPath: skill.folderPath },
-      origin: skill.origin,
-      originProvider: skill.originProvider,
-      pluginName: skill.pluginName,
-      scope: skill.scope,
-      // Only the addressed provider's own failure grays the row; another provider's leaves it live.
-      loadError: skill.loadErrors.find((failure) => failure.provider === input.providerName)
-        ?.reason,
+    | {
+        readonly source: "skill";
+        readonly skill: SkillListEntry;
+        readonly pick: QueuedSkillPick;
+        readonly callForm: string;
+        readonly hint: string | undefined;
+      }
+    | {
+        readonly source: "agent";
+        readonly agent: AgentDefinitionListEntry;
+        readonly callForm: string;
+      }
+    | { readonly source: "prompt"; readonly prompt: SessionServerPrompt }
+    | { readonly source: "argument"; readonly text: string }
+  );
+
+/** The command list's inputs at the instant of a read. */
+export interface CommandSources {
+  readonly runnableCommands: readonly Pick<CommandDefinition, "id" | "title">[];
+  readonly list: SessionProviderCommandList | undefined;
+  readonly skills: readonly SkillListEntry[];
+  readonly definitions: readonly AgentDefinitionListEntry[];
+  readonly projectId: string | undefined;
+  readonly providerName: ProviderId | undefined;
+}
+
+/** A project or user command may take a name the app normally claims. */
+export function providerOwns(list: SessionProviderCommandList | undefined, word: string): boolean {
+  return (
+    list?.commands.some(
+      (entry) =>
+        entry.kind === "command" &&
+        entry.name === word &&
+        (word === "new" || entry.scope === "project" || entry.scope === "user"),
+    ) === true
+  );
+}
+
+/** Only the current provider's bindings and this project's files can contribute rows. */
+export function composeCommandList(input: CommandSources): readonly CommandListEntry[] {
+  const { list, projectId, providerName } = input;
+  const commands: CommandListEntry[] = [];
+  const names = new Set<string>();
+  for (const command of input.runnableCommands) {
+    const name = consoleWord(command.id);
+    if (name === undefined || names.has(name) || providerOwns(list, name)) continue;
+    const offered =
+      name === "daybreak"
+        ? list?.commands.find(
+            (row) =>
+              row.kind === "command" &&
+              row.name === name &&
+              row.binding.providerName === providerName,
+          )
+        : undefined;
+    if (name === "daybreak" && offered === undefined) continue;
+    names.add(name);
+    commands.push({
+      source: "console",
+      key: "console:" + name,
+      name,
+      description: offered?.description ?? command.title,
+      commandId: command.id,
     });
   }
-  return [...consoleEntries, ...providerEntries, ...skillEntries];
-}
+  if (providerName === undefined) return commands;
 
-/**
- * Whether this entry cannot be acted on: the provider declared it disabled, or the skill failed to
- * load. `enabled` is three-valued on the wire, so the test is against `false` and never falsiness:
- * an absent flag read as disabled would report a state the provider never published. Shared so
- * the row and the key handler cannot spell the test two ways.
- */
-export function isDeclaredUnavailable(entry: CommandListEntry): boolean {
-  switch (entry.source) {
-    case "provider":
-      return entry.enabled === false;
-    case "skill":
-      return entry.loadError !== undefined;
-    case "console":
-      return false;
+  const skills: CommandListEntry[] = [];
+  const nativeNames = new Set<string>();
+  for (const skill of input.skills) {
+    if (
+      skill.orphaned ||
+      skill.place !== undefined ||
+      (skill.scope === "project" && skill.projectId !== projectId)
+    )
+      continue;
+    const form = skill.callForms.find((candidate) => candidate.provider === providerName);
+    if (form !== undefined) nativeNames.add(form.callForm.slice(1));
+    if (skill.originProvider === providerName) nativeNames.add(skill.name);
+    if (
+      skill.disabledInProvider.includes(providerName) ||
+      !skill.availability.some((choice) => choice.provider === providerName && choice.available)
+    )
+      continue;
+    const loadError = skill.loadErrors.find((failure) => failure.provider === providerName)?.reason;
+    if (form === undefined && loadError === undefined) continue;
+    skills.push({
+      source: "skill",
+      group: "Skills",
+      key: "skill:" + skill.skillId,
+      name: skill.name,
+      description: skill.description ?? undefined,
+      skill,
+      callForm: form?.callForm ?? "",
+      hint: form?.hint,
+      pick: { name: skill.name, folderPath: skill.folderPath },
+      loadError,
+    });
   }
+  for (const entry of list?.commands ?? []) {
+    if (
+      entry.binding.providerName !== providerName ||
+      entry.kind !== "command" ||
+      names.has(entry.name) ||
+      nativeNames.has(entry.name) ||
+      (consoleWord(entry.name) !== entry.name && names.has(consoleWord(entry.name) ?? ""))
+    )
+      continue;
+    names.add(entry.name);
+    commands.push({
+      source: "provider",
+      key: "provider:" + entry.name,
+      name: entry.name,
+      description: entry.description,
+      providerName,
+      scope: entry.scope,
+      enabled: entry.enabled,
+    });
+  }
+  commands.push(...skills);
+  const local = new Set(
+    input.definitions
+      .filter(
+        (entry) =>
+          entry.scope === "project" &&
+          entry.projectId === projectId &&
+          !entry.orphaned &&
+          !entry.disabledInProvider &&
+          entry.place === undefined,
+      )
+      .map((entry) => entry.callForms[providerName]?.text),
+  );
+  for (const agent of input.definitions) {
+    if (
+      agent.orphaned ||
+      agent.disabledInProvider ||
+      agent.place !== undefined ||
+      (agent.scope === "project" && agent.projectId !== projectId)
+    )
+      continue;
+    const callForm = agent.callForms[providerName]?.text;
+    if (callForm === undefined || (agent.scope === "global" && local.has(callForm))) continue;
+    commands.push({
+      source: "agent",
+      group: "Sidekicks",
+      key: "agent:" + agent.definitionId,
+      name: agent.name,
+      description: agent.description,
+      agent,
+      callForm,
+      loadError: agent.loadErrors.find((failure) => failure.provider === providerName)?.reason,
+    });
+  }
+  for (const prompt of list?.serverPrompts ?? []) {
+    commands.push({
+      source: "prompt",
+      group: prompt.serverName,
+      key: JSON.stringify(["prompt", prompt.serverName, prompt.name]),
+      name: prompt.name,
+      description: prompt.description ?? prompt.title,
+      prompt,
+    });
+  }
+  return commands;
 }
 
-/**
- * The entries whose name begins with what has been typed. Case-insensitive and a prefix rather
- * than the palette's subsequence matcher, because the line is parsed by its first word and a
- * loosely matched entry would be one the send path then refuses.
- */
+/** A load failure or an explicitly disabled row cannot be activated. */
+export function isDeclaredUnavailable(entry: CommandListEntry): boolean {
+  return entry.loadError !== undefined || (entry.source === "provider" && entry.enabled === false);
+}
+
+/** Match a word, its caught spellings and the provider's actual invocation form. */
 export function filterCommandList(
   entries: readonly CommandListEntry[],
   prefix: string,
 ): readonly CommandListEntry[] {
-  if (prefix.length === 0) {
-    return entries;
-  }
+  if (prefix === "") return entries;
   const wanted = prefix.toLowerCase();
-  return entries.filter((entry) => entry.name.toLowerCase().startsWith(wanted));
+  return entries.filter((entry) => {
+    const words = [entry.name];
+    switch (entry.source) {
+      case "console":
+        words.push(...aliasesOf(entry.name));
+        break;
+      case "skill":
+        words.push(entry.callForm.slice(1));
+        break;
+      case "agent":
+        words.push(entry.callForm);
+        break;
+      case "prompt":
+        words.push(entry.prompt.serverName + ":" + entry.name);
+        break;
+    }
+    return words.some((word) => word.toLowerCase().startsWith(wanted));
+  });
+}
+
+interface Row {
+  readonly name: string;
+  readonly key: string;
+  readonly description: string | undefined;
+  readonly loadError?: string | undefined;
+  readonly group?: string;
 }

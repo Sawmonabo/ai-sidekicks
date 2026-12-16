@@ -4,18 +4,21 @@
 //! is dropped and read again from the project's record when next opened.
 
 use std::collections::HashMap;
+use std::collections::hash_map::Entry;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::repo::clone::{
-    AskpassAnswer, CloneLine, CloneQuestionId, PROJECT_CLONE_LINE_MAX_LEN, ProjectCloneFailedStep,
+    AskpassAnswer, CloneLine, CloneQuestionId, PROJECT_CLONE_LINE_MAX_LEN,
+    ProjectCloneCancelRequest, ProjectCloneCanceledStep, ProjectCloneFailedStep,
     ProjectCloneProgress, ProjectCloneQuestion, ProjectCloneStatus,
 };
-use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_ipc::stream::latest_value::{
     LatestValueOutlet, LatestValueOutletId, LatestValueOutlets,
 };
+use sidekicks_std::keyed_wait::KeyedWaits;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::text_cut::cut_to_code_points;
 use tokio::sync::oneshot;
@@ -25,19 +28,10 @@ use crate::clone::askpass::broker::AskpassQuestion;
 use crate::clone::progress::LatestUpdateGate;
 use crate::schema::CloneOutcome;
 
-/// The git run a card follows.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum ActivityStep {
-    /// The clone itself.
-    Clone,
-    /// A large-files pull after it.
-    LargeFiles,
-}
-
 /// One git run a card follows: its stop, its latest progress, the questions git waits on, and the
 /// token cancelled once the run has ended and its last status is set.
 pub(crate) struct CloneActivity {
-    step: ActivityStep,
+    request: ProjectCloneCancelRequest,
     // Cancelled by the person's cancel alone; the service's stop has a token of its own.
     cancel: CancellationToken,
     progress: Option<ProjectCloneProgress>,
@@ -46,10 +40,10 @@ pub(crate) struct CloneActivity {
 }
 
 impl CloneActivity {
-    /// A run of `step` that has not begun, with its cancel and the token its end cancels.
-    pub(crate) fn new(step: ActivityStep) -> Self {
+    /// An activity with the exact identity a request must name to stop it.
+    pub(crate) fn new(request: ProjectCloneCancelRequest) -> Self {
         Self {
-            step,
+            request,
             cancel: CancellationToken::new(),
             progress: None,
             questions: Vec::new(),
@@ -123,17 +117,23 @@ impl CloneCard {
                 prompt: waiting.prompt.clone(),
                 masked: waiting.is_masked,
             });
-        let status = match activity.step {
-            ActivityStep::Clone => ProjectCloneStatus::Cloning {
+        let status = match &activity.request {
+            ProjectCloneCancelRequest::Start {
+                client_idempotency_key,
+            } => ProjectCloneStatus::Cloning {
+                client_idempotency_key: client_idempotency_key.clone(),
                 project_id,
                 progress,
                 question,
             },
-            ActivityStep::LargeFiles => ProjectCloneStatus::PullingLargeFiles {
-                project_id,
-                progress,
-                question,
-            },
+            ProjectCloneCancelRequest::LargeFiles { pull_id, .. } => {
+                ProjectCloneStatus::PullingLargeFiles {
+                    pull_id: *pull_id,
+                    project_id,
+                    progress,
+                    question,
+                }
+            }
         };
         self.publish(status);
     }
@@ -147,6 +147,8 @@ impl CloneCard {
 #[derive(Default)]
 pub(crate) struct CloneCards {
     cards: Mutex<HashMap<ProjectId, CloneCard>>,
+    /// Withdrawals waiting for the start lock, held until their keys are saved.
+    pub(crate) withdrawals: KeyedWaits<ClientUuid, ()>,
 }
 
 impl CloneCards {
@@ -168,34 +170,24 @@ impl CloneCards {
             .any(|card| card.destination_key.as_deref() == Some(destination_key))
     }
 
-    /// Opens a card for `outlet`'s reader, made at `status` read from the record when none is
-    /// open, sends the card's status to the reader now and keeps the reader for every update after;
-    /// answers the id its detach takes. Hands `outlet` back, opening nothing, when no card is open
-    /// and `status` reads cloning: the run it was read from has ended since, its card dropped, so
-    /// the record is to be read again.
+    /// Open the live card or fall back to a recorded end. A running record alone has no
+    /// cancellation identity, so the subscriber retries after the start has published its card.
     pub(crate) fn attach(
         &self,
         project_id: ProjectId,
-        status: ProjectCloneStatus,
+        status: Option<ProjectCloneStatus>,
         outlet: LatestValueOutlet<ProjectCloneStatus>,
     ) -> Result<LatestValueOutletId, LatestValueOutlet<ProjectCloneStatus>> {
         let mut cards = self.cards();
-        if !cards.contains_key(&project_id) && matches!(status, ProjectCloneStatus::Cloning { .. })
-        {
-            return Err(outlet);
-        }
-        Ok(attach_to_card(&mut cards, project_id, status, outlet))
-    }
-
-    /// Opens a card for `outlet`'s reader as [`attach`](Self::attach) does, made at `status`
-    /// whatever it reads when none is open.
-    pub(crate) fn attach_at(
-        &self,
-        project_id: ProjectId,
-        status: ProjectCloneStatus,
-        outlet: LatestValueOutlet<ProjectCloneStatus>,
-    ) -> LatestValueOutletId {
-        attach_to_card(&mut self.cards(), project_id, status, outlet)
+        let card = match cards.entry(project_id) {
+            Entry::Occupied(card) => card.into_mut(),
+            Entry::Vacant(slot) => match status {
+                Some(status) => slot.insert(CloneCard::new(status)),
+                None => return Err(outlet),
+            },
+        };
+        outlet.send(card.status.clone());
+        Ok(lock(&card.outlets).attach(outlet))
     }
 
     /// Lets one reader go, dropping the card once it has no reader and nothing running.
@@ -222,6 +214,15 @@ impl CloneCards {
             .or_insert_with(|| CloneCard::new(ProjectCloneStatus::Done { project_id }));
         if card.activity.is_some() {
             return false;
+        }
+        // A withdrawal may have arrived while the project record was being committed. Register
+        // an already-stopped run so it records its end and cleans up without starting Git.
+        if let ProjectCloneCancelRequest::Start {
+            client_idempotency_key,
+        } = &activity.request
+            && self.withdrawals.is_armed(client_idempotency_key)
+        {
+            activity.cancel.cancel();
         }
         card.activity = Some(activity);
         card.destination_key = destination_key;
@@ -252,10 +253,14 @@ impl CloneCards {
         drop_if_idle(&mut cards, project_id);
     }
 
-    /// Cancels the run on the project's card and answers its end token; `None` when nothing runs.
-    pub(crate) fn cancel(&self, project_id: ProjectId) -> Option<CancellationToken> {
+    /// Cancel only the exact activity named. An attached origin or a later retry owns no
+    /// activity under a reused project's other keys.
+    pub(crate) fn cancel(&self, request: &ProjectCloneCancelRequest) -> Option<CancellationToken> {
         let cards = self.cards();
-        let activity = cards.get(&project_id)?.activity.as_ref()?;
+        let activity = cards
+            .values()
+            .filter_map(|card| card.activity.as_ref())
+            .find(|activity| &activity.request == request)?;
         activity.cancel.cancel();
         Some(activity.ended.clone())
     }
@@ -346,21 +351,6 @@ impl CloneCards {
     }
 }
 
-// Keeps `outlet`'s reader on the project's card, made at `status` when none is open, and sends it
-// the card's status now.
-fn attach_to_card(
-    cards: &mut HashMap<ProjectId, CloneCard>,
-    project_id: ProjectId,
-    status: ProjectCloneStatus,
-    outlet: LatestValueOutlet<ProjectCloneStatus>,
-) -> LatestValueOutletId {
-    let card = cards
-        .entry(project_id)
-        .or_insert_with(|| CloneCard::new(status));
-    outlet.send(card.status.clone());
-    lock(&card.outlets).attach(outlet)
-}
-
 // Drops the project's card once it has no reader and nothing running, ending its gate.
 fn drop_if_idle(cards: &mut HashMap<ProjectId, CloneCard>, project_id: ProjectId) {
     if cards.get(&project_id).is_some_and(CloneCard::is_idle)
@@ -377,20 +367,18 @@ pub(crate) fn clone_line(text: &str) -> Option<CloneLine> {
     CloneLine::new(cut_to_code_points(&text, PROJECT_CLONE_LINE_MAX_LEN).to_owned()).ok()
 }
 
-/// The card a clone's recorded outcome reads as: running is cloning, a restart's cut is a clone
-/// failure with no line of git's.
+/// A recorded end. During a clone the live card alone holds the key needed to stop git.
 pub(crate) fn status_of_outcome(
     project_id: ProjectId,
     outcome: CloneOutcome,
     failure: Option<&str>,
-) -> ProjectCloneStatus {
-    match outcome {
-        CloneOutcome::Running => ProjectCloneStatus::Cloning {
+) -> Option<ProjectCloneStatus> {
+    Some(match outcome {
+        CloneOutcome::Running => return None,
+        CloneOutcome::Canceled => ProjectCloneStatus::Canceled {
             project_id,
-            progress: None,
-            question: None,
+            step: ProjectCloneCanceledStep::Clone,
         },
-        CloneOutcome::Canceled => ProjectCloneStatus::Canceled { project_id },
         CloneOutcome::Failed => ProjectCloneStatus::Failed {
             project_id,
             step: ProjectCloneFailedStep::Clone,
@@ -401,5 +389,5 @@ pub(crate) fn status_of_outcome(
             step: ProjectCloneFailedStep::Clone,
             failure_line: None,
         },
-    }
+    })
 }

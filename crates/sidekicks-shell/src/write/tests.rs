@@ -12,7 +12,7 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::registry::{HandlerError, TransportId};
 use sidekicks_platforms::Spawner;
-use sidekicks_terminal::test_support::KeepAllOutput;
+use sidekicks_terminal::raw::KeepAllOutput;
 use sidekicks_terminal::{
     CommandLine, PasteCut, ScreenListener, ShellCommand, SpawnRequest, TerminalAnswers,
     TerminalError, TerminalEvent, TerminalHandle, TerminalOutput, TerminalWriteError, Terminals,

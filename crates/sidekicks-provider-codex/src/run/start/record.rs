@@ -23,14 +23,12 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 
 use crate::attachments::compose_codex_message_input;
-use crate::capabilities::read_codex_service_model_catalog;
+use crate::capabilities::read_codex_turn_catalog;
 use crate::delivery::memory::{CodexStartingTurn, CodexTurnOpening};
-use crate::exec_relay::session_environments::{
-    SessionEnvironment, SessionEnvironmentKind, add_codex_session_environment,
-};
+use crate::exec_relay::session_environments::{SessionEnvironment, add_codex_session_environment};
 use crate::output_speed::{
-    CodexSettledOutputSpeed, arm_codex_run_output_speed, compose_codex_service_tier,
-    resolve_codex_output_speed_level,
+    CodexSettledOutputSpeed, arm_codex_run_output_speed, choose_speed, compose_codex_service_tier,
+    needs_speed_catalog,
 };
 use crate::permission_level::compose_codex_approvals_reviewer;
 use crate::run::routes::CodexRunRoutes;
@@ -226,7 +224,12 @@ pub(crate) async fn begin_codex_turn_start(
             run_id: begin.run_id,
         });
     }
-    if task.routing.gate().is_intended_close_signaled() {
+    if dependencies
+        .run_routes
+        .binding_for(begin.run_id)
+        .is_some_and(|binding| binding.agent_id != record.lead_agent_id)
+        || task.routing.gate().is_intended_close_signaled()
+    {
         return CodexTurnBeginAnswer::Refused(no_live_session_refusal(session_id));
     }
     if let Some(is_held) = record
@@ -380,20 +383,33 @@ pub(crate) async fn compose_run_turn(
         .output_speed
         .clone()
         .or_else(|| record.output_speed_request.clone());
-    let sent_output_speed =
-        resolve_output_speed(connection, &model, output_speed_request.clone()).await?;
-    let output_speed_for_turn =
-        resolve_output_speed(connection, &model, turn.output_speed_for_turn.clone()).await?;
+    let access = crate::daybreak::access(&record.service, &record.provider_account_id).await?;
+    let (catalog, programs) = if access.is_some()
+        || needs_speed_catalog(output_speed_request.as_deref())
+        || needs_speed_catalog(turn.output_speed_for_turn.as_deref())
+    {
+        read_codex_turn_catalog(connection, Some(&model))
+            .await
+            .map_err(CodexError::Driver)?
+    } else {
+        (Vec::new(), None)
+    };
+    let sent_output_speed = choose_speed(&catalog, &model, output_speed_request.clone());
+    let output_speed_for_turn = choose_speed(&catalog, &model, turn.output_speed_for_turn.clone());
+    let cyber_access_program =
+        crate::daybreak::choose_program(access, record.daybreak_enabled, programs, &model)?;
     let environment_id = add_codex_session_environment(
         &record.service,
         connection,
-        SessionEnvironment {
-            session_id: record.session_id,
-            kind: SessionEnvironmentKind::Conversation,
-        },
+        SessionEnvironment::conversation(
+            record.session_id,
+            record.thread_settings.agent.as_deref(),
+        ),
     )
     .await?;
     let params = CodexTurnStartParams {
+        cyber_access_program,
+        skill_pack: std::sync::Arc::clone(&record.thread_settings.skill_pack),
         thread_id: record.thread_id.clone(),
         input: compose_codex_message_input(&turn.messages),
         approvals_reviewer: Some(
@@ -678,18 +694,4 @@ async fn abandon_unclear_turn(
         .report();
     }
     dependencies.disposal.dispose(record.session_id);
-}
-
-async fn resolve_output_speed(
-    connection: &CodexAppServerConnection,
-    model: &str,
-    level: Option<String>,
-) -> Result<Option<String>, CodexError> {
-    resolve_codex_output_speed_level(
-        || read_codex_service_model_catalog(connection),
-        model,
-        level,
-    )
-    .await
-    .map_err(CodexError::Driver)
 }

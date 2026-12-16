@@ -15,6 +15,7 @@ use crate::provider::account::record::ProviderAccountId;
 use crate::provider::id::ProviderId;
 use crate::session::id::SessionId;
 use crate::session::methods::SessionTargetRequest;
+use crate::session::restore::SnapshotId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::web_address::HttpsAddress;
 use crate::wire::integer::BoundedInt;
@@ -77,9 +78,14 @@ pub struct CloudAccountNotEntitledDetails {
 )]
 pub enum CloudBringBack {
     /// All of it was applied.
-    Applied {},
+    Applied {
+        /// The file checkpoint immediately before this attempt was applied.
+        snapshot_id: SnapshotId,
+    },
     /// Part of it was applied.
     Partial {
+        /// The file checkpoint immediately before this attempt was applied.
+        snapshot_id: SnapshotId,
         /// The paths it skipped.
         skipped_paths: Vec<FilesystemPath>,
         /// The paths in conflict.
@@ -175,6 +181,8 @@ cloud_task! {
 pub struct CloudSession {
     /// Always `session`.
     pub kind: CloudSessionKind,
+    /// The name the provider gave the conversation, also used when importing it.
+    pub title: NonEmptyText,
     /// The cloud session.
     pub task_id: CloudTaskId,
     /// The session that sent it.
@@ -210,6 +218,28 @@ pub struct CloudTaskLink {
     pub task_id: CloudTaskId,
     /// The account it runs under.
     pub provider_account_id: ProviderAccountId,
+    /// What to follow until a task first appears in its provider's list. Sessions need no poll.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "CloudTaskSubmission")]
+    pub submission: Option<CloudTaskSubmission>,
+}
+
+/// A submitted task's launch details, so polling can resume even before its first report.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CloudTaskSubmission {
+    /// The provider the task was started on.
+    pub provider: ProviderId,
+    /// Its address as printed by the provider.
+    pub url: HttpsAddress<{ usize::MAX }>,
+    /// The environment the task runs in.
+    pub environment: CloudEnvironmentLabel,
+    /// How many attempts were requested.
+    pub attempts: CloudTaskAttempt,
 }
 
 /// `cloud.task.start`: sends one message to the session's provider's cloud instead of to the
@@ -250,6 +280,16 @@ pub struct CloudTaskStartResponse {
     pub task_id: CloudTaskId,
 }
 
+/// Which controls the composer shows for this provider's cloud.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum CloudWorkKind {
+    /// The person picks an environment and an attempt count.
+    Task,
+    /// The person sends the prompt alone.
+    Session,
+}
+
 /// Whether the session can send to its provider's cloud, read from stored data with no process:
 /// absent, unavailable for one of two reasons, or available.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -269,12 +309,17 @@ pub enum CloudTaskAvailability {
         reason: CloudAccountNotEntitledReason,
         /// The session's provider, whose own sentence the row draws.
         provider: ProviderId,
+        /// The driver's explanation of which sign-in to use.
+        message: String,
     },
     /// The provider needs a GitHub remote and the project has none: the row is grayed with this
     /// reason.
     GithubRemoteRequired {},
     /// The session can send to its provider's cloud.
-    Available {},
+    Available {
+        /// Which controls the composer offers.
+        kind: CloudWorkKind,
+    },
 }
 
 /// The environment labels the composer offers.
@@ -365,6 +410,16 @@ pub enum CloudTaskApplyResponse {
     },
 }
 
+/// A file checkpoint saved for a cloud task before Git changes the checkout.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct CloudTaskCheckpointedPayload {
+    /// Which task is being brought back.
+    pub task_id: CloudTaskId,
+    /// The checkpoint that can undo this application.
+    pub snapshot_id: SnapshotId,
+}
+
 /// The `cloud.task.updated` payload: cloud work was sent, its provider reported a new state, or it
 /// was brought back. It carries the whole work as it now stands, so the session's record of its
 /// cloud work is the latest of these per id.
@@ -420,7 +475,7 @@ methods! {
             mutating: false,
             params: CloudTaskReadRequest,
             result: CloudWork,
-            refusals: [CloudTaskNotFound],
+            refusals: [CloudTaskNotFound, CloudTaskNotReady],
         },
         /// Reads a ready task's diff.
         CloudTaskDiffRead = query "cloud.task.diff.read" {
@@ -440,7 +495,13 @@ methods! {
             mutating: true,
             params: CloudTaskAttemptRequest,
             result: CloudTaskApplyResponse,
-            refusals: [CloudTaskNotFound],
+            refusals: [
+                CloudTaskNotFound,
+                CloudTaskAttemptMissing,
+                CloudTaskNotReady,
+                CloudTaskApplyFailed,
+                ProviderUnavailable,
+            ],
         },
     ];
 }
@@ -459,6 +520,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<CloudTaskStartRequest>(),
         Definition::read::<CloudTaskStartResponse>(),
         Definition::read::<CloudTaskLink>(),
+        Definition::read::<CloudTaskSubmission>(),
+        Definition::read::<CloudWorkKind>(),
         Definition::read::<CloudTaskAvailability>(),
         Definition::read::<CloudEnvironmentListResponse>(),
         Definition::read::<CloudTaskSubscribeFrame>(),
@@ -466,6 +529,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<CloudTaskAttemptRequest>(),
         Definition::read::<CloudTaskDiffReadResponse>(),
         Definition::read::<CloudTaskApplyResponse>(),
+        Definition::read::<CloudTaskCheckpointedPayload>(),
         Definition::read::<CloudTaskUpdatedPayload>(),
     ],
     constants: TS_CONSTANTS,

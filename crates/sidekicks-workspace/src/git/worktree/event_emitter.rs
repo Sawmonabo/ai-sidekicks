@@ -93,13 +93,8 @@ impl WorktreeEventEmitter {
         restored_from: Option<RemovedWorktreeId>,
         mut linkage: SessionEventLinkage,
     ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
-        let bound = SessionEventDraft::new(
-            lifecycle_payload(WorktreeTransition::Bound, input.clone()),
-            SessionEvent::WorktreeBound,
-        )?;
-        linkage
-            .preceding_events
-            .push(created_draft(input, restored_from)?);
+        let (created, bound) = creation_drafts(input, restored_from)?;
+        linkage.preceding_events.push(created);
         self.append(bound, linkage).await
     }
 
@@ -251,6 +246,18 @@ fn lifecycle_payload(
         state: transition.state(),
         actor: Some(input.actor),
     }
+}
+
+/// Makes the two lifecycle events for a tree whose binding lands with its creation.
+pub(crate) fn creation_drafts(
+    input: EmitWorktreeEventInput,
+    restored_from: Option<RemovedWorktreeId>,
+) -> Result<(SessionEventDraft, SessionEventDraft), SessionEventDraftError> {
+    let bound = SessionEventDraft::new(
+        lifecycle_payload(WorktreeTransition::Bound, input.clone()),
+        SessionEvent::WorktreeBound,
+    )?;
+    Ok((created_draft(input, restored_from)?, bound))
 }
 
 fn created_draft(

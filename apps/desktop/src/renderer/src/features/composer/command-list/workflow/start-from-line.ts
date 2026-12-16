@@ -1,5 +1,5 @@
 // Starting a workflow from the line by the name a person types. The registry's `run()` takes no
-// argument, so `hooks/useWorkflowStartHandlers.ts` hands the executor a line handler for the root
+// argument, so `line-handlers.ts` hands the executor a line handler for the root
 // id, which it prefers over `invoke`. The name is matched against the whole enumeration, never
 // guessed: `workflow.run.start` needs a `workflowVersionId` a person cannot type, and the start
 // uses that entry's own `latestWorkflowVersionId`. Each line is one start under its own fresh

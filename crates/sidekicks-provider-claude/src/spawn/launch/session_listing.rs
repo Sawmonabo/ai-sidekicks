@@ -42,6 +42,7 @@ pub(crate) async fn read_claude_session_listing(
     provider_account_id: ProviderAccountId,
     has_managed_mcp_file: bool,
     definitions: &[SubagentDefinition],
+    pack: &sidekicks_provider::driver::session_pack::SkillPack,
 ) -> Result<ClaudeSessionListing, ClaudeLaunchError> {
     let short = ClaudeShortProcess::start(
         launcher,
@@ -50,6 +51,7 @@ pub(crate) async fn read_claude_session_listing(
         working_directory,
         Some(provider_account_id),
         None,
+        Some(pack),
     )
     .await?;
     // Sent first and alone, so its wait for the command load is cut short by no other request.

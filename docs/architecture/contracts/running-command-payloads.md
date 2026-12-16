@@ -4,14 +4,17 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 
 ## Running-Command Method Registry (Plan-003)
 
-The console's window onto the shell commands an agent started. The provider decides how a command runs and the console never forces it — it sets no time limit of its own, never chooses foreground or background for a command, and never reports a command's processor or memory use. What the console adds is one live view with four acts, the `agent.command.*` calls riding the **daemon JSON-RPC transport only**: the running set is the daemon's own, folded from what each provider's driver reports — Claude Code's whole-set change notification (which a repeated handshake also returns after a reconnect), Codex's background-terminal listing — so a reconnect converges without a client reconciling two readings.
+The console's window onto the shell commands an agent started. The provider decides how a command runs and the console never forces it — it sets no time limit of its own, never chooses foreground or background for a command, and never reports a command's processor or memory use. The console reads and controls that live set through the `agent.command.*` calls over the **daemon JSON-RPC transport only**. The running set is the daemon's own, folded from what each provider's driver reports — Claude Code's whole-set change notification (which a repeated handshake also returns after a reconnect), Codex's background-terminal listing — so a reconnect converges without a client reconciling two readings.
 
 | Method | Procedure type | Request schema | Response schema |
 | --- | --- | --- | --- |
 | `agent.command.subscribe` | `subscription` | `AgentCommandSubscribeRequest` | `SubscribeAcknowledgmentResponse`, then `AgentCommandSubscribeFrame` frames |
-| `agent.command.stop` | `mutation` | `AgentCommandStopRequest` | `AgentCommandStopResponse` |
+| `agent.command.locate` | `query` | `AgentCommandRequest` | `AgentCommandLocation` |
+| `agent.command.stop` | `mutation` | `AgentCommandRequest` | `AgentCommandStopResponse` |
 | `agent.command.background` | `mutation` | `AgentCommandBackgroundRequest` | `AgentCommandBackgroundResponse` |
 | `agent.command.write` | `mutation` | `AgentCommandWriteRequest` | `NullPayload` |
+
+A press on a running command's name opens its tool call. The window matches the command by `runId` and `toolCallId`. If the opening has left the window, `agent.command.locate` looks it up in the session's readable log using the command in that session's live set. It returns `session.notFound` for a missing session or `transcript.row.notFound` when there is no matching opening.
 
 `agent.command.subscribe` is a subscription and not a read, because the set changes without anyone asking and a command can outlive the turn that started it. `agent.command.background` moves a command or a helper. Its `command` target acts only on a row that carries `Move to background`, which the row's `canMoveToBackground` says the session's provider offers for that command: today Claude Code's driver offers it on a command its agent waits on in the foreground, and Codex's on none, because every Codex command already streams. Its `helper` target is Ctrl+B in a helper's transcript: it names a provider's own helper as the session's agent tree does, by the run it runs in and its handle, and moves it when a thread waits on it in the foreground: on Claude Code through its own background request on the call that started it; on Codex by steering one short note into the turn of the conversation whose open wait waits on it, saying the person moved the agents it waits on to the background, to carry on without waiting, and that they keep running. Codex's newer multi-agent wait waits on every live helper of its conversation and wakes on that steer, so once Codex takes the note each of them is recorded in the background; the note is the app's, never a message of the person's, so it reaches no queue, draft, search or undo point, and a later wait on that conversation waits on them again and ends their move. A handle the tree does not hold under that run is refused `agent.childRun.notFound`, a helper already in the background or finished `agent.command.notInForeground` (so is a helper a resumed Claude Code process carries on: the call that waited on it ended with the earlier process, and the resumed one runs it with no call waiting, which is Claude Code's resume and no fault of the move; so is a Codex helper whose conversation has no wait open, or whose open wait a move already steered), a Codex helper its older multi-agent tools spawned, whose wait wakes on no steer, `provider.capability.unsupported`, and Codex's own refusal of the steer comes back in Codex's words. Each driver declares whether it moves a command and whether it moves a helper (the capability flags `commandBackground` and `helperBackground`), and the daemon refuses either target `provider.capability.unsupported` from that declaration, before it looks for the command or the helper. Where the driver puts none the control does not exist — absent rather than disabled — so the verb is never dispatched there and a word typed for it is answered by the console with one row rather than a refused call. `agent.command.write` carries what the person typed on a command's input line, or `End input`. A command that can take input, a Codex command given a terminal or one an agent ran with `shell_run`, carries that line for its whole run, so a write is taken whether or not the command is waiting; the waiting signal only brings the line forward and marks the session waiting. `End input` ends the command's input as end of file does on a terminal. A git or ssh prompt that would open the terminal raises the same input line with the prompt's own words, on any command, and there `End input` answers the prompt with nothing, as closing the prompt would. Stop, background and write are each refused with `provider.unavailable` when the session's provider cannot take the act now and with `provider.timeout` when it gave no answer in time, as run control's acts are; a stop answers `stopped: true` only once the provider has acknowledged it.
 
@@ -33,6 +36,8 @@ The console's window onto the shell commands an agent started. The provider deci
 interface RunningCommand {
   commandId: string;
   runId: RunId;
+  // The call that started it, when the provider reports the association.
+  toolCallId?: ToolCallId;
   name: string;
   startedAt: string;
   waitingInForeground: boolean;
@@ -71,14 +76,21 @@ type AgentCommandSubscribeFrame =
   | { kind: "commands"; sessionId: SessionId; commands: RunningCommand[] }
   | { kind: "output"; sessionId: SessionId; commandId: string; data: string };
 
+interface AgentCommandRequest {
+  sessionId: SessionId;
+  commandId: string;
+}
+interface AgentCommandLocation {
+  // Read the session window around this cursor.
+  cursor: EventCursor;
+  // Read a child run forward from here to include the opening as its first row.
+  afterCursor: EventCursor;
+}
+
 // Ending a command is never a bare failure to the agent: the row records that the person ended it,
 // and the agent receives one short message naming the stopped command, so its next step reads an
 // instruction rather than an unexplained error. Stopping every command in a session is this same
 // verb once per running command — there is no sweep verb, and nothing here touches an agent.
-interface AgentCommandStopRequest {
-  sessionId: SessionId;
-  commandId: string;
-}
 interface AgentCommandStopResponse {
   commandId: string;
   // True once the provider acknowledged the stop.

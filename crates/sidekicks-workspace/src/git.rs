@@ -2,11 +2,13 @@
 //! branch-name pattern's check, a repository's exclude list, the objects an index names, turn
 //! snapshots and worktrees.
 
+pub mod apply;
 pub mod branch_name_pattern;
 pub mod cat_file;
 pub mod exclude;
 pub mod index_objects;
 pub mod process;
+pub mod repository;
 pub mod turn_snapshot;
 pub mod worktree;
 

@@ -44,12 +44,9 @@ use crate::definitions::stored_document::parse_stored_workflow_body;
 use crate::definitions::versions::history::WorkflowVersions;
 use crate::engine::tick::{RunGraph, RunGraphError};
 use crate::kinds::NodeKindTable;
+use crate::kinds::code::Program;
 
 // The workflow's pinned test items and its provider.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 const DEFINITION_SCOPE_SQL: &str =
     "SELECT pin_data_json, provider FROM workflow_definitions WHERE id = ?1";
 
@@ -60,10 +57,6 @@ impl WorkflowRunStarter {
     // declared inputs but on a retry, which reuses its source run's, a project's repository for
     // the steps that need one, the workflow's provider for the steps that run in its sandbox, the
     // run's graph, then the pins a run of `pins_mode` honors, hashed.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     pub(super) async fn check(
         &self,
         start: &WorkflowRunStart,
@@ -113,7 +106,20 @@ impl WorkflowRunStarter {
                 return Err(start_denied(&errors).into());
             }
         }
-        let session = session?;
+        let mut session = session?;
+        if (start.arrival == WorkflowStartArrival::Trigger
+            && start.receipt.is_none()
+            && start.parent_step.is_none())
+            || start
+                .receipt
+                .as_ref()
+                .is_some_and(|receipt| receipt.own_folder)
+        {
+            // An unattended run has a session for its history, but no chat checkout.
+            session.shape = SessionShape::Chat;
+            session.working_folder = None;
+            session.repository = None;
+        }
         // A project session's run works in that session's repository, so it names no other.
         if start.project_id.is_some() && session.shape == SessionShape::Project {
             return Err(DomainError::new(
@@ -168,8 +174,20 @@ impl WorkflowRunStarter {
         let works_in_repository = session.shape == SessionShape::Project || project_root.is_some();
         let (nodes, graph) =
             check_run_graph(&self.kinds, &body, works_in_repository, provider.is_some())?;
+        if body.nodes.iter().any(|node| Program::of(node).is_some()) {
+            let locks = self
+                .pool
+                .read(ReadLength::Short, move |connection| {
+                    Ok::<_, WorkflowRunStartError>(
+                        WorkflowVersions::new(connection).locks(workflow_version_id)?,
+                    )
+                })
+                .await?;
+            locks.check(&body.nodes)?;
+        }
         let pins = hash_run_pins(pin_data_json.as_deref(), pins_mode)?;
         Ok(CheckedStart {
+            fire: None,
             definition_id: version.definition_id,
             workflow_name: body.name,
             trigger_node: WorkflowRunTrigger {
@@ -195,10 +213,6 @@ impl WorkflowRunStarter {
 /// `workflow.run.nodeKindUnavailable` for each node whose kind the table does not list at its
 /// version, then `workflow.run.handleUndeclared` for each edge end its node's kind does not
 /// declare.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 pub(crate) fn check_run_graph(
     kinds: &NodeKindTable,
     body: &WorkflowDocumentHashedBody,
@@ -274,10 +288,6 @@ pub(crate) fn check_run_graph(
 /// The items a trigger declaring `declared` starts on, given `input`: one item of the declared
 /// inputs' values filled from `input`'s first item, or `input` itself where it declares none.
 /// Refuses `workflow.run.inputRequired` for an input left unfilled or a value that does not fit.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 pub(super) fn fill_start_items(
     declared: &[WorkflowTriggerInput],
     input: &[WorkflowItem],
@@ -301,10 +311,6 @@ pub(super) fn fill_start_items(
 }
 
 // The workflow's stored pins and its provider.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 fn read_definition_scope(
     connection: &Connection,
     definition_id: WorkflowDefinitionId,
@@ -318,10 +324,6 @@ fn read_definition_scope(
 
 /// The refusal of a start the workflow start rule denied, with the rule's errors when it gave
 /// any.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 fn start_denied(errors: &[String]) -> DomainError {
     let refusal = DomainError::new(
         "This workflow may not start: a rule stops it.",
@@ -336,10 +338,6 @@ fn start_denied(errors: &[String]) -> DomainError {
 
 // The refusal naming `node_ids`, whose kinds the table does not list at their versions; at least
 // one.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 fn node_kind_unavailable(node_ids: Vec<WorkflowNodeId>) -> DomainError {
     DomainError::new(
         "The workflow holds a step whose kind this daemon no longer offers at its version.",
@@ -352,10 +350,6 @@ fn node_kind_unavailable(node_ids: Vec<WorkflowNodeId>) -> DomainError {
 
 // The refusal naming each edge end in `ends` whose handle its node's kind does not declare; at
 // least one.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 fn handle_undeclared(ends: Vec<(WorkflowNodeId, NonEmptyText)>) -> DomainError {
     let (node_ids, handles) = ends.into_iter().unzip();
     DomainError::new(
@@ -370,10 +364,6 @@ fn handle_undeclared(ends: Vec<(WorkflowNodeId, NonEmptyText)>) -> DomainError {
 
 // Each main edge end in `edges` whose handle its node's kind does not declare on that side, in edge
 // order, each once; an edge with a tool end is left out, as the graph leaves it out.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 fn undeclared_handles(
     nodes: &HashMap<WorkflowNodeId, WorkflowNode>,
     edges: &[WorkflowEdge],

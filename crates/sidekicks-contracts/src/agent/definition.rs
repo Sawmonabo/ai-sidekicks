@@ -128,7 +128,7 @@ pub enum AgentAccentHue {
 
 /// One matcher's handlers under a hook event, in the canonical hook form each driver translates
 /// into its provider's own.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct AgentHookGroup {
     /// Which calls the handlers run on; absent runs them on every call.
@@ -334,6 +334,16 @@ definition_record! {
     pub struct AgentDefinition { bindings: AgentDefinitionBindings, }
 }
 
+/// One execution provider's identifier and the exact words that mention it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct AgentDefinitionCallForm {
+    /// Name reported by an active child.
+    pub identifier: NonEmptyText,
+    /// Name with the driver's mention prefix.
+    pub text: NonEmptyText,
+}
+
 definition_record! {
     /// One definition as the list serves it: the record, where it lives, and its provider facts,
     /// none excluding another, since an orphaned record can also carry a load error.
@@ -349,6 +359,8 @@ definition_record! {
     #[schemars(transform = add_project_scope_rule)]
     pub struct AgentDefinitionListEntry {
         bindings: AgentListedBindings,
+        /// The exact invocation spelling in each provider's session.
+        pub call_forms: Record<ProviderId, AgentDefinitionCallForm>,
         /// Which files it came from.
         pub origin: AgentDefinitionOrigin,
         /// The provider whose own agent files hold it, exactly when `origin` is `provider`.
@@ -388,6 +400,10 @@ definition_record! {
         )]
         #[schemars(with = "WslPlace")]
         pub place: Option<WslPlace>,
+        /// The memory folder left in place on deletion, when its location is known.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[schemars(with = "FilesystemPath")]
+        pub memory_path: Option<FilesystemPath>,
         /// A provider's file was renamed or deleted outside the app; the record keeps its extras
         /// until it is reattached or discarded.
         pub orphaned: bool,
@@ -445,6 +461,22 @@ pub struct AgentResolvedConfiguration {
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<Vec<ToolName>>")]
     pub tool_allowlist: Option<Vec<ToolName>>,
+    /// The hooks in effect at start.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<AgentHooks>")]
+    pub hooks: Option<AgentHooks>,
+    /// The memory scope in effect at start.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<AgentMemoryScope>")]
+    pub memory_scope: Option<AgentMemoryScope>,
+    /// The packed name whose notes follow this agent across providers and restarts.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<NonEmptyText>")]
+    pub memory_name: Option<NonEmptyText>,
+    /// The agent's own turn limit.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<SafeInt<1>>")]
+    pub turn_cap: Option<SafeInt<1>>,
     /// The instructions as applied.
     pub instructions: String,
     /// The goal as applied.
@@ -479,6 +511,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentDefinitionOrigin>(),
         Definition::read::<ProviderLoadError>(),
         Definition::read::<AgentDefinition>(),
+        Definition::read::<AgentDefinitionCallForm>(),
         Definition::read::<AgentDefinitionListEntry>(),
         Definition::read::<AgentResolvedConfiguration>(),
         Definition::read::<requests::AgentDefinitionListResponse>(),
@@ -556,6 +589,7 @@ mod tests {
             "sourcePath": "/tmp/agents/reviewer.md",
             "orphaned": false,
             "disabledInProvider": false,
+            "callForms": {"claude":{"identifier":"sidekicks:reviewer","text":"@agent-sidekicks:reviewer"}},
             "loadErrors": load_errors,
         });
         let bytes = serde_json::to_vec(&sent).expect("the case serializes");

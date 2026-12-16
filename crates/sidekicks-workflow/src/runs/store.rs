@@ -5,50 +5,162 @@
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, Row, named_params};
+use sidekicks_contracts::session::cost::UsdMicros;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_contracts::workflow::definition::document::{WorkflowDefinitionId, WorkflowEdge};
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::list::{WorkflowRunListCursor, WorkflowRunListRequest};
-use sidekicks_contracts::workflow::run::records::WorkflowChainRoot;
+use sidekicks_contracts::workflow::run::records::{
+    WorkflowChainQuestion, WorkflowChainRoot, WorkflowLiveStep, WorkflowRunReview,
+};
+use sidekicks_contracts::workflow::run::snapshot::WorkflowRunEpoch;
 use sidekicks_contracts::workflow::run::status::{WorkflowStepStatus, WorkflowWaitCause};
+use sidekicks_contracts::workflow::run::step::record::WorkflowCost;
 use sidekicks_store::database::statement::json_list_value;
 use sidekicks_store::database::stored_column::{
-    closed_word, optional_text_column, safe_int_column, text_column,
+    closed_word, optional_safe_int_column, optional_text_column, safe_int_column, text_column,
 };
 
 use crate::not_found::WorkflowNotFound;
 use crate::runs::invalid_cursor::{UnresolvableCursorReason, WorkflowCursorUnresolvable};
 use crate::runs::record::{
-    RUN_COLUMNS, STEP_COLUMNS, StoredInstantBound, StoredWorkflowRun, StoredWorkflowStep, column,
-    stored_instant_bound, stored_run_from_row, stored_step_from_row,
+    RUN_COLUMNS, RUN_EPOCH_SQL, STEP_COLUMNS, StoredInstantBound, StoredWorkflowRun,
+    StoredWorkflowStep, chain_question_waiting_condition, column, stored_instant_bound,
+    stored_run_from_row, stored_step_from_row,
 };
 use crate::runs::spent_account::spent_account_columns;
 
-/// The statements a `WorkflowRunStore` prepares on a read connection: the run read and the runs
-/// list.
-pub const WORKFLOW_RUN_STORE_STATEMENT_CAPACITY: usize = 2;
+mod methods;
+mod outputs;
+mod responses;
 
-// The run's row once per step, or once with null step columns for a run with no step yet.
+pub use self::methods::register_run_reads;
+pub(crate) use methods::ReadError;
+
+/// Prepared reads for one run, the runs list and a run's output summaries.
+pub const WORKFLOW_RUN_STORE_STATEMENT_CAPACITY: usize = 3;
+
+// Read the live step and cost the same way in the list and on the run page. The first
+// billed step identifies the account on a run whose steps used several.
+const RUN_TOTALS: &str = "live.execution_index AS live_index,
+    CASE WHEN live.node_id IS NOT NULL THEN
+      1 + json_array_length(version.definition_body, '$.nodes') END AS node_count,
+    CASE WHEN live.node_id = json_extract(version.definition_body, '$.trigger.id')
+      THEN json_extract(version.definition_body, '$.trigger.name')
+      WHEN live.node_id IS NOT NULL THEN
+        (SELECT json_extract(node.value, '$.name')
+           FROM json_each(version.definition_body, '$.nodes') AS node
+          WHERE json_extract(node.value, '$.id') = live.node_id)
+    END AS live_name,
+    (SELECT SUM(cost_usd_micros) FROM workflow_steps
+      WHERE workflow_run_id = run.id) AS run_cost,
+    (SELECT cost_account_id FROM workflow_steps
+      WHERE workflow_run_id = run.id AND cost_account_id IS NOT NULL
+      ORDER BY execution_index LIMIT 1) AS cost_account";
+
+static LIVE_STEP: LazyLock<String> = LazyLock::new(|| {
+    let waiting = <&'static str>::from(WorkflowStepStatus::Waiting);
+    let running = <&'static str>::from(WorkflowStepStatus::Running);
+    let memory = <&'static str>::from(WorkflowStepStatus::WaitingMemory);
+    let pending = <&'static str>::from(WorkflowStepStatus::Pending);
+    format!(
+        "LEFT JOIN workflow_steps AS live
+      ON live.workflow_run_id = run.id
+     AND live.execution_index = (
+       SELECT execution_index FROM workflow_steps WHERE workflow_run_id = run.id
+         AND status IN ('{waiting}', '{running}', '{memory}', '{pending}')
+       ORDER BY CASE status
+         WHEN '{waiting}' THEN 0 WHEN '{running}' THEN 1 WHEN '{memory}' THEN 2 ELSE 3 END,
+         execution_index LIMIT 1)"
+    )
+});
+
+// A person's answer is committed together with its resume. An approval's gate event
+// immediately precedes the resume, and a form or reply's question settlement follows it.
+// Read the immutable receipts once for the run to keep repeated nodes and attempts apart.
 static READ_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT {RUN_COLUMNS},
-    root.id AS root_run_id, root_version.definition_id AS root_definition_id,
-    json_extract(root_version.definition_body, '$.name') AS root_workflow_name,
-    root.started_at AS root_started_at, root.chain_run_count AS root_run_count,
-    EXISTS (SELECT 1 FROM run_execution_contexts AS context WHERE context.run_id = run.id)
-      AS execution_context_captured,
+        r#"WITH selected AS MATERIALIZED (
+      SELECT {RUN_COLUMNS}, {RUN_TOTALS}, {RUN_EPOCH_SQL} AS epoch,
+        json_extract(version.definition_body, '$.edges') AS edges,
+        root.id AS root_run_id, root_version.definition_id AS root_definition_id,
+        json_extract(root_version.definition_body, '$.name') AS root_workflow_name,
+        root.started_at AS root_started_at, root.chain_run_count AS root_run_count,
+        fix.session_id AS fix_session_id,
+        (run.chain_root_run_id = run.id AND {chain_wait}) AS chain_wait,
+        answer.outcome AS chain_decision, answer.resolved_at AS chain_at,
+        json_extract(answer.decision_context, '$.runCount') AS chain_count
+      FROM workflow_runs AS run
+      JOIN workflow_versions AS version ON version.id = run.workflow_version_id
+      LEFT JOIN workflow_runs AS root
+        ON root.id = run.chain_root_run_id AND root.chain_run_count IS NOT NULL
+      LEFT JOIN workflow_versions AS root_version ON root_version.id = root.workflow_version_id
+      LEFT JOIN workflow_fix_sessions AS fix ON fix.workflow_run_id = run.id
+      LEFT JOIN workflow_gate_resolutions AS answer
+        ON answer.workflow_run_id = run.id AND answer.node_id IS NULL
+      {live}
+      WHERE run.id = @run_id
+    ), answers AS MATERIALIZED (
+      SELECT json_extract(resumed.payload, '$.executionIndex') AS position,
+        resumed.occurred_at AS at,
+        CASE WHEN gate.type IS NOT NULL THEN json_extract(gate.payload, '$.outcome')
+          ELSE json_extract(question.payload, '$.outcome') END AS kind
+      FROM selected
+      JOIN session_events AS resumed ON resumed.session_id = selected.run_session_id
+        AND resumed.workflow_run_id = selected.run_id AND resumed.type = 'workflow.phase.resumed'
+      LEFT JOIN session_events AS gate ON gate.session_id = resumed.session_id
+        AND gate.sequence = resumed.sequence - 1 AND gate.workflow_run_id = resumed.workflow_run_id
+        AND gate.type = 'workflow.gate.resolved' AND json_extract(gate.payload, '$.nodeId') IS NOT NULL
+      LEFT JOIN session_events AS question ON question.session_id = resumed.session_id
+        AND question.sequence = resumed.sequence + 1 AND question.type = 'question.wait.settled'
+        AND json_extract(question.payload, '$.outcome') = 'answered'
+      WHERE gate.type IS NOT NULL OR question.type IS NOT NULL
+    ), agents AS MATERIALIZED (
+      SELECT json_extract(queued.payload, '$.workflow.step.executionIndex') AS position,
+        json_extract(queued.payload, '$.workflow.step.nodeId') AS node,
+        json_extract(queued.payload, '$.workflow.step.attempt') AS attempt,
+        json_extract(queued.payload, '$.resolvedAgent.resolvedConfiguration') AS configuration
+      FROM selected
+      JOIN runs AS child ON child.session_id = selected.run_session_id
+        AND child.parent_run_id = selected.run_id
+      JOIN session_events AS queued ON queued.session_id = child.session_id
+        AND queued.run_id = child.run_id AND queued.type = 'agent.run.queued'
+    )
+  SELECT selected.*, context.run_id IS NOT NULL AS execution_context_captured,
+    context.point_capture_error,
+    json_extract(context.review_pauses_json, '$."' || step.execution_index || '"') AS review_pause_json,
+    child.id AS child_run_id, agents.configuration AS resolved_configuration,
+    answers.kind AS answer_kind, answers.at AS answer_at,
+    CASE WHEN step.wait_cause = 'reply' THEN (
+      SELECT json_object('questionId', question.id, 'waitId', step.wait_id,
+          'prompt', json_extract(asked.payload, '$.prompt'))
+      FROM questions AS question
+      JOIN session_events AS asked ON asked.session_id = question.session_id
+        AND asked.workflow_run_id = selected.run_id AND asked.type = 'workflow.phase.suspended'
+        AND json_extract(asked.payload, '$.waitId') = step.wait_id
+      WHERE question.session_id = selected.run_session_id AND question.wait_id = step.wait_id
+        AND question.state = 'open'
+      ORDER BY asked.sequence DESC LIMIT 1) END AS reply_question,
     {STEP_COLUMNS}, {account_columns}
-  FROM workflow_runs AS run
-  JOIN workflow_versions AS version ON version.id = run.workflow_version_id
-  LEFT JOIN workflow_runs AS root
-    ON root.id = run.chain_root_run_id AND root.chain_run_count IS NOT NULL
-  LEFT JOIN workflow_versions AS root_version ON root_version.id = root.workflow_version_id
-  LEFT JOIN workflow_steps AS step ON step.workflow_run_id = run.id
+  FROM selected
+  LEFT JOIN run_execution_contexts AS context ON context.run_id = selected.run_id
+  LEFT JOIN workflow_steps AS step ON step.workflow_run_id = selected.run_id
   LEFT JOIN provider_accounts AS account ON account.account_id = step.wait_account_id
-  WHERE run.id = @run_id
-  ORDER BY step.execution_index",
+  LEFT JOIN workflow_runs AS child ON child.parent_step_json IS NOT NULL
+    AND json_extract(child.parent_step_json, '$.workflowRunId') = selected.run_id
+    AND json_extract(child.parent_step_json, '$.nodeId') = step.node_id
+    AND json_extract(child.parent_step_json, '$.attempt') = step.attempt
+    AND json_extract(child.parent_step_json, '$.executionIndex') = step.execution_index
+  LEFT JOIN agents ON agents.position = step.execution_index AND agents.node = step.node_id
+    AND agents.attempt = step.attempt
+  LEFT JOIN answers ON answers.position = step.execution_index
+  ORDER BY step.execution_index"#,
+        live = LIVE_STEP.as_str(),
+        chain_wait = chain_question_waiting_condition("run.id"),
         account_columns = spent_account_columns("account"),
     )
 });
@@ -57,7 +169,6 @@ static READ_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
 // anchor row keeps the total when the page is empty. The page reads one row past its size to learn
 // whether another follows.
 static LIST_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
-    let waiting = <&'static str>::from(WorkflowStepStatus::Waiting);
     format!(
         "WITH matched AS (
     SELECT {RUN_COLUMNS}, json_extract(version.definition_body, '$.name') AS definition_name
@@ -85,16 +196,21 @@ static LIST_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
   SELECT (SELECT COUNT(*) FROM matched) AS total_count, page.*,
     (SELECT COUNT(*) FROM workflow_steps AS step WHERE step.workflow_run_id = page.run_id)
       AS step_count,
-    waiting.wait_cause AS waiting_cause, waiting.resume_at AS waiting_resume_at
+    {RUN_TOTALS}, live.wait_cause AS waiting_cause, live.resume_at AS waiting_resume_at,
+    @session_id IS NULL OR EXISTS (SELECT 1 FROM sessions WHERE id = @session_id)
+      AS session_exists,
+    @definition_id IS NULL OR EXISTS (SELECT 1 FROM workflow_definitions WHERE id = @definition_id)
+      AS definition_exists,
+    @workflow_version_id IS NULL OR EXISTS (SELECT 1 FROM workflow_versions
+      WHERE id = @workflow_version_id AND (@definition_id IS NULL OR definition_id = @definition_id))
+      AS version_exists
   FROM (SELECT 1) AS anchor
   LEFT JOIN page ON TRUE
-  LEFT JOIN workflow_steps AS waiting
-    ON waiting.workflow_run_id = page.run_id
-   AND waiting.execution_index = (
-     SELECT MIN(first_waiting.execution_index) FROM workflow_steps AS first_waiting
-     WHERE first_waiting.workflow_run_id = page.run_id AND first_waiting.status = '{waiting}'
-   )
-  ORDER BY page.run_started_at DESC, page.run_id DESC"
+  LEFT JOIN workflow_runs AS run ON run.id = page.run_id
+  LEFT JOIN workflow_versions AS version ON version.id = page.run_workflow_version_id
+  {live}
+  ORDER BY page.run_started_at DESC, page.run_id DESC",
+        live = LIVE_STEP.as_str(),
     )
 });
 
@@ -108,6 +224,18 @@ pub(crate) struct StoredWorkflowRunRead {
     pub(crate) chain_root: Option<WorkflowChainRoot>,
     /// Whether the run recorded the checkout it works in.
     pub(crate) execution_context_captured: bool,
+    /// The fix session linked to this run.
+    pub(crate) fix_session_id: Option<SessionId>,
+    /// The snapshot pair of a finished run or why the end is missing.
+    pub(crate) review: Option<WorkflowRunReview>,
+    /// The first run's chain question, if asked.
+    pub(crate) chain_question: Option<WorkflowChainQuestion>,
+    /// The edges of the pinned version, in definition order.
+    pub(crate) edges: Vec<WorkflowEdge>,
+    /// The live step in the run's graph.
+    pub(crate) live_step: Option<WorkflowLiveStep>,
+    /// The total cost across billed steps.
+    pub(crate) cost: Option<WorkflowCost>,
     /// Every step, in execution order.
     pub(crate) steps: Vec<StoredWorkflowStep>,
 }
@@ -119,7 +247,11 @@ pub(crate) struct StoredWorkflowRunListEntry {
     /// The run's row.
     pub(crate) run: StoredWorkflowRun,
     /// Its workflow's name in the version it pins.
-    pub(crate) definition_name: String,
+    pub(crate) definition_name: NonEmptyText,
+    /// The live step in the run's graph.
+    pub(crate) live_step: Option<WorkflowLiveStep>,
+    /// The total cost across billed steps.
+    pub(crate) cost: Option<WorkflowCost>,
     /// How many steps it has.
     pub(crate) step_count: SafeInt<0>,
     /// What its first waiting step waits on.
@@ -147,6 +279,9 @@ pub(crate) enum WorkflowRunStoreError {
     /// No run answers to the id (`workflow.run.notFound`).
     #[error(transparent)]
     NotFound(#[from] WorkflowNotFound),
+    /// The requested session is absent.
+    #[error("the workflow session is missing")]
+    Session(SessionId),
     /// The cursor is not one this store wrote (`workflow.cursorUnresolvable`).
     #[error(transparent)]
     CursorUnresolvable(#[from] WorkflowCursorUnresolvable),
@@ -157,10 +292,6 @@ pub(crate) enum WorkflowRunStoreError {
 
 /// Reads runs and their steps for the run page and the runs list, on one of the daemon's read
 /// connections, which sees each write once it has committed.
-#[expect(
-    dead_code,
-    reason = "the workflow.run.read and workflow.run.list handlers"
-)]
 pub(crate) struct WorkflowRunStore<'connection> {
     /// A read-only connection.
     reader: &'connection Connection,
@@ -172,14 +303,22 @@ struct RunListPlace {
     workflow_run_id: WorkflowRunId,
 }
 
-#[expect(
-    dead_code,
-    reason = "the workflow.run.read and workflow.run.list handlers"
-)]
 impl<'connection> WorkflowRunStore<'connection> {
     /// A store reading through `reader`, one of the daemon's read-only connections.
     pub(crate) fn new(reader: &'connection Connection) -> Self {
         Self { reader }
+    }
+
+    /// The common page bound for tools and the runs table. More runs follow the cursor.
+    pub(crate) fn page(
+        &self,
+        request: &WorkflowRunListRequest,
+    ) -> Result<StoredWorkflowRunListPage, WorkflowRunStoreError> {
+        let limit = SafeInt::new(100).expect("a positive page size");
+        self.list(
+            request,
+            request.limit.map_or(limit, |asked| asked.min(limit)),
+        )
     }
 
     /// The run `workflow_run_id` names, with its chain's first run and its steps. Fails with
@@ -198,6 +337,46 @@ impl<'connection> WorkflowRunStore<'connection> {
         let run = stored_run_from_row(first)?;
         let chain_root = chain_root_from_row(first)?;
         let execution_context_captured = first.get(column(first, "execution_context_captured")?)?;
+        let review = if execution_context_captured && run.finished_at.is_some() {
+            Some(
+                match optional_text_column(
+                    first,
+                    column(first, "point_capture_error")?,
+                    closed_word,
+                )? {
+                    Some(reason) => WorkflowRunReview::Missing { reason },
+                    None => WorkflowRunReview::Pinned {
+                        epoch: WorkflowRunEpoch(safe_int_column(first, column(first, "epoch")?)?),
+                    },
+                },
+            )
+        } else {
+            None
+        };
+        let chain_question =
+            match optional_text_column(first, column(first, "chain_decision")?, closed_word)? {
+                Some(decision) => Some(WorkflowChainQuestion::Answered {
+                    decision,
+                    answered_at: text_column(
+                        first,
+                        column(first, "chain_at")?,
+                        WireInstant::try_from,
+                    )?,
+                    run_count: safe_int_column(first, column(first, "chain_count")?)?,
+                }),
+                None if first.get(column(first, "chain_wait")?)? => {
+                    Some(WorkflowChainQuestion::Open {})
+                }
+                None => None,
+            };
+        let edges = text_column(first, column(first, "edges")?, |json| {
+            serde_json::from_str(&json)
+        })?;
+        let fix_session_id = optional_text_column(first, column(first, "fix_session_id")?, |id| {
+            SessionId::new(&id)
+        })?;
+        let live_step = live_step_from_row(first)?;
+        let cost = cost_from_row(first)?;
         let mut steps = Vec::new();
         let mut row = Some(first);
         while let Some(step_row) = row {
@@ -214,6 +393,12 @@ impl<'connection> WorkflowRunStore<'connection> {
             run,
             chain_root,
             execution_context_captured,
+            fix_session_id,
+            review,
+            chain_question,
+            edges,
+            live_step,
+            cost,
             steps,
         })
     }
@@ -279,6 +464,7 @@ impl<'connection> WorkflowRunStore<'connection> {
         let mut has_more = false;
         while let Some(row) = rows.next()? {
             if total_count.is_none() {
+                check_filters(request, row)?;
                 total_count = Some(safe_int_column(row, column(row, "total_count")?)?);
             }
             // The anchor row alone, with no run, holds the total of an empty page.
@@ -293,6 +479,15 @@ impl<'connection> WorkflowRunStore<'connection> {
                 break;
             }
             runs.push(list_entry_from_row(row)?);
+        }
+        if let Some(cursor) = &request.cursor
+            && runs.is_empty()
+        {
+            return Err(WorkflowCursorUnresolvable::new(
+                cursor.as_str(),
+                UnresolvableCursorReason::PastEnd,
+            )
+            .into());
         }
         let next_cursor = if has_more {
             runs.last().map(|last: &StoredWorkflowRunListEntry| {
@@ -365,10 +560,61 @@ fn page_size_plus_one(page_size: usize) -> u32 {
     u32::try_from(page_size.saturating_add(1)).unwrap_or(u32::MAX)
 }
 
+fn check_filters(
+    request: &WorkflowRunListRequest,
+    row: &Row<'_>,
+) -> Result<(), WorkflowRunStoreError> {
+    if let Some(id) = request.session_id
+        && !row.get::<_, bool>("session_exists")?
+    {
+        return Err(WorkflowRunStoreError::Session(id));
+    }
+    if let Some(definition_id) = request.definition_id
+        && !row.get::<_, bool>("definition_exists")?
+    {
+        return Err(WorkflowNotFound::Definition { definition_id }.into());
+    }
+    if let Some(workflow_version_id) = request.workflow_version_id
+        && !row.get::<_, bool>("version_exists")?
+    {
+        return Err(
+            WorkflowNotFound::Version(crate::not_found::WorkflowVersionAddress::Id {
+                workflow_version_id,
+            })
+            .into(),
+        );
+    }
+    Ok(())
+}
+
+fn live_step_from_row(row: &Row<'_>) -> rusqlite::Result<Option<WorkflowLiveStep>> {
+    let Some(index) = optional_safe_int_column::<0>(row, column(row, "live_index")?)? else {
+        return Ok(None);
+    };
+    let index = SafeInt::new(index.get() + 1).ok_or(rusqlite::Error::InvalidQuery)?;
+    Ok(Some(WorkflowLiveStep {
+        index,
+        total: index.max(safe_int_column(row, column(row, "node_count")?)?),
+        node_name: text_column(row, column(row, "live_name")?, closed_word)?,
+    }))
+}
+
+fn cost_from_row(row: &Row<'_>) -> rusqlite::Result<Option<WorkflowCost>> {
+    let Some(amount) = optional_safe_int_column(row, column(row, "run_cost")?)? else {
+        return Ok(None);
+    };
+    Ok(Some(WorkflowCost {
+        usd_micros: UsdMicros(amount),
+        provider_account_id: text_column(row, column(row, "cost_account")?, closed_word)?,
+    }))
+}
+
 fn list_entry_from_row(row: &Row<'_>) -> rusqlite::Result<StoredWorkflowRunListEntry> {
     Ok(StoredWorkflowRunListEntry {
         run: stored_run_from_row(row)?,
-        definition_name: row.get(column(row, "definition_name")?)?,
+        definition_name: text_column(row, column(row, "definition_name")?, closed_word)?,
+        cost: cost_from_row(row)?,
+        live_step: live_step_from_row(row)?,
         step_count: safe_int_column(row, column(row, "step_count")?)?,
         wait_cause: optional_text_column(row, column(row, "waiting_cause")?, closed_word)?,
         resume_at: optional_text_column(

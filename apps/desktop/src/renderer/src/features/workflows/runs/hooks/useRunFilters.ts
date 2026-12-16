@@ -1,5 +1,6 @@
-import { useCallback, useEffect, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useRef, useSyncExternalStore } from "react";
 
+import type { WorkflowVersionsHandoff } from "../../handoffs.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { DurableViewState } from "#renderer/store/persistence/durable-view-state.js";
 import type { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
@@ -23,7 +24,12 @@ export interface RunFiltersHold {
  * on every change, and drawn from memory first so a store that is empty or refuses still leaves
  * the table working.
  */
-export function useRunFilters(uiStateStore: UiStateStore): RunFiltersHold {
+export function useRunFilters(
+  uiStateStore: UiStateStore,
+  versionFilter: WorkflowVersionsHandoff | undefined,
+  onClearVersionFilter: () => void,
+  definitionId?: string,
+): RunFiltersHold {
   const state = useMemo(
     () =>
       new DurableViewState<Record<string, string>>({
@@ -38,12 +44,29 @@ export function useRunFilters(uiStateStore: UiStateStore): RunFiltersHold {
       }),
     [uiStateStore],
   );
+  const hydration = useRef<Promise<void> | undefined>(undefined);
   useEffect(() => {
-    void state.hydrate();
+    hydration.current = state.hydrate();
     return () => {
       state.dispose();
     };
   }, [state]);
+  // A command picks a workflow just as the select does, retaining the other three filters.
+  useEffect(() => {
+    if (definitionId === undefined) return;
+    let isCurrent = true;
+    void hydration.current?.then(() => {
+      if (!isCurrent) return;
+      const saved = narrowRunFilters(state.value) ?? NO_RUN_FILTERS;
+      if (saved.definitionId !== definitionId) {
+        void state.commit(persistedRunFilters({ ...saved, definitionId }));
+      }
+      onClearVersionFilter();
+    });
+    return () => {
+      isCurrent = false;
+    };
+  }, [state, definitionId, onClearVersionFilter]);
   const subscribe = useCallback(
     (onStoreChange: () => void) => state.subscribe(onStoreChange),
     [state],
@@ -52,12 +75,24 @@ export function useRunFilters(uiStateStore: UiStateStore): RunFiltersHold {
   const stored = useSyncExternalStore(subscribe, readValue, readValue);
   const readRefusal = useCallback(() => state.lastRefusal, [state]);
   const lastRefusal = useSyncExternalStore(subscribe, readRefusal, readRefusal);
-  const filters = useMemo(() => narrowRunFilters(stored) ?? NO_RUN_FILTERS, [stored]);
+  const filters = useMemo(() => {
+    const saved = narrowRunFilters(stored) ?? NO_RUN_FILTERS;
+    if (definitionId !== undefined) return { ...saved, definitionId };
+    return versionFilter === undefined
+      ? saved
+      : { ...saved, definitionId: versionFilter.definitionId, versionFilter };
+  }, [stored, versionFilter, definitionId]);
   const setFilters = useCallback(
     (next: RunFilters) => {
+      if (
+        definitionId !== undefined ||
+        (versionFilter !== undefined && next.versionFilter === undefined)
+      ) {
+        onClearVersionFilter();
+      }
       void state.commit(persistedRunFilters(next));
     },
-    [state],
+    [state, onClearVersionFilter, versionFilter, definitionId],
   );
   return { filters, setFilters, lastRefusal };
 }

@@ -217,8 +217,9 @@ async fn a_process_whose_binding_row_fails_is_closed(#[case] is_create: bool) {
     assert_eq!(opening.closes.load(Ordering::SeqCst), 1);
 }
 
-fn hand_over_target(opening: &Opening, provider: ProviderId) -> RunTarget {
+fn hand_over_target(opening: &Opening, provider: &ProviderId) -> RunTarget {
     RunTarget {
+        is_fresh: false,
         lead: SessionLead {
             agent_id: opening.lead_id,
             binding: serde_json::from_value(json!({
@@ -227,7 +228,7 @@ fn hand_over_target(opening: &Opening, provider: ProviderId) -> RunTarget {
                 "modelId": "target-model",
                 "effort": "low",
                 "outputSpeed": "fast",
-                "largerWindow": 200000,
+                "largerWindow": 200_000,
                 "options": [{"id": "targetOption", "value": true}]
             }))
             .expect("the destination binding reads"),
@@ -257,7 +258,7 @@ async fn a_switch_back_resumes_that_providers_own_conversation(#[case] is_wake: 
                     params.effort,
                     Some(RequestedEffort::Level(test_token("low")))
                 );
-                assert_eq!(params.larger_window.expect("window").get(), 200000);
+                assert_eq!(params.larger_window.expect("window").get(), 200_000);
             }
         }),
         Box::new(|| {}),
@@ -319,13 +320,14 @@ async fn a_switch_back_resumes_that_providers_own_conversation(#[case] is_wake: 
         .expect("the switch back wakes");
         assert_eq!(state, SessionSleepState::Awake);
     } else {
-        let mut target = hand_over_target(&opening, first_provider());
+        let mut target = hand_over_target(&opening, &first_provider());
         target.account = ProviderAccountId::new("account-4".to_owned()).expect("a new default");
         after_sign_in(
             &opening,
             opening
                 .sessions
-                .open(opening.session_id, opening.run_id, Some(&target)),
+                .open(opening.session_id, opening.run_id, Some(&target))
+                .boxed(),
         )
         .await
         .expect("the switch back resumes");
@@ -377,7 +379,7 @@ async fn an_opening_handed_a_provider_opens_on_it_before_the_binding_moves(
                 params.effort,
                 Some(RequestedEffort::Level(test_token("low")))
             );
-            assert_eq!(params.larger_window.expect("window").get(), 200000);
+            assert_eq!(params.larger_window.expect("window").get(), 200_000);
             async {
                 Ok(ProviderSessionHandle {
                     provider_session_id: "provider-session".to_owned(),
@@ -407,12 +409,13 @@ async fn an_opening_handed_a_provider_opens_on_it_before_the_binding_moves(
           WHERE run_id = ?1",
         [opening.run_id.text().as_str()],
     ).expect("the old admission names a different account");
-    let target = hand_over_target(&opening, second_provider());
+    let target = hand_over_target(&opening, &second_provider());
     after_sign_in(
         &opening,
         opening
             .sessions
-            .open(opening.session_id, opening.run_id, Some(&target)),
+            .open(opening.session_id, opening.run_id, Some(&target))
+            .boxed(),
     )
     .await
     .expect("the session opens on the handed provider");

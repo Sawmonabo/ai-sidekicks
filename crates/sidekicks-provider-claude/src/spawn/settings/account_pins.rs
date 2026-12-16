@@ -1,12 +1,11 @@
 //! What a process on an account's home holds over the copy of the person's own settings there,
 //! which it reads as its user settings: the account's own sign-in, routing and folders, each such
 //! variable set to the process's own value or `""`, and no sign-in or routing helper; none of the
-//! person's telemetry settings, each one the copy sets canceled where the app sets none; none of
-//! the plugins the copy enables; and Claude Code's own Remote Control off. The copy's privacy
+//! person's telemetry settings, each one the copy sets canceled where the app sets none.
+//! Claude Code's own Remote Control stays off. The copy's privacy
 //! switches, retention and every other setting are left as the person set them.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::path::Path;
 
 use serde::{Serialize, Serializer};
@@ -22,12 +21,8 @@ use crate::spawn::settings::ClaudeSpawnSettings;
 // The settings key of the variables Claude Code sets inside the process.
 const ENV_KEY: &str = "env";
 
-// The settings key mapping each plugin id to whether it is on.
-const ENABLED_PLUGINS_KEY: &str = "enabledPlugins";
-
 /// The top-level settings that keep a process on its account: no helper of the person's signs it
-/// in or routes it, Claude Code's own Remote Control is off, and every plugin the person's copy
-/// enables is off.
+/// in or routes it, and Claude Code's own Remote Control is off.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClaudeAccountPins {
@@ -43,9 +38,6 @@ pub(crate) struct ClaudeAccountPins {
     remote_control_at_startup: bool,
     /// Remote Control refused.
     disable_remote_control: bool,
-    /// Each plugin the copy enables, off.
-    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
-    enabled_plugins: BTreeMap<String, bool>,
 }
 
 // No command, written as `""`, which Claude Code reads as none.
@@ -98,12 +90,6 @@ impl ClaudeSpawnSettings {
                 self.env.entry(Cow::Owned(name.clone())).or_default();
             }
         }
-        let enabled_plugins = copy_entry(ENABLED_PLUGINS_KEY)
-            .into_iter()
-            .flatten()
-            .filter(|(_id, is_on)| is_on.as_bool() == Some(true))
-            .map(|(id, _is_on)| (id.clone(), false))
-            .collect();
         self.account_pins = Some(ClaudeAccountPins {
             api_key_helper: NoCommand,
             aws_auth_refresh: NoCommand,
@@ -111,7 +97,6 @@ impl ClaudeSpawnSettings {
             gcp_auth_refresh: NoCommand,
             remote_control_at_startup: false,
             disable_remote_control: true,
-            enabled_plugins,
         });
     }
 }

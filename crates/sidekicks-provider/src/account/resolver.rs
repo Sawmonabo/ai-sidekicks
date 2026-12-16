@@ -51,6 +51,8 @@ const SELECT_CURRENT_ACCOUNT_SQL: &str = "SELECT account_id FROM provider_accoun
 // Holds only while the account the lead was resolved to is still its provider's current one.
 const CURRENT_ACCOUNT_GUARD_SQL: &str = "SELECT 1 FROM provider_accounts
   WHERE account_id = @accountId AND provider = @provider AND is_default = 1";
+const REGISTERED_ACCOUNT_GUARD_SQL: &str = "SELECT 1 FROM provider_accounts
+  WHERE account_id = @accountId AND provider = @provider AND removal_intent = 0";
 
 /// The daemon's accounts reader, over its read connections, its keychain service for provider
 /// tokens, the registry's cache of each account's kind of sign-in and the lookup of each
@@ -106,8 +108,24 @@ pub fn current_account_guard(
     provider_account_id: &ProviderAccountId,
     provider: &ProviderId,
 ) -> WriteStatement {
+    account_guard(CURRENT_ACCOUNT_GUARD_SQL, provider_account_id, provider)
+}
+
+/// Refuses a write if the account a saved sidekick selected no longer belongs to this provider.
+pub fn registered_account_guard(
+    provider_account_id: &ProviderAccountId,
+    provider: &ProviderId,
+) -> WriteStatement {
+    account_guard(REGISTERED_ACCOUNT_GUARD_SQL, provider_account_id, provider)
+}
+
+fn account_guard(
+    sql: &'static str,
+    provider_account_id: &ProviderAccountId,
+    provider: &ProviderId,
+) -> WriteStatement {
     WriteStatement {
-        sql: Cow::Borrowed(CURRENT_ACCOUNT_GUARD_SQL),
+        sql: Cow::Borrowed(sql),
         bindings: StatementBindings::Named(vec![
             text_binding("@accountId", provider_account_id.as_str()),
             text_binding("@provider", provider.as_str()),

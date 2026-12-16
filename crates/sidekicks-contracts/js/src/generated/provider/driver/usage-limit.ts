@@ -60,4 +60,8 @@ export interface ProviderSpentRetriesSignal {
   cause: "retriesExhausted";
 }
 
-export { validateProviderUsageLimitResetBoundary } from "../../checks/provider/driver/usage-limit.js";
+export {
+  validateProviderUsageLimitCause,
+  validateProviderUsageLimitResetBoundary,
+  validateProviderUsageLimitSignal,
+} from "../../checks/provider/driver/usage-limit.js";

@@ -25,10 +25,6 @@ use crate::engine::tick::RunGraph;
 /// the version that computed their data keeps a run from reusing, as [`dirty_nodes`] marks them.
 /// Reads the target version's body and each version that computed those steps' data, and fails as
 /// [`PartialRunPlanError`] says.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.node.execute handler")
-)]
 pub(super) fn read_dirty_nodes(
     connection: &Connection,
     target_version: &VersionRow,
@@ -61,10 +57,6 @@ pub(super) fn read_dirty_nodes(
 }
 
 // A version that settled steps ran: its body, and the covered nodes whose settled step it ran.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.node.execute handler")
-)]
 pub(super) struct SourceVersion {
     pub(super) body: WorkflowDocumentHashedBody,
     pub(super) node_ids: BTreeSet<WorkflowNodeId>,
@@ -76,10 +68,6 @@ pub(super) struct SourceVersion {
 /// the nodes it feeds; a node inserted marks the nodes it feeds, and one deleted the nodes it fed
 /// that remain; an added connection marks its destination, and a removed one its destination where
 /// the target still holds it.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.node.execute handler")
-)]
 pub(super) fn dirty_nodes(
     target_body: &WorkflowDocumentHashedBody,
     graph: &RunGraph,
@@ -152,10 +140,6 @@ pub(super) fn dirty_nodes(
 /// edit or an `order` change leaves them as they were. Each is read as it behaves, so an absent
 /// member and its default compare equal.
 #[derive(PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.node.execute handler")
-)]
 struct RunMembers<'node> {
     /// Its kind.
     kind: &'node WorkflowNodeKindId,
@@ -177,10 +161,6 @@ struct RunMembers<'node> {
     inputs: Option<&'node [WorkflowTriggerInput]>,
 }
 
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.node.execute handler")
-)]
 fn run_members(node: &WorkflowVersionNode) -> RunMembers<'_> {
     macro_rules! run_members_of {
         ($node:expr, $inputs:expr) => {

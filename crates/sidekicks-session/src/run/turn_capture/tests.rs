@@ -6,10 +6,12 @@ use std::time::Duration;
 
 use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::event::envelope::SourcePosition;
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::transcript::turn_attribution::TURN_END_EVENT_TYPES;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::run::turn_end::{ProviderTurnEnd, TurnOutcome};
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -27,11 +29,14 @@ use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
 use sidekicks_workspace::git::turn_snapshot::service::TurnSnapshotService;
 use sidekicks_workspace::git::turn_snapshot::service::prune::TURN_SNAPSHOT_PRUNE_STATEMENT_CAPACITY;
 use sidekicks_workspace::git::worktree::test_rows::{RunContextRow, insert_worktree_rows};
+use sidekicks_workspace::repo::mount::reattach::moved_captures::ProjectMove;
+use sidekicks_workspace::test_rows::workspace_mount_id;
 use tempfile::TempDir;
 
 use super::{TURN_CAPTURE_STATEMENT_CAPACITY, TurnCapture, TurnCapturing};
 use crate::checkpoints::schema::{UncapturedTurnCause, schema_parts};
 use crate::checkpoints::store::newest_checkpoint;
+use crate::checkpoints::store::relocation::CHECKPOINT_RELOCATION;
 use crate::checkpoints::store::uncovered::{UncapturedTurnEnd, UncoveredWork, uncovered_work};
 use crate::run::engine::RunEngine;
 use crate::run::engine::test_fixture::{insert_run, test_engine};
@@ -98,6 +103,7 @@ async fn a_turn_end_whose_capture_fails_is_named_by_the_dry_run_and_a_captured_o
             turn_number: SafeInt::new(turn_number).expect("a turn number"),
             cause,
             failed_step,
+            left_in: None,
         })
     };
     fixture.end_turn(fixture.run_id, 1).await;
@@ -186,6 +192,39 @@ async fn a_turn_end_whose_capture_fails_is_named_by_the_dry_run_and_a_captured_o
             turn_end(3, UncapturedTurnCause::ServiceStopped, None),
         ]
     );
+
+    let old = fixture.root.path().join("repository");
+    let moved = old.with_file_name("moved");
+    for (from, to) in [(&old, Some(moved.as_path())), (&moved, None), (&old, None)] {
+        fixture
+            .log
+            .writer
+            .write((CHECKPOINT_RELOCATION.statements)(&ProjectMove {
+                lineage_id: workspace_mount_id(),
+                from,
+                to,
+                at: &WireInstant::now(),
+            }))
+            .await
+            .expect("the move commits");
+    }
+    let mut expected = uncovered;
+    expected.insert(
+        0,
+        UncoveredWork::TurnEnd(UncapturedTurnEnd {
+            run_id: fixture.run_id,
+            turn_number: SafeInt::new(1).expect("the first turn"),
+            cause: UncapturedTurnCause::LeftBehind,
+            failed_step: None,
+            left_in: Some(FilesystemPath::new(utf8(&moved).to_owned()).expect("the path fits")),
+        }),
+    );
+    assert_eq!(
+        uncovered_work(&reader, last_run, fixture.session_id, &point, &[])
+            .expect("the dry run reads"),
+        expected,
+        "the first failed move names the old folder only for the captured turn"
+    );
 }
 
 // Killed by a start whose pass fails on one turn end that does not read, one that panics on an
@@ -246,7 +285,7 @@ struct Fixture {
     session_id: SessionId,
     run_id: RunId,
     data_folder: PathBuf,
-    _root: TempDir,
+    root: TempDir,
 }
 
 impl Fixture {
@@ -298,7 +337,7 @@ impl Fixture {
             snapshots,
             session_id,
             run_id,
-            _root: root,
+            root,
         }
     }
 

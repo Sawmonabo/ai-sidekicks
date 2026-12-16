@@ -5,21 +5,27 @@
 // token minted for each such path, which `native.openInEditor` and `native.revealInFileExplorer`
 // take, so the page shows a path as text and never holds one as a capability. A session event
 // that offers a path to open, as a provider's notice that it ignored a settings file, has its
-// token minted the same way, on the frame of the session's event stream that carries it.
+// token minted the same way, on its live frame or the page that replays it.
 //
 // Where each verb carries a path is named here once, by the contract's member names: a member is
 // a key, and `*` is each element of a list. The client helper asks main for these swaps only on
 // the verbs `FILE_PATH_METHODS` names, so a window call that carries no path never reaches main,
-// and for a mint on a stream frame only where `mayOfferPathsToOpen` finds one may sit.
+// and for a mint on a frame or transcript page only where `mayOfferPathsToOpen` finds one may sit.
 
 import nodePath from "node:path";
 
+import { AGENT_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/agent/methods";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
+import { PLUGIN_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/plugin";
 import { QUESTION_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/question";
 import { REPO_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/repo/methods";
 import { SESSION_DIRECTORY_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/session/directory";
 import { SESSION_DRAFT_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/session/draft";
 import { SESSION_INSPECTOR_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/session/inspector";
+import { SKILL_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/skill";
+import { TRANSCRIPT_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/transcript/methods";
+import { WORKFLOW_DEFINITION_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/workflow/definition/methods";
+import { WORKFLOW_RUN_CONTROL_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/workflow/run/control";
 import { WORKFLOW_STEP_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/workflow/run/step/methods";
 
 import type { FilePathRef } from "#shared/preload-api.js";
@@ -42,27 +48,51 @@ const ATTACHMENT_ADD_METHOD = SESSION_DRAFT_METHOD_DESCRIPTORS["session.attachme
 
 // Moving a mount and attaching a different repository can use the same folder pick.
 const MOUNT_FOLDER: readonly RequestPathMember[] = [{ location: ["localPath"], purpose: "folder" }];
-// Preview and clone both use the chosen parent. Omission asks for the default folder.
-const CLONE_PARENT: readonly RequestPathMember[] = [
-  { location: ["parentFolder"], purpose: "folder" },
+const DEFINITION_FOLDER: readonly RequestPathMember[] = [
+  { location: ["folder"], purpose: "folder" },
 ];
+const FORM_READ = WORKFLOW_STEP_METHOD_DESCRIPTORS["workflow.humanForm.read"].method;
+const FORM_FOLDERS: readonly RequestPathMember[] = [
+  { location: ["paths", "*", "path"], purpose: "folder" },
+];
+const CLONE_PREVIEW = REPO_METHOD_DESCRIPTORS["project.clone.folder.read"].method;
+const CLONE_START = REPO_METHOD_DESCRIPTORS["project.clone.start"].method;
 
 /**
  * The request members that hold a file or folder the person picked, dropped or pasted, by verb.
- * The import and export verbs join it as the app calls them.
  */
 const REQUEST_PATH_MEMBERS: ReadonlyMap<string, readonly RequestPathMember[]> = new Map([
-  // A human form's `path` field, answered with a folder picked by the platform's chooser.
   [
-    WORKFLOW_STEP_METHOD_DESCRIPTORS["workflow.humanForm.submit"].method,
-    [{ location: ["paths", "*", "path"], purpose: "folder" }],
+    WORKFLOW_DEFINITION_METHOD_DESCRIPTORS["workflow.definition.import"].method,
+    [{ location: ["filePath"], purpose: "import" }],
   ],
+  [
+    WORKFLOW_DEFINITION_METHOD_DESCRIPTORS["workflow.definition.export"].method,
+    [{ location: ["filePath"], purpose: "export" }],
+  ],
+  // A human form's `path` field, answered with a folder picked by the platform's chooser.
+  [WORKFLOW_STEP_METHOD_DESCRIPTORS["workflow.humanForm.submit"].method, FORM_FOLDERS],
+  [WORKFLOW_STEP_METHOD_DESCRIPTORS["workflow.humanForm.draft.update"].method, FORM_FOLDERS],
   // A staged file: picked, dropped or pasted into the composer.
   [ATTACHMENT_ADD_METHOD, [{ location: ["items", "*", "path"], purpose: "attach" }]],
   [REPO_METHOD_DESCRIPTORS["repoMount.attach"].method, MOUNT_FOLDER],
   [REPO_METHOD_DESCRIPTORS["repoMount.move"].method, MOUNT_FOLDER],
-  [REPO_METHOD_DESCRIPTORS["project.clone.folder.read"].method, CLONE_PARENT],
-  [REPO_METHOD_DESCRIPTORS["project.clone.start"].method, CLONE_PARENT],
+  [
+    SKILL_METHOD_DESCRIPTORS["skill.record.reattach"].method,
+    [{ location: ["folderPath"], purpose: "folder" }],
+  ],
+  [
+    PLUGIN_METHOD_DESCRIPTORS["plugin.marketplace.add"].method,
+    [{ location: ["source", "folderPath"], purpose: "folder" }],
+  ],
+  [AGENT_METHOD_DESCRIPTORS["agent.definition.import"].method, DEFINITION_FOLDER],
+  [AGENT_METHOD_DESCRIPTORS["agent.definition.export"].method, DEFINITION_FOLDER],
+  [
+    AGENT_METHOD_DESCRIPTORS["agent.definition.update"].method,
+    [{ location: ["reattachFilePath"], purpose: "import" }],
+  ],
+  [CLONE_PREVIEW, [{ location: ["parentFolder"], purpose: "folder" }]],
+  [CLONE_START, [{ location: ["parentFolder"], purpose: "clone" }]],
   // A question card's path page, answered with a folder picked by the platform's chooser; a tool
   // server's form closed unanswered carries no answers and crosses as sent.
   [
@@ -71,8 +101,10 @@ const REQUEST_PATH_MEMBERS: ReadonlyMap<string, readonly RequestPathMember[]> = 
   ],
 ]);
 
-/** The reply members that hold a path the page offers to open, by verb. */
+/** The reply members that grant a path for one operation, by verb. */
 const REPLY_PATH_LOCATIONS: ReadonlyMap<string, readonly PathLocation[]> = new Map([
+  [CLONE_PREVIEW, [["folder"]]],
+  [FORM_READ, [["draft", "paths", "*", "path"]]],
   [SESSION_INSPECTOR_METHOD_DESCRIPTORS["session.memory.read"].method, [["entries", "*", "path"]]],
 ]);
 
@@ -80,14 +112,24 @@ const REPLY_PATH_LOCATIONS: ReadonlyMap<string, readonly PathLocation[]> = new M
 const SESSION_EVENT_SUBSCRIBE_METHOD =
   SESSION_DIRECTORY_METHOD_DESCRIPTORS["session.event.subscribe"].method;
 
-/** The session events that offer a path to open, by type, and where in the payload it sits. */
-const EVENT_PATH_LOCATIONS: ReadonlyMap<SessionEventType, readonly PathLocation[]> = new Map([
-  // A provider's notice can offer the settings file it ignored.
-  ["session.notice.posted", [["file"]]],
+// The stream wraps events in changes. A page carries those same events as rows.
+const EVENT_LOCATIONS: ReadonlyMap<string, PathLocation> = new Map([
+  [SESSION_EVENT_SUBSCRIBE_METHOD, ["changes", "*", "event"]],
+  [TRANSCRIPT_METHOD_DESCRIPTORS["transcript.read"].method, ["entries", "*"]],
+  [TRANSCRIPT_METHOD_DESCRIPTORS["transcript.childRun.expand"].method, ["entries", "*"]],
+]);
+
+const NOTICE = "session.notice.posted" satisfies SessionEventType;
+const SETTINGS_IGNORED = "settingsIgnored";
+
+const TRIGGER_INPUTS: ReadonlySet<string> = new Set([
+  WORKFLOW_RUN_CONTROL_METHOD_DESCRIPTORS["workflow.run.start"].method,
+  WORKFLOW_RUN_CONTROL_METHOD_DESCRIPTORS["workflow.node.execute"].method,
 ]);
 
 /** Every verb whose request or reply carries a path main swaps or mints a token for. */
 export const FILE_PATH_METHODS: ReadonlySet<string> = new Set([
+  ...TRIGGER_INPUTS,
   ...REQUEST_PATH_MEMBERS.keys(),
   ...REPLY_PATH_LOCATIONS.keys(),
 ]);
@@ -100,21 +142,21 @@ export function readsReplyPaths(method: string): boolean {
   return REPLY_PATH_LOCATIONS.has(method) || method === ATTACHMENT_ADD_METHOD;
 }
 
-/**
- * Whether a frame of the stream `method`, as the JSON text the daemon sent, may offer a path to
- * open, so the client helper asks main to mint its tokens. A screen over the text before anyone
- * parses it: a frame it passes that offers none costs one parse, and one it stops offers none.
- */
+/** Skip parsing a frame or page unless it could hold a settings notice. */
 export function mayOfferPathsToOpen(method: string, json: string): boolean {
-  if (method !== SESSION_EVENT_SUBSCRIBE_METHOD) {
-    return false;
-  }
-  for (const type of EVENT_PATH_LOCATIONS.keys()) {
-    if (json.includes(`"${type}"`)) {
-      return true;
-    }
-  }
-  return false;
+  return (
+    EVENT_LOCATIONS.has(method) &&
+    json.includes(`"${NOTICE}"`) &&
+    json.includes(`"${SETTINGS_IGNORED}"`)
+  );
+}
+
+/** Keep transcript bodies out of the helper's mint request to main. */
+export function eventFileOffers(method: string, value: unknown): unknown {
+  const entries = Array.from(settingsNotices(method, value));
+  return method === SESSION_EVENT_SUBSCRIBE_METHOD
+    ? { changes: entries.map((event) => ({ event })) }
+    : { entries };
 }
 
 /**
@@ -129,6 +171,20 @@ export function swapTokensForPaths(
   method: string,
   params: unknown,
 ): unknown {
+  // Trigger inputs have user-defined names. Only a chooser answer carries a folder token.
+  if (TRIGGER_INPUTS.has(method)) {
+    return replaceAt(params, ["input", "*", "json"], (answers) => {
+      if (!isPlainObject(answers)) return answers;
+      return Object.fromEntries(
+        Object.entries(answers).map(([name, answer]) => [
+          name,
+          isPlainObject(answer) && Object.hasOwn(answer, "workflowFolderRef")
+            ? filePathRefs.requirePath(owner, answer["workflowFolderRef"], "folder")
+            : answer,
+        ]),
+      );
+    });
+  }
   let swapped = params;
   for (const { location, purpose } of REQUEST_PATH_MEMBERS.get(method) ?? []) {
     swapped = replaceAt(swapped, location, (ref) => filePathRefs.requirePath(owner, ref, purpose));
@@ -137,10 +193,8 @@ export function swapTokensForPaths(
 }
 
 /**
- * A token to open each absolute path `method`'s reply or stream frame `value` offers, minted for
- * `owner` and keyed by the path, so the page opens what it shows. A path that is not absolute is
- * shown and never opened: a program handed one could read it as an option. Empty for a verb whose
- * value offers none.
+ * A token per absolute path offered by a reply or stream frame. A clone preview grants a
+ * parent folder for cloning, a saved pick grants a folder, and other offers grant a file to open.
  */
 export function mintTokensForPaths(
   filePathRefs: FilePathRefs,
@@ -151,7 +205,8 @@ export function mintTokensForPaths(
   const refsByPath = new Map<string, FilePathRef>();
   for (const path of offeredPaths(method, value)) {
     if (typeof path === "string" && isAbsolutePath(path) && !refsByPath.has(path)) {
-      refsByPath.set(path, filePathRefs.mint(owner, "open", path));
+      const purpose = method === CLONE_PREVIEW ? "clone" : method === FORM_READ ? "folder" : "open";
+      refsByPath.set(path, filePathRefs.mint(owner, purpose, path));
     }
   }
   return Object.fromEntries(refsByPath);
@@ -178,22 +233,30 @@ export function copiedFilePaths(method: string, sent: unknown, value: unknown): 
   return copied;
 }
 
-/** Every value `method`'s reply or stream frame `value` holds where it offers a path to open. */
+/** Every path offered by this reply or stream frame. */
 function* offeredPaths(method: string, value: unknown): Generator<unknown> {
   for (const location of REPLY_PATH_LOCATIONS.get(method) ?? []) {
     yield* valuesAt(value, location);
   }
-  if (method !== SESSION_EVENT_SUBSCRIBE_METHOD) {
+  for (const notice of settingsNotices(method, value)) {
+    yield notice.payload["file"];
+  }
+}
+
+function* settingsNotices(
+  method: string,
+  value: unknown,
+): Generator<{ type: typeof NOTICE; payload: Record<string, unknown> }> {
+  const location = EVENT_LOCATIONS.get(method);
+  if (location === undefined) {
     return;
   }
-  for (const event of valuesAt(value, ["changes", "*", "event"])) {
-    if (!isPlainObject(event) || typeof event["type"] !== "string") {
-      continue;
-    }
-    // A type no entry names offers no path, so the lookup by an unchecked string is safe.
-    const type = event["type"] as SessionEventType;
-    for (const location of EVENT_PATH_LOCATIONS.get(type) ?? []) {
-      yield* valuesAt(event["payload"], location);
+  for (const event of valuesAt(value, location)) {
+    if (isPlainObject(event) && event["type"] === NOTICE) {
+      const payload = event["payload"];
+      if (isPlainObject(payload) && payload["kind"] === SETTINGS_IGNORED) {
+        yield { type: NOTICE, payload };
+      }
     }
   }
 }

@@ -499,6 +499,10 @@ export type SessionHookListResponse =
  */
 export interface SessionCompactionBound {
   /**
+   * The full model window that the bound applies to, before any usable headroom.
+   */
+  modelWindowTokens: number;
+  /**
    * The bound, in percent of the window.
    */
   boundPercent: number;

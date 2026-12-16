@@ -4,12 +4,15 @@
 //! from.
 
 pub mod file;
+pub mod memory;
+pub mod pack;
 pub(crate) mod record;
+pub mod registry;
+mod resolver;
+pub mod run_start_resolution;
 pub mod schema;
 mod store;
 pub mod tool_catalog;
-#[expect(
-    dead_code,
-    reason = "the daemon's start, the agent registry and the skills registry"
-)]
-mod watch;
+pub(crate) mod watch;
+
+pub use store::AGENT_DEFINITION_STORE_STATEMENT_CAPACITY;

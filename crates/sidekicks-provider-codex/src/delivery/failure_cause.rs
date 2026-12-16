@@ -10,17 +10,24 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::CredentialGeneration;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::usage_limit::ProviderUsageLimitCause;
 use sidekicks_contracts::run::failure_cause::{
     ProviderFailureOrigin, RunFailureCause, TooLongTurnCutFailure, TooLongTurnCutFailureCause,
 };
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::error::read_provider_words;
+use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_std::port_registration::PortRegistration;
 
-use crate::session::rewind::revert_codex_conversation;
+use crate::notification_routing::CodexRoutedFrames;
+use crate::session::calls::CodexSessionTask;
+use crate::session::fork::CodexForkDependencies;
+use crate::session::rewind::revert_codex_turns;
 use crate::session::state::CodexSessionRecord;
+use crate::turn_evidence::CodexTurnTerminal;
 use crate::usage_limit_signal::classify_codex_usage_limit_signal;
 
 /// The error arm Codex ends a turn with when the turn is too long for the model's window.
@@ -35,37 +42,77 @@ pub(crate) const CODEX_RATE_LIMIT_EXCEEDED_ERROR: &str = "rateLimitExceeded";
 /// The arm Codex fails a turn with when the flex service tier has no capacity; it does not retry.
 const CODEX_FLEX_UNAVAILABLE_ERROR: &str = "flexUnavailable";
 
-/// Cuts the turn `turn_id`, which Codex failed as too long for the model's window, out of the
-/// session's conversation on the session's task, and answers its failure's cause: the queue item
-/// of the person's message that opened it, absent where none did, and, where the cut did not land,
-/// why: refused, with Codex's own words where it gave them, or a request that failed.
-pub(crate) async fn cut_too_long_codex_turn(
-    record: &mut CodexSessionRecord,
-    turn_id: &str,
-) -> RunFailureCause {
-    let returned_message_id = record
-        .delivery
-        .turn_opening_by_turn_id
-        .get(turn_id)
-        .and_then(|opening| FreeFormText::new(opening.opening.to_string()).ok());
-    let cut_failure =
-        revert_codex_conversation(record, turn_id)
-            .await
-            .err()
-            .map(|error| match error.provider_refusal_words() {
-                Some(words) => TooLongTurnCutFailure {
-                    cause: TooLongTurnCutFailureCause::CutRefused,
-                    provider_failure_detail: read_provider_words(words),
-                },
-                None => TooLongTurnCutFailure {
+/// A failed turn whose cut needs the session's routing band, released after frame delivery.
+#[derive(Clone, Debug, PartialEq)]
+pub(crate) struct CodexWindowCut {
+    /// The conversation that failed.
+    pub(crate) thread_id: String,
+    /// The turn that exceeded the window.
+    pub(crate) turn_id: String,
+    /// The run's binding at the failure.
+    pub(crate) binding_id: RuntimeBindingId,
+    /// The person's message returned to the composer.
+    pub(crate) opening: Option<QueueItemId>,
+    /// The failure that waits for the cut's result.
+    pub(crate) terminal: CodexTurnTerminal,
+}
+
+/// Cuts each oversized turn before its failure is delivered, with the same binding and routing
+/// as a person's undo. A failed cut accompanies the failure.
+pub(crate) async fn settle_window_cuts(
+    routed: &mut CodexRoutedFrames,
+    mut task: CodexSessionTask<'_>,
+    dependencies: &CodexForkDependencies,
+) {
+    let mut index = 0;
+    while index < routed.dispatches.len() {
+        let dispatch = &mut routed.dispatches[index];
+        index += 1;
+        let Some(mut cut) = dispatch.window_cut.take() else {
+            continue;
+        };
+        let mut released = CodexRoutedFrames::default();
+        let cut_failure =
+            match revert_codex_turns(&mut task, dependencies, &cut.thread_id, &cut.turn_id).await {
+                Ok((true, frames)) => {
+                    released = frames;
+                    None
+                }
+                Ok((false, _)) => Some(TooLongTurnCutFailure {
                     cause: TooLongTurnCutFailureCause::RequestFailed,
                     provider_failure_detail: None,
-                },
+                }),
+                Err(error) => Some(match error.provider_refusal_words() {
+                    Some(words) => TooLongTurnCutFailure {
+                        cause: TooLongTurnCutFailureCause::CutRefused,
+                        provider_failure_detail: read_provider_words(words),
+                    },
+                    None => TooLongTurnCutFailure {
+                        cause: TooLongTurnCutFailureCause::RequestFailed,
+                        provider_failure_detail: None,
+                    },
+                }),
+            };
+        if let RunStateEntry::Failed { failure_cause, .. } = &mut cut.terminal.change.entry {
+            *failure_cause = Some(RunFailureCause::ContextWindowExceeded {
+                origin: ProviderFailureOrigin::Value,
+                returned_message_id: cut
+                    .opening
+                    .and_then(|id| FreeFormText::new(id.to_string()).ok()),
+                cut_failure,
             });
-    RunFailureCause::ContextWindowExceeded {
-        origin: ProviderFailureOrigin::Value,
-        returned_message_id,
-        cut_failure,
+        }
+        dependencies
+            .delivery
+            .send_terminal(
+                task.record,
+                &cut.turn_id,
+                cut.binding_id,
+                cut.terminal,
+                dispatch,
+            )
+            .await;
+        routed.extend(released);
     }
 }
 

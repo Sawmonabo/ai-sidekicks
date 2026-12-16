@@ -40,7 +40,9 @@ use sidekicks_provider::driver::attachments::{
     AttachmentReadError, AttachmentResolver, ProviderAttachment,
 };
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
-use sidekicks_provider::driver::ports::{DriverPorts, MessageTakenListener, ProcessGoneListener};
+use sidekicks_provider::driver::ports::{
+    DriverPorts, MessageTakenListener, ProcessGoneListener, SessionTitleListener,
+};
 use sidekicks_provider::driver::run_control::{
     DaemonTurnAdmission, DaemonTurnBinding, DaemonTurnBindingError, DaemonTurnBindingResolver,
     DaemonTurnProcess,
@@ -84,6 +86,8 @@ pub(crate) enum PortCall {
     PressesReleased(RuntimeBindingId),
     /// A session's process told gone, once a test registers the recorder for it.
     ProcessGone(SessionId),
+    /// A distinct provider rename.
+    SessionTitle(String),
     /// A tool call's status line, by the call's id; `None` for a clear.
     ToolCallStatus {
         /// The call.
@@ -212,6 +216,17 @@ impl ReviewerDenialPort for RecordingPorts {
     }
 }
 
+impl SessionTitleListener for RecordingPorts {
+    fn session_title_changed(
+        &self,
+        _session_id: SessionId,
+        title: String,
+        _is_replayed: bool,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        self.record(PortCall::SessionTitle(title))
+    }
+}
+
 impl ProcessGoneListener for RecordingPorts {
     fn process_gone(&self, session_id: SessionId) {
         lock(&self.calls).push(PortCall::ProcessGone(session_id));
@@ -255,6 +270,11 @@ impl SessionMessageReadingPublisher for RecordingPorts {
 /// intake, the status line intake, the session message readings and the tool traces, every daemon
 /// turn on one binding, and a machine with no repositories.
 pub(super) fn register_scripted_ports(ports: &DriverPorts, recording: &Arc<RecordingPorts>) {
+    let titles: Arc<dyn SessionTitleListener> = recording.clone();
+    ports
+        .session_titles
+        .register(Arc::downgrade(&titles))
+        .expect("the session names register once");
     ports
         .daemon_turn_bindings
         .register(Arc::new(ScriptedBindings(Arc::clone(recording))))

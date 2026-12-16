@@ -4,8 +4,8 @@
 //! choose a helper mode, `shell <daemon pid>`, `console <pid>`, `console input <pid>`, `environment
 //! <marker>`, `index`, `minidump <socket>`, `database copy`, `database restore <backup folder>`,
 //! `data erase`, `secrets move files|keychain`, `secrets check keychain`, `database shell`,
-//! `ingest measure|draw` or `hook provider --provider <id> --event <event>`; with no words it is
-//! the service in the person's login session, with `system-service` it is the Mac's system
+//! `ingest measure|draw` or `hook provider --provider <id> --event <event> [--hooks <file>]`.
+//! With no words it runs in the person's login session. `system-service` runs the Mac's system
 //! service, which runs while the person is logged out, and with `isolated-service` it is the
 //! service on its own private home. Test builds also accept that home for offline erase and
 //! restore.
@@ -117,7 +117,19 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
         [first, second, "--provider", provider, "--event", event]
             if [*first, *second] == PROVIDER_HOOK_MODE =>
         {
-            run_provider_hook_mode(provider, event)
+            run_provider_hook_mode(provider, event, None)
+        }
+        [
+            first,
+            second,
+            "--provider",
+            provider,
+            "--event",
+            event,
+            "--hooks",
+            _,
+        ] if [*first, *second] == PROVIDER_HOOK_MODE => {
+            run_provider_hook_mode(provider, event, Some(Path::new(&arguments[7])))
         }
         _ => {
             write_error_line(&format!("sidekicks-daemon has no mode {}", words.join(" ")));

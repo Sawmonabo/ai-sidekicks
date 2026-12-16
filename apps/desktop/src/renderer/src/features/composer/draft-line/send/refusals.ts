@@ -1,9 +1,9 @@
 // The composer's refusal vocabulary. A composer-side refusal is minted here from a closed code
 // set; a daemon-side one is the daemon's own. Rejections are normalized once by `callDaemon`,
-// so nothing here reads one. A failed send's line reads its refusal's code as words, never the
-// service's sentence, which can name an id.
+// so nothing here reads one. Send names only a known cause or the provider's own words.
 
-import { refusalCause } from "#renderer/lib/code-words.js";
+import { providerEndWords } from "#shared/signal-words.js";
+import { refusedActCause } from "#renderer/lib/code-words.js";
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 
@@ -31,13 +31,11 @@ export function unparsableIdentifier(): Refusal {
   return composerRefusal("identifier-unparsable", "Send failed");
 }
 
-/**
- * The line a failed send leaves in the transcript: `Send failed · <cause>`, the cause as
- * `refusalCause` reads it, `Not connected` for a call that never left among them.
- */
+/** Show a known cause or the provider's own words beside a failed send. */
 export function sendFailedLabel(refusal: ExtendedRefusal, provider?: string): string {
   if (refusal.code === "provider.process.ended" && provider !== undefined) {
-    return `Send failed · ${provider} ended unexpectedly`;
+    return `Send failed · ${providerEndWords(provider)}`;
   }
-  return `Send failed · ${refusalCause(refusal.code, refusal.reason, refusal.detail)}`;
+  const cause = refusedActCause(refusal);
+  return cause === undefined ? "Send failed" : `Send failed · ${cause}`;
 }

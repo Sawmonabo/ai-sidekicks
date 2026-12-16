@@ -15,7 +15,7 @@ use sidekicks_std::file::bounded_read::FILE_READ_CEILING;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 pub(crate) use super::verdict::RootVerdict;
-use super::verdict::{MountVerdict, read_logged_verdicts};
+use super::verdict::read_logged_verdicts;
 use super::{MountHealthReadError, RepoMountHealthReprobe};
 
 impl RepoMountHealthReprobe {
@@ -71,7 +71,7 @@ impl RepoMountHealthReprobe {
                 .health
                 .as_ref()
                 .map(RootVerdict::of)
-                .or_else(|| memory.heard.get(&session_id).map(MountVerdict::root))
+                .or_else(|| memory.heard.get(&session_id).copied())
         });
         if let Some(root) = kept {
             return Ok(root);
@@ -84,6 +84,6 @@ impl RepoMountHealthReprobe {
             .await?;
         Ok(logged
             .first()
-            .map_or(RootVerdict::Healthy, |(_, heard)| heard.root()))
+            .map_or(RootVerdict::Healthy, |(_, heard)| *heard))
     }
 }

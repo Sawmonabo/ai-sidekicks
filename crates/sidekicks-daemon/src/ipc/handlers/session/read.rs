@@ -62,6 +62,7 @@ async fn read_session(
     let held_draft = sources.drafts.read(session_id).await?;
     let attachments = sources.attachments.read(&session_id).await?;
     let SessionReadRecord {
+        workflow_definition_id,
         id,
         state,
         shape,
@@ -81,6 +82,7 @@ async fn read_session(
     let addresses = sources.addresses.addresses_of(&session_id, place.as_ref());
     Ok(SessionReadResponse {
         session: SessionRecord {
+            workflow_definition_id,
             id,
             state,
             shape,

@@ -120,6 +120,13 @@ export type WorkflowStartedBy =
       kind: "fileEvent";
     }
   | {
+      kind: "sessionEvent";
+      /**
+       * The session whose log supplied the event.
+       */
+      sessionId: SessionId;
+    }
+  | {
       kind: "parentWorkflow";
       /**
        * The parent run.

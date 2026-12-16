@@ -32,6 +32,11 @@ use crate::session::state::CodexSessionRecord;
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
 
+tokio::task_local! {
+    /// The resume's own callback can reach the live record while its claim still excludes others.
+    pub(super) static RECONCILING_SESSION: SessionId;
+}
+
 /// How long a close's interrupts and its `thread/unsubscribe` each wait; short, so a wedged service
 /// cannot hold a close.
 pub(crate) const CODEX_LET_GO_TIMEOUT: Duration = Duration::from_secs(5);
@@ -108,8 +113,25 @@ pub(crate) async fn let_go_codex_session(
     let_go_codex_thread(&record.service, &record.thread_id).await;
     // A conversation the session moved off stays routed until the command it runs ends.
     deps.release
-        .release_session_threads(&record.service, &session_id, |_| true)
+        .release_session_threads(&record.service, &session_id, |thread_id| {
+            let owner = record
+                .thread_settings
+                .agent
+                .as_ref()
+                .map(|_| record.thread_id.as_str());
+            record.service.belongs_to(thread_id, owner)
+        })
         .await;
+    if let Some(agent) = record.thread_settings.agent.as_deref()
+        && let Some(relay) = record.service.exec_relay()
+    {
+        relay.retire_session_environment(
+            crate::exec_relay::session_environments::SessionEnvironment::conversation(
+                session_id,
+                Some(agent),
+            ),
+        );
+    }
     deps.pending_compactions
         .release_binding(&codex_compaction_wait_key(record, &record.thread_id));
     deps.provider_commands.discard_listing(session_id);
@@ -193,6 +215,14 @@ impl CodexSessionSlots {
     ) -> Result<CodexSessionInboundSender, CodexError> {
         let slots = self.lock();
         let slot = slots.get(&session_id);
+        if RECONCILING_SESSION
+            .try_with(|current| *current == session_id)
+            .unwrap_or(false)
+        {
+            return slot
+                .and_then(|slot| slot.live.clone())
+                .ok_or_else(|| no_live_session_refusal(session_id));
+        }
         match slot.and_then(SessionSlot::holder) {
             Some(CodexSessionSlotState::Closing | CodexSessionSlotState::Establishing) => {
                 Err(no_live_session_refusal(session_id))

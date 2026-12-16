@@ -11,7 +11,7 @@ import { findRunGroup, mixedWindow } from "./groups.test-support.js";
 import { runGroupHeadingOf } from "./heading.js";
 import { generalRow, runRow } from "../event-rows.test-support.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
-import { fixtureProviderNameOf } from "../system-messages/provider-names.test-support.js";
+import { fixtureMessageContext } from "../system-messages/kinds.test-support.js";
 
 /** A call and its result of `runId`, the `call`th pair in the log from `sequence`. */
 function callPair(runId: string, sequence: number): readonly ProjectedTranscriptRow[] {
@@ -64,7 +64,7 @@ describe("run groups — rows join a run group by runId and by nothing else", ()
   it("groups each run's rows and leaves an unattributed row out of every run group", () => {
     // The session row draws no card and run b replies after run a's last card, so no run is
     // broken.
-    const runGroups = groupRowsByRun(mixedWindow(), NO_RUN_ENTITIES, fixtureProviderNameOf);
+    const runGroups = groupRowsByRun(mixedWindow(), NO_RUN_ENTITIES, fixtureMessageContext);
     expect(runGroups.map((runGroup) => runGroup.runId)).toStrictEqual(["run-a", "run-b"]);
     expect(findRunGroup(runGroups, "run-a").rowIds).toStrictEqual(["a1", "a2", "a3"]);
   });
@@ -76,7 +76,7 @@ describe("run groups — rows join a run group by runId and by nothing else", ()
         runRow({ id: "a1", sequence: 4, type: "agent.run.queued", runId: "run-a", position: 1 }),
       ],
       NO_RUN_ENTITIES,
-      fixtureProviderNameOf,
+      fixtureMessageContext,
     );
     // Delivery order, not sequence order: the fold partitions and leaves the ordering to
     // whatever handed it the window.
@@ -107,7 +107,7 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
         ...callPair("run-a", 7),
       ],
       runEntitiesHolding({ "run-a": { stateEventType: "agent.run.running" } }),
-      fixtureProviderNameOf,
+      fixtureMessageContext,
     );
 
     // The running row draws nothing, so the first header counts only its call and result.
@@ -162,7 +162,7 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
         ...callPair("run-a", 6),
       ],
       NO_RUN_ENTITIES,
-      fixtureProviderNameOf,
+      fixtureMessageContext,
     );
 
     expect(runGroups.map((runGroup) => runGroup.rowIds)).toStrictEqual([
@@ -190,7 +190,7 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
       ...callPair("run-a", 3),
     ];
     expect(
-      groupRowsByRun(rows, NO_RUN_ENTITIES, fixtureProviderNameOf).map(
+      groupRowsByRun(rows, NO_RUN_ENTITIES, fixtureMessageContext).map(
         (runGroup) => runGroup.runId,
       ),
     ).toStrictEqual(["run-a"]);
@@ -198,7 +198,7 @@ describe("run groups — one unbroken stretch of a run under each header", () =>
     const runGroups = groupRowsByRun(
       [...rows, ...callPair("run-b", 5)],
       NO_RUN_ENTITIES,
-      fixtureProviderNameOf,
+      fixtureMessageContext,
     );
     expect(runGroups.map((runGroup) => [runGroup.key, runGroup.headerRowId])).toStrictEqual([
       ["run-a:a-queued", "run-a-call-3"],

@@ -3,8 +3,9 @@
 // return to the session finds the text where it was left. Enter makes no newline here; sending,
 // by Enter or by the press, is `SendButton.tsx`'s.
 
-import { useCallback, useEffect, useRef } from "react";
+import { useCallback, useEffect, useRef, useSyncExternalStore } from "react";
 import { wakeMarkdownWorker } from "#renderer/components/Markdown/worker/wake.js";
+import { useVoiceControls, type SpeechLine } from "../../voice/hooks/useVoiceControls.js";
 import { TextBox } from "#renderer/components/TextBox/TextBox.js";
 import { subscribeToComposerFocus } from "../../focus-requests.js";
 import { type SessionShape } from "@ai-sidekicks/contracts/session/methods";
@@ -15,7 +16,7 @@ import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionSto
 import { selectSessionShape } from "#renderer/store/session/selectors.js";
 import { DRAFT_LINE_CLASS_NAME, DRAFT_PLACEHOLDERS, isCaretFreeFor } from "../caret.js";
 import { composerDraftKey } from "../draft-key.js";
-import { leaveWaitingMessageEdit } from "../returned-words.js";
+import { leaveMessageEdit } from "../returned-words.js";
 
 /** What the message line is handed: the composer's props and, for a measuring caller, its box. */
 export interface DraftLineProps extends ComposerProps {
@@ -23,29 +24,60 @@ export interface DraftLineProps extends ComposerProps {
   readonly scrollerRef?: React.RefObject<HTMLDivElement | null>;
   /** Send, drawn at the line's right end. */
   readonly send: React.ReactNode;
+  readonly voice?:
+    | Pick<Parameters<typeof useVoiceControls>[0], "sessionId" | "region" | "send" | "caret">
+    | undefined;
 }
 
 /** The message line over the session's draft, with Send at its right end. */
 export function DraftLine(props: DraftLineProps): React.JSX.Element {
   const shape = useSessionStore(props.sessionStore, selectSessionShape);
+  const { composerRequests } = props.sessionStore;
+  const edit = useSyncExternalStore(composerRequests.subscribe, composerRequests.editSnapshot);
+  const draftKey = composerDraftKey(props.sessionStore.sessionId);
   return (
-    <MessageLine
-      {...props}
-      draftKey={composerDraftKey(props.sessionStore.sessionId)}
-      shape={shape}
-    />
+    <>
+      {props.voice ? (
+        <SpokenLine {...props} voice={props.voice} draftKey={draftKey} shape={shape} />
+      ) : (
+        <MessageLine {...props} draftKey={draftKey} shape={shape} />
+      )}
+      {edit?.discardRequested === true ? (
+        <div className="meridian-composer__discard">
+          Discard changes?
+          <button
+            type="button"
+            className="meridian-disclosure-trigger"
+            onClick={() => composerRequests.publishEdit({ ...edit, discardRequested: false })}
+          >
+            Keep editing
+          </button>
+          <button
+            type="button"
+            className="meridian-disclosure-trigger"
+            onClick={() => composerRequests.publishEdit(undefined, true)}
+          >
+            Discard
+          </button>
+        </div>
+      ) : null}
+    </>
   );
 }
 
 /** The same input follows the picked draft and the session's line, with focus at entry. */
 export function MessageLine(
   props: Pick<DraftLineProps, "draftStore" | "scrollerRef" | "send"> & {
+    readonly speech?: SpeechLine | undefined;
     readonly sessionStore?: ComposerProps["sessionStore"];
     readonly draftKey: string;
     readonly shape: SessionShape | undefined;
   },
 ): React.JSX.Element {
-  const { draftStore, draftKey, shape } = props;
+  const { draftStore, draftKey, shape, speech } = props;
+  const preview = speech?.preview;
+  const placeholder =
+    speech?.placeholder ?? (shape === undefined ? undefined : DRAFT_PLACEHOLDERS[shape]);
   const { text } = useComposerDraftText(draftStore, draftKey);
   const onChange = useCallback(
     (event: React.ChangeEvent<HTMLTextAreaElement>) => {
@@ -61,17 +93,13 @@ export function MessageLine(
       if (event.key === "Enter" && !event.shiftKey) {
         event.preventDefault();
       }
-      // Escape leaves an edit of a waiting message before anything below it on the ladder.
-      if (
-        event.key === "Escape" &&
-        sessionStore !== undefined &&
-        leaveWaitingMessageEdit(sessionStore, draftStore, draftKey)
-      ) {
+      // Escape handles an edit before anything below it on the ladder.
+      if (event.key === "Escape" && sessionStore !== undefined && leaveMessageEdit(sessionStore)) {
         event.preventDefault();
         event.stopPropagation();
       }
     },
-    [sessionStore, draftStore, draftKey],
+    [sessionStore],
   );
 
   // Lets a view elsewhere in the window ask for the caret. The ask carries nothing, and one
@@ -105,8 +133,18 @@ export function MessageLine(
           {...(props.scrollerRef === undefined ? {} : { scrollerRef: props.scrollerRef })}
           className={DRAFT_LINE_CLASS_NAME}
           aria-label="Message"
-          {...(shape === undefined ? {} : { placeholder: DRAFT_PLACEHOLDERS[shape] })}
-          value={text}
+          placeholder={placeholder}
+          value={preview?.text ?? text}
+          readOnly={speech?.locked}
+          overlay={
+            preview?.text ? (
+              <>
+                {preview.before}
+                <span className="meridian-composer__hearing">{preview.interim}</span>
+                {preview.after}
+              </>
+            ) : undefined
+          }
           rows={1}
           // Grow to the cap, then scroll inside the box so the transcript keeps its room.
           maxRows={COMPOSER_DRAFT_MAX_ROWS}
@@ -114,7 +152,19 @@ export function MessageLine(
           onKeyDown={onKeyDown}
         />
         {props.send}
+        {speech?.heard ? <span className="meridian-composer__hearing">{speech.heard}</span> : null}
       </div>
     </div>
   );
+}
+
+function SpokenLine(
+  props: DraftLineProps & {
+    readonly voice: NonNullable<DraftLineProps["voice"]>;
+    readonly draftKey: string;
+    readonly shape: SessionShape | undefined;
+  },
+): React.JSX.Element {
+  const speech = useVoiceControls({ ...props, ...props.voice });
+  return <MessageLine {...props} speech={speech} />;
 }

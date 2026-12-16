@@ -145,8 +145,8 @@ pub struct ApprovalCanceledPayload {
 pub struct ApprovalRuleRememberedPayload {
     /// The session.
     pub session_id: SessionId,
-    /// The run.
-    pub run_id: RunId,
+    /// The agent run or workflow action whose approval made the rule.
+    pub holder: ApprovalHolder,
     /// The ask.
     pub approval_request_id: ApprovalRequestId,
     /// What it is about.
@@ -161,7 +161,7 @@ pub struct ApprovalRuleRememberedPayload {
     pub remembered_scope: RememberedScope,
 }
 
-/// The `approval.rule.revoked` payload. The run and the ask are absent where no ask was in flight,
+/// The `approval.rule.revoked` payload. The holder and ask are absent where no ask was in flight,
 /// as when a project is detached or a tool server is removed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -176,14 +176,14 @@ pub struct ApprovalRuleRevokedPayload {
     pub rule_id: RememberedRuleId,
     /// Why it ended.
     pub invalidation_trigger: InvalidationTrigger,
-    /// The run, where an ask was in flight.
+    /// The holder, where an ask was in flight.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "crate::wire::present"
     )]
-    #[schemars(with = "RunId")]
-    pub run_id: Option<RunId>,
+    #[schemars(with = "ApprovalHolder")]
+    pub holder: Option<ApprovalHolder>,
     /// The ask, where one was in flight.
     #[serde(
         default,

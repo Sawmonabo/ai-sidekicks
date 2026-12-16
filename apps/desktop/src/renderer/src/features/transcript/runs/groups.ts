@@ -28,7 +28,7 @@ import {
 } from "#renderer/store/session/entities/vocabulary.js";
 import { classifyTranscriptRow } from "../rows/kind.js";
 import { SystemMessageClassifier } from "../system-messages/classifier.js";
-import { SEND_FAILED_ROW_TYPE, type ProviderNameOf } from "../system-messages/kinds.js";
+import { SEND_FAILED_ROW_TYPE, type SystemMessageContext } from "../system-messages/kinds.js";
 import { PublishedKeyedList } from "../window/published-keyed-list.js";
 
 /** The session store's run entities by run id, whose facts each run group reads. */
@@ -474,19 +474,16 @@ export class RunGroupIndex {
   }
 }
 
-/**
- * The run groups of one loaded window, its rows folded in one pass; `providerNameOf` names the
- * provider a failed switch's or a crashed run's system message reads.
- */
+/** Fold the run groups of one loaded window with the same system messages the feed draws. */
 export function groupRowsByRun(
   rows: readonly ProjectedTranscriptRow[],
   runEntities: RunEntitiesByRunId,
-  providerNameOf: ProviderNameOf,
+  messageContext: SystemMessageContext,
 ): readonly RunGroup[] {
   const runGroupIndex = new RunGroupIndex(runEntities);
   const classifier = new SystemMessageClassifier();
   for (const row of rows) {
-    runGroupIndex.admit(row, classifier.classify(row, providerNameOf, runEntities) !== undefined);
+    runGroupIndex.admit(row, classifier.classify(row, messageContext) !== undefined);
   }
   return runGroupIndex.runGroups();
 }

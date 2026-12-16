@@ -1,0 +1,142 @@
+import { workflowHandlePlacement } from "../../canvas/handles.js";
+import { useEffect, useState } from "react";
+import { Handle, useUpdateNodeInternals, type Node, type NodeProps } from "@xyflow/react";
+import type { WorkflowTriggerNode } from "@ai-sidekicks/contracts/workflow/definition/document";
+import type { WorkflowNodeHandles } from "@ai-sidekicks/contracts/workflow/definition/refusals";
+import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
+import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { formatCompactCount } from "#renderer/lib/wire/figures.js";
+import { workflowKindGlyph } from "../../canvas/kinds.js";
+import { nodeKindWords } from "../../words.js";
+import type { RunGraphNodeView } from "../../runs/page/graph/node-views.js";
+
+/** The graph library's node data carries the node's declared handles and last execution. */
+export type StepBox = Node<
+  {
+    readonly node: WorkflowTriggerNode;
+    readonly kind: WorkflowNodeKindSpec | undefined;
+    readonly handles: WorkflowNodeHandles | undefined;
+    readonly view: RunGraphNodeView | undefined;
+    readonly agentNames: ReadonlyMap<string, string> | undefined;
+    readonly stale: boolean;
+    readonly pinned: boolean;
+    readonly rename: (name: string) => void;
+  },
+  "step"
+>;
+
+/** Draw inputs and outputs from their contract. Tool links run vertically. */
+export function StepNode({ data, selected, id }: NodeProps<StepBox>): React.JSX.Element {
+  const { node, kind, handles, view } = data;
+  const [name, setName] = useState<string>();
+  const update = useUpdateNodeInternals();
+  const key = JSON.stringify(handles);
+  useEffect(() => {
+    update(id);
+  }, [update, id, key]);
+  const summary = kind?.params.flatMap((param) => {
+    const value = node.params[param.id];
+    if (param.type === "agent")
+      return [
+        typeof value === "string"
+          ? data.agentNames?.get(value)
+          : param.required === true
+            ? "Choose a sidekick"
+            : "General",
+      ];
+    if (
+      param.type === "collection" ||
+      param.sensitive === true ||
+      param.type === "secret" ||
+      typeof value !== "string" ||
+      value === ""
+    )
+      return [];
+    return [value.split("\n")[0]];
+  })[0];
+  return (
+    <div
+      className="meridian-workflow-node"
+      data-status={view?.status}
+      data-waiting={view?.isWaitingOnPerson}
+      data-selected={selected}
+      data-disabled={node.disabled}
+    >
+      <div className="meridian-workflow-node__title">
+        <Glyph name={workflowKindGlyph(kind)} />
+        {name === undefined ? (
+          <strong
+            onDoubleClick={(event) => {
+              event.stopPropagation();
+              setName(node.name);
+            }}
+          >
+            {node.name}
+          </strong>
+        ) : (
+          <input
+            className="nodrag"
+            aria-label="Node name"
+            autoFocus
+            value={name}
+            onChange={(event) => {
+              setName(event.target.value);
+            }}
+            onBlur={() => {
+              if (name.trim() !== "") data.rename(name);
+              setName(undefined);
+            }}
+            onKeyDown={(event) => {
+              if (event.key === "Enter") event.currentTarget.blur();
+              if (event.key === "Escape") {
+                event.preventDefault();
+                event.stopPropagation();
+                setName(undefined);
+              }
+            }}
+          />
+        )}
+        {view?.outputCount !== undefined && <span>{formatCompactCount(view.outputCount)}</span>}
+      </div>
+      <small>{summary ?? kind?.displayName ?? nodeKindWords(node.kind)}</small>
+      <small>
+        {data.pinned ? "Pinned" : (view?.stateWords ?? kind?.displayName)}
+        {data.stale ? " · Stale" : ""}
+        {node.disabled ? " · Disabled" : ""}
+      </small>
+      {view?.errorLine !== undefined && (
+        <small>
+          <FigureSentence parts={view.errorLine} />
+        </small>
+      )}
+      {handles !== undefined &&
+        (["inputs", "outputs"] as const).flatMap((side) =>
+          handles[side].map((handle) => {
+            const peers = handles[side].filter((peer) => peer.type === handle.type);
+            const { style, position } = workflowHandlePlacement(
+              side,
+              handle.type,
+              peers.findIndex((peer) => peer.id === handle.id),
+              peers.length,
+            );
+            const input = side === "inputs";
+            const tool = handle.type === "tool";
+            return (
+              <Handle
+                key={handle.id}
+                id={handle.id}
+                type={input ? "target" : "source"}
+                position={position}
+                title={handle.label}
+                data-tool={tool}
+                style={style}
+              >
+                {(tool || peers.length > 1) && <span>{handle.label}</span>}
+              </Handle>
+            );
+          }),
+        )}
+    </div>
+  );
+}

@@ -1,7 +1,7 @@
 //! A clone start's key record: what a start under a client's key asked, kept beside the project it
 //! made, so a resend of that request answers the same project and a different request under the
-//! key is refused. The address is kept with any user and password taken out, so two requests that
-//! differ only in their credentials read the same.
+//! key is refused. The address is kept without credentials. A withdrawal keeps only the key,
+//! which refuses any delayed start even after forgetting the project.
 
 use std::borrow::Cow;
 use std::sync::Arc;
@@ -24,13 +24,21 @@ use crate::project::records::ProjectReadError;
 /// The statements the key record's read prepares, counted into the read pool's statement capacity.
 pub const CLONE_REQUESTS_STATEMENT_CAPACITY: usize = 1;
 
-const KEY_RECORD_SQL: &str = "SELECT project_id, clone_url, parent_folder, place, rerun_project_id
+const KEY_RECORD_SQL: &str =
+    "SELECT project_id, clone_url, parent_folder, place, rerun_project_id, canceled
   FROM project_clone_requests
  WHERE client_idempotency_key = @key";
 
 const INSERT_KEY_RECORD_SQL: &str = "INSERT INTO project_clone_requests (
     client_idempotency_key, project_id, clone_url, parent_folder, place, rerun_project_id
   ) VALUES (@key, @project_id, @clone_url, @parent_folder, @place, @rerun_project_id)";
+
+const CANCEL_KEY_SQL: &str = "INSERT INTO project_clone_requests (client_idempotency_key, canceled)
+    VALUES (@key, 1)
+    ON CONFLICT(client_idempotency_key) DO UPDATE SET
+        canceled = 1, project_id = NULL, clone_url = NULL, parent_folder = NULL,
+        place = NULL, rerun_project_id = NULL
+    WHERE canceled = 0";
 
 /// A start request's own fields as its key record keeps and compares them: the address without
 /// credentials, the parent folder, the place and the project run again, each as sent.
@@ -86,14 +94,25 @@ impl CloneRequestFields {
 pub(crate) enum KeyRecord {
     /// No start used the key: the start goes on.
     New,
+    /// The submission was canceled before or after the start.
+    Canceled,
     /// The key's start asked the same: answer its project, running nothing again.
     Answers(ProjectId),
     /// The key's start asked something else: refuse, naming its project.
     Conflicts(ProjectId),
 }
 
+/// Keep only the withdrawn key. Forgetting a project cannot let a late start under it run.
+pub(crate) fn cancel_key_statement(key: &ClientUuid) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(CANCEL_KEY_SQL),
+        bindings: StatementBindings::Named(vec![text_binding("@key", key.as_str())]),
+        expected_row_count: None,
+    }
+}
+
 /// Reads what the start under `key` asked and compares it with `fields`. A record whose project
-/// was forgotten went with it, so the key reads as new. Fails as the read fails.
+/// was forgotten went with it unless its key was canceled. Fails as the read fails.
 pub(crate) async fn read_key_record(
     reads: &Arc<DatabaseReadPool>,
     key: &ClientUuid,
@@ -105,19 +124,20 @@ pub(crate) async fn read_key_record(
             let recorded = connection
                 .prepare_cached(KEY_RECORD_SQL)?
                 .query_row(named_params! { "@key": key }, |row| {
+                    if row.get::<_, bool>(5)? {
+                        return Ok(KeyRecord::Canceled);
+                    }
                     let project_id = text_column(row, 0, |text| ProjectId::new(&text))?;
                     let recorded =
                         CloneRequestFields([row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?]);
-                    Ok((project_id, recorded))
+                    Ok(if recorded == fields {
+                        KeyRecord::Answers(project_id)
+                    } else {
+                        KeyRecord::Conflicts(project_id)
+                    })
                 })
                 .optional()?;
-            Ok(match recorded {
-                None => KeyRecord::New,
-                Some((project_id, recorded)) if recorded == fields => {
-                    KeyRecord::Answers(project_id)
-                }
-                Some((project_id, _)) => KeyRecord::Conflicts(project_id),
-            })
+            Ok(recorded.unwrap_or(KeyRecord::New))
         })
         .await
 }

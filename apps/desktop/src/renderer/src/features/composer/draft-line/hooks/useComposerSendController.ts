@@ -11,6 +11,7 @@ import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 
 import { useCommandHandling } from "../../command-list/hooks/useCommandHandling.js";
+import type { ProviderCommandEnumeration } from "../../command-list/provider/enumeration.js";
 import type { ComposerCommandLineHandlers } from "../../command-list/line-handlers.js";
 import type { ComposerStaging } from "../../attachments/staging.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
@@ -25,6 +26,7 @@ export type ComposerSendControllerInput = ComposerProps & {
   /** The daemon call a send makes. */
   readonly calls: ComposerSendCalls;
   /** The commands the line runs, such as `/workflow run <name>` and `/compact`. */
+  readonly commandEnumeration: ProviderCommandEnumeration;
   readonly commandLineHandlers: ComposerCommandLineHandlers;
   /** What rides with the words, which the send carries. */
   readonly heldDraft: ComposerHeldDraft;
@@ -41,6 +43,7 @@ export function useComposerSendController(input: ComposerSendControllerInput): S
   const commandZone = useCommandHandling({
     route: input.route,
     commandLineHandlers: input.commandLineHandlers,
+    commandEnumeration: input.commandEnumeration,
   });
   const clock = useClock();
   return useSendController({

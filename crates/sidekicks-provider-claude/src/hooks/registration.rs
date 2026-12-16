@@ -84,6 +84,7 @@ pub(crate) enum ClaudeDialogKind {
 /// Brings up a process with the daemon's hooks, helper definitions, dialogs and tool servers.
 pub(crate) fn compose_claude_initialize_request(
     subagent_policy: Option<&SubagentPolicy>,
+    agent_pack: &[sidekicks_provider::driver::native_helpers::PackAgent],
     in_process_servers: Vec<String>,
 ) -> ClaudeControlRequest {
     let held = |matcher: Option<String>, hook: ClaudeHookCallback| ClaudeHookMatcher {
@@ -115,12 +116,13 @@ pub(crate) fn compose_claude_initialize_request(
             ClaudeHookCallback::PeerSend,
         ),
     ];
-    let agents = match subagent_policy {
-        Some(SubagentPolicy::Enabled { definitions, .. }) if !definitions.is_empty() => {
-            Some(compose_claude_agents(definitions))
-        }
-        _ => None,
+    let mut agents = match subagent_policy {
+        Some(SubagentPolicy::Enabled { definitions, .. }) => compose_claude_agents(definitions),
+        _ => BTreeMap::new(),
     };
+    if !matches!(subagent_policy, Some(SubagentPolicy::Disabled {})) {
+        agents.extend(agent_pack.iter().map(crate::agent_list::stand_in));
+    }
     ClaudeControlRequest::Initialize {
         hooks: Some(ClaudeHooks {
             pre_tool_use,
@@ -150,7 +152,7 @@ pub(crate) fn compose_claude_initialize_request(
             )],
             stop: vec![unheld(None, ClaudeHookCallback::ReadJobsAtStop)],
         }),
-        agents,
+        agents: (!agents.is_empty()).then_some(agents),
         supported_dialog_kinds: Some(
             ClaudeDialogKind::ALL
                 .into_iter()
@@ -248,6 +250,8 @@ fn compose_claude_agents(
                         .as_ref()
                         .map(|model| model.as_str().to_owned()),
                     tools: definition.tools.clone(),
+                    hooks: definition.hooks.clone(),
+                    memory: definition.memory,
                     effort: definition
                         .effort
                         .as_ref()

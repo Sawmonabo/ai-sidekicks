@@ -13,10 +13,13 @@ use sidekicks_contracts::repo::folders::{
     RepoMountRequest,
 };
 use sidekicks_contracts::repo::mount::{RepoMountId, WorkspaceId};
+use sidekicks_contracts::session::directory::SessionWorkingFolderMissingDetails;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::worktree::lifecycle::RunningHolder;
 use sidekicks_ipc::domain_error::{DomainError, refusal_fields};
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_store::database::schema::session_directory::insert_session_row;
 
 use super::{
     RepoMountReattachError, RepoMountReattachService, RepoMountReattachServiceDeps,
@@ -29,12 +32,15 @@ use crate::git::process::test_repository::{commit_empty, git_in, make_test_repos
 use crate::git::turn_snapshot::capture::GitFloorReports;
 use crate::git::turn_snapshot::repack::CapturePacking;
 use crate::git::worktree::event_emitter::WorktreeEventEmitter;
+use crate::lost_folder::LostFolderCheck;
 use crate::repo::root_resolver::RepoRootResolver;
 use crate::test_rows::PARENT_ROWS_AT;
 
 const LISTED_TREE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e91";
 const UNLISTED_TREE_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e92";
 const RUNNING_AGENT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e93";
+const SECOND_SESSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e95";
+const LEAD_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e90";
 const RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e94";
 
 /// Answers every run as an agent's run for [`RUNNING_AGENT_ID`].
@@ -44,9 +50,13 @@ impl RunningHolderLookup for FixedRunAgent {
     fn read_running_holder<'a>(
         &'a self,
         _session_id: &'a SessionId,
-        _run_id: &'a str,
+        run_id: &'a str,
     ) -> BoxFuture<'a, Result<RunningHolder, RunningHolderLookupError>> {
-        async { Ok(running_holder()) }.boxed()
+        async move {
+            assert_eq!(run_id, RUN_ID, "the latest live agent holds the project");
+            Ok(running_holder())
+        }
+        .boxed()
     }
 }
 
@@ -97,9 +107,9 @@ impl ReattachFixture {
                 holders: Arc::new(FixedRunAgent),
                 packing: Arc::clone(&packing),
                 data_folder: roots.scratch.path().join("data"),
-                common_folder_columns: Vec::new(),
+                checkpoints: None,
                 attach_notice: Arc::default(),
-                health: roots.mount_health(health_events(&roots), Arc::clone(&packing)),
+                health: roots.mount_health(health_events(&roots)),
             },
         ));
         Self {
@@ -283,7 +293,9 @@ async fn a_run_that_starts_after_the_checks_refuses_the_write_naming_its_agent()
              '{PARENT_ROWS_AT}', '{PARENT_ROWS_AT}');
              INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, \
              execution_mode, execution_root, checkout_root, git_common_dir, branch_context_id, \
-             created_at) VALUES ('{RUN_ID}', '{SESSION_ID}', '{workspace_id}', 'boundRoot', \
+             created_at) VALUES ('{LEAD_RUN_ID}', '{SESSION_ID}', '{workspace_id}', 'boundRoot', \
+             '/repos/app', '/repos/app', '/repos/app/.git', 'branch-context', \
+             '{PARENT_ROWS_AT}'), ('{RUN_ID}', '{SESSION_ID}', '{workspace_id}', 'boundRoot', \
              '/repos/app', '/repos/app', '/repos/app/.git', 'branch-context', \
              '{PARENT_ROWS_AT}')"
         ))
@@ -442,6 +454,82 @@ async fn a_lost_mount_follows_its_repository_keeping_every_id_and_refuses_anothe
         );
         mount = new_mount;
     }
+
+    insert_session_row(&fixture.roots.rows, SECOND_SESSION_ID, None, None);
+    fixture
+        .roots
+        .rows
+        .execute(
+            "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, state, fs_root,
+                                 created_at, updated_at)
+         VALUES (?1, ?2, ?3, 'provisionedWorktree', 'ready', ?4, ?5, ?5)",
+            params![
+                "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e98",
+                SECOND_SESSION_ID,
+                mount,
+                tree.to_string_lossy(),
+                PARENT_ROWS_AT
+            ],
+        )
+        .expect("a second session works in the tree");
+    std::fs::rename(scratch.join("moved-again"), scratch.join("gone"))
+        .expect("the repository moves out of reach");
+    fixture
+        .roots
+        .rows
+        .execute(
+            "UPDATE repo_mounts SET metadata = json_remove(metadata, '$.rootCommit') WHERE id = ?1",
+            params![mount],
+        )
+        .expect("the service never read this mount's first commit");
+    let response = fixture
+        .move_to(&mount, &other)
+        .await
+        .expect("without a first commit the chosen repository takes the project");
+    assert_eq!(
+        fixture.text(&format!(
+            "SELECT mount.project_id || ' ' || workspace.session_id || ' ' || workspace.fs_root
+               FROM workspaces AS workspace JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
+              WHERE workspace.id = '{workspace_id}' AND mount.id = '{}' AND mount.lineage_id = '{MOUNT_ID}'",
+            response.repo_mount_id
+        )),
+        Some(format!("{MOUNT_ID} {SESSION_ID} {}", other.display()))
+    );
+    assert_eq!(
+        fixture.text(&format!(
+            "SELECT state FROM worktrees WHERE id = '{LISTED_TREE_ID}'"
+        )),
+        Some("retired".to_owned())
+    );
+    assert!(tree.exists(), "the retired folder is left on disk");
+    let check = LostFolderCheck::new(
+        Arc::clone(&fixture.roots.reads),
+        git.clone(),
+        Arc::clone(&fixture.service.health),
+        Arc::new(KeyedLock::new()),
+    );
+    let session_id = SessionId::new(SECOND_SESSION_ID).expect("the id is a UUID");
+    let failed = check
+        .refuse_lost_folder(session_id, None)
+        .await
+        .expect_err("the picked repository no longer lists this session's tree");
+    let HandlerError::Refused(failed) = HandlerError::from(failed) else {
+        panic!("a retired tree refuses the next send");
+    };
+    assert_eq!(failed.code, RefusalCode::SessionWorkingFolderMissing);
+    assert_eq!(
+        failed.detail,
+        Some(Box::new(refusal_fields(
+            SessionWorkingFolderMissingDetails {
+                session_id,
+                repo_mount_id: None,
+                path: Some(
+                    FilesystemPath::new(other.to_string_lossy().into_owned())
+                        .expect("the path fits")
+                ),
+            }
+        )))
+    );
 }
 
 fn running_holder() -> RunningHolder {

@@ -16,13 +16,17 @@ export type ApprovalPlace =
 
 /** The summary line for `action`, in `place` when there is one, naming `askedBy` when given. */
 export function approvalSummaryLine(
-  action: ApprovalAction,
+  action: ApprovalAction | undefined,
   place: ApprovalPlace | undefined,
   askedBy: string | undefined,
 ): string {
-  const where = place === undefined ? "" : ` ${placeWords(place)}`;
+  const where =
+    place === undefined || (action === undefined && place.kind === "chatWorkspace")
+      ? ""
+      : ` ${placeWords(place)}`;
   const who = askedBy === undefined ? "" : `, asked by ${askedBy}`;
-  return `${APPROVAL_ACTION_NOUNS[action.kind]}${where}${who}`;
+  const noun = action === undefined ? "Workflow gate" : APPROVAL_ACTION_NOUNS[action.kind];
+  return `${noun}${where}${who}`;
 }
 
 function placeWords(place: ApprovalPlace): string {

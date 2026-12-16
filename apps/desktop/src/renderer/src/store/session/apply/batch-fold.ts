@@ -31,6 +31,7 @@ import type { ProjectedSessionEvent } from "../entities/vocabulary.js";
 import type { SessionPartitions } from "../entities/partitions.js";
 import { EntityProjectionRunner } from "../entities/projection-runner.js";
 import { foldRunFactsOfEvent } from "../events/run/facts.js";
+import { markUnseenSteps } from "../events/run/unseen.js";
 import { markSupersededByRollback, restampMovedMessage } from "../events/run/superseded.js";
 import { WaitingOnPersonRegister } from "../waiting-on-person/register.js";
 import { PreInitializationBuffer } from "../pre-initialization-buffer.js";
@@ -176,7 +177,8 @@ export function foldAppliedBatch(
       appendToTranscript(event);
     }
     const source = held ?? current.transcript;
-    const marked = markSupersededByRollback(restampMovedMessage(source, event), event);
+    const moved = restampMovedMessage(source, event);
+    const marked = markUnseenSteps(markSupersededByRollback(moved, event), event);
     if (marked !== source) {
       held = [...marked];
     }

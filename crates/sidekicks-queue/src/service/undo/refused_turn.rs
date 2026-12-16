@@ -156,26 +156,19 @@ impl RunQueue {
         };
         let provider_cut = self.read_provider_cut(session_id, &reach).await?;
         match self
-            .cut_and_record(
-                session_id,
-                None,
-                false,
-                &reach,
-                companions,
-                provider_cut,
-                None,
-            )
+            .cut_and_record(session_id, None, &reach, companions, provider_cut, None)
             .await?
         {
             ConversationCut::Applied { .. } => {
                 self.recorder.raise_committed(&owed.taken, false);
                 Ok(is_continued_later)
             }
+            ConversationCut::RestartRequired => Ok(false),
             ConversationCut::Degraded { fallback_action } => {
                 tracing::error!(
                     session_id = %session_id,
                     run_id = %owed.run_id,
-                    cut_target = reach.cut_target.message_id.as_str(),
+                    cut_target = reach.provider().1.message_id.as_str(),
                     fallback_action = fallback_action.as_deref(),
                     "the provider refused again to cut a turn too long for the context window"
                 );

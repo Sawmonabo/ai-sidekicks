@@ -7,10 +7,6 @@ use jiff::Timestamp;
 use rusqlite::params;
 use serde_json::{Value, json};
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::workflow::definition::document::{WorkflowNodeId, WorkflowNotifyNotice};
-use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_session::attention::projection::notify_entry_statements;
 use sidekicks_session::attention::rebuild::AttentionEntriesProjection;
 use sidekicks_session::attention::retention::advance_retention_statements;
 use sidekicks_session::attention::test_log::AttentionTestLog;
@@ -25,9 +21,8 @@ const WORKFLOW_RUN: &str = "018f0000-0000-7000-8000-000000000004";
 const NODE: &str = "tell";
 
 // The entries a rebuild writes are the entries the live writes kept: a resolved wait and a lead
-// run's end, both years old, the end seen, under no cut, and a Notify step's entry, which no event
-// raises. Each delivery stands as it was. Killed by a clear that takes deliveries or Notify
-// entries, and by a fold that reads the clock, which would date the rows or cut the old seen end.
+// run's end, both years old, the end seen, under no cut, and a completed Notify step's entry.
+// Each delivery stands as it was.
 #[tokio::test]
 async fn a_rebuild_writes_the_entries_the_live_writes_kept_and_keeps_their_deliveries() {
     let log = AttentionTestLog::new().await;
@@ -56,27 +51,17 @@ async fn a_rebuild_writes_the_entries_the_live_writes_kept_and_keeps_their_deliv
         .into_iter()
         .find(|entry| *entry != wait)
         .expect("the lead run's end raised its entry");
-    let notify = notify_entry_statements(
-        log.session_id,
-        WorkflowRunId::new(WORKFLOW_RUN).expect("a test workflow run id"),
-        &WorkflowNodeId::new(NODE.to_owned()).expect("a test node id"),
-        SafeInt::ZERO,
-        "018f0000-0000-7000-8000-0000000000aa",
-        &WorkflowNotifyNotice::new("Deployed".to_owned()).expect("a test notice"),
-        "2020-01-01T09:03:00.000Z",
-    );
-    log.append_with(
+    append_at(
+        &log,
         json!({"type": "workflow.step.completed", "payload": {
             "sessionId": log.session_id, "workflowRunId": WORKFLOW_RUN, "nodeId": NODE,
             "attempt": 1, "executionIndex": 0,
             "outputRef": {"kind": "inline", "items": []},
             "logRef": {"kind": "inline", "items": []},
             "readied": [], "outputItemCounts": [],
+            "publication": { "kind": "notify", "notice": "Deployed" },
         }}),
-        SessionEventLinkage {
-            transactional_prelude: notify,
-            ..SessionEventLinkage::default()
-        },
+        "2020-01-01T09:03:00.000Z",
     )
     .await;
     log.decide(&wait, Some("withdrawn"), None);

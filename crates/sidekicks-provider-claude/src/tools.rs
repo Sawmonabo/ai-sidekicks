@@ -8,29 +8,77 @@
 //! or carries a description (that column holds the provider's own).
 
 use serde_json::Value;
+use sidekicks_contracts::agent::definition::ToolName;
 use sidekicks_contracts::mcp::server::McpServerStatus;
-use sidekicks_contracts::provider::driver::tools::{IdempotencyClass, ProviderToolMetadata};
+use sidekicks_contracts::provider::driver::tools::{
+    IdempotencyClass, ProviderToolMetadata, SessionCallbackTool,
+};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::mcp_server::status::{
     McpServerReading, McpServerStatusIngestRejection, McpServerStatusIngestResult,
     bound_mcp_server_status_emission,
 };
+use sidekicks_provider::mcp::tool_name::{TOOL_SERVER_TOOL_PREFIX, compose_tool_server_tool_name};
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 
+use crate::hooks::registration::CLAUDE_HELPER_TOOL_NAME;
+use crate::session::rules::{compose_claude_tool_server_name, is_claude_tool_server_rule};
 use crate::session::transport::mcp_status::{ClaudeMcpServerStatus, ClaudeMcpStatusReply};
+use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
+
+/// The tools Claude Code adds to a helper whenever native memory is enabled.
+pub(super) const MEMORY_TOOLS: [&str; 3] = ["Read", "Edit", "Write"];
 
 /// The tools Claude Code carries itself, in its own names, each with the shared word for the tool
 /// that the allowlist picker draws. Apart from the catalog, which names what a transcript reports.
 pub(super) const CLAUDE_BUILT_IN_TOOLS: [(&str, &str); 9] = [
-    ("Read", "Read"),
-    ("Edit", "Edit"),
-    ("Write", "Write"),
+    (MEMORY_TOOLS[0], "Read"),
+    (MEMORY_TOOLS[1], "Edit"),
+    (MEMORY_TOOLS[2], "Write"),
     ("Bash", "Command"),
     ("Glob", "ListFiles"),
     ("Grep", "Search"),
     ("WebFetch", "WebFetch"),
     ("WebSearch", "WebSearch"),
-    ("Agent", "Agent"),
+    (CLAUDE_HELPER_TOOL_NAME, "Agent"),
 ];
+
+/// The explicit list one agent runs under, with the callback tools admitted for this process.
+pub(crate) struct ClaudeAgentTools<'a> {
+    tools: &'a [ToolName],
+    callbacks: &'a [SessionCallbackTool],
+}
+
+impl<'a> ClaudeAgentTools<'a> {
+    /// No list leaves the provider's default tools intact.
+    pub(crate) fn of(legs: &'a ClaudeSpawnBoundLegs) -> Option<Self> {
+        Some(Self {
+            tools: legs.agent_settings.as_ref()?.tool_allowlist.as_deref()?,
+            callbacks: legs.callback_tools.as_deref().unwrap_or_default(),
+        })
+    }
+
+    /// Each configured server the agent selected by name.
+    pub(crate) fn server_names(&self) -> impl Iterator<Item = &str> {
+        self.tools.iter().map(ToolName::as_str).filter(|name| {
+            !CLAUDE_BUILT_IN_TOOLS.iter().any(|(tool, _)| tool == name)
+                && !self.callbacks.iter().any(|tool| tool.name == *name)
+        })
+    }
+
+    /// Managed servers and connectors can load independently of the process's command line.
+    pub(crate) fn allows(&self, name: &str) -> bool {
+        if !name.starts_with(TOOL_SERVER_TOOL_PREFIX) {
+            return self.tools.iter().any(|tool| tool.as_str() == name);
+        }
+        self.callbacks.iter().any(|tool| {
+            compose_tool_server_tool_name(DAEMON_TOOL_SERVER_NAME, &tool.name) == name
+                && self.tools.iter().any(|entry| entry.as_str() == tool.name)
+        }) || self.server_names().any(|server| {
+            is_claude_tool_server_rule(name, &compose_claude_tool_server_name(server))
+        })
+    }
+}
 
 // Each tool a transcript reports and its class. A tool the daemon cannot establish a repeat is
 // safe for takes the default class, `manualReconcileOnly`.

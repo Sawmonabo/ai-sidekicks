@@ -1,6 +1,7 @@
 //! A deferred choice still belongs to the queue. Immediate choices must settle even if no
 //! further run arrives.
 
+use std::error::Error;
 use std::sync::Arc;
 
 use sidekicks_contracts::agent::definition::AgentId;
@@ -38,7 +39,10 @@ impl ProviderSwitches {
         queue: &Arc<QueueAdmission>,
     ) {
         let Ok(pending) = self.pending_interrupts().await.inspect_err(|error| {
-            tracing::warn!(%error, "pending switches could not be read at startup");
+            tracing::warn!(
+                error = error as &(dyn Error + 'static),
+                "pending switches could not be read at startup"
+            );
         }) else {
             return;
         };
@@ -49,7 +53,11 @@ impl ProviderSwitches {
                 Err(error) => Err(error),
             };
             if let Err(error) = result {
-                tracing::warn!(agent_id = agent_id.text().as_str(), %error, "the pending switch could not be settled at startup");
+                tracing::warn!(
+                    agent_id = agent_id.text().as_str(),
+                    error = &error as &(dyn Error + 'static),
+                    "the pending switch could not be settled at startup"
+                );
             }
         }
     }
@@ -114,7 +122,11 @@ mod tests {
                         match stop {
                             Stop::Unanswered => Err(unanswered()),
                             Stop::Refused => Err(DriverError::Internal("interrupt refused".into())),
-                            _ => Ok(ApplyInterventionResponse {
+                            Stop::Deferred
+                            | Stop::NoTurn
+                            | Stop::Requested
+                            | Stop::AlreadyInterrupted
+                            | Stop::StillRunning => Ok(ApplyInterventionResponse {
                                 status: InterventionResultStatus::Applied,
                                 fallback_action: None,
                                 canceled: Vec::new(),
@@ -167,7 +179,7 @@ mod tests {
         }
         let pending = switches.pending_interrupts().await.expect("startup scan");
         if stop == Stop::Deferred {
-            assert!(pending.is_empty());
+            assert_eq!(pending, []);
             assert_eq!(fixture.pending_id(), Some(switch_id));
             assert_eq!(
                 reader
@@ -226,13 +238,7 @@ mod tests {
         let payload: Value = serde_json::from_str(&events[0]).expect("a terminal payload");
         assert_eq!(payload["actor"], "device-1");
         assert_eq!(payload["switchId"], json!(switch_id));
-        assert!(
-            switches
-                .pending_interrupts()
-                .await
-                .expect("next start")
-                .is_empty()
-        );
+        assert_eq!(switches.pending_interrupts().await.expect("next start"), []);
         let row = fixture.row();
         assert_eq!(row.pending_switch, None);
         match stop {

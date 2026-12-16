@@ -12,7 +12,7 @@ import {
   type TranscriptWindowModel,
 } from "../window/transcript-window.js";
 import { runEntitiesOf } from "#test/helpers/transcript/run-facts.js";
-import { fixtureProviderNameOf } from "../system-messages/provider-names.test-support.js";
+import { fixtureMessageContext } from "../system-messages/kinds.test-support.js";
 
 const SESSION_ID = "session-run-group-cap";
 const RUN_ID = "019b793b-7b60-740e-8110-d1a4c1150111";
@@ -80,13 +80,13 @@ describe("a person's fold stays with its stretch as the window around it moves",
         derivation.derive(
           log.slice(ROWS_OUTSIDE_THE_WINDOW),
           runEntitiesOf(log),
-          fixtureProviderNameOf,
+          fixtureMessageContext,
         ),
       ),
     ]);
 
     expect(
-      isFoldedAway(derivation.derive(log, runEntitiesOf(log), fixtureProviderNameOf), folded),
+      isFoldedAway(derivation.derive(log, runEntitiesOf(log), fixtureMessageContext), folded),
     ).toBe(true);
   });
 
@@ -128,12 +128,12 @@ describe("a person's fold stays with its stretch as the window around it moves",
     const derivation = new TranscriptWindowDerivation();
     const folded = new Set([
       stretchKeyOf(
-        derivation.derive(log.slice(3), runEntitiesOf(log), fixtureProviderNameOf),
+        derivation.derive(log.slice(3), runEntitiesOf(log), fixtureMessageContext),
         "reply-2",
       ),
     ]);
-    derivation.derive(log.slice(2), runEntitiesOf(log), fixtureProviderNameOf);
-    const model = derivation.derive(log, runEntitiesOf(log), fixtureProviderNameOf);
+    derivation.derive(log.slice(2), runEntitiesOf(log), fixtureMessageContext);
+    const model = derivation.derive(log, runEntitiesOf(log), fixtureMessageContext);
 
     // Both of the run's stretches and the other agent's reply each stand under a header.
     expect(model.runGroupByHeaderKey.size).toBe(3);
@@ -145,14 +145,14 @@ describe("a person's fold stays with its stretch as the window around it moves",
     const whole = derivation.derive(
       twoStretchLog,
       runEntitiesOf(twoStretchLog),
-      fixtureProviderNameOf,
+      fixtureMessageContext,
     );
     const foldedEarlier = new Set([stretchKeyOf(whole, "reply-1")]);
     const foldedLater = new Set([stretchKeyOf(whole, "reply-2")]);
     const released = derivation.derive(
       twoStretchLog.slice(1),
       runEntitiesOf(twoStretchLog),
-      fixtureProviderNameOf,
+      fixtureMessageContext,
     );
 
     expect(foldedAwayRowIds(released, foldedLater)).toStrictEqual([
@@ -170,7 +170,7 @@ describe("a person's fold stays with its stretch as the window around it moves",
         derivation.derive(
           twoStretchLog.slice(1),
           runEntitiesOf(twoStretchLog),
-          fixtureProviderNameOf,
+          fixtureMessageContext,
         ),
         "reply-2",
       ),
@@ -178,7 +178,7 @@ describe("a person's fold stays with its stretch as the window around it moves",
 
     expect(
       foldedAwayRowIds(
-        derivation.derive(twoStretchLog, runEntitiesOf(twoStretchLog), fixtureProviderNameOf),
+        derivation.derive(twoStretchLog, runEntitiesOf(twoStretchLog), fixtureMessageContext),
         folded,
       ),
     ).toStrictEqual(["reply-2", "reply-3"]);

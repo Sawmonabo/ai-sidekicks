@@ -73,33 +73,10 @@ export type RepoMountHealth =
        */
       checkedAt: WireInstant;
     };
-/**
- * Why a moved repository's captures are held: `accessDenied` when the service may not read a
- * folder the move names, which granting it clears; `folderUnresolved` when that folder does not
- * resolve for another reason; `recordUnreadable` when the service's stored folder or record of
- * the project's folders does not read.
- */
-export type CapturesHeldCause = "accessDenied" | "folderUnresolved" | "recordUnreadable";
 
 /**
- * A moved repository's captures that cannot be carried to its new folder yet: no capture of the
- * project is taken, so nothing done in it can be undone, until they are.
- */
-export interface CapturesHeld {
-  /**
-   * What holds them.
-   */
-  cause: CapturesHeldCause;
-  /**
-   * The folder that holds them, absent when the stored folder or record of the project's
-   * folders does not read, and when the folder's path is longer than a [`FilesystemPath`].
-   */
-  folder?: string;
-}
-/**
- * The `repoMount.health.changed` payload: a mount's health after the daemon's re-probe changed
- * it, a re-attach or a move made it, or an opener's ask found what holds its captures changed,
- * sent on the stream of every session on that mount.
+ * The `repoMount.health.changed` payload after a re-probe changed the verdict or a re-attach
+ * or move made a new mount. Every session on the mount receives it.
  */
 export interface RepoMountHealthChangedPayload {
   /**
@@ -110,10 +87,6 @@ export interface RepoMountHealthChangedPayload {
    * Its health now.
    */
   health: RepoMountHealth;
-  /**
-   * Its moved repository's captures, present while they cannot be carried to its new folder.
-   */
-  capturesHeld?: CapturesHeld;
   /**
    * The mount a re-attach or a move ended to make this one or, for a session that never heard
    * of that one, the nearest earlier one whose health it heard; present only on the new mount's
@@ -153,8 +126,6 @@ export interface WorkspaceLifecyclePayload {
 }
 
 export {
-  validateCapturesHeld,
-  validateCapturesHeldCause,
   validateExecutionMode,
   validateRepoMountHealth,
   validateRepoMountHealthChangedPayload,

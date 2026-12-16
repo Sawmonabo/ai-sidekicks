@@ -1,9 +1,3 @@
-// The workflows screen under the window's route: away from the Runs tab it reads only the runs
-// count, `Next waiting` walks the runs owed an answer and never claims nothing is waiting before it
-// knows, the runs a sitting answered, on their pages or on a session's question card, are counted
-// beside `Nothing waiting`, and the runs table's filters narrow the table alone, come back after a
-// reload, and keep working, saying so, when the store fails.
-
 import { act, cleanup, fireEvent, screen, within } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
@@ -11,7 +5,6 @@ import { WORKFLOW_REPLY_QUESTION, WORKFLOW_RUN_IDS } from "#fixtures/data/workfl
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { advanceScenarioUntil } from "#test/helpers/scenario/manual-clock.js";
 import { workflowRunsRoute } from "#renderer/routing/readers.js";
-import { WORKFLOW_NOTICE_STREAM } from "#shared/daemon/streams.js";
 import { PersistenceAdapterError, type StoredRecord } from "#renderer/store/persistence/adapter.js";
 import { refusePersistence } from "#renderer/store/persistence/refusals.js";
 import { MemoryPersistenceAdapter } from "#renderer/store/persistence/memory-adapter.js";
@@ -20,38 +13,10 @@ import {
   attentionOf,
   isRunsTableRead,
   mountWorkflowsScreen,
-  navigate,
   nextWaitingControl,
 } from "./WorkflowsScreen.test-support.js";
 
 afterEach(cleanup);
-
-describe("the workflows screen — away from the Runs tab", () => {
-  it("reads only the runs count, and opens the rest once the Runs tab is drawn", async () => {
-    const streamsOpened: string[] = [];
-    const mounted = await mountWorkflowsScreen({
-      route: { kind: "workflows" },
-      openStream: (passThrough, _handler, _request, _onEnded, event) => {
-        streamsOpened.push(event);
-        return passThrough();
-      },
-    });
-    const methodsAsked = () => new Set(mounted.calls.map((call) => call.method));
-    await advanceScenarioUntil(mounted.engine, () => {
-      expect(document.querySelector(".meridian-workflows-tabs__count")).not.toBeNull();
-    });
-    // Nothing on screen draws what is waiting, the saved workflows, the accounts or the stream.
-    expect(methodsAsked()).toStrictEqual(new Set(["workflow.run.list"]));
-    expect(streamsOpened).not.toContain(WORKFLOW_NOTICE_STREAM);
-
-    await navigate(mounted, workflowRunsRoute(undefined));
-    await advanceScenarioUntil(mounted.engine, () => {
-      expect(nextWaitingControl().textContent).toMatch(/^Next waiting \(\d+\)$/u);
-    });
-    expect(methodsAsked()).toContain("workflow.run.attention.list");
-    expect(streamsOpened).toContain(WORKFLOW_NOTICE_STREAM);
-  });
-});
 
 describe("the workflows screen — `Next waiting`", () => {
   it("never reads `Nothing waiting` while what is waiting is unread, and says why on a run's page", async () => {

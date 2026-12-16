@@ -8,7 +8,12 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { validateSessionStreamFrame } from "@ai-sidekicks/contracts/session/methods";
 import { describe, expect, it } from "vitest";
 
-import { mayOfferPathsToOpen, mintTokensForPaths, swapTokensForPaths } from "./relay.js";
+import {
+  eventFileOffers,
+  mayOfferPathsToOpen,
+  mintTokensForPaths,
+  swapTokensForPaths,
+} from "./relay.js";
 import { FilePathRefs } from "./refs.js";
 import { pageOwner } from "./refs.test-support.js";
 
@@ -26,7 +31,7 @@ function streamChange(
   category: string,
   type: string,
   payload: Record<string, unknown>,
-): unknown {
+): { readonly cursor: string; readonly event: unknown } {
   return {
     cursor: String(sequence),
     event: {
@@ -72,7 +77,7 @@ describe("a session event that offers a path to open", () => {
     const refs = new FilePathRefs();
     const page = pageOwner(1);
     const ignoredFile = "/Users/person/project/.claude/settings.json";
-    const notice = { kind: "settingsIgnored", provider: "claude" };
+    const notice = { kind: "settingsIgnored", provider: "claude", agentId: SESSION_ID };
     const frame = {
       kind: "changes",
       changes: [
@@ -83,12 +88,14 @@ describe("a session event that offers a path to open", () => {
       ],
     };
     expect(validateSessionStreamFrame(frame)).toBe(true);
-    expect(mayOfferPathsToOpen(EVENT_SUBSCRIBE, JSON.stringify(frame))).toBe(true);
-
-    const minted = mintTokensForPaths(refs, page, EVENT_SUBSCRIBE, frame);
-
-    expect(Object.keys(minted)).toStrictEqual([ignoredFile]);
-    expect(refs.requirePath(page, minted[ignoredFile], "open")).toBe(ignoredFile);
+    const entries = frame.changes.map((change) => change.event);
+    for (const method of [EVENT_SUBSCRIBE, "transcript.read", "transcript.childRun.expand"]) {
+      const value = method === EVENT_SUBSCRIBE ? frame : { entries };
+      expect(mayOfferPathsToOpen(method, JSON.stringify(value))).toBe(true);
+      const minted = mintTokensForPaths(refs, page, method, eventFileOffers(method, value));
+      expect(Object.keys(minted)).toStrictEqual([ignoredFile]);
+      expect(refs.requirePath(page, minted[ignoredFile], "open")).toBe(ignoredFile);
+    }
   });
 });
 

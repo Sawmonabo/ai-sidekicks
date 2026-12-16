@@ -18,6 +18,7 @@ use crate::method::methods;
 use crate::method_descriptor::NullPayload;
 use crate::provider::tool_call::ToolCallId;
 use crate::run::id::RunId;
+use crate::session::event_cursor::EventCursor;
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
@@ -29,6 +30,8 @@ use crate::wire::{False, True};
 ts_constants! {
     /// The longest command id the daemon accepts.
     pub const COMMAND_ID_MAX_LEN: usize = 256;
+    /// The most bytes a command's live tail keeps. The whole output lands as the tool result.
+    pub const COMMAND_OUTPUT_TAIL_BYTES: usize = 65_536;
 }
 
 branded_text! {
@@ -57,6 +60,14 @@ pub struct RunningCommand {
     pub command_id: CommandId,
     /// The run that started it.
     pub run_id: RunId,
+    /// The tool call that started the command, when the provider reports the association.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ToolCallId")]
+    pub tool_call_id: Option<ToolCallId>,
     /// The command as the agent ran it.
     pub name: NonEmptyText,
     /// When it started.
@@ -127,16 +138,26 @@ pub enum AgentCommandSubscribeFrame {
     },
 }
 
-/// `agent.command.stop`: stops one running command. The agent receives one short message naming it,
-/// never a bare failure; `Stop all commands` sends this once per running command.
+/// The running command to locate in the transcript or to stop.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
-pub struct AgentCommandStopRequest {
+pub struct AgentCommandRequest {
     /// The session.
     pub session_id: SessionId,
     /// The command.
     pub command_id: CommandId,
+}
+
+/// The opening of a command, for a session window or a child run's forward page.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct AgentCommandLocation {
+    /// The row's own cursor, for a read around the row.
+    pub cursor: EventCursor,
+    /// The cursor directly before it, for a forward read that includes the row.
+    pub after_cursor: EventCursor,
 }
 
 /// The provider acknowledged the command's stop.
@@ -348,10 +369,17 @@ methods! {
             emission: AgentCommandSubscribeFrame,
             refusals: [SessionNotFound],
         },
+        /// Finds the tool call that started one running command in this session.
+        AgentCommandLocate = query "agent.command.locate" {
+            mutating: false,
+            params: AgentCommandRequest,
+            result: AgentCommandLocation,
+            refusals: [SessionNotFound, TranscriptRowNotFound],
+        },
         /// Stops one running command.
         AgentCommandStop = mutation "agent.command.stop" {
             mutating: true,
-            params: AgentCommandStopRequest,
+            params: AgentCommandRequest,
             result: AgentCommandStopResponse,
             refusals: [
                 SessionNotFound,
@@ -400,7 +428,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<RunningCommand>(),
         Definition::read::<AgentCommandSubscribeRequest>(),
         Definition::read::<AgentCommandSubscribeFrame>(),
-        Definition::read::<AgentCommandStopRequest>(),
+        Definition::read::<AgentCommandRequest>(),
+        Definition::read::<AgentCommandLocation>(),
         Definition::read::<AgentCommandStopResponse>(),
         Definition::read::<AgentCommandBackgroundTarget>(),
         Definition::read::<AgentCommandBackgroundRequest>(),

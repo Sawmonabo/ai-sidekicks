@@ -342,12 +342,11 @@ impl ExecutionRootFixture {
                 }),
                 packing: Arc::clone(&self.packing),
                 data_folder: self.data_folder.clone(),
-                common_folder_columns: Vec::new(),
+                checkpoints: None,
                 attach_notice: Arc::default(),
-                health: self.mount_health(
-                    Arc::new(WorkspaceEventEmitter::new(Arc::clone(&self.log.service))),
-                    Arc::clone(&self.packing),
-                ),
+                health: self.mount_health(Arc::new(WorkspaceEventEmitter::new(Arc::clone(
+                    &self.log.service,
+                )))),
             },
         ));
         let records = Arc::new(ProjectRecords::new(
@@ -379,19 +378,13 @@ impl ExecutionRootFixture {
         })
     }
 
-    /// The mounts' health re-probe over these rows, reading the captures `packing` holds and
-    /// sending each verdict through `events`.
-    pub fn mount_health(
-        &self,
-        events: Arc<WorkspaceEventEmitter>,
-        packing: Arc<CapturePacking>,
-    ) -> Arc<RepoMountHealthReprobe> {
+    /// The mounts' health re-probe over these rows, sending each verdict through `events`.
+    pub fn mount_health(&self, events: Arc<WorkspaceEventEmitter>) -> Arc<RepoMountHealthReprobe> {
         Arc::new(RepoMountHealthReprobe::new(
             Arc::clone(&self.reads),
             Arc::clone(&self.log.writer),
             events,
             RepoRootResolver::new(test_git_runner()),
-            packing,
             CancellationToken::new(),
         ))
     }

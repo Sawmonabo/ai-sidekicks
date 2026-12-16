@@ -1,7 +1,9 @@
 //! Which events raise, resolve or delete attention entries, the moment each entry speaks for and
 //! its id, and the subject the banner merge and the seen mark group entries by.
 
-use sidekicks_contracts::attention::{AttentionId, AttentionMomentTrigger, AttentionSeverity};
+use sidekicks_contracts::attention::{
+    AttentionId, AttentionMomentTrigger, AttentionSeverity, AttentionTrigger,
+};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::orchestration::InterruptReason;
@@ -11,9 +13,10 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
+use sidekicks_contracts::workflow::definition::document::{WorkflowNodeId, WorkflowNotifyNotice};
 use sidekicks_contracts::workflow::run::events::WorkflowRunFailedOutcome;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_contracts::workflow::run::step::events::WorkflowStepPublication;
 use sidekicks_contracts::workflow::run::step::events::suspended::WorkflowPhaseSuspendedPayload;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 
@@ -150,6 +153,13 @@ impl AttentionEnd {
 /// A new entry an event raises.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AttentionRaise {
+    /// A Notify step raised its message on completion.
+    Notify {
+        /// The execution whose moment this message identifies.
+        step: WorkflowStepKey,
+        /// Its evaluated notice.
+        notice: WorkflowNotifyNotice,
+    },
     /// A wait on the person opens; a later event resolves it.
     Wait {
         /// What waits.
@@ -170,15 +180,21 @@ impl AttentionRaise {
     /// The moment the entry speaks for.
     pub(crate) fn moment(&self) -> AttentionMoment {
         match self {
+            Self::Notify { step, .. } => AttentionMoment::Notify {
+                workflow_run_id: step.workflow_run_id,
+                node_id: step.node_id.clone(),
+                execution_index: step.execution_index,
+            },
             Self::Wait { wait, .. } => wait.moment(),
             Self::End { end, .. } => end.moment(),
         }
     }
 
     /// What raised the entry.
-    pub(crate) fn trigger(&self) -> AttentionMomentTrigger {
+    pub(crate) fn trigger(&self) -> &'static str {
         match self {
-            Self::Wait { trigger, .. } | Self::End { trigger, .. } => *trigger,
+            Self::Notify { .. } => AttentionTrigger::WorkflowNotify.into(),
+            Self::Wait { trigger, .. } | Self::End { trigger, .. } => (*trigger).into(),
         }
     }
 
@@ -187,7 +203,7 @@ impl AttentionRaise {
     pub(crate) fn severity(&self) -> AttentionSeverity {
         match self {
             Self::Wait { .. } => AttentionSeverity::Actionable,
-            Self::End { .. } => AttentionSeverity::Informational,
+            Self::Notify { .. } | Self::End { .. } => AttentionSeverity::Informational,
         }
     }
 }
@@ -378,9 +394,9 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         SessionEvent::PlanHandedOff(payload) => {
             resolve(AttentionOpenEntries::Plan(payload.plan_id))
         }
-        // Only a wait a person can answer is raised; a spent account's is nobody's to answer.
+        // Only a wait a person can answer is raised.
         SessionEvent::WorkflowPhaseSuspended(suspended) => match suspended {
-            WorkflowPhaseSuspendedPayload::Account { .. } => AttentionChange::Nothing,
+            WorkflowPhaseSuspendedPayload::Account { .. } | WorkflowPhaseSuspendedPayload::Timer { .. } => AttentionChange::Nothing,
             WorkflowPhaseSuspendedPayload::Approval {
                 workflow_run_id,
                 node_id,
@@ -424,12 +440,22 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
             attempt: payload.attempt,
             execution_index: payload.execution_index,
         }),
-        SessionEvent::WorkflowStepCompleted(payload) => resolve_step(WorkflowStepKey {
-            workflow_run_id: payload.workflow_run_id,
-            node_id: payload.node_id.clone(),
-            attempt: payload.attempt,
-            execution_index: payload.execution_index,
-        }),
+        SessionEvent::WorkflowStepCompleted(payload) => {
+            let step = WorkflowStepKey {
+                workflow_run_id: payload.workflow_run_id,
+                node_id: payload.node_id.clone(),
+                attempt: payload.attempt,
+                execution_index: payload.execution_index,
+            };
+            let then = match &payload.publication {
+                Some(WorkflowStepPublication::Notify { notice }) => Some(AttentionRaise::Notify {
+                    step: step.clone(),
+                    notice: notice.clone(),
+                }),
+                Some(WorkflowStepPublication::Summary { .. }) | None => None,
+            };
+            AttentionChange::Resolve { entries: AttentionOpenEntries::Step(step), then }
+        }
         SessionEvent::WorkflowStepFailed(payload) => resolve_step(WorkflowStepKey {
             workflow_run_id: payload.workflow_run_id,
             node_id: payload.node_id.clone(),
@@ -532,6 +558,7 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::AgentQueueItemNotDelivered(_)
         | SessionEvent::AgentQueueItemHandedBack(_)
         | SessionEvent::McpServerSignInCompleted(_)
+        | SessionEvent::CloudTaskCheckpointed(_)
         | SessionEvent::CloudTaskUpdated(_)
         | SessionEvent::SessionRestoreCompleted(_)
         | SessionEvent::SessionGoalCleared(_)
@@ -569,6 +596,8 @@ pub(crate) fn entry_change_of(event: &SessionEvent) -> AttentionChange {
         | SessionEvent::AgentRunStepLimitReached(_)
         | SessionEvent::AgentRunTokenLimitReached(_)
         | SessionEvent::AgentRunRecoveryResolved(_)
+        | SessionEvent::AgentRunRecoveryRequested(_)
+        | SessionEvent::AgentRunRecoveryStepsUnseen(_)
         | SessionEvent::AgentRunRecoveryStepsAdded(_)
         | SessionEvent::AgentRunParentCorrected(_)
         | SessionEvent::SessionAdvisorChanged(_)

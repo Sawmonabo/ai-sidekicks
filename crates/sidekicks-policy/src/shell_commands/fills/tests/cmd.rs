@@ -105,7 +105,8 @@ fn a_cmd_for_keeps_the_written_text_through_delayed_expansion(
     let start = line.find(reference).expect("each line holds the reference");
     let range = start..start + reference.len();
     assert_eq!(
-        cmd::keep_through_delayed_expansion(line, std::slice::from_ref(&range), &[]),
+        cmd::keep_through_delayed_expansion(line, std::slice::from_ref(&range), &[], &[])
+            .expect("the line fits"),
         kept
     );
 }
@@ -180,7 +181,7 @@ fn a_cmd_for_keeps_the_written_text_through_delayed_expansion(
 fn a_cmd_launch_hands_a_defined_variable_over_unscanned(#[case] line: &str, #[case] filled: &str) {
     let mut reader = ShellLineReader::new(LIMIT);
     assert_eq!(
-        fills_of(line).fill_for_launch(&mut reader, ShellGrammar::Cmd, CMD_ENVIRONMENT),
+        fills_of(line).fill_for_launch(&mut reader, ShellGrammar::Cmd, CMD_ENVIRONMENT, &[]),
         Ok(filled.to_owned())
     );
 }

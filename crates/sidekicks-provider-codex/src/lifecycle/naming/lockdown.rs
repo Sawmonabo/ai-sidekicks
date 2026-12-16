@@ -10,15 +10,16 @@ use serde_json::{Map, Value, json};
 use crate::config_read::permission_profiles::{CODEX_READ_ONLY_PROFILE, DEFAULT_PERMISSIONS_KEY};
 use crate::service::command_line::write_config_override;
 use crate::session::errors::CodexError;
-use crate::thread::settings::MCP_SERVERS_KEY;
 use crate::thread::settings::memories::{
     CODEX_GENERATE_MEMORIES_KEY, CODEX_MEMORIES_FEATURE_KEY, CODEX_USE_MEMORIES_KEY,
+};
+use crate::thread::settings::{
+    ADDITIONAL_TOOL_SWITCHES, MCP_SERVERS_KEY, SHELL_TOOL_FEATURE_KEY, WEB_SEARCH_OFF,
 };
 
 /// The switches a throwaway conversation turns off. Both memory keys go off beside the feature,
 /// since a person's legacy `features.memory_tool` sorts after `features.memories` and outranks it.
-const SWITCHES_OFF: [&str; 28] = [
-    "features.apps",
+const SWITCHES_OFF: [&str; 23] = [
     "features.code_mode",
     "features.code_mode_only",
     "features.context_management",
@@ -27,29 +28,22 @@ const SWITCHES_OFF: [&str; 28] = [
     "features.enable_fanout",
     "features.goals",
     "features.hooks",
-    "features.image_generation",
     CODEX_MEMORIES_FEATURE_KEY,
     CODEX_USE_MEMORIES_KEY,
     CODEX_GENERATE_MEMORIES_KEY,
     "features.multi_agent",
     "features.multi_agent_v2",
     "features.plugins",
-    "features.request_permissions_tool",
     "features.shell_snapshot",
-    "features.shell_tool",
+    SHELL_TOOL_FEATURE_KEY,
     "features.standalone_web_search",
     "features.token_budget",
     "features.tool_suggest",
     "features.unified_exec",
-    "features.view_image",
     "cloud.skills.enabled",
     "skills.include_instructions",
-    "tools.experimental_request_user_input.enabled",
     "tools.update_plan.enabled",
 ];
-
-/// Web search's key, and the value that turns it off.
-const WEB_SEARCH_OFF: (&str, &str) = ("web_search", "disabled");
 
 /// The default permission profile's key, and Codex's built-in read-only profile.
 const READ_ONLY_PERMISSIONS: (&str, &str) = (DEFAULT_PERMISSIONS_KEY, CODEX_READ_ONLY_PROFILE);
@@ -65,8 +59,9 @@ struct ListedServer {
 pub(crate) fn compose_lockdown_overrides(server_names: &[String]) -> Vec<(String, Value)> {
     let (key, value) = READ_ONLY_PERMISSIONS;
     let switches = SWITCHES_OFF
-        .iter()
-        .map(|key| ((*key).to_owned(), Value::Bool(false)));
+        .into_iter()
+        .chain(ADDITIONAL_TOOL_SWITCHES)
+        .map(|key| (key.to_owned(), Value::Bool(false)));
     let (web_search_key, web_search_off) = WEB_SEARCH_OFF;
     let servers: Map<String, Value> = server_names
         .iter()

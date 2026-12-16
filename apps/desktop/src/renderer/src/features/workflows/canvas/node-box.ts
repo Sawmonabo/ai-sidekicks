@@ -8,50 +8,63 @@
 // more, and one line more for a failure or the instant a wait resumes. A handle's slot is one line
 // of the small text a handle's label is set in.
 
-import { SPACE_SCALE_REM } from "#renderer/styles/palette.js";
-import { NODE_RING_WIDTH, readCanvasLineHeight, readCanvasUnits } from "./measures.js";
+import {
+  deriveWorkflowNodeBox,
+  layoutWorkflow,
+} from "@ai-sidekicks/contracts/workflow/definition/check";
+import type {
+  WorkflowDraftDocument,
+  WorkflowLayout,
+} from "@ai-sidekicks/contracts/workflow/definition/document";
+import type { WorkflowNodeKindSpec } from "@ai-sidekicks/contracts/workflow/kind";
+import { widestCompactCount } from "#renderer/lib/wire/figures.js";
+import { workflowKindWidths } from "./kinds.js";
 import { measureWireFigureWidth } from "./wire-figure-width.js";
 
+/** The box that holds `content`, with the same size for every node of one kind and count. */
+export function deriveNodeBoxSize(
+  content: NodeBoxContent,
+): ReturnType<typeof deriveWorkflowNodeBox> {
+  return deriveWorkflowNodeBox(
+    measureWireFigureWidth(content.kindWords),
+    measureWireFigureWidth(content.countFigure),
+    handleCount(content.handles),
+    content.hasExtraLine,
+  );
+}
+
+/** Rank the graph using the same count, labels and configured handles that size its boxes. */
+export function layoutCanvas(
+  document: WorkflowDraftDocument,
+  kinds: readonly WorkflowNodeKindSpec[],
+  handles: Iterable<readonly [string, CanvasHandles | undefined]>,
+  countFigure: string = widestCompactCount(),
+): WorkflowLayout {
+  return layoutWorkflow(
+    document,
+    measureWireFigureWidth(countFigure),
+    workflowKindWidths(kinds),
+    Object.fromEntries(Array.from(handles, ([id, ports]) => [id, handleCount(ports)])),
+  );
+}
+
 /** What one node's box must hold. */
-export interface NodeBoxContent {
+interface NodeBoxContent {
   /** The kind's words as the box draws them on its kind row. */
   readonly kindWords: string;
   /** The widest item count figure the box keeps room for beside its name. */
   readonly countFigure: string;
-  /** How many handles stand down the node's busier side. */
-  readonly handleCount: number;
+  /** Either the builder's handle specifications or the run's ordered handle ids. */
+  readonly handles: CanvasHandles | undefined;
   /** Whether the box carries one line more: a failure, or the instant a wait resumes. */
   readonly hasExtraLine: boolean;
 }
 
-/** A node box's size, in canvas units. */
-export interface NodeBoxSize {
-  readonly width: number;
-  readonly height: number;
+interface CanvasHandles {
+  readonly inputs: readonly unknown[];
+  readonly outputs: readonly unknown[];
 }
 
-/**
- * How much a box grows to carry one more line and the gap above it, in canvas units. A canvas
- * keeps more than this between two nodes in a column, so a box that grows never reaches the next.
- */
-export const NODE_EXTRA_LINE_HEIGHT: number =
-  readCanvasUnits(SPACE_SCALE_REM, "space-1") + readCanvasLineHeight("text-xs");
-
-/** The box that holds `content`, with the same size for every node of one kind and count. */
-export function deriveNodeBoxSize(content: NodeBoxContent): NodeBoxSize {
-  const ring = 2 * NODE_RING_WIDTH;
-  const kindRow =
-    measureWireFigureWidth(content.kindWords) +
-    readCanvasUnits(SPACE_SCALE_REM, "space-2") +
-    measureWireFigureWidth(content.countFigure);
-  const width = ring + 2 * readCanvasUnits(SPACE_SCALE_REM, "space-3") + kindRow;
-  const rows =
-    readCanvasLineHeight("text-sm") +
-    2 * readCanvasLineHeight("text-xs") +
-    2 * readCanvasUnits(SPACE_SCALE_REM, "space-1");
-  const contentHeight = ring + 2 * readCanvasUnits(SPACE_SCALE_REM, "space-2") + rows;
-  // Handles stand evenly spaced down a side, one slot apart and one slot from each end.
-  const handleHeight = ring + (content.handleCount + 1) * readCanvasLineHeight("text-xs");
-  const height = Math.max(contentHeight, handleHeight);
-  return { width, height: content.hasExtraLine ? height + NODE_EXTRA_LINE_HEIGHT : height };
+function handleCount(handles: CanvasHandles | undefined): number {
+  return handles === undefined ? 0 : Math.max(handles.inputs.length, handles.outputs.length);
 }

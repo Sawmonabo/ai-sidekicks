@@ -110,6 +110,14 @@ export type ProviderCommandEntry =
        */
       binding: ProviderCommandBinding;
       /**
+       * The provider's own invocation, absent when the client reads the prompt over MCP.
+       */
+      callForm?: string;
+      /**
+       * Inputs to the prompt read, in the server's order.
+       */
+      arguments: ProviderPromptArgument[];
+      /**
        * The tool server that publishes the prompt.
        */
       server: string;
@@ -132,6 +140,23 @@ export interface ProviderCommandBinding {
    * The account the session's binding runs on.
    */
   providerAccountId: ProviderAccountId;
+}
+/**
+ * An input a tool server requests before it can supply a prompt.
+ */
+export interface ProviderPromptArgument {
+  /**
+   * The argument key used in the server request.
+   */
+  name: string;
+  /**
+   * Whether the server requires a value.
+   */
+  required: boolean;
+  /**
+   * The server's explanation of this input.
+   */
+  description?: string;
 }
 /**
  * One live binding's command list, whole as the provider published it, with where it came from.

@@ -8,6 +8,30 @@ import type { EmptyPayload } from "./method-descriptor.js";
 import type { ProviderId } from "./provider/id.js";
 import type { SessionId } from "./session/id.js";
 
+/** The speech service's language codes, in the order listed in dictation settings. */
+export const VOICE_DICTATION_LANGUAGES = [
+  "en",
+  "es",
+  "fr",
+  "ja",
+  "de",
+  "pt",
+  "it",
+  "ko",
+  "hi",
+  "id",
+  "ru",
+  "pl",
+  "tr",
+  "nl",
+  "uk",
+  "el",
+  "cs",
+  "da",
+  "sv",
+  "no",
+] as const;
+
 /** The bytes in one 100 ms frame of 16 kHz 16-bit mono audio. */
 export const VOICE_DICTATION_FRAME_MAX_BYTES = 3200 as const;
 

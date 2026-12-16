@@ -80,7 +80,7 @@ fn a_hold_past_its_count_bound_or_its_deadline_fails_the_resume() {
         over_count
             .release(written(&[]), &mut reorder_buffer(), opened_at)
             .err(),
-        Some(CodexResumedDeliveryHoldFailure::CountBoundPassed)
+        Some(CodexResumedDeliveryHoldFailure::TooManyFrames)
     );
 
     let mut over_deadline = CodexResumedDeliveryHold::within(8, 1024 * 1024, DEADLINE);
@@ -95,6 +95,6 @@ fn a_hold_past_its_count_bound_or_its_deadline_fails_the_resume() {
         over_deadline
             .release(written(&[]), &mut reorder_buffer(), opened_at + DEADLINE)
             .err(),
-        Some(CodexResumedDeliveryHoldFailure::DeadlinePassed)
+        Some(CodexResumedDeliveryHoldFailure::DeadlineExpired)
     );
 }

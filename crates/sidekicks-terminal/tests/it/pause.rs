@@ -8,7 +8,7 @@ use sidekicks_terminal::{TerminalEvent, TerminalExit, TerminalOutput};
 use tokio::time::timeout;
 
 use crate::helpers::{OUTPUT_BOUND, read_past_line, read_to_exit, request, terminals};
-use crate::test_support::{KeepAllOutput, NoListener};
+use sidekicks_terminal::raw::{KeepAllOutput, NoListener};
 
 /// How many numbered lines the program prints, far more than the output's bound and a terminal's
 /// buffers hold together.

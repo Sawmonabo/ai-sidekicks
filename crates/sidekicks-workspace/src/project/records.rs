@@ -579,6 +579,11 @@ impl ProjectRecords {
             .await
     }
 
+    /// The mount health followed by the projects list and project file registries.
+    pub fn folder_health(&self) -> &dyn ProjectFolderHealth {
+        self.folder_health.as_ref()
+    }
+
     /// Every attached project's folder, the most recently attached first. Fails as the read
     /// fails.
     pub async fn read_attached_roots(&self) -> Result<Vec<AttachedProjectRoot>, ProjectReadError> {

@@ -11,7 +11,12 @@ use sidekicks_platforms::{ProcessRecord, UnixDomainStream, unix_domain_peer_proc
 use sidekicks_std::mutex_lock::lock;
 
 /// Each serving process with the number of connections held to it.
-type HoldCounts = Arc<Mutex<HashMap<u32, usize>>>;
+type HoldCounts = Arc<Mutex<HashMap<u32, Serving>>>;
+
+struct Serving {
+    provider: &'static str,
+    connections: usize,
+}
 
 /// Why the process serving a provider service connection could not be held.
 #[derive(Debug, thiserror::Error)]
@@ -19,6 +24,9 @@ pub enum HoldServingError {
     /// The service closed its end before its process was read.
     #[error("the provider service closed its connection before its process was read")]
     PeerClosed,
+    /// The same process is already held as another provider's service.
+    #[error("the provider service is registered to another provider")]
+    WrongProvider,
     /// The system could not name the process at the other end.
     #[error("the provider service's process could not be read")]
     Read(#[source] io::Error),
@@ -50,6 +58,7 @@ impl ProviderServiceProcesses {
     /// closed its end included.
     pub async fn hold_serving(
         &self,
+        provider: &'static str,
         stream: UnixDomainStream,
     ) -> Result<(UnixDomainStream, ProviderServiceHold), HoldServingError> {
         let (stream, read) = tokio::task::spawn_blocking(move || {
@@ -68,26 +77,45 @@ impl ProviderServiceProcesses {
         let (process_id, record) = read
             .map_err(HoldServingError::Read)?
             .ok_or(HoldServingError::PeerClosed)?;
-        let mut hold = self.hold(process_id);
+        let mut hold = self.hold(provider, process_id)?;
         hold.serving_process = record;
         Ok((stream, hold))
     }
 
     /// Counts the process with `process_id` as serving a held connection until the returned hold
     /// drops.
-    pub(crate) fn hold(&self, process_id: u32) -> ProviderServiceHold {
-        *lock(&self.holds).entry(process_id).or_default() += 1;
-        ProviderServiceHold {
+    pub(crate) fn hold(
+        &self,
+        provider: &'static str,
+        process_id: u32,
+    ) -> Result<ProviderServiceHold, HoldServingError> {
+        let mut holds = lock(&self.holds);
+        let serving = holds.entry(process_id).or_insert(Serving {
+            provider,
+            connections: 0,
+        });
+        if serving.provider != provider {
+            return Err(HoldServingError::WrongProvider);
+        }
+        serving.connections += 1;
+        Ok(ProviderServiceHold {
             holds: Arc::clone(&self.holds),
             process_id,
             serving_process: None,
-        }
+        })
+    }
+
+    /// The registered driver owning this service's held connections.
+    pub(crate) fn provider(&self, process_id: u32) -> Option<&'static str> {
+        lock(&self.holds)
+            .get(&process_id)
+            .map(|serving| serving.provider)
     }
 
     /// Whether the process with `process_id` serves a provider service connection the daemon
     /// holds.
     pub(crate) fn has(&self, process_id: u32) -> bool {
-        lock(&self.holds).contains_key(&process_id)
+        self.provider(process_id).is_some()
     }
 
     /// Whether the daemon holds a connection to any provider service now.
@@ -110,8 +138,8 @@ impl Drop for ProviderServiceHold {
         let count = holds
             .get_mut(&self.process_id)
             .expect("a hold's process stays counted until the hold drops");
-        *count -= 1;
-        if *count == 0 {
+        count.connections -= 1;
+        if count.connections == 0 {
             holds.remove(&self.process_id);
         }
     }

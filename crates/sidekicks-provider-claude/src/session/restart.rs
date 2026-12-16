@@ -210,7 +210,7 @@ impl ClaudeSessionRestarts {
             table
                 .ended_conversations
                 .insert(session_id, ended_conversation_of(&live));
-            if table.is_stopped {
+            if table.is_stopped || live.spawn_bound_legs.agent.is_some() {
                 None
             } else {
                 let outcome = table

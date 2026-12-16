@@ -27,7 +27,8 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::{
     McpResourceList, McpResourceListRequest, McpResourceListResponse, McpServerSwitchScope,
-    SessionAddressedRequest, SessionMcpServer, SessionMcpServerEnabledUpdate,
+    SessionAddressedRequest, SessionMcpPromptRead, SessionMcpPromptReadRequest,
+    SessionMcpPromptReadResponse, SessionMcpServer, SessionMcpServerEnabledUpdate,
     SessionMcpServerEnabledUpdateRequest, SessionMcpServerEnabledUpdateResponse,
     SessionMcpServerList, SessionMcpServerSubscribe,
 };
@@ -159,6 +160,30 @@ pub(crate) fn register_mcp_servers(
         move |request: SessionMcpServerEnabledUpdateRequest, _context: HandlerContext| {
             let (methods, switches) = (Arc::clone(&switching), Arc::clone(&switches));
             async move { switch_session_server(&methods, &switches, request).await }.boxed()
+        },
+    )?;
+    let prompts = Arc::clone(&methods);
+    registry.register::<SessionMcpPromptRead, _>(
+        move |request: SessionMcpPromptReadRequest, _context: HandlerContext| {
+            let methods = Arc::clone(&prompts);
+            async move {
+                methods.sources.resolve_driver(request.session_id).await?;
+                require_working_server(
+                    &methods.statuses,
+                    request.session_id,
+                    &request.server_name,
+                )?;
+                let text = methods.client.read_prompt(request).await.map_err(|error| {
+                    let code = if error.is::<tokio::time::error::Elapsed>() {
+                        RefusalCode::ProviderTimeout
+                    } else {
+                        RefusalCode::ProviderUnavailable
+                    };
+                    DomainError::new(format!("Couldn't load prompt · {error}"), code)
+                })?;
+                Ok(SessionMcpPromptReadResponse { text })
+            }
+            .boxed()
         },
     )?;
     registry.register::<McpResourceList, _>(
@@ -320,13 +345,7 @@ async fn list_resources(
         server_name,
     } = request;
     let (_, driver) = methods.sources.resolve_driver(session_id).await?;
-    if !is_server_working(&methods.statuses, session_id, &server_name) {
-        return Err(DomainError::new(
-            format!("{} is not working in this session", server_name.as_str()),
-            RefusalCode::McpServerNotRunning,
-        )
-        .into());
-    }
+    require_working_server(&methods.statuses, session_id, &server_name)?;
     let McpServerResources {
         resources,
         complete,
@@ -373,6 +392,21 @@ async fn list_resources(
         resources,
         complete,
     })
+}
+
+fn require_working_server(
+    statuses: &McpServerStatusTracker,
+    session_id: SessionId,
+    server_name: &McpServerName,
+) -> Result<(), HandlerError> {
+    if !is_server_working(statuses, session_id, server_name) {
+        return Err(DomainError::new(
+            format!("{} is not working in this session", server_name.as_str()),
+            RefusalCode::McpServerNotRunning,
+        )
+        .into());
+    }
+    Ok(())
 }
 
 /// Whether a live leg of `session_id` reads `server_name` as connected, the check before anything

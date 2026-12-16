@@ -237,7 +237,14 @@ describe("the client helper", () => {
     const onEvent = helper.daemon.client.subscribe.mock.calls[0]![3];
     const noticeJson = JSON.stringify({
       kind: "changes",
-      changes: [{ event: { type: "session.notice.posted", payload: { file: "/Users/me/a" } } }],
+      changes: [
+        {
+          event: {
+            type: "session.notice.posted",
+            payload: { kind: "settingsIgnored", file: "/Users/me/a" },
+          },
+        },
+      ],
     });
     onEvent({ isEnd: false, value: { json: noticeJson, attachments: [] } });
     onEvent({ isEnd: false, value: { json: '{"kind":"behind"}', attachments: [] } });

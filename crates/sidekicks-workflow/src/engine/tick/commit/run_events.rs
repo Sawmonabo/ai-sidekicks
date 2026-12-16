@@ -21,12 +21,14 @@ use sidekicks_contracts::workflow::run::snapshot::WorkflowRunEpoch;
 use sidekicks_contracts::workflow::run::status::{
     WorkflowRunStatus, WorkflowStepStatus, WorkflowWaitCause,
 };
-use sidekicks_contracts::workflow::run::step::events::WorkflowPhaseResumedPayload;
+use sidekicks_contracts::workflow::run::step::events::{
+    WorkflowPhaseResumedPayload, WorkflowStepPublication,
+};
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
-use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 
 use super::{RunEnding, RunTurnCommit};
-use crate::engine::results::results_posted_event;
+use crate::engine::results::RunResults;
 use crate::engine::tick::run_status::{
     GoingRunStatus, RunStatusChange, going_run_status, person_wait_after, run_status_change,
     run_status_statement, run_version_statement,
@@ -38,7 +40,6 @@ use crate::runs::step_rows;
 
 /// A step of the run the tick keeps live after the turn, as a resumption point names it.
 #[derive(Clone, Copy, Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct RunLiveStep<'tick> {
     /// The step.
     pub(crate) step: &'tick WorkflowStepKey,
@@ -83,6 +84,18 @@ impl RunTurnCommit {
         cause: WorkflowWaitCause,
         at: &WireInstant,
     ) {
+        if cause == WorkflowWaitCause::Form
+            && let Some(wait_id) = wait_id
+        {
+            self.statements.push(WriteStatement {
+                sql: "UPDATE human_phase_form_state SET submitted = 1 WHERE id = @wait".into(),
+                bindings: StatementBindings::Named(vec![text_binding(
+                    "@wait",
+                    wait_id.text().as_str(),
+                )]),
+                expected_row_count: None,
+            });
+        }
         self.statements.push(step_rows::resume_step(step, wait_id));
         let session_id = self.keys.session_id;
         self.push(
@@ -170,6 +183,13 @@ impl RunTurnCommit {
         for _ in 0..lifted_stops {
             self.counts.stop_unparked();
         }
+        if self.epoch != epoch {
+            self.statements.push(WriteStatement {
+                sql: "UPDATE run_execution_contexts SET point_capture_error = NULL WHERE run_id = @run_id".into(),
+                bindings: StatementBindings::Named(vec![text_binding("@run_id", self.run_id.text().as_str())]),
+                expected_row_count: None,
+            });
+        }
         self.epoch = epoch;
         let mut repinned_from = None;
         let mut joined_version = None;
@@ -243,7 +263,7 @@ impl RunTurnCommit {
             std::mem::take(&mut self.person_wait),
             change,
             false,
-            self.counts.account_waits,
+            self.counts.automatic_waits,
             &change_at,
         );
         let is_status_moved = after != self.status_before;
@@ -276,7 +296,11 @@ impl RunTurnCommit {
     /// turn has none: its run event, then the results event where the run posts them, as the
     /// turn's last, the open wait on people closed, and the statement that ends the row after every
     /// other. Answers the status stored and the index of the ending's event.
-    pub(super) fn add_run_ending(&mut self, ending: RunEnding) -> (WorkflowRunStatus, usize) {
+    pub(super) fn add_run_ending(
+        &mut self,
+        ending: RunEnding,
+        results: Option<RunResults>,
+    ) -> (WorkflowRunStatus, usize) {
         let at = self
             .events
             .last()
@@ -285,7 +309,7 @@ impl RunTurnCommit {
             std::mem::take(&mut self.person_wait),
             None,
             true,
-            self.counts.account_waits,
+            self.counts.automatic_waits,
             &at,
         );
         let (status, error, event) = match ending {
@@ -338,9 +362,24 @@ impl RunTurnCommit {
         };
         self.push(&at, event);
         let ending_event = self.events.len() - 1;
-        if self.posts_results {
-            // The tick's live run keeps no summary line to post.
-            let posted = results_posted_event(self.keys.session_id, self.run_id, None);
+        if let Some(results) = results {
+            // The snapshot predates any summaries written in this turn.
+            let latest_summary = self.events.iter().rev().find_map(|turn| {
+                let SessionEvent::WorkflowStepCompleted(step) = &turn.event else {
+                    return None;
+                };
+                let WorkflowStepPublication::Summary { text } = step.publication.as_ref()? else {
+                    return None;
+                };
+                Some(text.clone())
+            });
+            let posted = results.at_end(
+                self.keys.session_id,
+                status,
+                &at,
+                error.as_ref(),
+                latest_summary,
+            );
             self.push(&at, posted);
         }
         self.statements

@@ -23,7 +23,6 @@ use sidekicks_contracts::run::events::TurnEndCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -710,14 +709,13 @@ fn compose_continuation_words(held_run_continue: Option<&HeldRunContinue>) -> St
 
 // The person's answers `held` carries, a helper's closed by asking the lead to continue it.
 fn compose_answer_text(held: &HeldRunContinue) -> String {
-    compose_continuation_text(held, ask_codex_helper_again)
+    compose_continuation_text(held, |helper| ask_codex_helper_again(helper.as_str()))
 }
 
-// Codex's sentence asking the lead to continue its helper `subagent_id` where it left off.
-fn ask_codex_helper_again(subagent_id: &SubagentId) -> String {
+/// Asks the lead to continue the helper at its path or by id.
+pub(crate) fn ask_codex_helper_again(target: &str) -> String {
     format!(
-        "Continue that helper with followup_task on {}, so it goes on with everything it knew.",
-        subagent_id.as_str()
+        "Continue that helper with followup_task on {target}, so it goes on with everything it knew."
     )
 }
 

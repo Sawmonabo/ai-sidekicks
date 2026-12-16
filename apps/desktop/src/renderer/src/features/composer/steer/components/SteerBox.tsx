@@ -12,9 +12,13 @@
 
 import { useCallback, useSyncExternalStore } from "react";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { mountedTranscript } from "#renderer/registries/transcript/registry.js";
 import { TextBox } from "#renderer/components/TextBox/TextBox.js";
 import type { DraftStore } from "#renderer/store/drafts.js";
-import type { HeldValues } from "#renderer/store/session/held-values.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
+import type { Clock } from "#renderer/lib/clock.js";
+import { instantOf } from "../../draft-line/send/delivery.js";
+import { leaveMessageEdit } from "../../draft-line/returned-words.js";
 import { STEER_FORMS, SteerForms } from "../forms.js";
 import { steerSendFailedRefusal } from "../refusals.js";
 import { SendIconButton } from "../../components/SendIconButton.js";
@@ -27,23 +31,27 @@ import "./SteerBox.css";
 
 /** The child the box steers, the dispatcher and where the box keeps its draft and pending sends. */
 export interface SteerBoxProps {
-  readonly sessionId: string;
+  readonly sessionStore: SessionStore;
+  readonly clock: Clock;
   /** The daemon's handle for the child the box steers. */
   readonly childHandle: string;
   /** The agent the box steers, as the transcript names it: `Steer <name>`. */
-  readonly agentName: string;
+  readonly agentName: string | null;
   readonly dispatcher: RunControlDispatcher;
   /** This window's unsent text, where the box's draft is kept under the child's own key. */
   readonly draftStore: DraftStore;
-  /** What the session's store holds for its views, where each child's sends are kept. */
-  readonly heldValues: HeldValues;
+  readonly editor?: DraftStore | undefined;
 }
 
 /** The box that sends a steer to one child. */
 export function SteerBox(props: SteerBoxProps): React.JSX.Element {
-  const { sessionId, childHandle, agentName, dispatcher, draftStore, heldValues } = props;
+  const { sessionStore, childHandle, agentName, dispatcher, draftStore, clock } = props;
+  const { sessionId, heldValues, sentMessages, composerRequests } = sessionStore;
+  const label = agentName === null ? "Steer" : `Steer ${agentName}`;
+  const editing = useSyncExternalStore(composerRequests.subscribe, composerRequests.editSnapshot);
   const draftKey = steerDraftKey(sessionId, childHandle);
-  const { text: body } = useComposerDraftText(draftStore, draftKey);
+  const activeDraft = props.editor ?? draftStore;
+  const { text: body } = useComposerDraftText(activeDraft, draftKey);
   const forms = heldValues.valueOf(STEER_FORMS, () => new SteerForms());
   const localRefusal = useSyncExternalStore(forms.subscribe, () => forms.refusalOf(childHandle));
 
@@ -52,22 +60,64 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
       event.preventDefault();
       // Read from the draft at the press, not this render, so a second press before the next
       // render finds the box already empty rather than sending the same words again.
-      const content = draftStore.read(draftKey)?.text ?? "";
+      const content = activeDraft.read(draftKey)?.text ?? "";
       // An empty steer sends nothing and says nothing: Send is already dimmed.
       if (content.trim().length === 0) {
         return;
       }
-      draftStore.clear(draftKey);
+      const clientIdempotencyKey = crypto.randomUUID();
+      const current = composerRequests.editSnapshot();
+      const edit = current?.queueItemId === undefined ? undefined : current;
+      const key = edit?.rowKey ?? clientIdempotencyKey;
+      const sentAt = instantOf(clock);
+      const undoEdit =
+        edit === undefined
+          ? undefined
+          : sentMessages.edit(key, content, sentAt, edit.queueItemId, clientIdempotencyKey);
+      activeDraft.clear(draftKey);
+      if (edit === undefined) {
+        sentMessages.press({ key, content, sentAt });
+      } else {
+        composerRequests.publishEdit(undefined);
+      }
+      mountedTranscript.perform("jumpToLatest", event.currentTarget.ownerDocument);
       forms.press(childHandle);
       void forms
         .sendOrderOf(childHandle)
-        .after(() => dispatcher.steer({ sessionId, childHandle, content }))
+        .after(async () => {
+          const outcome = await dispatcher.steer({
+            sessionId,
+            childHandle,
+            content,
+            clientIdempotencyKey,
+            ...(edit === undefined ? {} : { replacesQueueItemId: edit.queueItemId }),
+          });
+          if (outcome.kind === "queued") {
+            sentMessages.settle(key, outcome.response.queueItemId, clientIdempotencyKey);
+          }
+        })
         .catch((rejection: unknown) => {
+          if (undoEdit === undefined) {
+            sentMessages.release(new Set([key]));
+          } else {
+            undoEdit();
+          }
           const refusal = steerSendFailedRefusal(rejection);
           forms.returnRefused(childHandle, { store: draftStore, key: draftKey }, content, refusal);
         });
     },
-    [draftStore, draftKey, forms, sessionId, childHandle, dispatcher],
+    [
+      clock,
+      activeDraft,
+      sentMessages,
+      composerRequests,
+      draftStore,
+      draftKey,
+      forms,
+      sessionId,
+      childHandle,
+      dispatcher,
+    ],
   );
 
   return (
@@ -76,16 +126,31 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
         <TextBox
           className="meridian-run-composer__body meridian-form__input"
           fieldClassName="meridian-form__text-area"
-          aria-label={`Steer ${agentName}`}
-          placeholder={`Steer ${agentName}…`}
+          aria-label={label}
+          placeholder={`${label}…`}
           value={body}
           rows={1}
+          onKeyDown={(event) => {
+            if (event.defaultPrevented || event.nativeEvent.isComposing) return;
+            if (event.key === "Escape" && leaveMessageEdit(sessionStore)) {
+              event.preventDefault();
+              event.stopPropagation();
+            } else if (event.key === "Enter" && !event.shiftKey) {
+              event.preventDefault();
+              event.currentTarget.form?.requestSubmit();
+            }
+          }}
           // The child's own composer, so it grows as the composer's line does.
           maxRows={COMPOSER_DRAFT_MAX_ROWS}
           onChange={(event) => {
-            draftStore.write(draftKey, event.target.value);
+            activeDraft.write(draftKey, event.target.value);
           }}
         />
+        {editing === undefined ? null : (
+          <button type="button" onClick={() => leaveMessageEdit(sessionStore)}>
+            Cancel edit
+          </button>
+        )}
         <SendIconButton type="submit" size="compact" isEmpty={body.trim().length === 0} />
       </div>
       {localRefusal === undefined ? null : (

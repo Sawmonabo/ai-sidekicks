@@ -160,7 +160,8 @@ impl TurnCapture {
                 Some(
                     UncapturedTurnCause::CheckoutUnread
                     | UncapturedTurnCause::StepFailed
-                    | UncapturedTurnCause::ServiceStopped,
+                    | UncapturedTurnCause::ServiceStopped
+                    | UncapturedTurnCause::LeftBehind,
                 ) => run.settle(ending.sequence),
             }
         }

@@ -52,10 +52,11 @@ use sidekicks_provider::driver::session_control::{
     DriverResumeResult, ProviderSessionHandle, ProviderTurnAnswer, ResumeSessionParams,
     ResumedRunAnswer,
 };
-use sidekicks_provider::driver::test_registry::registered_test_accounts;
+use sidekicks_provider::driver::session_pack::{SkillGrant, SkillPack};
 use sidekicks_provider::driver::test_registry::{
     NothingServed, first_provider, new_run_id, registry_of_first_provider,
 };
+use sidekicks_provider::driver::test_registry::{register_test_pack, registered_test_accounts};
 use sidekicks_provider::process_identity::{ProcessStandIn, ProviderProcessIds};
 use sidekicks_provider::runtime_binding::test_store::{
     resumable_binding_input, spawned_build, test_provider_account_id,
@@ -83,8 +84,6 @@ use sidekicks_store::events::log_service::test_fixture::{TestLog, open_log};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use sidekicks_workspace::event_emitter::WorkspaceEventEmitter;
 use sidekicks_workspace::git::process::test_git_runner;
-use sidekicks_workspace::git::turn_snapshot::capture::GitFloorReports;
-use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
 use sidekicks_workspace::lost_folder::LostFolderCheck;
 use sidekicks_workspace::repo::mount::health::RepoMountHealthReprobe;
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
@@ -386,7 +385,6 @@ fn resumed_with_runs_waiting(
     async move {
         Ok(DriverResumeResult::Resumed {
             binding_id: params.binding_id,
-            session_position: SafeInt::new(1).expect("a position"),
             resume_handle: NonEmptyText::new("conversation-1".to_owned()).expect("a resume handle"),
             spawned_version: spawned_build("1.0.0", "/opt/provider/bin"),
             runs,
@@ -501,6 +499,22 @@ fn queue_over(
     ));
     let engine = test_engine(database, Arc::clone(&log.service), home.path());
     let providers = Arc::new(registry_of_first_provider(Arc::new(driver)));
+    register_test_pack(
+        &providers.session_packs,
+        SkillPack {
+            grants: vec![SkillGrant {
+                installed_plugin_id: None,
+                source: serde_json::from_value(
+                    json!({"name":"review","folderPath":"/skills/review"}),
+                )
+                .expect("the test skill"),
+                command: "/review".to_owned(),
+                alternatives: vec!["/review".to_owned()],
+                plugin: None,
+            }],
+            ..SkillPack::default()
+        },
+    );
     record_first_provider_capabilities(&providers, &[DriverCapabilityFlag::Resume]);
     let provider_sessions = test_provider_sessions(
         Arc::clone(&pool),
@@ -527,10 +541,6 @@ fn queue_over(
         Arc::clone(&log.writer),
         Arc::new(WorkspaceEventEmitter::new(Arc::clone(&log.service))),
         RepoRootResolver::new(git.clone()),
-        Arc::new(CapturePacking::new(
-            git.clone(),
-            Arc::new(GitFloorReports::default()),
-        )),
         CancellationToken::new(),
     ));
     let lost_folders = Arc::new(LostFolderCheck::new(

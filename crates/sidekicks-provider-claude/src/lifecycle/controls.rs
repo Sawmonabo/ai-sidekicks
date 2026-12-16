@@ -6,14 +6,17 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::compaction::bound::change_claude_compaction_bound;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::provider::declaration::ProviderRow;
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
+use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
+use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::ProviderCommandsSubscription;
 use sidekicks_provider::driver::contract::params_and_results::{
@@ -23,9 +26,9 @@ use sidekicks_provider::driver::contract::params_and_results::{
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::read_current_account;
 use sidekicks_provider::driver::session_control::{
-    AnswerSessionCommandParams, ProviderCommandsListener, RevokeRuleParams, SessionCommandAnswer,
-    StartingLevel, StartingLevelParams, SubscribeProviderCommandsParams,
-    UpdatePermissionLevelParams, UpdateSessionModeParams, permission_level_not_offered,
+    AnswerSessionCommandParams, ProviderCommandsListener, RevokeRuleParams, StartingLevel,
+    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
+    UpdateSessionModeParams, permission_level_not_offered,
 };
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
@@ -36,7 +39,9 @@ use crate::capabilities::{CLAUDE_DEFAULT_MODEL_POINTER, resolve_claude_model_cat
 use crate::delivery::requests::answers::claude_project_folder;
 use crate::pricing::CLAUDE_CLASSIFIER_MODEL;
 use crate::run::start::claude_session_unavailable;
-use crate::session::errors::{ClaudeSessionUnavailableReason, record_unheard_claude_failure};
+use crate::session::errors::{
+    ClaudeSessionError, ClaudeSessionUnavailableReason, record_unheard_claude_failure,
+};
 use crate::session::permission_level::{
     ClaudeOfferedLevels, list_claude_modes, move_claude_permission_level,
 };
@@ -65,7 +70,7 @@ impl ClaudeDriver {
         &self,
         params: StartingLevelParams,
     ) -> Result<StartingLevel, DriverError> {
-        let reading = self
+        let lead = self
             .read_lead(LeadReadParams {
                 provider_account_id: params.provider_account_id,
                 working_folder: Some(params.working_folder),
@@ -74,7 +79,6 @@ impl ClaudeDriver {
                 auto_compact_percent: None,
             })
             .await?;
-        let lead = reading.lead;
         let level = params
             .requested_level
             .map_or(lead.permission_level, |requested| {
@@ -375,7 +379,13 @@ impl ClaudeDriver {
             }
         };
         Ok(list_claude_modes(|level| {
-            offered.offers(level, params.model.as_ref().map(|model| model.as_str()))
+            offered.offers(
+                level,
+                params
+                    .model
+                    .as_ref()
+                    .map(sidekicks_contracts::wire::text::FreeFormText::as_str),
+            )
         }))
     }
 
@@ -508,6 +518,44 @@ impl ClaudeDriver {
             .live_session(session_id)?
             .permission_mode
             .reported_level()
+    }
+
+    /// Changes the live window cap or the setting a process coming back will start with.
+    pub(crate) async fn update_auto_compact(
+        &self,
+        session_id: SessionId,
+        setting: Option<CompactionSetting>,
+    ) -> Result<(), DriverError> {
+        let parts = self.parts()?;
+        self.move_session_setting(
+            session_id,
+            |live| async move {
+                change_claude_compaction_bound(&self.figures, &live, setting)
+                    .await
+                    .map_err(|error| match error.downcast::<ClaudeSessionError>() {
+                        Ok(error) => match error.into_refusal_as(
+                            RefusalCode::SessionChangeRefused,
+                            "Claude Code refused the compaction bound",
+                        ) {
+                            Ok(refusal) => DriverError::from(refusal),
+                            Err(error) => DriverError::from(error),
+                        },
+                        Err(error) => DriverError::Internal(error),
+                    })?;
+                parts
+                    .establishment
+                    .task_services
+                    .context_readings
+                    .request_read(&live, None);
+                Ok(())
+            },
+            |ended| async move {
+                Ok(parts.restarts.write_held_settings(&ended, |settings| {
+                    settings.compaction.setting = setting;
+                }))
+            },
+        )
+        .await
     }
 
     /// Moves the session between Build and Plan from its next turn: a live process at once, and

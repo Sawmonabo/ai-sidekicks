@@ -97,9 +97,11 @@ export function useRunPage(options: {
       unavailable: () =>
         run === undefined
           ? "Still reading this run."
-          : answerNode === undefined || answerNode.cause === "chain"
-            ? "This run is not waiting on you."
-            : undefined,
+          : answerNode?.cause === "chain"
+            ? "Answer on the first run in this chain."
+            : answerNode === undefined
+              ? "This run is not waiting on you."
+              : undefined,
       take: () => {
         if (answerNode !== undefined) {
           setPicked({ nodeId: answerNode.nodeId });

@@ -1,0 +1,568 @@
+//! Definition tools. Each change is checked against the same definition and version it edits.
+
+use std::fmt::Write as _;
+use std::future::{Ready, ready};
+
+use rusqlite::{Connection, OptionalExtension as _};
+use serde_json::{Value, json};
+use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::wire::{AnyValue, instant::WireInstant, record::JsonRecord};
+use sidekicks_contracts::workflow::definition::builder::WorkflowEnabledUpdateRequest;
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use sidekicks_contracts::workflow::definition::methods::{
+    WorkflowCreateOrigin, WorkflowDefinitionCreateRequest, WorkflowDefinitionListRequest,
+    WorkflowDefinitionReadRequest, WorkflowDefinitionUpdateRequest,
+};
+use sidekicks_contracts::workflow::definition::versions::WorkflowVersionDiffReadRequest;
+use sidekicks_contracts::workflow::kind::WorkflowParamSpec;
+use sidekicks_ipc::registry::HandlerError;
+use sidekicks_policy::workflow_start::WorkflowAction;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::stored_column::text_column;
+
+use super::callback::{
+    Version, WorkflowCaller, WorkflowToolError as Error, WorkflowTools, read_version,
+};
+use super::inputs::{
+    WorkflowEnableToolInput, WorkflowReadToolInput, WorkflowScheduleSetToolInput,
+    WorkflowUpdateToolInput, WorkflowValidateToolInput,
+};
+use super::runs::{date, page};
+use crate::definitions::errors::DefinitionRefusal;
+use crate::definitions::library::WorkflowLibrary;
+use crate::definitions::store::{WorkflowDefinitionStoreError, mint_definition_id};
+use crate::definitions::versions::history::WorkflowVersions;
+use crate::packages::locks::CodeLocks;
+
+impl WorkflowTools {
+    /// Lists every available node kind, including the handles and parameter contract.
+    pub fn kinds(&self, _: &WorkflowCaller, _: EmptyPayload) -> Ready<Result<String, Error>> {
+        let description = self
+            .engine
+            .kinds()
+            .kinds
+            .into_iter()
+            .map(|kind| {
+                format!(
+                    "{} · {} · version {} · inputs: {} · outputs: {} · params: {}",
+                    kind.kind.0.as_str(),
+                    kind.display_name.as_str(),
+                    kind.version.get(),
+                    kind.inputs
+                        .as_slice()
+                        .iter()
+                        .map(sidekicks_contracts::workflow::kind::WorkflowInputHandleSpec::id_text)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    kind.outputs
+                        .as_slice()
+                        .iter()
+                        .map(sidekicks_contracts::workflow::kind::WorkflowOutputHandleSpec::id_text)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    describe_params(&kind.params)
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        ready(Ok(description))
+    }
+
+    /// Lists one page of live workflows and the trigger state currently kept for each one.
+    pub async fn list(
+        &self,
+        _: &WorkflowCaller,
+        request: WorkflowDefinitionListRequest,
+    ) -> Result<String, Error> {
+        let library = self
+            .engine
+            .reloader
+            .pool
+            .read(ReadLength::Long, move |connection| {
+                WorkflowLibrary::new(connection).list(&request)
+            })
+            .await
+            .map_err(HandlerError::from)?;
+        let lines = library
+            .definitions
+            .into_iter()
+            .map(|item| {
+                let mut words = vec![
+                    item.id.to_string(),
+                    item.name.as_str().to_owned(),
+                    format!(
+                        "v{} ({})",
+                        item.latest_version_number.get(),
+                        item.latest_workflow_version_id
+                    ),
+                    item.trigger_kind.0.as_str().to_owned(),
+                    if item.enabled { "on" } else { "off" }.to_owned(),
+                ];
+                if let Some(schedule) = item.schedule {
+                    words.push(format!(
+                        "{} {}",
+                        schedule.expression.as_str(),
+                        schedule.time_zone.as_str()
+                    ));
+                    if let Some(next) = schedule.next_fire_at {
+                        words.push(format!("next {}", date(&next)));
+                    }
+                }
+                if let Some(last) = item.last_run {
+                    words.push(format!(
+                        "last run {} {}",
+                        <&str>::from(last.status),
+                        date(&last.started_at)
+                    ));
+                }
+                if !item.tags.0.as_slice().is_empty() {
+                    words.push(
+                        item.tags
+                            .0
+                            .as_slice()
+                            .iter()
+                            .map(sidekicks_contracts::tag::Tag::as_str)
+                            .collect::<Vec<_>>()
+                            .join(", "),
+                    );
+                }
+                words.push(format!("{} runs", item.run_count.get()));
+                words.join(" · ")
+            })
+            .collect();
+        Ok(page(
+            lines,
+            library.next_cursor.as_ref().map(sidekicks_contracts::workflow::definition::methods::WorkflowDefinitionListCursor::as_str),
+            "No workflows yet.",
+        ))
+    }
+
+    /// Reads the requested version, with an optional structural diff against an older version.
+    pub async fn read(
+        &self,
+        _: &WorkflowCaller,
+        input: WorkflowReadToolInput,
+    ) -> Result<String, Error> {
+        self.engine
+            .reloader
+            .pool
+            .read(ReadLength::Long, move |connection| {
+                let definition_id = input.definition_id;
+                let latest = latest(connection, definition_id)?;
+                let latest_number = latest.number;
+                let version = if let Some(number) = input.version {
+                    read_version(
+                        connection,
+                        &WorkflowDefinitionReadRequest {
+                            definition_id,
+                            version: Some(number),
+                        },
+                    )?
+                } else {
+                    latest
+                };
+                let mut answer = format!(
+                    "{} · version {} of {} ({}) · {}",
+                    version.document.name.as_str(),
+                    version.number.get(),
+                    latest_number.get(),
+                    version.id,
+                    json!(version.document)
+                );
+                if let Some(from) = input.diff_from_version {
+                    let previous = read_version(
+                        connection,
+                        &WorkflowDefinitionReadRequest {
+                            definition_id,
+                            version: Some(from),
+                        },
+                    )?;
+                    let changes = WorkflowVersions::new(connection)
+                        .read_diff(&WorkflowVersionDiffReadRequest {
+                            from_workflow_version_id: previous.id,
+                            to_workflow_version_id: version.id,
+                        })
+                        .map_err(HandlerError::from)?;
+                    write!(
+                        answer,
+                        "\nChanged since version {}:\n{}",
+                        from.get(),
+                        json!(changes)
+                    )
+                    .expect("writing to a string");
+                }
+                Ok(answer)
+            })
+            .await
+    }
+
+    /// Reports the save checks without writing a version or preparing packages.
+    pub async fn validate(
+        &self,
+        _: &WorkflowCaller,
+        input: WorkflowValidateToolInput,
+    ) -> Result<String, Error> {
+        let draft = input.document;
+        match self
+            .engine
+            .definitions
+            .refuse_findings(
+                &draft.name,
+                draft.trigger.as_ref(),
+                &draft.nodes,
+                &draft.edges,
+                None,
+            )
+            .await
+        {
+            Ok(()) => Ok("Valid: a save would accept this document.".to_owned()),
+            Err(WorkflowDefinitionStoreError::Refused(DefinitionRefusal::Refused { findings })) => {
+                Ok(describe_findings(
+                    &findings
+                        .into_iter()
+                        .map(|finding| json!(finding))
+                        .collect::<Vec<_>>(),
+                ))
+            }
+            Err(error) => Err(HandlerError::from(error).into()),
+        }
+    }
+
+    /// Creates a workflow or duplicate, checking the id the store will actually write.
+    pub async fn create(
+        &self,
+        caller: &WorkflowCaller,
+        request: WorkflowDefinitionCreateRequest,
+    ) -> Result<String, Error> {
+        let id = mint_definition_id();
+        caller.require(WorkflowAction::Author(id)).await?;
+        let provider = if matches!(request.origin, WorkflowCreateOrigin::Duplicate { .. }) {
+            None
+        } else {
+            (self.default_provider)().await?
+        };
+        let created = self
+            .engine
+            .definitions
+            .create_with_locks(
+                id,
+                &request,
+                &caller.author(),
+                provider.as_ref(),
+                CodeLocks::default(),
+            )
+            .await
+            .map_err(HandlerError::from)?;
+        Ok(format!(
+            "Created {id} · version {} ({}){}.",
+            created.version_number.get(),
+            created.workflow_version_id,
+            warnings(&created.package_warnings)
+        ))
+    }
+
+    /// Saves a document only if its expected version is still current.
+    pub async fn update(
+        &self,
+        caller: &WorkflowCaller,
+        input: WorkflowUpdateToolInput,
+    ) -> Result<String, Error> {
+        let definition_id = input.definition_id;
+        caller
+            .require(WorkflowAction::Author(definition_id))
+            .await?;
+        let request = WorkflowDefinitionUpdateRequest {
+            definition_id,
+            document: input.document,
+            expected_version_number: input.expected_version_number,
+            restored_version_number: input.restored_version_number,
+        };
+        let saved = self
+            .engine
+            .definitions
+            .update(&request, &caller.author())
+            .await
+            .map_err(save_error)?;
+        Ok(format!(
+            "Saved {} as version {} ({}){}.",
+            request.document.name.as_str(),
+            saved.version_number.get(),
+            saved.workflow_version_id,
+            warnings(&saved.package_warnings)
+        ))
+    }
+
+    /// Saves cron, interval and off as changes to the schedule node. Other trigger options stay.
+    pub async fn schedule(
+        &self,
+        caller: &WorkflowCaller,
+        input: WorkflowScheduleSetToolInput,
+    ) -> Result<String, Error> {
+        let definition_id = input.definition_id;
+        caller
+            .require(WorkflowAction::Author(definition_id))
+            .await?;
+        let mut document = self
+            .engine
+            .reloader
+            .pool
+            .read(ReadLength::Short, move |connection| {
+                latest(connection, definition_id)
+            })
+            .await?
+            .document;
+        let name = document.name.as_str().to_owned();
+        if document.trigger.kind.0.as_str() != "trigger.schedule" {
+            return Err(Error::Refused(format!(
+                "Not saved: {name} has no schedule trigger. Add one with workflow_update."
+            )));
+        }
+        let params = schedule_params(document.trigger.params, &input)?;
+        crate::triggers::validate_schedule(&params)
+            .map_err(|reason| Error::Refused(format!("Not saved: {reason}")))?;
+        let off = input.expression.as_str() == "off";
+        document.trigger.params = params;
+        let request = WorkflowDefinitionUpdateRequest {
+            definition_id,
+            document,
+            expected_version_number: input.expected_version_number,
+            restored_version_number: None,
+        };
+        let saved = self
+            .engine
+            .definitions
+            .update(&request, &caller.author())
+            .await
+            .map_err(save_error)?;
+        self.triggers
+            .enable(WorkflowEnabledUpdateRequest {
+                definition_id,
+                enabled: !off,
+            })
+            .await
+            .map_err(|error| match error {
+                HandlerError::Refused(error) => Error::Refused(format!(
+                    "Saved version {}, but the schedule change could not be applied. {}",
+                    saved.version_number.get(),
+                    error.message,
+                )),
+                other @ (HandlerError::Internal(_) | HandlerError::Canceled) => other.into(),
+            })?;
+        let status = if off {
+            format!("{name}'s schedule is off")
+        } else {
+            let node_id = request.document.trigger.id;
+            let next = self
+                .engine
+                .reloader
+                .pool
+                .read(ReadLength::Short, move |connection| {
+                    Ok::<_, Error>(
+                        connection
+                            .query_row(
+                                "SELECT next_fire_at FROM workflow_triggers
+                     WHERE definition_id = ?1 AND node_id = ?2 AND enabled = 1
+                       AND next_fire_at IS NOT NULL",
+                                (definition_id.text().as_str(), node_id.as_str()),
+                                |row| text_column(row, 0, WireInstant::try_from),
+                            )
+                            .optional()?,
+                    )
+                })
+                .await?;
+            let mut status = if let Some(description) =
+                crate::triggers::schedule::describe(&request.document.trigger.params, None)
+            {
+                let expression = description.expression.as_str();
+                if let Some(interval) = expression.strip_prefix("Every ") {
+                    format!("{name} runs every {interval}")
+                } else {
+                    format!(
+                        "{name} runs {expression} {}",
+                        description.time_zone.as_str()
+                    )
+                }
+            } else {
+                format!("{name} runs {}", input.expression.as_str())
+            };
+            if let Some(next) = next {
+                write!(status, " · next {}", date(&next)).expect("writing to a string");
+            }
+            status
+        };
+        Ok(format!(
+            "{status} · saved as version {}.",
+            saved.version_number.get()
+        ))
+    }
+
+    /// Arms or disarms using the same scheduler as the builder.
+    pub async fn enable(
+        &self,
+        caller: &WorkflowCaller,
+        input: WorkflowEnableToolInput,
+    ) -> Result<String, Error> {
+        let definition_id = input.definition_id;
+        caller
+            .require(WorkflowAction::Author(definition_id))
+            .await?;
+        let name = self
+            .engine
+            .reloader
+            .pool
+            .read(ReadLength::Short, move |connection| {
+                latest(connection, definition_id)
+            })
+            .await?
+            .document
+            .name;
+        let answer = self
+            .triggers
+            .enable(WorkflowEnabledUpdateRequest {
+                definition_id,
+                enabled: input.enabled,
+            })
+            .await?;
+        Ok(if answer.enabled {
+            format!(
+                "Enabled {} · {} trigger on.",
+                name.as_str(),
+                answer.armed_trigger_count.get()
+            )
+        } else {
+            format!("Disabled {}.", name.as_str())
+        })
+    }
+}
+
+fn describe_params(params: &[WorkflowParamSpec]) -> String {
+    params
+        .iter()
+        .map(|param| match param {
+            WorkflowParamSpec::Leaf(leaf) => {
+                let kind = json!(leaf.param_type);
+                format!(
+                    "{} ({})",
+                    leaf.id.0.as_str(),
+                    kind.as_str().expect("a parameter type is a word")
+                )
+            }
+            WorkflowParamSpec::Collection(group) => format!(
+                "{} (collection of {})",
+                group.id.0.as_str(),
+                describe_params(&group.fields)
+            ),
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn warnings(
+    warnings: &[sidekicks_contracts::workflow::definition::versions::WorkflowCodePackageWarning],
+) -> String {
+    if warnings.is_empty() {
+        String::new()
+    } else {
+        format!(" · package warnings: {}", json!(warnings))
+    }
+}
+
+fn latest(connection: &Connection, definition_id: WorkflowDefinitionId) -> Result<Version, Error> {
+    read_version(
+        connection,
+        &WorkflowDefinitionReadRequest {
+            definition_id,
+            version: None,
+        },
+    )
+}
+
+fn save_error(error: WorkflowDefinitionStoreError) -> Error {
+    if let WorkflowDefinitionStoreError::Refused(DefinitionRefusal::VersionStale {
+        expected_version_number,
+        ..
+    }) = error
+    {
+        Error::Refused(format!(
+            "Not saved: version {} is no longer the latest. Read the workflow again with workflow_read and retry.",
+            expected_version_number.get()
+        ))
+    } else {
+        HandlerError::from(error).into()
+    }
+}
+
+fn schedule_params(
+    current: JsonRecord,
+    input: &WorkflowScheduleSetToolInput,
+) -> Result<JsonRecord, Error> {
+    let mut options = current.into_map();
+    for key in ["cron", "every", "unit"] {
+        options.remove(key);
+    }
+    if let Some(zone) = &input.time_zone {
+        options.insert("timeZone".into(), AnyValue(json!(zone)));
+    }
+    let expression = input.expression.as_str();
+    let mode = if expression == "off" {
+        "off"
+    } else if let Some(interval) = expression.strip_prefix("every ") {
+        let invalid = || Error::Refused("Not saved: use an interval such as every 2h.".into());
+        let (value, unit) = [("m", "minutes"), ("h", "hours"), ("d", "days")]
+            .into_iter()
+            .find_map(|(suffix, unit)| interval.strip_suffix(suffix).map(|number| (number, unit)))
+            .ok_or_else(invalid)?;
+        let every = value
+            .parse::<u32>()
+            .map_err(|_invalid_interval| invalid())?;
+        options.insert("every".into(), AnyValue(json!(every)));
+        options.insert("unit".into(), AnyValue(json!(unit)));
+        "every"
+    } else {
+        if input.time_zone.is_none() {
+            return Err(Error::Refused(
+                "Not saved: a cron expression needs time_zone.".into(),
+            ));
+        }
+        options.insert("cron".into(), AnyValue(json!(expression)));
+        "cron"
+    };
+    options.insert("mode".into(), AnyValue(json!(mode)));
+    Ok(JsonRecord::new(options).expect("the schedule keys are valid record members"))
+}
+
+/// One line per finding, retaining every node id and any context from the save.
+pub(super) fn describe_findings(findings: &[Value]) -> String {
+    let plural = if findings.len() == 1 { "" } else { "s" };
+    let mut words = format!("{} finding{plural} a save would refuse:", findings.len());
+    for finding in findings {
+        words.push('\n');
+        words.push_str(
+            finding["rule"]
+                .as_str()
+                .expect("a finding carries its rule"),
+        );
+        if let Some(nodes) = finding["nodeIds"]
+            .as_array()
+            .filter(|nodes| !nodes.is_empty())
+        {
+            words.push_str(if nodes.len() == 1 {
+                " · node "
+            } else {
+                " · nodes "
+            });
+            words.push_str(
+                &nodes
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect::<Vec<_>>()
+                    .join(", "),
+            );
+        }
+        if let Some(detail) = finding["detail"].as_str() {
+            words.push_str(" · ");
+            words.push_str(detail);
+        }
+    }
+    words
+}

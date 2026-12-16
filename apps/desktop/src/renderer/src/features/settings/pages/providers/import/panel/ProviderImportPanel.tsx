@@ -8,6 +8,8 @@
 
 import "./ProviderImportPanel.css";
 
+import { AttachConfirm } from "#renderer/components/AttachConfirm/AttachConfirm.js";
+import { formatCount } from "#renderer/lib/wire/figures.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { StandingContent } from "#renderer/components/LiveAnnouncer/StandingContent.js";
@@ -24,6 +26,7 @@ export interface ProviderImportPanelProps {
 export function ProviderImportPanel(props: ProviderImportPanelProps): React.JSX.Element {
   const { model } = props;
   const providerLabel = useProviderName(model.provider);
+  const { confirmation } = model;
   const actionLabel = `Import sessions from ${providerLabel}`;
   return (
     <section className="meridian-provider-import" aria-label={actionLabel}>
@@ -34,17 +37,31 @@ export function ProviderImportPanel(props: ProviderImportPanelProps): React.JSX.
             Imports copies · import again for newer sessions
           </p>
         </div>
-        <button
-          type="button"
-          className={
-            "meridian-provider-import__submit meridian-action-button " +
-            "meridian-action-button--regular meridian-action-button--outline"
-          }
-          disabled={model.isUnderway}
-          onClick={model.start}
-        >
-          {actionLabel}
-        </button>
+        {confirmation === undefined ? (
+          <button
+            type="button"
+            className={
+              "meridian-provider-import__submit meridian-action-button " +
+              "meridian-action-button--regular meridian-action-button--outline"
+            }
+            disabled={model.isStarting || model.isReading}
+            onClick={model.start}
+          >
+            {actionLabel}
+          </button>
+        ) : (
+          <AttachConfirm
+            title={
+              confirmation.count === 1
+                ? "Attaches 1 project"
+                : `Attaches ${formatCount(confirmation.count)} projects`
+            }
+            count={confirmation.count}
+            action="Import"
+            onCancel={confirmation.cancel}
+            onConfirm={confirmation.accept}
+          />
+        )}
       </div>
       {model.startRefusal === undefined ? null : (
         <InlineRefusal

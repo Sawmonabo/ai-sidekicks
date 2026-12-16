@@ -23,27 +23,73 @@ use sidekicks_contracts::workflow::run::gate_resolution::WorkflowGateKind;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::status::{WorkflowStepStatus, WorkflowWaitCause};
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
+use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::HourField;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{safe_int_column, text_column};
 use tokio::sync::oneshot;
 
-use crate::engine::ports::WorkflowApprovalCardRequest;
+use crate::engine::WorkflowEngine;
+use crate::engine::ports::{ApprovalCardRaiser, PortError, WorkflowApprovalCardRequest};
 use crate::engine::tick::commit::RunTurnCommit;
 use crate::engine::waits::{PersonWaitRefusal, step_key};
 use crate::runs::gate_resolution::{
     ApprovalCardAnswer, RunEventKeys, WorkflowGateAnswer, gate_resolution_statement,
 };
+use crate::runs::record::chain_question_waiting_condition;
+
+impl WorkflowEngine {
+    /// Raises the root's shared question once a held trigger has recorded its pending start.
+    pub(crate) async fn hold_trigger(&self, root: WorkflowRunId) -> Result<(), HandlerError> {
+        raise_chain_card(&self.reloader.pool, self.controls.cards.as_ref(), root)
+            .await
+            .map_err(HandlerError::Internal)
+    }
+}
+
+/// Reuses the root's stable wait across steps, trigger fires and recovery. The card's write
+/// checks again that someone is still waiting in case a decision raced this read.
+pub(super) async fn raise_chain_card(
+    pool: &DatabaseReadPool,
+    cards: &dyn ApprovalCardRaiser,
+    root: WorkflowRunId,
+) -> Result<(), PortError> {
+    if let Some(question) = pending_question(pool, root).await? {
+        let prompt = chain_question_prompt(
+            &question,
+            &TimeZone::try_system()?,
+            sidekicks_platforms::system_hour_field()?,
+        );
+        if let Err(error) = cards.raise(chain_card_request(&question, prompt)).await
+            && pending_question(pool, root).await?.is_some()
+        {
+            return Err(error);
+        }
+    }
+    Ok(())
+}
+
+async fn pending_question(
+    pool: &DatabaseReadPool,
+    root: WorkflowRunId,
+) -> Result<Option<ChainQuestion>, PortError> {
+    static PENDING: LazyLock<String> =
+        LazyLock::new(|| format!("SELECT 1 WHERE {}", chain_question_waiting_condition("?1")));
+    pool.read(ReadLength::Short, move |connection| {
+        if !connection
+            .prepare_cached(&PENDING)?
+            .exists([root.text().as_str()])?
+        {
+            return Ok(None);
+        }
+        Ok(read_chain_question(connection, &root)?)
+    })
+    .await
+}
 
 /// What a chain's question names, read from the chain's first run.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start's handlers and the tick, which ask and answer a chain's question"
-    )
-)]
 pub(crate) struct ChainQuestion {
     /// The chain's first run, which asks.
     pub(crate) root: WorkflowRunId,
@@ -59,13 +105,6 @@ pub(crate) struct ChainQuestion {
 
 /// A step held behind its chain's question, and the session its run lives in.
 #[derive(Clone, Debug, PartialEq)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start's handlers and the tick, which ask and answer a chain's question"
-    )
-)]
 pub(crate) struct ChainHeldStep {
     /// The session of the step's run.
     pub(crate) session_id: SessionId,
@@ -112,13 +151,6 @@ impl KeepGoingAnswer {
     }
 
     /// The chain's first run, which the answer is on.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the start's handlers and the tick, which ask and answer a chain's question"
-        )
-    )]
     pub(crate) fn root(&self) -> WorkflowRunId {
         self.0.workflow_run_id
     }
@@ -127,13 +159,6 @@ impl KeepGoingAnswer {
 /// A `Keep going` as the tick's inbox takes it: the answer, the approval card's own answer, when
 /// it was given, and where the tick replies once its write commits, or refused because the chain
 /// has no question left to answer.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start's handlers and the tick, which ask and answer a chain's question"
-    )
-)]
 pub(crate) struct KeepGoingIntake {
     /// The answer that keeps the chain going.
     pub(crate) answer: KeepGoingAnswer,
@@ -147,23 +172,9 @@ pub(crate) struct KeepGoingIntake {
 
 /// Where the kept-going update sits among [`keep_going_statements`]; a refusal there means the
 /// chain has no question left to answer, which answers `workflow.step.notWaiting`.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start's handlers and the tick, which ask and answer a chain's question"
-    )
-)]
 pub(crate) const KEEP_GOING_STATEMENT_INDEX: usize = 0;
 
 // Only a first run holds a count, so another run's id matches nothing.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start's handlers and the tick, which ask and answer a chain's question"
-    )
-)]
 const CHAIN_QUESTION_SQL: &str = "SELECT run.session_id, version.definition_id,
     run.workflow_version_id, json_extract(version.definition_body, '$.name'),
     run.chain_run_count, run.started_at
@@ -176,13 +187,6 @@ const KEEP_GOING_SQL: &str = "UPDATE workflow_runs SET chain_kept_going = 1
   WHERE id = @root AND chain_run_count IS NOT NULL AND chain_kept_going = 0";
 
 // Execution indexes count per run, so the run's id breaks a tie between runs started together.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start's handlers and the tick, which ask and answer a chain's question"
-    )
-)]
 static CHAIN_HELD_STEPS_SQL: LazyLock<String> = LazyLock::new(|| {
     let waiting = <&'static str>::from(WorkflowStepStatus::Waiting);
     let chain = <&'static str>::from(WorkflowWaitCause::Chain);
@@ -199,23 +203,12 @@ static CHAIN_HELD_STEPS_SQL: LazyLock<String> = LazyLock::new(|| {
 
 /// The wait a chain's question is asked under: its first run's own id, so a card raised again
 /// after a restart is the same card.
-#[expect(
-    dead_code,
-    reason = "the start's handlers and the tick, which ask and answer a chain's question"
-)]
 pub(crate) fn chain_wait_id(root: &WorkflowRunId) -> UuidTextForm {
     UuidTextForm::new(root.text().as_str()).expect("a run id is a UUID in its text form")
 }
 
 /// What the question of the chain whose first run is `root` names; `None` when `root` is not a
 /// stored first run. Fails when the read fails or a stored value does not read as its type.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start's handlers and the tick, which ask and answer a chain's question"
-    )
-)]
 pub(crate) fn read_chain_question(
     connection: &Connection,
     root: &WorkflowRunId,
@@ -243,21 +236,10 @@ pub(crate) fn read_chain_question(
 /// A stored workflow name that is empty or longer than a name may be.
 #[derive(Debug, thiserror::Error)]
 #[error("a stored workflow name is empty or longer than a name may be")]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start's handlers and the tick, which ask and answer a chain's question"
-    )
-)]
 struct StoredNameOutOfBounds;
 
 /// The question's words: the workflow's name, the runs counted with thousands separators and the
 /// first run's start in `time_zone`, its hour written as `hour_field` says, both the machine's.
-#[expect(
-    dead_code,
-    reason = "the start's handlers and the tick, which ask and answer a chain's question"
-)]
 pub(crate) fn chain_question_prompt(
     question: &ChainQuestion,
     time_zone: &TimeZone,
@@ -274,10 +256,6 @@ pub(crate) fn chain_question_prompt(
 }
 
 // `count` with a comma between each group of three digits: 2,000.
-#[expect(
-    dead_code,
-    reason = "the start's handlers and the tick, which ask and answer a chain's question"
-)]
 fn grouped_thousands(count: u64) -> String {
     let digits = count.to_string();
     let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
@@ -293,10 +271,6 @@ fn grouped_thousands(count: u64) -> String {
 /// The card that asks `question` as `prompt`, raised on the chain's first run, in its session,
 /// under [`chain_wait_id`] and the workflow's name; it names no step, since the question belongs to
 /// the run.
-#[expect(
-    dead_code,
-    reason = "the start's handlers and the tick, which ask and answer a chain's question"
-)]
 pub(crate) fn chain_card_request(
     question: &ChainQuestion,
     prompt: ComposedText,
@@ -314,13 +288,6 @@ pub(crate) fn chain_card_request(
 /// The statements of `Keep going`: the chain's first run, the run `answer` is on, reads kept going,
 /// and `answer`'s row is appended. The write is refused at [`KEEP_GOING_STATEMENT_INDEX`] when that
 /// run is no first run or its chain was already answered.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start's handlers and the tick, which ask and answer a chain's question"
-    )
-)]
 pub(crate) fn keep_going_statements(answer: &KeepGoingAnswer) -> Vec<WriteStatement> {
     let KeepGoingAnswer(answer) = answer;
     vec![
@@ -345,13 +312,6 @@ pub(crate) fn kept_going_statement(root: &WorkflowRunId) -> WriteStatement {
 /// and then their execution index, through the chain's index. The caller writes one
 /// `workflow.phase.resumed` per step, and the event of each run's new status, in the write that
 /// answers `Keep going`. Fails when the read fails or a stored value does not read as its type.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start's handlers and the tick, which ask and answer a chain's question"
-    )
-)]
 pub(crate) fn read_chain_held_steps(
     connection: &Connection,
     root: &WorkflowRunId,
@@ -374,13 +334,6 @@ pub(crate) fn read_chain_held_steps(
 /// turn's status move is drafted as it commits; the caller commits them together with
 /// [`RunTurnCommit::append_together`], whose refusal at [`KEEP_GOING_STATEMENT_INDEX`] means the
 /// chain has no question left to answer.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start's handlers and the tick, which ask and answer a chain's question"
-    )
-)]
 pub(crate) fn keep_going_write(
     answer: &KeepGoingAnswer,
     card: ApprovalCardAnswer,

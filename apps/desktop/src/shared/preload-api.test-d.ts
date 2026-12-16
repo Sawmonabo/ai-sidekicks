@@ -108,6 +108,7 @@ type CredentialFreeKeys =
   | "postCompactionTokens"
   | "usedTokens"
   | "windowTokens"
+  | "modelWindowTokens"
   | "windowMaxTokens"
   | "windowUsedTokens"
   | "secretId"

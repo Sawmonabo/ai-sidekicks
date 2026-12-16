@@ -70,7 +70,11 @@ impl ToolDescription {
     /// The whole description, summary and body joined by one blank line, for a provider that shows
     /// one description.
     pub fn text(&self) -> String {
-        format!("{}\n\n{}", self.summary, self.body)
+        if self.body.is_empty() {
+            self.summary.to_owned()
+        } else {
+            format!("{}\n\n{}", self.summary, self.body)
+        }
     }
 }
 

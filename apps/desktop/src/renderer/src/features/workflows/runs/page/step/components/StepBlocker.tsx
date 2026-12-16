@@ -6,7 +6,6 @@ import { FigureSentence } from "#renderer/components/FigureSentence/FigureSenten
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
-import { CHAIN_QUESTION, WAITING_ON_YOU_WORDS } from "#renderer/features/workflows/words.js";
 import type { HeldStepAnswer } from "../held-answer.js";
 import { chainRunsWords } from "../../header-lines.js";
 import { useStepAnswer } from "../hooks/useStepAnswer.js";
@@ -104,19 +103,14 @@ export function StepBlocker(props: StepBlockerProps): React.JSX.Element | null {
       );
     case "chain":
       // The chain's question is answered on its first run's page; a held step only says so.
-      return (
-        <div>
-          <WaitingEyebrow words={WAITING_ON_YOU_WORDS} />
-          <p className="meridian-workflow-step__note">
-            <FigureSentence
-              parts={[
-                ...chainRunsWords(run.chainRoot.runCount),
-                ` · answer ${CHAIN_QUESTION} on the first run's page`,
-              ]}
-            />
-          </p>
-        </div>
+      return run.chainRoot === undefined ? null : (
+        <p className="meridian-workflow-step__note">
+          <FigureSentence
+            parts={["waiting on you · ", ...chainRunsWords(run.chainRoot.runCount)]}
+          />
+        </p>
       );
+    case "timer":
     case "account":
     case undefined:
       return null;

@@ -137,6 +137,7 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
         working_directory: PathBuf,
         provider_account_id: ProviderAccountId,
         definitions: Vec<SubagentDefinition>,
+        pack: Arc<sidekicks_provider::driver::session_pack::SkillPack>,
     ) -> BoxFuture<'static, Result<ClaudeSessionListing, ClaudeLaunchError>>;
 
     /// Renames the stopped `conversation` to `title` through Claude Code's own rename, on one
@@ -241,6 +242,7 @@ impl ClaudeInstalledBuild {
             arguments,
             working_folder,
             Some(provider_account_id),
+            None,
             None,
         )
         .await?;
@@ -413,6 +415,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
         working_directory: PathBuf,
         provider_account_id: ProviderAccountId,
         definitions: Vec<SubagentDefinition>,
+        pack: Arc<sidekicks_provider::driver::session_pack::SkillPack>,
     ) -> BoxFuture<'static, Result<ClaudeSessionListing, ClaudeLaunchError>> {
         let (launcher, command_search) =
             (Arc::clone(&self.launcher), Arc::clone(&self.command_search));
@@ -430,6 +433,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                 provider_account_id,
                 has_managed_mcp_file,
                 &definitions,
+                &pack,
             )
             .await
         }

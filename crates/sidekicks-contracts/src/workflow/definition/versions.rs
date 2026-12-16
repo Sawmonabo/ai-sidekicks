@@ -11,12 +11,23 @@ use crate::wire::Never;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
+use crate::wire::text::NonEmptyText;
 use crate::workflow::definition::document::{
     WorkflowContentHash, WorkflowDefinitionId, WorkflowDocument, WorkflowEdge, WorkflowNode,
-    WorkflowTriggerNode, WorkflowVersionId,
+    WorkflowNodeId, WorkflowTriggerNode, WorkflowVersionId,
 };
 
 // workflow.version.read and workflow.version.list
+
+/// A full Code step whose packages could not be locked. The version was saved and cannot run.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowCodePackageWarning {
+    /// The step to mark in the editor.
+    pub node_id: WorkflowNodeId,
+    /// The package tool's explanation.
+    pub detail: NonEmptyText,
+}
 
 /// The `workflow.version.read` input: a version is addressed by its definition and number.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
@@ -46,6 +57,8 @@ pub struct WorkflowVersionReadResponse {
     /// The document.
     #[garde(dive)]
     pub document: WorkflowDocument,
+    /// Each Code step without a package lock and why. Empty when all packages are locked.
+    pub package_warnings: Vec<WorkflowCodePackageWarning>,
     /// When it was saved.
     #[garde(dive)]
     pub created_at: WireInstant,
@@ -218,6 +231,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           workflow a run's pinned version belongs to, and the difference between two versions, \
           with the refusal a diff of two workflows answers with.",
     definitions: &[
+        Definition::read::<WorkflowCodePackageWarning>(),
         Definition::read::<WorkflowVersionReadRequest>(),
         Definition::read::<WorkflowVersionReadResponse>(),
         Definition::read::<WorkflowVersionListRequest>(),

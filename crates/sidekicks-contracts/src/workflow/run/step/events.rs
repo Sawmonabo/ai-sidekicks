@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
 
 use crate::approval::ApprovalDecision;
+use crate::repo::git_reads::GitObjectId;
 use crate::session::controls::methods::PermissionLevel;
 use crate::session::id::SessionId;
 use crate::trust_statement::DeviceId;
@@ -15,13 +16,14 @@ use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::integer::SafeInt;
 use crate::wire::text::NonEmptyText;
 use crate::workflow::definition::document::{
-    WorkflowContentHash, WorkflowNodeId, WorkflowVersionId,
+    WorkflowContentHash, WorkflowNodeId, WorkflowNotifyNotice, WorkflowVersionId,
 };
 use crate::workflow::definition::item::WorkflowStepError;
 use crate::workflow::run::events::workflow_run_event;
 use crate::workflow::run::gate_resolution::WorkflowGateResolutionId;
 use crate::workflow::run::step::record::{
-    WorkflowCost, WorkflowPayloadRef, WorkflowStepKey, WorkflowStepSource, workflow_step_key,
+    WorkflowCost, WorkflowPayloadRef, WorkflowStepKey, WorkflowStepProcessExit, WorkflowStepSource,
+    workflow_step_key,
 };
 
 use self::suspended::WorkflowPhaseSuspendedPayload;
@@ -126,6 +128,22 @@ workflow_step_event! {
     }
 }
 
+/// What an output step publishes in the same write that completes it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(tag = "kind", rename_all = "camelCase", deny_unknown_fields)]
+pub enum WorkflowStepPublication {
+    /// One informational entry for this execution of Notify.
+    Notify {
+        /// The title and optional body as displayed together.
+        notice: WorkflowNotifyNotice,
+    },
+    /// Replaces the run's summary.
+    Summary {
+        /// The summary line.
+        text: NonEmptyText,
+    },
+}
+
 workflow_step_event! {
     /// `workflow.step.completed`: the output, log and run variables the step produced, and its
     /// cost if billed.
@@ -160,6 +178,14 @@ workflow_step_event! {
         #[schemars(with = "WorkflowPayloadRef")]
         #[garde(dive)]
         pub run_variables_ref: Option<WorkflowPayloadRef>,
+        /// The evaluated, scrubbed message, when this completion publishes one.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WorkflowStepPublication")]
+        pub publication: Option<WorkflowStepPublication>,
         /// The steps this event's write readied, each with what its `pending` row stores; empty
         /// where it readied none.
         #[garde(dive)]
@@ -209,6 +235,22 @@ workflow_step_event! {
         )]
         #[schemars(with = "NonEmptyText")]
         pub decline_reason: Option<NonEmptyText>,
+        /// When the person declined this action, with or without a reason.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "crate::wire::instant::WireInstant")]
+        pub declined_at: Option<crate::wire::instant::WireInstant>,
+        /// The exit of a process that failed on its own, with its scrubbed output tail.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WorkflowStepProcessExit")]
+        pub process_exit: Option<WorkflowStepProcessExit>,
         /// The log.
         #[garde(dive)]
         pub log_ref: WorkflowPayloadRef,
@@ -363,7 +405,16 @@ workflow_step_event! {
     /// first input; each sibling's own `workflow.step.canceled` follows.
     #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
     #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct WorkflowParallelJoinBranchesCanceledPayload {}
+    pub struct WorkflowParallelJoinBranchesCanceledPayload {
+        /// The checkout after the final branch stopped. Absent without a checkout or on a fault.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "GitObjectId")]
+        pub tree: Option<GitObjectId>,
+    }
 }
 
 /// Why a step was skipped: its input carried no items, its node is disabled, or a partial run
@@ -521,6 +572,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<WorkflowStepCanceledPayload>(),
         Definition::read::<WorkflowStepStoppedPayload>(),
         Definition::read::<WorkflowStepStartedPayload>(),
+        Definition::read::<WorkflowStepPublication>(),
         Definition::read::<WorkflowStepCompletedPayload>(),
         Definition::read::<WorkflowPassedOnOutput>(),
         Definition::read::<WorkflowStepFailedPayload>(),

@@ -333,7 +333,14 @@ pub(crate) fn test_codex_service_dependencies(
         Arc::new(PortRegistration::new("database writer")),
         TaskTracker::new(),
     );
+    let session_packs = Arc::new(PortRegistration::new("session packs"));
+    sidekicks_provider::driver::test_registry::register_test_pack(
+        &session_packs,
+        sidekicks_provider::driver::session_pack::SkillPack::default(),
+    );
     Arc::new(CodexServiceDependencies {
+        agent_hooks: Arc::new(PortRegistration::new("saved agent hooks")),
+        session_packs,
         model_windows: Arc::new(crate::model_windows::CodexModelWindowCache::new(Arc::new(
             limits,
         ))),

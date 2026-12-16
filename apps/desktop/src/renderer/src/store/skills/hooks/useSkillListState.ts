@@ -1,9 +1,9 @@
 // The skills read from a feed for as long as the caller is mounted and hands one.
 
-import { useCallback, useMemo } from "react";
+import { useCallback } from "react";
 
-import { useSharedFeedState } from "../../hooks/useSharedFeedState.js";
-import { SkillListStore, type SkillListFeed, type SkillListState } from "../list.js";
+import { useSharedFeedsState } from "../../hooks/useSharedFeedsState.js";
+import { skillLists, type SkillListFeed, type SkillListState } from "../list.js";
 
 /** The skills as read, and a way to read them again after a failure. */
 export interface SkillListReading {
@@ -12,18 +12,9 @@ export interface SkillListReading {
   readonly readAgain: () => void;
 }
 
-/**
- * The skills read from `feed`: `reading` until the list arrives, then each list as it comes. No
- * feed reads nothing and opens no stream; a replaced feed reads afresh.
- */
-export function useSkillListState(feed: SkillListFeed | undefined): SkillListReading {
-  const store = useMemo(() => (feed === undefined ? undefined : new SkillListStore(feed)), [feed]);
-  const state = useSharedFeedState(store, NOT_OPENED);
-  const readAgain = useCallback(() => {
-    store?.reread();
-  }, [store]);
+/** Keep the shared inventory open while the library or a command list can show it. */
+export function useSkillListState(feed: SkillListFeed, canRead = true): SkillListReading {
+  const state = useSharedFeedsState(skillLists, feed, canRead);
+  const readAgain = useCallback(() => skillLists.reread(feed), [feed]);
   return { state, readAgain };
 }
-
-/** What is read while no feed is open. */
-const NOT_OPENED: SkillListState = { status: "reading" };

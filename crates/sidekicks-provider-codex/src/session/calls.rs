@@ -63,6 +63,8 @@ pub(crate) struct CodexSessionCallDependencies {
 /// a session: the service and connection its conversation is on, the conversation, the state of
 /// its turns, and the posture and account a turn the daemon starts on it runs at.
 pub(crate) struct CodexSessionReading {
+    /// The saved hooks for the specific conversation being read.
+    pub(crate) hook_target: Option<crate::hooks::agents::AgentHookTarget>,
     /// The service, which a reopened helper is registered on.
     pub(crate) service: Arc<CodexService>,
     /// The connection, or why the service has none.
@@ -152,6 +154,12 @@ pub(crate) async fn run_codex_session_call(
         CodexSessionCall::WaitForTurns { wait, reply } => {
             let _unheard = reply.send(task.waiters.wait(task.record, wait));
         }
+        CodexSessionCall::RefreshSkills { reply } => {
+            let refreshed =
+                crate::session_pack::refresh_session(task.record, &dependencies.runs.config_forks)
+                    .await;
+            let _unheard = reply.send(refreshed);
+        }
         CodexSessionCall::ConfigFork { reply } => {
             let forked = match run_codex_config_fork(task, &dependencies.forks).await {
                 Ok((has_forked, released)) => {
@@ -186,6 +194,25 @@ pub(crate) async fn run_codex_session_call(
                 settle_codex_turn_start(task, &dependencies.runs, run_id, *accepted, outcome).await;
             let _unheard = reply.send(settled);
         }
+        CodexSessionCall::ReleaseResumed {
+            written_item_ids,
+            reply,
+        } => {
+            let released = task
+                .routing
+                .release_resumed_deliveries(
+                    &dependencies.forks.delivery,
+                    task.record,
+                    written_item_ids,
+                )
+                .await;
+            let _unheard = reply.send(released.map(|frames| {
+                routed = frames;
+            }));
+        }
+        CodexSessionCall::ReadClosingHooks { reply } => {
+            let _unheard = reply.send(crate::hooks::agents::AgentHookTarget::closing(task.record));
+        }
         CodexSessionCall::ReadSession { thread_id, reply } => {
             let _unheard = reply.send(read_codex_session(task, thread_id.as_deref()));
         }
@@ -217,6 +244,7 @@ pub(crate) async fn run_codex_session_call(
             helper,
             prior_emitted,
             model,
+            role,
             multi_agent_version,
             reply,
         } => {
@@ -226,6 +254,7 @@ pub(crate) async fn run_codex_session_call(
                 *helper,
                 prior_emitted,
                 model,
+                role,
                 multi_agent_version,
             )
             .await;
@@ -297,7 +326,13 @@ pub(crate) async fn run_codex_session_call(
             turn_id,
             reply,
         } => {
-            let _unheard = reply.send(revert_codex_turns(task.record, &thread_id, &turn_id).await);
+            let cut = revert_codex_turns(task, &dependencies.forks, &thread_id, &turn_id)
+                .await
+                .map(|(landed, released)| {
+                    routed = released;
+                    landed
+                });
+            let _unheard = reply.send(cut);
         }
         CodexSessionCall::ReadMessageTurn { message_id, reply } => {
             let _unheard = reply.send(read_codex_message_turn(task.record, &message_id));
@@ -394,6 +429,7 @@ pub(crate) async fn wait_for_codex_turns(
 fn read_codex_session(task: &CodexSessionTask<'_>, thread_id: Option<&str>) -> CodexSessionReading {
     let record = &*task.record;
     CodexSessionReading {
+        hook_target: crate::hooks::agents::AgentHookTarget::on(record, thread_id),
         service: Arc::clone(&record.service),
         connection: record.service.connection(),
         thread_id: record.thread_id.clone(),

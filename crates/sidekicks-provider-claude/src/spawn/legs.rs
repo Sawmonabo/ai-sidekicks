@@ -10,7 +10,6 @@ use sidekicks_contracts::canonical_json::CanonicalizationRefusal;
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
-use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::PathRules;
@@ -21,6 +20,7 @@ use sidekicks_provider::callback_tools::host::{
 use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
+use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
 use sidekicks_provider::driver::session_control::{
@@ -75,6 +75,8 @@ pub(crate) struct ClaudeSpawnContext {
     pub(crate) step_bound: Option<SafeInt<1>>,
     /// The session's `Auto memory` switch, `None` where never set.
     pub(crate) auto_memory: Option<bool>,
+    /// The person's language setting applied to this session's replies and naming.
+    pub(crate) language: Option<String>,
 }
 
 /// What one spawn's legs are built from: the create's or resume's spawn-bound members and the
@@ -91,7 +93,7 @@ pub(crate) struct ClaudeSpawnLegsRequest {
     /// The session's helper policy.
     pub(crate) subagent_policy: Option<SubagentPolicy>,
     /// The person's compaction bound for Claude Code; `None` leaves Claude Code's own point.
-    pub(crate) auto_compact_percent: Option<CompactPercent>,
+    pub(crate) auto_compact_percent: Option<CompactionSetting>,
     /// Every tool server the session can reach.
     pub(crate) tool_servers: Option<Vec<SessionToolServer>>,
     /// The JSON Schema the final output must meet.
@@ -111,6 +113,7 @@ pub(crate) struct ClaudeSpawnLegsRequest {
 
 /// The daemon's services a spawn's legs are built with.
 pub(crate) struct ClaudeSpawnLegServices<'a> {
+    session_packs: &'a sidekicks_provider::driver::session_pack::SessionPacks,
     /// Resolves the curated credential list.
     posture_service: &'a ExecutionPostureService,
     /// The daemon's data folder, absolute.
@@ -132,6 +135,7 @@ impl<'a> ClaudeSpawnLegServices<'a> {
     /// the paths of the place the daemon runs in.
     pub(crate) fn of(sources: &'a ClaudeSpawnSources) -> Self {
         Self {
+            session_packs: &sources.ports.session_packs,
             posture_service: &sources.execution_postures,
             data_folder: sources.data_folder.to_string_lossy(),
             provider_scratch_folder: &sources.provider_scratch_folder,
@@ -155,6 +159,9 @@ pub(crate) struct ClaudeCallbackToolRegistry<'a> {
 /// Why a spawn's legs could not be built.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ClaudeSpawnLegsError {
+    /// The project's skill pack could not be prepared for this process.
+    #[error("the Claude Code session's skill pack could not be prepared")]
+    Skills(#[from] sidekicks_provider::driver::contract::error::DriverError),
     /// The curated credential list could not be resolved.
     #[error("the credential list could not be resolved")]
     CredentialPolicy(#[from] CredentialPolicyResolveError),
@@ -221,7 +228,11 @@ pub(crate) async fn build_claude_spawn_bound_legs(
         &resume_environment,
     )?;
     let working_folders = compose_claude_working_folders(&context.working_directory).await;
+    let pack = crate::session_pack::load_pack(services.session_packs, request.session_id).await?;
     let legs = ClaudeSpawnBoundLegs {
+        skill_pack: Arc::new(std::sync::Mutex::new(pack)),
+        agent: None,
+        agent_settings: None,
         session_id: request.session_id,
         model: request.model,
         effort: request.effort,
@@ -244,6 +255,7 @@ pub(crate) async fn build_claude_spawn_bound_legs(
         background_work: Arc::clone(services.background_work),
         spawn_environment,
         advisor: context.advisor,
+        language: context.language,
         output_style: context.output_style,
         // Set with its variable by `at_auto_memory`, the one place every start sets it.
         auto_memory: None,
@@ -255,10 +267,47 @@ pub(crate) async fn build_claude_spawn_bound_legs(
 }
 
 impl ClaudeSpawnBoundLegs {
+    /// Grant the agent and each helper their own notes alongside both user-memory spellings.
+    pub(crate) fn set_agent_memory(&mut self) {
+        if self.auto_memory == Some(false) {
+            return;
+        }
+        let helpers = self
+            .subagent_policy
+            .as_ref()
+            .map_or(&[][..], SubagentPolicy::definitions);
+        self.memory_folders.extend(
+            self.agent_settings
+                .iter()
+                .filter_map(|agent| agent.memory_folder().map(Path::to_path_buf))
+                .chain(
+                    helpers
+                        .iter()
+                        .filter_map(|helper| helper.memory_folder.clone()),
+                ),
+        );
+    }
+
     /// The legs at the session's `Auto memory` switch as it stands, `auto_memory`: the switch kept
     /// for the process's settings and, where set, the inherited auto-memory variable withheld from
     /// its environment, names compared under `rules`. Every start sets the switch through it.
-    pub(crate) fn at_auto_memory(self, auto_memory: Option<bool>, rules: PathRules) -> Self {
+    pub(crate) fn at_auto_memory(mut self, auto_memory: Option<bool>, rules: PathRules) -> Self {
+        if auto_memory == Some(false) {
+            self.memory_folders.clear();
+            if let Some(memory) = self
+                .agent_settings
+                .as_mut()
+                .and_then(|agent| agent.memory.as_mut())
+            {
+                memory.disable();
+            }
+            if let Some(SubagentPolicy::Enabled { definitions, .. }) = &mut self.subagent_policy {
+                for helper in definitions {
+                    helper.memory = None;
+                    helper.memory_folder = None;
+                }
+            }
+        }
         let mut spawn_environment = self.spawn_environment;
         withhold_claude_auto_memory_variable(&mut spawn_environment, auto_memory, rules);
         Self {
@@ -458,7 +507,7 @@ mod tests {
                 .map(|value| (CLAUDE_AUTO_MEMORY_VARIABLE.to_owned(), value.to_owned()))
                 .into_iter()
                 .collect(),
-            ..live.spawn_bound_legs.clone()
+            ..live.spawn_bound_legs
         };
 
         let legs = legs.at_auto_memory(auto_memory, PathRules::Posix);

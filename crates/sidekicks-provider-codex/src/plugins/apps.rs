@@ -1,0 +1,161 @@
+//! The names and installation addresses of a plugin's apps come from Codex. Whether an app
+//! is connected is a separate reading on each account.
+
+use serde::Deserialize;
+use serde_json::json;
+use sidekicks_contracts::plugin::{PluginApp, PluginAppAccountLink, PluginAppListResponse};
+use sidekicks_contracts::provider::account::label::account_label;
+use sidekicks_contracts::provider::account::record::ProviderAuthMode;
+use sidekicks_contracts::web_address::HttpsAddress;
+use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_provider::account::registry::RegisteredAccount;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::plugin::{plugin_failure, token};
+
+use super::request;
+use crate::DESCRIPTOR;
+use crate::app_server_protocol::APP_LIST_METHOD;
+use crate::lifecycle::CodexDriver;
+use crate::session::errors::read_codex_failure_words;
+use crate::transport::connection::CodexPageCursors;
+
+/// An app in a plugin's details.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct App {
+    id: String,
+    name: String,
+    install_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AppConnection {
+    id: String,
+    is_accessible: bool,
+    install_url: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Page {
+    data: Vec<AppConnection>,
+    next_cursor: Option<String>,
+}
+
+async fn connections(
+    driver: &CodexDriver,
+    account: &RegisteredAccount,
+    force: bool,
+    apps: &[App],
+) -> Result<Vec<AppConnection>, String> {
+    if matches!(
+        account.observed_auth_mode,
+        Some(ProviderAuthMode::ApiKey | ProviderAuthMode::None)
+    ) {
+        return Err("Apps need a ChatGPT sign-in.".to_owned());
+    }
+    driver
+        .registry
+        .read_on_account_home(&account.account_id, |service| async move {
+            let connection = service.connection()?;
+            let mut result = Vec::new();
+            let mut cursor = None::<String>;
+            let mut cursors = CodexPageCursors::default();
+            loop {
+                let page: Page = request(
+                    &connection,
+                    APP_LIST_METHOD,
+                    json!({
+                        "cursor":cursor,"forceRefetch":force && cursor.is_none()
+                    }),
+                )
+                .await?;
+                result.extend(
+                    page.data
+                        .into_iter()
+                        .filter(|entry| apps.iter().any(|app| app.id == entry.id)),
+                );
+                cursor = cursors.next(APP_LIST_METHOD, page.next_cursor)?;
+                if cursor.is_none() || result.len() == apps.len() {
+                    return Ok(result);
+                }
+            }
+        })
+        .await
+        .map_err(|error| {
+            read_codex_failure_words(&error).map_or_else(
+                || "Couldn't check this account's apps.".to_owned(),
+                sidekicks_contracts::wire::text::FreeFormText::into_string,
+            )
+        })
+}
+
+/// Reads only the selected plugin's apps, taking one account service at a time.
+pub(super) async fn list(
+    driver: &CodexDriver,
+    apps: Vec<App>,
+    accounts: Vec<RegisteredAccount>,
+    force: bool,
+) -> Result<PluginAppListResponse, DriverError> {
+    let mut rows = apps
+        .iter()
+        .map(|app| {
+            Ok(PluginApp {
+                app_id: token(&app.id)?,
+                name: NonEmptyText::new(app.name.clone())
+                    .ok_or_else(|| plugin_failure("Codex returned an app with no name."))?,
+                accounts: Vec::new(),
+            })
+        })
+        .collect::<Result<Vec<_>, DriverError>>()?;
+    if rows.is_empty() {
+        return Ok(PluginAppListResponse { apps: rows });
+    }
+    let plan_words = DESCRIPTOR.plan_words();
+    for account in accounts {
+        let name = account_label(
+            &account.to_provider_account().label_fields(),
+            DESCRIPTOR.name,
+            &plan_words,
+        )
+        .and_then(NonEmptyText::new)
+        .unwrap_or_else(|| {
+            NonEmptyText::new(DESCRIPTOR.name.to_owned()).expect("a provider name is nonempty")
+        });
+        let linked_apps = connections(driver, &account, force, &apps).await;
+        for (app, row) in apps.iter().zip(&mut rows) {
+            let entry = linked_apps
+                .as_ref()
+                .ok()
+                .and_then(|entries| entries.iter().find(|entry| entry.id == app.id));
+            let linked = entry.is_some_and(|entry| entry.is_accessible);
+            let connect_url = if linked || linked_apps.is_err() {
+                None
+            } else {
+                entry
+                    .and_then(|entry| entry.install_url.as_deref())
+                    .and_then(HttpsAddress::new)
+                    .or_else(|| app.install_url.as_deref().and_then(HttpsAddress::new))
+            };
+            let unavailable =
+                if linked || connect_url.is_some() {
+                    None
+                } else {
+                    NonEmptyText::new(
+                        linked_apps.as_ref().err().cloned().unwrap_or_else(|| {
+                            "Codex didn't provide a connection link.".to_owned()
+                        }),
+                    )
+                };
+            row.accounts.push(PluginAppAccountLink {
+                provider_account_id: account.account_id.clone(),
+                name: name.clone(),
+                linked,
+                connect_url,
+                unavailable,
+            });
+        }
+    }
+    Ok(PluginAppListResponse { apps: rows })
+}

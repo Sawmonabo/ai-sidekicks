@@ -1,0 +1,110 @@
+import { useEffect, useLayoutEffect, useMemo, useRef } from "react";
+import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
+import { decodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
+import { TRANSCRIPT_READ_LIMIT_MAX } from "@ai-sidekicks/contracts/transcript/limits";
+import { isRepairEdge } from "#renderer/store/reads/triggers.js";
+import {
+  payloadOf,
+  type ProjectedSessionEvent,
+} from "#renderer/store/session/entities/vocabulary.js";
+import { HeldValueKey } from "#renderer/store/session/held-values.js";
+import { CLOSED_WINDOW_EDGE, type SessionStoreState } from "#renderer/store/session/state.js";
+import { SessionStore } from "#renderer/store/session/store.js";
+import type { ChildRunDisclosure, ChildRunExpansion } from "../child-run-expansion.js";
+
+// A new run keeps its child's queue, unresolved presses and draft, separate from the lead.
+const CHILD_STORES = new HeldValueKey<Map<string, SessionStore>>();
+
+/** One page of the child's record and the stream since it was read, even off the lead's tail. */
+export function useChildTranscript(
+  parent: SessionStore,
+  child: ChildRunLink,
+  disclosure: ChildRunDisclosure,
+  page: ChildRunExpansion,
+): SessionStore {
+  const { childHandle, childRunId } = child;
+  const agentId = child.kind === "run" ? child.agentId : undefined;
+  const { readPage } = disclosure;
+  const store = useMemo(() => {
+    const stores = parent.heldValues.valueOf(CHILD_STORES, () => new Map<string, SessionStore>());
+    let held = stores.get(childHandle);
+    if (held === undefined) {
+      held = new SessionStore({ sessionId: parent.sessionId });
+      stores.set(childHandle, held);
+    }
+    return held;
+  }, [parent, childHandle]);
+
+  // Rejoin even when the lead was reading earlier pages while this child was out of view.
+  const opened = useRef<string | undefined>(undefined);
+  useEffect(() => {
+    const rejoining = opened.current !== childRunId;
+    opened.current = childRunId;
+    const current = parent.snapshot();
+    const gap =
+      page.joinedThrough !== undefined &&
+      (current.transcriptTail.following !== "live" ||
+        (current.transcript[0]?.sequence ?? current.cursor) >
+          decodeEventCursor(page.joinedThrough) + 1 ||
+        current.releasedStretches.length > 0);
+    if (
+      page.status === "summarized" ||
+      (rejoining && gap && page.status === "expanded" && !page.hasUnreadEntries)
+    ) {
+      readPage(childRunId, page.afterCursor);
+    }
+  }, [page, parent, readPage, childRunId]);
+
+  useLayoutEffect(() => {
+    const belongs = (event: ProjectedSessionEvent): boolean =>
+      event.runStamp?.runId === childRunId ||
+      payloadOf(event, "agent.run.queued")?.parentRunId === childRunId ||
+      (agentId !== undefined &&
+        event.kind === "session.notice.posted" &&
+        event.payload?.["kind"] === "settingsIgnored" &&
+        event.payload["agentId"] === agentId);
+    const readThrough =
+      page.joinedThrough === undefined ? -1 : decodeEventCursor(page.joinedThrough);
+    let events = page.entries;
+    // The stream can overtake a page reply, even when a detached lead kept none of its rows.
+    const append = (arrivals: readonly ProjectedSessionEvent[]): boolean => {
+      if (page.hasUnreadEntries) return false;
+      const through = Math.max(readThrough, events.at(-1)?.sequence ?? -1);
+      const newer = arrivals.filter((event) => event.sequence > through && belongs(event));
+      if (newer.length === 0) return false;
+      events = [...events, ...newer].slice(-TRANSCRIPT_READ_LIMIT_MAX);
+      return true;
+    };
+    append(store.snapshot().transcript);
+    const update = (state: SessionStoreState, arrivals: readonly ProjectedSessionEvent[]): void => {
+      if (state.shape === undefined) return;
+      const changed = append(arrivals);
+      if (!store.snapshot().initialized) {
+        store.initialize({
+          shape: state.shape,
+          entities: [],
+          transcript: events,
+          standingEvents: state.standingEvents,
+          streamAfterCursor: state.streamAfterCursor,
+          ...(events.length === 0 ? {} : { cursor: events.at(-1)!.sequence }),
+        });
+      } else if (changed || arrivals === state.transcript) {
+        store.replaceWithLogEndPage("end", { events, runs: [], edge: CLOSED_WINDOW_EDGE });
+      }
+    };
+    const current = parent.snapshot();
+    update(current, current.transcript);
+    update(current, current.lastAdmittedEvents);
+    return parent.readable.subscribe((state, previous) => {
+      if (isRepairEdge(previous.degradedCause, state.degradedCause)) {
+        readPage(childRunId, page.afterCursor);
+      }
+      if (!previous.initialized && state.initialized) {
+        update(state, state.transcript);
+      } else if (state.lastAdmittedEvents !== previous.lastAdmittedEvents) {
+        update(state, state.lastAdmittedEvents);
+      }
+    });
+  }, [parent, store, childRunId, agentId, page, readPage]);
+  return store;
+}

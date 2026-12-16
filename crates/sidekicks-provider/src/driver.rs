@@ -19,11 +19,13 @@ use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountId, ProviderAuthMode,
 };
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::provider::settings::ProviderPlanWord;
 use sidekicks_contracts::run::children::ChildStoppedState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::voice::VoiceKind;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::UniqueList;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
 use sidekicks_ipc::caller_process::provider_services::ProviderServiceProcesses;
 use sidekicks_ipc::domain_error::DomainError;
@@ -56,12 +58,14 @@ use crate::runtime_binding::writer::RuntimeBindingWriter;
 use crate::spawn_environment::ReservedEnvironmentNames;
 use crate::tool_server_name::McpServerNameRule;
 
+pub mod agent_run;
 pub mod agent_tools;
 pub mod attachments;
 pub mod binding_switch;
 pub mod callback_tool;
 pub mod capabilities;
 pub mod child_records;
+pub mod command_sandbox;
 pub mod context_window;
 pub mod contract;
 pub mod daemon_stop;
@@ -71,9 +75,12 @@ pub mod diagnostics;
 pub mod error_causes;
 pub mod hook_pauses;
 pub mod idle_sleep;
+pub mod import;
 pub mod install_table;
 pub mod mcp_server;
 pub mod message_handing;
+pub mod native_helpers;
+pub mod plugin;
 pub mod ports;
 pub mod prior_usage;
 pub mod question_answers;
@@ -87,6 +94,8 @@ pub mod schema;
 pub mod session_control;
 pub mod session_inspector;
 pub mod session_messages;
+pub mod session_pack;
+pub mod skill;
 #[cfg(any(test, feature = "test-support"))]
 pub mod stand_in_providers;
 pub mod streamed_text;
@@ -176,6 +185,18 @@ pub struct ProviderDescriptor {
     pub takes_session_tool_servers: bool,
     /// The most characters it takes in a skill's name, where it sets a limit of its own.
     pub skill_name_max_length: Option<u64>,
+    /// The prefix before a skill's name in a prompt.
+    pub skill_call_sigil: &'static str,
+    /// Before an agent's pack identifier in a message, empty when the provider takes its name.
+    pub agent_call_prefix: &'static str,
+    /// Relative folders containing saved agents, in the home and in each project.
+    pub agent_roots: &'static [&'static str],
+    /// The file extension of saved provider agents, without the dot.
+    pub agent_file_extension: &'static str,
+    /// Where the provider discovers skills and how it reads them, if it loads folders.
+    pub skill_files: Option<skill::ProviderSkillFiles>,
+    /// Shared tool words handled by another tool when a skill crosses providers.
+    pub tool_stand_ins: &'static [(&'static str, &'static str)],
     /// Every form the provider writes a name of each kind in when it writes text; a kind with no
     /// form is one it never writes.
     pub written_name_forms: &'static [written_name::WrittenNameForm],
@@ -404,6 +425,8 @@ pub struct SessionSpawnContext {
     /// The session's own `Auto memory` switch: `None` where the person never set it, so the
     /// provider's own settings decide.
     pub auto_memory: Option<bool>,
+    /// The language selected for dictation and the provider's replies on this launch.
+    pub dictation_language: Option<String>,
 }
 
 /// The folders of an account's home, which the app manages for every account, each absolute: the
@@ -425,6 +448,16 @@ pub trait SessionSpawnContextResolver: Send + Sync {
         &self,
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn Error + Send + Sync>>>;
+
+    /// An agent's spawn context in the workflow's own folder, also when the session has none.
+    /// Fails if the session, project settings or account cannot be read.
+    fn resolve_agent_spawn_context(
+        &self,
+        session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+        working_folder: PathBuf,
+        git_common_folder: Option<PathBuf>,
     ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn Error + Send + Sync>>>;
 
     /// The folder `session_id`'s runs work in, absolute: its prepared root, else the folder its
@@ -554,6 +587,17 @@ pub fn descriptor_in(
 }
 
 impl ProviderDescriptor {
+    /// Plan names for settings and account labels, in the order the provider declared them.
+    pub fn plan_words(&self) -> Vec<ProviderPlanWord> {
+        self.plan_words
+            .iter()
+            .map(|&(plan, word)| ProviderPlanWord {
+                plan: FreeFormText::new(plan.to_owned()).expect("a declared plan id fits"),
+                word: FreeFormText::new(word.to_owned()).expect("a declared plan name fits"),
+            })
+            .collect()
+    }
+
     /// The word a person types to run the provider, its command's first name; the table's build
     /// check holds that every provider has one.
     pub fn command_word(&self) -> &'static str {

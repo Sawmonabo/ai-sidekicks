@@ -1,0 +1,62 @@
+// One runtime holds the network proxy for commands with the same policy. The daemon spawns
+// each returned argv itself so it records, accounts for, and can stop the entire group.
+import { chmodSync } from "node:fs";
+import process from "node:process";
+import { createInterface } from "node:readline";
+
+import { SandboxManager } from "@anthropic-ai/sandbox-runtime";
+
+// A broker starts with a fresh account environment. Pass the step's private variables and
+// input over its pipe, keeping credentials out of the broker's --env command line.
+const brokerCommand = [
+  "const {argv, environment, input} = await Bun.stdin.json();",
+  "const child = Bun.spawn(argv, {",
+  "env: {...environment, ...process.env},",
+  'stdin: input === null ? "ignore" : Buffer.from(input, "base64"),',
+  'stdout: "inherit", stderr: "inherit",',
+  "});",
+  "process.exitCode = await child.exited;",
+].join("\n");
+
+let initialized = false;
+
+async function wrap({ allowedDomains, workingFolder, temporaryFolder, command, broker, filter }) {
+  process.env.CLAUDE_CODE_TMPDIR = temporaryFolder;
+  const filesystem = {
+    denyRead: [],
+    allowWrite: [workingFolder, temporaryFolder],
+    denyWrite: ["/tmp/claude", "/private/tmp/claude", "~/.npm/_logs", "~/.claude/debug"],
+  };
+  if (!initialized) {
+    if (filter) {
+      chmodSync(filter, 0o700);
+    }
+    await SandboxManager.initialize({
+      network: { allowedDomains, deniedDomains: [] },
+      filesystem: broker ? filesystem : { ...filesystem, allowWrite: [] },
+      windows: broker ? { srtWin: { path: broker } } : undefined,
+    });
+    initialized = true;
+  }
+  const { argv } = await SandboxManager.wrapWithSandboxArgv(
+    broker ? brokerCommand : command,
+    broker ? { exe: process.execPath, args: ["--no-env-file", "--no-install", "-e"] } : undefined,
+    broker ? undefined : { filesystem },
+    undefined,
+    workingFolder,
+  );
+  return argv;
+}
+
+try {
+  for await (const line of createInterface({ input: process.stdin })) {
+    try {
+      const argv = await wrap(JSON.parse(line));
+      process.stdout.write(JSON.stringify({ argv }) + "\n");
+    } catch (error) {
+      process.stdout.write(JSON.stringify({ error: String(error) }) + "\n");
+    }
+  }
+} finally {
+  await SandboxManager.reset();
+}

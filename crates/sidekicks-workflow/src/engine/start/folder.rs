@@ -16,10 +16,6 @@ use super::{CheckedStart, WorkflowRunStartError, WorkflowRunStarter};
 
 /// The folder a run works in: the session's, or its own, which the start made and removes when it
 /// ends without a run.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 pub(super) enum RunFolder {
     Session(PathBuf),
     Own(PathBuf),
@@ -28,10 +24,6 @@ pub(super) enum RunFolder {
 /// What a start prepared once its checks passed: the run's id, its start, its folder and, for a
 /// project session's run, its binding in that session's workspace, or for a named project's run,
 /// in its own.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 pub(super) struct PreparedStart {
     /// The run.
     pub(super) workflow_run_id: WorkflowRunId,
@@ -44,10 +36,6 @@ pub(super) struct PreparedStart {
 }
 
 impl RunFolder {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     pub(super) fn path(&self) -> &Path {
         match self {
             Self::Session(path) | Self::Own(path) => path,
@@ -59,10 +47,6 @@ impl WorkflowRunStarter {
     // Takes the run's start, binds a project session's run to that session's workspace and a named
     // project's run in a workspace of its own, whose root the run works in, and makes the run's
     // own folder where neither binds and the session has none.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     pub(super) async fn prepare(
         &self,
         session_id: SessionId,
@@ -115,10 +99,6 @@ impl WorkflowRunStarter {
 // there yet, so a removal never takes a folder another start made. A run's delete removes the
 // workflow's runs folder once it empties, so a parent gone between the two steps is made again;
 // that single retry is the bound, and a parent gone a second time fails the start.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the engine's run start handlers")
-)]
 async fn make_own_folder(folder: &Path) -> io::Result<()> {
     let parent = folder
         .parent()

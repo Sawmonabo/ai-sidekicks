@@ -52,6 +52,7 @@ use sidekicks_provider::driver::ports::RequestHeldListener;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::{ProviderAccountReader, ProviderDescriptorLookup};
 use sidekicks_queue::provider_session::ProviderSessions;
+use sidekicks_queue::provider_session::account_starts::SessionAccountStarts;
 use sidekicks_recovery::account_homes::LeftoverMintedHomes;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
 use sidekicks_session::usage_record::UsageRecord;
@@ -128,6 +129,8 @@ pub(crate) struct ProviderAccountPlaneStart<'start> {
 
 /// The account plane, built before the socket serves.
 pub(crate) struct ProviderAccountPlane {
+    /// Holds a configured account through a launch or a hook.
+    pub(crate) starts: Arc<dyn SessionAccountStarts>,
     /// The accounts reader, which the drivers' port takes.
     pub(crate) reader: Arc<dyn ProviderAccountReader>,
     /// The account registry, which the drivers' account legs take through their port.
@@ -322,17 +325,19 @@ pub(crate) async fn build_provider_account_plane(
         observer: Arc::clone(&observer),
     }));
     // Each session's start waits on the switch's hold, and a failed resume asks its follow again.
+    let starts: Arc<dyn SessionAccountStarts> = Arc::new(SwitchAccountStarts::new(
+        &account_switch,
+        machine_device_id.clone(),
+    ));
     provider_sessions
-        .register_account_starts(Arc::new(SwitchAccountStarts::new(
-            &account_switch,
-            machine_device_id.clone(),
-        )))
+        .register_account_starts(Arc::clone(&starts))
         .expect("the provider sessions take their account switch here alone");
     let account_move_record = Arc::new(SessionAccountMoveRecord::new(
         &account_switch,
         machine_device_id.clone(),
     ));
     ProviderAccountPlane {
+        starts,
         methods: ProviderAccountMethodSources {
             accounts: Arc::clone(&registry),
             providers,

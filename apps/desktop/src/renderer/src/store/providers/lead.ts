@@ -25,14 +25,12 @@ export function readLeadControls(input: LeadReading): LeadControlsReading {
           modelId: model.id,
           largerWindow: model.largerWindow,
         });
-  const section = sections.find((candidate) => candidate.provider === provider);
   return {
     catalog,
     resolved,
     model,
     speedLevels,
     sectionOf: (name) => providerSectionOf(sections, name),
-    boundPercent: resolved?.boundPercent ?? section?.autoCompactPercent?.value,
     failure:
       failedRead(listing, "Couldn't load models") ??
       failedRead(settings, "Couldn't load model settings"),
@@ -65,7 +63,6 @@ interface LeadControlsReading {
   readonly sectionOf: (provider: ProviderId) => ProviderSection;
   readonly model: ProviderModel | undefined;
   readonly speedLevels: readonly string[] | undefined;
-  readonly boundPercent: number | undefined;
   readonly failure: InlineRefusalProps | undefined;
   readonly retryCatalog: (() => void) | undefined;
 }

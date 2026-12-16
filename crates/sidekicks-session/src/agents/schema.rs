@@ -50,6 +50,10 @@ CREATE TABLE agents (
   output_speed                TEXT,  -- the output speed picked; NULL for the provider's default
   larger_window               INTEGER, -- the larger window in tokens; NULL for the model's default
   resolved_configuration      TEXT,  -- the saved definition as resolved at birth, in JSON
+  instructions                TEXT AS (json_extract(resolved_configuration, '$.instructions')),
+  tool_allowlist              TEXT AS (json_extract(resolved_configuration, '$.toolAllowlist')),
+  resolved_from_definition_id TEXT AS
+                              (json_extract(resolved_configuration, '$.resolvedFromDefinitionId')),
   ancestry                    TEXT NOT NULL DEFAULT '[]',  -- the chain from lead to parent
   -- NULL, or the JSON of the switch accepted and not applied, with its device and its interrupt's
   -- dispatch.

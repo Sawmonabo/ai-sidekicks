@@ -15,13 +15,14 @@ use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandEntry, ProviderCommandListResponse,
 };
 use sidekicks_contracts::session::controls::methods::{
-    SessionAddressedRequest, SessionCodeReviewStart, SessionCodeReviewStartRequest,
+    SessionAddressedRequest, SessionAutoCompactUpdate, SessionAutoCompactUpdateRequest,
+    SessionCodeReviewStart, SessionCodeReviewStartRequest, SessionCommandAnswer,
     SessionContextCompact, SessionContextCompactRequest, SessionModeUpdate,
     SessionModeUpdateRequest, SessionModeUpdateResponse, SessionPermissionLevelUpdate,
     SessionPermissionLevelUpdateRequest, SessionPermissionLevelUpdateResponse,
-    SessionProviderCommandList, SessionProviderCommandSubscribe, SessionServerPrompt,
-    SessionSideQuestionAsk, SessionSideQuestionAskRequest, SessionSideQuestionAskResponse,
-    SideQuestionId,
+    SessionProviderCommandAnswer, SessionProviderCommandList, SessionProviderCommandRequest,
+    SessionProviderCommandSubscribe, SessionServerPrompt, SessionSideQuestionAsk,
+    SessionSideQuestionAskRequest, SessionSideQuestionAskResponse, SideQuestionId,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -34,14 +35,18 @@ use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::session_control::{
-    AskSideQuestionParams, SideQuestionPurpose, SubscribeProviderCommandsParams,
+    AnswerSessionCommandParams, AskSideQuestionParams, SideQuestionPurpose,
+    SubscribeProviderCommandsParams,
 };
 use sidekicks_queue::provider_session::ProviderSessions;
+use sidekicks_queue::provider_session::errors::ProviderSessionError;
 use sidekicks_queue::provider_session::resume::StoredResume;
 use sidekicks_queue::service::RunQueue;
 use sidekicks_session::driver_resolution::read_session_driver;
+use sidekicks_session::readings::context::ContextReadings;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
 
+use crate::daemon::machine_settings::file::MachineSettingsFile;
 use crate::ipc::handlers::driver::{DriverMethodReadError, DriverMethodSources};
 
 /// What the session controls read and act through.
@@ -58,12 +63,14 @@ pub(crate) struct SessionControlMethods {
     pub(crate) binding_cursors: Arc<RunBindingCursors>,
 }
 
-/// Registers the six session controls over `methods`, each refusing by the codes its method lists,
+/// Registers the session controls over `methods`, each refusing by the codes its method lists,
 /// a refused move keeping nothing and a refused follow leaving nothing open. Fails the start when
 /// one is already registered.
 pub(crate) fn register_session_controls(
     registry: &mut MethodRegistryBuilder,
     methods: SessionControlMethods,
+    readings: Arc<ContextReadings>,
+    file: Arc<MachineSettingsFile>,
 ) -> Result<(), RegistrationError> {
     let methods = Arc::new(methods);
     let leveling = Arc::clone(&methods);
@@ -105,6 +112,27 @@ pub(crate) fn register_session_controls(
             async move { ask_side_question(&methods, request).await }.boxed()
         },
     )?;
+    let changing = Arc::clone(&methods);
+    registry.register::<SessionAutoCompactUpdate, _>(
+        move |request: SessionAutoCompactUpdateRequest, _context: HandlerContext| {
+            let methods = Arc::clone(&changing);
+            let file = Arc::clone(&file);
+            let readings = Arc::clone(&readings);
+            async move {
+                let (provider, _) = methods.sources.resolve_driver(request.session_id).await?;
+                let settings = file.read().await?.settings;
+                let default = settings
+                    .provider_knobs
+                    .knobs_of(&provider)
+                    .auto_compact_percent;
+                methods
+                    .provider_sessions
+                    .change_auto_compact(request, default, &readings)
+                    .await
+            }
+            .boxed()
+        },
+    )?;
     let compacting = Arc::clone(&methods);
     registry.register::<SessionContextCompact, _>(
         move |request: SessionContextCompactRequest, _context: HandlerContext| {
@@ -117,6 +145,33 @@ pub(crate) fn register_session_controls(
         move |request: SessionCodeReviewStartRequest, _context: HandlerContext| {
             let methods = Arc::clone(&reviewing);
             async move { Ok(methods.run_queue.queue_review(request).await?) }.boxed()
+        },
+    )?;
+    let answering = Arc::clone(&methods);
+    registry.register::<SessionProviderCommandAnswer, _>(
+        move |request: SessionProviderCommandRequest, _context: HandlerContext| {
+            let methods = Arc::clone(&answering);
+            async move {
+                let session_id = request.session_id;
+                if let Err(error) = methods
+                    .provider_sessions
+                    .resume_after_restart(session_id)
+                    .await
+                {
+                    if let ProviderSessionError::NoConversation { .. } = error {
+                        return Ok(SessionCommandAnswer::NotAnswered {});
+                    }
+                    return Err(error.into());
+                }
+                let (_, driver) = methods.sources.resolve_driver(session_id).await?;
+                Ok(driver
+                    .answer_session_command(AnswerSessionCommandParams {
+                        session_id,
+                        text: request.text.into_string(),
+                    })
+                    .await?)
+            }
+            .boxed()
         },
     )?;
     registry.register_subscription::<SessionProviderCommandSubscribe, _>(
@@ -229,8 +284,12 @@ fn session_command_list(
                     description,
                     server,
                     title,
+                    call_form,
+                    arguments,
                     ..
                 } => server_prompts.push(SessionServerPrompt {
+                    call_form,
+                    arguments,
                     server_name: server,
                     name: name.into(),
                     title,

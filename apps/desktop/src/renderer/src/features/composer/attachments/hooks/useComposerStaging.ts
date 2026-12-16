@@ -7,7 +7,6 @@ import { useCallback, useSyncExternalStore } from "react";
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
-import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { FilePathRef } from "#shared/preload-api.js";
@@ -70,13 +69,8 @@ export function useComposerStaging(
     if (staging === undefined) {
       return;
     }
-    void bridge.native.showOpenDialog({ purpose: "attachFiles" }).then(
-      (picked) => {
-        staging.stage(picked.refs);
-      },
-      (rejection: unknown) => {
-        staging.refusePick(coerceToRefusal(rejection, STAGING_ORIGIN, FILES_NOT_PICKED));
-      },
+    staging.choose(
+      async () => (await bridge.native.showOpenDialog({ purpose: "attachFiles" })).refs,
     );
   }, [bridge, staging]);
   return staging === undefined ? undefined : { staging, snapshot, isDraggingFiles, pickFiles };
@@ -97,12 +91,6 @@ export function stagingCallsOver(bridge: PlatformBridge, sessionId: SessionId): 
       await callDaemon(bridge, "session.attachment.remove", { sessionId, artifactId }),
   };
 }
-
-/** Names the composer's staging in a refusal. */
-const STAGING_ORIGIN = "composer-staging";
-
-/** The code for a file picker that could not open or answer. */
-const FILES_NOT_PICKED = "files-not-picked";
 
 /** Main's token for one offered file: a dropped file's own, or a pasted picture written out. */
 async function tokenFor(

@@ -10,7 +10,6 @@ import type { ProjectId } from "../project.js";
 import type { SessionId } from "../session/id.js";
 import type { RunningHolder, WorktreeId } from "../worktree/lifecycle.js";
 import type {
-  CapturesHeld,
   RepoMountHealth,
   RepoMountId,
   RepoMountState,
@@ -353,10 +352,6 @@ export interface RepoMountReadResponse {
    */
   health: RepoMountHealth;
   /**
-   * Its moved repository's captures, present while they cannot be carried to its new folder.
-   */
-  capturesHeld?: CapturesHeld;
-  /**
    * When it was attached.
    */
   attachedAt: WireInstant;
@@ -440,9 +435,8 @@ export interface RepoMountAlreadyAttachedDetails {
   conflictingProjectId: ProjectId | null;
 }
 /**
- * `repoMount.move`: a lost mount and the folder picked for it, which takes the mount's place where
- * it holds the same repository. The path comes as `repoMount.attach` takes it, with its WSL 2
- * distribution where the path alone does not say which one holds it.
+ * `repoMount.move` takes a lost mount and the folder picked for it, in the same form as
+ * `repoMount.attach`. When the mount recorded a first commit, the folder must hold it.
  */
 export interface RepoMountMoveRequest {
   /**
@@ -480,8 +474,8 @@ export interface RepoMountReattachRefusedDetails {
   reason: RepoMountReattachRefusedReason;
 }
 /**
- * The details of a `repoMount.reattachConflict` refusal: the run live in the project and its
- * session.
+ * The details of a `repoMount.reattachConflict` refusal, naming the project's newest live
+ * run and its session.
  */
 export interface RepoMountReattachConflictDetails {
   /**

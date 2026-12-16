@@ -112,9 +112,9 @@ export interface SessionCostReceiptVoiceRow {
    */
   seconds: number;
   /**
-   * What the calls cost.
+   * The priced calls' value, or null when none has a published duration rate.
    */
-  usdMicros: UsdMicros;
+  usdMicros: UsdMicros | null;
 }
 /**
  * One provider the session spent on: a row per account it spent on, its voice row where the

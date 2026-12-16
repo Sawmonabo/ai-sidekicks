@@ -51,7 +51,7 @@ async fn the_session_is_held_until_its_kept_turns_are_ended() {
     let interrupt = next_interrupt(&mut scripted.script, KEPT_TURN).await;
     // The stand-in outlives the test otherwise, so it ends before any assertion can fail.
     own.kill().expect("the stand-in is ended");
-    let mut resume_claim = pin!(driver.slots.claim_establishing(session_id));
+    let mut resume_claim = pin!(driver.sessions.slots.claim_establishing(session_id));
     assert!(
         futures::poll!(resume_claim.as_mut()).is_pending(),
         "the resume waits while the kept turn is ended"

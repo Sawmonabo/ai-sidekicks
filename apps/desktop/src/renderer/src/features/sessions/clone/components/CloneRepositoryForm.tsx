@@ -6,9 +6,7 @@ import { useCloneRepository, type CloneRepositoryOptions } from "../hooks/useClo
 import "./CloneRepositoryForm.css";
 
 /** Confirming a clone trusts the new folder. The chooser changes its parent for this clone only. */
-export function CloneRepositoryForm(
-  props: CloneRepositoryOptions & { readonly onCancel: () => void },
-): React.JSX.Element {
+export function CloneRepositoryForm(props: CloneRepositoryOptions): React.JSX.Element {
   const clone = useCloneRepository(props);
   const warningId = useId();
   const field = useRef<HTMLInputElement>(null);
@@ -27,7 +25,7 @@ export function CloneRepositoryForm(
         if (event.key === "Escape") {
           event.preventDefault();
           event.stopPropagation();
-          props.onCancel();
+          clone.cancel();
         }
       }}
     >
@@ -40,7 +38,7 @@ export function CloneRepositoryForm(
           autoComplete="off"
           className="meridian-form__input meridian-form__input--wire"
           value={clone.url}
-          disabled={clone.isBusy}
+          readOnly={clone.isBusy}
           onChange={(event) => {
             clone.changeUrl(event.target.value);
           }}
@@ -71,14 +69,15 @@ export function CloneRepositoryForm(
         />
       )}
       <div className="meridian-clone-form__actions">
-        <button type="button" className="meridian-clickable-word" onClick={props.onCancel}>
+        <button type="button" className="meridian-clickable-word" onClick={clone.cancel}>
           Cancel
         </button>
         <button
           type="submit"
           aria-describedby={warningId}
           className="meridian-action-button meridian-action-button--regular meridian-action-button--raised"
-          disabled={clone.isBusy || clone.url.length === 0 || clone.destination === undefined}
+          disabled={clone.url.length === 0}
+          aria-disabled={clone.isBusy || clone.url.length === 0}
         >
           Clone
         </button>

@@ -140,7 +140,10 @@ async fn a_write_reaches_the_executor_only_after_its_copy_and_a_read_waits_behin
     .await;
 
     assert_executor_quiet(&mut held.fake).await;
-    assert_eq!(*lock(&held.checkpoint.kept), [canonical.clone()]);
+    assert_eq!(
+        lock(&held.checkpoint.kept).as_slice(),
+        std::slice::from_ref(&canonical)
+    );
     held.checkpoint.gate.add_permits(1);
     assert_eq!(
         next_forwarded(&mut held.fake).await["method"],

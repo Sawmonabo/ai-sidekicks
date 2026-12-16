@@ -27,7 +27,7 @@ CREATE TABLE agent_definitions (
   accent_hue             TEXT  -- NULL = no chosen hue; one step of the twelve-step hue wheel by its token name
                          CHECK(accent_hue IS NULL OR accent_hue IN ('hue00', 'hue01', 'hue02', 'hue03', 'hue04', 'hue05', 'hue06', 'hue07', 'hue08', 'hue09', 'hue10', 'hue11')),
   origin                 TEXT NOT NULL DEFAULT 'ours'  -- which place the definition's file lives in
-                         CHECK(origin IN ('ours', 'claude', 'codex', 'plugin')),
+                         CHECK(length(origin) > 0),
   plugin_name            TEXT NOT NULL DEFAULT '',  -- the installing plugin's name on a plugin's agent; '' on every other origin
   scope                  TEXT NOT NULL DEFAULT 'global'  -- global, or one project's own
                          CHECK(scope IN ('global', 'project')),
@@ -35,6 +35,7 @@ CREATE TABLE agent_definitions (
   source_path            TEXT NOT NULL,  -- the file the definition lives in; on an orphaned row, the last path the file was known at
   orphaned               INTEGER NOT NULL DEFAULT 0  -- 1 while the file is renamed or deleted outside the app
                          CHECK(orphaned IN (0, 1)),
+  load_errors            TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(load_errors) AND json_type(load_errors) = 'array'),
   hooks                  TEXT   -- JSON in the form an agent file's `hooks` key holds; NULL = none
                          CHECK(hooks IS NULL OR (json_valid(hooks) AND json_type(hooks) = 'object')),
   memory_scope           TEXT  -- where the agent's own memory lives; NULL = none
@@ -61,5 +62,5 @@ CREATE TABLE agent_definitions (
 -- Unique within one origin (and plugin) and one scope (and project) over the stored fold, so the
 -- guarantee is the full-Unicode one and a provider's own `reviewer` sits beside ours.
 CREATE UNIQUE INDEX idx_agent_definitions_name_folded
-  ON agent_definitions(origin, plugin_name, scope, scope_ref, name_folded);
+  ON agent_definitions(origin, plugin_name, scope, scope_ref, name_folded) WHERE orphaned = 0 AND load_errors = '[]';
 ";

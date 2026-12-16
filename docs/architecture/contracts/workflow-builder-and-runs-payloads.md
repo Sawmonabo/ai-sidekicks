@@ -113,9 +113,8 @@ interface WorkflowRunListRequest {
 }
 // One row of the runs table, in the order the row reads it. A row carries no version: the pinned version
 // is read in the header of the run's own page. Only a waiting run names the kind of wait, so a wait on a
-// person and a wait on a spent provider account read apart. Only an account wait carries `resumeAt`,
-// and only where the wait armed one: the instant it will resume itself. Where none is armed, no instant
-// is invented.
+// person, a spent provider account and a timer read apart. A timer always carries `resumeAt`.
+// An account wait carries it when the provider gives the reset time and the run can wait that long.
 type WorkflowRunSummary = {
   workflowRunId: WorkflowRunId;
   // The session the run lives in: the chat that started it, or the one session the workflow owns for a
@@ -142,7 +141,8 @@ type WorkflowRunSummary = {
   summary?: string; // the run's own summary line, which a `Write a summary` step writes; absent until one does
 } & (
   | { status: "waiting"; waitCause: "account"; resumeAt?: string }
-  | { status: "waiting"; waitCause: Exclude<WorkflowWaitCause, "account"> }
+  | { status: "waiting"; waitCause: "timer"; resumeAt: string }
+  | { status: "waiting"; waitCause: Exclude<WorkflowWaitCause, "account" | "timer"> }
   | { status: Exclude<WorkflowRunStatus, "waiting"> }
 );
 interface WorkflowRunListResponse {
@@ -388,12 +388,8 @@ type WorkflowParamSpec =
       fields: WorkflowParamSpec[];
       multiple?: boolean;
     };
-// The SERIALIZED form of one kind. The catalog's two computed members do not cross a wire: a kind whose
-// output set derives from its params, and a kind's one-line summary of a configured node, are both
-// functions of the params, and a function cannot be sent. `outputsDeriveFromParams` states that the set is
-// computed so a reader knows the declared list is the base case rather than the whole truth, and the
-// summary is composed by the client that holds the catalog's own code. An agent authoring a document
-// reads everything below and needs neither.
+// The catalog lists the initial ports. Where a side derives from parameters, the shared graph
+// code computes its handles for each node from the configured input count or rule count.
 interface WorkflowNodeKindSpec {
   kind: WorkflowNodeKindId;
   version: number;
@@ -404,6 +400,7 @@ interface WorkflowNodeKindSpec {
   aliases?: string[]; // palette search only
   inputs: WorkflowHandleSpec<"inputs">[];
   outputs: WorkflowHandleSpec<"outputs">[];
+  inputsDeriveFromParams: boolean;
   outputsDeriveFromParams: boolean;
   params: WorkflowParamSpec[];
   // True where the kind runs once per item rather than once over all of them.
@@ -489,7 +486,7 @@ interface WorkflowBackgroundBrowserUpdateResponse {
 // run of the workflow uses for its command steps, read when a run starts. A new workflow is
 // prefilled with the provider whose account is marked Default, and is blank where none is; a pick
 // can be changed but not cleared. The pick sits outside the hashed body, so a change mints no
-// version.
+// version. A choice without an installed driver is refused with `provider.notFound`.
 interface WorkflowProviderUpdateRequest {
   definitionId: WorkflowDefinitionId;
   provider: ProviderId;
@@ -666,7 +663,7 @@ interface WorkflowHumanFormReadResponse {
 interface WorkflowRunAttentionListResponse {
   // Every account line first, then the run lines; no account line follows a run line.
   entries: WorkflowRunAttentionEntry[];
-  // How many run lines there are: the queue Next waiting walks. An account wait is never in it.
+  // Next waiting walks only the runs that need an answer.
   waitingOnPersonCount: number;
 }
 type WorkflowRunAttentionEntry =
@@ -674,7 +671,7 @@ type WorkflowRunAttentionEntry =
       kind: "run";
       workflowRunId: WorkflowRunId;
       workflowName: string;
-      waitCause: Exclude<WorkflowWaitCause, "account">;
+      waitCause: Exclude<WorkflowWaitCause, "account" | "timer">;
       waitingStepName: string; // the step that waits, which the entry names
       waitingSince: string;
     }
@@ -761,13 +758,25 @@ interface WorkflowSecretDeleteRequest {
   secretId: WorkflowSecretId;
 }
 
+// WorkflowKeptValueList — workflow.keptValue.list. The inspector shows each value beside the run
+// that kept it. Both methods use the workflow id alone.
+interface WorkflowKeptValueRequest {
+  definitionId: WorkflowDefinitionId;
+}
+interface WorkflowKeptValue {
+  name: string;
+  value: unknown;
+  keptByRunId: WorkflowRunId;
+  keptAt: WireInstant;
+}
+interface WorkflowKeptValueListResponse {
+  values: WorkflowKeptValue[];
+}
+
 // WorkflowKeptValueClear — workflow.keptValue.clear. Clears the values `Keep for later runs` kept
 // for one workflow. Kept values belong to the workflow, not to a version: saving, restoring or
 // duplicating a version leaves them, a duplicate starts with none, and deleting the workflow
 // deletes them.
-interface WorkflowKeptValueClearRequest {
-  definitionId: WorkflowDefinitionId;
-}
 interface WorkflowKeptValueClearResponse {
   definitionId: WorkflowDefinitionId;
   clearedCount: number;

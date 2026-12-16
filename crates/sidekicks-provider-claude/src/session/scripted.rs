@@ -153,10 +153,15 @@ pub(crate) fn scripted_posture() -> ExecutionPosture {
 /// The shared services [`test_driver_services`] gives, with Claude Code's own reserved names and
 /// background work in place of the stand-in providers'. Called on a tokio runtime.
 pub(crate) fn claude_test_driver_services() -> DriverServices {
+    let services = test_driver_services();
+    sidekicks_provider::driver::test_registry::register_test_pack(
+        &services.ports.session_packs,
+        sidekicks_provider::driver::session_pack::SkillPack::default(),
+    );
     DriverServices {
         reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(&[&DESCRIPTOR])),
         background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
-        ..test_driver_services()
+        ..services
     }
 }
 
@@ -168,6 +173,10 @@ pub(crate) fn scripted_live_session(
     let execution_posture = scripted_posture();
     let choices = unreadable_claude_command_choices("unread");
     LiveClaudeSession {
+        interrupt_hooks: crate::hooks::interrupt::ClaudeInterruptHooks::new(Arc::new(
+            sidekicks_std::port_registration::PortRegistration::new("agent hooks"),
+        )),
+        titles: tokio::sync::Mutex::default(),
         session_id,
         agent_id: new_agent_id(),
         provider_session_id: SCRIPTED_PROVIDER_SESSION_ID.to_owned(),
@@ -177,6 +186,9 @@ pub(crate) fn scripted_live_session(
             output_schema_digest: None,
         },
         spawn_bound_legs: ClaudeSpawnBoundLegs {
+            skill_pack: Arc::default(),
+            agent: None,
+            agent_settings: None,
             session_id,
             model: "opus".to_owned(),
             effort: None,
@@ -198,6 +210,7 @@ pub(crate) fn scripted_live_session(
             advisor: ClaudeSessionAdvisor::Unpicked,
             output_style: None,
             auto_memory: None,
+            language: None,
             command_channel: None,
             can_ask_for_credentials: true,
             continues_interrupted_turn: false,
@@ -206,7 +219,10 @@ pub(crate) fn scripted_live_session(
         initialize: ClaudeInitializeDeclaration::default(),
         command_choices: async move { choices }.boxed().shared(),
         account: ClaudeProcessAccount::new(Some(test_provider_account_id())),
+        is_new_conversation: true,
+        compaction_changes: tokio::sync::Mutex::new(()),
         settings: Mutex::new(ClaudeLiveSettings {
+            compaction: crate::compaction::bound::ClaudeCompaction::default(),
             execution_posture: Some(execution_posture),
             session_mode: SessionMode::Build,
             advisor: ClaudeSessionAdvisor::Unpicked,
@@ -431,6 +447,9 @@ impl ScriptedSession {
         self.start.routes.bind_child_run(
             run_id,
             ClaudeChildRunRoute {
+                role: None,
+                turn_cap: None,
+                turn_number: None,
                 session_id: self.session_id,
                 agent_id: SubagentId::new(agent_id.to_owned()).expect("a test helper id is an id"),
                 parent_run_id,

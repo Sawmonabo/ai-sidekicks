@@ -7,6 +7,7 @@ use std::borrow::Cow;
 
 use rusqlite::Connection;
 use rusqlite::types::Value as SqlValue;
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -72,18 +73,18 @@ macro_rules! reached_checkpoint_ids {
 // at the same instant, then in the order written. Each arm reads its table on its checkpoint index.
 const UNCOVERED_WORK_SQL: &str = concat!(
     "SELECT work.window_id, work.command, work.tool_call_id, work.run_id, work.turn_number,
-       work.cause, work.failed_step, work.at
+       work.cause, work.failed_step, work.at, work.left_in
   FROM session_checkpoints AS checkpoints
   JOIN (SELECT checkpoint_id, window_id, command, tool_call_id, NULL AS run_id,
                NULL AS turn_number, NULL AS cause, NULL AS failed_step, started_at AS at,
-               rowid AS written
+               rowid AS written, NULL AS left_in
           FROM checkpoint_commands
          WHERE covered = 0 AND checkpoint_id IN ",
     reached_checkpoint_ids!(),
     "
         UNION ALL
         SELECT checkpoint_id, NULL, NULL, NULL, run_id, turn_number, cause, failed_step,
-               ended_at, rowid
+               ended_at, rowid, left_in
           FROM checkpoint_uncaptured_turns
          WHERE checkpoint_id IN ",
     reached_checkpoint_ids!(),
@@ -117,7 +118,7 @@ pub struct UncoveredCommand {
     pub started_at: WireInstant,
 }
 
-/// A turn end whose checkout no capture took.
+/// A turn end whose capture is unavailable to this undo.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UncapturedTurnEnd {
     /// The run whose turn ended.
@@ -128,6 +129,8 @@ pub struct UncapturedTurnEnd {
     pub cause: UncapturedTurnCause,
     /// The capture step that failed, exactly on a failed step.
     pub failed_step: Option<CaptureStep>,
+    /// The project root where a move left the capture.
+    pub left_in: Option<FilesystemPath>,
 }
 
 /// The row of `run_id`'s turn `turn_number`, ended at `ended_at` at `end_sequence` in its session's
@@ -166,7 +169,7 @@ pub fn insert_uncaptured_turn_statement(
             UncapturedTurnCause::ServiceStopped
             | UncapturedTurnCause::CheckoutUnread
             | UncapturedTurnCause::CaptureUnchecked => None,
-            UncapturedTurnCause::StepFailed => Some(1),
+            UncapturedTurnCause::StepFailed | UncapturedTurnCause::LeftBehind => Some(1),
         },
     }
 }
@@ -230,6 +233,7 @@ pub fn uncovered_work(
                     turn_number: safe_int_column(row, 4)?,
                     cause: text_column(row, 5, closed_word)?,
                     failed_step: optional_text_column(row, 6, closed_word)?,
+                    left_in: optional_text_column(row, 8, FilesystemPath::new)?,
                 }),
             })
         })?

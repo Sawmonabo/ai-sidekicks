@@ -16,6 +16,18 @@ use crate::daemon::process::shell_table::ShellTableStartError;
 /// Why the method tables' services could not be built.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MethodInputsError {
+    /// The last voice selection could not be settled.
+    #[error("the previous voice session could not be ended")]
+    Voice(#[source] sidekicks_ipc::registry::HandlerError),
+    /// The skill registry could not open its records or recover an interrupted save.
+    #[error("the skill library could not open")]
+    Skills(#[source] sidekicks_ipc::registry::HandlerError),
+    /// The saved agents' file or database records could not be read.
+    #[error("the saved agents could not be read")]
+    Definitions(#[source] sidekicks_ipc::registry::HandlerError),
+    /// The workflow engine could not start or register its wait handlers.
+    #[error("the workflow engine could not start")]
+    WorkflowEngine(#[source] sidekicks_workflow::engine::ports::PortError),
     /// A driver port was registered already.
     #[error(transparent)]
     PortRegistration(#[from] PortRegistrationError),

@@ -30,7 +30,7 @@ export interface CompactionInput {
   readonly bridge: PlatformBridge;
   readonly sessionId: SessionId;
   /** Where the line learns that the compaction it asked for has started. */
-  readonly sessionContext: FollowedSessionContext;
+  readonly sessionContext?: FollowedSessionContext;
 }
 
 /**
@@ -70,13 +70,16 @@ export async function compactFromLine(
     return { status: "send-as-typed" };
   }
   // Begun before the call, so a reading that turns on while the call travels is heard.
-  const startWait = input.sessionContext.waitForCompactionStart();
+  const startWait = input.sessionContext?.waitForCompactionStart();
   const answer = compactSession(input.bridge, input.sessionId);
-  const first = await Promise.race([
-    answer,
-    startWait.started.then((): CompactionStarted => COMPACTION_STARTED),
-  ]);
-  startWait.stop();
+  const first =
+    startWait === undefined
+      ? await answer
+      : await Promise.race([
+          answer,
+          startWait.started.then((): CompactionStarted => COMPACTION_STARTED),
+        ]);
+  startWait?.stop();
   if (first.kind === "started") {
     return { status: "applied", lateRefusal: answer.then(lineRefusalFor) };
   }

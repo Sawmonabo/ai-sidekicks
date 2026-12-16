@@ -38,7 +38,6 @@ const REVIEW_WIDTH_RULE: PaneWidthRule = {
 export const PANE_WIDTH_RULE_BY_KIND: Readonly<Record<BlockPaneKind, PaneWidthRule>> = {
   inspector: { widthRem: INSPECTOR_WIDTH_REM, floorRem: INSPECTOR_WIDTH_REM, isResizable: false },
   diff: REVIEW_WIDTH_RULE,
-  "workflow-builder": REVIEW_WIDTH_RULE,
   browser: {
     widthRem: PREVIEW_PANE_WIDTH_REM,
     floorRem: CONVERSATION_FLOOR_REM,
@@ -64,7 +63,6 @@ export function paneWindowWidthsPx(
   return {
     inspector: widthOf("inspector"),
     diff: widthOf("diff"),
-    "workflow-builder": widthOf("workflow-builder"),
     browser: widthOf("browser"),
     terminal: widthOf("terminal"),
     agents: widthOf("agents"),

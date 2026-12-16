@@ -8,6 +8,7 @@ import type { SourcePosition } from "../event/envelope.js";
 import type { InterruptReason } from "../orchestration.js";
 import type { ExecutionPosture } from "../provider/driver/capabilities.js";
 import type { RecoveryCondition } from "../provider/driver/recovery.js";
+import type { ProviderUsageLimitSignal } from "../provider/driver/usage-limit.js";
 import type { ProviderId } from "../provider/id.js";
 import type { SessionId } from "../session/id.js";
 import type { DeviceId } from "../trust-statement.js";
@@ -353,6 +354,10 @@ export interface AgentRunInterruptedPayload {
    * Present only on a terminal the daemon itself closed, which is never a crash.
    */
   intendedClose?: true;
+  /**
+   * The provider limit a workflow run waits on before it takes its turn again.
+   */
+  usageLimit?: ProviderUsageLimitSignal;
   /**
    * Why the daemon itself interrupted the run.
    */

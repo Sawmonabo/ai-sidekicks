@@ -5,6 +5,7 @@
 // and replaced rows stay in the feed. A snapshot read that fails is retried by itself on the
 // retry waits before the feed says its retries are spent.
 
+import type { ChildHandle } from "@ai-sidekicks/contracts/agent/tree";
 import type {
   AgentQueueItemCreateRequest,
   AgentQueueItemCreateResponse,
@@ -22,9 +23,8 @@ import { ReadScope } from "#renderer/lib/reads/scope.js";
 import { RefreshScheduler, type RefreshReason } from "#renderer/lib/reads/refresh/scheduler.js";
 import { ReadRetries, type RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import { keepStandingRefusal } from "#renderer/lib/reads/refresh/standing-refusal.js";
-import { PendingItemCalls, type QueueItemCall } from "./pending-calls.js";
 import { QueueOrder } from "./order.js";
-import { drawsWaitingRow, waitingRowWordsOf } from "./item-words.js";
+import { drawsWaitingRow, queueMessageExtras, waitingRowWordsOf } from "./item-words.js";
 import { type Clock } from "#renderer/lib/clock.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
@@ -63,10 +63,12 @@ export type QueueReorderCall = (request: AgentQueueItemReorderRequest) => Promis
 
 /** The calls one queue reading makes. */
 export interface QueueCalls {
+  /** Absent on the lead. A helper has its own queue under the same session id. */
+  readonly childHandle?: ChildHandle;
   readonly list: QueueListCall;
   readonly tail: QueueTailCall;
   /** Cancels one waiting item before it is admitted. */
-  readonly cancel: QueueItemCall;
+  readonly cancel: (queueItemId: string) => Promise<void>;
   readonly retry: QueueRetryCall;
   readonly reorder: QueueReorderCall;
 }
@@ -83,12 +85,12 @@ export interface QueueFeed extends WireReadState {
   readonly readRetryStanding: RetryStanding | undefined;
   /** In queue order: each row's `position`, lowest first. */
   readonly items: readonly QueueItemSummary[];
-  /** Items whose cancel is in flight, so the control disables rather than re-fires. */
-  readonly pendingCancelIds: ReadonlySet<string>;
-  /** Cancels one waiting item; a second ask while one is in flight does nothing. */
-  readonly cancelItem: (queueItemId: string) => Promise<void>;
-  /** Items whose retry is in flight. */
-  readonly pendingRetryIds: ReadonlySet<string>;
+  /** The item is busy from the first press until the action and any draft save finish. */
+  readonly pendingItemIds: ReadonlySet<string>;
+  /** Run a composer action only if no other action on this item has started. */
+  readonly actOnItem: (queueItemId: string, action: () => Promise<void>) => Promise<void>;
+  /** Only the winning cancel can put the canceled message back in the draft. */
+  readonly cancelItem: (queueItemId: string, onCanceled?: () => Promise<void>) => Promise<void>;
   /** Sends one not-delivered item again; a second ask while one is in flight does nothing. */
   readonly retryItem: (queueItemId: string) => Promise<void>;
   /**
@@ -120,8 +122,7 @@ export class SessionQueueReading implements ReadTriggerTarget {
   readonly #refresh: RefreshScheduler;
   /** The snapshot read's own timed retries after it fails. */
   readonly #snapshotRetries: ReadRetries;
-  readonly #cancels: PendingItemCalls;
-  readonly #retries: PendingItemCalls;
+  #pendingItemIds: ReadonlySet<string> = new Set();
   readonly #order = new QueueOrder();
   /** The line every snapshot read is on: a newer one supersedes the one it replaced. */
   readonly #readLine = new ReadScope();
@@ -158,15 +159,37 @@ export class SessionQueueReading implements ReadTriggerTarget {
     });
   };
 
+  // Views can share a row. Check here before the first await, even before a disabled button
+  // reaches the other view. A refusal releases the item without touching the draft.
+  readonly #actOnItem: QueueFeed["actOnItem"] = async (queueItemId, action) => {
+    if (this.#pendingItemIds.has(queueItemId)) {
+      return;
+    }
+    this.#pendingItemIds = new Set(this.#pendingItemIds).add(queueItemId);
+    this.#publish();
+    try {
+      await action();
+    } finally {
+      const remaining = new Set(this.#pendingItemIds);
+      remaining.delete(queueItemId);
+      this.#pendingItemIds = remaining;
+      this.#publish();
+    }
+  };
+
+  readonly #cancelItem: QueueFeed["cancelItem"] = (queueItemId, onCanceled) =>
+    this.#actOnItem(queueItemId, async () => {
+      await this.#calls.cancel(queueItemId);
+      await onCanceled?.();
+    });
+
+  readonly #retryItem: QueueFeed["retryItem"] = (queueItemId) =>
+    this.#actOnItem(queueItemId, () => this.#retry(queueItemId));
+
   public constructor(clock: Clock, sessionId: string, calls: QueueCalls, onIdle: () => void) {
     this.#sessionId = sessionId;
     this.#calls = calls;
     this.#onIdle = onIdle;
-    const publish = (): void => {
-      this.#publish();
-    };
-    this.#cancels = new PendingItemCalls(calls.cancel, publish);
-    this.#retries = new PendingItemCalls((queueItemId) => this.#retry(queueItemId), publish);
     this.#refresh = new RefreshScheduler({
       clock,
       perform: (reasons) => this.#readSnapshot(reasons),
@@ -237,6 +260,7 @@ export class SessionQueueReading implements ReadTriggerTarget {
       return;
     }
     const round = this.#readLine.openRound();
+    const before = this.#order.beforeSnapshot();
     let items: readonly QueueItemSummary[];
     try {
       items = await this.#calls.list(this.#sessionId);
@@ -262,7 +286,7 @@ export class SessionQueueReading implements ReadTriggerTarget {
     // A superseded round and an abandoned line each install nothing.
     round.settle(() => {
       this.#snapshotRetries.noteRead();
-      this.#order.replaceWithSnapshot(items);
+      this.#order.replaceWithSnapshot(items, before);
       this.#items = this.#order.items();
       this.#phase = "read";
       this.#readRefusal = undefined;
@@ -282,21 +306,19 @@ export class SessionQueueReading implements ReadTriggerTarget {
       sessionId: heldIdAsWireId(this.#sessionId),
       clientIdempotencyKey: item.id,
       content: waitingRowWordsOf(item),
+      ...(item.kind === "message" ? queueMessageExtras(item) : {}),
       replacesQueueItemId: item.id,
     };
     const queued = await this.#calls.retry(request);
     this.#retriedItemFrom = new Map([...this.#retriedItemFrom, [queued.queueItemId, item.id]]);
-    this.#publish();
   }
 
   #composeFeed(): QueueFeed {
-    const cancels = this.#cancels.state;
-    const retries = this.#retries.state;
     return {
-      pendingCancelIds: cancels.pendingIds,
-      cancelItem: cancels.ask,
-      pendingRetryIds: retries.pendingIds,
-      retryItem: retries.ask,
+      pendingItemIds: this.#pendingItemIds,
+      actOnItem: this.#actOnItem,
+      cancelItem: this.#cancelItem,
+      retryItem: this.#retryItem,
       retriedItemFrom: this.#retriedItemFrom,
       reorderItems: this.#reorderItems,
       readAgain: this.#readAgain,

@@ -1,3 +1,4 @@
+import { useBindComposerControls } from "#renderer/hooks/useComposerControls.js";
 import { Popover } from "@base-ui/react/popover";
 import { useState } from "react";
 
@@ -70,6 +71,26 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
       },
     );
   };
+  useBindComposerControls({
+    mcp: {
+      empty: "No tool servers",
+      press: (argument) => {
+        if (argument !== "") return false;
+        setIsOpen(true);
+        return true;
+      },
+      choices: () =>
+        frame?.kind === "listed"
+          ? frame.servers.flatMap((server) =>
+              [true, false].map((enabled) => ({
+                name: (enabled ? "on " : "off ") + server.serverName,
+                aliases: [(enabled ? "enable " : "disable ") + server.serverName],
+                choose: () => setEnabled(server.serverName, enabled),
+              })),
+            )
+          : [],
+    },
+  });
   const row = (server: SessionMcpServer, isWorking: boolean): React.JSX.Element => (
     <li
       key={server.serverName}

@@ -9,8 +9,8 @@ use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
-use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
 use sidekicks_provider::driver::session_control::{
     RequestedEffort, SessionToolServer, SubagentPolicy,
@@ -30,10 +30,14 @@ pub(crate) struct ClaudeSpawnRequest {
     pub(crate) execution_posture: Option<ExecutionPosture>,
     /// The callback tools the session offers.
     pub(crate) callback_tools: Option<Vec<SessionCallbackTool>>,
+    /// The agents this process can call on another provider.
+    pub(crate) agent_pack: Vec<sidekicks_provider::driver::native_helpers::PackAgent>,
+    /// Saved configuration for the agent leading this process.
+    pub(crate) agent_settings: Option<sidekicks_provider::driver::agent_run::AgentSettings>,
     /// The helpers' policy.
     pub(crate) subagent_policy: Option<SubagentPolicy>,
     /// The person's compaction bound for Claude Code; `None` leaves Claude Code's own point.
-    pub(crate) auto_compact_percent: Option<CompactPercent>,
+    pub(crate) auto_compact_percent: Option<CompactionSetting>,
     /// The tool servers the session reaches.
     pub(crate) tool_servers: Option<Vec<SessionToolServer>>,
     /// The output schema a run's answer fills.

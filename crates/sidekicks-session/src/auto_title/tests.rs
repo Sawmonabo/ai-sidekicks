@@ -11,11 +11,13 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, UserMessageSentPayload};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionRenameRequest;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::DriverServices;
 use sidekicks_provider::driver::contract::{MockProviderDriver, ProviderDriver};
+use sidekicks_provider::driver::ports::SessionTitleListener;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_registration};
 use sidekicks_provider::driver::test_registry::bind_run_to_first_provider;
@@ -78,7 +80,7 @@ async fn auto_title_writes_the_first_words_after_an_empty_pass_and_never_over_a_
             .returning(|_| async { Ok(None) }.boxed());
         driver
             .expect_tell_session_name()
-            .returning(|_, _| async { Ok(()) }.boxed());
+            .returning(|_, _, _| async { Ok(()) }.boxed());
         Arc::new(driver)
     }
     let harness = harness(build).await;
@@ -155,7 +157,7 @@ async fn auto_title_names_a_session_whose_lead_completion_landed_during_another_
             .returning(|_| async { Ok(Some("Fix the login bug".to_owned())) }.boxed());
         driver
             .expect_tell_session_name()
-            .returning(|_, _| async { Ok(()) }.boxed());
+            .returning(|_, _, _| async { Ok(()) }.boxed());
         Arc::new(driver)
     }
     let harness = harness(build).await;
@@ -184,9 +186,36 @@ async fn auto_title_names_a_session_whose_lead_completion_landed_during_another_
     .await
     .expect("the pass and its rerun end");
 
+    let changes = &harness.auto_title.changes;
+    for (title, is_replayed) in [
+        ("A host echo", true),
+        ("Terminal", false),
+        ("Terminal", false),
+    ] {
+        changes
+            .session_title_changed(session_id, title.to_owned(), is_replayed)
+            .await
+            .expect("provider name recorded");
+    }
+    changes
+        .rename(SessionRenameRequest {
+            session_id,
+            name: Some(FreeFormText::new("Mine".to_owned()).expect("a session name")),
+        })
+        .await
+        .expect("manual rename lands");
+    changes
+        .session_title_changed(session_id, "Later".to_owned(), false)
+        .await
+        .expect("a provider report never supersedes the person's choice");
+    changes.stop().await;
     assert_eq!(
         stored_renames(&harness.database, session_id),
-        [(Value::from("Fix the login bug"), Value::from("auto"))]
+        [
+            (Value::from("Fix the login bug"), Value::from("auto")),
+            (Value::from("Terminal"), Value::from("provider")),
+            (Value::from("Mine"), Value::from("user"))
+        ]
     );
     assert!(
         harness.auto_title.register_pass(session_id).is_some(),

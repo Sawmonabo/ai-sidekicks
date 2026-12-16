@@ -241,6 +241,16 @@ impl CallbackToolHost {
         }
     }
 
+    /// Shares the daemon's executors and approval checks with a separate conversation. A new
+    /// registry here keeps either conversation's installation and rollback local to its process.
+    pub(crate) fn for_agent(&self) -> Self {
+        Self::new(
+            Arc::clone(&self.executor),
+            Arc::clone(&self.activity_sink),
+            self.approval_seam.clone(),
+        )
+    }
+
     /// Answers a call whose arguments the `sidekicks` route's received check refused, as `failed`
     /// with `fault`, recording the refusal and the activity like any other.
     pub async fn refuse_invalid_arguments(
@@ -529,6 +539,10 @@ impl CallbackToolHost {
         if let CallbackToolResult::Completed { session_links, .. } = &result {
             record.disposition = CallbackToolActivityDisposition::Completed;
             record.session_links.clone_from(session_links);
+        } else if matches!(result, CallbackToolResult::Denied { .. }) {
+            // A workflow tool's named policy is checked after it resolves its exact target.
+            record.disposition = CallbackToolActivityDisposition::DeniedByPolicy;
+            record.approval_basis = Some(CallbackToolApprovalBasis::Policy);
         }
         self.record_activity(provider, &record).await;
         result

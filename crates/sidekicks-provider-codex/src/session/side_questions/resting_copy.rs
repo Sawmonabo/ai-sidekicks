@@ -17,8 +17,9 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::{mpsc, oneshot};
 
 use super::{
-    CodexCopyStops, CodexSideQuestion, CodexSideQuestionAnswer, CodexSideQuestions, deliver_answer,
-    is_project_untrusted_for, request_copy_fork, start_turn,
+    CodexCopyStops, CodexSideQuestion, CodexSideQuestionAnswer, CodexSideQuestions,
+    confirm_codex_hook_rows, copy_message_hook, deliver_answer, is_project_untrusted_for,
+    request_copy_fork, start_turn,
 };
 use crate::app_server_protocol::THREAD_FORK_METHOD;
 use crate::exec_relay::session_environments::{
@@ -43,6 +44,10 @@ use crate::transport::connection::CodexAppServerConnection;
 /// notifications arrive, its conversation, the model it runs, the tier its fork declared and the
 /// session's copy environment its turn names, retired once the copy is dropped.
 pub(crate) struct CodexRestingCopy {
+    /// The service routing this copy's hook calls until its detached connection goes.
+    service: Arc<CodexService>,
+    /// The source project's plugin exclusions, re-read at the copy's actual turn.
+    pub(crate) skill_pack: Arc<sidekicks_provider::driver::session_pack::SkillPack>,
     /// The connection of its own the copy runs on.
     pub(crate) connection: CodexAppServerConnection,
     /// Where that connection's notifications arrive.
@@ -57,6 +62,12 @@ pub(crate) struct CodexRestingCopy {
     pub(crate) working_directory: PathBuf,
     /// The session's copy environment the copy's turn names.
     pub(crate) environment: HeldSessionEnvironment,
+}
+
+impl Drop for CodexRestingCopy {
+    fn drop(&mut self) {
+        self.service.release_thread(&self.thread_id);
+    }
 }
 
 impl CodexSideQuestions {
@@ -131,6 +142,7 @@ impl CodexSideQuestions {
                 &copy.thread_id,
                 &copy.environment.environment_id,
                 &copy.working_directory,
+                &copy.skill_pack,
                 &params.question,
             );
             tokio::pin!(start);
@@ -189,8 +201,10 @@ pub(crate) async fn fork_resting_copy(
     let connection = service.open_detached_connection(events).await?;
     let claim = service.begin_thread_claim();
     // An error from here drops the connection, which ends the copy.
+    let hook = copy_message_hook(&service)?;
     let reply = request_copy_fork(
         &connection,
+        hook.as_ref(),
         &settings,
         &resume.resume_handle,
         is_project_untrusted,
@@ -198,6 +212,9 @@ pub(crate) async fn fork_resting_copy(
     .await?;
     let thread_id = read_thread(&reply, THREAD_FORK_METHOD)?.id;
     claim.mark_own(thread_id.clone());
+    if let Some(hook) = hook {
+        confirm_codex_hook_rows(&connection, &thread_id, &[hook]).await?;
+    }
     let read_only_profile =
         compose_codex_profile_name(PermissionLevel::Readonly, &settings.profile_folders);
     assert_active_permission_profile(&reply, &read_only_profile, THREAD_FORK_METHOD)?;
@@ -211,12 +228,16 @@ pub(crate) async fn fork_resting_copy(
         },
     )
     .await?;
+    // Frames stay on the detached connection. The hook command still needs its owner.
+    service.register_side_question_thread(thread_id.clone(), resume.session_id);
     Ok((
-        service,
+        Arc::clone(&service),
         CodexRestingCopy {
+            service,
             connection,
             frames,
             thread_id,
+            skill_pack: settings.skill_pack,
             model: settings.model,
             declared_tier,
             working_directory: settings.working_directory,

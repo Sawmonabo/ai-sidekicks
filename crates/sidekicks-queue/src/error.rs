@@ -11,6 +11,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_session::agent_tree::controls::ChildRunControlError;
 use sidekicks_session::driver_resolution::LiveRunDriverError;
 use sidekicks_session::idle_sleep::IdleSleepError;
 use sidekicks_session::queue_store::summary::QueueItemSummaryReadError;
@@ -72,6 +73,12 @@ pub enum QueueError {
     /// The session's lead could not be read.
     #[error(transparent)]
     Agent(#[from] RunAgentReadError),
+    /// The helper's session or run could not be reached.
+    #[error(transparent)]
+    Child(Box<ChildRunControlError>),
+    /// An independent agent could not start its provider turn.
+    #[error("the sidekick could not start")]
+    AgentStart(#[source] Box<dyn Error + Send + Sync>),
     /// A pending switch could not be read, sent or settled.
     #[error("the agent's provider switch failed")]
     Switch(#[source] Box<dyn Error + Send + Sync>),
@@ -118,6 +125,7 @@ impl From<QueueError> for HandlerError {
     fn from(error: QueueError) -> Self {
         match error {
             QueueError::Refused(refusal) => Self::Refused(refusal),
+            QueueError::Child(error) => (*error).into(),
             QueueError::Driver(driver) => driver_failure_answer(driver),
             QueueError::RunDriver(run_driver) => run_driver.into(),
             QueueError::ProviderSession(provider_session) => provider_session.into(),
@@ -142,6 +150,7 @@ impl From<QueueError> for HandlerError {
             | QueueError::Record(_)
             | QueueError::Engine(_)
             | QueueError::Agent(_)
+            | QueueError::AgentStart(_)
             | QueueError::Switch(_)
             | QueueError::Gate(_)
             | QueueError::DrainEnded

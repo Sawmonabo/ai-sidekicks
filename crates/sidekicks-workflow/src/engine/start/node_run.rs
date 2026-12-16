@@ -31,10 +31,6 @@ use crate::runs::step_payload::{
 
 /// A node run's start: how it ended, and the nodes its run executes and reuses, as the node run's
 /// reply lists them.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the workflow.node.execute handler")
-)]
 pub(crate) struct NodeRunStartOutcome {
     /// How the start ended.
     pub(crate) outcome: WorkflowStartOutcome,
@@ -76,13 +72,9 @@ impl WorkflowRunStarter {
     /// [`WorkflowRunStartError::ReusedOutput`] or [`WorkflowRunStartError::ReusedOutputStore`]
     /// when the plan does not read, a reused payload does not read back, or a reused output of
     /// another session cannot be stored in this run's, with nothing written.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the workflow.node.execute handler")
-    )]
     pub(crate) async fn start_node_run(
         &self,
-        start: WorkflowRunStart,
+        mut start: WorkflowRunStart,
         node_run: WorkflowNodeRun,
     ) -> Result<NodeRunStartOutcome, WorkflowRunStartError> {
         let mut checked = self
@@ -160,12 +152,15 @@ impl WorkflowRunStarter {
             (Some(items), _) => Some(items),
         };
         let executed_node_ids = plan.executed.clone();
-        let reused_node_ids = plan
+        let reused_node_ids: Vec<_> = plan
             .reused
             .iter()
             .chain(&plan.inputs)
             .map(|(node_id, _)| node_id.clone())
             .collect();
+        if let Some(receipt) = &mut start.receipt {
+            receipt.node_plan = Some((executed_node_ids.clone(), reused_node_ids.clone()));
+        }
         let mut replayed = StartedNodeRun::from_plan(&checked.graph, plan, &*self.payloads)
             .await
             .map_err(WorkflowRunStartError::ReusedOutput)?;
@@ -188,10 +183,6 @@ impl StartedNodeRun {
     /// its counts. A step the walk skips on its own is left out, since the walk never readies it to
     /// replay: every step of a node `graph` disables, and a skip that passed no items on. Fails as
     /// [`StepPayloadReadError`] says when an output cannot be read back.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's node run start handler")
-    )]
     pub(crate) async fn from_plan(
         graph: &RunGraph,
         plan: PartialRunPlan,
@@ -231,10 +222,6 @@ impl StartedNodeRun {
     }
 
     /// The earlier steps the walk replays as the run's started event stores them.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the engine's run start handlers")
-    )]
     pub(crate) fn started_reused_steps(&self) -> Vec<WorkflowStartedReusedStep> {
         self.reused
             .iter()
@@ -268,10 +255,6 @@ impl StartedNodeRun {
     /// written, [`WorkflowRunStartError::ReusedOutput`] for an input that does not read back and
     /// [`WorkflowRunStartError::ReusedOutputStore`] for the first copy that cannot be stored, the
     /// reserved copies left for the start's cleanup.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the workflow.node.execute handler")
-    )]
     pub(crate) async fn store_in_session(
         &mut self,
         session_id: SessionId,

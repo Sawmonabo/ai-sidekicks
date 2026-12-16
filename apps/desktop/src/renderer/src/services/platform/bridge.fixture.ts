@@ -93,6 +93,7 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
     daemon: createFixtureDaemon(scenarioEngine),
     native: {
       showOpenDialog: () => refuseAbsentCapability("native.showOpenDialog"),
+      showSaveDialog: () => refuseAbsentCapability("native.showSaveDialog"),
       getDroppedFileRef: () => refuseAbsentCapability("native.getDroppedFileRef"),
       savePastedImage: () => refuseAbsentCapability("native.savePastedImage"),
       openExternal: async () => {

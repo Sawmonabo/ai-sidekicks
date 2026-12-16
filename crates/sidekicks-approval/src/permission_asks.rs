@@ -467,16 +467,13 @@ impl PermissionAsks {
                 self.find_held(run_id, ask_id).is_some()
             })
             .await?;
-        // A workflow wait's card holds no provider ask: the service's answer is all it takes.
-        let Some(run_id) = stored.holder.run_id() else {
-            return Ok(ResolvedCard {
-                response,
-                orphaned: None,
-            });
-        };
         let resolved = ResolvedCard {
             response,
-            orphaned: is_orphaned.then_some((stored.session_id, run_id)),
+            orphaned: stored
+                .holder
+                .run_id()
+                .filter(|_| is_orphaned)
+                .map(|run_id| (stored.session_id, run_id)),
         };
         let Some(ask_id) = stored.ask_id.clone() else {
             // A card's rule is the one its stored answer asked for, recorded once: the answer sent
@@ -487,6 +484,10 @@ impl PermissionAsks {
             }
             return Ok(resolved);
         };
+        let run_id = stored
+            .holder
+            .run_id()
+            .expect("only a provider's run holds a provider ask");
         // An orphaned answer goes only to an ask held under its card since, the call made again,
         // once its call hand is claimed, so a call made again that claims it first is not handed
         // twice.

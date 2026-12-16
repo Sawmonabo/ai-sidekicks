@@ -9,6 +9,7 @@
 import { Popover } from "@base-ui/react/popover";
 import { useState } from "react";
 
+import { useBindComposerControls, useIsCompleting } from "#renderer/hooks/useComposerControls.js";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type {
@@ -74,6 +75,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
   const [isChanging, setChanging] = useState(false);
   const [isMakingNew, setIsMakingNew] = useState(false);
   const [refusal, setRefusal] = useState<Pick<Refusal, "code" | "detail"> | undefined>(undefined);
+  const completing = useIsCompleting("worktree");
   const pendingMove = useSessionStore(props.sessionStore, selectPendingWorkingFolder);
   // The trees are read to name the pending move's folder too, with the popover open or closed.
   const { reading, lastStatus, readAgain } = useWorktreeStatus(
@@ -81,7 +83,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
     props.project,
     props.sessionId,
     clock,
-    { isOpen, openingCount, pendingPath: pendingMove?.path },
+    { isOpen: isOpen || completing, openingCount, pendingPath: pendingMove?.path },
   );
   // A dropped move's tree is named as the strip last read it, else by its folder's own name.
   const [moveRefusal, setMoveRefusal] = useMoveRefusal<MoveRefusal>(
@@ -116,6 +118,49 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
       );
     });
   };
+  useBindComposerControls({
+    worktree: {
+      empty:
+        reading.kind === "loading"
+          ? "Reading worktrees…"
+          : reading.kind === "failed"
+            ? "Couldn’t read worktrees"
+            : "No worktrees",
+      choices: () => {
+        if (reading.kind !== "loaded") return [];
+        const { repoRoot, worktrees } = reading.status;
+        const trees = [
+          { path: repoRoot.path, name: repoRoot.branchName },
+          ...worktrees.map(readWorktreeRow),
+        ];
+        return trees.map((tree) => ({
+          name: tree.name,
+          aliases: [tree.path],
+          description: tree.path,
+          choose: () => moveTo(rowAt(tree.path, reading.status, props.project), tree),
+        }));
+      },
+      press: (argument) => {
+        if (argument === "") {
+          setOpeningCount((count) => count + 1);
+          setIsOpen(true);
+          return true;
+        }
+        if (reading.kind !== "loaded") return false;
+        const tree = reading.status.worktrees.find(({ path }) => {
+          const relative = argument.slice(path.length);
+          return (
+            argument.startsWith(path) &&
+            /^[/\\]/u.test(relative) &&
+            !relative.split(/[/\\]/u).includes("..")
+          );
+        });
+        if (tree === undefined) return false;
+        moveTo({ kind: "worktree", path: tree.path }, readWorktreeRow(tree));
+        return true;
+      },
+    },
+  });
   const busyWords = (sessionId: string | undefined): string => {
     const name = sessionId === undefined ? undefined : props.sessionNameOf(sessionId);
     return `Busy: ${name ?? "A session"} is running in it`;

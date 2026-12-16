@@ -13,7 +13,7 @@ import { RunCallWindows, rowBesideRunWindowEdge, type RunWindowMeasure } from ".
 import { longRunEvents, onlyRunGroupOf } from "./call-window.test-support.js";
 import { type RunGroup } from "./groups.js";
 import { runEntitiesOf } from "#test/helpers/transcript/run-facts.js";
-import { fixtureProviderNameOf } from "../system-messages/provider-names.test-support.js";
+import { fixtureMessageContext } from "../system-messages/kinds.test-support.js";
 
 const SCREEN_HEIGHT_PX = 100;
 
@@ -26,7 +26,7 @@ function measureOf(rowHeightPx: number): RunWindowMeasure {
 function longRun(eventCount: number): RunGroup {
   const events = longRunEvents(eventCount);
   return onlyRunGroupOf(
-    deriveTranscriptWindow(events, runEntitiesOf(events), fixtureProviderNameOf),
+    deriveTranscriptWindow(events, runEntitiesOf(events), fixtureMessageContext),
   );
 }
 
@@ -81,7 +81,7 @@ describe("a long run's window", () => {
     const events = longRunEvents(460);
     const derivation = new TranscriptWindowDerivation();
     const runGroup = onlyRunGroupOf(
-      derivation.derive(events.slice(0, 400), runEntitiesOf(events), fixtureProviderNameOf),
+      derivation.derive(events.slice(0, 400), runEntitiesOf(events), fixtureMessageContext),
     );
     const measure = measureOf(10);
     const windows = new RunCallWindows();
@@ -91,7 +91,7 @@ describe("a long run's window", () => {
 
     windows.openStretch(runGroup, "later", measure);
     const grown = onlyRunGroupOf(
-      derivation.derive(events, runEntitiesOf(events), fixtureProviderNameOf),
+      derivation.derive(events, runEntitiesOf(events), fixtureMessageContext),
     );
     const window = windows.windowOf(grown, measure);
 

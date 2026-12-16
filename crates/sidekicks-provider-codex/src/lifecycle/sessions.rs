@@ -19,6 +19,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
 use sidekicks_provider::driver::prior_usage::read_prior_emitted;
+use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading};
 use sidekicks_provider::driver::run_control::{FindTakenMessagesParams, TakenMessages};
 use sidekicks_provider::driver::session_control::{
     CloseSessionParams, CreateSessionParams, DriverResumeResult, MoveSessionToForkParams,
@@ -37,6 +38,7 @@ use crate::service::home::CodexConversationHome;
 use crate::session::calls::{call_codex_session, wait_for_codex_turns};
 use crate::session::errors::{CodexError, CodexSessionSlotState};
 use crate::session::establishment::continuation::CodexHeldLeadContinue;
+use crate::session::history::record::read_codex_record_after;
 use crate::session::history::{CodexSoughtMessage, CodexTurnListing, find_codex_turn};
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::lifecycle_call::{
@@ -62,7 +64,15 @@ impl CodexDriver {
         &self,
         params: CreateSessionParams,
     ) -> Result<ProviderSessionHandle, DriverError> {
-        let parts = self.parts()?;
+        self.create_conversation(self.parts()?, params).await
+    }
+
+    /// Creates one conversation in its own set of session slots.
+    pub(super) async fn create_conversation(
+        &self,
+        parts: &Arc<CodexDriverParts>,
+        params: CreateSessionParams,
+    ) -> Result<ProviderSessionHandle, DriverError> {
         let session_id = params.session_id;
         parts.slots.check_free(session_id)?;
         let claim = parts.slots.claim_establishing(session_id).await?;
@@ -75,11 +85,11 @@ impl CodexDriver {
             .into());
         }
         let (handle, established) = parts.establishment.create(&params).await?;
-        let opened = Box::pin(
-            parts
-                .establishment
-                .open(established, UsageAxisCounts::default()),
-        )
+        let opened = Box::pin(parts.establishment.open(
+            established,
+            UsageAxisCounts::default(),
+            false,
+        ))
         .await;
         claim.install(opened.record.inbound.clone());
         self.spawn_session_task(parts, opened);
@@ -97,7 +107,15 @@ impl CodexDriver {
         &self,
         params: ResumeSessionParams,
     ) -> Result<DriverResumeResult, DriverError> {
-        let parts = self.parts()?;
+        self.resume_conversation(self.parts()?, params).await
+    }
+
+    /// Resumes the named conversation in the scope that owns its inbound queue and tools.
+    pub(super) async fn resume_conversation(
+        &self,
+        parts: &Arc<CodexDriverParts>,
+        params: ResumeSessionParams,
+    ) -> Result<DriverResumeResult, DriverError> {
         let session_id = params.session_id;
         let claim = parts.slots.claim_establishing(session_id).await?;
         if let Some(inbound) = claim.live() {
@@ -126,7 +144,14 @@ impl CodexDriver {
             .await;
         }
         let answer_steer = established.take_answer_steer();
-        let opened = Box::pin(parts.establishment.open(established, prior_emitted)).await;
+        let compare =
+            matches!(&resumed.result, DriverResumeResult::Resumed { runs, .. } if !runs.is_empty());
+        let opened = Box::pin(
+            parts
+                .establishment
+                .open(*established, prior_emitted, compare),
+        )
+        .await;
         let inbound = opened.record.inbound.clone();
         claim.install(inbound.clone());
         self.spawn_session_task(parts, opened);
@@ -209,7 +234,7 @@ impl CodexDriver {
         &self,
         params: PurgeSessionParams,
     ) -> Result<(), DriverError> {
-        self.views.forget_thread_paths(params.session_id);
+        self.sessions.views.forget_thread_paths(params.session_id);
         purge_codex_conversations(
             &self.registry,
             &self.parts()?.recovery,
@@ -234,10 +259,21 @@ impl CodexDriver {
         let Some(parts) = self.parts.get() else {
             return Ok(());
         };
-        let session_id = params.session_id;
+        self.close_conversation(parts, params.session_id).await;
+        Ok(())
+    }
+
+    /// Retires one inbound queue, its commands, requests, routes and native helpers.
+    pub(super) async fn close_conversation(
+        &self,
+        parts: &Arc<CodexDriverParts>,
+        session_id: SessionId,
+    ) {
         parts.provider_commands.forget_session(session_id);
-        for service in self.registry.services() {
-            service.forget_session_reading(&session_id);
+        if !parts.is_agent {
+            for service in self.registry.services() {
+                service.forget_session_reading(&session_id);
+            }
         }
         parts.hand_off.forget_session(session_id);
         parts.peer_delivery.forget_session(session_id);
@@ -277,18 +313,39 @@ impl CodexDriver {
                     );
                 }
             }
+            if let Ok(hooks) = call_codex_session(&inbound, |reply| {
+                CodexSessionCall::ReadClosingHooks { reply }
+            })
+            .await
+            {
+                futures::future::join_all(
+                    hooks
+                        .into_iter()
+                        .map(|hook| hook.send("SessionEnd", serde_json::json!({"reason":"other"}))),
+                )
+                .await;
+            }
             let_go_codex_session_record(&inbound, CodexRecordExit::SessionClosed).await;
         }
         claim.close();
         drop(claim);
         parts.release.forget_session(&session_id).await;
         parts.adoptions.forget_session(session_id);
-        self.stopped_helpers.forget_session(session_id);
-        self.call_checks.forget_session(session_id);
-        self.forget_relayed_commands(session_id).await;
+        parts.stopped_helpers.forget_session(session_id);
+        parts.call_checks.forget_session(session_id);
+        if !parts.is_agent {
+            self.forget_relayed_commands(session_id).await;
+            if let Err(error) = crate::session::helper_roles::remove_codex_helper_roles(
+                &self.helper_roles_folder,
+                session_id,
+            )
+            .await
+            {
+                tracing::warn!(%error,%session_id,"could not remove private helper files");
+            }
+        }
         // After the record's let-go, so no later showing of it keeps them again.
-        self.views.forget_thread_paths(session_id);
-        Ok(())
+        parts.views.forget_thread_paths(session_id);
     }
 
     /// Shuts the driver down as the daemon stops, every step ended by `deadline` and the first one
@@ -300,7 +357,7 @@ impl CodexDriver {
         self.tasks.close();
         self.exports.stop();
         self.export_tasks.close();
-        self.slots.refuse_establishing();
+        self.sessions.slots.refuse_establishing();
         let mut cut_step = None;
         // Every side question's copy stops first, since its service may outlive the daemon: a live
         // session's copy whose turn started is let go here, a resting session's by its own task,
@@ -324,8 +381,11 @@ impl CodexDriver {
         // Each transition in flight is waited out and each live record let go, so its session's
         // task ends; a record claimed past the deadline is dropped with the driver.
         let records_let_go = async {
-            for session_id in self.slots.held_sessions() {
-                let claim = self.slots.claim_closing(session_id).await;
+            for run_id in self.agents.bound_runs() {
+                self.release_agent_on_stop(run_id).await;
+            }
+            for session_id in self.sessions.slots.held_sessions() {
+                let claim = self.sessions.slots.claim_closing(session_id).await;
                 if let Some(inbound) = claim.live() {
                     let_go_codex_session_record(&inbound, CodexRecordExit::SessionContinues).await;
                     claim.vacate();
@@ -366,9 +426,22 @@ impl CodexDriver {
         let meta: CodexToolCallMeta = serde_json::from_value(Value::Object(call_meta)).ok()?;
         let thread_id = filter_non_empty(meta.thread_id)?;
         let run_id = self
+            .sessions
             .views
             .lead_run_on(session_id, &thread_id)
-            .or_else(|| self.run_routes.helper_run_on(session_id, &thread_id))?;
+            .or_else(|| {
+                self.sessions
+                    .run_routes
+                    .helper_run_on(session_id, &thread_id)
+            })
+            .or_else(|| {
+                self.agents.find_map(|parts| {
+                    parts
+                        .views
+                        .lead_run_on(session_id, &thread_id)
+                        .or_else(|| parts.run_routes.helper_run_on(session_id, &thread_id))
+                })
+            })?;
         Some(AgentToolCaller {
             run_id,
             tool_call_id: filter_non_empty(meta.call_id)
@@ -382,9 +455,8 @@ impl CodexDriver {
     /// `StoppedAfterCrashLoop`; anything else, a closing session included, is `Down`. A read of the
     /// driver's own tables.
     pub(crate) fn session_process_state(&self, session_id: SessionId) -> SessionProcessState {
-        match self.slots.describe_holder(session_id) {
+        match self.sessions.slots.describe_holder(session_id) {
             Some(CodexSessionSlotState::Establishing) => SessionProcessState::Restarting,
-            Some(CodexSessionSlotState::Closing) => SessionProcessState::Down,
             None if self
                 .parts
                 .get()
@@ -392,8 +464,8 @@ impl CodexDriver {
             {
                 SessionProcessState::StoppedAfterCrashLoop
             }
-            None => SessionProcessState::Down,
-            Some(CodexSessionSlotState::Live) => match self.views.service(session_id) {
+            Some(CodexSessionSlotState::Closing) | None => SessionProcessState::Down,
+            Some(CodexSessionSlotState::Live) => match self.sessions.views.service(session_id) {
                 Some(service) if service.is_coming_back() => SessionProcessState::Restarting,
                 Some(service) if service.is_serving() => SessionProcessState::Live,
                 Some(service) if service.is_crash_looped() => {
@@ -413,7 +485,7 @@ impl CodexDriver {
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
     ) -> bool {
-        let service = match self.views.service(session_id) {
+        let service = match self.sessions.views.service(session_id) {
             Some(service) => service,
             None => match self.registry.service_for(&provider_account_id).await {
                 Ok(service) => service,
@@ -421,6 +493,43 @@ impl CodexDriver {
             },
         };
         service.connection().is_err()
+    }
+
+    /// Releases the session's pending notifications after every resumed run has been compared.
+    pub(crate) async fn release_resumed_deliveries(
+        &self,
+        session_id: SessionId,
+        written_item_ids: std::collections::BTreeSet<String>,
+    ) -> Result<(), DriverError> {
+        let inbound = self.sessions.slots.require_live(session_id)?;
+        call_codex_session(&inbound, |reply| CodexSessionCall::ReleaseResumed {
+            written_item_ids,
+            reply,
+        })
+        .await?
+        .map_err(|error| DriverError::Internal(Box::new(error)))
+    }
+
+    /// Compares this run against its own thread on the resumed service.
+    pub(crate) async fn read_record_after(
+        &self,
+        params: ReadRecordParams,
+    ) -> Result<RecordReading, DriverError> {
+        let inbound = self.sessions.slots.require_live(params.session_id)?;
+        let helper = params.subagent_id.as_ref().map(|id| id.as_str().to_owned());
+        let reading = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
+            thread_id: helper.clone(),
+            reply,
+        })
+        .await?;
+        read_codex_record_after(
+            &*reading.connection?,
+            helper.as_deref().unwrap_or(&reading.thread_id),
+            params,
+            &self.shell_lines,
+            &self.line_shells,
+        )
+        .await
     }
 
     /// The messages of a continue Codex holds in the session's conversation. A continue sends its
@@ -434,7 +543,7 @@ impl CodexDriver {
         let Some(first) = params.message_ids.first() else {
             return Ok(TakenMessages { taken: Vec::new() });
         };
-        let inbound = self.slots.require_live(params.session_id)?;
+        let inbound = self.sessions.slots.require_live(params.session_id)?;
         let reading = call_codex_session(&inbound, |reply| CodexSessionCall::ReadSession {
             thread_id: None,
             reply,
@@ -465,14 +574,14 @@ impl CodexDriver {
     // still unanswered then is logged and never sent again; the next start tries again.
     async fn interrupt_joined_turns(&self, deadline: Instant) {
         let mut interrupts = Vec::new();
-        for session_id in self.slots.held_sessions() {
-            let Some(conversation) = self.views.conversation(session_id) else {
+        for session_id in self.sessions.slots.held_sessions() {
+            let Some(conversation) = self.sessions.views.conversation(session_id) else {
                 continue;
             };
             if conversation.service.kind().is_daemons_own() {
                 continue;
             }
-            let turn_ids = self.views.open_turn_ids(session_id);
+            let turn_ids = self.sessions.views.open_turn_ids(session_id);
             if turn_ids.is_empty() {
                 continue;
             }

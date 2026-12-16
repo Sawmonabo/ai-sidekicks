@@ -48,13 +48,10 @@ pub type WorkflowName = BoundedText<1, WORKFLOW_NAME_MAX_LEN>;
 /// A Notify step's notice: one to [`NOTIFY_NOTICE_MAX_LEN`] code points.
 pub type WorkflowNotifyNotice = BoundedText<1, NOTIFY_NOTICE_MAX_LEN>;
 
-/// The Notify step's parameter holding its notice.
-const NOTIFY_NOTICE_PARAM: &str = "notice";
-
 /// The message of the issue a document's read raises at a Notify step's notice that does not read
 /// as a [`WorkflowNotifyNotice`].
 static NOTIFY_NOTICE_MESSAGE: LazyLock<String> = LazyLock::new(|| {
-    format!("a Notify step's notice is text of 1 to {NOTIFY_NOTICE_MAX_LEN} characters")
+    format!("Notify needs a title and up to {NOTIFY_NOTICE_MAX_LEN} characters in total.")
 });
 
 ts_constants! {
@@ -599,9 +596,7 @@ macro_rules! workflow_document {
             pub tags: Option<TagList>,
         }
 
-        /// The members' checks, each Notify step's notice that does not read as a
-        /// [`WorkflowNotifyNotice`] at its `nodes[i].params.notice`, then each repeated node id at
-        /// its `nodes[i].id`, with [`NODE_ID_DUPLICATE_MESSAGE`].
+        /// Checks members, the length of each Notify step's message and repeated node ids.
         impl garde::Validate for $name {
             type Context = ();
 
@@ -616,13 +611,13 @@ macro_rules! workflow_document {
                 let mut nodes_path = || parent().join("nodes");
                 garde::Validate::validate_into(&self.nodes, context, &mut nodes_path, report);
                 for (index, node) in self.nodes.iter().enumerate() {
-                    if !is_notify_notice_readable(node) {
+                    if let Some(param) = invalid_notify_param(node) {
                         report.append(
                             parent()
                                 .join("nodes")
                                 .join(index)
                                 .join("params")
-                                .join(NOTIFY_NOTICE_PARAM),
+                                .join(param),
                             garde::Error::new(NOTIFY_NOTICE_MESSAGE.as_str()),
                         );
                     }
@@ -689,23 +684,34 @@ impl WorkflowDraftDocument {
     }
 }
 
-/// Whether `node`'s notice reads as a [`WorkflowNotifyNotice`], or `node` is no Notify step or has
-/// no notice yet. A node's params are an open record by the ids its kind lists, so the notice is
-/// read through its type here; an expression is held to the bound as written.
-fn is_notify_notice_readable(node: &WorkflowNode) -> bool {
-    if node.kind.0.as_str() != NOTIFY_KIND {
-        return true;
+/// Joins the title and optional body for one banner. Both authored and evaluated text must fit.
+pub fn notify_notice(title: &str, body: &str) -> Option<WorkflowNotifyNotice> {
+    let title = title.trim();
+    if title.is_empty() {
+        return None;
     }
-    node.params
-        .as_map()
-        .get(NOTIFY_NOTICE_PARAM)
-        .is_none_or(|notice| {
-            notice
-                .0
-                .as_str()
-                .and_then(|text| WorkflowNotifyNotice::new(text.to_owned()))
-                .is_some()
-        })
+    let body = body.trim();
+    WorkflowNotifyNotice::new(if body.is_empty() {
+        title.to_owned()
+    } else {
+        format!("{title}\n{body}")
+    })
+}
+
+// A missing title is allowed while editing. The kind's required check runs before execution.
+fn invalid_notify_param(node: &WorkflowNode) -> Option<&'static str> {
+    if node.kind.0.as_str() != NOTIFY_KIND {
+        return None;
+    }
+    let params = node.params.as_map();
+    let title = params.get("title")?.0.as_str().unwrap_or_default();
+    if notify_notice(title, "").is_none() {
+        return Some("title");
+    }
+    let body = params.get("body")?.0.as_str();
+    body.and_then(|body| notify_notice(title, body))
+        .is_none()
+        .then_some("body")
 }
 
 /// The index in `nodes` of each repeat of a node id among the trigger's and the other nodes', in
@@ -799,7 +805,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<WorkflowStickyNote>(),
         Definition::read::<WorkflowLayout>(),
         Definition::read::<WorkflowDocument>(),
-        Definition::read::<WorkflowDraftDocument>(),
+        Definition::read::<WorkflowDraftDocument>().checked(),
         Definition::read::<WorkflowToolBinding>(),
     ],
     constants: TS_CONSTANTS,
@@ -831,7 +837,7 @@ mod tests {
     fn a_notify_notice_past_its_bound_is_refused() {
         let document_with = |length: usize| -> WorkflowDocument {
             let mut notify = node("n", "output.notify");
-            notify["params"] = json!({ "notice": "\u{e9}".repeat(length) });
+            notify["params"] = json!({ "title": "A", "body": "\u{e9}".repeat(length - 2) });
             serde_json::from_value(json!({
                 "schemaVersion": "2",
                 "name": "Deploy",
@@ -851,7 +857,7 @@ mod tests {
         assert_eq!(
             issues,
             vec![(
-                "nodes[1].params.notice".to_owned(),
+                "nodes[1].params.body".to_owned(),
                 NOTIFY_NOTICE_MESSAGE.as_str()
             )]
         );

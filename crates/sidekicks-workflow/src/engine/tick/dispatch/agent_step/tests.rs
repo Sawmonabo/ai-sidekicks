@@ -19,7 +19,7 @@ use super::super::tests::{
 use super::super::{StepDispatch, test_dispatch, test_ready_step, test_run_snapshot};
 use super::WITHDRAWN_RUN_COMPLETED;
 use crate::engine::ports::scripted_agent_runs::ScriptedAgentRunner;
-use crate::engine::ports::{AgentStepOutcome, AgentStepRunner, StepAdmissionOutcome};
+use crate::engine::ports::{AdmissionOutcome, AgentStepOutcome, AgentStepRunner};
 use crate::engine::tick::{StepReport, test_run_scope};
 use crate::kinds::{StepAdmissionNeed, uncoded_step_error};
 use crate::schema::schema_parts;
@@ -54,9 +54,7 @@ async fn a_withdrawn_agent_run_never_settles_completed(
     #[case] is_failed: bool,
 ) {
     let database = TestDatabase::new(schema_parts());
-    let runner = Arc::new(ScriptedAgentRunner::new(Some(
-        StepAdmissionOutcome::Withdrawn,
-    )));
+    let runner = Arc::new(ScriptedAgentRunner::new(Some(AdmissionOutcome::Withdrawn)));
     let (dispatch, mut received) = agent_dispatch(&database, &runner);
     let node = agent_node();
     let scope = Arc::new(test_run_scope(WorkflowRunMode::Manual, vec![node.clone()]));
@@ -91,9 +89,7 @@ async fn a_withdrawn_agent_run_never_settles_completed(
 #[tokio::test]
 async fn an_agent_runs_items_reach_the_tick_masked() {
     let database = TestDatabase::new(schema_parts());
-    let runner = Arc::new(ScriptedAgentRunner::new(Some(
-        StepAdmissionOutcome::Admitted,
-    )));
+    let runner = Arc::new(ScriptedAgentRunner::new(Some(AdmissionOutcome::Admitted)));
     let (dispatch, mut received) = agent_dispatch(&database, &runner);
     let node = agent_node();
     let mut scope = test_run_scope(WorkflowRunMode::Manual, vec![node.clone()]);
@@ -140,7 +136,7 @@ async fn a_canceled_agent_step_stops_its_run_and_settles_once_the_run_has_ended(
     #[case] point: CancelPoint,
 ) {
     let database = TestDatabase::new(schema_parts());
-    let admission = (point != CancelPoint::AtGate).then_some(StepAdmissionOutcome::Admitted);
+    let admission = (point != CancelPoint::AtGate).then_some(AdmissionOutcome::Admitted);
     let runner = Arc::new(ScriptedAgentRunner::new(admission));
     let (dispatch, mut received) = agent_dispatch(&database, &runner);
     let node = agent_node();

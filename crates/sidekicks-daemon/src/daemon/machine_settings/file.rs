@@ -117,7 +117,7 @@ struct DiskReading {
 // What reading the last good copy found.
 enum LastGoodCopy {
     // The copy parsed.
-    Settings(MachineSettings),
+    Settings(Box<MachineSettings>),
     // Missing or broken, so the next write replaces it.
     Unusable,
     // There but unreadable, so it is left as it stands for a later read.
@@ -289,7 +289,7 @@ impl MachineSettingsFile {
         let copy = self.read_last_good_copy().await;
         let should_write_copy = !matches!(copy, LastGoodCopy::Unreadable);
         let (settings, restored_from) = match copy {
-            LastGoodCopy::Settings(settings) => (settings, SettingsFileRepairSource::LastGoodCopy),
+            LastGoodCopy::Settings(settings) => (*settings, SettingsFileRepairSource::LastGoodCopy),
             LastGoodCopy::Unusable | LastGoodCopy::Unreadable => (
                 MachineSettings::default(),
                 SettingsFileRepairSource::Defaults,
@@ -322,7 +322,7 @@ impl MachineSettingsFile {
     async fn read_last_good_copy(&self) -> LastGoodCopy {
         match tokio::fs::read(&self.last_good_copy_path).await {
             Ok(copy_text) => match parse_settings_file(&copy_text) {
-                Ok(settings) => LastGoodCopy::Settings(settings),
+                Ok(settings) => LastGoodCopy::Settings(Box::new(settings)),
                 Err(_) => LastGoodCopy::Unusable,
             },
             Err(error) if error.kind() == io::ErrorKind::NotFound => LastGoodCopy::Unusable,

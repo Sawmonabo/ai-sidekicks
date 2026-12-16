@@ -391,10 +391,10 @@ export class ScrollController {
 
 /**
  * Scrolls `container` along `axis` to `offset` CSS pixels, clamped to its content, for `caller`,
- * and answers what it wrote. A reorder drag's edge scroll calls it: a drag carries the list it
- * moves in near an edge and holds no `ScrollController` for that list.
+ * and answers what it wrote. A drag near a list's edge and a command following its output
+ * have no `ScrollController` for that list.
  */
-export function scrollForReorderDrag(
+export function writeScrollOffset(
   container: Element,
   axis: "horizontal" | "vertical",
   offset: number,

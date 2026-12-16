@@ -15,6 +15,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
 use sidekicks_provider::driver::run_control::{InterruptPendingChoice, SteerRank};
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
+use sidekicks_session::agent_tree::child_queue_agent;
 use sidekicks_session::interventions::interrupt_queue::InterruptChoice;
 use sidekicks_session::queue_store::QueueItemRecord;
 
@@ -33,6 +34,8 @@ pub(super) enum HandRoute {
         /// Kept by a resume whose outcome is unknown: no later continue reads it until that
         /// outcome is settled.
         is_kept: bool,
+        /// The provider confirms a native helper's messages when the hook reads its reply.
+        waits_for_hook: bool,
         /// How the provider the resume went to takes messages.
         handing: MessageHanding,
     },
@@ -182,8 +185,37 @@ impl DeliveryState {
     ) {
         for item in items {
             self.next_hand_number += 1;
+            let item = Borrow::<QueueItemRecord>::borrow(item);
+            // Native helper messages wait in a driver hook. They can be withdrawn until the
+            // callback takes them, and never survive as part of the lead process's next turn.
+            let route = if !item.goes_to_lead()
+                && item
+                    .child_handle
+                    .as_ref()
+                    .is_some_and(|handle| child_queue_agent(handle).is_none())
+            {
+                let handing = match route {
+                    HandRoute::Driver(handing) | HandRoute::Continue { handing, .. } => {
+                        MessageHanding {
+                            can_withdraw: true,
+                            kept_by_process: false,
+                            ..handing
+                        }
+                    }
+                };
+                match route {
+                    HandRoute::Driver(_) => HandRoute::Driver(handing),
+                    HandRoute::Continue { is_kept, .. } => HandRoute::Continue {
+                        is_kept,
+                        handing,
+                        waits_for_hook: true,
+                    },
+                }
+            } else {
+                route
+            };
             self.handed.insert(
-                Borrow::<QueueItemRecord>::borrow(item).id,
+                item.id,
                 HandedMessage {
                     run_id,
                     route,
@@ -245,7 +277,7 @@ impl DeliveryState {
                 };
                 is_free
                     && !self.next_turn_runs.contains_key(&item.id)
-                    && !self.lead_holds.contains_key(&item.session_id)
+                    && (!item.goes_to_lead() || !self.lead_holds.contains_key(&item.session_id))
             })
             .collect()
     }
@@ -348,6 +380,7 @@ pub(super) fn is_kept_by_process(
         | HandRoute::Continue {
             is_kept: true,
             handing,
+            ..
         } => handing,
         HandRoute::Continue { is_kept: false, .. } => return false,
     };

@@ -7,6 +7,7 @@ import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/r
 
 import { parseInstant } from "#renderer/lib/instant.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
+import type { WorkflowVersionsHandoff } from "#renderer/features/workflows/handoffs.js";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
@@ -18,7 +19,8 @@ import { RunStatusChip } from "#renderer/features/workflows/components/RunStatus
 import { useRunTimesNow } from "#renderer/features/workflows/hooks/useRunTimesNow.js";
 import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
 import { runDurationWords } from "../../duration.js";
-import { costWithPayer, type PayerReading } from "../../cost.js";
+import { costWithPayer } from "../../cost.js";
+import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
 import { TRIGGER_KIND_WORDS, startedByWords } from "#renderer/features/workflows/words.js";
 import { isGoing, runHeaderControlAvailability, runHeaderControls } from "../../controls.js";
 import { runHeaderLines, runLiveLine } from "../header-lines.js";
@@ -35,6 +37,7 @@ export interface RunHeaderProps {
   readonly workflowName: string | undefined;
   /** The pinned version's number, once the version has been read; its chip waits for it. */
   readonly versionNumber: number | undefined;
+  readonly onShowVersion: (handoff: WorkflowVersionsHandoff) => void;
   /** A step's node kind in the pinned version, which names the step; `undefined` until read. */
   readonly nodeKind: (nodeId: string) => string | undefined;
   /** A step's node name in the pinned version. */
@@ -53,11 +56,8 @@ export interface RunHeaderProps {
     messageAnchorCursor: EventCursor | undefined,
     pressedControl: SessionPointerControl,
   ) => Promise<SessionPointerOutcome>;
-  /** Open the workflow the run came from, unless the run's session no longer exists. */
-  readonly onOpenWorkflow: (
-    definitionId: string,
-    pressedControl: SessionPointerControl,
-  ) => Promise<SessionPointerOutcome>;
+  /** Open this workflow in the builder. */
+  readonly onOpenWorkflow: (definitionId: string) => void;
   /** Open Review on what the run changed between two of its snapshots. */
   readonly onOpenReview: ReviewOpener;
 }
@@ -89,7 +89,8 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
   const resume = useWorkflowCall(() =>
     callDaemon(bridge, "workflow.run.resume", { workflowRunId }),
   );
-  const isChained = run.chainRoot.runId !== workflowRunId;
+  const { chainRoot } = run;
+  const isChained = chainRoot !== undefined && chainRoot.runId !== workflowRunId;
   const isTicking = isGoing(run.status);
   // The day words move at midnight and a going run's time so far every second.
   const nowMs = useRunTimesNow({
@@ -110,9 +111,22 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
   const durationWords = runDurationUntil(run, isTicking, nowMs);
   const waiting = latestStepWith(run.steps, "waiting");
   const statusChip = <RunStatusChip status={run.status} waitCause={waiting?.waitCause} />;
+  const { versionNumber } = props;
   const versionChip =
-    props.versionNumber === undefined ? null : (
-      <Chip label={`version v${formatCount(props.versionNumber)} pinned`} />
+    versionNumber === undefined ? null : (
+      <button
+        type="button"
+        className="meridian-link-button"
+        onClick={() =>
+          props.onShowVersion({
+            definitionId: run.definitionId,
+            versionId: run.workflowVersionId,
+            versionNumber,
+          })
+        }
+      >
+        <Chip tone="accent" label={`version v${formatCount(versionNumber)} pinned`} />
+      </button>
     );
   const controls = runHeaderControls(run);
   // The quiet header leaves `the user` out of `Started by`, keeping any chain link.
@@ -179,11 +193,11 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
                   type="button"
                   className="meridian-workflow-run__link meridian-link-button"
                   onClick={() => {
-                    props.onOpenRun(run.chainRoot.runId);
+                    props.onOpenRun(chainRoot.runId);
                   }}
                 >
-                  {`Started by ${run.chainRoot.workflowName} · `}
-                  <DayClockFigure at={run.chainRoot.startedAt} nowMs={nowMs} locale={clockLocale} />
+                  {`Started by ${chainRoot.workflowName} · `}
+                  <DayClockFigure at={chainRoot.startedAt} nowMs={nowMs} locale={clockLocale} />
                 </button>
               </>
             ) : null}
@@ -194,10 +208,9 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
         </Fact>
       </dl>
       <div className="meridian-workflow-run__links">
-        <SessionHeaderLink
+        <HeaderLink
           label="Open the workflow"
-          pressedControl="run-open-workflow"
-          onPress={() => props.onOpenWorkflow(run.definitionId, "run-open-workflow")}
+          onPress={() => props.onOpenWorkflow(run.definitionId)}
         />
         {startedBy.kind === "parentWorkflow" ? (
           <HeaderLink

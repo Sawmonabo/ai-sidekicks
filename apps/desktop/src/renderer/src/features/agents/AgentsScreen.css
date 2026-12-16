@@ -1,0 +1,84 @@
+.meridian-agents {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  min-inline-size: 0;
+  block-size: 100%;
+  font-size: var(--meridian-text-sm);
+  overflow-wrap: anywhere;
+  container: agents / inline-size;
+}
+.meridian-agents h1,
+.meridian-agents h2,
+.meridian-agents p {
+  margin: 0;
+}
+.meridian-agents h1 {
+  font-size: var(--meridian-text-xl);
+  letter-spacing: var(--meridian-tracking-heading);
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  min-inline-size: 0;
+}
+.meridian-agents h2 {
+  font-size: var(--meridian-text-md);
+}
+.meridian-agent-head,
+.meridian-agent-inline,
+.meridian-agent-question {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-2);
+  align-items: center;
+  min-inline-size: 0;
+}
+.meridian-agent-head {
+  gap: var(--meridian-space-3);
+  padding: var(--meridian-space-4) var(--meridian-space-6);
+  border-block-end: 1px solid var(--meridian-edge);
+}
+footer.meridian-agent-head {
+  border-block-start: 1px solid var(--meridian-edge);
+  border-block-end: 0;
+  justify-content: flex-end;
+}
+.meridian-agent-scroll {
+  flex: 1;
+  min-block-size: 0;
+  min-inline-size: 0;
+  overflow: auto;
+  padding: var(--meridian-space-5) var(--meridian-space-6) var(--meridian-space-8);
+}
+.meridian-agent-question {
+  flex-direction: column;
+  align-items: stretch;
+  padding: var(--meridian-space-3);
+  background: var(--meridian-surface-sunken);
+  border-radius: var(--meridian-radius-md);
+}
+.meridian-agent-note,
+.meridian-agent-count,
+.meridian-agent-chip {
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+}
+.meridian-agent-chip {
+  border-radius: var(--meridian-radius-sm);
+  background: var(--meridian-surface-sunken);
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+}
+.meridian-agent-count {
+  font-variant-numeric: tabular-nums;
+  margin-inline-end: auto;
+}
+.meridian-agent-warning {
+  color: var(--meridian-amber-text);
+  font-size: var(--meridian-text-xs);
+}
+@container agents (max-width:40rem) {
+  .meridian-agent-scroll,
+  .meridian-agent-head {
+    padding-inline: var(--meridian-space-3);
+  }
+}

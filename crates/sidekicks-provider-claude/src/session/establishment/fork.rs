@@ -1,9 +1,5 @@
-//! A fork of a session's conversation at a recorded turn, adopted in place of the process it
-//! forks: the conversation is cut at the turn's end and the next turn's prompt dropped, the fork
-//! brought up on the predecessor's legs but for a tool-server status leg of its own, the session's
-//! binding pointed at it, the predecessor's hold on the session's turn let go before the fork is
-//! installed, and the predecessor stopped. A fork that cannot be brought up or adopted leaves the
-//! predecessor the session's.
+//! A new session's own copy of a conversation, or a rewind that moves the existing session
+//! onto a fork and stops its predecessor once the fork is adopted.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -16,8 +12,9 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
+use sidekicks_provider::driver::error_causes::ProviderFailureWords;
 use sidekicks_provider::driver::session_control::{
-    MoveSessionToForkParams, MoveSessionToForkResult,
+    ForkSessionParams, MoveSessionToForkParams, MoveSessionToForkResult, ProviderSessionHandle,
 };
 use sidekicks_provider::left_conversations::LeftConversation;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
@@ -28,15 +25,114 @@ use sidekicks_std::mutex_lock::lock;
 use super::callback_binding::ClaudeCallbackBinding;
 use super::errors::ClaudeEstablishmentError;
 use super::{ClaudeModelCheck, ClaudeSessionEstablishment, ClaudeSessionStart};
+use crate::agent_sdk::call::AgentSdkRunError;
+use crate::agent_sdk::fork::{ClaudeForkRequest, fork_claude_conversation};
+use crate::lifecycle::internal;
 use crate::run::routes::ClaudeBoundRun;
 use crate::run::start::claude_session_unavailable;
-use crate::session::conversation_file::read_claude_conversation_outline;
+use crate::session::conversation_file::cut_rows::{FILE_GONE, MESSAGE_MISSING};
+use crate::session::conversation_file::forks::resolve_claude_message;
+use crate::session::conversation_file::{
+    find_claude_conversation_file, read_claude_conversation_outline,
+};
+use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::errors::ClaudeSessionUnavailableReason;
+use crate::session::naming::stored_claude_conversation;
 use crate::session::state::{ClaudeUsageEstablishment, LiveClaudeSession};
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::arguments::ClaudeConversationStart;
+use crate::spawn::environment::claude_config_folder;
 
 impl ClaudeSessionEstablishment {
+    /// Copies the source through the selected message without resuming or stopping it. A failed
+    /// read or SDK refusal leaves no new conversation.
+    pub(crate) async fn fork_session(
+        &self,
+        params: ForkSessionParams,
+    ) -> Result<ProviderSessionHandle, DriverError> {
+        let source = params.source;
+        let home = read_claude_conversation_home(&source.runtime_metadata);
+        let stored = stored_claude_conversation(
+            &self.sources,
+            source.session_id,
+            source.provider_account_id,
+            source.resume_handle,
+            home.as_deref(),
+        )
+        .await?;
+        let handle = stored.provider_session_id;
+        let environment = stored.spawn_environment;
+        let folder = claude_config_folder(&environment, PathRules::NATIVE)
+            .ok_or_else(|| DriverError::Internal(FILE_GONE.into()))?;
+        let file = find_claude_conversation_file(&folder, &handle)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| DriverError::Internal(FILE_GONE.into()))?;
+        let prompt = match (&params.target_turn_id, params.is_user_message) {
+            (Some(turn), false) => turn.as_str(),
+            _ => &params.target_message_id,
+        };
+        let missing = || DriverError::Internal(MESSAGE_MISSING.into());
+        let entry = resolve_claude_message(&folder, &handle, prompt)
+            .await
+            .map_err(internal)?
+            .ok_or_else(missing)?;
+        let entry_id = if params.is_user_message {
+            entry.uuid
+        } else {
+            let outline = read_claude_conversation_outline(
+                &self.sources.spawner,
+                &self.sources.agent_sdk,
+                &environment,
+                &handle,
+            )
+            .await
+            .map_err(fork_failure)?
+            .ok_or_else(|| DriverError::Internal(FILE_GONE.into()))?;
+            outline
+                .prompt_uuids
+                .iter()
+                .position(|prompt| prompt == &entry.uuid)
+                .and_then(|index| outline.turn_end_uuids.get(index))
+                .cloned()
+                .ok_or_else(missing)?
+        };
+        let ready = self.sources.agent_sdk.ready().await.map_err(internal)?;
+        let work_folder = self
+            .sources
+            .agent_sdk
+            .fork_work_folder()
+            .await
+            .map_err(internal)?;
+        let source_bytes = tokio::fs::metadata(&file).await.map_err(internal)?.len();
+        let project_folder = file
+            .parent()
+            .expect("a conversation file has a project folder")
+            .to_owned();
+        let id = fork_claude_conversation(
+            &self.sources.spawner,
+            &ready.bun,
+            &ready.module,
+            ClaudeForkRequest {
+                environment,
+                work_folder,
+                project_folder,
+                source_conversation_id: handle,
+                entry_id,
+                title: params.name.unwrap_or_default(),
+                source_bytes,
+            },
+        )
+        .await
+        .map_err(fork_failure)?;
+        Ok(ProviderSessionHandle {
+            provider_session_id: id.clone(),
+            resume_handle: id,
+            spawned_version: params.source_version,
+            runtime_metadata: source.runtime_metadata,
+        })
+    }
+
     /// Forks `predecessor`'s conversation at the turn `params` names and moves the session onto
     /// the fork, pointing its binding there; the predecessor runs on until the fork is adopted,
     /// then is stopped. A fork Claude Code refuses, or one that cannot be adopted, answers
@@ -80,10 +176,12 @@ impl ClaudeSessionEstablishment {
         let settings = lock(&predecessor.settings).clone();
         // A fork uses the predecessor's current settings, including changes made after its start.
         let legs = ClaudeSpawnBoundLegs {
+            auto_compact_percent: settings.compaction.setting,
             execution_posture: settings.execution_posture.clone(),
             model: settings.running_model.clone(),
             effort: settings.effort,
             advisor: settings.advisor.clone(),
+            language: context.dictation_language,
             output_style: settings.output_style.clone(),
             on_mcp_server_status: fork_legs.on_mcp_server_status,
             ..predecessor.spawn_bound_legs.clone()
@@ -100,6 +198,7 @@ impl ClaudeSessionEstablishment {
                 resume_at_message_uuid,
                 dropped_turn_prompt_uuid,
             },
+            saved_title: None,
             legs,
             callback_tools: ClaudeCallbackBinding::Shared(Arc::clone(
                 &predecessor.callback_tool_binding,
@@ -117,6 +216,7 @@ impl ClaudeSessionEstablishment {
             ultracode: settings.ultracode_requested,
             step_bound: context.step_bound,
             resumed_binding_id: None,
+            restart_fence: None,
             requested_spawn: predecessor.requested_spawn.clone(),
             continued_turn: None,
             began_at: Timestamp::now(),
@@ -292,6 +392,18 @@ impl ClaudeSessionEstablishment {
             )),
         }
     }
+}
+
+fn fork_failure(error: impl Error + Send + Sync + 'static) -> DriverError {
+    let mut cause = error.source();
+    while let Some(source) = cause {
+        if let Some(AgentSdkRunError::Refused { message }) = source.downcast_ref() {
+            let words = message.clone();
+            return DriverError::Internal(ProviderFailureWords::over(&words, error));
+        }
+        cause = source.source();
+    }
+    internal(error)
 }
 
 // A fork answered by its fallback, `kind` leading Claude Code's or the daemon's words where any

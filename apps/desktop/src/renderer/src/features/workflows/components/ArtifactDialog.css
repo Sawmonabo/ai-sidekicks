@@ -1,0 +1,31 @@
+.meridian-workflow-artifact {
+  max-inline-size: calc(100vw - 2 * var(--meridian-space-6));
+  max-block-size: calc(100vh - 2 * var(--meridian-space-6));
+  inline-size: 90ch;
+  overflow-wrap: anywhere;
+  overflow: auto;
+}
+
+.meridian-workflow-artifact__heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--meridian-space-2);
+}
+
+.meridian-workflow-artifact__contents {
+  margin: 0;
+  padding: var(--meridian-space-3);
+  font-size: var(--meridian-text-sm);
+  font-family: var(--meridian-font-mono);
+  white-space: pre-wrap;
+  background: var(--meridian-surface-sunken);
+  overflow: auto;
+}
+
+.meridian-workflow-artifact__picture {
+  align-self: center;
+  max-inline-size: 100%;
+  min-block-size: 0;
+  object-fit: contain;
+}

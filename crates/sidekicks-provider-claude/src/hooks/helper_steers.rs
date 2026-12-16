@@ -1,65 +1,59 @@
-//! The person's words for a running helper. Claude Code gives the host no message into a helper,
-//! so the words wait here by the helper's agent id and reach it through the daemon's hooks: as
-//! context after its next tool call, or as the instruction that keeps it going as it finishes.
+//! The words for each helper until its next tool finishes, it tries to finish, or a message
+//! releases a held tool. A new run of the same helper starts with no messages.
 
 use std::collections::HashMap;
 
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::native_helpers::{HelperMessage, HelperMessages};
+use sidekicks_provider::driver::run_control::SteerRank;
 
-use crate::hooks::pause::ClaudeHookAnswer;
+use crate::run::routes::ClaudeChildRunRoute;
 
-/// Each running helper's waiting words, by session and agent id, in the order handed over.
+/// Each running helper's waiting words, by session and agent id.
 #[derive(Default)]
 pub(crate) struct ClaudeHelperSteers {
-    waiting: HashMap<(SessionId, String), Vec<String>>,
+    waiting: HashMap<(SessionId, String), HelperMessages>,
 }
 
 impl ClaudeHelperSteers {
-    /// Keeps `words` for the helper `agent_id` until its next hook takes them.
-    pub(crate) fn push(&mut self, session_id: SessionId, agent_id: &str, words: String) {
+    /// Keeps the messages for this run only, in the order the next hook should read them.
+    pub(crate) fn push(
+        &mut self,
+        route: &ClaudeChildRunRoute,
+        run_id: RunId,
+        messages: impl IntoIterator<Item = HelperMessage>,
+        rank: SteerRank,
+    ) -> &HelperMessages {
+        let waiting = self
+            .waiting
+            .entry((route.session_id, route.agent_id.as_str().to_owned()))
+            .or_insert_with(|| HelperMessages::new(route.session_id, run_id));
+        if waiting.run_id != run_id {
+            *waiting = HelperMessages::new(route.session_id, run_id);
+        }
+        for message in messages {
+            waiting.push(message, rank);
+        }
+        waiting
+    }
+
+    /// Withdraws one queued message until a hook takes it.
+    pub(crate) fn withdraw(&mut self, run_id: RunId, id: &QueueItemId) -> bool {
         self.waiting
-            .entry((session_id, agent_id.to_owned()))
-            .or_default()
-            .push(words);
+            .values_mut()
+            .any(|waiting| waiting.run_id == run_id && waiting.withdraw(id))
     }
 
-    /// The answer to a helper's post-tool hook: its waiting words as context, or no decision.
-    pub(crate) fn answer_after_tool(
-        &mut self,
-        session_id: SessionId,
-        agent_id: Option<&str>,
-    ) -> ClaudeHookAnswer {
-        match self.take(session_id, agent_id) {
-            Some(context) => ClaudeHookAnswer::AddContext {
-                hook_event_name: "PostToolUse",
-                context,
-            },
-            None => ClaudeHookAnswer::Pass,
-        }
+    /// Takes the messages a hook is about to answer with.
+    pub(crate) fn take(&mut self, session_id: SessionId, agent_id: &str) -> Option<HelperMessages> {
+        self.waiting.remove(&(session_id, agent_id.to_owned()))
     }
 
-    /// The answer to a helper's stop hook: its waiting words as the instruction that keeps it
-    /// going, or no decision, which lets it finish.
-    pub(crate) fn answer_at_stop(
-        &mut self,
-        session_id: SessionId,
-        agent_id: Option<&str>,
-    ) -> ClaudeHookAnswer {
-        match self.take(session_id, agent_id) {
-            Some(reason) => ClaudeHookAnswer::Block { reason },
-            None => ClaudeHookAnswer::Pass,
-        }
-    }
-
-    /// Forgets a session whose process is gone; its helpers went with it.
+    /// Forgets a session whose process is gone.
     pub(crate) fn forget_session(&mut self, session_id: SessionId) {
         self.waiting
-            .retain(|(waiting_session, _), _| *waiting_session != session_id);
-    }
-
-    // The helper's waiting words, joined in the order handed over; the lead has none.
-    fn take(&mut self, session_id: SessionId, agent_id: Option<&str>) -> Option<String> {
-        let words = self.waiting.remove(&(session_id, agent_id?.to_owned()))?;
-        Some(words.join("\n\n"))
+            .retain(|(session, _), _| *session != session_id);
     }
 }

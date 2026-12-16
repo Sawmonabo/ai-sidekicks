@@ -10,6 +10,8 @@ import {
   type WorkflowTriggerKind,
 } from "@ai-sidekicks/contracts/workflow/run/trigger";
 
+import { Chip } from "#renderer/components/Chip/Chip.js";
+import { formatCount } from "#renderer/lib/wire/figures.js";
 import { RUN_STATUS_WORDS, TRIGGER_KIND_WORDS } from "../../words.js";
 import { RUN_DATE_RANGES, RUN_DATE_RANGE_WORDS, type RunFilters } from "../filters.js";
 
@@ -43,17 +45,36 @@ export function RunFilterBar(props: {
         value={definitionId ?? ANY}
         options={[
           { value: ANY, label: "Every workflow" },
-          ...(isUnlisted ? [{ value: definitionId, label: props.filteredWorkflowName ?? "" }] : []),
+          ...(isUnlisted
+            ? [{ value: definitionId, label: props.filteredWorkflowName ?? "Selected workflow" }]
+            : []),
           ...definitions.map((definition) => ({
             value: definition.id,
             label: definition.name,
           })),
         ]}
         onChange={(value) => {
-          const { definitionId: _definitionId, ...rest } = filters;
+          const { definitionId: _definitionId, versionFilter: _versionFilter, ...rest } = filters;
           onChange(value === ANY ? rest : { ...rest, definitionId: value });
         }}
       />
+      {filters.versionFilter === undefined ? null : (
+        <button
+          type="button"
+          className="meridian-link-button"
+          aria-label={`Remove version v${formatCount(filters.versionFilter.versionNumber)} filter`}
+          onClick={() => {
+            const { versionFilter: _versionFilter, ...rest } = filters;
+            onChange(rest);
+          }}
+        >
+          <Chip
+            tone="accent"
+            glyph="close"
+            label={`version v${formatCount(filters.versionFilter.versionNumber)}`}
+          />
+        </button>
+      )}
       <FilterSelect
         id={`${idPrefix}-status`}
         label="Status"

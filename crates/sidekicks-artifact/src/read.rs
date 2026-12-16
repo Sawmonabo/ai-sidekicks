@@ -147,6 +147,29 @@ pub async fn read_artifact(
     Ok(response)
 }
 
+/// Reads the exact manifest a step references, including for a versioned path. An artifact of
+/// another session is unavailable until posted into this session under its own manifest.
+pub(crate) async fn read_step_attachment(
+    reads: &DatabaseReadPool,
+    session_id: SessionId,
+    artifact_id: ArtifactId,
+) -> Result<(ContentHash, SafeInt<0>), ArtifactError> {
+    reads
+        .read(ReadLength::Short, move |connection| {
+            connection
+                .prepare_cached(&ARTIFACT_SQL)?
+                .query_row(
+                    named_params! { "@artifactId": artifact_id.text().as_str() },
+                    |row| read_stored_version(row, ONLY_VERSION, ONLY_VERSION),
+                )
+                .optional()?
+                .filter(|version| version.manifest.session_id == session_id)
+                .map(|version| (version.content_hash, version.manifest.size))
+                .ok_or_else(|| ArtifactError::from(artifact_not_found(artifact_id, None)))
+        })
+        .await
+}
+
 // The version `version` of `artifact_id`'s group, the newest when `None`; `None` for an id no
 // manifest holds or a version past the count.
 fn read_version(

@@ -19,7 +19,7 @@ impl McpAttributionFills {
     /// raises during a fill taking one fill after it, until `stop` is canceled.
     pub(crate) fn start(
         inventory: Arc<McpInventoryService>,
-        attach_notice: Arc<ProjectAttachNotice>,
+        attach_notice: &ProjectAttachNotice,
         stop: CancellationToken,
     ) -> Self {
         let mut changes = attach_notice.subscribe();

@@ -48,6 +48,9 @@ export interface MessageRowProps extends TranscriptCardProps {
    * optional, so a mount that forgot it fails to compile instead of reading as a deliberate none.
    */
   readonly editControl: React.ReactNode | undefined;
+  readonly notice?: React.ReactNode;
+  readonly isEditing?: boolean;
+  readonly isDimmed?: boolean;
   /**
    * The reasoning row's body, composed by the mount. Required-with-undefined on the same terms:
    * a missing one would fall back to the machine body and report a policy redaction as an
@@ -161,7 +164,9 @@ export function MessageRow(props: MessageRowProps): React.JSX.Element {
         ref={waiting?.cardRef}
         className={
           `meridian-message-card meridian-message-card--${rowKind.kind}` +
-          (waiting === undefined ? "" : " meridian-message-card--waiting")
+          (waiting === undefined ? "" : " meridian-message-card--waiting") +
+          (isReply && payload["origin"] === "voice" ? " meridian-message-card--voice" : "") +
+          (props.isDimmed ? " meridian-message-card--dimmed" : "")
         }
       >
         <span className="meridian-message-card__kind-label">
@@ -180,7 +185,7 @@ export function MessageRow(props: MessageRowProps): React.JSX.Element {
         )}
         {/* The body alone is what a selection in the conversation copies out of this row. */}
         <div className="meridian-message-card__body" {...{ [COPY_FLAVOR_ATTRIBUTE]: copyFlavor }}>
-          {waiting?.isEditing === true ? (
+          {props.isEditing ? null : waiting?.isEditing === true ? (
             <p className="meridian-message-card__editing">Editing…</p>
           ) : isUser ? (
             // A person types markdown, so a message is drawn as a reply is, without block copies.
@@ -208,6 +213,7 @@ export function MessageRow(props: MessageRowProps): React.JSX.Element {
           )}
         </div>
         {waiting?.notice}
+        {props.notice}
         <InlineCards cards={props.inlineCards ?? []} rowKey={props.row.id} />
         {isUser || rowKind.kind === "thinking" || props.liveText !== undefined ? null : (
           <RecordedBodyLine

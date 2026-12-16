@@ -193,6 +193,7 @@ async fn every_helper_is_stopped_at_once_and_answered_in_dispatch_order() {
 /// How the bridged run's interrupt goes.
 #[derive(Clone, Copy, Debug)]
 enum RunInterrupt {
+    Queued,
     /// The driver applies it.
     Applied,
     /// The provider gets it and no answer comes back.
@@ -207,6 +208,7 @@ enum RunInterrupt {
 // an unconfirmed stop told as stopped, by an intervention sent to an interrupted run (the driver
 // has no expectation then, and its row is counted), and by the run arm skipped.
 #[rstest]
+#[case::queued(RunInterrupt::Queued)]
 #[case::applied(RunInterrupt::Applied)]
 #[case::unanswered(RunInterrupt::Unanswered)]
 #[case::already_interrupted(RunInterrupt::AlreadyInterrupted)]
@@ -226,7 +228,7 @@ async fn a_bridged_run_is_stopped_by_the_run_engines_interrupt(#[case] interrupt
                 .times(1)
                 .returning(|_| async { Err(unanswered()) }.boxed());
         }
-        RunInterrupt::AlreadyInterrupted => {}
+        RunInterrupt::AlreadyInterrupted | RunInterrupt::Queued => {}
     }
     let harness = harness(driver).await;
     let lead_run = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
@@ -251,6 +253,9 @@ async fn a_bridged_run_is_stopped_by_the_run_engines_interrupt(#[case] interrupt
         Some(harness.run_id),
         &at(1),
     );
+    if matches!(interrupt, RunInterrupt::Queued) {
+        harness.set_run("queued", 0);
+    }
     if matches!(interrupt, RunInterrupt::AlreadyInterrupted) {
         harness.set_run("interrupted", 2);
     }
@@ -277,6 +282,14 @@ async fn a_bridged_run_is_stopped_by_the_run_engines_interrupt(#[case] interrupt
         agent_id: bridged_agent,
     };
     let (expected, rows) = match interrupt {
+        RunInterrupt::Queued => (
+            ChildStopOutcome::Stopped {
+                child,
+                state: ChildStoppedState::Stopped,
+                reason: None,
+            },
+            0,
+        ),
         RunInterrupt::Applied => (
             ChildStopOutcome::Stopped {
                 child,

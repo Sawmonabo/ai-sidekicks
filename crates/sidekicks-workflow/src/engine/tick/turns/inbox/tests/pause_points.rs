@@ -63,7 +63,7 @@ async fn a_held_answer_wins_over_its_held_deadline() {
 /// The order log's line for pause `pause_number` of the first execution of the run of `harness`.
 fn pause_point(harness: &Harness, pause_number: u64) -> OrderedCall {
     OrderedCall::Point(WorkflowRunSnapshotPointRequest {
-        session_id: harness.scope.session_id,
+        definition_id: harness.scope.workflow_id,
         workflow_run_id: harness.scope.run_id,
         point: WorkflowRunSnapshotPoint::Pause {
             epoch: WorkflowRunEpoch(SafeInt::ZERO),

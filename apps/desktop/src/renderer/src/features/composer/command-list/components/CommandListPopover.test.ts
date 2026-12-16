@@ -8,15 +8,12 @@
 
 import { act, fireEvent } from "@testing-library/react";
 import { describe, expect, it } from "vitest";
-import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import {
   type MountedComposer,
-  TEST_COMMAND_ID,
   activeRow,
   mountComposer,
   optionNames,
   pressOnList,
-  registeredIds,
   stepIntoList,
   typeIntoLine,
 } from "./CommandListPopover.test-support.js";
@@ -97,6 +94,7 @@ async function pressEnterInLine(line: HTMLTextAreaElement): Promise<void> {
 const CODEMOD_SKILL = {
   skillId: "0193a6c0-0000-7000-8000-00000000d001",
   name: "codemod",
+  folderRevision: "1",
   description: "Rewrite call sites across the tree.",
   icon: null,
   origin: "ours",
@@ -118,22 +116,7 @@ const CODEMOD_SKILL = {
 };
 
 describe("CommandList — the list activates its active row", () => {
-  function registerCountedConsoleCommand(): { runCount: () => number } {
-    let ranCount = 0;
-    commandRegistry.register({
-      id: TEST_COMMAND_ID,
-      title: "A console act",
-      group: "Test",
-      run: () => {
-        ranCount += 1;
-      },
-    });
-    registeredIds.push(TEST_COMMAND_ID);
-    return { runCount: () => ranCount };
-  }
-
   it("writes a provider row's word into the line instead of running anything", async () => {
-    const counted = registerCountedConsoleCommand();
     const recorded: RecordedDaemonCall[] = [];
     const mounted = await mountComposer({ bridge: recordingBridge(recorded) });
     await typeIntoLine(mounted.line, "/");
@@ -147,41 +130,20 @@ describe("CommandList — the list activates its active row", () => {
 
     await pressOnList(list, "Enter");
 
-    expect(counted.runCount()).toBe(0);
     expect(recorded.map((entry) => entry.method)).not.toContain("agent.queueItem.create");
     expect(mounted.line.value).toBe(`/${providerWord ?? ""} `);
   });
 
-  it("negative control: the same key on the same list runs the console row beside it", async () => {
-    const counted = registerCountedConsoleCommand();
-    const mounted = await mountComposer({ bridge: recordingBridge([]) });
-    await typeIntoLine(mounted.line, "/");
+  it("Tab completes the console word without starting compaction", async () => {
+    const recorded: RecordedDaemonCall[] = [];
+    const mounted = await mountComposer({ bridge: recordingBridge(recorded) });
+    await typeIntoLine(mounted.line, "/comp");
     const list = await stepIntoList(mounted);
-    // The palette's other console acts may lead the list, so step until this case's row is active.
-    await stepToRowNamed(mounted, list, TEST_COMMAND_ID);
-
-    await pressOnList(list, "Enter");
-
-    expect(counted.runCount()).toBe(1);
+    await pressOnList(list, "Tab");
+    expect(mounted.line.value).toBe("/compact ");
+    expect(recorded.map((entry) => entry.method)).not.toContain("session.context.compact");
   });
 });
-
-/** Step the active row down until it is the row named `name`. */
-async function stepToRowNamed(
-  mounted: MountedComposer,
-  list: HTMLElement,
-  name: string,
-): Promise<void> {
-  const optionCount = optionNames(mounted.container).length;
-  for (let step = 0; step < optionCount; step += 1) {
-    const row = activeRow(mounted.container, list);
-    if (row?.querySelector(".meridian-command-discovery__name")?.textContent === name) {
-      return;
-    }
-    await pressOnList(list, "ArrowDown");
-  }
-  throw new Error(`the list holds no ${name} row`);
-}
 
 /**
  * Steps the active row to the first provider entry, the one kind of row that carries an origin

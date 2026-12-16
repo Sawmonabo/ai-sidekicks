@@ -13,13 +13,14 @@ use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::session::restore::SessionRestoreSkipReason;
 use sidekicks_store::database::schema::{SchemaPart, SchemaParts};
 use sidekicks_store::database::sql_list::sql_list_of_every;
+use sidekicks_store::database::statement::DATABASE_NOW_SQL;
 use sidekicks_workspace::git::turn_snapshot::diagnostics::CaptureStep;
 use strum::{EnumDiscriminants, IntoStaticStr, VariantArray};
 
 use crate::checkpoints::store::shadows::ShadowId;
 
 /// Which leg recorded a version, as the `checkpoint_versions.leg` column holds it: a file tool's
-/// edit, copied before the write, or a command's change, read from its window's captures.
+/// edit, a command's change or a cloud task's changes applied locally.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, VariantArray, IntoStaticStr)]
 #[serde(rename_all = "camelCase")]
 #[strum(serialize_all = "camelCase")]
@@ -28,6 +29,8 @@ pub enum CheckpointVersionLeg {
     Edit,
     /// A command's change.
     Command,
+    /// A file changed by a cloud task being brought back.
+    BringBack,
 }
 
 /// Why no copy of a path's content was kept, as the `not_kept_reason` columns hold it: a file over
@@ -73,8 +76,7 @@ impl NotKeptReason {
 pub enum UncapturedTurnCause {
     /// The run's checkout or the turn's start could not be read.
     CheckoutUnread,
-    /// A capture step failed, the one the row names: a held capture folder and a git below the
-    /// capture's floor among them.
+    /// A capture step failed. The row records the step.
     StepFailed,
     /// The service ended before it captured the turn end, a crash or a kill among the causes, as
     /// a later start found it: past its run's mark, with neither a snapshot nor a row.
@@ -84,6 +86,8 @@ pub enum UncapturedTurnCause {
     /// reads again: it deletes the row once the ref is there, records the turn end stopped once
     /// the folder reads without it, and its checkout unread once that fails for a lasting cause.
     CaptureUnchecked,
+    /// The project moved without these captures. The row names its old folder.
+    LeftBehind,
 }
 
 /// What a version kept of its path's content before the change: a copy by its hash, the fact the
@@ -105,6 +109,8 @@ pub enum CheckpointVersionContent {
         /// The mode an undo puts back with the bytes: copies of one content are shared, so the
         /// copy's own mode is the first copier's.
         mode: CopyMode,
+        /// Lines in the saved image, counted while copying so a preview reads only rows.
+        line_count: u64,
     },
     /// The path was absent before the change, so an undo deletes it.
     Created,
@@ -118,6 +124,8 @@ pub enum CheckpointVersionContent {
     Shadow {
         /// The shadow whose clone holds the content.
         shadow_id: ShadowId,
+        /// The clone's lines when the closing window could still read it.
+        line_count: Option<u64>,
     },
 }
 
@@ -147,6 +155,7 @@ fn checkpoint_schema_sql() -> String {
     let not_kept_reasons = sql_list_of_every::<NotKeptReason>();
     let uncaptured_causes = sql_list_of_every::<UncapturedTurnCause>();
     let step_failed = <&'static str>::from(UncapturedTurnCause::StepFailed);
+    let left_behind = <&'static str>::from(UncapturedTurnCause::LeftBehind);
     let capture_steps = sql_list_of_every::<CaptureStep>();
     format!(
         "
@@ -215,7 +224,7 @@ CREATE INDEX idx_checkpoint_commands_open ON checkpoint_commands(checkpoint_id)
 -- The windows on a mount, which a managed mount's deletion checks for and a carry rewrites.
 CREATE INDEX idx_checkpoint_commands_mount ON checkpoint_commands(repo_mount_id);
 
--- One row per turn end whose checkout no capture took, under the checkpoint the turn's work is
+-- One row per turn end without a usable capture, under the checkpoint the turn's work is
 -- kept under: why, and the capture step that failed where one did. A row a start wrote because it
 -- could not tell whether the turn end was captured is read again at each later start, which
 -- deletes it, records the turn end stopped or keeps it; every other row is final.
@@ -225,9 +234,11 @@ CREATE TABLE checkpoint_uncaptured_turns (
   checkpoint_id  TEXT NOT NULL REFERENCES session_checkpoints(checkpoint_id),
   cause          TEXT NOT NULL CHECK(cause IN ({uncaptured_causes})),
   failed_step    TEXT CHECK(failed_step IN ({capture_steps})), -- exactly on a failed step
-  ended_at       TEXT NOT NULL,                 -- when the turn ended
+  left_in        TEXT,                           -- the former project root after a move
+  ended_at       TEXT NOT NULL,                 -- when the turn ended or the project moved
   PRIMARY KEY (run_id, turn_number),
-  CHECK((cause = '{step_failed}') = (failed_step IS NOT NULL))
+  CHECK((cause = '{step_failed}') = (failed_step IS NOT NULL)),
+  CHECK((cause = '{left_behind}') = (left_in IS NOT NULL))
 ) STRICT;
 
 CREATE INDEX idx_checkpoint_uncaptured_turns_checkpoint
@@ -305,6 +316,8 @@ CREATE TABLE checkpoint_versions (
   path              TEXT NOT NULL,
   leg               TEXT NOT NULL CHECK(leg IN ({legs})),
   kind              TEXT NOT NULL CHECK(kind IN ({kinds})),
+  recorded_at       TEXT NOT NULL DEFAULT ({DATABASE_NOW_SQL}),
+  line_count        INTEGER CHECK(line_count >= 0),
   copy_hash         TEXT,                       -- the copy's SHA-256, present exactly on a copy
   -- A copy's mode, exactly one of the two: the executable bit a command's capture tree holds, or
   -- the permission bits an edit's copy read.
@@ -318,6 +331,7 @@ CREATE TABLE checkpoint_versions (
     edit version
   PRIMARY KEY (checkpoint_id, sequence),
   CHECK((kind = '{copy}') = (copy_hash IS NOT NULL)),
+  CHECK(kind = '{shadow}' OR (kind = '{copy}') = (line_count IS NOT NULL)),
   CHECK(CASE WHEN kind = '{copy}' THEN (is_executable IS NULL) <> (permissions IS NULL)
              ELSE is_executable IS NULL AND permissions IS NULL END),
   CHECK(window_id IS NULL OR tool_call_id IS NULL),
@@ -326,6 +340,7 @@ CREATE TABLE checkpoint_versions (
 ) STRICT;
 
 CREATE INDEX idx_checkpoint_versions_path ON checkpoint_versions(checkpoint_id, path, sequence);
+CREATE INDEX idx_checkpoint_versions_changed ON checkpoint_versions(path, recorded_at);
 CREATE INDEX idx_checkpoint_versions_shadow ON checkpoint_versions(shadow_id);
 
 -- One row per undo request: a second request in the session with the same key reads the first's
@@ -344,7 +359,8 @@ CREATE TABLE session_restores (
 CREATE TABLE session_restore_cuts (
   session_id              TEXT NOT NULL,
   client_idempotency_key  TEXT NOT NULL,
-  checkpoint_id           TEXT NOT NULL,        -- the checkpoint the undo's files go back to
+  checkpoint              TEXT NOT NULL,        -- JSON: the exact point, including the turn boundary
+  draft                   TEXT NOT NULL,        -- JSON: the pressed message and its group
   resend                  TEXT,                 -- JSON: the message the undo resends
   files_outcome           TEXT,                 -- JSON: what the files' put-back did, once it ended
   cut_sequence            INTEGER NOT NULL,     -- the session's last log sequence at the cut

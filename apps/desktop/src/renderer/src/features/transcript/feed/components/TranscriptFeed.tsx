@@ -9,7 +9,11 @@
 
 import "./TranscriptFeed.css";
 
-import { useCallback, useLayoutEffect, useMemo, useState } from "react";
+import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
+import { useCallback, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
+import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
+import { DimmedRowsContext } from "../../viewport/dimmed-rows.js";
 
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
@@ -40,6 +44,9 @@ import { type ProjectedFullBody } from "#renderer/store/session/entities/vocabul
 import { type SessionStore } from "#renderer/store/session/store.js";
 import type { GoneSessionRaise } from "#renderer/store/window/store.js";
 import { type TranscriptRowRenderer } from "../../rows/renderer.js";
+import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
+import { useCommandLanding } from "../hooks/useCommandLanding.js";
+import { isRunSettled } from "#renderer/lib/run-state.js";
 import { useTranscriptFeedWindows } from "../hooks/useTranscriptFeedWindows.js";
 import { useTranscriptFindAndJump } from "../hooks/useTranscriptFindAndJump.js";
 import { useTranscriptStructureActs } from "../hooks/useTranscriptStructureActs.js";
@@ -65,6 +72,9 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 /** What the feed is a log of and the row body it draws each row through. */
 export interface TranscriptFeedProps {
   readonly sessionStore: SessionStore;
+  readonly child?: ChildRunLink | undefined;
+  readonly isActive?: boolean;
+  readonly readChildPage?: ((afterCursor: EventCursor) => void) | undefined;
   /** The registered row renderer. Resolved by the pane, so this file reads no registry. */
   readonly rowRenderer: TranscriptRowRenderer;
   /** Names the feed for a screen reader walking the window. */
@@ -108,13 +118,23 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   const clock = useClock();
   // The session's queue, whose waiting messages are the transcript's last rows.
   const bridge = usePlatformBridge();
-  const queueCalls = useMemo(() => queueCallsThroughDaemon(bridge), [bridge]);
+  const childHandle = props.child?.childHandle;
+  const queueCalls = useMemo(
+    () => queueCallsThroughDaemon(bridge, props.sessionStore, childHandle),
+    [bridge, props.sessionStore, childHandle],
+  );
   const queue = useQueueFeed(bridge, props.sessionStore.sessionId, queueCalls);
   useQueueRepairRead(bridge, props.sessionStore, queueCalls);
+  const command = useCommandLanding(
+    props.sessionStore,
+    props.child?.childRunId ?? String(props.routeWriteCount ?? 0),
+    props.readChildPage,
+  );
   const windows = useTranscriptFeedWindows({
+    child: props.child,
     sessionStore: props.sessionStore,
     clock,
-    messageAnchorCursor: props.messageAnchorCursor,
+    messageAnchorCursor: command.cursor ?? props.messageAnchorCursor,
     readTranscriptPage: props.readTranscriptPage,
     drawsBody: props.rowRenderer.drawsBody,
     prepareRow: props.rowRenderer.prepareRow,
@@ -122,6 +142,32 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     retriedItemFrom: queue.retriedItemFrom,
   });
   const { folds, transcriptWindow, viewport, history } = windows;
+  const restore = sessionRestore(props.sessionStore, bridge);
+  const resend = useSyncExternalStore(restore.subscribe, () => {
+    const reading = restore.snapshot();
+    return reading?.phase === "restoring" && reading.edit ? reading : undefined;
+  });
+  const dimmedRows = useMemo(() => {
+    if (resend?.sourceSequence === undefined) {
+      return undefined;
+    }
+    const group = new Set<unknown>(resend.question?.preview.undoneTogether);
+    const affected = new Set<string>();
+    let first = resend.sourceSequence;
+    for (const row of windows.unfurledWindow.rows) {
+      if (row.sequence < first && group.has(projectedPayload(row)["queueItemId"])) {
+        first = row.sequence;
+      }
+      if (row.sequence >= first && !transcriptWindow.supersededRowIds.has(row.id)) {
+        affected.add(row.id);
+        const header = transcriptWindow.runGroupKeyByRowId.get(row.id);
+        if (header !== undefined) {
+          affected.add(header);
+        }
+      }
+    }
+    return affected;
+  }, [resend, windows.unfurledWindow, transcriptWindow]);
   // The first rows are in the document once the virtualizer holds some, or there are none to hold,
   // and no row still held out would join the rows drawn.
   const areRowsCommitted =
@@ -144,6 +190,8 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   const fullBodyReads = useFullBodyReads(props.sessionStore, props.readTranscriptBody);
   // Find counts every row the window holds, and a step opens the fold that hides its match.
   const findAndJump = useTranscriptFindAndJump({
+    childRunId: props.child?.childRunId,
+    locate: command.locate,
     systemMessageByRowId: windows.unfurledWindow.systemMessageByRowId,
     openedSummaryRowIds: folds.openedSummaryRowIds,
     rows: windows.unfurledWindow.rows,
@@ -278,6 +326,7 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
       unfoldEveryRun,
     },
     runGroupByHeaderKey.size > 0,
+    props.isActive,
   );
   const clockLocale = useClockLocale();
   const ownerWindow = useOwnerWindow();
@@ -343,11 +392,15 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     history: copyHistory,
   });
 
-  const hasActiveTurn = transcriptWindow.liveRunIds.size > 0;
+  const hasActiveTurn =
+    props.child === undefined
+      ? transcriptWindow.liveRunIds.size > 0
+      : !isRunSettled(props.child.state);
   const waitingRows = useWaitingRows({
     sessionStore: props.sessionStore,
     queue,
     waitingRowByKey: windows.waitingRowByKey,
+    queueProvider: windows.queueProvider,
     hasActiveTurn,
     isServiceUnreachable: props.isServiceUnreachable ?? false,
     clock,
@@ -369,6 +422,13 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
     <div className="meridian-transcript-feed">
       <div className="meridian-transcript-feed__head">
         <TranscriptFeedHeader findAndJump={findAndJump} />
+        {command.refusal === undefined ? null : (
+          <InlineRefusal
+            code={command.refusal.code}
+            detail="Couldn't find the command"
+            attempt={command.refusal}
+          />
+        )}
       </div>
       <div className="meridian-transcript-feed__body">
         <RowToggleProvider rowToggle={rowToggle}>
@@ -378,33 +438,36 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
                 <PreparedBodiesContext value={windows.preparedBodies}>
                   <DrawnWindowSourcesContext value={windows.drawnWindowSources}>
                     <WaitingRowsContext value={waitingRowsChannel}>
-                      <TranscriptViewport
-                        binding={viewport}
-                        renderRow={renderRow}
-                        feedLabel={props.feedLabel}
-                        firstReadSettled={windows.firstReadSettled}
-                        isShown={isDrawable}
-                        hasActiveTurn={hasActiveTurn}
-                        earlierHistoryControl={
-                          history === undefined ? undefined : <LoadEarlier history={history} />
-                        }
-                        tailLine={
-                          queueReadRefusal === undefined ? undefined : (
-                            <InlineRefusal
-                              code={queueReadRefusal.code}
-                              detail="Couldn't load queued messages"
-                              isQuiet
-                              onTryAgain={queue.readAgain}
-                              attempt={queueReadRefusal}
-                            />
-                          )
-                        }
-                        missingTarget={missingTargetOf(
-                          isGoneSessionStanding ? props.goneSessionTarget : undefined,
-                          isMessageNotFoundStanding,
-                          arrivalKey,
-                        )}
-                      />
+                      <DimmedRowsContext value={dimmedRows}>
+                        <TranscriptViewport
+                          binding={viewport}
+                          renderRow={renderRow}
+                          feedLabel={props.feedLabel}
+                          emptyTitle={props.child === undefined ? undefined : "No output yet"}
+                          firstReadSettled={windows.firstReadSettled}
+                          isShown={isDrawable}
+                          hasActiveTurn={hasActiveTurn}
+                          earlierHistoryControl={
+                            history === undefined ? undefined : <LoadEarlier history={history} />
+                          }
+                          tailLine={
+                            queueReadRefusal === undefined ? undefined : (
+                              <InlineRefusal
+                                code={queueReadRefusal.code}
+                                detail="Couldn't load queued messages"
+                                isQuiet
+                                onTryAgain={queue.readAgain}
+                                attempt={queueReadRefusal}
+                              />
+                            )
+                          }
+                          missingTarget={missingTargetOf(
+                            isGoneSessionStanding ? props.goneSessionTarget : undefined,
+                            isMessageNotFoundStanding,
+                            arrivalKey,
+                          )}
+                        />
+                      </DimmedRowsContext>
                     </WaitingRowsContext>
                   </DrawnWindowSourcesContext>
                 </PreparedBodiesContext>

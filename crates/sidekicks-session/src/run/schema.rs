@@ -75,6 +75,8 @@ CREATE TABLE queue_items (
   -- as longer than the provider takes in one message.
   handed_back_length     TEXT,
   payload                TEXT NOT NULL DEFAULT '{{}}', -- JSON
+  -- The provider's message id when the send came from a fork. Locally sent messages use id.
+  provider_message_id    TEXT,
   -- The run the item is delivered into; NULL on an orchestration-authored item, which is admitted
   -- as a new run.
   target_run_id          TEXT,

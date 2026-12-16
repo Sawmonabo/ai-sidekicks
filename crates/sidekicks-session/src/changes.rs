@@ -1,4 +1,4 @@
-//! The changes made to one session: a person's rename, archive, reactivate, close, pin and mute,
+//! The changes made to one session: renames, archive, reactivate, close, pin and mute,
 //! and the naming pass's name for a session still unnamed. Each reads the session's facts, decides,
 //! and appends its event with a guard that those facts still hold, so a change that raced another
 //! is decided again on what landed. A change that finds the session already as it asks appends
@@ -9,8 +9,9 @@ use std::sync::{Arc, LazyLock};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use rusqlite::{Connection, OptionalExtension as _};
+use rusqlite::{Connection, OptionalExtension as _, named_params};
 use serde_json::json;
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -29,6 +30,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::ports::SessionTitleListener;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::{CloseSessionParams, SessionCloseCause};
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -57,16 +59,29 @@ use crate::run::ids::read_session_run_ids;
 /// it was never activated, its runs, and the providers their bindings name.
 pub const SESSION_CHANGES_STATEMENT_CAPACITY: usize = 4;
 
-const SELECT_FACTS_SQL: &str =
-    "SELECT state, name, pinned_at, muted_at FROM sessions WHERE id = ?1";
+// The latest rename through the session's type index. Guard the origin too, since a person
+// can change a name and put the original spelling back while a provider change is in flight.
+const NAME_ORIGIN_SQL: &str = "(SELECT json_extract(payload, '$.origin') FROM session_events
+  WHERE session_id = @sessionId AND type = @renamedType ORDER BY sequence DESC LIMIT 1)";
+
+static SELECT_FACTS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT state, name, pinned_at, muted_at, {NAME_ORIGIN_SQL}
+     FROM sessions WHERE id = @sessionId"
+    )
+});
 
 static SELECT_NEVER_ACTIVATED_SQL: LazyLock<String> =
     LazyLock::new(|| format!("SELECT {}", never_activated_sql("?1")));
 
 // Holds only while every fact the change was decided from is as it was read.
-const FACTS_UNCHANGED_SQL: &str = "SELECT 1 FROM sessions
-  WHERE id = @sessionId AND state = @state AND name IS @name
-    AND pinned_at IS @pinnedAt AND muted_at IS @mutedAt";
+static FACTS_UNCHANGED_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT 1 FROM sessions
+     WHERE id = @sessionId AND state = @state AND name IS @name
+       AND pinned_at IS @pinnedAt AND muted_at IS @mutedAt AND {NAME_ORIGIN_SQL} IS @nameOrigin"
+    )
+});
 
 // The provider each binding of the runs names, by run, then oldest first; only the name is read,
 // so a binding's other columns never stop a close or a name's push.
@@ -125,6 +140,7 @@ impl From<SessionChangeError> for HandlerError {
 struct SessionFacts {
     state: SessionState,
     name: Option<FreeFormText<SESSION_NAME_MAX_LEN>>,
+    name_origin: Option<SessionRenameOrigin>,
     pinned_at: Option<String>,
     muted_at: Option<String>,
 }
@@ -150,6 +166,8 @@ enum SessionMark {
 /// Renames, archives, reactivates, closes, pins and mutes sessions, reading through the daemon's
 /// read pool and appending through the event log.
 pub struct SessionChanges {
+    /// The machine's recording or call ends before the provider conversation closes.
+    pub voice: Arc<sidekicks_provider::voice::state::VoiceActivity>,
     /// Where the session's facts and the providers of its runs are read.
     pool: Arc<DatabaseReadPool>,
     /// The append path each change's event goes through.
@@ -184,6 +202,7 @@ impl SessionChanges {
             providers,
             lock: Arc::new(KeyedLock::new()),
             name_push_lock: Arc::new(KeyedLock::new()),
+            voice: Arc::default(),
             name_pushes: TaskTracker::new(),
             unarchived_creates: PortRegistration::new("unarchived creates"),
             create_finishes: TaskTracker::new(),
@@ -431,6 +450,7 @@ impl SessionChanges {
             .iter()
             .map(|provider| self.providers.lookup(provider))
             .collect::<Result<Vec<_>, DomainError>>()?;
+        self.voice.close(Some(session_id)).await?;
         for driver in drivers {
             driver
                 .close_session(CloseSessionParams {
@@ -528,6 +548,42 @@ impl SessionChanges {
     }
 }
 
+impl SessionTitleListener for SessionChanges {
+    /// A provider's name may replace an automatic name or its own, never a person's choice.
+    /// A startup replay of a transformed app name leaves the session's spelling intact.
+    fn session_title_changed(
+        &self,
+        session_id: SessionId,
+        title: String,
+        is_replayed: bool,
+    ) -> BoxFuture<'_, Result<(), Box<dyn Error + Send + Sync>>> {
+        async move {
+            let Some(name) = session_name_of(&title).map_err(SessionChangeError::Name)? else {
+                return Ok(());
+            };
+            self.change(session_id, None, |facts| {
+                if is_unchangeable(facts.state)
+                    || facts.name.as_ref() == Some(&name)
+                    || facts.name.is_some()
+                        && (facts.name_origin == Some(SessionRenameOrigin::User)
+                            || is_replayed && facts.name_origin == Some(SessionRenameOrigin::Auto))
+                {
+                    return Ok(None);
+                }
+                Ok(Some(renamed_event(
+                    session_id,
+                    Some(name.clone()),
+                    facts.name.clone(),
+                    SessionRenameOrigin::Provider,
+                )))
+            })
+            .await?;
+            Ok(())
+        }
+        .boxed()
+    }
+}
+
 impl ForgottenProjectSessions for SessionChanges {
     /// Archives a session of a project being forgotten as [`SessionChanges::archive`] does, one
     /// still `provisioning`, whose bind can never come now, among them; a closed or purging
@@ -549,15 +605,22 @@ async fn read_session_facts(
         ReadLength::Short,
         move |reader| -> Result<_, SessionChangeError> {
             reader
-                .prepare_cached(SELECT_FACTS_SQL)?
-                .query_row([session_id.text().as_str()], |row| {
-                    Ok(SessionFacts {
-                        state: text_column(row, 0, closed_word)?,
-                        name: optional_text_column(row, 1, FreeFormText::new)?,
-                        pinned_at: row.get(2)?,
-                        muted_at: row.get(3)?,
-                    })
-                })
+                .prepare_cached(&SELECT_FACTS_SQL)?
+                .query_row(
+                    named_params! {
+                        "@sessionId": session_id.text().as_str(),
+                        "@renamedType": SessionEventType::SessionRenamed.as_str(),
+                    },
+                    |row| {
+                        Ok(SessionFacts {
+                            state: text_column(row, 0, closed_word)?,
+                            name: optional_text_column(row, 1, FreeFormText::new)?,
+                            pinned_at: row.get(2)?,
+                            muted_at: row.get(3)?,
+                            name_origin: optional_text_column(row, 4, closed_word)?,
+                        })
+                    },
+                )
                 .optional()?
                 .ok_or_else(|| session_not_found(&session_id).into())
         },
@@ -586,11 +649,20 @@ async fn push_current_name(
     session_id: SessionId,
 ) {
     let _hold = name_push_lock.acquire(session_id).await;
-    let name = match read_session_facts(pool, session_id).await {
+    let (name, is_automatic) = match read_session_facts(pool, session_id).await {
+        // A provider change may have overtaken a queued push. Never push it back.
+        Ok(
+            SessionFacts {
+                name_origin: Some(SessionRenameOrigin::Provider),
+                ..
+            }
+            | SessionFacts { name: None, .. },
+        ) => return,
         Ok(SessionFacts {
-            name: Some(name), ..
-        }) => name,
-        Ok(SessionFacts { name: None, .. }) => return,
+            name: Some(name),
+            name_origin,
+            ..
+        }) => (name, name_origin == Some(SessionRenameOrigin::Auto)),
         Err(error) => {
             tracing::warn!(
                 error = &error as &(dyn Error + 'static),
@@ -600,7 +672,7 @@ async fn push_current_name(
             return;
         }
     };
-    tell_providers_name(pool, providers, session_id, &name).await;
+    tell_providers_name(pool, providers, session_id, &name, is_automatic).await;
 }
 
 // Tells each provider that ran the session its new name. The name is already written, so a
@@ -610,6 +682,7 @@ async fn tell_providers_name(
     providers: &ProviderRegistry,
     session_id: SessionId,
     name: &FreeFormText<SESSION_NAME_MAX_LEN>,
+    is_automatic: bool,
 ) {
     let session_providers = match session_providers(pool, session_id).await {
         Ok(session_providers) => session_providers,
@@ -626,7 +699,7 @@ async fn tell_providers_name(
         let told = match providers.lookup(&provider) {
             Ok(driver) => {
                 driver
-                    .tell_session_name(session_id, name.as_str().to_owned())
+                    .tell_session_name(session_id, name.as_str().to_owned(), is_automatic)
                     .await
             }
             Err(refusal) => Err(DriverError::from(refusal)),
@@ -741,11 +814,13 @@ pub(crate) fn renamed_event(
 
 fn facts_unchanged_statement(session_id: &SessionId, facts: &SessionFacts) -> WriteStatement {
     WriteStatement {
-        sql: FACTS_UNCHANGED_SQL.into(),
+        sql: FACTS_UNCHANGED_SQL.as_str().into(),
         bindings: StatementBindings::Named(vec![
             text_binding("@sessionId", session_id.text().as_str()),
             text_binding("@state", <&'static str>::from(facts.state)),
             nullable_text_binding("@name", facts.name.as_ref().map(FreeFormText::as_str)),
+            text_binding("@renamedType", SessionEventType::SessionRenamed.as_str()),
+            nullable_text_binding("@nameOrigin", json!(facts.name_origin).as_str()),
             nullable_text_binding("@pinnedAt", facts.pinned_at.as_deref()),
             nullable_text_binding("@mutedAt", facts.muted_at.as_deref()),
         ]),

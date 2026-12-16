@@ -22,7 +22,7 @@ import { PlatformBridgeProvider } from "#renderer/services/platform/PlatformBrid
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { initializedStore } from "#test/helpers/session/store/fixtures.js";
 import type { AgentsPaneCalls } from "../reads.js";
-import { unscriptedBridge } from "../reads.test-support.js";
+import { bridgeAnswering, unscriptedScenario } from "#test/helpers/fixture/bridge.js";
 import { AgentsPane } from "./AgentsPane.js";
 
 const LEAD_AGENT_ID = "019b7b30-0280-7c3d-8110-cca0117a0161" as AgentId;
@@ -34,12 +34,23 @@ const EXPLORER_HANDLE = "explorer-1" as ChildHandle;
 
 describe("the Sidekicks pane's list view", () => {
   it("names a Codex helper by its kind with its nickname only on the name's hover", async () => {
-    const { container } = await renderPane(recordingCalls().calls);
+    const { container, requests } = await renderPane(recordingCalls().calls);
 
     const workerName = screen.getByText("worker");
     expect(workerName.getAttribute("title")).toBe("Euler");
     expect(container.textContent).not.toContain("Euler");
     expect(container.textContent).toContain("Fix parser");
+
+    await act(async () => {
+      fireEvent.click(workerName);
+      await crossMacrotaskBoundary();
+    });
+    fireEvent.click(screen.getByRole("button", { name: "All" }));
+    expect(screen.getByText("worker").getAttribute("title")).toBe("Euler");
+    fireEvent.click(screen.getByText("worker"));
+    expect(requests).toEqual([
+      { method: "transcript.childRun.expand", params: { runId: WORKER_HELPER.childRunId } },
+    ]);
   });
 
   it("asks the daemon once to stop the session's whole tree", async () => {
@@ -56,10 +67,22 @@ describe("the Sidekicks pane's list view", () => {
 });
 
 /** The pane over a fresh session on frozen time, with its first read of the tree settled. */
-async function renderPane(calls: AgentsPaneCalls): Promise<ReturnType<typeof render>> {
+async function renderPane(calls: AgentsPaneCalls) {
   const clock = new ManualClock(0);
   const sessionStore = initializedStore("session-sidekicks-pane");
-  const { bridge } = unscriptedBridge("sidekicks-pane");
+  const { bridge, calls: requests } = bridgeAnswering(
+    (call, passThrough) =>
+      call.method === "transcript.childRun.expand"
+        ? Promise.resolve({
+            runId: WORKER_HELPER.childRunId,
+            parentRunId: DOCS_RUN_ID,
+            state: WORKER_HELPER.state,
+            entries: [],
+            hasMore: false,
+          })
+        : passThrough(),
+    unscriptedScenario("sidekicks-pane"),
+  );
   const rendered = render(
     <PlatformBridgeProvider bridge={bridge} clock={clock}>
       <LiveAnnouncerProvider clock={clock}>
@@ -73,7 +96,7 @@ async function renderPane(calls: AgentsPaneCalls): Promise<ReturnType<typeof ren
       await crossMacrotaskBoundary();
     }
   });
-  return rendered;
+  return { container: rendered.container, requests };
 }
 
 /** Calls that answer the scripted tree and record each stop sent. */
@@ -102,6 +125,8 @@ function liveHead(
   nickname?: string,
 ): ChildRunHead {
   return {
+    providerName: "codex" as ChildRunHead["providerName"],
+    canSteer: true,
     agentName,
     ...(nickname === undefined ? {} : { nickname }),
     ask,
@@ -121,6 +146,8 @@ function liveHead(
 
 const DOCS_RUN: ChildRunLink = {
   kind: "run",
+  runVersion: 1,
+  childHandle: "docs" as ChildHandle,
   childRunId: DOCS_RUN_ID,
   parentRunId: LEAD_RUN_ID,
   agentId: DOCS_AGENT_ID,
@@ -130,7 +157,9 @@ const DOCS_RUN: ChildRunLink = {
 
 const WORKER_HELPER: ChildRunLink = {
   kind: "providerChild",
+  runVersion: 1,
   runId: DOCS_RUN_ID,
+  childRunId: "019b7b30-0280-7c3d-8110-cca0117a0172" as RunId,
   childHandle: WORKER_HANDLE,
   state: "running",
   isInBackground: false,
@@ -147,7 +176,9 @@ const WORKER_HELPER: ChildRunLink = {
 
 const EXPLORER_HELPER: ChildRunLink = {
   kind: "providerChild",
+  runVersion: 1,
   runId: DOCS_RUN_ID,
+  childRunId: "019b7b30-0280-7c3d-8110-cca0117a0173" as RunId,
   childHandle: EXPLORER_HANDLE,
   parentChildHandle: WORKER_HANDLE,
   state: "running",

@@ -11,6 +11,8 @@
 
 use std::ops::Range;
 
+use super::{CMD_EXPANSION_LIMIT, FILL_VARIABLE_PREFIX, FillRefusal, fill_variable_name};
+
 /// How cmd.exe's second phase takes one character of the line.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum CharacterReading {
@@ -176,8 +178,19 @@ pub(super) fn keep_through_delayed_expansion(
     line: &str,
     references: &[Range<usize>],
     environment: &[(&str, &str)],
-) -> String {
-    let segments = first_phase(line, environment);
+    private_names: &[&str],
+) -> Result<String, FillRefusal> {
+    let (segments, mut units) =
+        first_phase(line, environment).ok_or(FillRefusal::ExpandedLineTooLong)?;
+    for number in 1..=references.len() {
+        let name = fill_variable_name(number);
+        if let Some(value) = variable_value(environment, &name) {
+            units = units.saturating_sub(name.len() + 2) + value.encode_utf16().count();
+        }
+    }
+    if units > CMD_EXPANSION_LIMIT {
+        return Err(FillRefusal::ExpandedLineTooLong);
+    }
     let mut expanded = String::with_capacity(line.len());
     // Where each character of `expanded` stands in `line`, `None` for a value's.
     let mut written_at = Vec::with_capacity(line.len());
@@ -209,11 +222,11 @@ pub(super) fn keep_through_delayed_expansion(
             Segment::Variable { written, value } => {
                 let value: Vec<&ReadCharacter> =
                     characters.by_ref().take(value.chars().count()).collect();
-                push_variable(&mut kept, written, &value, &reading);
+                push_variable(&mut kept, written, &value, &reading, private_names)?;
             }
         }
     }
-    kept
+    Ok(kept)
 }
 
 /// How cmd.exe's second phase reads `expanded`, the line as the first phase leaves it, in which
@@ -457,13 +470,14 @@ fn push_variable(
     written: &str,
     value: &[&ReadCharacter],
     reading: &LineReading,
-) {
+    private_names: &[&str],
+) -> Result<(), FillRefusal> {
     if value
         .iter()
         .all(|read| !reading.is_read_again(read) || delayed_escape(read).is_empty())
     {
         kept.push_str(written);
-        return;
+        return Ok(());
     }
     let piece = value.first().and_then(|read| read.piece);
     let is_quoted = value
@@ -481,17 +495,39 @@ fn push_variable(
     {
         kept.push_str(written);
     } else {
+        let reference = reference_at(written, 0).expect("the first phase found a reference");
+        let name = &written[reference.name];
+        if name.to_ascii_uppercase().starts_with(FILL_VARIABLE_PREFIX)
+            || private_names
+                .iter()
+                .any(|private| is_same_ignoring_case(private, name))
+        {
+            return Err(FillRefusal::PrivateArgument);
+        }
         for read in value {
             push_kept(kept, read, reading);
         }
     }
+    Ok(())
+}
+
+/// The length of the command after its first expansion, absent beyond the shell's bound.
+pub(super) fn expanded_units(line: &str, environment: &[(&str, &str)]) -> Option<usize> {
+    first_phase(line, environment).map(|(_, units)| units)
 }
 
 /// `line` in runs as cmd.exe's first phase reads it: a `%…%` reference to a name `environment`
 /// defines, then `%`, or `:` and a `~` substring or `=` substitution form, is set in as its value;
 /// an undefined name or a form that does not expand stays as written, and the scan goes on from
 /// the character after its first `%`.
-fn first_phase<'line>(line: &'line str, environment: &[(&str, &str)]) -> Vec<Segment<'line>> {
+fn first_phase<'line>(
+    line: &'line str,
+    environment: &[(&str, &str)],
+) -> Option<(Vec<Segment<'line>>, usize)> {
+    if line.encode_utf16().count() > CMD_EXPANSION_LIMIT {
+        return None;
+    }
+    let mut units = 0;
     let mut segments = Vec::new();
     let mut written_from = 0;
     let mut from = 0;
@@ -513,6 +549,10 @@ fn first_phase<'line>(line: &'line str, environment: &[(&str, &str)]) -> Vec<Seg
                 value
             }
         };
+        units += line[written_from..start].encode_utf16().count() + value.encode_utf16().count();
+        if units > CMD_EXPANSION_LIMIT {
+            return None;
+        }
         segments.push(Segment::Written {
             start: written_from,
             text: &line[written_from..start],
@@ -528,7 +568,8 @@ fn first_phase<'line>(line: &'line str, environment: &[(&str, &str)]) -> Vec<Seg
         start: written_from,
         text: &line[written_from..],
     });
-    segments
+    units += line[written_from..].encode_utf16().count();
+    (units <= CMD_EXPANSION_LIMIT).then_some((segments, units))
 }
 
 /// The reference cmd.exe's first phase reads from the `%` at `start` in `line` where its name is
@@ -668,6 +709,10 @@ fn substituted(value: &str, search: &str, replace: &str, is_through_first: bool)
                 return format!("{replace}{}", &rest[window_end..]);
             }
             result.push_str(replace);
+            // Three UTF-8 bytes per UTF-16 unit is the largest text the shell can still take.
+            if result.len() > 3 * CMD_EXPANSION_LIMIT {
+                return result;
+            }
             rest = &rest[window_end..];
             continue;
         }

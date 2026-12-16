@@ -17,6 +17,7 @@ use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::driver::methods::{
     PROVIDER_WIRE_HANDLE_MAX_LEN, PROVIDER_WIRE_REASON_MAX_LEN, PROVIDER_WIRE_TOKEN_MAX_LEN,
 };
+use crate::provider::id::ProviderId;
 use crate::provider::tool_call::ToolCallAction;
 use crate::run::failure_cause::RunFailureCause;
 use crate::run::id::RunId;
@@ -81,6 +82,8 @@ macro_rules! run_create_request {
             /// The session.
             pub session_id: SessionId,
             $($target)*
+            /// The person's instruction that opens the run.
+            pub content: MessageContent,
             /// The key that makes a repeated create one run.
             pub client_idempotency_key: ClientUuid,
             /// The run the new run is a child of.
@@ -239,6 +242,10 @@ pub struct ChildRunFailureReason {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct ChildRunHead {
+    /// The provider the child runs on.
+    pub provider_name: ProviderId,
+    /// Whether the child can take a steer, including after a resumable end.
+    pub can_steer: bool,
     /// The name the row starts with: a run's agent's name, or for a provider's helper the role its
     /// provider started it in, as the provider wrote it, never its nickname; `null` where neither
     /// is stored.
@@ -320,6 +327,10 @@ pub enum ChildRunLink {
     Run {
         /// The child run.
         child_run_id: RunId,
+        /// Its queue's handle.
+        child_handle: ChildHandle,
+        /// The child's version for run controls.
+        run_version: SafeInt<0>,
         /// Its parent run; never the child itself.
         #[schemars(extend("type" = "string", "not" = { "const": { "$data": "1/childRunId" } }))]
         parent_run_id: RunId,
@@ -333,7 +344,12 @@ pub enum ChildRunLink {
     },
     /// A provider's own helper inside its parent's run.
     ProviderChild {
-        /// The run it runs in.
+        /// The helper's newest own run, whose transcript the pane opens.
+        child_run_id: RunId,
+        /// The carrying run's version for helper controls.
+        run_version: SafeInt<0>,
+        /// The carrying run, addressed with the handle for controls.
+        #[schemars(extend("type" = "string", "not" = { "const": { "$data": "1/childRunId" } }))]
         run_id: RunId,
         /// Its handle.
         child_handle: ChildHandle,
@@ -368,8 +384,12 @@ fn no_run_is_its_own_parent(link: &ChildRunLink, (): &()) -> garde::Result {
             child_run_id,
             parent_run_id,
             ..
+        }
+        | ChildRunLink::ProviderChild {
+            child_run_id,
+            run_id: parent_run_id,
+            ..
         } => refuse_self_parenting_run(child_run_id, parent_run_id),
-        ChildRunLink::ProviderChild { .. } => Ok(()),
     }
 }
 
@@ -456,7 +476,11 @@ methods! {
             mutating: true,
             params: AgentRunCreateRequest,
             result: AgentRunCreateResponse,
-            refusals: [SessionNotFound, AgentNotFound, AgentRunNotFound, AgentDefinitionNotFound],
+            refusals: [
+                SessionNotFound, AgentNotFound, AgentRunNotFound, AgentDefinitionNotFound,
+                AgentDefinitionUnreadable, AgentDefinitionResolutionRefused, AgentProviderAxisInvalid,
+                ProviderAccountNotRegistered, ProviderUnavailable,
+            ],
         },
         /// Reads the session's whole agent tree.
         AgentChildRunLinkList = query "agent.childRunLink.list" {

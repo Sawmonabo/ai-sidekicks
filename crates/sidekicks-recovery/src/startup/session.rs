@@ -20,7 +20,9 @@ use sidekicks_session::run::restart::read_has_own_stop;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use tokio_util::sync::CancellationToken;
 
+use crate::divergence::RecoveryDecisionError;
 use crate::restart_settle::LiveRunsEnd;
+use crate::resumed_runs::ResumedRunsFinalizeError;
 use crate::startup::{PassFailure, PassTally, StartupRecovery};
 
 // How a session's resume ended for the runs it did not leave live: the runs it took, the
@@ -77,7 +79,10 @@ impl StartupRecovery {
             .restart_settle
             .settle_live(session_id, &resume.resumed, end, None, Some(stop))
             .await?;
+        let halted = status.halted_count(&session_id, &resume.resumed);
+        tally.halted += halted;
         tally.restart.add(settled.tally);
+        tally.restart.resumed -= halted;
         // The runs are settled; their turns end on the provider off the pass, which only waits
         // for the driver to hold the session, so no run reaches it before the work.
         let kept_turns_ending = if resume.kept_turns.is_empty() {
@@ -221,6 +226,24 @@ impl StartupRecovery {
                 ResumeRefusal {
                     recovery_condition: RecoveryCondition::RecoveryNeeded,
                     provider_words: read_provider_failure_words(&refused).cloned(),
+                }
+            }
+            Err(ProviderSessionError::ResumedRuns { cause, .. })
+                if matches!(
+                    cause.downcast_ref::<ResumedRunsFinalizeError>(),
+                    Some(ResumedRunsFinalizeError::Compare(
+                        RecoveryDecisionError::Driver(_)
+                    ))
+                ) =>
+            {
+                tracing::warn!(
+                    %session_id,
+                    error = cause.as_ref() as &(dyn Error + 'static),
+                    "the provider could not read or release its resumed conversation"
+                );
+                ResumeRefusal {
+                    recovery_condition: RecoveryCondition::RecoveryNeeded,
+                    provider_words: read_provider_failure_words(cause.as_ref()).cloned(),
                 }
             }
             Err(ProviderSessionError::NoConversation { .. }) => {

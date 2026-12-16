@@ -6,6 +6,7 @@ use std::borrow::Cow;
 
 use rusqlite::types::Value;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::workflow::definition::builder::{
     WorkflowBackgroundBrowserUpdateRequest, WorkflowBackgroundBrowserUpdateResponse,
     WorkflowDefinitionSettingResponse, WorkflowLayoutUpdateRequest,
@@ -13,7 +14,9 @@ use sidekicks_contracts::workflow::definition::builder::{
     WorkflowPinDataUpdateRequest, WorkflowPinDataUpdateResponse, WorkflowProviderUpdateRequest,
     WorkflowProviderUpdateResponse, WorkflowTagsUpdateRequest,
 };
-use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use sidekicks_contracts::workflow::definition::document::{WorkflowDefinitionId, WorkflowDocument};
+use sidekicks_contracts::workflow::definition::item::WorkflowPinnedItem;
+use sidekicks_contracts::workflow::definition::layout::WorkflowDrawing;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::writer::WriteError;
 
@@ -45,11 +48,33 @@ const UPDATE_PIN_DATA_SQL: &str = "UPDATE workflow_definitions SET pin_data_json
   ), updated_at = @updated_at
   WHERE id = @definition_id AND deleted_at IS NULL";
 
+/// The portable layout written at a save. The ranker runs off the socket thread.
+pub(super) async fn canvas_json(
+    document: &WorkflowDocument,
+) -> Result<String, WorkflowDefinitionStoreError> {
+    if let Some(layout) = &document.layout {
+        return Ok(json_text(layout));
+    }
+    let drawing = WorkflowDrawing::from(document);
+    let layout = tokio::task::spawn_blocking(move || drawing.layout(None))
+        .await
+        .map_err(WorkflowDefinitionStoreError::LayoutInterrupted)??;
+    Ok(json_text(&layout))
+}
+
+/// An empty pin map leaves the same value as unpinning the last node.
+pub(super) fn stored_pin_data_json(
+    pin_data: Option<&Record<String, Vec<WorkflowPinnedItem>>>,
+) -> Option<String> {
+    pin_data
+        .filter(|pin_data| !pin_data.as_map().is_empty())
+        .map(json_text)
+}
+
 impl WorkflowDefinitionStore {
     /// Stores the canvas layout on the definition, minting no version; saved versions keep the
     /// layout they were written with. Each setting fails with
     /// [`WorkflowDefinitionStoreError::NotFound`] for a workflow not in the library.
-    #[expect(dead_code, reason = "the workflow builder's settings handlers")]
     pub(crate) async fn update_layout(
         &self,
         request: &WorkflowLayoutUpdateRequest,
@@ -63,7 +88,6 @@ impl WorkflowDefinitionStore {
     }
 
     /// Replaces the workflow's tags, minting no version.
-    #[expect(dead_code, reason = "the workflow builder's settings handlers")]
     pub(crate) async fn update_tags(
         &self,
         request: &WorkflowTagsUpdateRequest,
@@ -77,7 +101,6 @@ impl WorkflowDefinitionStore {
     }
 
     /// Sets the level every run of the workflow uses, minting no version.
-    #[expect(dead_code, reason = "the workflow builder's settings handlers")]
     pub(crate) async fn update_permission_level(
         &self,
         request: &WorkflowPermissionLevelUpdateRequest,
@@ -96,7 +119,6 @@ impl WorkflowDefinitionStore {
     }
 
     /// Sets the background browser every later run of the workflow uses, minting no version.
-    #[expect(dead_code, reason = "the workflow builder's settings handlers")]
     pub(crate) async fn update_background_browser(
         &self,
         request: &WorkflowBackgroundBrowserUpdateRequest,
@@ -115,7 +137,6 @@ impl WorkflowDefinitionStore {
     }
 
     /// Sets the provider every run of the workflow starts with, minting no version.
-    #[expect(dead_code, reason = "the workflow builder's settings handlers")]
     pub(crate) async fn update_provider(
         &self,
         request: &WorkflowProviderUpdateRequest,
@@ -133,7 +154,6 @@ impl WorkflowDefinitionStore {
     }
 
     /// Pins items onto one node, or unpins it with `None`, minting no version.
-    #[expect(dead_code, reason = "the workflow builder's settings handlers")]
     pub(crate) async fn update_pin_data(
         &self,
         request: &WorkflowPinDataUpdateRequest,

@@ -180,6 +180,7 @@ impl NodeExecutor for ScriptedExecutor {
                         session_id: context.session_id,
                         step: context.step.clone(),
                         node_key: context.node_key.clone(),
+                        working_folder: context.working_folder.clone(),
                         permission_level: context.permission_level,
                         params: Map::clone(&params),
                     }))
@@ -302,6 +303,7 @@ fn settlement_json(settlement: &StepSettlement) -> Value {
             cost,
             log_lines,
             run_variables,
+            ..
         } => {
             let run_variables: Map<String, Value> = run_variables
                 .iter()
@@ -320,6 +322,9 @@ fn settlement_json(settlement: &StepSettlement) -> Value {
                 StepFailure::Failed(error) => {
                     serde_json::to_value(error).expect("a step failure writes")
                 }
+                StepFailure::Process { error, exit } => {
+                    json!({"error": error, "processExit": exit})
+                }
                 StepFailure::EndsRun(error) => {
                     let error = serde_json::to_value(error).expect("a step failure writes");
                     json!({ "endsRun": error })
@@ -328,6 +333,8 @@ fn settlement_json(settlement: &StepSettlement) -> Value {
             };
             json!({ "failed": { "failure": failure, "logLines": log_lines } })
         }
+        StepSettlement::ChainHeld => json!("chainHeld"),
+        StepSettlement::Timer(resume_at) => json!({"timer":resume_at}),
         StepSettlement::Stopped => json!("stopped"),
         StepSettlement::PersonWait {
             wait,

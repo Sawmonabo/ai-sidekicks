@@ -7,7 +7,7 @@ import type {
   AgentProviderBinding,
 } from "@ai-sidekicks/contracts/agent/definition";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
-import type { ResolvedAgent } from "@ai-sidekicks/contracts/run/queued";
+import type { AgentSubscribeEntry } from "@ai-sidekicks/contracts/agent/methods";
 import type { SessionCreatedPayload } from "@ai-sidekicks/contracts/session/events";
 import type { SessionId, UserId } from "@ai-sidekicks/contracts/session/id";
 import type { SessionShape } from "@ai-sidekicks/contracts/session/methods";
@@ -90,7 +90,7 @@ export function composeSessionCreatedPayload(
  * The definition holds only empty defaults (no tool list, instructions or goal)
  * because no scenario reads them.
  */
-export function composeResolvedAgent(input: ResolvedAgentInput): ResolvedAgent {
+export function composeResolvedAgent(input: ResolvedAgentInput): AgentSubscribeEntry {
   const { agent } = input;
   if (agent.definitionId === undefined) {
     throw new RangeError(`agent ${agent.agentId} names no saved definition to be started from`);
@@ -105,6 +105,10 @@ export function composeResolvedAgent(input: ResolvedAgentInput): ResolvedAgent {
       resolvedBinding: binding,
       accentHue: null,
       toolAllowlist: null,
+      memoryScope: null,
+      memoryName: null,
+      hooks: null,
+      turnCap: null,
       instructions: "",
       goal: null,
     },

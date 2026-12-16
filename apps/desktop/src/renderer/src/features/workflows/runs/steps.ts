@@ -15,12 +15,9 @@ export interface NodePass {
   readonly pass: number;
 }
 
-/**
- * Whether a wait needs a person to answer it, which is what turns it amber. A spent account
- * resumes by itself, so it is the one cause that needs nobody.
- */
+/** Whether this wait needs a person. Spent accounts and timers resume by themselves. */
 export function isPersonWaitCause(cause: WorkflowWaitCause | undefined): boolean {
-  return cause !== undefined && cause !== "account";
+  return cause !== undefined && cause !== "account" && cause !== "timer";
 }
 
 /** Whether `step` ran after `current` by execution order; anything is later than nothing. */

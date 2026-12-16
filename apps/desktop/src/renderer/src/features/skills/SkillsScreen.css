@@ -1,0 +1,326 @@
+.meridian-skills {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  block-size: 100%;
+  min-inline-size: 0;
+  font-size: var(--meridian-text-sm);
+  overflow-wrap: anywhere;
+  container: skills / inline-size;
+}
+
+.meridian-skills-header,
+.meridian-skills-inline,
+.meridian-skills-search,
+.meridian-skills-choice,
+.meridian-skills-files li,
+.meridian-skills-error {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-2);
+  align-items: center;
+  min-inline-size: 0;
+}
+
+.meridian-skills-header {
+  gap: var(--meridian-space-3);
+  padding: var(--meridian-space-4) var(--meridian-space-6);
+  border-block-end: 1px solid var(--meridian-edge);
+}
+
+.meridian-skills-header h1 {
+  flex: 1;
+  margin: 0;
+  font-size: var(--meridian-text-xl);
+  letter-spacing: var(--meridian-tracking-heading);
+  min-inline-size: 0;
+  text-overflow: ellipsis;
+  overflow: hidden;
+  white-space: nowrap;
+}
+
+.meridian-skills-header h1:has(+ .meridian-skills-count) {
+  flex: none;
+}
+.meridian-skills-count {
+  margin-inline-end: auto;
+  color: var(--meridian-text-muted);
+  font-variant-numeric: tabular-nums;
+}
+
+.meridian-skills-search {
+  color: var(--meridian-text-muted);
+  background: var(--meridian-surface);
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  border: 1px solid var(--meridian-edge-strong);
+  border-radius: var(--meridian-radius-md);
+  flex-wrap: nowrap;
+}
+
+.meridian-skills-search input {
+  min-inline-size: 0;
+  border: none;
+  background: transparent;
+  color: var(--meridian-text);
+  font: inherit;
+}
+
+.meridian-skills-search kbd,
+.meridian-skills code {
+  font-family: var(--meridian-font-mono);
+}
+
+.meridian-skills-primary {
+  color: var(--meridian-accent-text);
+  border-color: var(--meridian-accent);
+  background: var(--meridian-surface);
+}
+
+.meridian-skills-primary:disabled {
+  color: var(--meridian-text-faint);
+  border-color: var(--meridian-edge);
+}
+
+.meridian-skills-scroll {
+  flex: 1;
+  min-block-size: 0;
+  overflow: auto;
+  padding: var(--meridian-space-5) var(--meridian-space-6) var(--meridian-space-8);
+}
+
+.meridian-skills-scroll p {
+  margin: 0;
+}
+.meridian-skills-scroll h2 {
+  font-size: var(--meridian-text-md);
+  margin-block-start: var(--meridian-space-6);
+}
+.meridian-skills-caption {
+  font-weight: 600;
+  padding-block-end: var(--meridian-space-1);
+}
+
+.meridian-skills-note,
+.meridian-skills-availability,
+.meridian-skills-origin {
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+}
+
+.meridian-skills-origin {
+  background: var(--meridian-surface-sunken);
+  border-radius: var(--meridian-radius-sm);
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+}
+
+.meridian-skills-stack,
+.meridian-skills-open,
+.meridian-skills-availability,
+.meridian-skills-body,
+.meridian-skills-files,
+.meridian-skills-prompt,
+.meridian-skills-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+  min-inline-size: 0;
+}
+
+.meridian-skills-rows,
+.meridian-skills-files ul {
+  list-style: none;
+  padding: 0;
+  margin: 0;
+}
+
+.meridian-skills-rows {
+  margin-block-start: var(--meridian-space-4);
+  border-block-end: 1px solid var(--meridian-edge);
+}
+
+.meridian-skills-row {
+  display: grid;
+  position: relative;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: start;
+  gap: var(--meridian-space-3);
+  border-block-start: 1px solid var(--meridian-edge);
+  padding: var(--meridian-space-4) var(--meridian-space-2);
+  content-visibility: auto;
+  contain-intrinsic-block-size: auto 9rem;
+}
+
+.meridian-skills-open,
+.meridian-skills-file {
+  appearance: none;
+  min-inline-size: 0;
+  padding: 0;
+  font: inherit;
+  color: inherit;
+  text-align: start;
+  overflow-wrap: anywhere;
+  border: none;
+  background: none;
+  cursor: pointer;
+}
+
+/* The row opens from its tile or whitespace too. Its independent controls stay above the hit area. */
+.meridian-skills-open::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+}
+
+.meridian-skills-row .meridian-skills-choice {
+  position: relative;
+}
+.meridian-skills-open {
+  gap: var(--meridian-space-1);
+}
+.meridian-skills-open > :first-child code {
+  font-weight: 600;
+}
+.meridian-skills-open:hover > :first-child code {
+  color: var(--meridian-accent-text);
+}
+.meridian-skills-availability {
+  gap: var(--meridian-space-1);
+}
+.meridian-skills-availability code {
+  color: var(--meridian-text);
+}
+
+.meridian-skills-tile,
+.meridian-skills-choice {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-sm);
+  color: var(--meridian-text-muted);
+  background: var(--meridian-surface);
+  font: inherit;
+}
+
+.meridian-skills-tile {
+  padding: var(--meridian-space-2);
+  color: var(--meridian-text);
+}
+.meridian-skills-choice:not([aria-disabled="true"]) {
+  cursor: pointer;
+}
+.meridian-skills-choice[aria-pressed="true"] {
+  border-color: var(--meridian-accent);
+  color: var(--meridian-accent-text);
+  background: color-mix(in srgb, var(--meridian-accent) 10%, var(--meridian-surface));
+}
+
+.meridian-skills-choice:not([aria-disabled="true"]):hover,
+.meridian-skills-primary:not(:disabled):hover,
+.meridian-skills-row:has(.meridian-skills-open:hover),
+.meridian-skills-files li:hover {
+  background: var(--meridian-hover);
+}
+
+.meridian-skills-warning {
+  color: var(--meridian-amber-text);
+}
+.meridian-skills-error {
+  color: var(--meridian-red-text);
+  font-size: var(--meridian-text-xs);
+  justify-content: space-between;
+}
+
+.meridian-skills-skeleton i {
+  display: block;
+  margin-block: var(--meridian-space-4);
+  block-size: 5rem;
+  background: var(--meridian-surface-sunken);
+  border-radius: var(--meridian-radius-md);
+}
+
+.meridian-skills-editor {
+  gap: var(--meridian-space-4);
+}
+.meridian-skills-fields,
+.meridian-skills-columns {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 2fr);
+  gap: var(--meridian-space-4);
+  align-items: start;
+}
+
+.meridian-skills-columns {
+  grid-template-columns: minmax(15rem, 1fr) minmax(0, 2fr);
+  padding-block: var(--meridian-space-4);
+  border-block: 1px solid var(--meridian-edge);
+}
+
+.meridian-skills-editor :is(select, input) {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+.meridian-skills-editor input {
+  inline-size: 100%;
+}
+.meridian-skills-files strong {
+  margin-inline-end: auto;
+}
+.meridian-skills-files li {
+  padding: var(--meridian-space-2);
+  border-radius: var(--meridian-radius-sm);
+}
+
+.meridian-skills-files li[data-current="true"] {
+  color: var(--meridian-accent-text);
+  background: var(--meridian-surface-sunken);
+  box-shadow: inset var(--meridian-leading-edge) 0 var(--meridian-accent);
+}
+
+.meridian-skills-file {
+  flex: 1;
+  font-size: var(--meridian-text-xs);
+}
+.meridian-skills-file-actions {
+  display: flex;
+  gap: var(--meridian-space-2);
+}
+.meridian-skills-text {
+  --meridian-text-box-padding: var(--meridian-space-3);
+  font-family: var(--meridian-font-sans);
+  font-size: var(--meridian-text-md);
+  resize: vertical;
+}
+
+.meridian-skills-code {
+  font-family: var(--meridian-font-mono);
+  font-size: var(--meridian-text-sm);
+}
+.meridian-skills-prompt {
+  inline-size: 100%;
+}
+
+@media (hover: hover) and (pointer: fine) {
+  .meridian-skills-files li:not(:hover, :focus-within) .meridian-skills-file-actions {
+    opacity: 0;
+  }
+}
+
+@container skills (width < 46rem) {
+  .meridian-skills-columns,
+  .meridian-skills-fields {
+    grid-template-columns: minmax(0, 1fr);
+  }
+  .meridian-skills-header,
+  .meridian-skills-scroll {
+    padding-inline: var(--meridian-space-3);
+  }
+  .meridian-skills-search {
+    flex: 1 1 100%;
+    order: 1;
+  }
+  .meridian-skills-search input {
+    flex: 1;
+  }
+}

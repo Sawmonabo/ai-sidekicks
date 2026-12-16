@@ -28,7 +28,11 @@ import type {
   TerminalFlowControlUpdateResponse,
 } from "@ai-sidekicks/contracts/terminal";
 
-import { FILE_PATH_METHODS, mayOfferPathsToOpen } from "#main/bridge/file-path/relay.js";
+import {
+  eventFileOffers,
+  FILE_PATH_METHODS,
+  mayOfferPathsToOpen,
+} from "#main/bridge/file-path/relay.js";
 import { pageSafeMessage } from "#main/bridge/page-safe-message.js";
 import type { DaemonSubscriptionEnd } from "#shared/daemon/forwarding.js";
 import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
@@ -559,7 +563,7 @@ class ClientHelper {
     return addonCallId;
   }
 
-  /** A served reply, with the tokens main minted for the paths it offers when the swap said so. */
+  /** A page needs no request swap. Ask main only when the page offers a file. */
   async #served(
     channel: Channel,
     callId: number,
@@ -574,7 +578,14 @@ class ClientHelper {
       json: reply.json,
       attachments: reply.attachments,
     } as const;
-    if (replyAsk === undefined || channel.windowId === undefined) {
+    if (channel.windowId === undefined) {
+      return served;
+    }
+    if (replyAsk === undefined) {
+      if (mayOfferPathsToOpen(method, reply.json)) {
+        const fileRefs = await this.#mintEventPaths(channel.windowId, method, params, reply.json);
+        return { ...served, fileRefs };
+      }
       return served;
     }
     const minted = await this.#askMain<"filePaths.minted">({
@@ -699,7 +710,7 @@ class ClientHelper {
       windowId !== undefined &&
       event.value !== undefined &&
       mayOfferPathsToOpen(held.method, event.value.json)
-        ? this.#mintFramePaths(windowId, held, event.value.json)
+        ? this.#mintEventPaths(windowId, held.method, held.params, event.value.json)
         : undefined;
     if (minted === undefined && held.waiting === undefined) {
       this.#tell(channel, streamId, held, event, undefined);
@@ -717,19 +728,20 @@ class ClientHelper {
     });
   }
 
-  /** Main's tokens for the paths one of a window's stream frames offers, keyed by the path. */
-  async #mintFramePaths(
+  /** Main's tokens for the paths in a stream frame or transcript page. */
+  async #mintEventPaths(
     windowId: number,
-    held: HeldStream,
+    method: string,
+    params: unknown,
     json: string,
   ): Promise<Readonly<Record<string, FilePathRef>>> {
     const minted = await this.#askMain<"filePaths.minted">({
       kind: "filePaths.mint",
       askId: this.#nextAskId++,
       windowId,
-      method: held.method,
-      params: held.params,
-      value: JSON.parse(json),
+      method,
+      params,
+      value: eventFileOffers(method, JSON.parse(json)),
     });
     return minted.fileRefs;
   }

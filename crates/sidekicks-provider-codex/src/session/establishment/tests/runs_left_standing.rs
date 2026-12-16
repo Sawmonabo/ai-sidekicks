@@ -14,16 +14,8 @@ use crate::service::supervisor::test_service::{
 };
 use crate::session::test_fixture::TestCodexSession;
 
-// No turn continues a run the rows leave as it stands: a cut turn listed over, one stopped with its
-// end time, a lead pausing, a lead waiting on the person, a lead held for a helper at any depth
-// beneath it, a paused lead with no open turn, and the same listing on a service the daemon only
-// joined, where Codex continues its own. No end is written; a lead held on the person answers
-// `Waiting` and a cut pausing lead `Gone`, both with the cut turn unbound, as is every held helper
-// `Waiting`; the rest answer as Codex's listing has it. Every lead keeps its deliveries' binding.
-// Killed by the held arm dropped (`Waiting` reads `EndedByProvider`), by the pausing arm dropped
-// (`Gone` reads `EndedByProvider`), by the cut turn bound for a held or pausing lead, by the
-// binding kept only with a bound turn (the turnless cases), by the direct-child helper read kept
-// (the grandchild case sends a `turn/start`), and by a held helper answered `Gone`.
+// The lead still waits on a paused helper. The hook died with the daemon, so only a fresh
+// message can wake that helper, while a helper held on an answer stays waiting.
 #[rstest]
 #[case::listed_completed(
     json!([{"id": CUT_TURN, "items": [], "status": "completed", "completedAt": 1_767_000_000}]),
@@ -121,7 +113,7 @@ async fn no_turn_continues_a_run_the_rows_leave_as_it_stands(
     let mut live_runs = vec![lead];
     // Each helper beneath the one before, the first beneath the lead.
     let mut helper_run_ids = Vec::new();
-    for (depth, helper_state) in helper_states.into_iter().enumerate() {
+    for (depth, helper_state) in helper_states.iter().copied().enumerate() {
         let helper_run_id = new_run_id();
         live_runs.push(LiveRunResume {
             run_id: helper_run_id,
@@ -149,11 +141,13 @@ async fn no_turn_continues_a_run_the_rows_leave_as_it_stands(
 
     assert_eq!(adoption.turn_starts, Vec::<Value>::new());
     assert_eq!(adoption.answer_of(run_id), lead_answer);
-    for helper_run_id in &helper_run_ids {
-        assert_eq!(
-            adoption.answer_of(*helper_run_id),
+    for (helper_run_id, state) in helper_run_ids.iter().zip(helper_states) {
+        let expected = if state == RunState::Paused {
+            ProviderTurnAnswer::Gone
+        } else {
             ProviderTurnAnswer::Waiting
-        );
+        };
+        assert_eq!(adoption.answer_of(*helper_run_id), expected);
     }
     assert_eq!(turn_ends(&session.engine.calls()), (Vec::new(), Vec::new()));
     let established = adoption.established.expect("the session is established");

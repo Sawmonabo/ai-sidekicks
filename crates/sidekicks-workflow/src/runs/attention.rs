@@ -16,38 +16,57 @@ use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, safe_int_column, text_column,
 };
 
-use crate::runs::record::{GOING_RUN_STATUSES_SQL, column};
+use crate::runs::record::{GOING_RUN_STATUSES_SQL, chain_question_waiting_condition, column};
 use crate::runs::spent_account::{SpentAccountColumns, spent_account_columns};
 
 /// The statements a `WorkflowRunAttentionList` prepares on a read connection: the person waits
 /// and the account waits.
 pub const WORKFLOW_RUN_ATTENTION_STATEMENT_CAPACITY: usize = 2;
 
-// Waiting steps are read only in going runs, the set the runs table's partial status index holds.
-// A run with several steps waiting on a person is one line, named by the step that waits longest.
+// Group a held start under the first run, where the question can be answered. A trigger can
+// join a chain whose first run has ended and its held start has no step of its own.
 static PERSON_WAITS_SQL: LazyLock<String> = LazyLock::new(|| {
     let waiting = <&'static str>::from(WorkflowStepStatus::Waiting);
     let account = <&'static str>::from(WorkflowWaitCause::Account);
+    let timer = <&'static str>::from(WorkflowWaitCause::Timer);
+    let chain = <&'static str>::from(WorkflowWaitCause::Chain);
     format!(
-        "SELECT run_id, wait_cause, waiting_since, workflow_name, step_name
-  FROM (
-    SELECT step.workflow_run_id AS run_id, step.wait_cause, step.wait_started_at AS waiting_since,
-      json_extract(version.definition_body, '$.name') AS workflow_name,
+        "WITH candidates AS (
+    SELECT CASE step.wait_cause WHEN '{chain}' THEN run.chain_root_run_id ELSE run.id END AS run_id,
+      step.wait_cause, step.wait_started_at AS waiting_since, step.execution_index AS position,
       (SELECT json_extract(node.value, '$.name')
          FROM json_each(version.definition_body, '$.nodes') AS node
-        WHERE json_extract(node.value, '$.id') = step.node_id) AS step_name,
-      ROW_NUMBER() OVER (
-        PARTITION BY step.workflow_run_id ORDER BY step.wait_started_at, step.execution_index
-      ) AS place_in_run
+        WHERE json_extract(node.value, '$.id') = step.node_id) AS step_name
     FROM workflow_runs AS run
     JOIN workflow_versions AS version ON version.id = run.workflow_version_id
     JOIN workflow_steps AS step ON step.workflow_run_id = run.id
-    WHERE run.status IN ({going})
-      AND step.status = '{waiting}' AND step.wait_cause <> '{account}'
+    WHERE run.status IN ({going}) AND step.status = '{waiting}'
+      AND step.wait_cause NOT IN ('{account}', '{timer}')
+    UNION ALL
+    SELECT json_extract(held.value_json, '$.chain.chainRootRunId'), '{chain}', held.updated_at, 0,
+      json_extract(definition.definition_body, '$.trigger.name')
+    FROM workflow_node_state AS held
+    JOIN workflow_triggers AS trigger ON trigger.definition_id = held.definition_id
+      AND trigger.node_id = held.node_id AND trigger.enabled = 1
+    JOIN workflow_definitions AS definition ON definition.id = held.definition_id
+    WHERE held.node_id <> '' AND held.key GLOB 'chain:*'
+  ), ranked AS (
+    SELECT candidate.*, ROW_NUMBER() OVER (
+        PARTITION BY candidate.run_id
+        ORDER BY candidate.waiting_since, candidate.position, candidate.step_name
+      ) AS place_in_run
+    FROM candidates AS candidate
+    WHERE candidate.wait_cause <> '{chain}' OR {chain_wait}
   )
-  WHERE place_in_run = 1
-  ORDER BY waiting_since, run_id",
+  SELECT ranked.run_id, ranked.wait_cause, ranked.waiting_since,
+    json_extract(version.definition_body, '$.name') AS workflow_name, ranked.step_name
+  FROM ranked
+  JOIN workflow_runs AS owner ON owner.id = ranked.run_id
+  JOIN workflow_versions AS version ON version.id = owner.workflow_version_id
+  WHERE ranked.place_in_run = 1
+  ORDER BY ranked.waiting_since, ranked.run_id",
         going = *GOING_RUN_STATUSES_SQL,
+        chain_wait = chain_question_waiting_condition("candidate.run_id"),
     )
 });
 
@@ -130,13 +149,11 @@ pub(crate) enum WorkflowRunAttentionError {
 
 /// Reads the runs-needing-you section that the Runs tab and `Next waiting` walk, on one of the
 /// daemon's read connections.
-#[expect(dead_code, reason = "the workflow.run.attention.list handler")]
 pub(crate) struct WorkflowRunAttentionList<'connection> {
     /// A read-only connection.
     reader: &'connection Connection,
 }
 
-#[expect(dead_code, reason = "the workflow.run.attention.list handler")]
 impl<'connection> WorkflowRunAttentionList<'connection> {
     /// A list reading through `reader`, one of the daemon's read-only connections.
     pub(crate) fn new(reader: &'connection Connection) -> Self {

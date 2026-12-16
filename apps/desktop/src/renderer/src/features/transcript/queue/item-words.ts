@@ -6,6 +6,7 @@
 
 import type { QueueItemSummary } from "@ai-sidekicks/contracts/run/queue";
 
+import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 import type { DraftHandBack } from "#renderer/store/session/composer-requests.js";
 import { COMPACT_COMMAND_NAME } from "#renderer/lib/compaction.js";
 
@@ -27,20 +28,30 @@ export function waitingRowNounOf(item: WaitingRowItem): string {
   return WAITING_ROW_NOUNS[item.kind];
 }
 
-/** A failed delivery returns every attachment by id and every available chip by name. */
+/** The exact message extras a retry resends and a hand-back puts into the draft. */
+export function queueMessageExtras(
+  item: Extract<QueueItemSummary, { kind: "message" }>,
+): SessionDraftExtras {
+  const { attachments, skills, workspaceId, outputSpeedForTurn } = item;
+  return {
+    ...(attachments === undefined
+      ? {}
+      : { attachments: attachments.map((file) => file.artifactId) }),
+    ...(skills === undefined ? {} : { skills }),
+    ...(workspaceId === undefined ? {} : { workspaceId }),
+    ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
+  };
+}
+
+/** Even a message of words alone must save the draft it returns to. */
 export function handBackOf(item: Extract<QueueItemSummary, { kind: "message" }>): DraftHandBack {
-  const attachments = item.attachments ?? [];
   return {
     words: item.content,
-    ...(attachments.length === 0
-      ? {}
-      : {
-          sent: {
-            extras: { attachments: attachments.map((file) => file.artifactId) },
-            files: attachments,
-            callFormByPick: new Map(),
-          },
-        }),
+    sent: {
+      extras: queueMessageExtras(item),
+      files: item.attachments ?? [],
+      callFormByPick: new Map(),
+    },
   };
 }
 

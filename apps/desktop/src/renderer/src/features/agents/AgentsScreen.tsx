@@ -1,0 +1,74 @@
+import { lazy, Suspense, useState } from "react";
+import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
+import type { ScreenContext } from "#renderer/registries/screens/context.js";
+import { PendingScreenBody } from "#renderer/registries/screens/PendingScreenBody.js";
+import { agentDefinitionFeedFor } from "#renderer/services/daemon/definitions.js";
+import { useAgentDefinitions } from "#renderer/store/agents/hooks/useAgentDefinitions.js";
+import { AgentLibrary } from "./library/AgentLibrary.js";
+import "./AgentsScreen.css";
+
+const Editor = lazy(async () => ({
+  default: (await import("./editor/AgentEditor.js")).AgentEditor,
+}));
+const Plugins = lazy(async () => ({
+  default: (await import("./plugins/PluginsScreen.js")).PluginsScreen,
+}));
+
+/** Keep the search and its live registry as a definition replaces the library. */
+export function Body(context: ScreenContext): React.JSX.Element {
+  const { route, frameStore, bridge, hasServiceAnswered } = context;
+  const [query, setQuery] = useState("");
+  const [copy, setCopy] = useState<AgentDefinitionListEntry>();
+  const [returnTo, setReturnTo] = useState<string>();
+  const reading = useAgentDefinitions(agentDefinitionFeedFor(bridge), hasServiceAnswered);
+  if (route.kind !== "sidekicks" && route.kind !== "sidekicks-plugins")
+    throw new Error("The Sidekicks screen requires a Sidekicks address.");
+  if (!hasServiceAnswered)
+    return (
+      <section className="meridian-agents">
+        <header className="meridian-agent-head">
+          <h1>Sidekicks</h1>
+        </header>
+      </section>
+    );
+  if (route.kind === "sidekicks-plugins")
+    return (
+      <Suspense fallback={<PendingScreenBody />}>
+        <Plugins />
+      </Suspense>
+    );
+  return (
+    <section className="meridian-agents" aria-label="Sidekicks">
+      {route.definition === undefined ? (
+        <AgentLibrary
+          frameStore={frameStore}
+          query={query}
+          onSearch={setQuery}
+          reading={reading}
+          returnTo={returnTo}
+          onFocused={() => setReturnTo(undefined)}
+          onNew={(source) => {
+            setCopy(source);
+            frameStore.navigate({ kind: "sidekicks", definition: "new" });
+          }}
+        />
+      ) : (
+        <Suspense fallback={<PendingScreenBody />}>
+          <Editor
+            context={context}
+            key={route.definition === "new" ? "new" : route.definitionId}
+            frameStore={frameStore}
+            reading={reading}
+            definitionId={route.definition === "saved" ? route.definitionId : undefined}
+            source={route.definition === "new" ? copy : undefined}
+            onReturn={(id, saved) => {
+              setCopy(undefined);
+              setReturnTo(id);
+              if (saved) setQuery("");
+            }}
+          />
+        </Suspense>
+      )}
+    </section>
+  );
+}

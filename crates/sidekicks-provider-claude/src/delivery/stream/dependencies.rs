@@ -23,6 +23,7 @@ use crate::delivery::dialogs::ClaudeProviderDialogs;
 use crate::delivery::reviewer::ClaudeReviewerCapture;
 use crate::goals::endings::ClaudeGoalEndings;
 use crate::hooks::command_capture::ClaudeCommandWindows;
+use crate::hooks::helper_steers::ClaudeHelperSteers;
 use crate::hooks::pause::ClaudeRunPauses;
 use crate::rate_limit_windows::ClaudeUsageProbeModels;
 use crate::run::routes::ClaudeRunRoutes;
@@ -44,6 +45,8 @@ pub(crate) struct ClaudeStreamDependencies {
     pub(crate) dialogs: Arc<ClaudeProviderDialogs<ClaudeStreamDialogPorts>>,
     /// Each run's pause.
     pub(crate) pauses: Arc<Mutex<ClaudeRunPauses>>,
+    /// The messages a helper still holds when its turn ends.
+    pub(crate) helper_steers: Arc<Mutex<ClaudeHelperSteers>>,
     /// The reviewer's blocks, captured at a reviewed turn's end.
     pub(crate) reviewer: Arc<ClaudeReviewerCapture>,
     /// The queue's report that a handed message was taken.

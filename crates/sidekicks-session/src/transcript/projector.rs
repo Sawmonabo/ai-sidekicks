@@ -198,6 +198,7 @@ fn row_of(
             position: stamp.position,
             epoch: stamp.epoch,
             superseded: stamp.superseded,
+            unseen: stamp.unseen,
             payload: rollback,
         }),
         None => TranscriptReadRow::Run(RunScopedTranscriptEntry {
@@ -216,6 +217,7 @@ fn row_of(
             position: stamp.position,
             epoch: stamp.epoch,
             superseded: stamp.superseded,
+            unseen: stamp.unseen,
             payload: event.payload.clone(),
         }),
     })

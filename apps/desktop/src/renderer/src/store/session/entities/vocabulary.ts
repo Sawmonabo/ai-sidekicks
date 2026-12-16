@@ -7,6 +7,11 @@
 //     cannot heal.
 //   - Projections never persist. `persistence/` holds UI state only, and every entity here is
 //     re-derived from the daemon on reconnect.
+import type {
+  WorkflowResultsPostedPayload,
+  WorkflowRunStartedPayload,
+} from "@ai-sidekicks/contracts/workflow/run/events";
+import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
 import type { SessionEvent } from "@ai-sidekicks/contracts/event/session";
 import type {
   TranscriptReadRow,
@@ -137,7 +142,15 @@ export type ProjectedFullBody = Exclude<ProjectedRowContent, { readonly status: 
  */
 export type ProjectedTranscriptRow = TranscriptReadRow extends infer Row
   ? Row extends TranscriptReadRow
-    ? Omit<Row, "content"> & { readonly content?: ProjectedRowContent }
+    ? Omit<Row, "content"> &
+        Pick<ProjectedSessionEvent, "content" | "fileRefs"> & {
+          /** A run's changing progress, replaced in place by its automatic results. */
+          readonly workflow?: WorkflowMessage;
+          /** The command's ending, filed on the tool call that started it. */
+          readonly commandEnd?: AgentCommandEndedPayload;
+          /** This ending already has its status and timer on its opening row. */
+          readonly hasCommandOpening?: true;
+        }
     : never
   : never;
 
@@ -159,6 +172,15 @@ export type SessionEventPayload<Type extends SessionEvent["type"]> = Extract<
   { readonly type: Type }
 >["payload"];
 
+/** The start that owns the row, or a posted result that can stand alone. */
+export type WorkflowMessage =
+  | {
+      readonly kind: "progress";
+      readonly start: WorkflowRunStartedPayload;
+      readonly sequence: number;
+    }
+  | { readonly kind: "result"; readonly posted: WorkflowResultsPostedPayload };
+
 /** An empty partition set, one map per kind. */
 export function emptyPartitions(): Record<EntityKind, Readonly<Record<string, StoredEntity>>> {
   const partitions = {} as Record<EntityKind, Readonly<Record<string, StoredEntity>>>;
@@ -167,7 +189,6 @@ export function emptyPartitions(): Record<EntityKind, Readonly<Record<string, St
   }
   return partitions;
 }
-
 /**
  * `event`'s payload as the contracts type an event of `type`, or `undefined` for an event of
  * another type. The service checks each event when it stores it, and the payload is read as the

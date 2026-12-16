@@ -2,6 +2,8 @@
 // elapsed time and its result chip. The card draws it, and a copy of a row
 // the window let go reads its text from the same reading, so both say the same words.
 
+import type { AgentCommandEndedPayload } from "@ai-sidekicks/contracts/command";
+import type { ToolActivityPayload } from "@ai-sidekicks/contracts/event/declared-variants";
 import { formatDuration, formatWireString } from "#renderer/lib/wire/figures.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { type ChipTone } from "#renderer/components/Chip/Chip.js";
@@ -34,6 +36,35 @@ export function toolRowHeadingOf(
   content: ProjectedRowContent | undefined,
 ): ToolRowHeading {
   const payload = projectedPayload(row);
+  if (row.hasCommandOpening) {
+    return {
+      toolName: "Command output",
+      toolKind: undefined,
+      elapsed: undefined,
+      resultChip: undefined,
+    };
+  }
+  const ending =
+    row.commandEnd ??
+    (row.type === "agent.command.ended"
+      ? (payload as unknown as AgentCommandEndedPayload)
+      : undefined);
+  if (ending !== undefined) {
+    const action =
+      row.commandEnd === undefined ? undefined : (payload as unknown as ToolActivityPayload).action;
+    const subject = action?.kind === "command" ? action.subject : undefined;
+    return {
+      toolName: subject === undefined ? "Command" : "Command " + subject,
+      toolKind: undefined,
+      elapsed: formatDuration(ending.durationMs),
+      resultChip:
+        ending.ending === "endedByPerson"
+          ? { label: "Stopped by you", tone: "neutral" }
+          : ending.ending === "failed"
+            ? RESULT_STATE_CHIPS.error
+            : undefined,
+    };
+  }
   const durationMs = readWireCount(payload, "durationMs");
   return {
     toolName: readWireString(payload["toolName"]),

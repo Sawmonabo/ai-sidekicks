@@ -1,14 +1,12 @@
-// The system message, drawn: one line across the transcript naming the act, never the actor, and
-// under a turn a provider process's end cut, the last lines it printed. A row with a summary, such
-// as a compaction's, is a press that opens the summary under it in a capped panel that scrolls
-// inside itself, and closes it again; a row with none has nothing to press. The feed dispatches a
-// system message here before the row renderer, which draws row bodies; a system message has only
-// the words its classifier read.
-
-import { useContext, useId } from "react";
+import { useContext, useId, useState } from "react";
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
+import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 
 import type { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { WaitingRowsContext } from "../../queue/waiting-rows.js";
+import { ForkedFrom } from "./ForkedFrom.js";
 import { FolderRecovery } from "./FolderRecovery.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { useVisibleFlowHeight } from "#renderer/components/TranscriptBodyViewport/hooks/useVisibleFlowHeight.js";
@@ -36,10 +34,7 @@ export interface SystemMessageProps {
   readonly onToggleSummary: (rowId: string) => void;
 }
 
-/**
- * One system message, on one line, over the last lines a dead provider process printed, or over
- * its summary once a press opened it.
- */
+/** A conversation event with its explanation, file action or expandable summary. */
 export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
   const { systemMessage, onToggleSummary } = props;
   const sessionStore = useContext(WaitingRowsContext)?.sessionStore;
@@ -60,13 +55,13 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
       occurredAtIso={systemMessage.timestamp}
     >
       <div
-        className={
-          binding.isCaution
-            ? "meridian-system-message meridian-system-message--caution"
-            : "meridian-system-message"
-        }
+        className="meridian-system-message"
+        data-tone={binding.tone}
+        data-has-detail={systemMessage.detail !== undefined || undefined}
       >
-        {summary === undefined ? (
+        {systemMessage.parent !== undefined ? (
+          <ForkedFrom parent={systemMessage.parent} label={systemMessage.label} />
+        ) : summary === undefined ? (
           <span className="meridian-system-message__label">{systemMessage.label}</span>
         ) : (
           // The label is the button's name; the chevron carries no words of its own.
@@ -85,6 +80,7 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
             </span>
           </button>
         )}
+        {systemMessage.file === undefined ? null : <OpenSettingsFile file={systemMessage.file} />}
         {failure?.kind === "failed" && failure.folder !== undefined && messages !== undefined ? (
           <FolderRecovery
             rowKey={failure.key}
@@ -94,6 +90,7 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
           />
         ) : null}
       </div>
+      {systemMessage.detail === undefined ? null : <div>{systemMessage.detail}</div>}
       {systemMessage.lastLines === undefined ? null : (
         <pre className="meridian-system-message__last-lines">{systemMessage.lastLines}</pre>
       )}
@@ -101,6 +98,44 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
         <SystemMessageSummary id={summaryId} labelId={labelId} summary={openSummary} />
       )}
     </TranscriptRowLayout>
+  );
+}
+
+function OpenSettingsFile({
+  file,
+}: {
+  readonly file: NonNullable<SystemMessageReading["file"]>;
+}): React.JSX.Element {
+  const bridge = usePlatformBridge();
+  const [isOpening, setIsOpening] = useState(false);
+  const [failure, setFailure] = useState<string>();
+  async function openFile(): Promise<void> {
+    setIsOpening(true);
+    setFailure(undefined);
+    try {
+      await bridge.native.openInEditor(file.ref, file.line);
+    } catch (error) {
+      const refusal = coerceToRefusal(error, "transcript", "file-not-opened");
+      setFailure(refusedActWords("open the file", refusal));
+    } finally {
+      setIsOpening(false);
+    }
+  }
+  return (
+    <>
+      {" · "}
+      <button
+        type="button"
+        className="meridian-clickable-word"
+        disabled={isOpening}
+        onClick={() => void openFile()}
+      >
+        Open the file
+      </button>
+      {failure === undefined ? null : (
+        <AnnouncedLine element="span" words={failure} politeness="assertive" />
+      )}
+    </>
   );
 }
 

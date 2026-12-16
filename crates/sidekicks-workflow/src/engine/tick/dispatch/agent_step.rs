@@ -20,10 +20,10 @@ use super::{
     StepDispatch, fill_step_failure, scrub_outputs, settle_launch_failure, stop_agent_run,
 };
 use crate::engine::event_record::{EngineFault, EngineIntent, EngineOutcome};
-use crate::engine::ports::{AgentStepOutcome, AgentStepRun, PortError};
+use crate::engine::ports::{AgentStepOutcome, AgentStepRefusal, AgentStepRun, PortError};
 use crate::engine::tick::admission::{GateWaitEnd, SiblingEntry, wait_at_gate};
 use crate::engine::tick::node_settings::{
-    main_input_lengths, main_output_count, place_on_first_output, shape_outputs,
+    main_input_lengths, place_on_first_output, shape_outputs,
 };
 use crate::engine::tick::{
     ParkedAgentRun, ReadyStep, RunScope, RunSnapshot, StepReportKind, StepSettlement,
@@ -32,14 +32,12 @@ use crate::kinds::step_context::StepRecords;
 use crate::kinds::{StepFailure, StepOutcome, uncoded_step_error};
 
 /// What a step reads whose agent run left the memory gate's line unadmitted yet read as completed.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 const WITHDRAWN_RUN_COMPLETED: &str = concat!(
     "the step's agent run left the memory gate's line before it was admitted, ",
     "yet read as completed"
 );
 
 /// What following an agent run watches besides its outcome.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 enum AgentRunWatch {
     /// Its start, reported as `Started` with `input_ref` and its level where it differs from the
     /// workflow's `permission_level`, then its progress.
@@ -66,7 +64,6 @@ struct GateLeave {
 }
 
 /// What an agent run's settlement is shaped from besides its outcome.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 struct AgentRunEnd {
     /// Whether the run left the gate's line unadmitted, so a completion reads as a failure.
     is_withdrawn: bool,
@@ -87,7 +84,6 @@ impl StepDispatch {
     /// has ended, and a stop that cannot be sent goes to the engine's record. A step the restart
     /// took back takes the run it made before the stop in place of a creation, and stops that run
     /// where it settles first.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) async fn drive_agent_step(
         self,
         scope: Arc<RunScope>,
@@ -137,12 +133,18 @@ impl StepDispatch {
         } else {
             match answer {
                 Ok(StepOutcome::AgentRun(request)) => Ok(request),
-                Ok(StepOutcome::Outputs(_) | StepOutcome::PersonWait(_)) => Err(Some(
-                    StepFailure::Failed(Box::new(uncoded_step_error(format!(
+                Ok(
+                    StepOutcome::Outputs(_)
+                    | StepOutcome::PersonWait(_)
+                    | StepOutcome::ChainHeld
+                    | StepOutcome::Timer(_)
+                    | StepOutcome::Publication { .. },
+                ) => Err(Some(StepFailure::Failed(Box::new(uncoded_step_error(
+                    format!(
                         "the agent step's kind {} answered no agent run",
                         kind.spec.kind.0.as_str()
-                    )))),
-                )),
+                    ),
+                ))))),
                 Err(failure) => Err(Some(failure)),
             }
         };
@@ -188,9 +190,13 @@ impl StepDispatch {
         let run = match created {
             Ok(run) => run,
             Err(error) => {
-                let failure = StepFailure::Failed(Box::new(uncoded_step_error(format!(
-                    "the step's agent run could not be created: {error}"
-                ))));
+                let error = match error.downcast::<AgentStepRefusal>() {
+                    Ok(refused) => refused.0,
+                    Err(error) => uncoded_step_error(format!(
+                        "the step's agent run could not be created: {error}"
+                    )),
+                };
+                let failure = StepFailure::Failed(Box::new(error));
                 let failed = StepSettlement::Failed {
                     failure: fill(failure),
                     log_lines: records.log_lines,
@@ -244,7 +250,6 @@ impl StepDispatch {
     /// gate reported as a creation's is, and the run followed to its settlement under `cancel`
     /// with the records its params kept. A resume that cannot be sent fails the step with the
     /// port's error; a step canceled first stops its run and settles canceled.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn resume_agent_step(
         &self,
         scope: &Arc<RunScope>,
@@ -473,13 +478,12 @@ impl StepDispatch {
                     log_lines: records.log_lines,
                 },
                 Ok(AgentStepOutcome::Completed { items, cost }) => {
-                    let mut outputs = place_on_first_output(
-                        items,
-                        main_output_count(kind.spec.outputs.as_slice()),
-                    );
+                    let mut outputs =
+                        place_on_first_output(items, kind.spec.main_output_count(&node.params));
                     shape_outputs(node, &main_input_lengths, &mut outputs);
                     scrub_outputs(&mut outputs, &scope.redaction);
                     StepSettlement::Completed {
+                        publication: None,
                         outputs,
                         cost,
                         log_lines: records.log_lines,

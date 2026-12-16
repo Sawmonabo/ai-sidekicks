@@ -72,6 +72,8 @@ export interface SteerRequest {
   readonly sessionId: string;
   readonly childHandle: string;
   readonly content: string;
+  readonly clientIdempotencyKey?: string;
+  readonly replacesQueueItemId?: string;
 }
 
 /** The comparand every dispatch threads, plus the run it names. */
@@ -127,7 +129,12 @@ export class RunControlDispatcher {
   public async steer(request: SteerRequest): Promise<RunControlOutcome> {
     const response = await this.#calls.childSteer({
       sessionId: heldIdAsWireId(request.sessionId),
-      clientIdempotencyKey: this.#mintIdempotencyKey(),
+      clientIdempotencyKey: request.clientIdempotencyKey ?? this.#mintIdempotencyKey(),
+      ...(request.replacesQueueItemId === undefined
+        ? {}
+        : {
+            replacesQueueItemId: heldIdAsWireId<QueueItemId>(request.replacesQueueItemId),
+          }),
       childHandle: heldIdAsWireId(request.childHandle),
       content: request.content,
     });

@@ -7,6 +7,7 @@
 // binding, reveal engine and history reader are minted here, since the reader is asked by the
 // viewport and measured in it.
 
+import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import { useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { markdownWorker } from "#renderer/components/Markdown/worker/connection.js";
@@ -47,6 +48,7 @@ import {
   type TranscriptHistory,
 } from "../../history/hooks/useTranscriptHistory.js";
 import { type TranscriptPageRead } from "#renderer/services/daemon/transcript/page.js";
+import { foldUndoneMessages } from "../undone-messages.js";
 import { DrawnRowFilter, isDrawnRow } from "../drawn-rows.js";
 import {
   RenderedRowDrawing,
@@ -77,6 +79,7 @@ import { useTranscriptFolds, type TranscriptFolds } from "./useTranscriptFolds.j
 /** What the window chain is derived from: the session's store and the frame's clock. */
 export interface TranscriptFeedWindowsInputs {
   readonly sessionStore: SessionStore;
+  readonly child?: ChildRunLink | undefined;
   /** The frame scheduler's clock, minted once by the mount that holds this chain. */
   readonly clock: Clock;
   /** The event cursor of the message a link opened the session at, or `undefined` for none. */
@@ -99,6 +102,7 @@ export interface TranscriptFeedWindowsInputs {
 /** The chain's windows, unfolded and as the feed draws them, with what the feed does over them. */
 export interface TranscriptFeedWindows {
   readonly firstReadSettled: boolean;
+  readonly queueProvider: string | undefined;
   /** What this session's reader folded, and the acts that fold and open. */
   readonly folds: TranscriptFolds;
   /** Every member row of every run group, before any fold, and the waiting rows after them. */
@@ -157,17 +161,24 @@ export function useTranscriptFeedWindows(
   const firstReadSettled = useTranscriptFirstReadSettled(inputs.sessionStore);
   // What a person folded is a fact about who is reading, so it is held here and handed to the
   // derivation rather than folded into it.
-  const folds = useTranscriptFolds();
+  const childValues = inputs.child === undefined ? undefined : inputs.sessionStore.heldValues;
+  const folds = useTranscriptFolds(childValues);
   const {
     logWindow,
     waitingTail,
+    queueProvider,
     waitingRowByKey,
     rowKeyByEventId,
     runEntities,
     deriveHeldWindow,
     placeSentMessages,
-    providerNameOf,
-  } = useTranscriptProjection(inputs.sessionStore, inputs.queueItems, inputs.retriedItemFrom);
+    messageContext,
+  } = useTranscriptProjection(
+    inputs.sessionStore,
+    inputs.queueItems,
+    inputs.retriedItemFrom,
+    inputs.child,
+  );
   const [waitingTailJoin] = useState(() => new WaitingTailJoin());
   const unfurledWindow = useMemo(
     () => waitingTailJoin.join(logWindow, waitingTail),
@@ -223,20 +234,39 @@ export function useTranscriptFeedWindows(
   // A find's step and a link's landing open what hides their row before they land on it.
   const foldsOpenRunGroup = folds.openRunGroup;
   const foldsOpenRunStretchAt = folds.openRunStretchAt;
+  const drawsBody = inputs.drawsBody;
+  const drawnWindow = useDrawnRows(
+    foldedWindow,
+    drawsBody,
+    inputs.sessionStore.sessionId,
+    folds.openedSummaryRowIds,
+  );
+  const toggleSummary = folds.toggleSummary;
   const unfoldRow = useCallback(
     (rowId: string) => {
       const runGroup = runGroupFoldingAway(rowId, logWindow, foldedLogWindow);
+      const hidden = drawnWindow.undone?.hidingKeyByRowId;
+      const disclosure = hidden?.get(rowId) ?? (runGroup && hidden?.get(runGroup.key));
+      if (disclosure !== undefined) {
+        toggleSummary(disclosure);
+      }
       if (runGroup === undefined) {
-        return false;
+        return disclosure !== undefined;
       }
       foldsOpenRunGroup(runGroup.key);
       foldsOpenRunStretchAt(runGroup, rowId, runWindowInputs.measureOf(logWindow));
       return true;
     },
-    [logWindow, foldedLogWindow, foldsOpenRunGroup, foldsOpenRunStretchAt, runWindowInputs],
+    [
+      logWindow,
+      foldedLogWindow,
+      foldsOpenRunGroup,
+      foldsOpenRunStretchAt,
+      runWindowInputs,
+      drawnWindow,
+      toggleSummary,
+    ],
   );
-  const drawsBody = inputs.drawsBody;
-  const drawnWindow = useDrawnRows(foldedWindow, drawsBody, inputs.sessionStore.sessionId);
   // Over the unfurled window's system messages, which name the rows a fold hides as well.
   const drawsRow = useCallback(
     (row: ProjectedTranscriptRow) =>
@@ -342,6 +372,7 @@ export function useTranscriptFeedWindows(
     () => ({
       clock,
       rows: viewportRows,
+      childValues,
       isChangingRow,
       landingRowKey,
       messageReadBack: readBack,
@@ -362,6 +393,7 @@ export function useTranscriptFeedWindows(
     [
       clock,
       viewportRows,
+      childValues,
       isChangingRow,
       landingRowKey,
       readBack,
@@ -454,19 +486,22 @@ export function useTranscriptFeedWindows(
       const derivedWindow = deriveTranscriptWindow(
         placeSentMessages(events),
         runEntities,
-        providerNameOf,
+        messageContext,
       );
       return {
         unfurledWindow: waitingTailJoin.join(derivedWindow, waitingTail),
-        transcriptWindow: new DrawnRowFilter().filter(
-          waitingTailJoin.join(
-            new RunGroupFold().fold(derivedWindow, foldedRunGroupKeys, {
-              ...runWindowInputs,
-              windows: runCallWindows.clone(),
-            }),
-            waitingTail,
+        transcriptWindow: foldUndoneMessages(
+          new DrawnRowFilter().filter(
+            waitingTailJoin.join(
+              new RunGroupFold().fold(derivedWindow, foldedRunGroupKeys, {
+                ...runWindowInputs,
+                windows: runCallWindows.clone(),
+              }),
+              waitingTail,
+            ),
+            drawsBody,
           ),
-          drawsBody,
+          folds.openedSummaryRowIds,
         ),
       };
     },
@@ -476,10 +511,11 @@ export function useTranscriptFeedWindows(
       foldedRunGroupKeys,
       placeSentMessages,
       runEntities,
-      providerNameOf,
+      messageContext,
       runWindowInputs,
       runCallWindows,
       drawsBody,
+      folds.openedSummaryRowIds,
     ],
   );
   useHistoryLookAhead({
@@ -548,6 +584,7 @@ export function useTranscriptFeedWindows(
 
   return {
     firstReadSettled,
+    queueProvider,
     folds,
     unfurledWindow,
     waitingRowByKey,

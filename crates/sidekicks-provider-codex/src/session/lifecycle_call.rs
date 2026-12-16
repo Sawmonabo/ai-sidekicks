@@ -6,7 +6,8 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::controls::methods::SessionMode;
+use sidekicks_contracts::session::controls::methods::{SessionCommandAnswer, SessionMode};
+use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::mcp_server::session_switch::McpSessionSwitch;
 use sidekicks_provider::driver::session_control::{
     AskSideQuestionParams, SessionToolServer, UpdatePermissionLevelParams,
@@ -37,6 +38,11 @@ pub(crate) enum CodexLifecycleCall {
         /// Answered once it is gone.
         reply: oneshot::Sender<()>,
     },
+    /// Changes the access program for the next turn.
+    ToggleDaybreak {
+        /// The provider’s confirmation or reason for refusing this change.
+        reply: oneshot::Sender<Result<SessionCommandAnswer, CodexError>>,
+    },
     /// Moves the conversation to another permission level from its next turn.
     MoveLevel {
         /// The posture it moves to.
@@ -50,6 +56,13 @@ pub(crate) enum CodexLifecycleCall {
         tool_servers: Vec<SessionToolServer>,
         /// Where when the conversation takes the set goes; `Applied` once its fork runs.
         reply: oneshot::Sender<McpSessionSwitch>,
+    },
+    /// Changes the next turn's compaction point.
+    MoveCompaction {
+        /// The chosen bound, or none to use the model's default.
+        setting: Option<CompactionSetting>,
+        /// Answered once the record holds the setting.
+        reply: oneshot::Sender<()>,
     },
     /// Moves the conversation between Build and Plan from its next turn.
     MoveMode {

@@ -6,7 +6,6 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumedRunAnswer};
 use sidekicks_provider::spawned_version::to_binding_version_carriers;
@@ -44,6 +43,8 @@ use crate::transport::connection::CodexAppServerConnection;
 /// tier, its effort, the profile Codex runs it under in place of the one its level asked for, and
 /// the instruction files and folder the reply names.
 pub(super) struct CodexResumedThread {
+    /// The conversation’s own setting survives a change of account defaults.
+    pub(super) daybreak_enabled: bool,
     /// The conversation's turns, oldest first, each with its items not loaded.
     pub(super) listed_turns: Vec<CodexListedTurn>,
     /// The newest turn the resume's reply named, the live one where a turn runs.
@@ -128,11 +129,11 @@ impl CodexSessionRecord {
             connection,
             &settings.working_directory,
             CodexServerRead::Session,
-            |loaded| {
+            |mut loaded| {
                 let page = page.clone();
                 async move {
                     let table =
-                        compose_codex_call_table(services, service, settings, route, &loaded)
+                        compose_codex_call_table(services, service, settings, route, &mut loaded)
                             .await?;
                     let mut params = compose_reopen_params(
                         thread_id,
@@ -197,11 +198,13 @@ pub(super) async fn read_resumed_thread(
     {
         listed_turns.push(newest);
     }
+    let thread = read_thread(reply, THREAD_RESUME_METHOD)?;
     Ok(CodexResumedThread {
+        daybreak_enabled: thread.daybreak_enabled,
         listed_turns,
         newest_turn_id,
         was_held,
-        status: read_thread(reply, THREAD_RESUME_METHOD)?.status,
+        status: thread.status,
         declared_output_speed: read_codex_declared_tier(record.session_id, reply),
         reasoning_effort: read_thread_reasoning_effort(reply),
         thread_paths: read_thread_paths(reply),
@@ -266,13 +269,11 @@ pub(super) async fn prepare_adoption(
         .await?;
         None
     };
-    let (thread_id, position) = fork.as_ref().map_or(
-        (record.thread_id.as_str(), resumed.listed_turns.len()),
-        CodexRecoveryFork::binding,
-    );
+    let thread_id = fork
+        .as_ref()
+        .map_or(record.thread_id.as_str(), CodexRecoveryFork::thread_id);
     let result = DriverResumeResult::Resumed {
         binding_id: binding_id.clone(),
-        session_position: SafeInt::from_usize(position),
         resume_handle: NonEmptyText::new(thread_id.to_owned())
             .expect("a resumed conversation's id is never empty"),
         spawned_version: to_binding_version_carriers(&version),

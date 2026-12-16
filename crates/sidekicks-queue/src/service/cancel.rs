@@ -1,4 +1,4 @@
-//! A person's removal of a waiting message, or of a lead item that reads not delivered, and the
+//! A person's removal of a waiting message, or of an item that reads not delivered, and the
 //! settle every cancel of a waiting message shares: a queued run left with no message to start
 //! with ends `stopped` in the same write.
 
@@ -12,10 +12,11 @@ use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_session::queue_store::{
-    QueueItemBody, QueueItemOutcome, QueueItemRecord, RecordedQueueItemState,
+    QueueItemBody, QueueItemOutcome, QueueItemReader, QueueItemRecord, RecordedQueueItemState,
 };
 use sidekicks_session::run::read::read_run_through;
 use sidekicks_std::keyed_lock::KeyHold;
+use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::RunQueue;
 use super::withdrawal::CancelOutcome;
@@ -26,19 +27,24 @@ use crate::refusals::{
 };
 
 impl RunQueue {
-    /// Removes a waiting message or a lead item that reads not delivered, so nothing reaches the
+    /// Removes a waiting message or an item that reads not delivered, so nothing reaches the
     /// agent, ending a queued run left with no message `stopped` in the same write. Refuses an
     /// item the queue does not hold, one the agent has taken, one its provider did not give back,
-    /// a helper's message that reads not delivered, and a hand-off's seed (`handOffSeed`).
+    /// and a hand-off's seed (`handOffSeed`).
     pub async fn cancel(
         &self,
         request: AgentQueueItemCancelRequest,
     ) -> Result<AgentQueueItemCancelResponse, QueueError> {
         let item_id = request.queue_item_id;
         let found = self
-            .read_item(item_id)
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, QueueError>(
+                    QueueItemReader::new(reader)
+                        .get_in_queue(&item_id, request.child_handle.as_ref())?,
+                )
+            })
             .await?
-            .filter(|found| found.child_handle == request.child_handle)
             .ok_or_else(|| queue_item_not_found(item_id))?;
         let session_id = found.session_id;
         let hold = self.session_lock.hold_session(session_id).await;
@@ -71,8 +77,8 @@ impl RunQueue {
         };
         match item.state {
             RecordedQueueItemState::Queued => {}
-            // A lead item read not delivered is canceled with its hand kept.
-            RecordedQueueItemState::NotDelivered { .. } if item.child_handle.is_none() => {
+            // An item read not delivered is canceled with its hand kept.
+            RecordedQueueItemState::NotDelivered { .. } => {
                 return match self.cancel_undelivered(&item).await? {
                     CancelOutcome::Canceled => Ok(canceled),
                     CancelOutcome::Taken => {
@@ -80,8 +86,7 @@ impl RunQueue {
                     }
                 };
             }
-            RecordedQueueItemState::NotDelivered { .. }
-            | RecordedQueueItemState::Admitted
+            RecordedQueueItemState::Admitted
             | RecordedQueueItemState::Superseded
             | RecordedQueueItemState::Canceled
             | RecordedQueueItemState::HandedBack { .. } => {
@@ -127,7 +132,7 @@ impl RunQueue {
                     .await?;
             }
             _ => {
-                let is_lead = item.child_handle.is_none();
+                let is_lead = item.goes_to_lead();
                 self.recorder
                     .record_outcome(&item, QueueItemOutcome::Canceled, &WireInstant::now())
                     .await?;
@@ -185,7 +190,7 @@ impl RunQueue {
         if !is_queued {
             return Ok(false);
         }
-        let waiting = self.read_waiting(run_id).await?;
+        let waiting = self.admission.read_waiting(run_id).await?;
         Ok(waiting.iter().all(|item| removed.contains(&item.id)))
     }
 }

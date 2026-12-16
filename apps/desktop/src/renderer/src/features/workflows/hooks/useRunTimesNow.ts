@@ -1,5 +1,5 @@
 import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
-import { MILLISECONDS_PER_SECOND } from "#renderer/lib/instant.js";
+import { wholeSecondAtOrBefore, nextSecondMark } from "#renderer/lib/instant.js";
 import { dayClockChangesAt } from "#renderer/lib/wire/figures.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { partOfDayChangesAt } from "../runs/part-of-day.js";
@@ -37,13 +37,4 @@ export function useRunTimesNow(times: RunTimesDrawn): number {
       ),
     wholeSecondAtOrBefore,
   );
-}
-
-/** The clock's next whole second after `fromMilliseconds`. */
-function nextSecondMark(fromMilliseconds: number): number {
-  return wholeSecondAtOrBefore(fromMilliseconds) + MILLISECONDS_PER_SECOND;
-}
-
-function wholeSecondAtOrBefore(epochMilliseconds: number): number {
-  return Math.floor(epochMilliseconds / MILLISECONDS_PER_SECOND) * MILLISECONDS_PER_SECOND;
 }

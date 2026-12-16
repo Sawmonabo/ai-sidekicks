@@ -17,7 +17,7 @@ use crate::service::hook_listing::{
     list_hooks,
 };
 use crate::session::errors::CodexError;
-use crate::thread::settings::hook_rows::{codex_daemon_hook_rows, codex_hook_row_keys};
+use crate::thread::settings::hook_rows::{CodexHookRow, codex_hook_row_keys};
 use crate::transport::connection::CodexAppServerConnection;
 
 /// Where Codex keeps each hook's trusted hash, by the hook's key.
@@ -87,7 +87,7 @@ pub(crate) async fn list_codex_hooks(
     Ok(reply
         .data
         .iter()
-        .flat_map(|entry| entry.listed_hooks())
+        .flat_map(super::hook_listing::HooksListEntry::listed_hooks)
         .filter(|hook| hook.source.as_deref() == Some(SESSION_FLAGS_HOOK_SOURCE))
         .map(|hook| CodexListedHook {
             event_name: hook_event_name(&hook.event_name.unwrap_or_default()),
@@ -106,22 +106,22 @@ fn hook_event_name(listed: &str) -> String {
     })
 }
 
-/// Confirms the conversation `thread_id` lists each of the daemon's hook rows its config sent,
-/// from its session flags, trusted and not disabled, before its first turn: Codex skips an
-/// unlisted, untrusted or disabled row without a word, so its hook would never run. Fails with
-/// `CodexError::Transport` naming the row and carrying Codex's own warnings and load errors, and
-/// as the connection's request does.
-pub(crate) async fn confirm_codex_daemon_hook_rows(
+/// Checks only the rows sent on this conversation, including a read-only copy's narrower set.
+pub(crate) async fn confirm_codex_hook_rows(
     connection: &CodexAppServerConnection,
     thread_id: &str,
+    rows: &[CodexHookRow],
 ) -> Result<(), CodexError> {
+    if rows.is_empty() {
+        return Ok(());
+    }
     let reply = list_hooks(connection, CodexHookListTarget::Conversation(thread_id)).await?;
     let listed: Vec<HooksListRow> = reply
         .data
         .iter()
-        .flat_map(|entry| entry.listed_hooks())
+        .flat_map(super::hook_listing::HooksListEntry::listed_hooks)
         .collect();
-    for key in codex_hook_row_keys(&codex_daemon_hook_rows()) {
+    for key in codex_hook_row_keys(rows) {
         let status = listed
             .iter()
             .find(|hook| {
@@ -177,7 +177,7 @@ fn read_daemon_hooks(
         reply
             .data
             .iter()
-            .flat_map(|entry| entry.listed_hooks())
+            .flat_map(super::hook_listing::HooksListEntry::listed_hooks)
             .find_map(|hook| read_daemon_hook(hook, hook_commands, command))
             .ok_or_else(|| CodexError::Transport {
                 detail: "The Codex service does not list a hook the daemon started it with, so it \
@@ -221,8 +221,9 @@ mod tests {
     use rstest::rstest;
     use serde_json::{Value, json};
 
-    use super::confirm_codex_daemon_hook_rows;
+    use super::confirm_codex_hook_rows;
     use crate::session::errors::CodexError;
+    use crate::thread::settings::hook_rows::codex_daemon_hook_rows;
     use crate::transport::connection::scripted_service::scripted_connection;
 
     /// The conversation the check lists the hooks of.
@@ -298,8 +299,9 @@ mod tests {
             );
         };
         let (confirmed, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            let rows = codex_daemon_hook_rows();
             tokio::join!(
-                confirm_codex_daemon_hook_rows(&connection, THREAD_ID),
+                confirm_codex_hook_rows(&connection, THREAD_ID, &rows),
                 answering
             )
         })

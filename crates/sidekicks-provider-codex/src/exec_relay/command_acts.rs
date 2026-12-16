@@ -261,7 +261,10 @@ impl CodexDriver {
         &self,
         params: &RunningCommandParams,
     ) -> Result<Option<CodexRunningCommandReading>, CodexError> {
-        let inbound = self.slots.require_live(params.session_id)?;
+        let inbound = match self.agents.for_binding(&params.binding_id) {
+            Some(parts) => parts.slots.require_live(params.session_id)?,
+            None => self.sessions.slots.require_live(params.session_id)?,
+        };
         let item_id = params.command_id.as_str().to_owned();
         call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::ReadRunningCommand {
             item_id,

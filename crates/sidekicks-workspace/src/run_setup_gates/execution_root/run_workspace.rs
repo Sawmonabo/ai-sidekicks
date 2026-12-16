@@ -38,7 +38,8 @@ pub(crate) static SELECT_RUN_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| 
    FROM workspaces AS workspace
    JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
   WHERE workspace.session_id = @session_id AND workspace.state <> '{archived}'
-    AND workspace.workflow_run_id IS @workflow_run_id
+    AND (workspace.workflow_run_id IS @workflow_run_id
+      OR (@workspace_id IS NOT NULL AND workspace.workflow_run_id IS NULL))
     AND (@workspace_id IS NULL OR workspace.id = @workspace_id)
   ORDER BY workspace.created_at DESC, workspace.id DESC
   LIMIT 1",

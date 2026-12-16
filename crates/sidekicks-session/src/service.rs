@@ -7,6 +7,7 @@
 //! is damaged, stop at its last good point. Each read borrows a connection from the daemon's read
 //! pool and runs on the blocking pool.
 
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Connection, OptionalExtension, Row, named_params};
@@ -80,7 +81,7 @@ pub const SESSION_SERVICE_STATEMENT_CAPACITY: usize = 7 + 3 + 5 + 7;
 pub(crate) const NO_LIMIT: i64 = -1;
 
 const SELECT_ROW_SQL: &str = "SELECT state, shape, name, muted_at, pending_working_folder,
-       created_at, updated_at, place, waiting_changes, added_folders
+       created_at, updated_at, place, waiting_changes, added_folders, workflow_definition_id
   FROM sessions
  WHERE id = ?";
 
@@ -163,6 +164,8 @@ static SELECT_STANDING_SEQUENCES_SQL: LazyLock<String> = LazyLock::new(|| {
 /// which the handler composes.
 #[derive(Clone, Debug, PartialEq)]
 pub struct SessionReadRecord {
+    /// The workflow whose unattended runs this session holds.
+    pub workflow_definition_id: Option<WorkflowDefinitionId>,
     /// The session.
     pub id: SessionId,
     /// Its lifecycle state.
@@ -291,6 +294,7 @@ pub struct SessionService {
 
 /// The `sessions` columns `session.read` answers from.
 struct SessionRow {
+    workflow_definition_id: Option<WorkflowDefinitionId>,
     state: SessionState,
     shape: SessionShape,
     name: Option<FreeFormText<SESSION_NAME_MAX_LEN>>,
@@ -577,6 +581,7 @@ pub fn read_session_record(
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     Ok(Some(SessionReadRecord {
+        workflow_definition_id: row.workflow_definition_id,
         id: *session_id,
         state: row.state,
         shape: row.shape,
@@ -694,6 +699,7 @@ fn live_run_of(
         });
     };
     Ok(SessionLiveRun {
+        turn_started_at: row.turn_started_at,
         run_id: row.run_id,
         parent_run_id: row.parent_run_id,
         state: row.state,
@@ -766,6 +772,9 @@ impl SessionRow {
             created_at: text_column(row, 5, WireInstant::try_from)?,
             updated_at: text_column(row, 6, WireInstant::try_from)?,
             place: place_column(row, 7)?,
+            workflow_definition_id: optional_text_column(row, 10, |id| {
+                WorkflowDefinitionId::new(&id)
+            })?,
             waiting_changes: text_column(row, 8, |text| {
                 serde_json::from_str(&text).map_err(StoredJsonFault::from)
             })?,

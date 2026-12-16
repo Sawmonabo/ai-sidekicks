@@ -5,8 +5,13 @@
 
 pub(crate) mod step_context;
 
+use crate::packages::CodePackages;
+use sidekicks_contracts::workflow::run::step::events::WorkflowStepPublication;
+use sidekicks_contracts::workflow::run::step::record::WorkflowStepProcessExit;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use std::collections::HashMap;
 use std::collections::hash_map::Entry;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::BoxFuture;
@@ -16,40 +21,38 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{ComposedText, NonEmptyText};
 use sidekicks_contracts::workflow::definition::document::{
-    WorkflowNode, WorkflowNodeId, WorkflowNodeKindId, WorkflowNodeOnError,
+    WorkflowNode, WorkflowNodeId, WorkflowNodeKindId,
 };
 use sidekicks_contracts::workflow::definition::item::{
     WorkflowItem, WorkflowStepCodedError, WorkflowStepError, WorkflowStepErrorCode,
     WorkflowStepUncodedError,
 };
 use sidekicks_contracts::workflow::definition::refusals::WorkflowNodeHandles;
-use sidekicks_contracts::workflow::kind::{
-    OutputMainHandleId, WorkflowNodeKindSpec, WorkflowOutputHandleSpec,
-};
+use sidekicks_contracts::workflow::kind::WorkflowNodeKindSpec;
 
-use crate::engine::ports::{AgentStepRequest, StepScriptRuntime};
-use crate::engine::tick::node_settings::{main_input_count, main_output_count};
+use crate::engine::ports::{AgentStepRequest, ScriptRuntime};
+use crate::engine::tick::node_settings::main_input_count;
 use crate::kinds::step_context::StepContext;
 
-/// The param holding a command step's shell line.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tick's dispatch of each kind")
-)]
-pub(crate) const COMMAND_PARAM: &str = "command";
+mod agent;
+pub(crate) mod code;
+pub(crate) mod execute;
+mod files;
+pub(crate) mod flow;
+mod human;
+mod items;
+mod output;
+mod shell;
+mod triggers;
 
-/// The label of the output a node that routes failures to its error output gains.
-const ERROR_OUTPUT_LABEL: &str = "Error";
+/// The param holding a command step's shell line.
+pub(crate) const COMMAND_PARAM: &str = "command";
 
 /// Runs one kind's step. Only the engine calls an executor.
 pub(crate) trait NodeExecutor: Send + Sync {
     /// Runs the step over `inputs`, one list of items per input handle in handle order. Its
     /// outputs come one list per main output, before any error output. Fails with
     /// [`StepFailure`] when the step fails or the person declines its action.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the tick's dispatch of each kind")
-    )]
     fn execute<'step>(
         &'step self,
         context: &'step StepContext,
@@ -58,20 +61,12 @@ pub(crate) trait NodeExecutor: Send + Sync {
 
     /// What the step of `node` needs from the memory gate before it starts. The engine fills in
     /// the node's key and a quick step's input size, which a kind cannot know.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the tick's dispatch of each kind")
-    )]
     fn admission_need(&self, _node: &WorkflowNode) -> StepAdmissionNeed {
         StepAdmissionNeed::Unweighed
     }
 
     /// Whether the step of `node` runs on the first main input that settles with items, the
     /// branches feeding its other inputs canceled; otherwise it waits for every main input.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the tick's dispatch of each kind")
-    )]
     fn readies_on_first_input(&self, _node: &WorkflowNode) -> bool {
         false
     }
@@ -79,12 +74,11 @@ pub(crate) trait NodeExecutor: Send + Sync {
 
 /// What a step the memory gate weighs runs, as its kind declares it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "the tick's dispatch of each kind")]
 pub(crate) enum StepAdmissionShape {
     /// A script step, reserved at its node's learned peak, else its runtime's estimate.
     Script {
         /// Its interpreter.
-        runtime: StepScriptRuntime,
+        runtime: ScriptRuntime,
     },
     /// A quick Code step, reserved at its budget, its input and its output room.
     QuickCode {
@@ -98,7 +92,6 @@ pub(crate) enum StepAdmissionShape {
 /// How a kind's step is admitted: at once, after a wait at the memory gate, or with the agent run
 /// it creates.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-#[expect(dead_code, reason = "the tick's dispatch of each kind")]
 pub(crate) enum StepAdmissionNeed {
     /// The gate does not weigh the step, so it is admitted in the turn that readies it.
     Unweighed,
@@ -110,31 +103,28 @@ pub(crate) enum StepAdmissionNeed {
 
 /// What a step's run asks of the engine: its output, a wait on a person, or an agent run, which
 /// the engine opens and whose answer or outcome it makes the step's output.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tick's dispatch, which acts on what each executor answers"
-    )
-)]
 #[derive(Debug)]
 pub(crate) enum StepOutcome {
     /// The step's output items, one list per main output.
     Outputs(Vec<Vec<WorkflowItem>>),
+    /// A message that takes effect only if the step's completion commits.
+    Publication {
+        /// The items passed to the next step.
+        outputs: Vec<Vec<WorkflowItem>>,
+        /// The message the step publishes.
+        publication: WorkflowStepPublication,
+    },
     /// The step waits on a person.
     PersonWait(PersonWait),
     /// The step runs as an agent run.
     AgentRun(AgentStepRequest),
+    /// Its child cannot start until the chain's question is answered.
+    ChainHeld,
+    /// The waiting step resumes at this instant.
+    Timer(WireInstant),
 }
 
 /// A wait on a person a step asks for, and how long it waits.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the person-wait kinds and the tick's dispatch, which opens their waits"
-    )
-)]
 #[derive(Debug)]
 pub(crate) struct PersonWait {
     /// What the person is asked.
@@ -144,13 +134,6 @@ pub(crate) struct PersonWait {
 }
 
 /// What a step waiting on a person asks.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the person-wait kinds and the tick's dispatch, which opens their waits"
-    )
-)]
 #[derive(Debug)]
 pub(crate) enum PersonAsk {
     /// An approval card.
@@ -173,15 +156,18 @@ pub(crate) enum PersonAsk {
 }
 
 /// Why a step's run failed.
-#[expect(
-    dead_code,
-    reason = "the tick's dispatch, which routes a failed step by its onError"
-)]
 #[derive(Debug)]
 pub(crate) enum StepFailure {
     /// The step failed; its node's `onError` decides what follows. Boxed, so a result that may
     /// carry it stays small.
     Failed(Box<WorkflowStepError>),
+    /// A failed command's error and the process outcome recorded alongside it.
+    Process {
+        /// What the step reports.
+        error: Box<WorkflowStepError>,
+        /// The exit or signal the launcher observed.
+        exit: Box<WorkflowStepProcessExit>,
+    },
     /// The step failed in a way that ends its run: on purpose, as `Stop and error` does, or when
     /// the output its node's `onError` passes on cannot be stored either. It is never retried, its
     /// node's `onError` does not apply, and the run ends.
@@ -197,13 +183,9 @@ pub(crate) enum StepFailure {
 
 impl StepFailure {
     /// The failure's error, `None` for a decline, which carries words instead.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the tick's dispatch of each kind")
-    )]
     pub(crate) fn error_mut(&mut self) -> Option<&mut WorkflowStepError> {
         match self {
-            Self::Failed(error) | Self::EndsRun(error) => Some(error),
+            Self::Failed(error) | Self::EndsRun(error) | Self::Process { error, .. } => Some(error),
             Self::Declined { .. } => None,
         }
     }
@@ -211,7 +193,7 @@ impl StepFailure {
 
 /// A step failure with no code of its own, saying `message`, its node and item left for the step's
 /// driver to set.
-pub(crate) fn uncoded_step_error(message: String) -> WorkflowStepError {
+pub fn uncoded_step_error(message: String) -> WorkflowStepError {
     WorkflowStepError::Uncoded(WorkflowStepUncodedError {
         message: NonEmptyText::new(message).expect("a step failure's text is never empty"),
         node_id: None,
@@ -253,13 +235,8 @@ pub(crate) struct NodeKind {
     /// For the loop kind, the index among its main outputs of its loop output, which starts its
     /// body on each pass; `None` for any other kind. The loop's one input takes both its entry and
     /// the edge its body's last node wires back, so an edge from its body into it closes the loop.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) loop_output: Option<usize>,
     /// What runs the kind's step.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the tick's dispatch of each kind")
-    )]
     pub(crate) executor: Box<dyn NodeExecutor>,
 }
 
@@ -275,10 +252,6 @@ pub(crate) struct WorkflowNodeKindRules {
 
 /// Why a table of kinds could not be built.
 #[derive(Debug, thiserror::Error)]
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the tick's dispatch of each kind")
-)]
 pub(crate) enum NodeKindTableError {
     /// Two entries list one kind at one version.
     #[error("the kind {} is listed twice at version {}", .kind.0.as_str(), .version.get())]
@@ -310,13 +283,46 @@ pub(crate) struct NodeKindTable {
 }
 
 impl NodeKindTable {
+    /// The same kinds are offered by the catalog, checked on save and dispatched at run time.
+    pub(crate) fn builtins(
+        packages: Arc<CodePackages>,
+        pool: Arc<DatabaseReadPool>,
+        children: Arc<crate::engine::children::ChildWorkflows>,
+    ) -> Result<Self, NodeKindTableError> {
+        let mut kinds = vec![
+            execute::kind(children),
+            agent::agent_run(),
+            shell::developer_shell(),
+            code::kind(packages, pool),
+        ];
+        kinds.extend(triggers::kinds());
+        kinds.extend(human::wait_kinds());
+        kinds.extend(files::kinds());
+        kinds.extend(output::kinds());
+        kinds.extend(flow::kinds());
+        Self::new(kinds)
+    }
+
+    /// The catalog in stable order for clients listing the available kinds.
+    pub(crate) fn specs(&self) -> Vec<WorkflowNodeKindSpec> {
+        let mut specs: Vec<_> = self
+            .kinds
+            .values()
+            .flat_map(|versions| versions.values().map(|kind| kind.spec.clone()))
+            .collect();
+        specs.sort_by(|left, right| {
+            left.kind
+                .0
+                .as_str()
+                .cmp(right.kind.0.as_str())
+                .then(left.version.get().cmp(&right.version.get()))
+        });
+        specs
+    }
+
     /// The table of `kinds`. Fails with [`NodeKindTableError::Repeated`] when two list one kind at
     /// one version, and with [`NodeKindTableError::PerItemInputs`] when a kind that runs once per
     /// item lists any input but one main input, a tool input among them.
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "the tick's dispatch of each kind")
-    )]
     pub(crate) fn new(kinds: Vec<NodeKind>) -> Result<Self, NodeKindTableError> {
         let mut table: HashMap<WorkflowNodeKindId, HashMap<SafeInt<1>, NodeKind>> = HashMap::new();
         for kind in kinds {
@@ -354,37 +360,16 @@ impl NodeKindTable {
     /// after the kind's own, as the next main output, labeled `Error`.
     pub(crate) fn kind_rules(&self, node: &WorkflowNode) -> Option<WorkflowNodeKindRules> {
         let kind = self.kind_of(node)?;
-        let spec = &kind.spec;
-        let mut outputs = spec.outputs.as_slice().to_vec();
-        if node.on_error == Some(WorkflowNodeOnError::ContinueErrorOutput) {
-            let main_count = main_output_count(spec.outputs.as_slice());
-            outputs.push(WorkflowOutputHandleSpec::Main {
-                id: OutputMainHandleId::new(main_count as u64)
-                    .expect("a kind's output count is far below the largest handle index"),
-                label: NonEmptyText::new(ERROR_OUTPUT_LABEL.to_owned())
-                    .expect("the error output's label is not empty"),
-                max_connections: None,
-                required: None,
-            });
-        }
         Some(WorkflowNodeKindRules {
-            handles: WorkflowNodeHandles {
-                category: spec.category,
-                inputs: spec.inputs.as_slice().to_vec(),
-                outputs,
-                needs_repository: spec.needs_repository(),
-                repository_param: spec.repository_param().cloned(),
-            },
+            handles: kind.spec.handles(&node.params, node.on_error),
             shell_line_param: kind.shell_line_param,
         })
     }
 }
 
-/// A test kind's executor that passes its inputs on as its outputs.
-#[cfg(test)]
+/// A step whose output is the input the start prepared for it.
 pub(crate) struct PassThroughExecutor;
 
-#[cfg(test)]
 impl NodeExecutor for PassThroughExecutor {
     fn execute<'step>(
         &'step self,
@@ -462,23 +447,10 @@ pub(crate) fn loop_test_kind() -> NodeKind {
 /// its inputs on as its outputs.
 #[cfg(test)]
 pub(crate) fn command_test_kind() -> NodeKind {
-    test_kind(
-        serde_json::json!({
-            "kind": "developer.shell", "version": 1, "category": "developer",
-            "displayName": "Run a command", "description": "A command in a working directory.",
-            "icon": "terminal",
-            "params": [{ "id": COMMAND_PARAM, "label": "Command", "type": "text" }],
-            "inputs": [{ "type": "main", "id": "inputs/main/0", "label": "In" }],
-            "outputs": [{ "type": "main", "id": "outputs/main/0", "label": "Out" }],
-            "outputsDeriveFromParams": false,
-            "capabilities": {
-                "cancelable": true, "resumable": false, "sideEffects": "local", "repository": false,
-                "sandbox": {}
-            },
-        }),
-        Some(COMMAND_PARAM),
-        Box::new(PassThroughExecutor),
-    )
+    NodeKind {
+        executor: Box::new(PassThroughExecutor),
+        ..shell::developer_shell()
+    }
 }
 
 /// The git step `developer.git` at version 1, with one main input and one main output, which

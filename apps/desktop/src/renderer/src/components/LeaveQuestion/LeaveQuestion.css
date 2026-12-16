@@ -1,0 +1,25 @@
+.meridian-leave-question {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+  min-inline-size: 0;
+  position: absolute;
+  z-index: 1;
+  inset-block-start: var(--meridian-space-4);
+  inset-inline-start: 50%;
+  translate: -50% 0;
+  inline-size: min(28rem, 90%);
+  max-block-size: 90%;
+  overflow: auto;
+  padding: var(--meridian-space-4);
+  background: var(--meridian-surface-raised);
+  border: 1px solid var(--meridian-edge-strong);
+  border-radius: var(--meridian-radius-md);
+  box-shadow: var(--meridian-shadow-float);
+}
+.meridian-leave-question__choices {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-2);
+  align-items: center;
+}

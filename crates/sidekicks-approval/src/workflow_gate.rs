@@ -391,9 +391,8 @@ impl ApprovalService {
     }
 }
 
-// A guard that refuses its write once the card's holder no longer stands in `session_id`: a step
-// card's run has finished or is gone, or a chain card's question no longer waits.
-fn wait_holder_statement(
+/// Refuses the write when the workflow run or chain question no longer holds the card.
+pub(crate) fn wait_holder_statement(
     session_id: &SessionId,
     workflow_run_id: &WorkflowRunId,
     node_id: Option<&WorkflowNodeId>,

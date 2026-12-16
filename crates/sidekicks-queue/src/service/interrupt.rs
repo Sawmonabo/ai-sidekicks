@@ -26,9 +26,9 @@ use sidekicks_session::queue_store::send_now::{
     SentNow, mark_sent_now_statement, record_sent_now_statement,
 };
 use sidekicks_session::queue_store::{
-    QueueItemBody, QueueItemRecord, RecordedQueueItemState, placement_statements,
+    QueueItemBody, QueueItemReader, QueueItemRecord, RecordedQueueItemState, placement_statements,
 };
-use sidekicks_session::run::read::{read_run_through, safe_run_version};
+use sidekicks_session::run::read::{RunStateReader, read_run_through, safe_run_version};
 use sidekicks_session::run::refusals::RunRefusal;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -56,6 +56,15 @@ struct ReleaseSettle {
 }
 
 impl InterruptQueue for RunQueue {
+    fn stop_queued_child(&self, run_id: RunId) -> BoxFuture<'_, Result<bool, InterruptQueueError>> {
+        async move {
+            let session_id = self.session_of_run(run_id).await?;
+            let hold = self.session_lock.hold_session(session_id).await;
+            Ok(self.admission.stop_queued_child(&hold, run_id).await?)
+        }
+        .boxed()
+    }
+
     fn send_now(
         &self,
         send: SendNow,
@@ -316,9 +325,24 @@ impl RunQueue {
             return Ok(SendNowOutcome::Expired);
         }
         let Some((item, item_run_id)) = self
-            .read_item(item_id)
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let items = QueueItemReader::new(reader);
+                let child = RunStateReader::new(reader)
+                    .read_run_parentage(&run_id)?
+                    .is_some_and(|run| run.parent_run_id.is_some());
+                // A lead item can move to a newer lead after the caller read it. A child item
+                // may only be sent now on the exact run to which it belongs.
+                Ok::<_, QueueError>(if child {
+                    items.get(&item_id)?.filter(|item| {
+                        item.target_run_id == Some(run_id) && item.child_handle.is_some()
+                    })
+                } else {
+                    items.get_in_queue(&item_id, None)?
+                })
+            })
             .await?
-            .filter(|item| item.session_id == session_id && item.child_handle.is_none())
+            .filter(|item| item.session_id == session_id)
             .and_then(|item| item.target_run_id.map(|item_run_id| (item, item_run_id)))
         else {
             return Ok(SendNowOutcome::Refused(queue_item_not_found(item_id)));
@@ -360,7 +384,7 @@ impl RunQueue {
             .read_waiting(item_run_id)
             .await?
             .into_iter()
-            .filter(|waiting| waiting.child_handle.is_none())
+            .filter(|waiting| waiting.child_handle == item.child_handle)
             .collect();
         let withdrawals = self.delivery.take_back(&hold, &waiting).await?;
         let returned: Vec<QueueItemRecord> = waiting
@@ -498,12 +522,7 @@ impl RunQueue {
         if !has_ended {
             return Ok(());
         }
-        let waiting: Vec<QueueItemRecord> = self
-            .read_waiting(run_id)
-            .await?
-            .into_iter()
-            .filter(|item| item.child_handle.is_none())
-            .collect();
+        let waiting = self.read_waiting(run_id).await?;
         self.apply_choice_to_waiting(hold, choice, waiting).await
     }
 

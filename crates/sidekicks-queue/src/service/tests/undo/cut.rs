@@ -531,10 +531,7 @@ async fn a_turn_opened_once_the_provider_answered_opens_after_the_rollback() {
                 "the test waits for the opening"
             );
         }
-        Ok(RewindConversationResult::Applied {
-            fork: None,
-            cut_message_text: None,
-        })
+        Ok(RewindConversationResult::Applied { fork: None })
     }))
     .await;
     let fixture = &scene.fixture;

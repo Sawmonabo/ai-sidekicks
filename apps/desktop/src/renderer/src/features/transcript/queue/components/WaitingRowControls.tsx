@@ -79,6 +79,7 @@ export function WaitingRowGrip(props: WaitingRowControlsProps): React.JSX.Elemen
     <button
       type="button"
       ref={drag.handleRef(rowKey)}
+      disabled={waitingRows.queue.pendingItemIds.has(waitingRow.item.id)}
       className="meridian-waiting-row__grip"
       aria-label="Move"
       onKeyDown={(event) => {
@@ -103,27 +104,34 @@ export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.El
     return null;
   }
   const queueItemId = item.id;
+  const isPending = queue.pendingItemIds.has(queueItemId);
   return (
     <span className="meridian-waiting-row__acts">
       {item.kind === "message" ? (
         <WaitingRowAction
           word="Edit"
-          isPending={false}
+          isPending={isPending}
           onPress={() => {
-            runAct(rowKey, "Edit", "queue-edit", async () => {
-              composerRequests.beginEdit({
-                rowKey,
-                queueItemId,
-                content: item.content,
-                attachments: item.attachments ?? [],
-              });
-            });
+            runAct(rowKey, "Edit", "queue-edit", () =>
+              queue.actOnItem(queueItemId, async () => {
+                const started = composerRequests.beginEdit({
+                  rowKey,
+                  queueItemId,
+                  original: item,
+                  content: item.content,
+                  attachments: item.attachments ?? [],
+                });
+                if (!started) {
+                  throw new Error("This conversation has no open composer.");
+                }
+              }),
+            );
           }}
         />
       ) : null}
       <WaitingRowAction
         word="Remove"
-        isPending={queue.pendingCancelIds.has(queueItemId)}
+        isPending={isPending}
         onPress={() => {
           runAct(rowKey, "Remove", "queue-cancel", () => queue.cancelItem(queueItemId));
         }}
@@ -131,10 +139,10 @@ export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.El
       {waitingRows.hasActiveTurn ? (
         <WaitingRowAction
           word="Send now"
-          isPending={false}
+          isPending={isPending}
           onPress={() => {
             runAct(rowKey, "Send now", "queue-send-now", () =>
-              composerRequests.sendNow(queueItemId),
+              queue.actOnItem(queueItemId, () => composerRequests.sendNow(queueItemId)),
             );
           }}
         />
@@ -167,6 +175,7 @@ function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | nul
     return refusalLine;
   }
   const queued = item?.state === RETRYABLE_STATE ? item : undefined;
+  const isPending = queued !== undefined && queue.pendingItemIds.has(queued.id);
   const reason =
     queued === undefined ? undefined : notDeliveredReasonLine(queued.notDeliveredReason);
   const reasons = failed?.reasons ?? (reason === undefined ? [] : [reason]);
@@ -182,20 +191,29 @@ function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | nul
     (queued?.kind !== "message"
       ? undefined
       : () => {
-          runAct(rowKey, "Edit", "queue-cancel", async () => {
-            await queue.cancelItem(queued.id);
-            void composerRequests.returnToDraft(handBackOf(queued));
-          });
+          runAct(rowKey, "Edit", "queue-cancel", () =>
+            queue.cancelItem(queued.id, async () => {
+              const saveRefusal = await composerRequests.returnToDraft(handBackOf(queued));
+              if (saveRefusal !== undefined) {
+                composerRequests.postLateRefusal(saveRefusal);
+              }
+            }),
+          );
         });
   return (
     <>
       <p className="meridian-waiting-row__notice">
         <span className="meridian-waiting-row__not-delivered">{NOT_DELIVERED_WORDS}</span> ·{" "}
-        <TryAgainButton word="Retry" onPress={retry} />
+        <TryAgainButton word="Retry" disabled={isPending} onPress={retry} />
         {edit === undefined ? null : (
           <>
             {" · "}
-            <button type="button" className="meridian-clickable-word" onClick={edit}>
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              disabled={isPending}
+              onClick={edit}
+            >
               Edit
             </button>
           </>

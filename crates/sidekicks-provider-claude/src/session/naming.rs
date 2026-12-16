@@ -4,27 +4,36 @@
 //! name the session goes by, told with `rename_session` to its live process or, at rest, to a short
 //! process that resumes its conversation.
 
-use std::path::Path;
-use std::sync::Arc;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+use crate::ClaudeDriver;
+use sidekicks_contracts::agent::definition::ToolName;
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_platforms::PathRules;
+use sidekicks_provider::driver::agent_run::AgentSettings;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::hook_command::{HookModelRequest, hook_decision_schema};
+use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::session_control::{
     NameSessionParams, NamingFirstMessage, SessionToolServer, SubagentPolicy, run_naming_pass_until,
 };
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::port::usage_sink::MeteredUsageOwner;
+use sidekicks_provider::run::posture::compose_folderless_posture;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
 use crate::pricing::ClaudeOneTurnCharge;
 use crate::session::controls::ClaudeSessionControls;
+use crate::session::conversation_file::conversation_file_of;
+use crate::session::conversation_file::title::read_claude_title;
 use crate::session::establishment::context::resolve_claude_spawn_context;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::restart::ended_process::ClaudeEndedConversation;
@@ -34,6 +43,7 @@ use crate::session::transport::control::{
     ClaudeControlRequest, ClaudePermissionMode, ClaudeSessionTitleReply, ClaudeTitleSource,
 };
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
+use crate::spawn::arguments::ClaudeConversationStart;
 use crate::spawn::launch::ClaudeLaunchError;
 use crate::spawn::launch::bring_up::{ClaudeRunVisibility, ClaudeSessionSpawn};
 use crate::spawn::launch::installed_build::ClaudeProcessStarts;
@@ -50,6 +60,71 @@ const CLAUDE_RESTING_PROCESS_MODEL: &str = "haiku";
 /// How long a whole naming pass may run, its title verb and its one-turn pass together: as long
 /// as one request to the process may wait.
 const CLAUDE_NAMING_DEADLINE: Duration = CLAUDE_REQUEST_DEADLINE;
+
+impl ClaudeDriver {
+    /// Runs a hook check without resuming the working conversation or loading its hooks.
+    /// Only an agent check can inspect files.
+    pub(crate) async fn run_hook_model(
+        &self,
+        request: HookModelRequest,
+    ) -> Result<String, DriverError> {
+        let parts = self.parts()?;
+        let mut legs = compose_resting_legs(
+            &self.sources,
+            request.session_id,
+            request.account.clone(),
+            Some(request.working_folder),
+            None,
+            Some(Vec::new()),
+            compose_folderless_posture(PermissionLevel::Readonly),
+        )
+        .await?;
+        legs.model = request.model;
+        legs.output_schema = Some(hook_decision_schema());
+        let tools = if request.is_agent {
+            ["Read", "Grep", "Glob"]
+                .into_iter()
+                .map(|name| ToolName::new(name.to_owned()).expect("a built-in tool"))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        legs.agent_settings = Some(AgentSettings {
+            tool_allowlist: Some(tools),
+            hooks: None,
+            memory: None,
+            instructions: String::new(),
+            turn_cap: None,
+        });
+        let charge = ClaudeOneTurnCharge {
+            session_id: request.session_id,
+            binding_id: request.binding_id,
+            owner: MeteredUsageOwner::Session,
+            provider_account_id: request.account.clone(),
+        };
+        let text = OutboundText {
+            text: request.prompt,
+            origin: OutboundTextOrigin::DriverCommand,
+        };
+        let starts = Arc::clone(&self.starts);
+        let reply = run_naming_pass_until(&request.cancel, request.deadline, |stop| {
+            let turn = async move {
+                run_hidden_turn(
+                    &*starts,
+                    &legs,
+                    request.account,
+                    text,
+                    &stop,
+                    request.is_agent,
+                )
+                .await
+            };
+            parts.session_controls.run_recorded_turn(turn, charge)
+        })
+        .await?;
+        Ok(reply.text)
+    }
+}
 
 /// Names the session from its first exchange: Claude Code's title verb on `live` where it answers
 /// with a title, else a one-turn pass on `account`'s home (the account `live` runs on, else the one
@@ -131,6 +206,7 @@ async fn draw_claude_title(
             None,
             None,
             None,
+            None,
         )
         .await?
     };
@@ -141,7 +217,7 @@ async fn draw_claude_title(
         provider_account_id: account.clone(),
     };
     let (starts, stop) = (Arc::clone(starts), stop.clone());
-    let turn = async move { run_naming_turn(&*starts, &legs, account, text, &stop).await };
+    let turn = async move { run_hidden_turn(&*starts, &legs, account, text, &stop, false).await };
     match controls.run_recorded_turn(turn, charge).await {
         Ok(reply) => Ok(clean_title(&reply.text)),
         Err(ClaudeLaunchError::TurnStopped) => Ok(None),
@@ -149,19 +225,148 @@ async fn draw_claude_title(
     }
 }
 
-/// Tells Claude Code the name the session goes by through `rename_session` on its live process
-/// `live`. Fails as Claude Code refuses the rename or the process does not answer it.
+/// The name this process holds, including any provider spelling of the last name we sent.
+#[derive(Default)]
+pub(crate) struct ClaudeSessionTitles {
+    current: Option<String>,
+    startup: StartupTitle,
+}
+
+#[derive(Default, PartialEq, Eq)]
+enum StartupTitle {
+    #[default]
+    None,
+    Resume(String),
+    Copy,
+}
+
+impl ClaudeSessionTitles {
+    /// A copy's first title belongs to its provider record, even if it arrives after init.
+    pub(crate) fn for_start(start: &ClaudeConversationStart, saved: Option<String>) -> Self {
+        let startup = match start {
+            ClaudeConversationStart::Resume { is_copy: true, .. } => StartupTitle::Copy,
+            ClaudeConversationStart::Resume { is_copy: false, .. } => {
+                saved.map_or(StartupTitle::None, StartupTitle::Resume)
+            }
+            ClaudeConversationStart::New { .. }
+            | ClaudeConversationStart::Unkept { .. }
+            | ClaudeConversationStart::Fork { .. } => StartupTitle::None,
+        };
+        Self {
+            startup,
+            ..Self::default()
+        }
+    }
+
+    fn observe(&mut self, title: &str) -> Option<bool> {
+        if self.current.as_deref() == Some(title) {
+            return None;
+        }
+        self.current = Some(title.to_owned());
+        match std::mem::take(&mut self.startup) {
+            StartupTitle::Copy => None,
+            StartupTitle::Resume(saved) => Some(saved == title),
+            StartupTitle::None => Some(false),
+        }
+    }
+}
+
+/// Records genuine changes on the session task, in frame order. A build that omits the
+/// notification holds up neither the naming pass nor the host's rename.
+pub(crate) async fn observe_claude_title(
+    live: &LiveClaudeSession,
+    ports: &DriverPorts,
+    frame_kind: &str,
+    text: &str,
+) {
+    if frame_kind != "system/session_title_changed" {
+        return;
+    }
+    let Ok(ClaudeSessionTitleReply {
+        session_id,
+        title: Some(title),
+    }) = serde_json::from_str(text)
+    else {
+        return;
+    };
+    if session_id.as_ref() != Some(&live.provider_session_id) || title.trim().is_empty() {
+        return;
+    }
+    let Some(is_replayed) = live.titles.lock().await.observe(&title) else {
+        return;
+    };
+    if let Some(listener) = ports.session_titles.port().and_then(Weak::upgrade)
+        && let Err(error) = listener
+            .session_title_changed(live.session_id, title, is_replayed)
+            .await
+    {
+        tracing::warn!(
+            error = &*error as &(dyn std::error::Error + 'static),
+            session_id = %live.session_id,
+            "the session's provider name was not recorded"
+        );
+    }
+}
+
+/// Checks the latest name in Claude Code's own file before an automatic rename, including
+/// changes a terminal made that the live process has not read yet. Fails on a read error.
+pub(crate) async fn has_claude_title(
+    environment: &[(String, String)],
+    conversation_id: &str,
+) -> Result<bool, DriverError> {
+    Ok(recorded_claude_title(environment, conversation_id)
+        .await?
+        .is_some())
+}
+
+async fn recorded_claude_title(
+    environment: &[(String, String)],
+    conversation_id: &str,
+) -> Result<Option<String>, DriverError> {
+    let Some(file) = conversation_file_of(environment, conversation_id)
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?
+    else {
+        return Ok(None);
+    };
+    Ok(read_claude_title(&file, None)
+        .await
+        .map_err(|error| DriverError::Internal(Box::new(error)))?
+        .filter(|title| !title.trim().is_empty()))
+}
+
+/// Tells Claude Code the host's name, yielding to an existing name for automatic choices.
+/// Fails on a read error, a refused rename or an unanswered request.
 pub(crate) async fn tell_live_claude_session_name(
     live: &LiveClaudeSession,
     name: String,
+    is_automatic: bool,
 ) -> Result<(), DriverError> {
+    // Control replies settle independently of title frames. Wait to compare queued frames
+    // until we have the spelling Claude Code saved, even when it sends no echo at all.
+    let mut titles = live.titles.lock().await;
+    let environment = &live.spawn_bound_legs.spawn_environment;
+    let conversation_id = &live.provider_session_id;
+    if titles.current.as_ref() == Some(&name)
+        || is_automatic
+            && (titles.current.is_some()
+                || titles.startup == StartupTitle::Copy
+                || has_claude_title(environment, conversation_id).await?)
+    {
+        return Ok(());
+    }
     live.channel
         .send_control_request(ClaudeControlRequest::RenameSession {
-            title: name,
+            title: name.clone(),
             source: ClaudeTitleSource::Host,
-            session_id: live.provider_session_id.clone(),
+            session_id: conversation_id.clone(),
         })
         .await?;
+    titles.startup = StartupTitle::None;
+    titles.current = Some(name);
+    if let Some(saved) = recorded_claude_title(environment, conversation_id).await? {
+        titles.current = Some(saved);
+    }
     Ok(())
 }
 
@@ -181,6 +386,7 @@ pub(crate) async fn stored_claude_conversation(
         sources,
         session_id,
         provider_account_id,
+        None,
         conversation_home,
         None,
         None,
@@ -202,14 +408,15 @@ pub(crate) async fn compose_resting_legs(
     sources: &ClaudeSpawnSources,
     session_id: SessionId,
     provider_account_id: ProviderAccountId,
+    working_folder: Option<PathBuf>,
     conversation_home: Option<&Path>,
     tool_servers: Option<Vec<SessionToolServer>>,
     execution_posture: Option<ExecutionPosture>,
 ) -> Result<ClaudeSpawnBoundLegs, DriverError> {
     let no_rows: ProviderRowValues = Record::default();
     let context = resolve_claude_spawn_context(
-        &sources.ports.spawn_contexts,
-        &sources.pool,
+        sources,
+        working_folder,
         session_id,
         provider_account_id,
         &no_rows,
@@ -239,13 +446,14 @@ pub(crate) async fn compose_resting_legs(
     .map_err(|error| DriverError::Internal(Box::new(error)))
 }
 
-// One unkept turn from an empty conversation that answers with a title, and what it spent.
-async fn run_naming_turn(
+// A short hidden pass starts in an empty conversation and records its own usage.
+async fn run_hidden_turn(
     starts: &dyn ClaudeProcessStarts,
     legs: &ClaudeSpawnBoundLegs,
     provider_account_id: ProviderAccountId,
     text: OutboundText,
     stop: &CancellationToken,
+    offers_tools: bool,
 ) -> ClaudeOneTurnOutcome {
     // A pass stopped while its legs were composed starts no process, so spends nothing.
     if stop.is_cancelled() {
@@ -257,25 +465,21 @@ async fn run_naming_turn(
     starts
         .run_one_turn(ClaudeOneTurnRequest {
             spawn: ClaudeSessionSpawn {
+                agent_pack: &[],
                 legs,
                 session_rules: &[],
                 step_bound: None,
                 in_process_servers: None,
                 path_rules: PathRules::NATIVE,
-                // A title turn starts a conversation of its own, which calls no tool server.
+                // A hidden turn has no tool server.
                 config_sources: None,
             },
             provider_account_id,
             resume_handle: None,
-            // It needs no tool and no one watches it, so it refuses whatever would ask, in place
-            // of the session's level or any `defaultMode` of the settings files.
+            // No one watches a hidden turn, so it refuses anything that would ask.
             permission_mode: Some(ClaudePermissionMode::DontAsk),
             pre_approvals: ClaudePreApprovals::Kept,
-            // No one sees it and it writes only a title, so it runs none of the person's hooks and
-            // is offered no tool their allow rules could let run.
-            visibility: ClaudeRunVisibility::Hidden {
-                offers_tools: false,
-            },
+            visibility: ClaudeRunVisibility::Hidden { offers_tools },
             text,
             stop: stop.clone(),
             // Its helper tool is withheld.

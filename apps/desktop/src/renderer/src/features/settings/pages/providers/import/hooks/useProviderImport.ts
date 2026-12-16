@@ -1,19 +1,4 @@
-// One provider's import, held for as long as its section is on screen rather than its panel.
-//
-// The caller holds this model above whatever discloses the panel and renders the panel with
-// it, so closing the panel does not end the import: the daemon keeps reading, and only a
-// holder that outlives the panel can keep reporting it and keep a second import from starting
-// beside it.
-//
-// The start and the stop are addressed on the calls through the subject-scoped holder, so new
-// calls retire everything the old ones answered. How many imports run, what a second start
-// answers, and what the stream sends first are the service's rules, in the contract's
-// `provider/import.ts`. The three calls are arguments; a rejected call settles as a refusal the
-// panel draws.
-//
-// The start settles once and the stream is a stream, so the two phases are kept apart, and
-// which import is running is composed once here so no two controls can disagree.
-
+import { useState } from "react";
 import {
   ProviderImportCall,
   useProviderImportCall,
@@ -28,7 +13,9 @@ import {
 import { useImportProgress } from "./useImportProgress.js";
 import type {
   ProviderImportId,
+  SessionImportPreviewResponse,
   SessionImportRequest,
+  SessionImportStartRequest,
   SessionImportStartResponse,
   SessionImportStopRequest,
 } from "@ai-sidekicks/contracts/provider/import";
@@ -36,14 +23,10 @@ import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 
-/** The call that starts one provider's import. */
-export type ProviderImportBeginCall = (
-  request: SessionImportRequest,
-) => Promise<SessionImportStartResponse>;
-
-/** The three calls one provider's import is driven through; held stable by the caller. */
+/** The calls for one provider's import. Their identity scopes the lifetime of a preview. */
 export interface ProviderImportCalls {
-  readonly begin: ProviderImportBeginCall;
+  readonly preview: (request: SessionImportRequest) => Promise<SessionImportPreviewResponse>;
+  readonly begin: (request: SessionImportStartRequest) => Promise<SessionImportStartResponse>;
   readonly subscribe: ImportProgressSubscribeCall;
   readonly stop: ImportStopCall;
 }
@@ -53,14 +36,22 @@ export interface ProviderImportModel {
   readonly provider: ProviderId;
   /** Where the provider's import stream got to, in the service's own words. */
   readonly progress: ImportProgressReading;
+  /** A non-empty project attachment preview requires a second press. */
+  readonly confirmation:
+    | {
+        readonly count: number;
+        readonly accept: () => void;
+        readonly cancel: () => void;
+      }
+    | undefined;
   /** The refusal the last start was answered with, or `undefined` where none was. */
   readonly startRefusal: ExtendedRefusal | undefined;
   /** The refusal the last stop was answered with, or `undefined` where none was. */
   readonly stopRefusal: ExtendedRefusal | undefined;
   /** The daemon's import is still being read, so it can be stopped. */
   readonly isReading: boolean;
-  /** A start is out, or the daemon's import is still being read. */
-  readonly isUnderway: boolean;
+  /** The preview or its accepted start is awaiting an answer. */
+  readonly isStarting: boolean;
   /** A stop is out. */
   readonly isStopping: boolean;
   /**
@@ -80,6 +71,8 @@ export interface ProviderImportModel {
   /** Open the import stream again after it failed. */
   readonly reopen: () => void;
 }
+
+type StartAnswer = SessionImportPreviewResponse | SessionImportStartResponse;
 
 /** The code a rejected start that carried none of its own is reported under. */
 const START_FAILED_CODE = "import-start-failed";
@@ -103,7 +96,20 @@ export function useProviderImport(
   const startCall = useSubjectScopedState(
     calls,
     provider,
-    () => new ProviderImportCall(calls.begin, START_FAILED_CODE),
+    () =>
+      new ProviderImportCall<SessionImportRequest | SessionImportStartRequest, StartAnswer>(
+        async (request) => {
+          if ("previewId" in request) {
+            return await calls.begin(request);
+          }
+          const preview = await calls.preview(request);
+          if (preview.projectsToAttach > 0) {
+            return preview;
+          }
+          return await calls.begin({ provider, previewId: preview.previewId });
+        },
+        START_FAILED_CODE,
+      ),
   ).value;
   const stopCall = useSubjectScopedState(
     calls,
@@ -113,17 +119,40 @@ export function useProviderImport(
   const started = useProviderImportCall(startCall);
   const stopped = useProviderImportCall(stopCall);
   const { reading: progress, reopen } = useImportProgress(calls.subscribe, provider);
+  const answer = started.status === "settled" ? started.answer : undefined;
+  const startedId = answer !== undefined && "importId" in answer ? answer.importId : undefined;
+  const [observedId, setObservedId] = useState<ProviderImportId>();
+  // Once the stream has seen this start, a later result from another window supersedes it.
+  if (
+    startedId !== undefined &&
+    startedId !== observedId &&
+    progress.newest?.importId === startedId
+  ) {
+    setObservedId(startedId);
+  }
   const runningImportId = runningImportIdOf(
-    started.status === "settled" ? started.answer.importId : undefined,
+    startedId === observedId ? undefined : startedId,
     progress,
   );
   return {
     provider,
     progress,
+    confirmation:
+      answer !== undefined && "previewId" in answer && runningImportId === undefined
+        ? {
+            count: answer.projectsToAttach,
+            accept: () => {
+              void startCall.run({ provider, previewId: answer.previewId });
+            },
+            cancel: () => {
+              startCall.dismiss();
+            },
+          }
+        : undefined,
     startRefusal: refusalOf(started),
     stopRefusal: refusalOf(stopped),
     isReading: runningImportId !== undefined,
-    isUnderway: started.status === "running" || runningImportId !== undefined,
+    isStarting: started.status === "running",
     isStopping: stopped.status === "running",
     startPressOrdinal: started.status === "unattempted" ? 0 : started.pressOrdinal,
     isShowingReplay: isShowingReplayOf(progress, started, runningImportId),
@@ -146,7 +175,7 @@ export function useProviderImport(
  */
 function isShowingReplayOf(
   progress: ImportProgressReading,
-  started: ProviderImportCallSettlement<SessionImportStartResponse>,
+  started: ProviderImportCallSettlement<StartAnswer>,
   runningImportId: ProviderImportId | undefined,
 ): boolean {
   if (
@@ -157,7 +186,7 @@ function isShowingReplayOf(
   ) {
     return false;
   }
-  if (started.status !== "settled") {
+  if (started.status !== "settled" || !("importId" in started.answer)) {
     return true;
   }
   const startedImportId = started.answer.importId;

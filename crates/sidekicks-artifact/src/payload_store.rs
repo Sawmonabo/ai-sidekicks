@@ -126,6 +126,26 @@ impl PayloadStore {
         Err(failure.with_cleanup_failures(cleanup_failures, "taking back the stored payload"))
     }
 
+    /// Records another manifest over an existing object while excluding a concurrent reclaim.
+    /// Fails if the source disappeared or its recorded length no longer matches.
+    pub(crate) async fn reference<Recorded>(
+        &self,
+        content_hash: &ContentHash,
+        size: u64,
+        record_reference: impl Future<Output = Result<Recorded, ArtifactError>>,
+    ) -> Result<Recorded, ArtifactError> {
+        let _key_hold = self.storage_key_lock.acquire(content_hash.clone()).await;
+        let file = tokio::fs::metadata(self.object_path_of(content_hash)).await?;
+        if !file.is_file() || file.len() != size {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The stored artifact has changed.",
+            )
+            .into());
+        }
+        record_reference.await
+    }
+
     /// Unlinks each payload of `content_hashes` that no reference names any more, whether one does
     /// read on `reads` under the payload's key, so an admit of the same bytes keeps them; for a
     /// purge, after its rows' delete committed. Each read and removal is measured on the meter of
@@ -177,8 +197,8 @@ impl PayloadStore {
         Ok(examined)
     }
 
-    // Removes the payload once, under its key, no reference names it.
-    async fn reclaim(
+    /// Removes the payload if no reference names it under its key. Fails on a read or unlink error.
+    pub(crate) async fn reclaim(
         &self,
         reads: &DatabaseReadPool,
         content_hash: ContentHash,

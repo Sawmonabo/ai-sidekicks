@@ -33,25 +33,31 @@ impl CodexServiceAsks {
     }
 
     /// Withdraws each dropped ask's card on the session its conversation belongs to, one queue
-    /// item per session; an ask naming no conversation a session holds has no card.
+    /// item per thread; an ask naming no conversation a session holds has no card.
     pub(super) fn withdraw(&self, dropped: Vec<CodexForgottenRequest>) {
         let Some(service) = self.service.upgrade() else {
             return;
         };
-        let mut by_session: HashMap<SessionId, Vec<CodexForgottenRequest>> = HashMap::new();
+        let mut by_thread: HashMap<(SessionId, String), Vec<CodexForgottenRequest>> =
+            HashMap::new();
         for request in dropped {
-            if let Some(session_id) = request
-                .thread_id
-                .as_deref()
-                .and_then(|thread_id| service.session_of_thread(thread_id))
+            if let Some(thread_id) = &request.thread_id
+                && let Some(session_id) = service.session_of_thread(thread_id)
             {
-                by_session.entry(session_id).or_default().push(request);
+                by_thread
+                    .entry((session_id, thread_id.clone()))
+                    .or_default()
+                    .push(request);
             }
         }
-        for (session_id, dropped) in by_session {
+        for ((session_id, thread_id), dropped) in by_thread {
             // A session whose queue is gone has no cards left to withdraw.
             let _unheard = service
-                .push_session_item(&session_id, CodexSessionInbound::AsksWithdrawn { dropped })
+                .push_thread_item(
+                    &session_id,
+                    &thread_id,
+                    CodexSessionInbound::AsksWithdrawn { dropped },
+                )
                 .is_ok();
         }
     }
@@ -72,7 +78,7 @@ impl CodexServerRequestResponder for CodexServiceAsks {
         let session_id = thread_id
             .as_deref()
             .and_then(|thread_id| service.session_of_thread(thread_id));
-        let Some(session_id) = session_id else {
+        let (Some(session_id), Some(thread)) = (session_id, thread_id.as_deref()) else {
             CodexTransportDiagnostic::RoutedAskThreadUnresolved {
                 method: method.to_owned(),
                 thread_id,
@@ -82,7 +88,11 @@ impl CodexServerRequestResponder for CodexServiceAsks {
         };
         let (decision, decided) = oneshot::channel();
         if service
-            .push_session_item(&session_id, CodexSessionInbound::Ask { request, decision })
+            .push_thread_item(
+                &session_id,
+                thread,
+                CodexSessionInbound::Ask { request, decision },
+            )
             .is_err()
         {
             CodexTransportDiagnostic::UnroutedServerRequestRefused {

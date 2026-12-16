@@ -75,6 +75,7 @@ use crate::session::establishment::figures::ClaudeHeldFigures;
 use crate::session::idle_sleep::ClaudeIdleSleep;
 use crate::session::ignored_settings::ClaudeIgnoredSettings;
 use crate::session::inspector_reads::ClaudeInspectorReads;
+use crate::session::naming::observe_claude_title;
 use crate::session::process::ClaudeProcessEnd;
 use crate::session::restart::ClaudeSessionRestarts;
 use crate::session::restart::ended_process::claude_process_exit_of;
@@ -292,6 +293,7 @@ impl ClaudeSessionTask {
             .idle_sleep
             .observe_frame(session_id, frame_kind, text);
         if observation.subagent_id.is_none() {
+            observe_claude_title(live, &services.restarts.ports, frame_kind, text).await;
             let is_run_held_at_read = routed.turn_at_read.lead.is_some();
             services
                 .self_started
@@ -348,26 +350,28 @@ impl ClaudeSessionTask {
         if is_turn_ending {
             self.close_remaining_commands(&ClaudeCommandOwner::Lead);
         }
-        if let Some(running_model) = after.running_model {
-            // The pair was mapped for the model the process left, so it is set again for this one.
-            if let Some(percent) = live.spawn_bound_legs.auto_compact_percent {
-                let (figures, live, model) = (
-                    Arc::clone(&services.figures),
-                    Arc::clone(live),
-                    running_model.clone(),
-                );
-                tokio::spawn(async move {
-                    reapply_claude_compaction_bound(&figures, &live, &model, percent).await;
-                });
-            }
-            lock(&live.settings).running_model = running_model;
-        }
         if let Some(run_id) = after.too_long_run {
             services
                 .cuts
                 .hand_back_too_long_turn(Arc::clone(live), run_id);
         }
-        if let Some(run) = after.context_read {
+        let mut context_read = after.context_read;
+        if let Some(running_model) = after.running_model {
+            let mut settings = lock(&live.settings);
+            settings.running_model = running_model;
+            // Read the new window after the old model's cap has been replaced.
+            if settings.compaction.setting.is_some() {
+                let figures = Arc::clone(&services.figures);
+                let readings = Arc::clone(&services.context_readings);
+                let live = Arc::clone(live);
+                let run = context_read.take().flatten();
+                tokio::spawn(async move {
+                    reapply_claude_compaction_bound(&figures, &live).await;
+                    readings.request_read(&live, run);
+                });
+            }
+        }
+        if let Some(run) = context_read {
             services.context_readings.request_read(live, run);
         }
         // A server still starting or unread is asked after once per turn, off the session's task.
@@ -395,8 +399,17 @@ impl ClaudeSessionTask {
             event,
             &session_id,
             level,
+            crate::tools::ClaudeAgentTools::of(&self.live.spawn_bound_legs),
             &mut lock(&services.pauses),
             &mut lock(&services.helper_steers),
+            |helper| {
+                let start = &services.self_started.start;
+                let run_id = match helper {
+                    Some(id) => start.routes.child_run_for(session_id, id),
+                    None => start.routes.lead_run_on(session_id).map(|lead| lead.run_id),
+                };
+                run_id.is_some_and(|id| start.engine.has_reached_turn_cap(id))
+            },
         );
         // Answered first, so the report never holds the helper's call back.
         self.take_route(route).await;
@@ -550,6 +563,17 @@ impl ClaudeSessionTask {
                 let controls = Arc::clone(&services.controls);
                 let live = Arc::clone(live);
                 tokio::spawn(async move { controls.follow_settings_change(&live).await });
+            }
+            ClaudeRequestRoute::HelperMessages {
+                request_id,
+                answer,
+                messages,
+            } => {
+                if answer_claude_request(&*live.channel, &session_id, account, request_id, &answer)
+                    .await
+                {
+                    services.interventions.report_helper_messages(&messages);
+                }
             }
             ClaudeRequestRoute::Answer { request_id, answer } => {
                 answer_claude_request(&*live.channel, &session_id, account, request_id, &answer)

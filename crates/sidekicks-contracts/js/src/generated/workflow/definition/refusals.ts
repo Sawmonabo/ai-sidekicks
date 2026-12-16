@@ -265,8 +265,8 @@ export interface WorkflowDefinitionRefusedDetails {
 /**
  * What the graph check reads of a node's kind: its category, the handles the node has, whether
  * it needs a project's repository and which param holds a trigger's `Repository`. For a kind
- * whose outputs derive from its params, `outputs` is what this node's params give; a node that
- * routes failures to an error output lists that output too.
+ * with computed ports, these are the handles for this node's params. A node that routes
+ * failures to an error output lists that output too.
  */
 export interface WorkflowNodeHandles {
   /**

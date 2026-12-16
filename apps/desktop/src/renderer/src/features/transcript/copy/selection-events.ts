@@ -287,7 +287,7 @@ async function readBackward(
     if (reply.status === "refused") {
       throw new RefusalError(reply.refusal);
     }
-    const page = readTranscriptPage(reply.value);
+    const page = readTranscriptPage(reply);
     pages.push(page.events.filter((event) => event.sequence >= downToSequence));
     const reachedStart = page.events.some((event) => event.sequence <= downToSequence);
     next = reachedStart || !page.edge.hasMore ? undefined : page.edge.cursor;

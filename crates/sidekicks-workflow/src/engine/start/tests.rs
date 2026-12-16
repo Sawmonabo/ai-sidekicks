@@ -616,6 +616,8 @@ fn start(
         ),
     };
     WorkflowRunStart {
+        receipt: None,
+        parent_step: None,
         workflow_version_id: WorkflowVersionId::new(VERSION_ID).expect("the test's version"),
         session_id: session_id(),
         project_id: None,

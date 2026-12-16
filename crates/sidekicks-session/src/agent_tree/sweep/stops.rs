@@ -231,7 +231,7 @@ impl AgentTreeSweep {
     // waiting messages returned to the draft. A run read ended, interrupted among them, is sent
     // nothing; a stop its provider has not confirmed is never told as stopped.
     async fn stop_run(&self, run_id: RunId, actor: &InterventionActor) -> StopAnswer {
-        let run = match read_run_through::<RunEngineError>(&self.pool, run_id).await {
+        let mut run = match read_run_through::<RunEngineError>(&self.pool, run_id).await {
             Ok(Some(run)) => run,
             Ok(None) => {
                 return StopAnswer::Failed(RefusalCode::AgentRunNotFound.as_str().to_owned());
@@ -240,6 +240,19 @@ impl AgentTreeSweep {
         };
         if run.state.is_terminal() {
             return StopAnswer::AlreadyEnded;
+        }
+        if run.state == RunState::Queued {
+            match self.interventions.queue.stop_queued_child(run_id).await {
+                Ok(true) => return StopAnswer::Stopped(ChildStoppedState::Stopped),
+                Ok(false) => {
+                    run = match read_run_through::<RunEngineError>(&self.pool, run_id).await {
+                        Ok(Some(run)) if !run.state.is_terminal() => run,
+                        Ok(_) => return StopAnswer::AlreadyEnded,
+                        Err(error) => return StopAnswer::Failed(describe_error(&error)),
+                    };
+                }
+                Err(error) => return StopAnswer::Failed(describe_error(error.as_ref())),
+            }
         }
         let interrupt =
             AgentRunInterveneRequest::Interrupt(InterventionInterruptRequest::ReturnToDraft {

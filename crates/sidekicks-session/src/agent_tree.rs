@@ -5,6 +5,22 @@
 //! drivers' hooks find a helper by, the read of the helpers a driver re-attaches after a restart,
 //! and a person's controls on one child, its interrupt.
 
+use std::sync::LazyLock;
+
+use rusqlite::{Connection, OptionalExtension as _, named_params};
+use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::tree::ChildHandle;
+use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::run::control::StopTrigger;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queued::ChildRunProvenance;
+use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_store::database::stored_column::{closed_word, text_column};
+use sidekicks_store::events::session::read::readable_event_sql;
+
+use crate::run::agent::queued_run_agent_sql;
+
 pub mod controls;
 pub mod lookup;
 pub mod projection;
@@ -13,3 +29,60 @@ pub mod reattach;
 pub mod schema;
 pub mod store;
 pub mod sweep;
+
+/// A standalone child's queue follows its agent through later turns. Provider helper handles
+/// occupy a separate namespace.
+pub fn agent_queue_handle(agent_id: AgentId) -> ChildHandle {
+    ChildHandle::new(format!("agent:{agent_id}")).expect("a prefixed UUID fits a child handle")
+}
+
+/// Reads the agent named by a standalone child's handle.
+pub fn child_queue_agent(handle: &ChildHandle) -> Option<AgentId> {
+    AgentId::new(handle.as_str().strip_prefix("agent:")?).ok()
+}
+
+static LATEST_CHILD_RUN: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT r.run_id, r.state, r.reached_by FROM session_events AS queued
+        JOIN runs AS r ON r.run_id = queued.run_id AND r.session_id = queued.session_id
+        WHERE queued.session_id = @session_id AND queued.type = '{}' AND {}
+            AND {} = @agent_id AND r.parent_run_id IS NOT NULL AND r.reached_by IN ('{}','{}')
+        ORDER BY queued.sequence DESC LIMIT 1",
+        SessionEventType::AgentRunQueued.as_str(),
+        readable_event_sql("queued"),
+        queued_run_agent_sql("queued"),
+        <&'static str>::from(ChildRunProvenance::BridgeRun),
+        <&'static str>::from(ChildRunProvenance::WorkflowStep),
+    )
+});
+
+/// The latest standalone run for the named agent, excluding helpers it started on its provider.
+pub fn latest_child_run(
+    reader: &Connection,
+    session_id: SessionId,
+    agent_id: AgentId,
+    read_bound: i64,
+) -> rusqlite::Result<Option<(RunId, RunState, ChildRunProvenance)>> {
+    reader
+        .prepare_cached(&LATEST_CHILD_RUN)?
+        .query_row(
+            named_params! {
+                "@session_id":session_id.text().as_str(),
+                "@agent_id":agent_id.text().as_str(),
+                "@read_bound":read_bound,
+            },
+            |row| {
+                Ok((
+                    text_column(row, 0, |text| RunId::new(&text))?,
+                    text_column(row, 1, closed_word)?,
+                    text_column(row, 2, closed_word)?,
+                ))
+            },
+        )
+        .optional()
+}
+
+/// A stop at a limit can be continued. A provider stop for good takes the helper out of service.
+pub fn can_steer_native(state: RunState, trigger: Option<StopTrigger>) -> bool {
+    state != RunState::Stopped || trigger == Some(StopTrigger::TokenLimit)
+}

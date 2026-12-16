@@ -81,9 +81,7 @@ pub(crate) enum ClaudeWireFrameKind {
     /// list `system/init` declared; no row.
     #[strum(serialize = "system/commands_changed")]
     SystemCommandsChanged,
-    /// `system/session_title_changed`: the session's name as Claude Code holds it, sent at start
-    /// when the session has one and after each change of it, the daemon's own rename included;
-    /// no row, and the session keeps its own name.
+    /// The name at startup and after changes, including echoes of the daemon's own renames.
     #[strum(serialize = "system/session_title_changed")]
     SystemSessionTitleChanged,
     /// `system/api_retry`.

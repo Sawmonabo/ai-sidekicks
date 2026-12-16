@@ -13,6 +13,11 @@ use crate::posix::entry_identity::identity_of;
 // The bits of `st_mode` that are a file's permissions, its type left out.
 const PERMISSION_BITS: u32 = 0o7777;
 
+/// The disk blocks allocated to a regular file, in bytes. Fails with the system's read error.
+pub fn allocated_file_bytes(path: &Path) -> io::Result<u64> {
+    Ok(fs::symlink_metadata(path)?.blocks().saturating_mul(512))
+}
+
 /// The facts of the file at `path`, from one `stat` that follows a link: its device and inode, its
 /// size, its link count, and its modification and change times. Opens nothing, so no lock the
 /// process holds on the file is dropped. Fails with the stat's error, `NotFound` when nothing is

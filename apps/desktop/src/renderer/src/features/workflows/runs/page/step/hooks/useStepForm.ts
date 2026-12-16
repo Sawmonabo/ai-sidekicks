@@ -12,7 +12,9 @@ import type {
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import { useSubjectRead } from "#renderer/hooks/useSubjectRead.js";
 import type { ScheduledHandle } from "#renderer/lib/clock.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import type { PickedFolder } from "#shared/preload-api.js";
+import { lastPathSegment } from "#renderer/lib/path-segment.js";
+import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -34,7 +36,11 @@ import { useWorkflowChecks } from "#renderer/features/workflows/param-form/hooks
 /** Where the step's form read stands. */
 export type StepFormRead =
   | { readonly kind: "reading" }
-  | { readonly kind: "read"; readonly form: WorkflowHumanFormReadResponse }
+  | {
+      readonly kind: "read";
+      readonly form: WorkflowHumanFormReadResponse;
+      readonly answers: ParamAnswers;
+    }
   | { readonly kind: "failed"; readonly refusal: ExtendedRefusal };
 
 /** Everything a step's form panel draws, and the acts it takes. */
@@ -83,9 +89,26 @@ export function useStepForm(
     subject,
     async (_subject, signal) => {
       const reply = await callDaemon(bridge, "workflow.humanForm.read", stepKey, { signal });
-      return reply.status === "served"
-        ? { kind: "read", form: reply.value }
-        : { kind: "failed", refusal: reply.refusal };
+      if (reply.status === "refused") {
+        return { kind: "failed", refusal: reply.refusal };
+      }
+      const form = reply.value;
+      const folders = new Map<string, PickedFolder>();
+      for (const { field, path } of form.draft?.paths ?? []) {
+        const ref = reply.fileRefs?.[path];
+        if (ref === undefined) {
+          return {
+            kind: "failed",
+            refusal: refuse("workflows", "folder-unavailable", "The saved folder is unavailable"),
+          };
+        }
+        folders.set(field, { ref, name: lastPathSegment(path) || path });
+      }
+      return {
+        kind: "read",
+        form,
+        answers: seedParamAnswers(form.fields, form.draft?.formState, folders),
+      };
     },
     { unsettled: () => ({ kind: "reading" }), settled: (value) => value },
     readRevision,
@@ -97,22 +120,18 @@ export function useStepForm(
   const [draftRefusal, setDraftRefusal] = useState<Refusal | undefined>(undefined);
   const draftRevision = useRef<number | undefined>(undefined);
   // The save resting until typing stops, and the draft it will send.
-  const pendingSave = useRef<{ handle: ScheduledHandle; draft: ParamAnswers } | undefined>(
-    undefined,
-  );
+  const pendingSave = useRef<
+    { handle: ScheduledHandle; draft: ReturnType<typeof draftParamAnswers> } | undefined
+  >(undefined);
   // Whether a save is in flight, and the newest draft waiting behind it.
   const isSaving = useRef(false);
-  const queuedDraft = useRef<ParamAnswers | undefined>(undefined);
+  const queuedDraft = useRef<ReturnType<typeof draftParamAnswers> | undefined>(undefined);
   const form = read.kind === "read" ? read.form : undefined;
   const answers: ParamAnswers =
-    form === undefined
-      ? {}
-      : typed?.form === form
-        ? typed.answers
-        : seedParamAnswers(form.fields, form.draft?.formState);
+    read.kind !== "read" ? {} : typed?.form === read.form ? typed.answers : read.answers;
 
   const saveDraft = useCallback(
-    function sendDraft(draft: ParamAnswers): void {
+    function sendDraft(draft: ReturnType<typeof draftParamAnswers>): void {
       if (isSaving.current) {
         queuedDraft.current = draft;
         return;
@@ -121,7 +140,7 @@ export function useStepForm(
       const expectedRevision = draftRevision.current;
       void callDaemon(bridge, "workflow.humanForm.draft.update", {
         ...stepKey,
-        formState: { ...draft },
+        ...draft,
         ...(expectedRevision === undefined ? {} : { expectedRevision }),
       }).then((reply) => {
         isSaving.current = false;
@@ -184,7 +203,21 @@ export function useStepForm(
       readonly fields: Record<string, unknown>;
       readonly paths: WorkflowHumanFormPathAnswer[];
       readonly expectedRevision: number;
-    }) => callDaemon(bridge, "workflow.humanForm.submit", { ...stepKey, ...request }),
+    }) => {
+      // Hold the last unsaved edit through submission. If the service refuses, the ordinary
+      // draft queue still saves it, including when the panel closed while the call was in flight.
+      const pending = pendingSave.current;
+      const unsaved = pending?.draft ?? queuedDraft.current;
+      if (pending !== undefined) clock.cancel(pending.handle);
+      pendingSave.current = undefined;
+      queuedDraft.current = undefined;
+      return callDaemon(bridge, "workflow.humanForm.submit", { ...stepKey, ...request }).then(
+        (reply) => {
+          if (reply.status === "refused" && unsaved !== undefined) saveDraft(unsaved);
+          return reply;
+        },
+      );
+    },
     (submitted) => {
       onAnswered({ kind: "answered", at: submitted.submittedAt });
     },
@@ -203,18 +236,12 @@ export function useStepForm(
       return;
     }
     setIssues({});
-    // The submit carries every answer, so no draft goes after it.
-    if (pendingSave.current !== undefined) {
-      clock.cancel(pendingSave.current.handle);
-      pendingSave.current = undefined;
-    }
-    queuedDraft.current = undefined;
     submission.take({
       fields: check.values,
       paths: check.paths,
       expectedRevision: form.formRevision,
     });
-  }, [answers, clock, form, submission]);
+  }, [answers, form, submission]);
   const submit = useCallback(() => {
     if (form === undefined) {
       return;

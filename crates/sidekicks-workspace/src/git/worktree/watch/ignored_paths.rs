@@ -117,12 +117,13 @@ pub(super) async fn read_ignored_paths(
         .collect())
 }
 
-/// Whether a tree-relative path is kept by the tree's watch: nothing git ignores, and nothing in
+/// The watch keeps registered folders even when Git ignores them. It skips every file in
 /// the git folder. A linked tree's `.git` is a pointer file whose change says the repository may
 /// have moved, so it is kept; a checkout's `.git` folder is the git-folder watch's, refused whole.
 #[derive(Clone)]
 pub(super) struct TreeCoverage {
     ignored: IgnoredPaths,
+    registry_paths: Arc<[PathBuf]>,
     is_linked_tree: bool,
     is_plain: bool,
 }
@@ -130,9 +131,14 @@ pub(super) struct TreeCoverage {
 impl TreeCoverage {
     /// The coverage of a tree whose ignored paths are `ignored`; `is_linked_tree` when its `.git`
     /// is a pointer file.
-    pub(super) fn new(ignored: IgnoredPaths, is_linked_tree: bool) -> Self {
+    pub(super) fn new(
+        ignored: IgnoredPaths,
+        is_linked_tree: bool,
+        shared: &super::WatcherShared,
+    ) -> Self {
         Self {
             ignored,
+            registry_paths: shared.registry_paths.get().cloned().unwrap_or_default(),
             is_linked_tree,
             is_plain: false,
         }
@@ -143,6 +149,7 @@ impl TreeCoverage {
     pub(super) fn plain() -> Self {
         Self {
             ignored: IgnoredPaths::default(),
+            registry_paths: Arc::default(),
             is_linked_tree: false,
             is_plain: true,
         }
@@ -158,6 +165,15 @@ impl TreeCoverage {
                 || self.is_plain && relative_path.ends_with(HEAD_FILE_NAME);
         }
         !self.ignored.holds(relative_path)
+            || self.registry_paths.iter().any(|registry| {
+                registry.starts_with(relative_path)
+                    || relative_path
+                        .ancestors()
+                        .any(|ancestor| ancestor.ends_with(registry))
+                    || registry
+                        .parent()
+                        .is_some_and(|base| relative_path.ends_with(base))
+            })
     }
 
     /// The watch's filter over this coverage.

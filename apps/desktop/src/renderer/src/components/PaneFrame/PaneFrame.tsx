@@ -22,13 +22,11 @@ import { type PaneKind } from "#renderer/routing/panes/kinds.js";
 
 /**
  * The glyph each pane kind wears, total over the closed set so a new kind fails to compile here.
- * `workflow-builder` wears the rail's workflows glyph, so the glyph set stays small.
  */
 export const GLYPH_BY_PANE_KIND: Readonly<Record<PaneKind, GlyphName>> = {
   transcript: "transcript",
   inspector: "inspector",
   diff: "diff",
-  "workflow-builder": "workflow",
   browser: "browser",
   terminal: "terminal",
   agents: "agent",
@@ -36,14 +34,12 @@ export const GLYPH_BY_PANE_KIND: Readonly<Record<PaneKind, GlyphName>> = {
 
 /**
  * What a pane kind is called everywhere: the heading, the trail's current crumb and the
- * mismatch refusal. Total like `GLYPH_BY_PANE_KIND`; the kind string is a wire-shaped identifier
- * (`workflow-builder`) and a person reads a phrase (`Workflow builder`).
+ * mismatch refusal, keyed by the same pane ids as `GLYPH_BY_PANE_KIND`.
  */
 export const TITLE_BY_PANE_KIND: Readonly<Record<PaneKind, string>> = {
   transcript: "Transcript",
   inspector: "Inspector",
   diff: "Review",
-  "workflow-builder": "Workflow builder",
   browser: "Preview",
   terminal: "Terminal",
   agents: "Sidekicks",

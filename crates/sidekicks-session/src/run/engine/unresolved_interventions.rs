@@ -19,7 +19,7 @@ use crate::interventions::unresolved::{
     UnresolvedSettle, UnresolvedSettleMoment, read_ended_runs_with_unresolved,
     read_unresolved_interventions, settle_unresolved,
 };
-use crate::questions::run_end::settle_held_requests_at_run_end;
+use crate::questions::run_end::settle_held_requests;
 use crate::run::engine::errors::RunEngineError;
 use crate::run::engine::turns::TurnEnd;
 use crate::run::engine::{RunEngine, settled};
@@ -79,11 +79,12 @@ impl RunEngine {
             let mut with_settle = companions.clone();
             with_settle.statements.extend(statements);
             with_settle.preceding_events.extend(events);
-            settle_held_requests_at_run_end(
+            settle_held_requests(
                 &self.pool,
                 &self.plan_holds,
                 &self.held_choice_answers,
-                &change,
+                change.run_id,
+                change.entry.state().into(),
                 &mut with_settle,
             )
             .await?;

@@ -7,10 +7,10 @@ use std::sync::Arc;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
-use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::background_work::BackgroundWorkForms;
 use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
+use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
 use sidekicks_provider::driver::session_control::{
     RequestedEffort, SessionToolServer, SubagentPolicy,
@@ -23,6 +23,14 @@ use crate::spawn::settings::ClaudeSessionAdvisor;
 /// The legs a session's process is started with.
 #[derive(Clone)]
 pub(crate) struct ClaudeSpawnBoundLegs {
+    /// The latest revision accepted by the running process, inherited by its copies and forks.
+    pub(crate) skill_pack:
+        Arc<std::sync::Mutex<Arc<sidekicks_provider::driver::session_pack::SkillPack>>>,
+    /// The fixed configuration of an agent working apart from the session's lead.
+    pub(crate) agent:
+        Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentRunSettings>>,
+    /// Saved configuration for the agent leading this process.
+    pub(crate) agent_settings: Option<sidekicks_provider::driver::agent_run::AgentSettings>,
     /// The session.
     pub(crate) session_id: SessionId,
     /// The session's model, passed as `--model`.
@@ -38,16 +46,12 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     /// The repository's git folder, the common one for a linked worktree; `None` outside one.
     pub(crate) git_common_folder: Option<PathBuf>,
     /// The daemon's callback tools.
-    #[expect(
-        dead_code,
-        reason = "the session's tool server lists these tools to Claude Code once it hosts them"
-    )]
     pub(crate) callback_tools: Option<Vec<SessionCallbackTool>>,
     /// The session's helper policy.
     pub(crate) subagent_policy: Option<SubagentPolicy>,
     /// The person's compaction bound for Claude Code, which a relaunch repeats; `None` leaves
     /// Claude Code's own point.
-    pub(crate) auto_compact_percent: Option<CompactPercent>,
+    pub(crate) auto_compact_percent: Option<CompactionSetting>,
     /// The session's own set of tool servers as the daemon passed it; a resume that names another
     /// set starts a new process.
     pub(crate) tool_servers: Vec<SessionToolServer>,
@@ -78,6 +82,8 @@ pub(crate) struct ClaudeSpawnBoundLegs {
     /// The session's `Auto memory` switch, `None` where never set; set, the process starts with it
     /// in its settings and without the inherited auto-memory variable.
     pub(crate) auto_memory: Option<bool>,
+    /// The person's language setting applied to this session's replies and naming.
+    pub(crate) language: Option<String>,
     /// The command channel the session process's commands reach the daemon through; `None` for
     /// a process that runs no session's commands, or where none opened.
     pub(crate) command_channel: Option<Arc<ClaudeCommandChannel>>,

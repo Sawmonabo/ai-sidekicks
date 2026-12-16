@@ -53,7 +53,7 @@ impl CodexDriver {
         &self,
         session: &InspectedSession,
     ) -> Result<SessionMemoryReadResponse, DriverError> {
-        let live = self.views.conversation(session.session_id);
+        let live = self.sessions.views.conversation(session.session_id);
         let service = self.inspected_service(session, live.as_ref()).await?;
         let connection = service.connection()?;
         let read =
@@ -87,7 +87,7 @@ impl CodexDriver {
             service.home(),
             settings,
             is_feature_on && uses_memories,
-            self.views.thread_paths(session.session_id),
+            self.sessions.views.thread_paths(session.session_id),
         )
         .await
     }

@@ -3,7 +3,7 @@ import type { WorkflowNodeId } from "@ai-sidekicks/contracts/workflow/definition
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import type { WorkflowStepResolution } from "@ai-sidekicks/contracts/workflow/run/step/record";
 
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useWorkflowCommandTarget } from "#renderer/features/workflows/hooks/useWorkflowCommandTarget.js";
@@ -60,7 +60,9 @@ export function ApprovalAnswer(props: {
       >
         Approve
       </ActionButton>
-      {answer.state.kind === "refused" ? <InlineRefusal {...answer.state.refusal} /> : null}
+      {answer.state.kind === "refused" ? (
+        <WorkflowRefusal action="answer approval" refusal={answer.state.refusal} />
+      ) : null}
     </div>
   );
 }

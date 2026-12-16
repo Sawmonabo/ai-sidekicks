@@ -15,13 +15,15 @@ import "./Refusal.css";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
 import { Glyph } from "../Glyph/Glyph.js";
 import { TryAgainButton } from "../TryAgainButton/TryAgainButton.js";
-import { refusalCause } from "#renderer/lib/code-words.js";
+import { refusalCause, refusedActCause } from "#renderer/lib/code-words.js";
 import { formatWireString } from "#renderer/lib/wire/figures.js";
 import { useAnnounceWhenChanged } from "#renderer/hooks/announce/useAnnounceWhenChanged.js";
 import { type RefusalProps } from "./props.js";
 
 /** Props for `InlineRefusal`. */
 export interface InlineRefusalProps extends RefusalProps {
+  /** The provider's refusal takes precedence over the code's words. */
+  readonly providerFailureDetail?: string | undefined;
   /** Asks again for what failed; given, the line draws as the strip ending in `Try again`. */
   readonly onTryAgain?: (() => void) | undefined;
   /**
@@ -57,7 +59,9 @@ export function InlineRefusal(props: InlineRefusalProps): React.JSX.Element {
   const isQuiet = props.isQuiet === true;
   const isStrip = isQuiet || props.onTryAgain !== undefined;
   const detail = formatWireString(props.detail);
-  const words = isStrip ? detail : refusalCause(props.code, props.reason, detail);
+  const words = isStrip
+    ? detail
+    : (refusedActCause(props) ?? refusalCause(props.code, props.reason, detail));
   useAnnounceWhenChanged(
     props.remedyWords === undefined ? words : `${words} ${props.remedyWords}`,
     "assertive",

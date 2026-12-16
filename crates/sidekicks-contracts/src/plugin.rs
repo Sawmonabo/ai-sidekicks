@@ -2,13 +2,8 @@
 //! carries, installing and removing it, the installed list, the marketplaces a person adds, and the
 //! apps a plugin carries, per provider account.
 //!
-//! The daemon answers every method through the provider's own plugin commands, run against a
-//! plugin home the daemon owns, one per provider: never an account home and never the person's own
-//! home. A plugin installed in the person's own terminal is read without writing and listed as
-//! installed there; installing it here installs the same plugin into the daemon's plugin home.
-//! Catalogs shared between people are never listed, because the product has one person. An
-//! installed plugin's agents and skills reach the saved-agent and skill lists as their read-only
-//! plugin origin; those lists carry them, not this module.
+//! The provider's own commands change the same installation the terminal uses. The agent and
+//! skill lists carry installed items under their read-only plugin origin.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -48,18 +43,25 @@ macro_rules! plugin_summary {
             pub description: String,
             /// The marketplace it comes from.
             pub marketplace: PluginToken,
-            /// Whether it is installed in the daemon's plugin home.
+            /// Whether the provider reports it installed.
             pub installed: bool,
-            /// Whether it is installed in the person's own terminal, independent of `installed`.
-            pub installed_in_terminal: bool,
+            /// Whether the installed plugin offers editable options.
+            pub has_options: bool,
+            /// The provider's reason for being unable to load it.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "NonEmptyText")]
+            pub load_error: Option<NonEmptyText>,
             $($extra)*
         }
     };
 }
 
 plugin_summary! {
-    /// One plugin: its provider's id for it, its names, its description, the marketplace it comes
-    /// from, and where it is installed.
+    /// One plugin's names, marketplace and installation state.
     PluginSummary {}
 }
 
@@ -77,9 +79,33 @@ pub struct PluginCarriedCounts {
     pub hooks: SafeInt<0>,
 }
 
+/// Where a provider lists the plugin, independently of the marketplace's display name.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+pub enum PluginSection {
+    /// The regular catalog.
+    Catalog,
+    /// Plugins from the person's workspace.
+    Workspace,
+    /// Plugins shared with the person.
+    SharedWithMe,
+}
+
+/// A marketplace, including one that currently lists no plugins.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginMarketplace {
+    /// Its provider-assigned name.
+    pub name: PluginToken,
+    /// Whether the provider allows removing it.
+    pub removable: bool,
+}
+
 plugin_summary! {
     /// One catalog row: the plugin, and what it carries.
     PluginCatalogEntry {
+        /// Where it appears in the provider's catalog.
+        pub section: PluginSection,
         /// What it carries.
         pub carries: PluginCarriedCounts,
     }
@@ -119,6 +145,8 @@ pub struct PluginCatalogListRequest {
 pub struct PluginCatalogListResponse {
     /// The page.
     pub plugins: Vec<PluginCatalogEntry>,
+    /// The provider's marketplaces, even when no rows match the query.
+    pub marketplaces: Vec<PluginMarketplace>,
     /// Where the next page starts.
     #[serde(
         default,
@@ -145,8 +173,8 @@ pub struct PluginRef {
 /// through the provider's own verb from its standard input, never on a command line.
 pub type PluginOptionValues = Record<PluginToken, ProviderValueText>;
 
-/// `plugin.install`: the plugin to install into the daemon's plugin home, and the option values
-/// saved before it reaches any session.
+/// `plugin.install`: the plugin to install for the person, with the option values saved before
+/// it reaches any session.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -165,8 +193,47 @@ pub struct PluginInstallRequest {
     pub options: Option<PluginOptionValues>,
 }
 
-/// One item a plugin carries. A hook is named by its event, which the view puts in plain words;
-/// `description` is `null` where the item has none.
+/// One option as declared by a plugin. The service never reads back the value.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginOption {
+    /// The key to use when submitting values.
+    pub key: PluginToken,
+    /// The field label.
+    pub title: NonEmptyText,
+    /// The plugin's explanation.
+    pub description: String,
+    /// Whether to conceal what is typed.
+    pub is_sensitive: bool,
+    /// Whether the plugin needs an answer.
+    pub is_required: bool,
+    /// Whether a value is already stored.
+    pub is_set: bool,
+}
+
+/// Options for an installed plugin, as the provider last read them.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PluginOptionsResponse {
+    /// The fields, with which ones have values.
+    pub options: Vec<PluginOption>,
+}
+
+/// `plugin.options.update`: set only the fields the person supplied.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct PluginOptionsUpdateRequest {
+    /// The provider.
+    pub provider: ProviderId,
+    /// The provider's plugin id.
+    pub id: PluginToken,
+    /// The submitted answers, never passed as command-line arguments.
+    pub values: PluginOptionValues,
+}
+
+/// One item a plugin carries. A driver names a hook by its event in plain words.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginItem {
@@ -238,11 +305,15 @@ pub struct PluginReadResponse {
     /// Where it comes from.
     #[garde(dive)]
     pub source: PluginSource,
+    /// Fields to fill in before installation.
+    #[garde(skip)]
+    pub options: Vec<PluginOption>,
+    /// Whether the app links for this plugin can be read per account.
+    #[garde(skip)]
+    pub has_apps: bool,
 }
 
-/// The installed plugin. The same method serves a plugin installed in the person's own terminal:
-/// it installs that plugin, from the same marketplace, into the daemon's plugin home. An install
-/// reaches a live session the way a saved agent does.
+/// The installed plugin. An install reaches a live session the way a saved agent does.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -276,14 +347,34 @@ pub struct PluginInstalledListRequest {
     pub provider: Option<ProviderId>,
 }
 
-/// The plugins installed in the daemon's plugin homes, and those installed in the person's own
-/// terminal, each saying which.
+/// The provider's installed plugins, including those installed in the terminal.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct PluginInstalledListResponse {
     /// The plugins.
     pub plugins: Vec<PluginSummary>,
+}
+
+/// The two ways a person can name a marketplace. Only the folder goes through the chooser.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum PluginMarketplaceSource {
+    /// A repository address in the provider's notation.
+    Repository {
+        /// The address as entered.
+        address: FreeFormText<FILE_PATH_MAX_LEN>,
+    },
+    /// A local marketplace.
+    Folder {
+        /// The path main puts in place of the chooser token.
+        folder_path: FreeFormText<FILE_PATH_MAX_LEN>,
+    },
 }
 
 /// `plugin.marketplace.add`: adds a marketplace by a repository address or a folder, through the
@@ -297,7 +388,7 @@ pub struct PluginMarketplaceAddRequest {
     /// The provider.
     pub provider: ProviderId,
     /// The repository address or folder.
-    pub source: FreeFormText<FILE_PATH_MAX_LEN>,
+    pub source: PluginMarketplaceSource,
 }
 
 /// The name the provider gave the added marketplace.
@@ -341,21 +432,38 @@ pub struct PluginAppListRequest {
     pub provider: ProviderId,
     /// The plugin.
     pub plugin_id: PluginToken,
+    /// Ask the provider to refresh account links when the user returns from the browser.
+    pub force_refetch: bool,
 }
 
 /// One provider account's link to an app. `connectUrl` is the app's page on the provider's site,
 /// where the person links it while signed in as that account; the view opens it in the browser and
-/// reads the list again when the window regains focus. An account signed in with an API key
-/// answers no apps, so it has no line.
+/// reads the list again when the window regains focus.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct PluginAppAccountLink {
     /// The account.
     pub provider_account_id: ProviderAccountId,
+    /// The account label to show when there is more than one.
+    pub name: NonEmptyText,
     /// Whether the app is linked on it.
     pub linked: bool,
     /// The app's page on the provider's site.
-    pub connect_url: HttpsAddress<{ usize::MAX }>,
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "HttpsAddress<{ usize::MAX }>")]
+    pub connect_url: Option<HttpsAddress<{ usize::MAX }>>,
+    /// Why this account cannot link an app, in the provider's words.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "NonEmptyText")]
+    pub unavailable: Option<NonEmptyText>,
 }
 
 /// One app a plugin carries, and its link on each account of its provider.
@@ -387,56 +495,70 @@ methods! {
             mutating: false,
             params: PluginCatalogListRequest,
             result: PluginCatalogListResponse,
-            refusals: [ProviderNotFound, ProviderCapabilityUnsupported],
+            refusals: [ProviderNotFound, ProviderCapabilityUnsupported, ProviderUnavailable],
         },
         /// What one plugin carries.
         PluginRead = query "plugin.read" {
             mutating: false,
             params: PluginRef,
             result: PluginReadResponse,
-            refusals: [ProviderNotFound, ProviderCapabilityUnsupported],
+            refusals: [ProviderNotFound, ProviderCapabilityUnsupported, ProviderUnavailable],
         },
-        /// Installs a plugin into the daemon's plugin home.
+        /// Reads the installed plugin's options without their values.
+        PluginOptionsRead = query "plugin.options.read" {
+            mutating: false,
+            params: PluginRef,
+            result: PluginOptionsResponse,
+            refusals: [ProviderNotFound, ProviderCapabilityUnsupported, ProviderUnavailable],
+        },
+        /// Changes an installed plugin's options.
+        PluginOptionsUpdate = mutation "plugin.options.update" {
+            mutating: true,
+            params: PluginOptionsUpdateRequest,
+            result: PluginOptionsResponse,
+            refusals: [ProviderNotFound, ProviderCapabilityUnsupported, ProviderUnavailable],
+        },
+        /// Installs a plugin for the person.
         PluginInstall = mutation "plugin.install" {
             mutating: true,
             params: PluginInstallRequest,
             result: PluginInstallResponse,
-            refusals: [ProviderNotFound, ProviderCapabilityUnsupported],
+            refusals: [ProviderNotFound, ProviderCapabilityUnsupported, ProviderUnavailable],
         },
         /// Removes a plugin.
         PluginUninstall = mutation "plugin.uninstall" {
             mutating: true,
             params: PluginRef,
             result: PluginUninstallResponse,
-            refusals: [ProviderNotFound, ProviderCapabilityUnsupported],
+            refusals: [ProviderNotFound, ProviderCapabilityUnsupported, ProviderUnavailable],
         },
         /// The installed plugins.
         PluginInstalledList = query "plugin.installed.list" {
             mutating: false,
             params: PluginInstalledListRequest,
             result: PluginInstalledListResponse,
-            refusals: [ProviderNotFound, ProviderCapabilityUnsupported],
+            refusals: [ProviderNotFound, ProviderCapabilityUnsupported, ProviderUnavailable],
         },
         /// Adds a marketplace.
         PluginMarketplaceAdd = mutation "plugin.marketplace.add" {
             mutating: true,
             params: PluginMarketplaceAddRequest,
             result: PluginMarketplaceAddResponse,
-            refusals: [ProviderNotFound, ProviderCapabilityUnsupported],
+            refusals: [ProviderNotFound, ProviderCapabilityUnsupported, ProviderUnavailable],
         },
         /// Removes a marketplace.
         PluginMarketplaceRemove = mutation "plugin.marketplace.remove" {
             mutating: true,
             params: PluginMarketplaceRemoveRequest,
             result: PluginMarketplaceRemoveResponse,
-            refusals: [ProviderNotFound, ProviderCapabilityUnsupported],
+            refusals: [ProviderNotFound, ProviderCapabilityUnsupported, ProviderUnavailable],
         },
         /// A plugin's apps.
         PluginAppList = query "plugin.app.list" {
             mutating: false,
             params: PluginAppListRequest,
             result: PluginAppListResponse,
-            refusals: [ProviderNotFound, ProviderCapabilityUnsupported],
+            refusals: [ProviderNotFound, ProviderCapabilityUnsupported, ProviderUnavailable],
         },
     ];
 }
@@ -449,11 +571,16 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     definitions: &[
         Definition::read::<PluginSummary>(),
         Definition::read::<PluginCarriedCounts>(),
+        Definition::read::<PluginSection>(),
+        Definition::read::<PluginMarketplace>(),
         Definition::read::<PluginCatalogEntry>(),
         Definition::read::<PluginCatalogListRequest>(),
         Definition::read::<PluginCatalogListResponse>(),
         Definition::read::<PluginRef>(),
         Definition::read::<PluginInstallRequest>(),
+        Definition::read::<PluginOption>(),
+        Definition::read::<PluginOptionsResponse>(),
+        Definition::read::<PluginOptionsUpdateRequest>(),
         Definition::read::<PluginItem>(),
         Definition::read::<PluginCarriedItems>(),
         Definition::read::<PluginSource>(),
@@ -462,6 +589,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<PluginUninstallResponse>(),
         Definition::read::<PluginInstalledListRequest>(),
         Definition::read::<PluginInstalledListResponse>(),
+        Definition::read::<PluginMarketplaceSource>(),
         Definition::read::<PluginMarketplaceAddRequest>(),
         Definition::read::<PluginMarketplaceAddResponse>(),
         Definition::read::<PluginMarketplaceRemoveRequest>(),

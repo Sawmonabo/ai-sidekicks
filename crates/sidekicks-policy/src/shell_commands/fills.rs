@@ -32,7 +32,7 @@ mod csh;
 mod powershell;
 
 /// What every fill variable's name starts with, its number following.
-const FILL_VARIABLE_PREFIX: &str = "SIDEKICKS_VALUE_";
+pub const FILL_VARIABLE_PREFIX: &str = "SIDEKICKS_VALUE_";
 
 /// What every placeholder starts with: ASCII letters, its one capital first, so no placeholder can
 /// begin inside another's text or the author's.
@@ -45,6 +45,12 @@ const CMD_EXPANSION_LIMIT: usize = 8_191;
 /// Why a fill is refused: the rule of the place a reading found it in.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum FillRefusal {
+    /// A command would put a private value on the process command line.
+    #[error("would expose a private environment value on the command line")]
+    PrivateArgument,
+    /// The command shell would truncate the expanded line.
+    #[error("makes the expanded command too long")]
+    ExpandedLineTooLong,
     /// A reading could not read the line whole: a syntax error, or a line past the reading bound.
     #[error(
         "is on a line a reading could not read whole, which holds a syntax error or is too long"
@@ -190,6 +196,15 @@ pub fn shell_expansion_limit(shell: ShellGrammar) -> Option<usize> {
     }
 }
 
+/// Whether a shell truncates the line itself or an expansion of its environment variables.
+pub fn shell_line_over_limit(
+    shell: ShellGrammar,
+    line: &str,
+    environment: &[(&str, &str)],
+) -> bool {
+    shell == ShellGrammar::Cmd && cmd::expanded_units(line, environment).is_none()
+}
+
 impl CommandLineFills {
     /// The line of `template`, its expressions the fills in order.
     pub fn new(template: &ExpressionTemplate<'_>) -> Self {
@@ -248,6 +263,7 @@ impl CommandLineFills {
         reader: &mut ShellLineReader,
         shell: ShellGrammar,
         environment: &[(&str, &str)],
+        private_names: &[&str],
     ) -> Result<String, RefusedFill> {
         let placings = match shell {
             ShellGrammar::Posix(_) => bash::place_fills(reader, self),
@@ -285,9 +301,13 @@ impl CommandLineFills {
         }
         filled.push_str(&self.line[kept_from..]);
         Ok(match shell {
-            ShellGrammar::Cmd => {
-                cmd::keep_through_delayed_expansion(&filled, &references, environment)
-            }
+            ShellGrammar::Cmd => cmd::keep_through_delayed_expansion(
+                &filled,
+                &references,
+                environment,
+                private_names,
+            )
+            .map_err(|refusal| RefusedFill { number: 1, refusal })?,
             ShellGrammar::Posix(_)
             | ShellGrammar::Fish
             | ShellGrammar::Csh

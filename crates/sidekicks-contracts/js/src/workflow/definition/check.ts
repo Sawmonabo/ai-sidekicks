@@ -7,15 +7,22 @@
 // no known state, so a new instance is started from the kept module before the trap is thrown on.
 
 import type {
+  WorkflowDraftDocument,
+  WorkflowLayout,
+  WorkflowNode,
+} from "../../generated/workflow/definition/document.js";
+import type {
   WorkflowConnectionCheckInput,
   WorkflowDefinitionFinding,
   WorkflowGraphCheckInput,
+  WorkflowNodeHandles,
 } from "../../generated/workflow/definition/refusals.js";
 import type {
   WorkflowConditionCheckInput,
   WorkflowNodeParamsCheckInput,
   WorkflowParamIssue,
 } from "../../generated/workflow/definition/params.js";
+import type { WorkflowNodeKindSpec } from "../../generated/workflow/kind.js";
 // The glue `wasm-bindgen` writes beside the module in `dist/`, the same file from `src/` and
 // `dist/`.
 import * as workflowCheckModule from "../../../dist/workflow-check.js";
@@ -53,6 +60,61 @@ export function subscribeToWorkflowCheckModule(listener: () => void): () => void
 }
 
 /**
+ * A workflow node's box in canvas units. The heights and padding use the same scale as the
+ * service when it places a document without a saved layout.
+ */
+export function deriveWorkflowNodeBox(
+  kindWidth: number,
+  countWidth: number,
+  handleCount: number,
+  hasExtraLine: boolean,
+): { readonly width: number; readonly height: number } {
+  const size = callModule(() =>
+    workflowCheckModule.workflow_node_box(kindWidth, countWidth, handleCount, hasExtraLine),
+  );
+  const [width, height] = size;
+  if (width === undefined || height === undefined) {
+    throw new Error("The workflow layout did not return a node size.");
+  }
+  return { width, height };
+}
+
+/**
+ * The left-to-right layout of a document, whether or not it has a saved layout. Only a node's
+ * id and kind enter the drawing. Throws if the module is unavailable or layout fails.
+ */
+export function layoutWorkflow(
+  document: Pick<WorkflowDraftDocument, "trigger" | "nodes" | "edges">,
+  countWidth?: number,
+  kindWidths?: Readonly<Record<string, number>>,
+  handleCounts?: Readonly<Record<string, number>>,
+): WorkflowLayout {
+  const nodes =
+    document.trigger === undefined ? document.nodes : [document.trigger, ...document.nodes];
+  const input = {
+    nodes: nodes.map(({ id, kind }) => [id, kind]),
+    edges: document.edges,
+    kindWidths,
+    handleCounts,
+  };
+  return JSON.parse(
+    callModule(() => workflowCheckModule.layout_workflow_json(JSON.stringify(input), countWidth)),
+  ) as WorkflowLayout;
+}
+
+/** The ports of a configured node, with the same branch counts and error output as a run. */
+export function deriveWorkflowHandles(
+  kind: WorkflowNodeKindSpec,
+  node: Pick<WorkflowNode, "params" | "onError">,
+): WorkflowNodeHandles {
+  return JSON.parse(
+    callModule(() =>
+      workflowCheckModule.workflow_handles_json(JSON.stringify([kind, node.params, node.onError])),
+    ),
+  ) as WorkflowNodeHandles;
+}
+
+/**
  * The graph check's findings for a document, empty when its graph is accepted. Throws before the
  * module arrives, and when the module traps, after starting it again for the next call.
  */
@@ -65,8 +127,6 @@ export function checkWorkflowGraph(input: WorkflowGraphCheckInput): WorkflowDefi
 /**
  * The findings one connection adds to a document, empty when it is accepted. Throws as
  * `checkWorkflowGraph` does.
- *
- * @consumedBy the workflow builder's canvas, checking a connection while it is dragged
  */
 export function checkWorkflowConnection(
   input: WorkflowConnectionCheckInput,

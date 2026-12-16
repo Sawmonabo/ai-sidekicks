@@ -128,7 +128,7 @@ describe("each steer leaves the box at its press", () => {
 });
 
 describe("a steer the service refuses outright", () => {
-  it("puts its words back and reads Send failed with the code's words", async () => {
+  it("puts its words back and reads Send failed without the service's words", async () => {
     const refusal = {
       code: "agent.childRun.controlRefused",
       message: "The child has ended.",
@@ -141,7 +141,7 @@ describe("a steer the service refuses outright", () => {
     });
     expect(bodyValue(container)).toBe("stop editing that file");
     const line = container.querySelector(".meridian-refusal")?.textContent;
-    expect(line).toContain("Send failed · Sidekick child run control refused");
+    expect(line).toBe("Send failed");
     expect(line).not.toContain("The child has ended.");
   });
 });

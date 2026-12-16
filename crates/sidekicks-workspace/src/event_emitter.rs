@@ -2,8 +2,7 @@
 //! through, for `workspace.preparing`, `workspace.prepared`, `workspace.rootLost` and
 //! `workspace.archived` (which also names the mount whose detach caused it), the
 //! `repoMount.health.changed` a session on a mount hears when the mount's health changes, and the
-//! `worktreeRebuilt` notice a session hears when a run's setup rebuilt its deleted tree. A mount's
-//! attach and detach are project changes, not session events, so nothing here records them.
+//! notices for a rebuilt worktree and captures a project move left behind.
 //!
 //! No caller gives a state: each event sets the one state it names, so a `workspace.prepared`
 //! carrying `archived` cannot be written.
@@ -11,13 +10,15 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::repo::mount::{
-    CapturesHeld, LifecycleActor, RepoMountHealth, RepoMountHealthChangedPayload, RepoMountId,
-    WorkspaceId, WorkspaceLifecyclePayload, WorkspaceState,
+    LifecycleActor, RepoMountHealth, RepoMountHealthChangedPayload, RepoMountId, WorkspaceId,
+    WorkspaceLifecyclePayload, WorkspaceState,
 };
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_store::database::statement::{StatementResult, WriteStatement};
 use sidekicks_store::events::log_service::{EventLogAppendReceipt, EventLogService};
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
@@ -39,8 +40,7 @@ pub(crate) struct EmitWorkspaceEventInput {
     pub(crate) actor: Option<LifecycleActor>,
 }
 
-/// Appends workspace lifecycle and mount health events, one per call. Each emit returns the
-/// receipt carrying the sequence the append assigned.
+/// Appends workspace lifecycle events, mount health and notices for the sessions affected.
 pub struct WorkspaceEventEmitter {
     appender: SessionEventAppender,
 }
@@ -107,7 +107,7 @@ impl WorkspaceEventEmitter {
     }
 
     /// Appends `repoMount.health.changed` on `session_id`'s log: the mount `repo_mount_id` now
-    /// reads `health`, with `captures_held` while its moved repository's captures are held, naming
+    /// reads `health`, naming
     /// `replaced_repo_mount_id` when a re-attach or a move ended that mount to make this one or,
     /// for a session that never heard of that one, when it is the nearest earlier one whose health
     /// the session heard; none for a session that was on none of them. The payload names no
@@ -117,18 +117,49 @@ impl WorkspaceEventEmitter {
         session_id: SessionId,
         repo_mount_id: RepoMountId,
         health: RepoMountHealth,
-        captures_held: Option<CapturesHeld>,
         replaced_repo_mount_id: Option<RepoMountId>,
         linkage: SessionEventLinkage,
     ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
         let event = SessionEvent::RepoMountHealthChanged(RepoMountHealthChangedPayload {
             repo_mount_id,
             health,
-            captures_held,
             replaced_repo_mount_id,
         });
         let draft = SessionEventDraft::of_session(session_id, &event)?;
         Ok(self.appender.append(draft, linkage).await?)
+    }
+
+    /// Commits a project move and one notice for each session that moved. The move's guards
+    /// and its readback travel in the first notice's prelude.
+    pub(crate) async fn emit_captures_left_behind(
+        &self,
+        sessions: &[SessionId],
+        path: &FilesystemPath,
+        mut statements: Vec<WriteStatement>,
+    ) -> Result<Vec<StatementResult>, SessionEventEmitError> {
+        let mut notices = Vec::with_capacity(sessions.len());
+        for &session_id in sessions {
+            let event = SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(
+                SessionNotice::CapturesLeftBehind {
+                    session_id,
+                    path: path.clone(),
+                },
+            ));
+            let draft = SessionEventDraft::of_session(session_id, &event)?;
+            notices.push((
+                draft,
+                SessionEventLinkage {
+                    transactional_prelude: std::mem::take(&mut statements),
+                    ..SessionEventLinkage::default()
+                },
+            ));
+        }
+        let receipts = self.appender.append_together(notices).await?;
+        Ok(receipts
+            .into_iter()
+            .next()
+            .expect("the move has at least one session to notify")
+            .prelude_results)
     }
 
     /// Appends `session.notice.posted` of kind `worktreeRebuilt` on `session_id`'s log: a run's
@@ -155,18 +186,32 @@ impl WorkspaceEventEmitter {
         input: EmitWorkspaceEventInput,
         linkage: SessionEventLinkage,
     ) -> Result<EventLogAppendReceipt, SessionEventEmitError> {
-        let payload = WorkspaceLifecyclePayload {
-            session_id: input.session_id,
-            repo_mount_id: input.repo_mount_id,
-            workspace_id: Some(input.workspace_id),
-            worktree_id: None,
-            state: transition.state(),
-            // Written as `null` when the daemon acted.
-            actor: Some(input.actor),
-        };
-        let draft = SessionEventDraft::new(payload, transition.event())?;
+        let draft = workspace_draft(transition, input)?;
         Ok(self.appender.append(draft, linkage).await?)
     }
+}
+
+/// The preparing event for an import that writes the workspace with its new session.
+pub(crate) fn preparing_draft(
+    input: EmitWorkspaceEventInput,
+) -> Result<SessionEventDraft, SessionEventEmitError> {
+    workspace_draft(WorkspaceTransition::Preparing, input)
+}
+
+fn workspace_draft(
+    transition: WorkspaceTransition,
+    input: EmitWorkspaceEventInput,
+) -> Result<SessionEventDraft, SessionEventEmitError> {
+    let payload = WorkspaceLifecyclePayload {
+        session_id: input.session_id,
+        repo_mount_id: input.repo_mount_id,
+        workspace_id: Some(input.workspace_id),
+        worktree_id: None,
+        state: transition.state(),
+        // Written as `null` when the daemon acted.
+        actor: Some(input.actor),
+    };
+    Ok(SessionEventDraft::new(payload, transition.event())?)
 }
 
 impl WorkspaceTransition {

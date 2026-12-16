@@ -6,15 +6,18 @@
 
 import "./RunGraphNode.css";
 
-import { Handle, Position, type NodeProps } from "@xyflow/react";
+import { Handle, type NodeProps } from "@xyflow/react";
 
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import { formatCompactCount } from "#renderer/lib/wire/figures.js";
 import { joinFigureSentence } from "#renderer/lib/figure-sentence.js";
-import { itemCountWords, nodeKindWords } from "#renderer/features/workflows/words.js";
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { GLYPH_SIZE_ROW } from "#renderer/styles/glyphs.js";
+import { workflowKindGlyph } from "#renderer/features/workflows/canvas/kinds.js";
+import { itemCountWords } from "#renderer/features/workflows/words.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
-import { handleOffset, type RunGraphFlowNode } from "./elements.js";
+import type { RunGraphFlowNode } from "./elements.js";
 import { RUN_GRAPH_RESUME_WORDS } from "./node-views.js";
 
 /**
@@ -32,15 +35,15 @@ export function RunGraphNode(props: NodeProps<RunGraphFlowNode>): React.JSX.Elem
       data-disabled={view.isDisabled}
       data-selected={props.selected}
     >
-      {handles.inputs.map((id, index) => (
+      {handles.map((handle) => (
         <Handle
-          key={id}
-          id={id}
-          type="target"
-          position={Position.Left}
+          key={handle.id}
+          id={handle.id}
+          type={handle.type}
+          position={handle.position}
           isConnectable={false}
           className="meridian-run-graph-node__handle"
-          style={{ top: handleTop(index, handles.inputs.length) }}
+          style={handle.style}
         />
       ))}
       <span className="meridian-run-graph-node__head">
@@ -54,7 +57,10 @@ export function RunGraphNode(props: NodeProps<RunGraphFlowNode>): React.JSX.Elem
           </span>
         )}
       </span>
-      <span className="meridian-run-graph-node__kind">{nodeKindWords(view.node.kind)}</span>
+      <span className="meridian-run-graph-node__kind">
+        <Glyph name={workflowKindGlyph(props.data.kind)} size={GLYPH_SIZE_ROW} />
+        {props.data.kindWords}
+      </span>
       <span className="meridian-run-graph-node__state">
         {view.stateWords}
         {view.attemptWords === undefined ? null : (
@@ -74,22 +80,6 @@ export function RunGraphNode(props: NodeProps<RunGraphFlowNode>): React.JSX.Elem
           {RUN_GRAPH_RESUME_WORDS} <DayClockFigure {...view.resumeFigure} />
         </span>
       )}
-      {handles.outputs.map((id, index) => (
-        <Handle
-          key={id}
-          id={id}
-          type="source"
-          position={Position.Right}
-          isConnectable={false}
-          className="meridian-run-graph-node__handle"
-          style={{ top: handleTop(index, handles.outputs.length) }}
-        />
-      ))}
     </div>
   );
-}
-
-/** A handle's place down its side as a share of the box, matching the stated handle geometry. */
-function handleTop(index: number, count: number): string {
-  return `${String(handleOffset(100, index, count))}%`;
 }

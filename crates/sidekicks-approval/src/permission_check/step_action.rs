@@ -18,9 +18,10 @@
 use std::sync::Arc;
 
 use sidekicks_contracts::approval::ApprovalCategory;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
-use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_background_work};
+use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
 use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
 use sidekicks_provider::port::permission_ask::ProviderAskAction;
 use sidekicks_workflow::runs::step_action::StepAction;
@@ -92,6 +93,7 @@ pub(crate) trait StepActionAsk {
         &self,
         shell_lines: &ShellLineReadingBound,
         background_work: &Arc<BackgroundWorkForms>,
+        provider: Option<&ProviderId>,
     ) -> Result<StepActionReading, JoinError>;
 }
 
@@ -191,6 +193,7 @@ impl StepActionAsk for StepAction {
         &self,
         shell_lines: &ShellLineReadingBound,
         background_work: &Arc<BackgroundWorkForms>,
+        provider: Option<&ProviderId>,
     ) -> Result<StepActionReading, JoinError> {
         Ok(match self {
             Self::FileWrite { .. } => StepActionReading {
@@ -208,11 +211,11 @@ impl StepActionAsk for StepAction {
                     command: line.clone(),
                 };
                 let read_action = action.clone();
-                let background_work = Arc::clone(background_work);
+                let background_work = background_work.for_provider(provider);
                 read_command_line(shell_lines, &action, move |reader, reading| {
                     StepActionReading {
                         background_work_refusal: reading.and_then(|reading| {
-                            refuse_background_work(&background_work, reader, reading)
+                            refuse_shell_command(&background_work, &[], reader, reading)
                         }),
                         category: category_of(reader, reading, &read_action),
                         rule_subject: derive_rule_subject(reading, &read_action),

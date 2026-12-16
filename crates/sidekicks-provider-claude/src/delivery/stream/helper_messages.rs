@@ -28,6 +28,18 @@ impl ClaudeDeliveryStream {
             return;
         };
         if *kind == ClaudeWireFrameKind::Assistant {
+            if let Some((run_id, route)) = self
+                .dependencies
+                .routes
+                .child_route_for(session.session_id, helper_id)
+                && !route.is_refused
+                && let Some(cap) = route.turn_cap
+                && let Some(message_id) = message.provider_message_id()
+            {
+                self.dependencies
+                    .engine
+                    .count_agent_round(run_id, cap, Some(message_id));
+            }
             let opened_writes = {
                 let mut readings = session.lock();
                 // Read before the calls' inputs move off the frame.

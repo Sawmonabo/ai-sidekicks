@@ -82,7 +82,7 @@ impl CodexDriver {
     pub(crate) async fn end_kept_turns(&self, params: EndKeptTurnsParams) -> KeptTurnsEnding {
         let (held, is_held) = oneshot::channel();
         let (ending, ended) = KeptTurnsEnding::waiting();
-        let slots = Arc::clone(&self.slots);
+        let slots = Arc::clone(&self.sessions.slots);
         let registry = Arc::clone(&self.registry);
         self.tasks.spawn(async move {
             let stop = params.stop.clone();

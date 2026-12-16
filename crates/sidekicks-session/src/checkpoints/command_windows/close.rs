@@ -36,6 +36,7 @@ use super::{
 use crate::checkpoints::copies::{
     COPIES_LOCK, CopyStore, FileCopyError, mark_unnamed_keep_session,
 };
+use crate::checkpoints::put_back::clone_lines;
 use crate::checkpoints::schema::{
     CheckpointVersionContent, CheckpointVersionLeg, CopyMode, NotKeptReason,
 };
@@ -55,11 +56,43 @@ use crate::checkpoints::store::{
 const SHADOW_EVIDENCE_BYTES: usize = 64 * 1024;
 
 /// What a before-image's copy kept.
-enum KeptImage {
+pub(super) enum KeptImage {
     /// The copy, by its content's hash.
-    Copied(Sha256Hex),
+    Copied((Sha256Hex, u64)),
     /// No copy, for this reason.
     NotKept(NotKeptReason),
+}
+
+/// Resolves one changed path against the images that were actually readable.
+pub(super) fn kept_content(
+    planned: &PlannedContent,
+    kept: &HashMap<GitObjectId, KeptImage>,
+    counts: &HashMap<crate::checkpoints::store::shadows::ShadowId, u64>,
+) -> CheckpointVersionContent {
+    match planned {
+        PlannedContent::BeforeImage {
+            blob,
+            is_executable,
+        } => match kept.get(blob) {
+            Some(KeptImage::Copied((hash, line_count))) => CheckpointVersionContent::Copy {
+                line_count: *line_count,
+                hash: hash.clone(),
+                mode: CopyMode::Executable(*is_executable),
+            },
+            Some(KeptImage::NotKept(reason)) => {
+                CheckpointVersionContent::NotKept { reason: *reason }
+            }
+            None => CheckpointVersionContent::NotKept {
+                reason: NotKeptReason::Failed,
+            },
+        },
+        PlannedContent::Created => CheckpointVersionContent::Created,
+        PlannedContent::NotKept(reason) => CheckpointVersionContent::NotKept { reason: *reason },
+        PlannedContent::Shadow(shadow_id) => CheckpointVersionContent::Shadow {
+            shadow_id: *shadow_id,
+            line_count: counts.get(shadow_id).copied(),
+        },
+    }
 }
 
 impl WindowRecorder {
@@ -78,6 +111,7 @@ impl WindowRecorder {
         let before = match (end, &window.before) {
             // The command never ran, so there is nothing to lose.
             (CommandWindowEnd::Unrun, _) => {
+                window.writes.unrun();
                 return self
                     .close_without_capture(window_id, session_id, true)
                     .await;
@@ -108,6 +142,13 @@ impl WindowRecorder {
                 .close_without_capture(window_id, session_id, false)
                 .await;
         };
+        if let Err(error) = window
+            .writes
+            .finish(&after.capture.checkout_real_path, &after.changes, None)
+            .await
+        {
+            tracing::warn!(%session_id, %error, "could not record command changes for workflow review");
+        }
         let recorded = self
             .record_close(window_id, &window, before, &after, input.captured_at)
             .await;
@@ -151,12 +192,19 @@ impl WindowRecorder {
     ) -> Result<(), WindowFailure> {
         let session_id = window.session_id;
         let checkpoint_id = window.checkpoint_id.clone();
+        // When the branch moved, also record paths an earlier edit in this checkpoint touched.
+        // Otherwise the edit's earlier image would reverse the commit on restore.
+        let branch_moved = before.head != after.capture.head;
         let (linked, recorded) = self
             .pool
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, WindowFailure>((
                     window_shadows(reader, window_id)?,
-                    recorded_paths(reader, &checkpoint_id)?,
+                    if branch_moved {
+                        HashSet::new()
+                    } else {
+                        recorded_paths(reader, &checkpoint_id)?
+                    },
                 ))
             })
             .await?;
@@ -218,7 +266,7 @@ impl WindowRecorder {
                     .map(|path| path.path.clone()),
             )
             .collect();
-        let reading = read_window_changes(&WindowChanges {
+        let mut reading = read_window_changes(&WindowChanges {
             checkout_real_path: &before.checkout_real_path,
             linked_shadows: &linked,
             absent_before: &window.absent_before,
@@ -226,6 +274,19 @@ impl WindowRecorder {
             after_left_out: &after_left_out,
             recorded: &recorded,
         });
+        // A workspace bound below the repository root owns only its own subtree.
+        if window.checkout.execution_root != window.checkout.checkout_root {
+            let execution_root = window.checkout.execution_root.clone();
+            let root = self
+                .packing
+                .folder_work()
+                .run_blocking(move || sidekicks_platforms::real_path(&execution_root))
+                .await?
+                .map_err(WindowFailure::Path)?;
+            reading
+                .versions
+                .retain(|version| Path::new(version.path.as_str()).starts_with(&root));
+        }
         if !reading.unnamable.is_empty() {
             tracing::warn!(
                 window_id = window_id.text().as_str(),
@@ -236,36 +297,58 @@ impl WindowRecorder {
         // Held until the versions naming the copies are written, so the orphans walk keeps them.
         let copies_hold = COPIES_LOCK.read(session_id).await;
         let kept = self
-            .keep_before_images(window_id, window, &before.objects, &reading)
+            .keep_before_images(
+                window_id.text().as_str(),
+                session_id,
+                window.checkout.place.as_ref(),
+                &before.objects,
+                &reading,
+            )
             .await;
+        let changed: HashSet<_> = reading
+            .versions
+            .iter()
+            .filter_map(|version| {
+                if let PlannedContent::Shadow(id) = &version.content {
+                    Some(*id)
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let clones: Vec<_> = linked
+            .iter()
+            .filter_map(|(shadow, _)| {
+                if let ShadowContent::Cloned { clone_path, .. } = &shadow.content
+                    && changed.contains(&shadow.shadow_id)
+                {
+                    Some((shadow.shadow_id, PathBuf::from(clone_path.as_str())))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        let mut counts = HashMap::new();
+        if !clones.is_empty() {
+            counts = self
+                .packing
+                .folder_work()
+                .run_blocking(move || {
+                    clones.into_iter().filter_map(|(id, path)| match clone_lines(&path, id) {
+                    Ok(lines) => Some((id, lines)),
+                    Err(error) => {
+                        tracing::warn!(%error, "the preview could not count a clone's lines");
+                        None
+                    }
+                }).collect()
+                })
+                .await?;
+        }
         let mut statements: Vec<WriteStatement> = reading
             .versions
             .iter()
             .map(|planned| {
-                let content = match &planned.content {
-                    PlannedContent::BeforeImage {
-                        blob,
-                        is_executable,
-                    } => match kept.get(blob) {
-                        Some(KeptImage::Copied(hash)) => CheckpointVersionContent::Copy {
-                            hash: hash.clone(),
-                            mode: CopyMode::Executable(*is_executable),
-                        },
-                        Some(KeptImage::NotKept(reason)) => {
-                            CheckpointVersionContent::NotKept { reason: *reason }
-                        }
-                        None => CheckpointVersionContent::NotKept {
-                            reason: NotKeptReason::Failed,
-                        },
-                    },
-                    PlannedContent::Created => CheckpointVersionContent::Created,
-                    PlannedContent::NotKept(reason) => {
-                        CheckpointVersionContent::NotKept { reason: *reason }
-                    }
-                    PlannedContent::Shadow(shadow_id) => CheckpointVersionContent::Shadow {
-                        shadow_id: *shadow_id,
-                    },
-                };
+                let content = kept_content(&planned.content, &kept, &counts);
                 insert_version_statement(
                     &window.checkpoint_id,
                     &CheckpointVersion {
@@ -387,12 +470,12 @@ impl WindowRecorder {
         Ok(statements)
     }
 
-    // Keeps a copy of each before-image `reading` plans, read from the before-capture `objects`,
-    // and answers what each blob kept; a blob with no answer kept none, for a failed read.
-    async fn keep_before_images(
+    /// Keeps a copy of each before-image in batches. A missing answer names a failed read.
+    pub(super) async fn keep_before_images(
         &self,
-        window_id: CommandWindowId,
-        window: &OpenWindow,
+        anchor: &str,
+        session_id: SessionId,
+        place: Option<&Place>,
         objects: &CapturedCommit,
         reading: &WindowReading,
     ) -> HashMap<GitObjectId, KeptImage> {
@@ -412,7 +495,7 @@ impl WindowRecorder {
         if blobs.is_empty() {
             return kept;
         }
-        let owner_folder = session_storage_folder(&self.data_folder, &window.session_id);
+        let owner_folder = session_storage_folder(&self.data_folder, &session_id);
         let store = match self
             .packing
             .folder_work()
@@ -421,15 +504,14 @@ impl WindowRecorder {
         {
             Ok(Ok(store)) => store,
             Ok(Err(error)) => {
-                log_unkept_images(window_id, &error);
+                log_unkept_images(anchor, &error);
                 return kept;
             }
             Err(error) => {
-                log_unkept_images(window_id, &error);
+                log_unkept_images(anchor, &error);
                 return kept;
             }
         };
-        let place: Option<&Place> = window.checkout.place.as_ref();
         let mut images = match self
             .captures
             .read_before_images(place, objects, blobs)
@@ -437,7 +519,7 @@ impl WindowRecorder {
         {
             Ok(images) => images,
             Err(error) => {
-                log_unkept_images(window_id, &error);
+                log_unkept_images(anchor, &error);
                 return kept;
             }
         };
@@ -448,7 +530,7 @@ impl WindowRecorder {
                 Ok(Some(batch)) => batch,
                 Ok(None) => break,
                 Err(error) => {
-                    log_unkept_images(window_id, &error);
+                    log_unkept_images(anchor, &error);
                     break;
                 }
             };
@@ -466,7 +548,7 @@ impl WindowRecorder {
             let copied = match copied {
                 Ok(copied) => copied,
                 Err(error) => {
-                    log_unkept_images(window_id, &error);
+                    log_unkept_images(anchor, &error);
                     break;
                 }
             };
@@ -481,10 +563,10 @@ impl WindowRecorder {
         }
         if let Some(failure) = first_failure {
             tracing::warn!(
-                window_id = window_id.text().as_str(),
+                anchor,
                 count = failed_copies,
                 error = &failure as &(dyn Error + 'static),
-                "a command window's before-images could not all be copied"
+                "the before-images could not all be copied"
             );
         }
         kept
@@ -550,12 +632,8 @@ fn keep_image(store: &CopyStore, image: BeforeImage) -> Result<KeptImage, FileCo
     }
 }
 
-fn log_unkept_images(window_id: CommandWindowId, error: &(dyn Error + 'static)) {
-    tracing::warn!(
-        window_id = window_id.text().as_str(),
-        error,
-        "a command window's remaining before-images were not kept"
-    );
+fn log_unkept_images(anchor: &str, error: &(dyn Error + 'static)) {
+    tracing::warn!(anchor, error, "the remaining before-images were not kept");
 }
 
 fn log_unwritten_close(window_id: CommandWindowId, failure: &WindowFailure) {

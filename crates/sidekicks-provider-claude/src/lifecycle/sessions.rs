@@ -13,6 +13,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::daemon_stop::{DaemonStopIntent, run_until};
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
+use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading};
 use sidekicks_provider::driver::rewind::{
     RewindConversationParams, RewindConversationResult, RewindTargetPresence,
 };
@@ -29,15 +30,16 @@ use tokio::time::{Instant, timeout_at};
 use super::held_calls::{HELD_TASK_STOP_BOUND, stop_held_tasks};
 use super::{ClaudeDriver, ClaudeSessionParts, internal};
 use crate::delivery::mcp_tasks::restore::ClaudeHeldCallSettle;
+use crate::run::rewind::ClaudeRewindTarget;
 use crate::run::rewind::fork::ClaudeForkRestart;
-use crate::run::rewind::read_claude_rewind_target;
 use crate::session::conversation_file::{conversation_file_of, find_claude_taken_messages};
 use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::ClaudeResumeAnswer;
 use crate::session::establishment::resume::ClaudeResumedConversation;
 use crate::session::naming::{
-    name_claude_session, stored_claude_conversation, tell_live_claude_session_name,
+    has_claude_title, name_claude_session, stored_claude_conversation,
+    tell_live_claude_session_name,
 };
 use crate::session::purge::{ClaudePurgePlace, purge_claude_conversations};
 use crate::session::restart::ClaudeSessionStanding;
@@ -55,6 +57,56 @@ struct ClaudeSessionClose {
 }
 
 impl ClaudeDriver {
+    async fn record_file(&self, session_id: SessionId) -> Result<PathBuf, DriverError> {
+        let conversation = self.last_conversation(session_id).ok_or_else(|| {
+            DriverError::Internal(
+                format!("no Claude Code conversation of session {session_id} is known").into(),
+            )
+        })?;
+        let file = conversation_file_of(
+            &conversation.spawn_environment,
+            &conversation.provider_session_id,
+        )
+        .await
+        .map_err(internal)?
+        .ok_or_else(|| {
+            DriverError::Internal(
+                format!(
+                    "the Claude Code conversation {} has no file",
+                    conversation.provider_session_id
+                )
+                .into(),
+            )
+        })?;
+        Ok(file)
+    }
+
+    /// Reads the active record on the process that just resumed this conversation.
+    pub(crate) async fn read_record_after(
+        &self,
+        params: ReadRecordParams,
+    ) -> Result<RecordReading, DriverError> {
+        let mut file = self.record_file(params.session_id).await?;
+        if let Some(helper) = &params.subagent_id {
+            let id = helper.as_str();
+            if id.contains(['/', '\\']) {
+                return Err(DriverError::Internal(
+                    "invalid helper conversation id".into(),
+                ));
+            }
+            file = file
+                .with_extension("")
+                .join("subagents")
+                .join(format!("agent-{id}.jsonl"));
+        }
+        crate::session::conversation_file::record::read_claude_record_after(
+            &file,
+            params,
+            &self.shell_lines,
+        )
+        .await
+    }
+
     /// Resumes a session's conversation in a fresh process, every failure on the `Failed` arm and
     /// a resume whose runs in progress all wait on the person, are pausing, or stop on the
     /// `Deferred` one; a live process that answers it is sent the person's answers on the held
@@ -175,7 +227,7 @@ impl ClaudeDriver {
         // A landed cut lets the turn's hold go with no turn's settlement after it, and leaves the
         // conversation shorter, so its context is read again; a fork's process is a new one,
         // which reads its own.
-        if matches!(result, RewindConversationResult::Applied { fork: None, .. }) {
+        if matches!(result, RewindConversationResult::Applied { fork: None }) {
             parts.restarts.start_moves_waiting_for_turn(&live);
             parts
                 .establishment
@@ -186,15 +238,17 @@ impl ClaudeDriver {
         Ok(result)
     }
 
-    /// Reads whether a cut Claude Code made took the person's message from the live conversation;
-    /// see `read_claude_rewind_target`.
+    /// Checks whether Claude Code still holds the first message past the requested boundary.
     pub(crate) async fn read_rewind_target(
         &self,
         params: RewindConversationParams,
     ) -> Result<RewindTargetPresence, DriverError> {
         let parts = self.parts()?;
         let live = parts.run_start.live_session(params.session_id)?;
-        read_claude_rewind_target(&live, &params.target_message_id).await
+        ClaudeRewindTarget::resolve(&live, &params, &self.sources.spawner, &self.agent_sdk)
+            .await?
+            .presence(&live)
+            .await
     }
 
     /// Brings the driver's own state to a cut Claude Code already made, as the cuts' adopt does,
@@ -253,6 +307,16 @@ impl ClaudeDriver {
             .await;
             return Ok(());
         };
+        self.close_conversation(parts, params).await;
+        Ok(())
+    }
+
+    /// Closes the scope that owns the conversation, leaving other agents in the session running.
+    pub(super) async fn close_conversation(
+        &self,
+        parts: &ClaudeSessionParts,
+        params: CloseSessionParams,
+    ) {
         let mut close = begin_session_close(parts, params).await;
         while let Some(settled) = close.take_slot(parts) {
             settled.wait().await;
@@ -264,7 +328,6 @@ impl ClaudeDriver {
                 .await;
         }
         self.finish_session_close(parts, close, None).await;
-        Ok(())
     }
 
     // Finishes `close` once its slot is the close's or empty: the process's channel closed, by
@@ -306,8 +369,10 @@ impl ClaudeDriver {
             routes.retire_run_routes(session_id);
             routes.forget_session_bindings(session_id);
             lock(&parts.establishment.prompts).forget_session(session_id);
-            self.pending_compactions
-                .release_binding(&session_id.to_string());
+            if parts.establishment.sources.agent.is_none() {
+                self.pending_compactions
+                    .release_binding(&session_id.to_string());
+            }
             // The daemon's stop settles its runs itself, so a run that should resume still can.
             if cause != SessionCloseCause::DaemonStop {
                 for run in &runs {
@@ -333,7 +398,7 @@ impl ClaudeDriver {
             .inspector_reads
             .forget_session(session_id);
         // Once the process's own exit settled what it held, so only what that left open is read.
-        if !parts.restarts.is_stopped() {
+        if parts.establishment.sources.agent.is_none() && !parts.restarts.is_stopped() {
             self.settle_held_calls_at_rest(
                 session_id,
                 conversation,
@@ -353,9 +418,12 @@ impl ClaudeDriver {
             .task_services
             .ignored_settings
             .forget_session(session_id);
-        if run_until(deadline, self.close_command_channel(session_id))
-            .await
-            .is_err()
+        if run_until(
+            deadline,
+            Self::close_command_channel(&parts.establishment.sources.command_channels, session_id),
+        )
+        .await
+        .is_err()
         {
             tracing::warn!(
                 %session_id,
@@ -367,8 +435,11 @@ impl ClaudeDriver {
 
     // Removes the session's command channel once no process of it runs; a removal that fails is
     // logged, and the close goes on.
-    async fn close_command_channel(&self, session_id: SessionId) {
-        if let Err(error) = self.sources.command_channels.close(session_id).await {
+    async fn close_command_channel(
+        channels: &crate::delivery::commands::ClaudeCommandChannels,
+        session_id: SessionId,
+    ) {
+        if let Err(error) = channels.close(session_id).await {
             tracing::error!(
                 %session_id,
                 error = &error as &(dyn Error + 'static),
@@ -388,6 +459,13 @@ impl ClaudeDriver {
                 "a Claude Code process's exported requests were still being filed at the stop's \
                  deadline"
             );
+        }
+        let agents = self.agents.bound_runs();
+        let closes = agents
+            .into_iter()
+            .map(|run_id| self.close_agent(run_id, SessionCloseCause::DaemonStop));
+        if timeout_at(deadline, join_all(closes)).await.is_err() {
+            tracing::warn!("some Claude Code agents were still closing at the stop's deadline");
         }
         let Some(parts) = self.composed_parts() else {
             self.starts.stop_every_process(deadline).await;
@@ -505,12 +583,13 @@ impl ClaudeDriver {
         &self,
         session_id: SessionId,
         name: String,
+        is_automatic: bool,
     ) -> Result<(), DriverError> {
         let parts = self.parts()?;
         loop {
             match parts.restarts.standing(session_id) {
                 ClaudeSessionStanding::Live(live) => {
-                    return tell_live_claude_session_name(&live, name).await;
+                    return tell_live_claude_session_name(&live, name, is_automatic).await;
                 }
                 ClaudeSessionStanding::Held { left, .. } => {
                     left.wait().await;
@@ -530,7 +609,9 @@ impl ClaudeDriver {
             },
         };
         let hold = match parts.slots().hold_at_rest(session_id).await? {
-            ClaudeRestSlot::Live(live) => return tell_live_claude_session_name(&live, name).await,
+            ClaudeRestSlot::Live(live) => {
+                return tell_live_claude_session_name(&live, name, is_automatic).await;
+            }
             ClaudeRestSlot::Reserved(hold) => hold,
         };
         // Read again under the hold, since a process that ended while it waited wrote last.
@@ -538,6 +619,11 @@ impl ClaudeDriver {
             .restarts
             .ended_conversation(session_id)
             .unwrap_or(known);
+        if is_automatic
+            && has_claude_title(&ended.spawn_environment, &ended.provider_session_id).await?
+        {
+            return Ok(());
+        }
         // On a task of its own, so a caller that stops waiting leaves the hold until the process
         // has ended, never giving the slot back while that process may still write.
         let starts = Arc::clone(&self.starts);
@@ -584,26 +670,7 @@ impl ClaudeDriver {
         params: FindTakenMessagesParams,
     ) -> Result<TakenMessages, DriverError> {
         let session_id = params.session_id;
-        let conversation = self.last_conversation(session_id).ok_or_else(|| {
-            DriverError::Internal(
-                format!("no Claude Code conversation of session {session_id} is known").into(),
-            )
-        })?;
-        let file = conversation_file_of(
-            &conversation.spawn_environment,
-            &conversation.provider_session_id,
-        )
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| {
-            DriverError::Internal(
-                format!(
-                    "the Claude Code conversation {} has no file",
-                    conversation.provider_session_id
-                )
-                .into(),
-            )
-        })?;
+        let file = self.record_file(session_id).await?;
         let asked: Vec<String> = params
             .message_ids
             .iter()
@@ -632,7 +699,7 @@ impl ClaudeDriver {
     ) -> Result<(), DriverError> {
         let sources = &self.sources;
         let session_id = params.session_id;
-        self.close_command_channel(session_id).await;
+        Self::close_command_channel(&sources.command_channels, session_id).await;
         if let Some(parts) = self.composed_parts() {
             parts
                 .establishment

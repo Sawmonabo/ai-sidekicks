@@ -10,6 +10,7 @@ use sidekicks_contracts::approval::ApprovalDecision;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -40,7 +41,10 @@ use super::{ParkedAgentRun, StepReport, StepReportKind};
 use crate::definitions::kept_values::KeptArtifactReads;
 use crate::engine::event_record::{EngineDecision, StepEnding, StepTransition};
 use crate::engine::payload_reservations::ReservedPayloadError;
-use crate::engine::ports::{StepAdmissionTicket, StepPayloadArtifacts};
+use crate::engine::ports::{
+    PortError, RunSnapshotPoints, StepAdmissionTicket, StepPayloadArtifacts,
+};
+use crate::engine::snapshots::{capture_fault, end_point};
 use crate::engine::waits::OpenedPersonWait;
 use crate::kinds::step_context::StepRunVariable;
 use crate::kinds::{PersonAsk, StepFailure};
@@ -88,7 +92,6 @@ pub(crate) use settlement::StoredRunVariable;
 
 /// One run's events and row statements for this turn, in the order handed: each event typed,
 /// with its instant, until the append drafts it, since a readied step adds to an event held.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct RunTurnCommit {
     /// The run's session, whose log takes the write, its definition and the version it pins.
     keys: RunEventKeys,
@@ -137,7 +140,6 @@ pub(crate) struct RunTurnCommit {
 }
 
 /// How a run ends, which the turn that decides it writes as its last row change and run event.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) enum RunEnding {
     /// Every step settled and none stopped the run: `succeeded`.
     Completed,
@@ -172,6 +174,11 @@ struct TurnEvent {
 
 /// What a report did to its step, kept owned until the write commits and the record takes it.
 enum StepMove {
+    /// A round that needed no dispatch.
+    Skipped {
+        run_index: u64,
+        reason: WorkflowStepSkipReason,
+    },
     /// The memory gate holds the step.
     WaitingOnMemory {
         /// When the hold began.
@@ -202,7 +209,6 @@ enum StepMove {
 }
 
 /// What the tick knows of a reporting step, which the commit reads and never keeps.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct ReportedStep<'tick> {
     /// The sequence of the event whose write readied the step, which every hold report names.
     pub(crate) readying_sequence: SafeInt<0>,
@@ -224,7 +230,6 @@ pub(crate) struct ReportedStep<'tick> {
 
 /// What a settled step hands back to the tick, moved, never copied: what follows and what the
 /// tick keeps of it.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) enum SettlementAnswer {
     /// The step completed; its successors ride `workflow.step.completed`.
     Completed {
@@ -270,6 +275,10 @@ pub(crate) enum SettlementAnswer {
         /// does not weigh.
         admission: Option<Arc<dyn StepAdmissionTicket>>,
     },
+    /// The step waits to start its child.
+    ChainHeld,
+    /// The waiting step resumes at this instant.
+    Timer(WireInstant),
     /// The step waits on its agent run's spent account.
     AccountSpent {
         /// The step's agent run with its params' records, kept to resume when the account is back.
@@ -287,7 +296,6 @@ pub(crate) enum SettlementAnswer {
 /// Why a settlement was not added to the turn: a payload it stores could not be written. Nothing
 /// of the settlement is in the turn; the rest of the turn still commits.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct SettlementWriteFailure {
     /// The payload write, or its reservation, that failed.
     pub(crate) error: ReservedPayloadError,
@@ -302,7 +310,6 @@ pub(crate) struct SettlementWriteFailure {
 /// left no record naming, which the tick deletes, and the id of the run's ending event, where the
 /// write ended the run.
 #[derive(Debug, PartialEq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct RunTurnCommitted {
     /// Each event's sequence, in write order.
     pub(crate) event_sequences: Vec<SafeInt<0>>,
@@ -324,12 +331,32 @@ pub(crate) struct RunTurnCommitted {
 /// A session event's id, as the event log gives it.
 pub(crate) type SessionEventId = FreeFormText<EVENT_FIELD_MAX_LEN>;
 
+/// A failure while preparing the result of a run or committing its events.
+#[derive(Debug, thiserror::Error)]
+pub(crate) enum TurnWriteError {
+    /// A result snapshot was unavailable before the write.
+    #[error(transparent)]
+    Results(#[from] crate::engine::results::WorkflowResultsPostError),
+    /// An event could not be drafted or committed.
+    #[error(transparent)]
+    Event(#[from] SessionEventEmitError),
+}
+
+impl TurnWriteError {
+    /// Identifies a guard that refused the write, if one did.
+    pub(crate) fn refused_statement_index(&self) -> Option<usize> {
+        match self {
+            Self::Event(error) => error.refused_statement_index(),
+            Self::Results(_) => None,
+        }
+    }
+}
+
 /// Why a turn's write was not kept; none of it is stored.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct RunTurnCommitFailure {
     /// The event that would not draft, or the append that was not kept.
-    pub(crate) error: SessionEventEmitError,
+    pub(crate) error: Box<TurnWriteError>,
     /// Every artifact a payload ref of the write names, which no row now names, for the tick
     /// to delete through the payload store.
     pub(crate) artifact_ids: Vec<ArtifactId>,
@@ -338,7 +365,6 @@ pub(crate) struct RunTurnCommitFailure {
     pub(crate) reserved_ids: Vec<ArtifactId>,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 impl RunTurnCommit {
     /// An empty turn of the run `run_id`, whose events name `keys`, in its execution `epoch`, with
     /// its step counts and person-wait columns as the tick keeps them, storing a payload above the
@@ -400,6 +426,20 @@ impl RunTurnCommit {
     pub(crate) fn end(&mut self, ending: RunEnding, posts_results: bool) {
         self.ending = Some(ending);
         self.posts_results = posts_results;
+    }
+
+    /// Captures an ending before the append releases the execution context.
+    pub(crate) async fn capture_ending(&mut self, snapshots: &dyn RunSnapshotPoints) {
+        if self.ending.is_some() {
+            self.statements.extend(
+                end_point(snapshots, self.keys.definition_id, self.run_id, self.epoch).await,
+            );
+        }
+    }
+
+    /// Records why a capture could not be made alongside the event that needed it.
+    pub(crate) fn capture_failed(&mut self, error: &PortError) {
+        self.statements.push(capture_fault(self.run_id, error));
     }
 
     /// Applies `report` of `reported`, its events at its instant and its row changes after the
@@ -519,11 +559,11 @@ impl RunTurnCommit {
                 );
                 self.moves.push((step, StepMove::Canceling));
             }
-            StepReportKind::BranchesCanceled { reason, count } => {
-                self.branches_canceled(step, &at, reason, count);
+            StepReportKind::BranchesCanceled { .. } => {
+                unreachable!("the tick captures and writes the wave before routing step reports")
             }
             StepReportKind::ResumeDue { .. } => {
-                self.resume_step(&step, None, WorkflowWaitCause::Account, &at);
+                unreachable!("the tick lifts waits before routing step reports")
             }
             // The tick ends a capped run on the step it picks, as that step's failure.
             StepReportKind::RunCapped { .. } => {}
@@ -575,6 +615,7 @@ impl RunTurnCommit {
         at: &WireInstant,
         reason: WorkflowPhaseCancellationReason,
         count: usize,
+        tree: Option<GitObjectId>,
     ) {
         let session_id = self.keys.session_id;
         self.push(
@@ -583,6 +624,7 @@ impl RunTurnCommit {
                 WorkflowParallelJoinBranchesCanceledPayload,
                 session_id,
                 step,
+                tree: tree,
             )),
         );
         self.moves
@@ -623,6 +665,13 @@ impl RunTurnCommit {
         }
         let session_id = self.keys.session_id;
         let step = &skip.step;
+        self.moves.push((
+            step.clone(),
+            StepMove::Skipped {
+                run_index: skip.run_index,
+                reason: skip_reason,
+            },
+        ));
         self.events.push(TurnEvent {
             at,
             event: SessionEvent::WorkflowStepSkipped(step_payload!(
@@ -767,6 +816,12 @@ impl StepMove {
     /// The move as the engine's record carries it.
     fn decision(&self) -> EngineDecision<'_> {
         let transition = match self {
+            Self::Skipped { run_index, reason } => {
+                return EngineDecision::Skipped {
+                    run_index: *run_index,
+                    reason: *reason,
+                };
+            }
             Self::WaitingOnMemory { hold_started_at } => {
                 StepTransition::WaitingOnMemory { hold_started_at }
             }

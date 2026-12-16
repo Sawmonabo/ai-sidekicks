@@ -1,78 +1,78 @@
-// The definitions a half-typed `/workflow run <name>` could still become, offered as a list while
-// the name is typed. Nothing here reads a wire: definitions arrive as props and filtering is over
-// the list in hand. Selecting one completes the line.
-
-import type { WorkflowDefinitionSummary } from "@ai-sidekicks/contracts/workflow/definition/methods";
+import { useEffect, useState } from "react";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
+import { CALL_REJECTED_FALLBACK } from "#renderer/services/daemon/reply.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { CommandListPopover } from "../../components/CommandListPopover.js";
 import { workflowDefinitionCandidates } from "../definition/match.js";
+import {
+  readWorkflowDefinitions,
+  type WorkflowDefinitionEnumeration,
+} from "../definition/enumeration.js";
+import { workflowRunLineFor } from "../grammar.js";
+import { workflowStartOperationsOver } from "../start-from-line.js";
 import "./WorkflowStartCandidates.css";
 
-/** What the workflow candidate list is given: the enumeration and the name typed so far. */
-export interface WorkflowStartCandidatesProps {
-  /** What the walk read of the saved workflows. */
-  readonly definitions: readonly WorkflowDefinitionSummary[];
-  /** False when the walk stopped short, so an empty match proves nothing. */
-  readonly complete: boolean;
-  /** What has been typed after the verb so far. `undefined` offers everything. */
-  readonly typedPrefix: string | undefined;
-  /** Put this name on the line. The caller owns the draft; this list owns none. */
-  readonly onComplete: (definitionName: string) => void;
-}
-
-/** The candidate list, for the caller to mount while a `/workflow run` argument is open. */
-export function WorkflowStartCandidates(props: WorkflowStartCandidatesProps): React.JSX.Element {
-  const { definitions, complete, typedPrefix, onComplete } = props;
-  const listScrollbarRef = useDrawOverlayScrollbar<HTMLDivElement>();
-  return (
-    <div className="meridian-workflow-start__candidates">
-      {renderReading(definitions, complete, typedPrefix, onComplete, listScrollbarRef)}
-    </div>
+/** Read saved definitions once per open picker, then match locally as the name is typed. */
+export function WorkflowStartCandidates(
+  props: Omit<React.ComponentProps<typeof CommandListPopover>, "entries" | "children"> & {
+    readonly bridge: PlatformBridge;
+    readonly typedPrefix: string | undefined;
+  },
+): React.JSX.Element {
+  const { bridge, typedPrefix, ...navigation } = props;
+  const [listing, setListing] = useState<WorkflowDefinitionEnumeration | { refusal: Refusal }>();
+  useEffect(() => {
+    let live = true;
+    const operations = workflowStartOperationsOver(bridge);
+    void readWorkflowDefinitions(operations.readDefinitionPage, () => live).then(
+      (reading) => {
+        if (live) setListing(reading);
+      },
+      (error: unknown) => {
+        if (live)
+          setListing({
+            refusal: normalizeWireRejection(
+              "composer-command-discovery",
+              error,
+              CALL_REJECTED_FALLBACK,
+            ),
+          });
+      },
+    );
+    return () => {
+      live = false;
+    };
+  }, [bridge]);
+  const served = listing !== undefined && "definitions" in listing ? listing : undefined;
+  const entries = workflowDefinitionCandidates(served?.definitions ?? [], typedPrefix).map(
+    (definition) => ({
+      source: "argument" as const,
+      key: definition.id,
+      name: definition.name,
+      description: undefined,
+      text: workflowRunLineFor(definition.name),
+    }),
   );
-}
-
-/** The list, the sentence a complete walk says when there is none, or nothing. */
-function renderReading(
-  definitions: readonly WorkflowDefinitionSummary[],
-  complete: boolean,
-  typedPrefix: string | undefined,
-  onComplete: (definitionName: string) => void,
-  listScrollbarRef: React.RefCallback<HTMLDivElement>,
-): React.JSX.Element | null {
-  if (complete && definitions.length === 0) {
-    return <Nothing kind="empty" title="No workflows yet" />;
-  }
-  const candidates = workflowDefinitionCandidates(definitions, typedPrefix);
-  if (candidates.length === 0) {
-    // Withheld under an incomplete walk: a search that stopped short says nothing about what is
-    // missing, so it draws nothing.
-    return complete ? (
-      <Nothing
-        kind="empty"
-        title={`No workflow matches “${typedPrefix ?? ""}”`}
-        detail="Clear the name to see every workflow"
-      />
-    ) : null;
-  }
-  // The bar is drawn inside the scroller, so the scroller is not the list: a list holds only its
-  // items.
   return (
-    <div className="meridian-workflow-start__candidate-scroller" ref={listScrollbarRef}>
-      <ul className="meridian-workflow-start__candidate-list" aria-label="Workflows">
-        {candidates.map((definition) => (
-          <li key={definition.id} className="meridian-workflow-start__candidate">
-            <button
-              type="button"
-              className="meridian-workflow-start__candidate-name"
-              onClick={() => {
-                onComplete(definition.name);
-              }}
-            >
-              {definition.name}
-            </button>
-          </li>
-        ))}
-      </ul>
-    </div>
+    <CommandListPopover {...navigation} entries={entries}>
+      {listing !== undefined && "refusal" in listing ? (
+        <InlineRefusal {...listing.refusal} />
+      ) : served?.complete === true && entries.length === 0 ? (
+        <div className="meridian-workflow-start__candidates">
+          {served.definitions.length === 0 ? (
+            <Nothing kind="empty" title="No workflows yet" />
+          ) : (
+            <Nothing
+              kind="empty"
+              title={"No workflow matches “" + (typedPrefix ?? "") + "”"}
+              detail="Clear the name to see every workflow"
+            />
+          )}
+        </div>
+      ) : null}
+    </CommandListPopover>
   );
 }

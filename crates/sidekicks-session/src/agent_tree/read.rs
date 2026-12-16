@@ -36,8 +36,10 @@ use crate::run::agent::{RUN_AGENT_STATEMENT_CAPACITY, RunAgentReadError, RunAgen
 use crate::run::read::RunStateReader;
 use crate::usage_record::reads::TOKEN_COUNT_SUM_SQL;
 
+use super::{agent_queue_handle, can_steer_native};
+
 mod ancestry;
-mod head;
+pub mod head;
 
 // Every run of the session with the time and the log sequence of its `agent.run.queued` row, read
 // as the run's agent is; the unary `+` drops the run id column's affinity, which would keep the
@@ -54,7 +56,7 @@ static SELECT_SESSION_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
        FROM session_events AS queued
       WHERE queued.session_id = runs.session_id
         AND queued.type = '{run_queued}'
-        AND queued.run_id = +runs.run_id) AS queued_sequence
+        AND queued.run_id = +runs.run_id) AS queued_sequence, run_version
   FROM runs
   WHERE session_id = @session_id",
         run_queued = SessionEventType::AgentRunQueued.as_str(),
@@ -294,7 +296,8 @@ pub fn read_agent_tree(
         .iter()
         .filter_map(|draft| match draft.subject {
             LinkSubject::Node { place, .. } => {
-                Some((place, newest_of(&draft.own_runs, &reported_efforts)?))
+                let (_, effort) = newest_of(&draft.own_runs, &reported_efforts)?;
+                Some((place, effort.clone()))
             }
             LinkSubject::Run { .. } => None,
         })
@@ -338,7 +341,7 @@ pub fn read_agent_tree(
             LinkSubject::Run { .. } => None,
         };
         let model_id = newest_of(&draft.own_runs, &newest_models)
-            .flatten()
+            .and_then(|(_, model)| model.clone())
             .or_else(|| tree.lineage(place).find_map(|node| node.model_id.clone()))
             .unwrap_or(run_agent.binding.model_id);
         let effort = tree
@@ -400,6 +403,11 @@ pub fn read_agent_tree(
             None
         };
         let head = ChildRunHead {
+            provider_name: place.map_or(run_agent.binding.provider_name, |place| {
+                tree.nodes[place].provider_name.clone()
+            }),
+            can_steer: place.is_none()
+                || can_steer_native(draft.subject.state(), end.and_then(|end| end.stop_trigger)),
             agent_name,
             nickname,
             ask,
@@ -428,6 +436,8 @@ pub fn read_agent_tree(
                 child_run_id,
                 parent_run_id,
                 agent_id: run_agent.agent_id,
+                child_handle: agent_queue_handle(run_agent.agent_id),
+                run_version: tree.run(child_run_id)?.version,
                 state,
                 head,
             },
@@ -438,7 +448,9 @@ pub fn read_agent_tree(
             } => {
                 let node = &tree.nodes[place];
                 ChildRunLink::ProviderChild {
+                    child_run_id: node.own_run_id,
                     run_id,
+                    run_version: tree.run(run_id)?.version,
                     child_handle: node.child_handle.clone(),
                     parent_child_handle: node.parent_child_handle.clone(),
                     state,
@@ -494,6 +506,8 @@ pub(crate) struct StoredRun {
     pub(crate) reached_by: Option<ChildRunProvenance>,
     /// Where it stands; `Stopped` for an interrupted helper's run a later helper stop names.
     pub(crate) state: RunState,
+    /// The version checked by a control.
+    pub(crate) version: SafeInt<0>,
     /// When its `agent.run.queued` row was written, `None` when the log holds none.
     pub(crate) queued_at: Option<WireInstant>,
     /// Its `agent.run.queued` row's sequence in the session's log, `None` when the log holds none.
@@ -541,6 +555,7 @@ impl SessionTree {
                         state: text_column(row, 3, closed_word)?,
                         queued_at: optional_text_column(row, 4, WireInstant::try_from)?,
                         queued_sequence: row.get(5)?,
+                        version: safe_int_column(row, 6)?,
                     },
                 ))
             })?
@@ -767,16 +782,15 @@ fn read_newest_readings(
         .collect()
 }
 
-// The value of the newest reading among `runs` that `newest` holds, a reading of none included;
+// The newest reading among `runs` that `newest` holds, a reading of none included;
 // `None` where it holds no reading of them.
-fn newest_of(
+fn newest_of<'readings>(
     runs: &[RunId],
-    newest: &HashMap<RunId, (i64, Option<ProviderToken>)>,
-) -> Option<Option<ProviderToken>> {
+    newest: &'readings HashMap<RunId, (i64, Option<ProviderToken>)>,
+) -> Option<&'readings (i64, Option<ProviderToken>)> {
     runs.iter()
         .filter_map(|run_id| newest.get(run_id))
         .max_by_key(|(sequence, _)| *sequence)
-        .map(|(_, value)| value.clone())
 }
 
 // Each of `run_ids` that has usage rows with its token count.

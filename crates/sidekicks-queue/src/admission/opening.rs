@@ -19,11 +19,14 @@ use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
+use sidekicks_contracts::run::queue::{
+    MessageContent, MessageText, QueueItemId, read_message_words,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
@@ -42,7 +45,7 @@ use sidekicks_session::console_state::read_session_max_steps_per_turn;
 use sidekicks_session::queue_store::{
     QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
 };
-use sidekicks_session::run::agent::{RunAgentReader, SessionLead, read_lead_agent_through};
+use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
 use sidekicks_session::run::read::read_turn_taken_through;
 use sidekicks_session::run::start_request::RunTurnStart;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -79,7 +82,8 @@ struct OpeningsTable {
 #[derive(Clone)]
 pub(super) struct DriverOpening {
     id: QueueItemId,
-    item: RunOpeningItem,
+    /// The item the driver receives.
+    pub(super) item: RunOpeningItem,
     output_speed_for_turn: Option<ProviderToken>,
     workspace_id: Option<WorkspaceId>,
 }
@@ -300,40 +304,54 @@ impl QueueAdmission {
         }
     }
 
-    /// Reads the agent and the admitted account together. Only a pending move needs the daemon.
+    /// Reads the lead, its initial goal and the admitted account before settling a pending move.
     pub(super) async fn settle_before_run(
         &self,
         session_id: SessionId,
         run_id: RunId,
-    ) -> Result<SettledRunBinding, QueueError> {
-        let (agent, account) = self
+    ) -> Result<(SettledRunBinding, Option<String>), QueueError> {
+        let (agent, account, goal) = self
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
                 let runs = RunAgentReader::new(reader);
-                Ok::<_, QueueError>((
-                    runs.read_agent_binding(&session_id, &run_id)?,
-                    runs.read_admitted_account(&session_id, &run_id)?,
-                ))
+                let agent = runs.read_agent_binding(&session_id, &run_id)?;
+                let account = runs.read_admitted_account(&session_id, &run_id)?;
+                let goal = runs.read_initial_goal(&agent)?;
+                Ok::<_, QueueError>((agent, account, goal))
             })
             .await?;
         let target = RunTarget {
+            is_fresh: false,
             lead: SessionLead {
                 agent_id: agent.agent_id,
                 binding: agent.binding,
             },
             account,
         };
-        if let Some(pending) = agent.pending_switch {
-            return Arc::clone(self.switches.require_port()?)
+        let binding = if let Some(pending) = agent.pending_switch {
+            Arc::clone(self.switches.require_port()?)
                 .settle_before_run(agent.agent_id, pending.switch.switch_id, target)
                 .await
-                .map_err(QueueError::Switch);
+                .map_err(QueueError::Switch)?
+        } else {
+            SettledRunBinding {
+                target,
+                hand_over: None,
+            }
+        };
+        if goal.is_some()
+            && let Err(refusal) = self.deps.providers.check_capability(
+                &binding.target.lead.binding.provider_name,
+                DriverCapabilityFlag::SessionGoals,
+            )
+        {
+            if let Some(hand_over) = binding.hand_over {
+                hand_over.settle(false).await?;
+            }
+            return Err(refusal.into());
         }
-        Ok(SettledRunBinding {
-            target,
-            hand_over: None,
-        })
+        Ok((binding, goal))
     }
 
     /// Starts a daemon turn carrying just the brief on the target provider. Failure to admit,
@@ -492,10 +510,24 @@ impl QueueAdmission {
         RunTurnStart {
             run_id,
             workspace_id,
+            parent_run: None,
             execution_posture,
             start_driver: Box::new(start_driver),
             interrupt_driver: Box::new(interrupt_driver),
         }
+    }
+
+    async fn read_run_agent(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> Result<sidekicks_contracts::agent::definition::AgentId, QueueError> {
+        self.deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, QueueError>(RunAgentReader::new(reader).read_agent(&session_id, &run_id)?)
+            })
+            .await
     }
 
     // Opens the session's provider session once the setup gates have made its working folder,
@@ -547,7 +579,7 @@ impl QueueAdmission {
             .await?;
         let agent_id = match target {
             Some(target) => target.lead.agent_id,
-            None => read_lead_agent_through::<QueueError>(&self.deps.pool, session_id).await?,
+            None => self.read_run_agent(session_id, run_id).await?,
         };
         let step_bound = read_step_bound(&self.deps.pool, session_id).await?;
         let selection = target.map(|target| &target.lead.binding);
@@ -631,7 +663,7 @@ impl DriverOpening {
             item: RunOpeningItem::Message {
                 attachments: message.attachment_ids(),
                 skills: message.skills.clone().unwrap_or_default(),
-                content: message.content.clone(),
+                content: message.provider_words().clone(),
             },
             output_speed_for_turn: message.output_speed_for_turn.clone(),
             workspace_id: message.workspace_id,
@@ -698,7 +730,8 @@ impl DaemonTurnBindingResolver for QueueAdmission {
                 .open_run_binding(run_id, session_id)
                 .await
                 .map_err(|error| binding_not_opened(session_id, error))?;
-            let agent_id = read_lead_agent_through::<QueueError>(&self.deps.pool, session_id)
+            let agent_id = self
+                .read_run_agent(session_id, run_id)
                 .await
                 .map_err(not_recorded)?;
             let step_bound = read_step_bound(&self.deps.pool, session_id)
@@ -792,9 +825,8 @@ fn refusal_or_fault(
     }
 }
 
-// The session's own bound on the steps one turn may take, which the turn reaches its driver with.
-// Fails as the read fails.
-async fn read_step_bound(
+/// The session's bound on the steps each turn can take.
+pub(super) async fn read_step_bound(
     pool: &DatabaseReadPool,
     session_id: SessionId,
 ) -> Result<Option<SafeInt<1>>, QueueError> {
@@ -802,4 +834,14 @@ async fn read_step_bound(
         Ok::<_, QueueError>(read_session_max_steps_per_turn(reader, &session_id)?)
     })
     .await
+}
+
+/// Words used to name a session before its first message is recorded. A file-only message
+/// already has its own row by this point.
+pub(super) fn opening_words(body: &QueueItemBody) -> Option<MessageContent> {
+    match body {
+        QueueItemBody::Message(message) => read_message_words(&message.content),
+        QueueItemBody::PlanMessage { text, .. } => Some(text.clone()),
+        QueueItemBody::Review { .. } | QueueItemBody::Compaction {} => None,
+    }
 }

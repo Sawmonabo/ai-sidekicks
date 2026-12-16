@@ -108,7 +108,8 @@ impl SendStates {
                 let words = reason.or(drop_reason).unwrap_or_default();
                 (message_id, Next::State(SendState::Refused(words)))
             }
-            SessionMessageReading::NotDelivered { message_id } => {
+            SessionMessageReading::NotDelivered { message_id }
+            | SessionMessageReading::NotReachable { message_id, .. } => {
                 (message_id, Next::State(SendState::NotDelivered))
             }
             // The daemon holds a given-back message to deliver again, so it stays sent.
@@ -133,9 +134,6 @@ impl SendStates {
                     answer: Some(notice),
                 },
             ),
-            SessionMessageReading::NotReachable { message_id, .. } => {
-                (message_id, Next::State(SendState::NotDelivered))
-            }
             SessionMessageReading::FarReply(_) => return None,
         };
         let mut open = self.lock();

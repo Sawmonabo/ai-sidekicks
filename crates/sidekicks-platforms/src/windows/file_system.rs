@@ -17,7 +17,7 @@ use windows_sys::Win32::Storage::FileSystem::{
     MOVEFILE_WRITE_THROUGH, MoveFileExW,
 };
 
-use crate::regular_file_open::{RegularFileOpen, check_stays_beneath};
+use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_beneath};
 use crate::windows::error_codes::win32_code;
 use crate::windows::real_path::verbatim_path;
 
@@ -32,13 +32,24 @@ pub fn create_new_file(path: &Path, _mode: u32) -> io::Result<File> {
     OpenOptions::new().write(true).create_new(true).open(path)
 }
 
-/// Opens the regular file at `relative` under the folder `root` for reading without following a
-/// link or any other reparse point at it, or answers what stood there instead. A reparse point in
-/// a folder on the way is followed today. Fails with `InvalidInput` before any open when
-/// `relative` is absolute, names a drive or holds a `..`, or with the open's or the stat's other
-/// errors, a folder's refused open among them.
+/// Opens a regular file for reading without following reparse points in its path. Fails on an
+/// invalid relative path or a file system error other than a missing entry.
 pub fn open_regular_file(root: &Path, relative: &Path) -> io::Result<RegularFileOpen> {
-    check_stays_beneath(relative)?;
+    let _parents = match hold_parents(root, relative, false) {
+        Ok(held) => held,
+        Err(error)
+            if matches!(
+                error.kind(),
+                io::ErrorKind::NotFound | io::ErrorKind::NotADirectory
+            ) =>
+        {
+            return Ok(RegularFileOpen::Gone);
+        }
+        Err(error) if error.kind() == io::ErrorKind::InvalidData => {
+            return Ok(RegularFileOpen::Link);
+        }
+        Err(error) => return Err(error),
+    };
     let opened = OpenOptions::new()
         .read(true)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
@@ -63,6 +74,79 @@ pub fn open_regular_file(root: &Path, relative: &Path) -> io::Result<RegularFile
         return Ok(RegularFileOpen::SpecialFile);
     }
     Ok(RegularFileOpen::Opened(file))
+}
+
+// Deny a rename of each parent while the target is changed. Refuse a junction as well as a link.
+fn hold_parents(root: &Path, relative: &Path, create: bool) -> io::Result<Vec<File>> {
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    check_stays_beneath(relative)?;
+    let parent = relative.parent().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut folder = root.to_path_buf();
+    let mut held = Vec::new();
+    let open = |path: &Path| {
+        OpenOptions::new()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+    };
+    for part in std::iter::once(None).chain(parent.iter().map(Some)) {
+        if let Some(name) = part {
+            folder.push(name);
+        }
+        let file = match open(&folder) {
+            Err(error) if create && part.is_some() && error.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&folder)?;
+                open(&folder)?
+            }
+            result => result?,
+        };
+        let metadata = file.metadata()?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "The parent is a reparse point.",
+            ));
+        }
+        if !metadata.is_dir() {
+            return Err(io::ErrorKind::NotADirectory.into());
+        }
+        held.push(file);
+    }
+    Ok(held)
+}
+
+/// Replaces a checked regular file beneath a real folder, creating absent parents through no
+/// reparse points. The write and its read-only attribute reach disk before the name changes.
+pub fn replace_regular_file(
+    root: &Path,
+    relative: &Path,
+    mode: ReplacementMode,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let _parents = hold_parents(root, relative, true)?;
+    let target = root.join(relative);
+    let mut temporary =
+        tempfile::NamedTempFile::new_in(target.parent().expect("a file has a parent"))?;
+    let file = temporary.as_file_mut();
+    write(file)?;
+    let (ReplacementMode::Exact(bits) | ReplacementMode::Create(bits)) = mode;
+    if bits & 0o222 == 0 {
+        let mut permissions = file.metadata()?.permissions();
+        permissions.set_readonly(true);
+        file.set_permissions(permissions)?;
+    }
+    crate::flush_open_file(file)?;
+    let path = temporary.into_temp_path();
+    rename_replacing(&path, &target)
+}
+
+/// Removes a checked regular file beneath a real folder while holding its parents in place.
+pub fn remove_regular_file(root: &Path, relative: &Path) -> io::Result<()> {
+    let _parents = hold_parents(root, relative, false)?;
+    fs::remove_file(root.join(relative))
 }
 
 /// Whether the entry at `path` has the mode `mode`: always, since Windows keeps no mode and

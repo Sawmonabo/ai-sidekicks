@@ -297,6 +297,8 @@ describe("McpServersPage — a project whose root was not read", () => {
         await Promise.resolve({
           servers: [LINEAR],
           failedProviders: [],
+          failedAccounts: [],
+          failedConfigFiles: [],
           failedRoots: [{ provider: CLAUDE, root: { path: "/work/atlas" } }],
         }),
     );

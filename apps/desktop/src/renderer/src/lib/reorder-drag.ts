@@ -21,7 +21,7 @@
 import { type Clock, type ScheduledHandle } from "./clock.js";
 import { prefersReducedMotion } from "./reduced-motion.js";
 import { announceScriptedMotion } from "./scripted-motion.js";
-import { scrollForReorderDrag } from "./scroll/chokepoint.js";
+import { writeScrollOffset } from "./scroll/chokepoint.js";
 
 /** Which way the items run: a row (`horizontal`) or a stack (`vertical`). */
 export type ReorderAxis = "horizontal" | "vertical";
@@ -436,7 +436,7 @@ export class ReorderDrag<Key extends string> {
       Math.max(0, current + this.#edgeSpeed(gesture) * elapsedMs),
       scroller.maximumOffset,
     );
-    scrollForReorderDrag(scroller.element, this.#options.axis, target, "reorder-edge-scroll");
+    writeScrollOffset(scroller.element, this.#options.axis, target, "reorder-edge-scroll");
     // Re-places the item over the scrolled list and arms the next frame while still at the edge.
     this.#follow(gesture, gesture.pointerX, gesture.pointerY);
   }

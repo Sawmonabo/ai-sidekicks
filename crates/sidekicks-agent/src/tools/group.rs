@@ -29,6 +29,8 @@ const CANCELABLE_SESSION_TOOLS: &[&str] = &[
 pub struct AgentTool {
     /// The tool's name and description.
     pub description: ToolDescription,
+    /// When this tool loads in a provider listing.
+    pub loading: ToolGroupLoading,
     /// How a call to it is gated.
     pub gate: CallbackToolGate,
     /// Its arguments' schema as its listing carries it.
@@ -66,6 +68,7 @@ impl AgentTool {
     ) -> Self {
         Self {
             description,
+            loading: ToolGroupLoading::UpFront,
             gate,
             listed_schema: listed_schema_for::<T>,
             received_fault: received_fault::<T>,
@@ -105,6 +108,21 @@ impl AgentToolGroup {
             loading: ToolGroupLoading::UpFront,
             cancelable: CANCELABLE_SESSION_TOOLS,
         }
+    }
+
+    /// Splits the offered tools after all provider and session filters have run.
+    pub fn split_by_loading(mut self) -> [Self; 2] {
+        let (up_front, deferred) = self
+            .tools
+            .into_iter()
+            .partition(|tool| tool.loading == ToolGroupLoading::UpFront);
+        self.tools = up_front;
+        let deferred = Self {
+            tools: deferred,
+            loading: ToolGroupLoading::Deferred,
+            cancelable: self.cancelable,
+        };
+        [self, deferred]
     }
 
     /// Whether a cancel can stop a call to `tool_name`.

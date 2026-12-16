@@ -301,7 +301,7 @@ async fn child_of_a_run(
     pause_driver: MockProviderDriver,
     child_state: &str,
 ) -> ChildOfARun {
-    let harness = harness(driver).await;
+    let harness = Box::pin(harness(driver)).await;
     let parent_run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
     let other_run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
     insert_run(
@@ -350,13 +350,13 @@ async fn child_of_a_run(
             started_at: WireInstant::now(),
         })],
     );
-    let controls = controls(
+    let controls = Box::pin(controls(
         harness.database.path(),
         &harness.database,
         &harness,
         registry_of_first_provider(Arc::new(MockProviderDriver::new())),
         pause_driver,
-    )
+    ))
     .await;
     ChildOfARun {
         harness,

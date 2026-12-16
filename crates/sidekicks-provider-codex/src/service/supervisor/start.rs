@@ -634,6 +634,7 @@ async fn compose_launch(
             error,
         )
     })?;
+    crate::plugins::accounts::prepare(service).await?;
     let privacy = read_codex_privacy(&service.dependencies().personal_home).await;
     let mut config_overrides = switches.config_overrides;
     config_overrides.extend(additional_config_overrides);

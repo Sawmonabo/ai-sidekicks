@@ -1,0 +1,459 @@
+//! Copy the selected prefix with fresh identities. Rebuild the run and helper rows using the
+//! same folds as recovery, and end only the copy of any turn still open at the selected message.
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use rusqlite::Connection;
+use serde_json::{Map, Value};
+use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
+use sidekicks_contracts::agent::tree::ChildHandle;
+use sidekicks_contracts::event::envelope::{HydratedSessionEvent, HydratedSessionEventContent};
+use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::run::events::{
+    AgentRunStoppedNewState, AgentRunStoppedPayload, AgentTurnInterruptedPayload, TurnEndOrigin,
+};
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
+use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::restore::SnapshotId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::{
+    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+};
+use sidekicks_store::events::projection::{SessionProjection, SessionProjectionFold};
+use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
+use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
+
+use super::{ForkError, SessionForks, refused};
+use crate::agent_tree::projection::AgentTreeProjection;
+use crate::agent_tree::store::mint_child_handle;
+use crate::agent_tree::{agent_queue_handle, child_queue_agent};
+use crate::checkpoints::store::insert_checkpoint_statement;
+use crate::checkpoints::store::kept::list_checkpoints;
+use crate::queue_store::{QueueItemBody, QueueItemReader};
+use crate::run::projection::{
+    RunsProjection, retry_advance_of, state_change_swap_of, swap_run_state_statement,
+};
+
+/// The rows that will be appended with the fork's birth, or none of them.
+pub(super) struct History {
+    pub(super) main_agent: AgentSubscribeEntry,
+    pub(super) lead_run: RunId,
+    pub(super) appends: Vec<(SessionEventDraft, SessionEventLinkage)>,
+    pub(super) statements: Vec<WriteStatement>,
+}
+
+impl SessionForks {
+    /// Reads the prefix in pages. Its bodies stay attached to the event they belong to.
+    pub(super) async fn history(
+        &self,
+        parent: SessionId,
+        through: i64,
+        fork: SessionId,
+    ) -> Result<History, ForkError> {
+        let damaged = Arc::clone(&self.read_damaged_from_sequence);
+        self.creation
+            .reads
+            .read(ReadLength::Long, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                read_history(&snapshot, &*damaged, parent, through, fork)
+            })
+            .await
+    }
+}
+
+struct CopiedRun {
+    version: SafeInt<0>,
+    state: RunState,
+    turn: Option<SafeInt<1>>,
+}
+
+struct Prefix {
+    session_id: SessionId,
+    agent: Option<AgentSubscribeEntry>,
+    lead_run: Option<RunId>,
+    ids: HashMap<String, String>,
+    sequences: HashMap<i64, SafeInt<0>>,
+    runs: BTreeMap<RunId, CopiedRun>,
+    run_rows: Box<dyn SessionProjectionFold>,
+    helpers: Box<dyn SessionProjectionFold>,
+    appends: Vec<(SessionEventDraft, SessionEventLinkage)>,
+    statements: Vec<WriteStatement>,
+}
+
+fn read_history(
+    reader: &Connection,
+    damaged: &DamagedFromSequenceReader,
+    parent: SessionId,
+    through: i64,
+    fork: SessionId,
+) -> Result<History, ForkError> {
+    let mut prefix = Prefix {
+        session_id: fork,
+        agent: None,
+        lead_run: None,
+        ids: HashMap::from([(parent.to_string(), fork.to_string())]),
+        sequences: HashMap::new(),
+        runs: BTreeMap::new(),
+        run_rows: RunsProjection.fold(&fork),
+        helpers: AgentTreeProjection.fold(&fork),
+        appends: Vec::new(),
+        statements: Vec::new(),
+    };
+    let events = SessionEventReads::new(reader, damaged);
+    let mut last = -1;
+    while last < through {
+        let page = events.read_page_hydrated(&parent, last)?;
+        let mut rows = page.events;
+        if let Some(next) = page.oversized
+            && i64::from(next.event.sequence) <= through
+        {
+            rows.push(events.load_body(next)?);
+        }
+        let start = last;
+        for row in rows {
+            let sequence = i64::from(row.event.sequence);
+            if sequence > through {
+                break;
+            }
+            prefix.copy_row(reader, row)?;
+            last = sequence;
+        }
+        if last == start {
+            return Err(refused("The selected message is no longer readable"));
+        }
+    }
+    for stored in list_checkpoints(reader, damaged, parent)? {
+        let mut point = stored.checkpoint;
+        let Some(sequence) = prefix.sequences.get(&i64::from(point.message_sequence)) else {
+            continue;
+        };
+        let Some(id) = prefix.ids.get(&point.run_id.to_string()) else {
+            continue;
+        };
+        point.run_id = RunId::new(id).expect("a minted run id");
+        point.session_id = fork;
+        point.message_sequence = *sequence;
+        point.checkpoint_id =
+            SnapshotId::new(mint_uuid_v7().to_string()).expect("a minted snapshot id");
+        let opening = stored
+            .turn_opening_id
+            .and_then(|item| prefix.ids.get(&item.to_string()))
+            .map(|id| QueueItemId::new(id).expect("a copied opener id"));
+        prefix
+            .statements
+            .push(insert_checkpoint_statement(&point, opening));
+    }
+    prefix.settle()?;
+    Ok(History {
+        main_agent: prefix
+            .agent
+            .ok_or_else(|| refused("The session has no lead"))?,
+        lead_run: prefix
+            .lead_run
+            .ok_or_else(|| refused("The message has no lead run"))?,
+        appends: prefix.appends,
+        statements: prefix.statements,
+    })
+}
+
+impl Prefix {
+    fn copy_row(
+        &mut self,
+        reader: &Connection,
+        row: HydratedSessionEvent,
+    ) -> Result<(), ForkError> {
+        let mut envelope = row.event;
+        let original = SessionEvent::from_envelope(&envelope)?;
+        // The new session owns its name, workspace and lifecycle. Replaying the parent's moves
+        // would also make the copy claim the parent's branch.
+        if matches!(
+            original,
+            SessionEvent::SessionActivated(_)
+                | SessionEvent::SessionArchived(_)
+                | SessionEvent::SessionReactivated(_)
+                | SessionEvent::SessionClosed(_)
+                | SessionEvent::SessionRenamed(_)
+                | SessionEvent::SessionPinned(_)
+                | SessionEvent::SessionUnpinned(_)
+                | SessionEvent::SessionMuted(_)
+                | SessionEvent::SessionUnmuted(_)
+                | SessionEvent::SessionConverted(_)
+                | SessionEvent::SessionBranchChanged(_)
+                | SessionEvent::SessionSweptToCheckout(_)
+                | SessionEvent::SessionPendingWorkingFolderChanged(_)
+                | SessionEvent::SessionWaitingChangesChanged(_)
+                | SessionEvent::SessionDamagedEventsSkipped(_)
+        ) {
+            return Ok(());
+        }
+        let sequence = i64::from(envelope.sequence);
+        if let SessionEvent::SessionCreated(created) = original {
+            let mut agent = created
+                .main_agent
+                .ok_or_else(|| refused("The session has no lead"))?;
+            let id = AgentId::try_from(mint_uuid_v7()).expect("a minted agent id");
+            self.ids.insert(agent.agent_id.to_string(), id.to_string());
+            agent.agent_id = id;
+            self.agent = Some(agent);
+            return Ok(());
+        }
+        let kind = original.event_type();
+        let item = if let SessionEvent::UserMessageSent(prompt) = &original {
+            prompt.queue_item_id
+        } else {
+            None
+        };
+        self.rekey(&mut envelope.payload);
+        let parent = envelope.session_id;
+        envelope.session_id = self.session_id;
+        let event = SessionEvent::from_payload(kind, &envelope.payload)?;
+        let current = SafeInt::from_usize(self.appends.len() + 1);
+        self.sequences.insert(sequence, current);
+        envelope.sequence = current;
+        self.run_rows
+            .apply(&envelope, &event, &mut self.statements)?;
+        self.helpers
+            .apply(&envelope, &event, &mut self.statements)?;
+        self.observe(&event)?;
+        let mut linkage = SessionEventLinkage {
+            correlation_id: envelope.correlation_id,
+            causation_id: envelope.causation_id,
+            occurred_at: Some(
+                WireInstant::try_from(envelope.occurred_at.as_str().to_owned()).map_err(
+                    |_invalid_time| {
+                        refused("An event in the selected history has no readable time")
+                    },
+                )?,
+            ),
+            ..SessionEventLinkage::default()
+        };
+        if let Some(item) = item
+            && let SessionEvent::UserMessageSent(prompt) = &event
+            && let Some(new_item) = prompt.queue_item_id
+        {
+            let mut source = QueueItemReader::new(reader)
+                .get(&item)?
+                .ok_or_else(|| refused("The queued message is missing"))?;
+            let child = source
+                .child_handle
+                .as_ref()
+                .map(|handle| self.copied_child(handle))
+                .transpose()?;
+            if let QueueItemBody::Message(message) = &mut source.body {
+                message.workspace_id = None;
+                if let Some(followup) = &mut message.followup {
+                    followup.child_handle = self.copied_child(&followup.child_handle)?;
+                    followup.child_run_id =
+                        RunId::new(self.copied_id(&followup.child_run_id.to_string())?)
+                            .expect("a copied run id");
+                }
+            }
+            self.statements.push(copy_message(
+                parent,
+                self.session_id,
+                &item.to_string(),
+                &new_item.to_string(),
+                prompt.run_id,
+                child.as_ref(),
+                &serde_json::to_string(&source.body)?,
+            ));
+            linkage.correlation_id =
+                Some(FreeFormText::new(new_item.to_string()).expect("a queue id fits"));
+        }
+        if let HydratedSessionEventContent::Available { body, .. } = row.content {
+            linkage.content_body = Some(body);
+        }
+        self.appends.push((
+            SessionEventDraft::checked(self.session_id, envelope.actor.flatten(), &event)?,
+            linkage,
+        ));
+        Ok(())
+    }
+
+    // Re-key only fields owned by the session. Tool input, provider metadata and message
+    // strings are opaque even when they contain an identifier from the parent.
+    fn rekey(&mut self, payload: &mut Map<String, Value>) {
+        for (name, value) in payload {
+            if let Value::String(id) = value {
+                match name.as_str() {
+                    "sessionId" => *id = self.session_id.to_string(),
+                    "runId" | "targetRunId" | "parentRunId" | "agentId" | "queueItemId"
+                    | "turnOpeningId" | "messageId" => {
+                        let mapped = self
+                            .ids
+                            .entry(id.clone())
+                            .or_insert_with(|| mint_uuid_v7().to_string());
+                        id.clone_from(mapped);
+                    }
+                    "childHandle" | "parentChildHandle" => {
+                        let mapped = self
+                            .ids
+                            .entry(id.clone())
+                            .or_insert_with(|| mint_child_handle().as_str().to_owned());
+                        id.clone_from(mapped);
+                    }
+                    _ => {}
+                }
+            } else if let Value::Object(members) = value
+                && matches!(
+                    name.as_str(),
+                    "providerChild" | "resolvedAgent" | "cutGroupStart" | "agent" | "holder"
+                )
+            {
+                self.rekey(members);
+            }
+        }
+    }
+
+    fn copied_id(&self, original: &str) -> Result<&str, ForkError> {
+        self.ids
+            .get(original)
+            .map(String::as_str)
+            .ok_or_else(|| refused("The message's sidekick is missing from the selected history"))
+    }
+
+    fn copied_child(&self, handle: &ChildHandle) -> Result<ChildHandle, ForkError> {
+        if let Some(agent) = child_queue_agent(handle) {
+            let copied =
+                AgentId::new(self.copied_id(&agent.to_string())?).expect("a copied agent id");
+            return Ok(agent_queue_handle(copied));
+        }
+        Ok(
+            ChildHandle::new(self.copied_id(handle.as_str())?.to_owned())
+                .expect("a copied child handle"),
+        )
+    }
+
+    fn observe(&mut self, event: &SessionEvent) -> Result<(), ForkError> {
+        if let Some((_, id)) = retry_advance_of(event)
+            && let Some(run) = self.runs.get_mut(id)
+            && !run.state.is_terminal()
+        {
+            run.version = SafeInt::new(run.version.get() + 1)
+                .ok_or_else(|| refused("The run has no next version"))?;
+        }
+        if let SessionEvent::AgentRunQueued(queued) = event {
+            self.runs.insert(
+                queued.run_id(),
+                CopiedRun {
+                    version: queued.run_version(),
+                    state: RunState::Queued,
+                    turn: None,
+                },
+            );
+            if queued.parent_run_id().is_none() {
+                self.lead_run = Some(queued.run_id());
+            }
+        }
+        let Some(stamp) = event.run() else {
+            return Ok(());
+        };
+        let Some(run) = self.runs.get_mut(&stamp.run_id) else {
+            return Ok(());
+        };
+        if let Some(version) = stamp.run_version {
+            run.version = run.version.max(version);
+        }
+        if let Some(swap) = state_change_swap_of(event) {
+            run.state = swap.new_state.into();
+        }
+        if let SessionEvent::AgentTurnStarted(start) = event {
+            run.turn = Some(start.turn_number);
+        } else if matches!(
+            event.event_type(),
+            SessionEventType::AgentTurnCompleted
+                | SessionEventType::AgentTurnFailed
+                | SessionEventType::AgentTurnInterrupted
+        ) {
+            run.turn = None;
+        }
+        Ok(())
+    }
+
+    fn settle(&mut self) -> Result<(), ForkError> {
+        let session_id = self.session_id;
+        for (&run_id, run) in &self.runs {
+            if let Some(turn_number) = run.turn {
+                let event = SessionEvent::AgentTurnInterrupted(AgentTurnInterruptedPayload {
+                    session_id,
+                    run_id,
+                    turn_number,
+                    run_version: run.version,
+                    origin: TurnEndOrigin::Daemon,
+                    cause: None,
+                });
+                self.appends.push((
+                    SessionEventDraft::of_session(session_id, &event)?,
+                    SessionEventLinkage::default(),
+                ));
+            }
+            if run.state.is_terminal() {
+                continue;
+            }
+            let run_version = SafeInt::new(run.version.get() + 1)
+                .ok_or_else(|| refused("The run has no next version"))?;
+            let event = SessionEvent::AgentRunStopped(AgentRunStoppedPayload {
+                session_id,
+                run_id,
+                run_version,
+                previous_state: run.state,
+                new_state: AgentRunStoppedNewState::Value,
+                failure_category: None,
+                recovery_condition: None,
+                intended_close: None,
+                trigger: None,
+            });
+            self.statements.push(swap_run_state_statement(
+                &state_change_swap_of(&event).expect("a stopped run has a transition"),
+            ));
+            self.appends.push((
+                SessionEventDraft::of_session(session_id, &event)?,
+                SessionEventLinkage::default(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+// Preserve the original send and every attachment and pick. A historical send cannot enter the
+// new session's pending queue or take a retry key from its next real send.
+fn copy_message(
+    parent: SessionId,
+    session: SessionId,
+    original: &str,
+    copied: &str,
+    target: Option<RunId>,
+    child: Option<&ChildHandle>,
+    payload: &str,
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "INSERT INTO queue_items (id, session_id, state, payload, device_id,
+                position, created_at, updated_at, target_run_id, provider_message_id, child_handle)
+            SELECT @copy, @session, @admitted, @payload, device_id, position, created_at, updated_at,
+                @target, coalesce(provider_message_id, id), @child
+            FROM queue_items WHERE id = @original AND session_id = @parent",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@copy", copied),
+            text_binding("@payload", payload),
+            nullable_text_binding("@child", child.map(sidekicks_contracts::agent::tree::ChildHandle::as_str)),
+            nullable_text_binding("@target", target.map(|id| id.to_string()).as_deref()),
+            text_binding("@session", session.text().as_str()),
+            text_binding("@admitted", QueueItemState::Admitted.into()),
+            text_binding("@original", original),
+            text_binding("@parent", parent.text().as_str()),
+        ]),
+        expected_row_count: Some(1),
+    }
+}

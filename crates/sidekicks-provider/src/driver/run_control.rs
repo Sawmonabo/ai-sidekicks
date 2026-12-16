@@ -103,6 +103,17 @@ pub enum ApplyInterventionParams {
     },
 }
 
+impl ApplyInterventionParams {
+    /// The run whose conversation receives this intervention.
+    pub fn target_run_id(&self) -> RunId {
+        match *self {
+            Self::Steer { target_run_id, .. } | Self::Interrupt { target_run_id, .. } => {
+                target_run_id
+            }
+        }
+    }
+}
+
 /// What an interrupt does with the messages still waiting for the run. Stored by its camelCase
 /// name.
 #[derive(

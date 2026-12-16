@@ -18,6 +18,10 @@ impl CodexService {
             .iter()
             .chain(&self.config_overrides)
             .cloned()
+            .chain(
+                self.uses_skill_packs()
+                    .then(|| "features.plugins=true".to_owned()),
+            )
             .collect()
     }
 

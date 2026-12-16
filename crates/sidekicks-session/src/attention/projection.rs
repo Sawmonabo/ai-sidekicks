@@ -18,9 +18,6 @@ use rusqlite::types::Value;
 use sidekicks_contracts::attention::{AttentionBannerState, AttentionSeverity, AttentionTrigger};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::workflow::definition::document::{WorkflowNodeId, WorkflowNotifyNotice};
-use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
 use sidekicks_store::events::log_service::ProjectionError;
@@ -175,49 +172,6 @@ pub fn attention_projection_statements(
     Ok(change_statements(&entry_change_of(&event), &source))
 }
 
-/// The statements that raise a workflow's Notify step's entry, for the prelude of the step's
-/// `workflow.step.completed` write: the entry, under its moment's id, and the counts' bump. The
-/// entry's source is the step's `workflow.step.started` event, `started_event_id`, and it is made
-/// at `occurred_at`, in the stored form.
-pub fn notify_entry_statements(
-    session_id: SessionId,
-    workflow_run_id: WorkflowRunId,
-    node_id: &WorkflowNodeId,
-    execution_index: SafeInt<0>,
-    started_event_id: &str,
-    notice: &WorkflowNotifyNotice,
-    occurred_at: &str,
-) -> Vec<WriteStatement> {
-    let moment_id = AttentionMoment::Notify {
-        workflow_run_id,
-        node_id: node_id.clone(),
-        execution_index,
-    }
-    .id()
-    .as_str()
-    .to_owned();
-    let entry = EntryRow {
-        id: moment_id.clone(),
-        moment_id,
-        session_id: session_id.to_string(),
-        run_id: None,
-        workflow_run_id: Some(workflow_run_id.to_string()),
-        plan_id: None,
-        node_id: Some(node_id.as_str().to_owned()),
-        attempt: None,
-        execution_index: Some(i64::from(execution_index)),
-        trigger: <&'static str>::from(AttentionTrigger::WorkflowNotify),
-        severity: <&'static str>::from(AttentionSeverity::Informational),
-        notice_text: Some(notice.as_str().to_owned()),
-        source_event_id: started_event_id.to_owned(),
-        created_at: occurred_at.to_owned(),
-    };
-    vec![
-        statement(&BUMP_ALWAYS_SQL, vec![session_binding(session_id)]),
-        statement(&INSERT_ENTRY_SQL, entry.into_bindings()),
-    ]
-}
-
 /// The event a change comes from: its id, its session and its instant in the stored form.
 pub(crate) struct EventSource<'event> {
     /// The event's id.
@@ -247,7 +201,7 @@ struct EntryRow {
 }
 
 impl EntryRow {
-    /// The row `raise` writes for the event `source`, under the event's own id.
+    /// Notify uses one id per execution. Other entries use the event's own id.
     fn raised(raise: &AttentionRaise, source: &EventSource<'_>) -> Self {
         let mut row = Self {
             id: source.event_id.to_owned(),
@@ -259,13 +213,20 @@ impl EntryRow {
             node_id: None,
             attempt: None,
             execution_index: None,
-            trigger: <&'static str>::from(raise.trigger()),
+            trigger: raise.trigger(),
             severity: <&'static str>::from(raise.severity()),
             notice_text: None,
             source_event_id: source.event_id.to_owned(),
             created_at: source.occurred_at.to_owned(),
         };
         match raise {
+            AttentionRaise::Notify { step, notice } => {
+                row.id.clone_from(&row.moment_id);
+                row.workflow_run_id = Some(step.workflow_run_id.to_string());
+                row.node_id = Some(step.node_id.as_str().to_owned());
+                row.execution_index = Some(i64::from(step.execution_index));
+                row.notice_text = Some(notice.as_str().to_owned());
+            }
             AttentionRaise::Wait {
                 wait: AttentionWait::Run(run_id),
                 ..
@@ -411,7 +372,8 @@ fn raise_statement(raise: &AttentionRaise, source: &EventSource<'_>) -> WriteSta
             end: AttentionEnd::Run(_),
             ..
         } => &*INSERT_LEAD_RUN_END_SQL,
-        AttentionRaise::Wait { .. }
+        AttentionRaise::Notify { .. }
+        | AttentionRaise::Wait { .. }
         | AttentionRaise::End {
             end: AttentionEnd::WorkflowRun(_),
             ..

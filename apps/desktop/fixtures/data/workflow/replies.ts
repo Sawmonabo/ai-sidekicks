@@ -10,6 +10,11 @@
 // its current state. Each act pushes a run change on `workflow.subscribe`, as the daemon's
 // projector does.
 
+import {
+  WORKFLOW_NODE_KIND_NAMES,
+  type WorkflowKindListResponse,
+  type WorkflowNodeKindSpec,
+} from "@ai-sidekicks/contracts/workflow/kind";
 import type { WORKFLOW_NOTICE_STREAM } from "#shared/daemon/streams.js";
 import type {
   WorkflowRunListCursor,
@@ -63,6 +68,7 @@ import {
   type WorkflowFixSessionCreateResponse,
   type WorkflowGateResolveResponse,
   type WorkflowHumanFormDraftUpdateResponse,
+  type WorkflowHumanFormPathAnswer,
   type WorkflowHumanFormReadResponse,
   type WorkflowHumanFormSubmitResponse,
   type WorkflowStepReadResponse,
@@ -109,8 +115,37 @@ const STARTS_WAITING_WHILE_HELD = 3;
 /** How long the fixture daemon takes to read a run list, a run or a step's form. */
 export const WORKFLOW_READ_LATENCY_MS = 120;
 
+// The saved workflows in this playback are chains, each with one main port on either side.
+function kindList(): WorkflowKindListResponse {
+  const kinds = new Map<string, WorkflowNodeKindSpec>();
+  for (const record of WORKFLOW_DEFINITION_RECORDS) {
+    for (const { document } of record.versions) {
+      for (const { kind, kindVersion } of [document.trigger, ...document.nodes]) {
+        if (kinds.has(kind)) continue;
+        const displayName = WORKFLOW_NODE_KIND_NAMES[kind as keyof typeof WORKFLOW_NODE_KIND_NAMES];
+        const category = kind.slice(0, kind.indexOf(".")) as WorkflowNodeKindSpec["category"];
+        kinds.set(kind, {
+          kind,
+          version: kindVersion,
+          displayName,
+          category,
+          description: displayName,
+          icon: category === "agent" ? "agent" : "workflow",
+          inputs:
+            category === "trigger" ? [] : [{ type: "main", id: "inputs/main/0", label: "Input" }],
+          outputs: [{ type: "main", id: "outputs/main/0", label: "Output" }],
+          outputsDeriveFromParams: false,
+          params: [],
+        });
+      }
+    }
+  }
+  return { kinds: [...kinds.values()] };
+}
+
 /** Every call the workflows screens make, and what each is answered with. */
 export const WORKFLOW_REPLIES: readonly ScenarioReply[] = [
+  { call: "workflow.kind.list", result: kindList() },
   { call: "workflow.definition.list", result: definitionList() },
   { call: "workflow.version.list", resultFor: answerVersionChain },
   { call: "workflow.version.read", resultFor: answerVersionRead },
@@ -332,6 +367,7 @@ function answerVersionRead(request: unknown): WorkflowVersionReadResponse | unde
     workflowVersionId: version.versionId,
     contentHash: `b3:${String(versionNumber).padStart(8, "0")}`,
     document: version.document,
+    packageWarnings: [],
     createdAt: minutesAgo(60 * 24),
   };
 }
@@ -407,7 +443,7 @@ function answerAttention(playback: WorkflowPlayback): WorkflowRunAttentionListRe
           },
         ];
   const runLines = waiting.flatMap((entry): WorkflowRunAttentionEntry[] =>
-    entry.cause === "account"
+    entry.cause === "account" || entry.cause === "timer"
       ? []
       : [
           {
@@ -452,6 +488,7 @@ function answerFormRead(
   requireWaitingStep(request, playback);
   const lastDraft = playback.answered("workflow.humanForm.draft.update").at(-1);
   const formState = readMember(lastDraft, "formState");
+  const paths = readMember(lastDraft, "paths");
   return {
     prompt: "Write the release notes for this version.",
     fields: [
@@ -488,6 +525,7 @@ function answerFormRead(
       ? {
           draft: {
             formState: formState as Record<string, unknown>,
+            ...(Array.isArray(paths) ? { paths: paths as WorkflowHumanFormPathAnswer[] } : {}),
             revision: playback.answered("workflow.humanForm.draft.update").length,
             savedAt: NOW,
           },

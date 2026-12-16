@@ -3,7 +3,8 @@
 //! refuses a file link, a file holding one import line of it), each of their `rules`, `commands`
 //! and `output-styles` folders linked, a real `skills` folder holding a link to each entry of
 //! theirs but `synced` and `.trash`, and a read-only copy of their `settings.json`, its bytes as
-//! they are. It is handed to every account folder at the daemon's start and at every start of a
+//! they are except for the installed marketplace revisions. Each account receives the setup
+//! when the daemon starts and before every start of a
 //! process on one, and again to every folder handed over to since the daemon's start whenever the
 //! one watch over their config folder sees their files change. Only what the hand-over makes is
 //! removed or replaced: a link at one of those names leading into their folder, a one-line import
@@ -98,6 +99,11 @@ enum Standing {
 }
 
 impl ClaudeOwnSetup {
+    /// Keeps a settings copy from exposing an install while its options are being saved.
+    pub(crate) async fn hold_changes(&self) -> impl Send + use<'_> {
+        self.handed_over.lock().await
+    }
+
     /// The setup in `own_folder`, the person's config folder, `None` where no home is known, handed
     /// to an account folder at each start of a process on it and again whenever the person's files
     /// change. Holds no watch until the first hand-over.
@@ -429,7 +435,7 @@ fn place_link(own_folder: &Path, source: Option<&Path>, place: &Path) -> io::Res
 // folder at `place` stays.
 fn place_settings_copy(source: &Path, place: &Path) -> io::Result<()> {
     let own_bytes = match fs::read(source) {
-        Ok(bytes) => Some(bytes),
+        Ok(bytes) => Some(crate::plugins::accounts::pin(source, bytes)?),
         Err(missing) if missing.kind() == io::ErrorKind::NotFound => None,
         Err(failure) => return Err(failure),
     };

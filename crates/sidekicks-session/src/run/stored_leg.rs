@@ -16,7 +16,7 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 
 use crate::run::agent::read_session_lead;
-use crate::run::ids::{read_agent_run_ids, read_session_run_ids};
+use crate::run::ids::{read_agent_run_ids, read_lead_run_ids, read_session_run_ids};
 
 /// The session's leg, its newest binding with a conversation to resume, by when each was recorded
 /// and then by id, read through `pool`: the account it runs on and the handle of its conversation,
@@ -29,7 +29,7 @@ pub async fn read_session_leg(
     pool.read(ReadLength::Short, move |reader| {
         Ok(read_newest_resumable_binding_of_runs(
             reader,
-            &read_session_run_ids(reader, &session_id)?,
+            &read_lead_run_ids(reader, &session_id)?,
         )?)
     })
     .await
@@ -45,7 +45,7 @@ pub async fn read_session_reported_tool_servers(
     pool.read(ReadLength::Short, move |reader| {
         Ok(read_newest_reported_tool_servers_of_runs(
             reader,
-            &read_session_run_ids(reader, &session_id)?,
+            &read_lead_run_ids(reader, &session_id)?,
         )?)
     })
     .await

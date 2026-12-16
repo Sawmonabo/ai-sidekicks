@@ -17,6 +17,7 @@ import type { ProviderId } from "./provider/id.js";
 
 /** Every reason a path can be refused. */
 export const SKILL_PATH_REFUSED_REASONS = [
+  "emptyName",
   "escapesFolder",
   "duplicatePath",
   "namesEntryFile",
@@ -24,7 +25,12 @@ export const SKILL_PATH_REFUSED_REASONS = [
 ] as const;
 
 /** Every reason a write can be refused. */
-export const SKILL_WRITE_REFUSED_REASONS = ["pluginReadOnly", "notOrphaned"] as const;
+export const SKILL_WRITE_REFUSED_REASONS = [
+  "folderChanged",
+  "nameReadOnly",
+  "pluginReadOnly",
+  "notOrphaned",
+] as const;
 
 /**
  * A skill's daemon-minted id: the handle every method takes. Never its folder path, which is
@@ -96,6 +102,7 @@ export type SkillScanFinding =
  * and folder, so the provider is never handed a file the daemon does not list.
  */
 export type SkillPathRefusedReason =
+  | "emptyName"
   | "escapesFolder"
   | "duplicatePath"
   | "namesEntryFile"
@@ -104,7 +111,11 @@ export type SkillPathRefusedReason =
  * Why `skill.writeRefused` refused: every method that writes refuses a plugin's skill, which is
  * read-only, and `skill.record.reattach` refuses a record that is not orphaned.
  */
-export type SkillWriteRefusedReason = "pluginReadOnly" | "notOrphaned";
+export type SkillWriteRefusedReason =
+  | "folderChanged"
+  | "nameReadOnly"
+  | "pluginReadOnly"
+  | "notOrphaned";
 
 /**
  * Whether a skill is on one provider.
@@ -131,6 +142,10 @@ export interface SkillProviderCallForm {
    * What a person types there.
    */
   callForm: string;
+  /**
+   * Extra words identifying the folder when several skills have the same spelling.
+   */
+  hint?: string;
 }
 /**
  * One file in a skill folder, `SKILL.md` included. `size` is in bytes; `readable` is false for a
@@ -157,6 +172,10 @@ export interface SkillFile {
  * project and no other does.
  */
 export interface SkillListEntry {
+  /**
+   * The folder version to supply with a save, including changes made outside the app.
+   */
+  folderRevision: string;
   /**
    * The skill.
    */
@@ -260,11 +279,23 @@ export interface SkillFileReadRequest {
    * The file.
    */
   path: string;
+  /**
+   * How many UTF-8 bytes the editor can show.
+   */
+  maxBytes: number;
 }
 /**
- * The file's text as it is on disk.
+ * One UTF-8 prefix of the file, excluding the front matter of `SKILL.md`.
  */
 export interface SkillFileReadResponse {
+  /**
+   * The full text's byte count.
+   */
+  size: number;
+  /**
+   * Bytes in this prefix, smaller than the full size only for a partial read.
+   */
+  shownBytes: number;
   /**
    * The text.
    */
@@ -272,8 +303,8 @@ export interface SkillFileReadResponse {
 }
 /**
  * `skill.create`: a new skill, written whole in one save under the scope's
- * `.ai-sidekicks/skills/`: the name folded into the folder name (case folded, anything but letters
- * and digits to hyphens), and a colliding folder suffixed rather than overwritten; a folder named
+ * `.ai-sidekicks/skills/`: the name folded into the folder name (compatibility folded to ASCII letters,
+ * digits and hyphens), and a colliding folder suffixed rather than overwritten; a folder named
  * `new` keeps its name. `description` and `body` become `SKILL.md` and `files` are the other
  * files. It is available on every installed provider. `scope` defaults to `global`; a project
  * scope names its project.
@@ -344,9 +375,13 @@ export interface SkillUpdateRequest {
    */
   description: string;
   /**
-   * The body of `SKILL.md`.
+   * The body of `SKILL.md`, omitted to keep its bytes on disk.
    */
-  body: string;
+  body?: string;
+  /**
+   * The folder version the editor opened.
+   */
+  expectedRevision: string;
   /**
    * The changed files.
    */
@@ -431,6 +466,18 @@ export interface SkillCallFormCollision {
  * that builds the session pack, and the folder it collides with, or `null` when none does.
  */
 export interface SkillCallFormReadResponse {
+  /**
+   * The folded name as it would be saved.
+   */
+  name: string;
+  /**
+   * Its destination on this machine.
+   */
+  folderPath: string;
+  /**
+   * The distribution holding the folder, where it belongs to one.
+   */
+  place?: WslPlace;
   /**
    * What it would be called by.
    */

@@ -123,7 +123,7 @@ pub struct InterventionService {
     /// The registered drivers.
     pub(super) providers: Arc<ProviderRegistry>,
     /// The run queue.
-    pub(super) queue: Arc<dyn InterruptQueue>,
+    pub(crate) queue: Arc<dyn InterruptQueue>,
     /// Orders each run's interrupts, a person's and the daemon's own alike, and each retry's read
     /// of the run's spent `Send now` keys through the record of its row.
     pub(super) interrupt_lock: Arc<KeyedLock<RunId>>,

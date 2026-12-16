@@ -82,7 +82,7 @@ pub enum ConversationAnchorsReadError {
 /// The session's anchors in its log, oldest first, each with its run and sequence: each turn's
 /// opening by the queued message the person sent, at that message, under the run that took it;
 /// each tool call by its id; and each agent message by the provider's id at its first piece. A
-/// turn an accepted rollback superseded, every step in it and a message canceled before delivery
+/// turn superseded or outside the provider's context, its steps and a message canceled before delivery
 /// are left out, so a run that advanced past a rollback reads at its advanced position. The read
 /// takes the whole log, from relaunch to relaunch alike, in one snapshot, none past a damaged
 /// session's last good point (`read_damaged_from_sequence`, `None` for a session that reads
@@ -151,7 +151,7 @@ pub fn read_conversation_anchors(
             continue;
         };
         let stamp = attributed.stamp;
-        let is_superseded = stamp.superseded.is_some();
+        let outside_record = stamp.superseded.is_some() || stamp.unseen.is_some();
         let event_type = event.event_type.as_str();
         if event_type == TURN_STARTED_EVENT_TYPE || event_type == TURN_STEERED_EVENT_TYPE {
             // A steer names the message it took; a turn start takes its run's oldest waiting one.
@@ -164,12 +164,12 @@ pub fn read_conversation_anchors(
             } else {
                 openings.take_oldest(stamp.run_id)
             };
-            if let Some(opening) = taken.filter(|_| !is_superseded) {
+            if let Some(opening) = taken.filter(|_| !outside_record) {
                 anchors.push(opening);
             }
             continue;
         }
-        if is_superseded {
+        if outside_record {
             continue;
         }
         let Some(provider_id) = step_provider_id_of(event_type, &event.payload) else {

@@ -27,6 +27,7 @@ export interface ComposerStripProps {
   readonly bridge: PlatformBridge;
   readonly sessionStore: SessionStore;
   readonly sessionId: SessionId;
+  readonly voice?: React.ReactNode;
   readonly openDetails: () => void;
   /** Open the Sidekicks pane on its list. */
   readonly openSidekicks: () => void;
@@ -89,6 +90,7 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
             </button>
           </>
         ) : null}
+        {props.voice}
         <span className="meridian-composer-strip__end">
           <SidekicksBadge
             bridge={props.bridge}

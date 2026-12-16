@@ -197,6 +197,7 @@ impl RunEngine {
                 opening_words: None,
                 workspace_id: None,
                 parent_run: Some(ParentRun {
+                    workflow_run_id: None,
                     run_id: parent_run_id,
                     workspace_id: parent_workspace_id,
                 }),
@@ -284,7 +285,7 @@ impl RunEngine {
     /// ([`RunEngineError::NoSessionPosture`], [`RunEngineError::NoResolvedPosture`]) or a failed
     /// write interrupts the provider's turn, unless the run ended meanwhile, and leaves the run
     /// interrupted, every terminal hook releasing what the gates took, and is returned.
-    pub(crate) async fn continue_run_with_kept_messages(
+    pub async fn continue_run_with_kept_messages(
         &self,
         run_id: RunId,
     ) -> Result<Option<RunRead>, RunEngineError> {

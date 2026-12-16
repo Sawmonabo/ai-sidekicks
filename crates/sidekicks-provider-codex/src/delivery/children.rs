@@ -252,6 +252,19 @@ impl CodexFrameDelivery {
             (lead.agent_id, lead.binding_id, Some(lead.run_id))
         };
         let mut child = CodexChildRun {
+            turn_cap: record
+                .thread_settings
+                .helper_definition(
+                    helper_start
+                        .role
+                        .as_ref()
+                        .map(sidekicks_contracts::wire::text::FreeFormText::as_str),
+                )
+                .and_then(|agent| agent.turn_cap),
+            role: helper_start
+                .role
+                .as_ref()
+                .map(|name| name.as_str().to_owned()),
             bound: None,
             agent_id,
             binding_id,
@@ -397,12 +410,19 @@ impl CodexFrameDelivery {
                     is_opening: false,
                 }),
             },
+            turn_end: sidekicks_provider::run::turn_end::ProviderTurnEnd::for_helper(
+                bound.turn_number,
+                &change.entry,
+            ),
             change,
-            turn_end: None,
             is_daemon_interrupt_end: helper_route
                 .is_some_and(|route| route.is_interrupted_by_daemon),
         };
         self.send(record, end, TURN_COMPLETED_METHOD).await;
+        if let Some(hook) = crate::hooks::agents::AgentHookTarget::on(record, Some(child_thread_id))
+        {
+            hook.notify_idle();
+        }
     }
 
     // The lead's one live run, on its binding; `None` while no run or several run.
@@ -459,8 +479,17 @@ impl CodexFrameDelivery {
                 start_call_id: None,
             },
         };
+        let mut turn_number = None;
         let child_run_id = match self.send(record, start, method).await {
-            Some(InboundOutcome::ChildRunStarted { run_id }) => Some(run_id),
+            Some(InboundOutcome::ChildRunStarted { run_id }) => {
+                turn_number = sidekicks_provider::port::run_host::AgentRounds::open_helper(
+                    self.dependencies.engine.as_ref(),
+                    run_id,
+                    child.turn_cap,
+                )
+                .await;
+                Some(run_id)
+            }
             Some(InboundOutcome::ChildRunRefused { run_id, reason }) => {
                 self.dependencies.stopped_helpers.stop_running(
                     record,
@@ -499,6 +528,7 @@ impl CodexFrameDelivery {
             .await
             .and_then(|outcome| outcome.event_id().cloned());
         Some(CodexBoundChildRun {
+            turn_number,
             child_run_id: child_run_id?,
             parent_run_id,
             start_row_event_id,

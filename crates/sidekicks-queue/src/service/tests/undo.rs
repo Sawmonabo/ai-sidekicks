@@ -128,15 +128,9 @@ struct ProcessClose {
     is_queue_lock_free: bool,
 }
 
-/// A cut the provider applied in place, naming words of its own for the cut message, which the
-/// draft never takes.
+/// A cut the provider applied in place.
 fn applied_in_place() -> RewindAnswer {
-    Arc::new(|| {
-        Ok(RewindConversationResult::Applied {
-            fork: None,
-            cut_message_text: Some("The provider's own words".to_owned()),
-        })
-    })
+    Arc::new(|| Ok(RewindConversationResult::Applied { fork: None }))
 }
 
 /// A cut the provider applied by forking the conversation onto `binding_id`, which runs on the
@@ -150,7 +144,6 @@ fn applied_on_fork(binding_id: &RuntimeBindingId, resume_handle: &str) -> Rewind
     Arc::new(move || {
         Ok(RewindConversationResult::Applied {
             fork: Some(fork.clone()),
-            cut_message_text: None,
         })
     })
 }
@@ -596,6 +589,7 @@ impl Fixture {
     ) -> SessionRestoreTarget {
         let snapshot_id = SnapshotId::new(mint_uuid_v7().to_string()).expect("a snapshot id");
         let checkpoint = Checkpoint {
+            boundary: sidekicks_session::checkpoints::store::CheckpointBoundary::BeforeMessage,
             checkpoint_id: snapshot_id.clone(),
             session_id: self.session_id,
             message_sequence: SafeInt::new(message_sequence).expect("a small sequence"),
@@ -605,7 +599,7 @@ impl Fixture {
         };
         self.log
             .writer
-            .write(vec![insert_checkpoint_statement(&checkpoint)])
+            .write(vec![insert_checkpoint_statement(&checkpoint, None)])
             .await
             .expect("the test writes the checkpoint");
         SessionRestoreTarget::Snapshot { snapshot_id }

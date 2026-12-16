@@ -31,6 +31,8 @@ pub struct ToolServerSpawn {
     pub conversation: ToolServerConversation,
     /// The provider the spawn runs.
     pub provider: ProviderId,
+    /// The bridge tools and per-conversation agent list the spawn is allowed to use.
+    pub bridge: crate::driver::native_helpers::BridgeListing,
     /// Answers the spawn's tool calls.
     pub dispatcher: CallbackToolDispatcher,
     /// Lists and answers the tools its hook rows call, on its hooks entry; `None` for a spawn

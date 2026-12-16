@@ -6,10 +6,7 @@ use std::io;
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use super::{
-    check_session_id, find_claude_conversation_file, find_conversation_file_in,
-    list_project_folders, read_entries,
-};
+use super::{check_session_id, find_conversation_file_in, list_project_folders, read_entries};
 
 /// Where a fork of a conversation ends so it stops before one of its entries.
 #[derive(Debug, PartialEq, Eq)]
@@ -20,8 +17,6 @@ pub(crate) enum ClaudeForkPoint {
     After(String),
     /// The conversation's file holds no such entry.
     EntryMissing,
-    /// The conversation's file is gone.
-    FileGone,
 }
 
 /// The entry of a conversation that holds a person's message, as [`resolve_claude_message`]
@@ -29,17 +24,14 @@ pub(crate) enum ClaudeForkPoint {
 pub(crate) struct ClaudeMessageEntry {
     /// The entry's uuid.
     pub(crate) uuid: String,
-    /// Whether the entry is a fork's copy of an entry of a conversation it forked from, rather
-    /// than one the conversation wrote itself.
-    pub(crate) is_fork_copy: bool,
+    /// Whether the cut can be retried under the id of a merged command or a fork's copy.
+    pub(crate) needs_resend: bool,
 }
 
 /// The entry of conversation `conversation_id` that holds the person's message `message_id`: the
 /// entry itself, or the copy each fork made of it, followed down the conversations each one forked
-/// from. `None` where a conversation's file is gone, the forks loop, a fork names a source that is
-/// not one plain path component, no conversation holds the message or a fork was cut before it.
-/// Fails with `InvalidInput` for a `conversation_id` that is not one plain path component, and as
-/// a file cannot be listed or read.
+/// from. Returns `None` if the message is missing or the chain is broken. Fails on a missing
+/// conversation file, an invalid conversation id or any other read error.
 pub(crate) async fn resolve_claude_message(
     config_folder: &Path,
     conversation_id: &str,
@@ -52,19 +44,27 @@ pub(crate) async fn resolve_claude_message(
     let mut forks = Vec::new();
     let mut visited = HashSet::new();
     let mut conversation = conversation_id.to_owned();
-    let mut found = loop {
-        let Some(file) = find_conversation_file_in(&project_folders, &conversation).await? else {
-            return Ok(None);
-        };
+    let (mut found, is_mapped) = loop {
+        let file = find_conversation_file_in(&project_folders, &conversation)
+            .await?
+            .ok_or(io::ErrorKind::NotFound)?;
         let mut hit = None;
         let mut source = None;
         // Matched by the id the message was sent with, which a prompt taken mid-turn keeps apart
         // from its entry's uuid.
         read_entries(&file, |entry| {
-            if entry.message_id() == Some(message_id)
-                && let Some(uuid) = entry.uuid
+            let is_merged = entry.merged_message(message_id);
+            // A direct copy still identifies its original prompt after its parent was purged.
+            let copies_message = entry
+                .forked_from
+                .as_ref()
+                .is_some_and(|source| source.message_uuid.as_deref() == Some(message_id));
+            if (entry.message_id() == Some(message_id) || is_merged || copies_message)
+                && let Some(uuid) = entry.uuid.filter(|uuid| !uuid.is_empty())
             {
-                hit = Some(uuid);
+                // A copy of a queued command can keep the original source_uuid, so its fork
+                // is already known without walking the ancestor files.
+                hit = Some((uuid, is_merged || entry.forked_from.is_some()));
                 return ControlFlow::Break(());
             }
             if source.is_none() {
@@ -87,7 +87,7 @@ pub(crate) async fn resolve_claude_message(
         };
         forks.push((std::mem::replace(&mut conversation, source), file));
     };
-    let is_fork_copy = !forks.is_empty();
+    let needs_resend = !forks.is_empty() || is_mapped;
     for (fork, file) in forks.into_iter().rev() {
         let Some(copy) = find_fork_copy(&file, &conversation, &found).await? else {
             return Ok(None);
@@ -96,7 +96,7 @@ pub(crate) async fn resolve_claude_message(
     }
     Ok(Some(ClaudeMessageEntry {
         uuid: found,
-        is_fork_copy,
+        needs_resend,
     }))
 }
 
@@ -119,24 +119,18 @@ pub(crate) async fn is_claude_fork(file: &Path) -> io::Result<bool> {
     Ok(is_fork)
 }
 
-/// Where a fork keeps conversation `conversation_id` up to so it ends before entry `entry_id`, as
-/// Claude Code's own rewind does: after the entry's parent, followed past any `progress` row, or at
-/// the start for the first entry. Fails with `InvalidInput` for a conversation id that is not one
-/// plain path component, and as the file cannot be listed or read.
+/// Finds the parent of `entry_id`, skipping progress rows. A missing entry is distinct from
+/// a first message. Fails if the file cannot be opened or read.
 pub(crate) async fn read_claude_fork_point(
-    config_folder: &Path,
-    conversation_id: &str,
+    file: &Path,
     entry_id: &str,
 ) -> io::Result<ClaudeForkPoint> {
-    let Some(file) = find_claude_conversation_file(config_folder, conversation_id).await? else {
-        return Ok(ClaudeForkPoint::FileGone);
-    };
     // Each `progress` row met before the entry, with its parent.
     let mut progress_parents: HashMap<String, Option<String>> = HashMap::new();
     // The entry's parent once the entry is met.
     let mut found: Option<Option<String>> = None;
     // Matched by the entry's own uuid, the one the message's trace answers.
-    read_entries(&file, |entry| {
+    read_entries(file, |entry| {
         if entry.uuid.as_deref() == Some(entry_id) {
             found = Some(entry.parent_uuid);
             return ControlFlow::Break(());
@@ -160,6 +154,7 @@ pub(crate) async fn read_claude_fork_point(
     }
     Ok(parent.map_or(ClaudeForkPoint::AtStart, ClaudeForkPoint::After))
 }
+
 // The uuid of the entry of the fork in `file` that copies entry `entry_uuid` of conversation
 // `source`, `None` where the fork was cut before it.
 async fn find_fork_copy(file: &Path, source: &str, entry_uuid: &str) -> io::Result<Option<String>> {

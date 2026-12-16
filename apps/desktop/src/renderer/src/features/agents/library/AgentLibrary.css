@@ -1,73 +1,105 @@
-/* The agent library: all of `.meridian-agent-library`. */
-
-/* A standalone page carries its own measure and padding. Every window holds the frame's floor,
- * so the two columns always have the room to sit side by side. */
-.meridian-agent-library {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-5);
-  padding: var(--meridian-space-6);
-  min-width: 0;
-}
-
-.meridian-agent-library__head {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-2);
-  max-width: 68ch;
-}
-
-.meridian-agent-library__title {
-  margin: 0;
-  font-size: var(--meridian-text-xl);
-  font-weight: 500;
-  color: var(--meridian-text);
-}
-
-.meridian-agent-library__lede {
-  margin: 0;
-  font-size: var(--meridian-text-sm);
-  color: var(--meridian-text-muted);
-}
-
-.meridian-agent-library__columns {
-  display: grid;
-  grid-template-columns: minmax(0, 2fr) minmax(0, 3fr);
-  gap: var(--meridian-space-5);
-  align-items: start;
-}
-
-.meridian-agent-library__column {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-3);
-  min-width: 0;
-}
-
-/* The same quiet column-title treatment the Agents pane uses, not a heading competing with
- * the page's own. */
-.meridian-agent-library__column-title {
-  margin: 0;
-  font-size: var(--meridian-text-sm);
-  font-weight: 500;
-  letter-spacing: var(--meridian-tracking-heading);
-  text-transform: uppercase;
-  color: var(--meridian-text-faint);
-}
-
-/* A list of records, not cards: one hairline-bounded block per row, no fill of its own. */
-.meridian-agent-library__rows {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-3);
+.meridian-agent-grid {
   margin: 0;
   padding: 0;
   list-style: none;
-  min-width: 0;
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 23rem), 1fr));
+  gap: var(--meridian-space-3);
+  margin-block: var(--meridian-space-4);
 }
-
-/* The create control sits with the heading, since it makes a record rather than a list
- * entry. */
-.meridian-agent-library__new {
-  align-self: flex-start;
+.meridian-agent-caption,
+.meridian-agent-card-meta {
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+}
+.meridian-agent-search {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  min-inline-size: 0;
+  color: var(--meridian-text-muted);
+  background: var(--meridian-surface);
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  border: 1px solid var(--meridian-edge-strong);
+  border-radius: var(--meridian-radius-md);
+}
+.meridian-agent-search input {
+  font: inherit;
+  color: var(--meridian-text);
+  min-inline-size: 0;
+  background: transparent;
+  border: 0;
+}
+.meridian-agent-search kbd,
+.meridian-agent-card code {
+  font-family: var(--meridian-font-mono);
+}
+.meridian-agent-card,
+.meridian-agent-skeleton {
+  background: var(--meridian-surface);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+  padding: var(--meridian-space-4);
+}
+.meridian-agent-skeleton {
+  min-block-size: 10rem;
+  background: var(--meridian-surface-sunken);
+}
+.meridian-agent-card {
+  position: relative;
+  display: grid;
+  grid-template-rows: auto auto 1fr auto;
+  min-inline-size: 0;
+  align-content: start;
+  gap: var(--meridian-space-3);
+}
+.meridian-agent-card:has(.meridian-agent-card-open:hover) {
+  background: var(--meridian-hover);
+}
+.meridian-agent-card:has(.meridian-agent-card-open:focus-visible),
+.meridian-agent-card[data-selected="true"] {
+  border-color: var(--meridian-accent);
+}
+.meridian-agent-card-open {
+  flex: 1;
+  min-inline-size: 0;
+  font: inherit;
+  color: var(--meridian-text);
+  padding: 0;
+  border: 0;
+  background: none;
+  cursor: pointer;
+  text-align: start;
+}
+.meridian-agent-card-open::after {
+  position: absolute;
+  inset: 0;
+  content: "";
+}
+.meridian-agent-card-actions,
+.meridian-agent-card .meridian-agent-question,
+.meridian-agent-card input {
+  position: relative;
+  z-index: 1;
+}
+.meridian-agent-card-actions {
+  gap: var(--meridian-space-4);
+}
+.meridian-agent-card-meta {
+  display: flex;
+  flex-wrap: wrap;
+  align-content: start;
+  gap: var(--meridian-space-2);
+  min-block-size: 1lh;
+}
+.meridian-agent-tools {
+  font-size: var(--meridian-text-xs);
+  font-weight: 600;
+}
+.meridian-agent-tools[data-setting="default"] {
+  font-weight: 400;
+  color: var(--meridian-text-muted);
+}
+.meridian-agent-tools[data-setting="none"] {
+  color: var(--meridian-amber-text);
 }

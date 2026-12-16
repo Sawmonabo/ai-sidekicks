@@ -24,6 +24,7 @@ CREATE TABLE agent_bridge_handles (
   bridged_agent_id  TEXT NOT NULL,
   caller_agent_id   TEXT NOT NULL,  -- the agent whose agent_run minted it
   opened_at         TEXT NOT NULL,
+  reported_sequence INTEGER NOT NULL DEFAULT -1,
   closed_at         TEXT,           -- NULL while the handle is open
   close_reason      TEXT CHECK(close_reason IN ({close_reasons})),
   CHECK((closed_at IS NULL) = (close_reason IS NULL)),

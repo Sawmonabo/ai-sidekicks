@@ -7,6 +7,7 @@ import { act, fireEvent, render } from "@testing-library/react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { ManualClock } from "#renderer/lib/clock.js";
+import { RETRY_WAITS_MS, TIMED_RETRY_COUNT } from "#renderer/lib/reads/refresh/retries.js";
 import { REFRESH_DEBOUNCE_MS } from "#renderer/lib/reads/refresh/caps.js";
 import { collectSentDiagnostics, type SentDiagnostics } from "#test/helpers/sent-diagnostics.js";
 import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
@@ -218,6 +219,11 @@ describe("SessionCatchUpLine", () => {
     await landReads();
     advance(clock, CATCH_UP_LINE_DWELL_MS);
     const afterTheMountsReadFailed = drawnText(container);
+    for (const wait of RETRY_WAITS_MS.slice(1)) {
+      advance(clock, wait);
+      await landReads();
+    }
+    const afterTimedRetries = drawnText(container);
     entry.refreshScheduler.request("user-request");
     await landReads();
     advance(clock, CATCH_UP_LINE_DWELL_MS);
@@ -233,9 +239,10 @@ describe("SessionCatchUpLine", () => {
     entry.dispose();
 
     expect(entry.refreshScheduler.performCount).toBe(3);
-    expect(afterTheMountsReadFailed).toBe("Couldn't catch up · Try again");
+    expect(afterTheMountsReadFailed).toBe("Couldn't catch up");
+    expect(afterTimedRetries).toBe("Couldn't catch up · Try again");
     expect(afterAGoodSessionRead).toBe("Couldn't catch up · Try again");
-    expect(mountsReads).toBe(2);
+    expect(mountsReads).toBe(TIMED_RETRY_COUNT + 2);
   });
 
   it("says nothing more when a session read lands beside a dependent read still failed", async () => {
@@ -282,7 +289,7 @@ describe("SessionCatchUpLine", () => {
     entry.dispose();
 
     expect(saidOnTheFailures).toBe("Couldn't catch up");
-    expect(afterTheSessionReadLanded).toBe("Couldn't catch up · Try again");
+    expect(afterTheSessionReadLanded).toBe("Couldn't catch up");
     expect(saidOnTheLanding).toBe("");
   });
 

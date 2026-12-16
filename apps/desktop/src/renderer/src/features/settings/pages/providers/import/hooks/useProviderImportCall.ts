@@ -65,6 +65,13 @@ export class ProviderImportCall<TRequest, TAnswer> {
     return this.#settlement;
   }
 
+  /** Release a preview the person dismissed without starting an import. */
+  public dismiss(): void {
+    if (this.#settlement.status === "settled") {
+      this.#publish({ status: "unattempted" });
+    }
+  }
+
   /** Call `sink` on every transition. */
   public subscribe(sink: () => void): Unsubscribe {
     return this.#changes.subscribe(sink);

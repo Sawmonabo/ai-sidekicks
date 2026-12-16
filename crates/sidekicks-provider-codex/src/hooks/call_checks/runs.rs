@@ -40,6 +40,13 @@ impl CodexEngineCallRuns {
 }
 
 impl CodexCallRuns for CodexEngineCallRuns {
+    fn is_side_question(&self, thread_id: &str) -> bool {
+        self.services
+            .services()
+            .iter()
+            .any(|service| service.is_side_question_thread(thread_id))
+    }
+
     /// The session whose service holds the conversation, a side question's copy included.
     fn find_call_session(&self, thread_id: &str) -> Option<SessionId> {
         self.services
@@ -53,22 +60,18 @@ impl CodexCallRuns for CodexEngineCallRuns {
     /// live turn of a run.
     fn find_call_run(&self, thread_id: &str, turn_id: Option<&str>) -> Option<CodexHookCallRun> {
         let session_id = self.find_call_session(thread_id)?;
-        let run_id = self
-            .run_routes
-            .helper_run_on(session_id, thread_id)
-            .or_else(|| {
-                turn_id.and_then(|turn_id| self.run_routes.run_of_turn(session_id, turn_id))
-            })?;
-        Some(CodexHookCallRun { session_id, run_id })
+        self.run_routes.hook_run(session_id, thread_id, turn_id)
     }
 
-    /// The token limit's sentence once the engine reads `run` at its limit; `None` while the
-    /// engine is not registered, which no run has reached a limit under.
+    /// The reason to refuse further tools on this turn, once a limit takes effect.
     fn read_limit_refusal(&self, run: &CodexHookCallRun) -> Option<String> {
-        self.engine
-            .port()?
-            .has_reached_token_limit(run.run_id)
-            .then(|| HelperStopReason::TokenLimit.sentence())
+        let engine = self.engine.port()?;
+        if engine.has_reached_token_limit(run.run_id) {
+            return Some(HelperStopReason::TokenLimit.sentence());
+        }
+        engine
+            .has_reached_turn_cap(run.run_id)
+            .then(|| sidekicks_provider::port::run_host::TURN_CAP_REASON.to_owned())
     }
 }
 
@@ -94,12 +97,11 @@ mod tests {
     #[tokio::test]
     async fn a_lead_call_is_refused_once_the_engine_reads_its_run_at_the_token_limit() {
         let session = TestCodexSession::start().await;
-        let session_id = session.task.record.session_id;
         let at_limit = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
         let under_limit = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
         let run_routes = Arc::new(CodexRunRoutes::default());
-        run_routes.bind_turn(session_id, "turn-at-limit", at_limit);
-        run_routes.bind_turn(session_id, "turn-under-limit", under_limit);
+        run_routes.bind_turn(&session.task.record, "turn-at-limit", at_limit);
+        run_routes.bind_turn(&session.task.record, "turn-under-limit", under_limit);
         let engine = Arc::new(RecordingRunEngine::default());
         engine.reach_token_limit(at_limit);
         let registration: Arc<PortRegistration<Arc<dyn RunHost>>> =

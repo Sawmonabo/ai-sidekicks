@@ -6,6 +6,7 @@
 //! conversation instead, since nothing is left to keep. Every check that can refuse runs before
 //! the stop. A failure after it resumes the source conversation.
 
+use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -18,12 +19,14 @@ use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::rewind::{ForkedBinding, RewindConversationResult};
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumeSessionParams};
 use sidekicks_std::error_description::describe_error;
+use tokio::sync::watch;
 use tokio::time::timeout;
 
 use super::ClaudeConversationCuts;
 use crate::agent_sdk::call::{AgentSdkReady, ClaudeAgentSdkCalls};
 use crate::agent_sdk::fork::{ClaudeForkRequest, fork_claude_conversation};
 use crate::delivery::stream::ClaudeSessionStream;
+use crate::session::conversation_file::cut_rows::{FILE_GONE, MESSAGE_MISSING};
 use crate::session::conversation_file::find_claude_conversation_file;
 use crate::session::conversation_file::forks::{
     ClaudeForkPoint, read_claude_fork_point, resolve_claude_message,
@@ -66,19 +69,12 @@ struct ClaudeForkPlan {
     work_folder: PathBuf,
 }
 
-// Why a fork stopped before or after the stop, in words the undo's fallback names.
-struct ClaudeForkFailure(String);
-
 impl ClaudeConversationCuts {
     /// Cuts the conversation of `live` before the person's message `target_message_id` by a fork
     /// restarted as a copy, the cut in place having been refused for a message Claude Code no
     /// longer holds. Answers `Applied` with the fork's binding only once the restarted process is
-    /// up, the lead run ended as an applied cut ends it while its stream still exists; `Degraded`
-    /// with the session untouched where a check before the stop refuses, a slot another close or
-    /// resume took included, and `Degraded` once the source conversation is resumed where a step
-    /// after the stop failed. A target that opens the conversation restarts on a new conversation,
-    /// since nothing comes before it. The messages the stopped process had not taken are given back
-    /// to the queue, which hands them to the new process.
+    /// up. Reports a missing message or file before stopping anything, and resumes the source
+    /// conversation after a failure past the stop.
     pub(super) async fn cut_by_fork(
         &self,
         live: &Arc<LiveClaudeSession>,
@@ -86,10 +82,11 @@ impl ClaudeConversationCuts {
         stream: Option<&ClaudeSessionStream>,
         settled_run: Option<RunId>,
         restart: ClaudeForkRestart<'_>,
+        fence: &watch::Receiver<bool>,
     ) -> RewindConversationResult {
         let plan = match plan_fork(live, target_message_id, restart).await {
             Ok(plan) => plan,
-            Err(ClaudeForkFailure(cause)) => return undo_fallback(&cause),
+            Err(refusal) => return refusal,
         };
         // Composed before anything stops, so a model no resume can name stops nothing.
         let (Some(source_relaunch), Some(fork_relaunch)) =
@@ -121,7 +118,7 @@ impl ClaudeConversationCuts {
                     restart.restarts,
                     fork_relaunch,
                     new_conversation,
-                    ClaudeResumedConversation::New,
+                    ClaudeResumedConversation::New(fence.clone()),
                 )
                 .await
                 {
@@ -153,7 +150,7 @@ impl ClaudeConversationCuts {
                 restart.restarts,
                 fork_relaunch,
                 fork_id.clone(),
-                ClaudeResumedConversation::Copy,
+                ClaudeResumedConversation::Copy(fence.clone()),
             )
             .await
             {
@@ -178,65 +175,51 @@ async fn plan_fork(
     live: &LiveClaudeSession,
     target_message_id: &str,
     restart: ClaudeForkRestart<'_>,
-) -> Result<ClaudeRestartPlan, ClaudeForkFailure> {
+) -> Result<ClaudeRestartPlan, RewindConversationResult> {
     let config_folder =
         claude_config_folder(&live.spawn_bound_legs.spawn_environment, PathRules::NATIVE)
-            .ok_or_else(|| ClaudeForkFailure("the conversation's home is unknown".to_owned()))?;
+            .ok_or_else(|| undo_fallback("the conversation's home is unknown"))?;
     let conversation_id = &live.provider_session_id;
-    let entry = resolve_claude_message(&config_folder, conversation_id, target_message_id)
-        .await
-        .map_err(|error| ClaudeForkFailure(describe_error(&error)))?
-        .ok_or_else(|| {
-            ClaudeForkFailure("the conversation holds no entry for the message".to_owned())
-        })?;
-    let entry_id = match read_claude_fork_point(&config_folder, conversation_id, &entry.uuid)
-        .await
-        .map_err(|error| ClaudeForkFailure(describe_error(&error)))?
-    {
-        ClaudeForkPoint::After(entry_id) => entry_id,
-        // A fork keeps at least one entry, so the first message leaves nothing to fork.
-        // Nothing comes before the first message, so the restart starts a new conversation.
-        ClaudeForkPoint::AtStart => return Ok(ClaudeRestartPlan::NewConversation),
-        // Never an empty fork in the entry's place.
-        ClaudeForkPoint::EntryMissing => {
-            return Err(ClaudeForkFailure(
-                "the conversation holds no entry for the message".to_owned(),
-            ));
-        }
-        ClaudeForkPoint::FileGone => {
-            return Err(ClaudeForkFailure(
-                "the conversation's file is gone".to_owned(),
-            ));
-        }
-    };
     let source = find_claude_conversation_file(&config_folder, conversation_id)
         .await
-        .map_err(|error| ClaudeForkFailure(describe_error(&error)))?
-        .ok_or_else(|| ClaudeForkFailure("the conversation's file is gone".to_owned()))?;
+        .map_err(|error| source_failure(&error))?
+        .ok_or(RewindConversationResult::FileGone(FILE_GONE))?;
+    let entry = resolve_claude_message(&config_folder, conversation_id, target_message_id)
+        .await
+        .map_err(|error| source_failure(&error))?
+        .ok_or(RewindConversationResult::MessageMissing(MESSAGE_MISSING))?;
+    let entry_id = match read_claude_fork_point(&source, &entry.uuid)
+        .await
+        .map_err(|error| source_failure(&error))?
+    {
+        ClaudeForkPoint::After(entry_id) => entry_id,
+        ClaudeForkPoint::AtStart => return Ok(ClaudeRestartPlan::NewConversation),
+        ClaudeForkPoint::EntryMissing => {
+            return Err(RewindConversationResult::MessageMissing(MESSAGE_MISSING));
+        }
+    };
     let project_folder = source
         .parent()
-        .ok_or_else(|| ClaudeForkFailure("the conversation's file has no folder".to_owned()))?
+        .ok_or_else(|| undo_fallback("the conversation's file has no folder"))?
         .to_path_buf();
-    let source_bytes = tokio::fs::metadata(&source)
-        .await
-        .map_err(|error| ClaudeForkFailure(describe_error(&error)))?
-        .len();
     let ready = timeout(CLAUDE_REQUEST_DEADLINE, restart.agent_sdk.ready())
         .await
-        .map_err(|_elapsed| {
-            ClaudeForkFailure("bun or the Agent SDK was not ready in time".to_owned())
-        })?
-        .map_err(|error| ClaudeForkFailure(describe_error(&error)))?;
+        .map_err(|_elapsed| undo_fallback("bun or the Agent SDK was not ready in time"))?
+        .map_err(|error| undo_fallback(&describe_error(&error)))?;
     let work_folder = restart
         .agent_sdk
-        .fork_work_folder(live.session_id)
+        .fork_work_folder()
         .await
-        .map_err(|error| ClaudeForkFailure(describe_error(&error)))?;
-    // The fork keeps the source's title; with none, the SDK names the fork itself.
-    let title = read_claude_title(&config_folder, conversation_id)
+        .map_err(|error| undo_fallback(&describe_error(&error)))?;
+    // The SDK may have taken time to arrive. Recheck the source before stopping the process.
+    let source_bytes = tokio::fs::metadata(&source)
         .await
-        .map_err(|error| ClaudeForkFailure(describe_error(&error)))?
-        .unwrap_or_default();
+        .map_err(|error| source_failure(&error))?
+        .len();
+    let title = read_claude_title(&source, Some(&entry.uuid))
+        .await
+        .map_err(|error| source_failure(&error))?
+        .ok_or(RewindConversationResult::MessageMissing(MESSAGE_MISSING))?;
     Ok(ClaudeRestartPlan::Fork(ClaudeForkPlan {
         ready,
         project_folder,
@@ -245,6 +228,14 @@ async fn plan_fork(
         title,
         work_folder,
     }))
+}
+
+fn source_failure(error: &io::Error) -> RewindConversationResult {
+    if error.kind() == io::ErrorKind::NotFound {
+        RewindConversationResult::FileGone(FILE_GONE)
+    } else {
+        undo_fallback(&describe_error(error))
+    }
 }
 
 // Hands the queue back each message the stopped process had not taken, oldest first; the undo's
@@ -332,10 +323,7 @@ async fn remove_unused_fork(project_folder: &Path, fork_id: &str) {
 
 // The cut applied on the restarted process's binding.
 fn applied_on(fork: ForkedBinding) -> RewindConversationResult {
-    RewindConversationResult::Applied {
-        fork: Some(fork),
-        cut_message_text: None,
-    }
+    RewindConversationResult::Applied { fork: Some(fork) }
 }
 
 // The undo's fallback where the restart did not land, before the stop or after it, naming why.

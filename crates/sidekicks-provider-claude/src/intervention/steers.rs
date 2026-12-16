@@ -13,15 +13,16 @@
 use std::sync::Arc;
 
 use futures::FutureExt as _;
-use sidekicks_contracts::artifacts::id::ArtifactId;
+use futures::future::try_join_all;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::attachments::{compose_message_text, resolve_message_attachments};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::RunOpeningItem;
+use sidekicks_provider::driver::native_helpers::{HelperMessage, HelperMessages};
 use sidekicks_provider::driver::run_control::{
-    ApplyInterventionResponse, SteerPayload, SteerRank, SteerTurnEndedError,
+    ApplyInterventionResponse, ResumeRunOutcome, SteerPayload, SteerRank, SteerTurnEndedError,
+    WaitingMessage,
 };
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_std::mutex_lock::lock;
@@ -31,6 +32,7 @@ use super::held_steers::ClaudeSteer;
 use super::{ClaudeInterventions, ClaudeSteerWriter, applied, no_live_run};
 use crate::attachments::compose_claude_attachment_blocks;
 use crate::delivery::stream::ClaudeSessionStream;
+use crate::hooks::callbacks::answer_claude_request;
 use crate::run::controls::{ClaudeChoiceSettling, settle_claude_choice};
 use crate::run::routes::{ClaudeChildRunRoute, ClaudeRunRoute};
 use crate::run::start::ClaudeDaemonTurnOpening;
@@ -54,6 +56,25 @@ impl ClaudeInterventions {
     ) -> Result<ApplyInterventionResponse, DriverError> {
         let start = &self.writer.start;
         let route = start.routes.route_of(run_id);
+        if let Some(ClaudeRunRoute::Child(route)) = route {
+            let RunOpeningItem::Message {
+                content,
+                attachments,
+                skills,
+            } = payload.item
+            else {
+                return Err(no_live_run(run_id).into());
+            };
+            let message = WaitingMessage {
+                id: message_id,
+                content,
+                attachments,
+                skills,
+            };
+            self.steer_helper(run_id, &route, vec![message], payload.rank)
+                .await?;
+            return Ok(applied());
+        }
         let (content, attachments, review) = match payload.item {
             RunOpeningItem::Message {
                 content,
@@ -66,10 +87,6 @@ impl ClaudeInterventions {
         };
         let (session_id, compaction_written) = match route {
             Some(ClaudeRunRoute::Lead { session_id, .. }) => (session_id, None),
-            // A helper's turn ends inside the lead's, so no review follows it.
-            Some(ClaudeRunRoute::Child(route)) if review.is_none() => {
-                return self.steer_helper(route, &content, &attachments).await;
-            }
             Some(ClaudeRunRoute::Child(_) | ClaudeRunRoute::Apart) => {
                 return Err(no_live_run(run_id).into());
             }
@@ -78,13 +95,13 @@ impl ClaudeInterventions {
                 None => return Err(no_live_run(run_id).into()),
             },
         };
-        if is_reset_request(&content) {
-            return Err(reset_refusal().into());
-        }
         let live = start
             .slots
             .live_session(session_id)
             .ok_or_else(|| no_live_run(run_id))?;
+        if is_reset_request(&content, || start.lists_command(&live, "new")) {
+            return Err(reset_refusal().into());
+        }
         if review.is_some() {
             require_review_skill(start, &live)?;
         }
@@ -135,30 +152,73 @@ impl ClaudeInterventions {
         written
     }
 
-    // A helper's steer waits for the helper's next tool call or its finish, where the daemon's
-    // hooks hand it over; its files reach it as lines naming their paths.
-    async fn steer_helper(
+    /// Hands a message or a continue to a helper. A held tool reads the words as its denial.
+    /// Otherwise the next post-tool or stop hook takes them.
+    pub(crate) async fn steer_helper(
         &self,
-        route: ClaudeChildRunRoute,
-        content: &str,
-        attachments: &[ArtifactId],
-    ) -> Result<ApplyInterventionResponse, DriverError> {
-        let order = self.steer_order_for(route.session_id);
-        let (place, attachments) = futures::join!(
+        run_id: RunId,
+        route: &ClaudeChildRunRoute,
+        messages: Vec<WaitingMessage>,
+        rank: SteerRank,
+    ) -> Result<ResumeRunOutcome, DriverError> {
+        let session_id = route.session_id;
+        let agent_id = route.agent_id.as_str();
+        let start = &self.writer.start;
+        let order = self.steer_order_for(session_id);
+        let (_place, messages) = futures::join!(
             order.lock_owned(),
-            resolve_message_attachments(
-                &*self.writer.start.attachments,
-                &route.session_id,
-                attachments
-            )
+            try_join_all(messages.into_iter().map(|message| {
+                HelperMessage::resolve(&*start.attachments, &session_id, message)
+            }))
         );
-        let words = compose_message_text(
-            content,
-            &attachments.map_err(|error| DriverError::Internal(Box::new(error)))?,
-        );
-        lock(&self.helper_steers).push(route.session_id, route.agent_id.as_str(), words);
-        drop(place);
-        Ok(applied())
+        let messages = messages?;
+        let live = start.live_session(session_id)?;
+        let (resumed, waiting) = {
+            let mut pauses = lock(&self.pauses);
+            let mut steers = lock(&self.helper_steers);
+            if start.routes.route_of(run_id).is_none() {
+                return Err(SteerTurnEndedError { run_id }.into());
+            }
+            let words = steers.push(route, run_id, messages, rank).words();
+            let resumed = pauses.resume_helper(&session_id, agent_id, words.as_deref());
+            let waiting = if resumed.released.is_empty() {
+                None
+            } else {
+                steers.take(session_id, agent_id)
+            };
+            (resumed, waiting)
+        };
+        if let Some(waiting) = waiting {
+            let stream = start.streams.get(session_id);
+            let mut reached = false;
+            for callback in resumed.released {
+                if let Some(stream) = &stream {
+                    stream.forget_helper_call_of_request(&callback.request_id);
+                }
+                reached |= answer_claude_request(
+                    &*live.channel,
+                    &session_id,
+                    &live.admitted_provider_account_id(),
+                    callback.request_id,
+                    &callback.answer,
+                )
+                .await;
+            }
+            if !reached {
+                return Err(no_live_run(run_id).into());
+            }
+            self.report_helper_messages(&waiting);
+        }
+        Ok(ResumeRunOutcome {
+            is_hold_lost: resumed.had_lost_hold,
+        })
+    }
+
+    /// Tells the queue which words went out on a successful callback answer.
+    pub(crate) fn report_helper_messages(&self, messages: &HelperMessages) {
+        if let Some(listener) = self.message_taken.port() {
+            messages.report_taken(&**listener);
+        }
     }
 
     fn steer_order_for(&self, session_id: SessionId) -> Arc<tokio::sync::Mutex<()>> {

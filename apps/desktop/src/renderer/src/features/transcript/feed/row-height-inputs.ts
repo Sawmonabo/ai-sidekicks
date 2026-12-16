@@ -91,6 +91,9 @@ export function rowHeightKindOf(
   drawing: RowDrawing,
   rowKey: string,
 ): RowHeightKind {
+  if (transcriptWindow.undone?.labelByKey.has(rowKey) === true) {
+    return "system-message";
+  }
   if (transcriptWindow.runGroupByHeaderKey.has(rowKey)) {
     return "run-group-header";
   }
@@ -108,7 +111,10 @@ export function rowHeightKindOf(
     if (systemMessage.summary !== undefined && drawing.openedSummaryRowIds.has(row.id)) {
       return "system-message-summary-opened";
     }
-    return systemMessage.lastLines === undefined ? "system-message" : "system-message-last-lines";
+    if (systemMessage.lastLines !== undefined) {
+      return "system-message-last-lines";
+    }
+    return systemMessage.detail === undefined ? "system-message" : "system-message-detail";
   }
   const kind = classifyTranscriptRow(row)?.kind;
   if (kind === undefined) {

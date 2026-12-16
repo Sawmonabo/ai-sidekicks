@@ -14,7 +14,7 @@ import { longRunCallIds, longRunEvents, onlyRunGroupOf } from "../runs/call-wind
 import { deriveTranscriptWindow } from "../window/transcript-window.js";
 import { readRowText } from "./row-text.js";
 import { rowKeysWithRunWindowCuts } from "./run-window-cuts.js";
-import { fixtureProviderNameOf } from "../system-messages/provider-names.test-support.js";
+import { fixtureMessageContext } from "../system-messages/kinds.test-support.js";
 
 /** Ten pixels a row on a hundred-pixel screen: the window draws a few dozen calls of the run. */
 const MEASURE: RunWindowMeasure = { screenHeightPx: () => 100, rowHeightPx: () => 10 };
@@ -32,7 +32,7 @@ describe("a copy over a long run's window", () => {
     const unfurledWindow = deriveTranscriptWindow(
       events,
       runEntitiesOf(events),
-      fixtureProviderNameOf,
+      fixtureMessageContext,
     );
     const runGroup = onlyRunGroupOf(unfurledWindow);
     const inputs = measuredRunWindowInputs(MEASURE);

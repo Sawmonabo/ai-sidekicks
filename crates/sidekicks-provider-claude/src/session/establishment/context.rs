@@ -3,6 +3,7 @@
 //! style the session's own command set, each read again so a relaunch starts with the newest.
 
 use std::error::Error;
+use std::path::PathBuf;
 use std::sync::Arc;
 
 use rusqlite::{Connection, OptionalExtension};
@@ -14,10 +15,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::{SessionSpawnContext, SessionSpawnContextResolver};
 use sidekicks_provider::port::session_advisor_store::SessionAdvisorStore;
 use sidekicks_std::port_registration::PortRegistration;
-use sidekicks_store::database::connection::read_pool::{
-    DatabaseReadError, DatabaseReadPool, ReadLength,
-};
+use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 
+use super::spawn_sources::ClaudeSpawnSources;
 use crate::spawn::environment::ClaudeAccountFolders;
 use crate::spawn::legs::ClaudeSpawnContext;
 use crate::spawn::settings::ClaudeSessionAdvisor;
@@ -58,15 +58,40 @@ pub(crate) enum ClaudeSpawnContextError {
 /// `row_values` being the Settings values the app stored for the provider. Fails as the place or
 /// the session's stored output style cannot be read.
 pub(crate) async fn resolve_claude_spawn_context(
-    spawn_contexts: &PortRegistration<Arc<dyn SessionSpawnContextResolver>>,
-    pool: &DatabaseReadPool,
+    sources: &ClaudeSpawnSources,
+    working_folder: Option<PathBuf>,
     session_id: SessionId,
     provider_account_id: ProviderAccountId,
     row_values: &ProviderRowValues,
 ) -> Result<ClaudeSpawnContext, ClaudeSpawnContextError> {
-    let context =
-        resolve_session_spawn_context(spawn_contexts, session_id, provider_account_id).await?;
-    let output_style = pool
+    let spawn_contexts = &sources.ports.spawn_contexts;
+    // A hook already knows the agent's working folder. The parent session may have no folder.
+    let folder = working_folder.map(|folder| (folder, None)).or_else(|| {
+        sources.agent.as_ref().map(|agent| {
+            (
+                agent.working_folder.clone(),
+                agent.git_common_folder.clone(),
+            )
+        })
+    });
+    let context = match folder {
+        Some((working_folder, git_common_folder)) => spawn_contexts
+            .require_port()
+            .map_err(|error| ClaudeSpawnContextError::Place(Box::new(error)))?
+            .resolve_agent_spawn_context(
+                session_id,
+                provider_account_id,
+                working_folder,
+                git_common_folder,
+            )
+            .await
+            .map_err(ClaudeSpawnContextError::Place)?,
+        None => {
+            resolve_session_spawn_context(spawn_contexts, session_id, provider_account_id).await?
+        }
+    };
+    let output_style = sources
+        .pool
         .read(ReadLength::Short, move |reader| {
             read_stored_output_style(reader, &session_id)
         })
@@ -91,6 +116,7 @@ pub(crate) async fn resolve_claude_spawn_context(
             .or_else(|| read_claude_row_text(row_values, CLAUDE_OUTPUT_STYLE_ROW_ID)),
         step_bound: context.step_bound,
         auto_memory: context.auto_memory,
+        language: context.dictation_language,
     })
 }
 

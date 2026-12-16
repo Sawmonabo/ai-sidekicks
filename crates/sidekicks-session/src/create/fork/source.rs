@@ -1,0 +1,229 @@
+//! One readable source point shared by the fork and its preview.
+
+use std::collections::HashSet;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use rusqlite::Connection;
+use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::repo::mount::RepoMountId;
+use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::session::directory::SessionForkPreviewRequest;
+use sidekicks_contracts::session::event_cursor::{
+    EventCursor, decode_event_cursor, encode_event_cursor,
+};
+use sidekicks_contracts::session::methods::SessionShape;
+use sidekicks_contracts::turn::ProviderTurnId;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
+use sidekicks_provider::runtime_binding::store::{
+    RuntimeBinding, read_newest_resumable_binding_on_provider,
+};
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
+use sidekicks_workspace::git::process::{GitCall, background_read};
+use sidekicks_workspace::working_folder::read_working_folder;
+
+use super::{ForkError, SessionForks, refused};
+use crate::checkpoints::store::Checkpoint;
+use crate::checkpoints::store::kept::{
+    lead_message_checkpoint_before, list_checkpoints, read_provider_message_id,
+    read_provider_turn_id,
+};
+use crate::run::agent::{SessionLead, read_session_lead};
+use crate::run::ids::read_agent_run_ids;
+use crate::service::{SessionReadRecord, read_session_record};
+
+/// The parent's folder and the commit the new branch starts on.
+pub(super) struct ProjectSource {
+    pub(super) project_id: ProjectId,
+    pub(super) prompt: String,
+    pub(super) mount_id: RepoMountId,
+    pub(super) folder: PathBuf,
+}
+
+/// The history included by the anchor and the files from beyond it that must be put back.
+pub(super) struct Source {
+    pub(super) session: SessionReadRecord,
+    pub(super) title: String,
+    pub(super) lead: SessionLead,
+    pub(super) binding: RuntimeBinding,
+    pub(super) project: Option<ProjectSource>,
+    pub(super) anchor: EventCursor,
+    pub(super) sequence: i64,
+    pub(super) message_id: QueueItemId,
+    pub(super) is_user_message: bool,
+    pub(super) turn_id: Option<ProviderTurnId>,
+    pub(super) turn_count: SafeInt<0>,
+    pub(super) next: Option<Checkpoint>,
+    pub(super) read_bound: i64,
+}
+
+impl SessionForks {
+    /// Looks up the original message, including a cloud prompt's preceding local turn.
+    pub(super) async fn source(
+        &self,
+        request: SessionForkPreviewRequest,
+    ) -> Result<Source, ForkError> {
+        let damaged = Arc::clone(&self.read_damaged_from_sequence);
+        let source = self
+            .creation
+            .reads
+            .read(ReadLength::Long, move |reader| {
+                let snapshot = reader.unchecked_transaction()?;
+                read_source(&snapshot, &*damaged, &request)
+            })
+            .await?;
+        self.creation.providers.check_capability(
+            &source.binding.provider_name,
+            DriverCapabilityFlag::SessionFork,
+        )?;
+        Ok(source)
+    }
+
+    /// Reads the current commit from this session's checkout, which can itself be a linked tree.
+    pub(super) async fn head(
+        &self,
+        source: &Source,
+        project: &ProjectSource,
+    ) -> Result<GitObjectId, ForkError> {
+        let head = self
+            .git
+            .run(
+                source.session.place.as_ref(),
+                GitCall::read(background_read(
+                    &project.folder,
+                    &["rev-parse", "--verify", "HEAD"],
+                )),
+            )
+            .await?;
+        GitObjectId::new(String::from_utf8_lossy(&head.stdout).trim().to_owned())
+            .ok_or_else(|| refused("Git did not return the current commit"))
+    }
+}
+
+fn read_source(
+    reader: &Connection,
+    damaged: &DamagedFromSequenceReader,
+    request: &SessionForkPreviewRequest,
+) -> Result<Source, ForkError> {
+    let id = request.session_id;
+    let session = read_session_record(reader, &id)?.ok_or_else(|| session_not_found(&id))?;
+    let events = SessionEventReads::new(reader, damaged);
+    let read_bound = events.read_bound(&id, None);
+    let lead = read_session_lead(reader, &id, read_bound)?.ok_or_else(|| session_not_found(&id))?;
+    let runs = read_agent_run_ids(reader, &id, &lead.agent_id, read_bound)?;
+    let binding =
+        read_newest_resumable_binding_on_provider(reader, &runs, &lead.binding.provider_name)?
+            .ok_or_else(|| refused("The session has no conversation to fork"))?;
+    let invalid = || {
+        DomainError::new(
+            "The message is no longer in this session",
+            RefusalCode::SessionEventCursorUnresolvable,
+        )
+    };
+    let requested = decode_event_cursor(&request.anchor_cursor)
+        .map_err(|error| invalid().with_source(error))?;
+    let envelope = events
+        .read_at_sequences(&id, &[requested])?
+        .pop()
+        .ok_or_else(invalid)?;
+    let event = SessionEvent::from_envelope(&envelope)?;
+    let is_user_message = matches!(event, SessionEvent::UserMessageSent(_));
+    let cloud =
+        matches!(event, SessionEvent::UserMessageSent(message) if message.cloud_task.is_some());
+    let before = if cloud {
+        envelope.sequence
+    } else {
+        SafeInt::new(envelope.sequence.get() + 1).ok_or_else(invalid)?
+    };
+    let (pressed, message_id) =
+        lead_message_checkpoint_before(reader, damaged, id, before)?.ok_or_else(invalid)?;
+    let pressed_sequence = pressed.checkpoint.message_sequence;
+    let sequence = if cloud {
+        i64::from(pressed.checkpoint.message_sequence)
+    } else {
+        requested
+    };
+    let anchor = encode_event_cursor(sequence).map_err(|error| invalid().with_source(error))?;
+    let runs: HashSet<_> = runs.into_iter().collect();
+    let points = list_checkpoints(reader, damaged, id)?;
+    let mut turns = HashSet::new();
+    let mut last = pressed.checkpoint;
+    let mut next = None;
+    for stored in points {
+        let point = stored.checkpoint;
+        if !runs.contains(&point.run_id) {
+            continue;
+        }
+        if i64::from(point.message_sequence) <= sequence {
+            turns.insert((point.run_id, point.turn_number));
+            last = point;
+        } else if let Some(row) = events
+            .read_at_sequences(&id, &[i64::from(point.message_sequence)])?
+            .pop()
+            && matches!(SessionEvent::from_envelope(&row)?, SessionEvent::UserMessageSent(message) if message.cloud_task.is_none())
+        {
+            next = Some(point);
+            break;
+        }
+    }
+    let project = match session.shape {
+        SessionShape::Chat => None,
+        SessionShape::Project => {
+            let folder = read_working_folder(reader, &id)?;
+            let missing = || {
+                DomainError::new(
+                    "The working folder is missing",
+                    RefusalCode::SessionWorkingFolderMissing,
+                )
+            };
+            let mount = folder.repository.ok_or_else(missing)?;
+            let project_id = reader
+                .prepare_cached("SELECT project_id FROM repo_mounts WHERE id = ?1")?
+                .query_row([mount.repo_mount_id.text().as_str()], |row| {
+                    text_column(row, 0, |value| ProjectId::new(&value))
+                })?;
+            let prompt = events
+                .read_at_sequences(&id, &[i64::from(pressed_sequence)])?
+                .pop()
+                .ok_or_else(invalid)?;
+            let SessionEvent::UserMessageSent(message) = SessionEvent::from_envelope(&prompt)?
+            else {
+                return Err(invalid().into());
+            };
+            Some(ProjectSource {
+                project_id,
+                prompt: message.message.as_str().to_owned(),
+                mount_id: mount.repo_mount_id,
+                folder: folder.working_folder.ok_or_else(missing)?,
+            })
+        }
+    };
+    let title = reader
+        .prepare_cached(
+            "SELECT coalesce(name, first_message_preview, 'Untitled') FROM sessions WHERE id = ?1",
+        )?
+        .query_row([id.text().as_str()], |row| row.get(0))?;
+    Ok(Source {
+        title,
+        turn_id: read_provider_turn_id(reader, damaged, id, &last)?,
+        turn_count: SafeInt::from_usize(turns.len()),
+        lead,
+        binding,
+        anchor,
+        sequence,
+        message_id: read_provider_message_id(reader, message_id)?,
+        is_user_message,
+        session,
+        next,
+        project,
+        read_bound,
+    })
+}

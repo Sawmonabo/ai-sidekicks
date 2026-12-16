@@ -105,9 +105,9 @@ pub(crate) struct ClaudeMcpProbeSources<'sources> {
     pub(crate) has_managed_mcp_file: bool,
     /// The person's own config files.
     pub(crate) person: &'sources ClaudePersonConfigFiles,
-    /// The daemon's plugin home for Claude Code.
+    /// The terminal's config folder for Claude Code.
     pub(crate) plugin_home: &'sources Path,
-    /// Each plugin installed in the daemon's plugin home, with its install root.
+    /// Each plugin installed in the terminal's config folder, with its install root.
     pub(crate) plugin_roots: &'sources [ClaudePluginRoot],
     /// The attached project roots, in the order the probe goes through them.
     pub(crate) attached_roots: &'sources [PlacedPath],

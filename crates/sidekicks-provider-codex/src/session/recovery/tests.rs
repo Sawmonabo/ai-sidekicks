@@ -94,7 +94,7 @@ async fn a_process_exit_ends_the_paused_run_and_releases_its_presses_before_the_
 // the later recovery claimed its slot, so a move or a run reaches a conversation not yet resumed.
 #[tokio::test]
 async fn a_recovery_s_end_leaves_the_resumes_a_later_recovery_owes() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    let recoveries = async {
         let mut session = TestCodexSession::start().await;
         session.scripted.report_version("codex-cli 0.163.0");
         let folder = tempfile::tempdir().expect("the test makes a folder");
@@ -138,9 +138,10 @@ async fn a_recovery_s_end_leaves_the_resumes_a_later_recovery_owes() {
             Some(CodexSessionSlotState::Live)
         );
         service_side.abort();
-    })
-    .await
-    .expect("both recoveries end within the bound");
+    };
+    tokio::time::timeout(Duration::from_secs(30), Box::pin(recoveries))
+        .await
+        .expect("both recoveries end within the bound");
 }
 
 // A crash that ended a session's running turn has the restart that brings the session back tell
@@ -148,7 +149,7 @@ async fn a_recovery_s_end_leaves_the_resumes_a_later_recovery_owes() {
 // `providerRestarted`, by one that posts it twice, and by a reconnect that posts it.
 #[tokio::test]
 async fn a_restart_after_a_crash_that_ended_a_turn_says_so_once() {
-    tokio::time::timeout(Duration::from_secs(30), async {
+    let recoveries = async {
         let mut session = TestCodexSession::start().await;
         session.scripted.report_version("codex-cli 0.163.0");
         let folder = tempfile::tempdir().expect("the test makes a folder");
@@ -197,9 +198,10 @@ async fn a_restart_after_a_crash_that_ended_a_turn_says_so_once() {
             .count();
         assert_eq!(restarted, 1);
         service_side.abort();
-    })
-    .await
-    .expect("both recoveries end within the bound");
+    };
+    tokio::time::timeout(Duration::from_secs(30), Box::pin(recoveries))
+        .await
+        .expect("both recoveries end within the bound");
 }
 
 // Fails when a restart's diagnostic names the service's home, a folder in the person's data, in

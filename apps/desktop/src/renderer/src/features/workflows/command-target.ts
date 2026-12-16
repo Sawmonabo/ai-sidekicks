@@ -1,4 +1,4 @@
-// The seam between a chord and the workflows screen. The screen's two keyed acts are contributed
+// The seam between a chord and the workflows screen. The screen's keyed acts are contributed
 // before the screen exists, so whatever offers an act adopts its holder while mounted and the
 // command resolves its target when it is listed or pressed. The newest mounted control is the
 // target. While no control offers the act, a fallback — the open run's page — takes the press: it
@@ -9,6 +9,7 @@
 // serves every window: each adopter names the document it is drawn in and a press reaches only
 // its own window's.
 
+import { EDITOR_ACTS, type EditorAct } from "./contributions/editor.js";
 import { createContext, type Context } from "react";
 
 import type { Unsubscribe } from "#shared/preload-api.js";
@@ -25,11 +26,12 @@ export interface WorkflowCommandOffer {
 export type WorkflowCommandRole = "control" | "fallback";
 
 /**
- * The screen's two keyed acts: `nextWaiting`, what pressing `Next waiting (N)` on the Runs tab's
+ * The screen's keyed acts: `nextWaiting`, what pressing `Next waiting (N)` on the Runs tab's
  * strip does, and `answerThisRun`, the main answer the open run's blocking step offers, `Approve`
  * for one.
  */
 export interface WorkflowCommandTargets {
+  readonly editor: Readonly<Record<EditorAct["id"], WorkflowCommandTarget>>;
   readonly nextWaiting: WorkflowCommandTarget;
   readonly answerThisRun: WorkflowCommandTarget;
 }
@@ -111,11 +113,14 @@ export class WorkflowCommandTarget {
 }
 
 /**
- * The two acts, built once per composition and handed to both the commands that press them and
+ * The acts, built once per composition and handed to both the commands that press them and
  * the screen that offers them.
  */
 export function createWorkflowCommandTargets(): WorkflowCommandTargets {
   return {
+    editor: Object.fromEntries(
+      EDITOR_ACTS.map((act) => [act.id, new WorkflowCommandTarget("The builder is closed.")]),
+    ) as Record<EditorAct["id"], WorkflowCommandTarget>,
     nextWaiting: new WorkflowCommandTarget("Workflows is not open."),
     answerThisRun: new WorkflowCommandTarget("No run waiting on you is open."),
   };

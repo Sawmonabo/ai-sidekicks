@@ -5,12 +5,19 @@
 //! is stored with the `LevelMoved` notice every client reads the session's level and mode from.
 
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
-use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
+use sidekicks_contracts::session::controls::methods::{
+    AutoCompactPercent, PermissionLevel, SessionAutoCompactUpdateRequest,
+    SessionAutoCompactUpdateResponse, SessionMode,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::session_control::{
     UpdatePermissionLevelParams, UpdateSessionModeParams,
@@ -21,6 +28,7 @@ use sidekicks_session::directory::lookups::session_exists_statement;
 use sidekicks_session::permission_level::{
     permission_level_change_statement, read_session_permission_level,
 };
+use sidekicks_session::readings::context::ContextReadings;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::log_service::EventAppendError;
@@ -137,6 +145,76 @@ impl ProviderSessions {
                 moved_back,
             }),
         }
+    }
+
+    /// Moves the next turn's compaction point within the current model's range. The provider
+    /// takes it first, then the store. A failed write puts the old setting back.
+    pub async fn change_auto_compact(
+        &self,
+        request: SessionAutoCompactUpdateRequest,
+        default: Option<CompactPercent>,
+        readings: &ContextReadings,
+    ) -> Result<SessionAutoCompactUpdateResponse, HandlerError> {
+        let session_id = request.session_id;
+        let _hold = self.deps.transition_lock.acquire(session_id).await;
+        self.refuse_ended(session_id).await?;
+        let unavailable = || {
+            DomainError::new(
+                "Range opens after the first reply".to_owned(),
+                RefusalCode::SessionChangeRefused,
+            )
+        };
+        let (reading, previous) = readings.read_for_change(session_id).await?;
+        let reading = reading
+            .filter(|reading| reading.usage.is_some())
+            .ok_or_else(unavailable)?;
+        let mut bound = reading.compaction.clone();
+        let bottom = bound.bottom_stop_percent.ok_or_else(unavailable)?;
+        let range = bottom.get()..=bound.top_stop_percent.get();
+        if request
+            .percent
+            .is_some_and(|percent| !range.contains(&percent.get()))
+        {
+            return Err(DomainError::new(
+                "Choose a bound within the current compaction range.".to_owned(),
+                RefusalCode::SessionChangeRefused,
+            )
+            .into());
+        }
+        CompactionSetting::apply(default.map(CompactionSetting::Provider), &mut bound);
+        let provider_bound =
+            AutoCompactPercent::new(bound.bound_percent.get()).ok_or_else(unavailable)?;
+        let selected = request.percent.filter(|percent| *percent != provider_bound);
+        let setting = CompactionSetting::for_session(default, selected);
+        let driver = if let Some(OpenedProcess {
+            state: SessionProcessState::Live | SessionProcessState::Restarting,
+            driver,
+            ..
+        }) = self.process_state(session_id)?
+        {
+            driver.update_auto_compact(session_id, setting).await?;
+            Some(driver)
+        } else {
+            None
+        };
+        if let Err(error) = readings.store_compaction(reading, setting).await {
+            if let Some(driver) = driver
+                && let Err(rollback) = driver
+                    .update_auto_compact(
+                        session_id,
+                        CompactionSetting::for_session(default, previous),
+                    )
+                    .await
+            {
+                tracing::error!(%session_id, %rollback, "could not restore the compaction bound");
+            }
+            return Err(error.into());
+        }
+        Ok(SessionAutoCompactUpdateResponse {
+            session_id,
+            percent: selected.unwrap_or(provider_bound),
+            session_override: selected.is_some(),
+        })
     }
 
     /// Moves the session to `mode` and stores it with the `LevelMoved` notice, unless it stands

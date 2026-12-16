@@ -34,6 +34,7 @@ struct CodexSessionView {
     provider_account_id: ProviderAccountId,
     working_directory: PathBuf,
     cwd: Option<String>,
+    daybreak_enabled: bool,
     model: String,
     run_id: Option<RunId>,
     reasoning_effort: Option<String>,
@@ -79,6 +80,7 @@ impl CodexSessionView {
             provider_account_id: record.provider_account_id.clone(),
             working_directory: record.thread_settings.working_directory.clone(),
             cwd: record.thread_paths.cwd.clone(),
+            daybreak_enabled: record.daybreak_enabled,
             model: record.thread_settings.model.clone(),
             run_id: record.sole_active_run(),
             reasoning_effort: record.reasoning_effort.clone(),
@@ -99,6 +101,7 @@ impl CodexSessionView {
             && self.working_directory == record.thread_settings.working_directory
             && self.cwd == record.thread_paths.cwd
             && self.model == record.thread_settings.model
+            && self.daybreak_enabled == record.daybreak_enabled
             && self.run_id == record.sole_active_run()
             && self.reasoning_effort == record.reasoning_effort
             && self.declared_output_speed == record.declared_output_speed
@@ -170,6 +173,7 @@ impl CodexSessionViews {
             service: Arc::clone(&view.service),
             provider_account_id: view.provider_account_id.clone(),
             working_directory: Some(view.working_directory.to_string_lossy().into_owned()),
+            daybreak: Some((view.model.clone(), view.daybreak_enabled)),
             run_id: view.run_id,
         })
     }

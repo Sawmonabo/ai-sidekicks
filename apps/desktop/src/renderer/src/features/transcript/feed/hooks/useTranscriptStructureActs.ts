@@ -18,6 +18,7 @@ import { type TranscriptActs } from "#renderer/registries/transcript/registry.js
 export function useTranscriptStructureActs(
   inputs: TranscriptStructureActInputs,
   holdsRunGroup: boolean,
+  isActive = true,
 ): void {
   const { openFind, stepFind, jumpToTail, foldEveryRun, unfoldEveryRun } = inputs;
   const acts = useMemo(
@@ -35,7 +36,7 @@ export function useTranscriptStructureActs(
     }),
     [openFind, stepFind, jumpToTail, foldEveryRun, unfoldEveryRun],
   );
-  useMountedTranscript(acts, holdsRunGroup);
+  useMountedTranscript(acts, holdsRunGroup, undefined, isActive);
 }
 
 /** The state one window's acts are built over. */

@@ -45,6 +45,7 @@ const NOTHING_NEW_SENTENCE = "Nothing new to import from Codex · 4 already here
 
 /** What each call received, in order. */
 interface SentRequests {
+  readonly preview: unknown[];
   readonly begin: unknown[];
   readonly subscribe: unknown[];
   readonly stop: unknown[];
@@ -59,12 +60,20 @@ function recordingCalls(options: { readonly isStartRefused: boolean }): {
   readonly sent: SentRequests;
   readonly opened: readonly DrivenProgressStream[];
 } {
-  const sent: SentRequests = { begin: [], subscribe: [], stop: [] };
+  const sent: SentRequests = { preview: [], begin: [], subscribe: [], stop: [] };
   const opened: DrivenProgressStream[] = [];
   return {
     sent,
     opened,
     calls: {
+      preview: async (request) => {
+        sent.preview.push(request);
+        return await Promise.resolve({
+          provider: request.provider,
+          previewId: RETRIED_IMPORT_ID,
+          projectsToAttach: request.provider === CLAUDE ? sent.preview.length : 0,
+        });
+      },
       begin: async (request) => {
         sent.begin.push(request);
         if (options.isStartRefused) {
@@ -74,11 +83,11 @@ function recordingCalls(options: { readonly isStartRefused: boolean }): {
           importId: sent.begin.length === 1 ? IMPORT_ID : RETRIED_IMPORT_ID,
         });
       },
-      subscribe: async (request) => {
+      subscribe: (request, receive, refused) => {
         sent.subscribe.push(request);
         const stream = new DrivenProgressStream();
         opened.push(stream);
-        return await Promise.resolve(stream);
+        return stream.follow(receive, refused);
       },
       stop: async (request) => {
         sent.stop.push(request);
@@ -149,7 +158,7 @@ function rowText(): string {
 }
 
 describe("one provider's import", () => {
-  it("starts on the press, counts what it reads, and stops on Stop with the running import", async () => {
+  it("confirms the fresh project count before starting and stops only the running import", async () => {
     const { stream, sent, said } = await renderPanel(CLAUDE);
     // Negative control: nothing is running, so there is nothing to stop.
     expect(screen.queryByRole("button", { name: "Stop" })).toBeNull();
@@ -158,7 +167,23 @@ describe("one provider's import", () => {
       importAction("Import sessions from Claude Code").click();
     });
     await settle();
-    expect(sent.begin).toStrictEqual([{ provider: CLAUDE }]);
+    expect(sent.preview).toStrictEqual([{ provider: CLAUDE }]);
+    expect(sent.begin).toStrictEqual([]);
+    expect(screen.getByText("Attaches 1 project")).toBeTruthy();
+    act(() => {
+      importAction("Cancel").click();
+    });
+    act(() => {
+      importAction("Import sessions from Claude Code").click();
+    });
+    await settle();
+    expect(screen.getByText("Attaches 2 projects")).toBeTruthy();
+    expect(sent.begin).toStrictEqual([]);
+    act(() => {
+      importAction("Import").click();
+    });
+    await settle();
+    expect(sent.begin).toStrictEqual([{ provider: CLAUDE, previewId: RETRIED_IMPORT_ID }]);
     expect(importAction("Import sessions from Claude Code").disabled).toBe(true);
 
     await emit(stream, { kind: "progress", provider: CLAUDE, importId: IMPORT_ID, read: 128 });

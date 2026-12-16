@@ -1,11 +1,38 @@
 //! The provider-neutral shapes a record compare reads on its two sides: the daemon's anchors, read
 //! from the session's own log, and the reading a driver answers from the provider's active record.
 
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::subagent::SubagentId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventDraftError};
+
+use crate::run::delivery::LateAppendableRow;
+
+/// The resumed run and the anchors in its own conversation.
+#[derive(Clone, Debug)]
+pub struct ReadRecordParams {
+    /// The session whose conversation the driver reopened.
+    pub session_id: SessionId,
+    /// The live run any missing rows belong to.
+    pub run_id: RunId,
+    /// Its agent.
+    pub agent_id: AgentId,
+    /// Its provider binding.
+    pub binding_id: RuntimeBindingId,
+    /// The provider's helper conversation, absent on the lead.
+    pub subagent_id: Option<SubagentId>,
+    /// The session's anchors, oldest first.
+    pub anchors: Arc<[ConversationAnchor]>,
+}
 
 /// A point both the daemon's log and the provider's record name by the same id.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum RecordAnchor {
     /// A turn's opening, by the daemon's queued message id the provider keeps as its own prompt
     /// id.
@@ -30,6 +57,8 @@ pub struct ConversationAnchor {
 pub enum StepEffect {
     /// It read and changed nothing.
     ReadOnly,
+    /// The command is read-only only if its working folder also matches the last capture.
+    ReadOnlyCommand,
     /// It may have changed something.
     Changes,
     /// The record does not say enough to tell.
@@ -37,7 +66,7 @@ pub enum StepEffect {
 }
 
 /// A step the provider's record holds past the agreed anchor.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct ProviderStep {
     /// The provider's own id of the step: a tool call's id or a message's.
     pub provider_id: String,
@@ -45,10 +74,12 @@ pub struct ProviderStep {
     pub effect: StepEffect,
     /// Whether one of the daemon's queued messages opened the step's turn.
     pub is_opened_by_daemon_message: bool,
+    /// The provider's transcript rows in delivery order.
+    pub rows: Vec<SessionEventDraft>,
 }
 
 /// A driver's reading of the provider's active record against the daemon's anchors.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct RecordReading {
     /// The newest of the daemon's anchors the provider's active record holds, or `None` when it
     /// holds none of them.
@@ -57,4 +88,87 @@ pub struct RecordReading {
     pub provider_steps: Vec<ProviderStep>,
     /// The daemon's turn openings after the agreed anchor that the record lacks, oldest first.
     pub missing_turn_openings: Vec<QueueItemId>,
+}
+
+/// Accumulates a driver's active conversation in chronological order. Each newer match drops
+/// the steps at or before it so only the surplus survives the read.
+pub struct RecordComparison<'a> {
+    anchors: &'a [ConversationAnchor],
+    indices: HashMap<&'a RecordAnchor, usize>,
+    through: usize,
+    steps: Vec<ProviderStep>,
+}
+
+impl<'a> RecordComparison<'a> {
+    /// Starts at the boundary before the first turn.
+    pub fn new(anchors: &'a [ConversationAnchor]) -> Self {
+        Self {
+            anchors,
+            indices: anchors
+                .iter()
+                .enumerate()
+                .map(|(i, a)| (&a.anchor, i))
+                .collect(),
+            through: 0,
+            steps: Vec::new(),
+        }
+    }
+
+    /// Whether the session knows this anchor, so a paged reader can stop at a shared turn.
+    pub fn contains(&self, anchor: &RecordAnchor) -> bool {
+        self.indices.contains_key(anchor)
+    }
+
+    /// Whether this prompt opened a turn in the session. A match advances the agreed point.
+    pub fn opening(&mut self, id: &str) -> bool {
+        QueueItemId::new(id).is_ok_and(|item| self.advance(&RecordAnchor::TurnOpening(item)))
+    }
+
+    /// Advances to a known step, or keeps the unseen step with its rows.
+    pub fn step(&mut self, step: ProviderStep) {
+        if !self.advance(&RecordAnchor::Step(step.provider_id.clone())) {
+            self.steps.push(step);
+        }
+    }
+
+    fn advance(&mut self, anchor: &RecordAnchor) -> bool {
+        let Some(index) = self.indices.get(anchor) else {
+            return false;
+        };
+        if *index >= self.through {
+            self.through = *index + 1;
+            self.steps.clear();
+        }
+        true
+    }
+
+    /// Returns the shared point and what each record holds beyond it.
+    pub fn finish(self) -> RecordReading {
+        RecordReading {
+            agreed_anchor: self.anchors[..self.through]
+                .last()
+                .map(|a| a.anchor.clone()),
+            provider_steps: self.steps,
+            missing_turn_openings: self.anchors[self.through..]
+                .iter()
+                .filter_map(|a| match a.anchor {
+                    RecordAnchor::TurnOpening(id) => Some(id),
+                    RecordAnchor::Step(_) => None,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// Drafts the same row a live frame carries, keeping its body with the event for one atomic write.
+pub fn recorded_row(
+    row: LateAppendableRow,
+    body: Option<String>,
+) -> Result<SessionEventDraft, SessionEventDraftError> {
+    let (session_id, event, _) = row.into_event(None);
+    let draft = SessionEventDraft::of_session(session_id, &event)?;
+    Ok(match body {
+        Some(body) => draft.with_content_body(body),
+        None => draft,
+    })
 }

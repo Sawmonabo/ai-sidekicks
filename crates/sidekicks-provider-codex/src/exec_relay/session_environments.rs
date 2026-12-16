@@ -9,7 +9,9 @@
 
 use std::sync::Arc;
 
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::driver::agent_run::AgentRunSettings;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::app_server_protocol::ENVIRONMENT_ADD_METHOD;
@@ -18,11 +20,13 @@ use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
 
-/// Which of its session's two environments one is.
+/// The live conversation or copy authorized on this connection.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) enum SessionEnvironmentKind {
     /// The session's conversation's, its helpers' included.
     Conversation,
+    /// An agent's own relay token and connections, retired with the agent's thread.
+    Agent(AgentId),
     /// A read-only copy's of the session's conversation, a side question's or a hand-over's.
     Copy,
 }
@@ -49,11 +53,25 @@ pub(crate) struct HeldSessionEnvironment {
 }
 
 impl SessionEnvironment {
+    /// The same environment for each turn of this conversation and all its native helpers.
+    pub(crate) fn conversation(session_id: SessionId, agent: Option<&AgentRunSettings>) -> Self {
+        let kind = agent.map_or(SessionEnvironmentKind::Conversation, |settings| {
+            SessionEnvironmentKind::Agent(settings.agent_id)
+        });
+        Self { session_id, kind }
+    }
+
     /// The id `environment/add` and each turn name the environment by.
     pub(crate) fn environment_id(&self) -> String {
         match self.kind {
             SessionEnvironmentKind::Conversation => {
                 format!("{CODEX_RELAY_ENVIRONMENT_ID}-{}", self.session_id)
+            }
+            SessionEnvironmentKind::Agent(agent_id) => {
+                format!(
+                    "{CODEX_RELAY_ENVIRONMENT_ID}-{}-{agent_id}",
+                    self.session_id
+                )
             }
             SessionEnvironmentKind::Copy => {
                 format!("{CODEX_RELAY_ENVIRONMENT_ID}-{}-copy", self.session_id)
@@ -120,10 +138,10 @@ impl CodexExecRelay {
         }
     }
 
-    // Retires `environment`'s token, so no later connection presents it, closes the connections it
-    // admitted, since Codex removes no environment and would hold them idle, and forgets that it
-    // was added.
-    fn retire_session_environment(&self, environment: SessionEnvironment) {
+    /// Retires `environment`'s token, so no later connection presents it, closes the connections it
+    /// admitted, since Codex removes no environment and would hold them idle, and forgets that it
+    /// was added.
+    pub(crate) fn retire_session_environment(&self, environment: SessionEnvironment) {
         lock(&self.session_environments).remove(&environment);
         let environment_id = environment.environment_id();
         if let Some(endpoint) = lock(&self.endpoint).as_ref() {

@@ -42,6 +42,7 @@ use crate::delivery::tool_call_action::read_claude_tool_call_action;
 use crate::run::routes::ClaudeBoundRun;
 
 mod helper_calls;
+mod text;
 
 pub(crate) use self::helper_calls::{ClaudeHelperToolCall, ClaudeHelperToolCalls};
 
@@ -424,43 +425,6 @@ impl ClaudeMessageFrame {
             .is_some_and(|message| message.model.as_deref() == Some("<synthetic>"))
     }
 
-    /// The message's text: its whole content where Claude Code wrote it as one string, else its
-    /// first non-empty text block.
-    pub(crate) fn text(&self) -> Option<&str> {
-        match self.message.as_ref()?.content.as_ref()? {
-            ClaudeMessageContent::Text(text) => Some(text.as_str()),
-            ClaudeMessageContent::Blocks(blocks, _) => blocks
-                .iter()
-                .filter(|block| block.block_type.as_deref() == Some("text"))
-                .find_map(|block| block.text.as_deref().filter(|text| !text.is_empty())),
-        }
-    }
-
-    /// How many blocks the frame's content holds, one where it is a single string.
-    pub(crate) fn block_count(&self) -> u64 {
-        match self
-            .message
-            .as_ref()
-            .and_then(|message| message.content.as_ref())
-        {
-            Some(ClaudeMessageContent::Blocks(_, count)) => *count,
-            Some(ClaudeMessageContent::Text(_)) => 1,
-            None => 0,
-        }
-    }
-
-    /// The index in the message's content of its last non-empty text block.
-    pub(crate) fn last_text_index(&self) -> Option<u64> {
-        self.blocks()
-            .iter()
-            .rev()
-            .find(|block| {
-                block.block_type.as_deref() == Some("text")
-                    && block.text.as_ref().is_some_and(|text| !text.is_empty())
-            })
-            .map(|block| block.index)
-    }
-
     /// The refusal an `assistant` frame's message ends on (`stop_reason` `refusal`), with the
     /// model that refused and its check's category and explanation; Claude Code sends it whether
     /// or not a `model_refusal_no_fallback` frame follows.
@@ -531,7 +495,7 @@ pub(crate) fn read_claude_assistant_rows(
     session_id: SessionId,
     run: &ClaudeBoundRun,
     open_tool_calls: &mut HashMap<String, ClaudeOpenToolCall>,
-    arguments: &ToolCallArgumentStore,
+    arguments: Option<&ToolCallArgumentStore>,
     now: Timestamp,
 ) -> Vec<ClaudeMessageRow> {
     let run_id = run.run_id;
@@ -597,7 +561,7 @@ pub(crate) fn read_claude_assistant_rows(
             .to_owned();
         let action = read_claude_tool_call_action(&tool_name, block.input.as_deref());
         let mut opened = ClaudeOpenToolCall::new(tool_name.clone(), run.clone(), now);
-        opened.arguments = Some(arguments.keep(take_raw_value(&mut block.input)));
+        opened.arguments = arguments.map(|store| store.keep(take_raw_value(&mut block.input)));
         open_tool_calls.insert(call_id.clone(), opened);
         rows.push(ClaudeMessageRow {
             tool_call_id: Some(call_id),
@@ -629,8 +593,7 @@ pub(crate) fn read_claude_user_rows(
     frame: &ClaudeMessageFrame,
     session_id: SessionId,
     open_tool_calls: &mut HashMap<String, ClaudeOpenToolCall>,
-    tool_server_tasks: &ClaudeToolServerTasks,
-    file_tool_writes: &ClaudeFileToolWrites,
+    live: Option<(&ClaudeToolServerTasks, &ClaudeFileToolWrites)>,
     now: Timestamp,
     is_tracing: bool,
 ) -> ClaudeUserFrameReading {
@@ -651,7 +614,7 @@ pub(crate) fn read_claude_user_rows(
             continue;
         };
         let text = read_tool_result_text(block.content.as_deref());
-        if tool_server_tasks.holds_call(call_id) {
+        if live.is_some_and(|(tasks, _)| tasks.holds_call(call_id)) {
             reading.held_stand_ins.push((call_id.clone(), text));
             continue;
         }
@@ -665,8 +628,9 @@ pub(crate) fn read_claude_user_rows(
             .is_some_and(|opened| ClaudeFileTool::of(opened.tool_name.as_str()).is_some());
         // Claude Code's structured result rides the frame beside a lone tool result, read once
         // for the patch and the file tool's write.
-        let reads_structured_result =
-            !is_error && is_lone_result && (is_file_change || file_tool_writes.is_open(call_id));
+        let reads_structured_result = !is_error
+            && is_lone_result
+            && (is_file_change || live.is_some_and(|(_, writes)| writes.is_open(call_id)));
         let tool_use_result: Option<serde_json::Value> = if reads_structured_result {
             frame
                 .tool_use_result
@@ -675,13 +639,15 @@ pub(crate) fn read_claude_user_rows(
         } else {
             None
         };
-        file_tool_writes.settle_result(
-            session_id,
-            call_id,
-            is_error,
-            is_lone_result,
-            tool_use_result.as_ref(),
-        );
+        if let Some((_, file_tool_writes)) = live {
+            file_tool_writes.settle_result(
+                session_id,
+                call_id,
+                is_error,
+                is_lone_result,
+                tool_use_result.as_ref(),
+            );
+        }
         let Some(mut opened) = opened else {
             continue;
         };

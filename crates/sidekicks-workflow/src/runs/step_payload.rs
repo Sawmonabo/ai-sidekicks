@@ -3,7 +3,10 @@
 //! answered as its reference when kept as an artifact, which the artifact read follows. A step's
 //! outputs are joined into one payload in output order and split back by their item counts.
 
+use crate::engine::tick::commit::StoredRunVariable;
+use crate::kinds::step_context::StepRunVariable;
 use std::borrow::Cow;
+use std::collections::BTreeMap;
 
 use rusqlite::{Connection, named_params};
 use sidekicks_contracts::artifacts::id::ArtifactId;
@@ -107,7 +110,6 @@ pub(crate) enum WorkflowStepPayloadError {
 }
 
 /// Reads one step's stored payloads for its step panel, on one of the daemon's read connections.
-#[expect(dead_code, reason = "the workflow.step.read handler")]
 pub(crate) struct WorkflowStepPayloadReader<'connection> {
     /// A read-only connection.
     reader: &'connection Connection,
@@ -231,13 +233,6 @@ pub(crate) fn join_step_outputs(outputs: &[Vec<WorkflowItem>]) -> Cow<'_, [Workf
 /// `payloads` as JSON, which must hold the item count its reference records. Fails as
 /// [`StepPayloadReadError::Artifact`], [`StepPayloadReadError::Json`] or
 /// [`StepPayloadReadError::ItemCountMismatch`] says.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start of a partial run and the restart's loader"
-    )
-)]
 pub(crate) async fn read_step_payload(
     payloads: &dyn StepPayloadArtifacts,
     payload_ref: &WorkflowPayloadRef,
@@ -266,16 +261,33 @@ pub(crate) async fn read_step_payload(
     }
 }
 
+/// The run variables `run_variables_ref` stores, one item each, read through `payloads`. Fails
+/// with the reason when they do not read.
+pub(crate) async fn read_run_variables(
+    payloads: &dyn StepPayloadArtifacts,
+    run_variables_ref: &WorkflowPayloadRef,
+) -> Result<BTreeMap<String, StepRunVariable>, String> {
+    read_step_payload(payloads, run_variables_ref)
+        .await
+        .map_err(|error| error.to_string())?
+        .into_iter()
+        .map(|item| {
+            let stored: StoredRunVariable =
+                serde_json::from_value(item.json.0).map_err(|error| error.to_string())?;
+            Ok((
+                stored.name,
+                StepRunVariable {
+                    value: stored.value,
+                    is_kept: stored.is_kept,
+                },
+            ))
+        })
+        .collect()
+}
+
 /// `items`, a payload [`join_step_outputs`] joined, split back into one list per output by
 /// `output_item_counts`, the stored count of each output in order. Counts that do not add up to
 /// the items are refused as [`StepPayloadReadError::CountsMismatch`].
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the start of a partial run and the restart's loader"
-    )
-)]
 pub(crate) fn split_step_outputs(
     items: Vec<WorkflowItem>,
     output_item_counts: &[usize],
@@ -302,7 +314,6 @@ pub(crate) fn stored_output_lengths(counts: &[SafeInt<0>]) -> Vec<usize> {
         .collect()
 }
 
-#[expect(dead_code, reason = "the workflow.step.read handler")]
 impl<'connection> WorkflowStepPayloadReader<'connection> {
     /// A reader over `reader`, one of the daemon's read-only connections.
     pub(crate) fn new(reader: &'connection Connection) -> Self {

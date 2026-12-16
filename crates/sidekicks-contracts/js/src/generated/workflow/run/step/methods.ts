@@ -264,6 +264,10 @@ export interface WorkflowHumanFormDraft {
     [k: string]: unknown | undefined;
   };
   /**
+   * The `path` fields' answers, one per field at most.
+   */
+  paths?: WorkflowHumanFormPathAnswer[];
+  /**
    * The draft's revision, counted from 1.
    */
   revision: number;
@@ -296,8 +300,8 @@ export interface WorkflowHumanFormReadResponse {
   draft?: WorkflowHumanFormDraft;
 }
 /**
- * The `workflow.humanForm.draft.update` input: the form as it is typed. With
- * `expectedRevision`, a save over a newer draft is refused rather than overwriting it.
+ * The form as typed. Each save names the revision it replaces. An absent
+ * `expectedRevision` creates a draft only where there is none.
  */
 export interface WorkflowHumanFormDraftUpdateRequest {
   /**
@@ -322,6 +326,10 @@ export interface WorkflowHumanFormDraftUpdateRequest {
   formState: {
     [k: string]: unknown | undefined;
   };
+  /**
+   * The `path` fields' answers, one per field at most.
+   */
+  paths?: WorkflowHumanFormPathAnswer[];
   /**
    * The draft revision the save was typed over.
    */

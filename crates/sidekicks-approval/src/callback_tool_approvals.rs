@@ -5,8 +5,8 @@
 //! - A tool that acts, such as messaging another session or driving the browser, is gated by the
 //!   calling session's level alone: at a level that asks, the person's card, and at Sandboxed and
 //!   YOLO no card.
-//! - A tool that starts a workflow takes that same gate first, then the workflow rules' start
-//!   decision under the asking run's posture.
+//! - A workflow change takes that same gate first. Once the tool resolves its target, the
+//!   workflow policy checks the exact action under the asking run's posture.
 //!
 //! A workflow step's file write, tool call, command or program takes the same card, gated by the
 //! run's level instead, and hears its settlement whole: a decline reaches the step with its words
@@ -32,18 +32,16 @@ use sidekicks_provider::callback_tools::host::{
 use sidekicks_provider::driver::callback_tool::CallbackToolInvocation;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::permission_ask::DECLINED_REFUSAL;
+use sidekicks_workflow::engine::ports::AdmissionOutcome;
 use sidekicks_workflow::runs::step_action::{
     StepActionApproval, StepActionCheck, StepActionVerdict,
 };
 
-use crate::permission_check::{PermissionCheck, ToolCallVerdict, WorkflowStartVerdict};
+use crate::permission_check::{PermissionCheck, ToolCallVerdict, WorkflowActionVerdict};
 use crate::service::{RaisedCard, RaisedRequestSettlement};
 
 /// What the agent reads when its call names a tool no gate was declared for.
 pub(crate) const UNGATED_TOOL_REFUSAL: &str = "This tool has no approval gate, so it does not run.";
-
-/// What the agent reads when its call names no workflow to start.
-pub(crate) const NO_WORKFLOW_REFUSAL: &str = "This call names no workflow to start.";
 
 /// What the agent reads when the call's card ended unanswered with its run or its session.
 pub(crate) const CANCELED_REFUSAL: &str =
@@ -64,7 +62,7 @@ pub(crate) enum CallbackToolApprovalError {
 /// The callback-tool host's approval seam, over the permission check and the gate each of the
 /// app's own tools was declared with.
 pub struct CallbackToolApprovals {
-    /// Decides the level's gate and a workflow start.
+    /// Decides the level's gate and the rules on a workflow or run.
     check: Arc<PermissionCheck>,
     /// Whose descriptor says whether a provider asks before the app's tools itself.
     providers: Arc<ProviderRegistry>,
@@ -87,6 +85,19 @@ impl CallbackToolApprovals {
         }
     }
 
+    /// Checks the concrete target of a workflow tool once the call has passed the level gate.
+    /// Returns the reason if denied, or an error if the policy context could not be read.
+    pub async fn check_workflow_action(
+        &self,
+        action: sidekicks_policy::workflow_start::WorkflowAction,
+        run: sidekicks_contracts::run::id::RunId,
+    ) -> Result<Option<&'static str>, CallbackToolPortError> {
+        Ok(match self.check.check_workflow_action(action, run).await? {
+            WorkflowActionVerdict::Allowed => None,
+            WorkflowActionVerdict::Denied { refusal } => Some(refusal),
+        })
+    }
+
     async fn adjudicate(
         &self,
         invocation: &CallbackToolInvocation,
@@ -95,38 +106,12 @@ impl CallbackToolApprovals {
         let Some(gate) = self.gates_by_tool.get(invocation.tool_name.as_str()) else {
             return Ok(deny_by_policy(UNGATED_TOOL_REFUSAL));
         };
-        let workflow_id = match gate {
-            CallbackToolGate::Read => {
-                return Ok(CallbackToolApprovalOutcome::Allow {
-                    basis: CallbackToolApprovalBasis::Policy,
-                });
-            }
-            CallbackToolGate::Level => None,
-            // Read before any card, so a call naming no workflow asks the person nothing.
-            CallbackToolGate::WorkflowStart { workflow_id_of } => {
-                match workflow_id_of(&invocation.arguments) {
-                    Some(workflow_id) => Some(workflow_id),
-                    None => return Ok(deny_by_policy(NO_WORKFLOW_REFUSAL)),
-                }
-            }
-        };
-        let level_outcome = self.apply_level(invocation, provider).await?;
-        let Some(workflow_id) = workflow_id else {
-            return Ok(level_outcome);
-        };
-        if let CallbackToolApprovalOutcome::Deny { .. } = level_outcome {
-            return Ok(level_outcome);
+        match gate {
+            CallbackToolGate::Read => Ok(CallbackToolApprovalOutcome::Allow {
+                basis: CallbackToolApprovalBasis::Policy,
+            }),
+            CallbackToolGate::Level => self.apply_level(invocation, provider).await,
         }
-        Ok(
-            match self
-                .check
-                .check_workflow_start(&workflow_id, invocation.run_id)
-                .await?
-            {
-                WorkflowStartVerdict::Allowed => level_outcome,
-                WorkflowStartVerdict::Denied { refusal } => deny_by_policy(refusal),
-            },
-        )
     }
 
     // The session's level over a call that acts: where the provider asked already it stands, else
@@ -152,6 +137,8 @@ impl CallbackToolApprovals {
         &self,
         check: StepActionCheck,
     ) -> Result<StepActionVerdict, Box<dyn Error + Send + Sync>> {
+        let cancel = check.cancel.clone();
+        let admission = check.admission.clone();
         match self.check.check_step_action(check).await? {
             ToolCallVerdict::Settled(CallbackToolApprovalOutcome::Allow { .. }) => {
                 Ok(StepActionVerdict::Allowed)
@@ -159,7 +146,40 @@ impl CallbackToolApprovals {
             ToolCallVerdict::Settled(CallbackToolApprovalOutcome::Deny { reason, .. }) => {
                 Ok(StepActionVerdict::Refused { reason })
             }
-            ToolCallVerdict::CardRaised(card) => Ok(answer_of(card).await?),
+            ToolCallVerdict::CardRaised(card) => {
+                let id = card.approval_request_id;
+                if let Some(ticket) = &admission
+                    && let Err(error) = ticket.park()
+                {
+                    self.check.approvals().withdraw(id).await?;
+                    return Err(error);
+                }
+                let answer = answer_of(card);
+                tokio::pin!(answer);
+                let verdict = tokio::select! {
+                    result = &mut answer => result?,
+                    () = cancel.cancelled() => {
+                        self.check.approvals().withdraw(id).await?;
+                        answer.await?
+                    }
+                };
+                if let Some(ticket) = admission
+                    && verdict == StepActionVerdict::Allowed
+                {
+                    ticket.resume()?;
+                    let mut admitted = ticket.admitted();
+                    let outcome = tokio::select! {
+                        () = cancel.cancelled() => AdmissionOutcome::Withdrawn,
+                        status = admitted.wait_for(Option::is_some) => status?.expect("the ticket answered"),
+                    };
+                    if outcome == AdmissionOutcome::Withdrawn {
+                        return Ok(StepActionVerdict::Refused {
+                            reason: CANCELED_STEP_REFUSAL.to_owned(),
+                        });
+                    }
+                }
+                Ok(verdict)
+            }
         }
     }
 }

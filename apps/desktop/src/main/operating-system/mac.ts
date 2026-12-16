@@ -1,5 +1,6 @@
 // What main takes from macOS.
 
+import { systemPreferences } from "electron";
 import { MacMachineClockReader } from "../bridge/machine-clock/mac.js";
 import { macClipboardHost } from "../bridge/native/clipboard/mac.js";
 import { MacInstalledEditors } from "../bridge/native/editors/mac.js";
@@ -12,6 +13,13 @@ import type { MainOperatingSystem } from "./contract.js";
  */
 export const MAC_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   platform: "darwin",
+  microphoneSettings: "x-apple.systempreferences:com.apple.preference.security?Privacy_Microphone",
+  requestMicrophone: async () => {
+    const status = systemPreferences.getMediaAccessStatus("microphone");
+    return status === "not-determined"
+      ? systemPreferences.askForMediaAccess("microphone")
+      : status === "granted";
+  },
   machineClock: new MacMachineClockReader(),
   installedEditors: (runProgram) => new MacInstalledEditors(runProgram),
   flushesFolderAfterRename: true,

@@ -63,8 +63,8 @@ pub(super) fn query_accounts(
     Ok(accounts)
 }
 
-/// The registered account `account_id`, `None` for one not registered or being removed.
-pub(crate) fn query_registered_account(
+/// Reads one account, returning `None` if absent or being removed. Fails on a database error.
+pub fn query_registered_account(
     connection: &Connection,
     account_id: &ProviderAccountId,
 ) -> rusqlite::Result<Option<RegisteredAccount>> {

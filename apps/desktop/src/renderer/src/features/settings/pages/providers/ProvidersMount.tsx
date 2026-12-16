@@ -1,3 +1,4 @@
+import { VoiceChoice } from "./components/VoiceChoice.js";
 // The Providers page over this window's bridge. The registry read, the sign-in, its
 // cancellation, the token registration, the account check and the default move go through
 // `callDaemon`, which takes each reply as the method's generated type. The service's
@@ -51,7 +52,8 @@ export function ProvidersMount(): ReactNode {
   const [, publishFoldChange] = useReducer((changeCount: number) => changeCount + 1, 0);
   // The sections the service's list holds now, read by the fold as each account arrives. A ref,
   // so a provider's changed section reaches the next account without reopening the registry.
-  const providerSections = useLatestRef(useProviderSections());
+  const sections = useProviderSections();
+  const providerSections = useLatestRef(sections);
   // The bridge is a dependency because the clock forwards to the current bridge, and the ordinal
   // because a person asking again after a refused read opens a fresh one.
   const { registryRead, fold, deliveries } = useMemo(
@@ -97,11 +99,23 @@ export function ProvidersMount(): ReactNode {
           secretsPlace,
         };
   return (
-    <ProvidersPage
-      registry={registry}
-      requestRegistryRead={requestRegistryRead}
-      operations={operations}
-    />
+    <>
+      <ProvidersPage
+        registry={registry}
+        requestRegistryRead={requestRegistryRead}
+        operations={operations}
+      />
+      {sections.map((section) =>
+        section.voiceKinds.length === 0 ? null : (
+          <section className="meridian-settings-page__block" key={section.provider}>
+            <h3 className="meridian-settings-page__section-head">{section.name}</h3>
+            {section.voiceKinds.map((kind) => (
+              <VoiceChoice key={kind} section={section} kind={kind} />
+            ))}
+          </section>
+        ),
+      )}
+    </>
   );
 }
 

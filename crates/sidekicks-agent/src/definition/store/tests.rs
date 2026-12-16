@@ -13,7 +13,7 @@ use tempfile::TempDir;
 
 use super::{
     AGENT_DEFINITION_STORE_STATEMENT_CAPACITY, AgentDefinitionStore, AgentDefinitionStoreError,
-    DefinitionFields, DefinitionOrigin, DefinitionPlace,
+    AgentFileRecord, DefinitionOrigin, DefinitionPlace,
 };
 use crate::errors::AgentDefinitionRefusal;
 
@@ -70,12 +70,12 @@ fn claude() -> DefinitionOrigin {
     DefinitionOrigin::Provider(ProviderId::new("claude".to_owned()).expect("a provider id"))
 }
 
-fn fields(name: &str) -> DefinitionFields {
+fn fields(name: &str) -> AgentFileRecord {
     fields_bound_to(name, None)
 }
 
-fn fields_bound_to(name: &str, account_id: Option<&str>) -> DefinitionFields {
-    DefinitionFields {
+fn fields_bound_to(name: &str, account_id: Option<&str>) -> AgentFileRecord {
+    AgentFileRecord {
         name: ToolName::new(name.to_owned()).expect("the test's name is a name"),
         description: String::new(),
         icon: None,
@@ -172,7 +172,9 @@ async fn two_concurrent_non_ascii_case_variants_commit_exactly_once() {
         "exactly one create commits"
     );
     assert!(is_name_conflict(&first) || is_name_conflict(&second));
-    let stored = harness.store.list().await.expect("the list reads");
+    let stored = AgentDefinitionStore::list(&harness.store.pool, None)
+        .await
+        .expect("the list reads");
     assert_eq!(stored.len(), 1);
 }
 
@@ -216,7 +218,7 @@ async fn a_null_and_an_empty_allowlist_round_trip_distinctly() {
         .create(
             global(DefinitionOrigin::Ours),
             &harness.files.path().join("empty.md"),
-            DefinitionFields {
+            AgentFileRecord {
                 tool_allowlist: Some(Vec::new()),
                 ..fields("No tools")
             },
@@ -224,7 +226,9 @@ async fn a_null_and_an_empty_allowlist_round_trip_distinctly() {
         .await
         .expect("the no-tools definition is stored");
 
-    let listed = harness.store.list().await.expect("the list reads");
+    let listed = AgentDefinitionStore::list(&harness.store.pool, None)
+        .await
+        .expect("the list reads");
     let allowlist_of = |definition_id| {
         listed
             .iter()
@@ -298,12 +302,14 @@ async fn a_definition_survives_the_removal_of_the_account_its_binding_names() {
         .expect("the account is removed");
 
     assert_eq!(removed, 1);
-    let listed = harness.store.list().await.expect("the list reads");
+    let listed = AgentDefinitionStore::list(&harness.store.pool, None)
+        .await
+        .expect("the list reads");
     assert_eq!(listed, vec![created]);
 }
 
 #[tokio::test]
-async fn deleting_a_provider_definition_deletes_its_one_file_and_its_record() {
+async fn a_moved_provider_file_reattaches_once_and_only_its_current_path_is_deleted() {
     let harness = StoreHarness::new().await;
     let agent_file = harness.files.path().join("reviewer.md");
     let neighbor = harness.files.path().join("planner.md");
@@ -315,16 +321,58 @@ async fn deleting_a_provider_definition_deletes_its_one_file_and_its_record() {
         .await
         .expect("the provider's definition is stored");
 
+    let moved = harness.files.path().join("other.md");
+    std::fs::rename(&agent_file, &moved).expect("the file moves outside the editor");
+    let store = &harness.store;
+    store
+        .writer
+        .write(vec![AgentDefinitionStore::orphan(
+            created.definition_id,
+            &agent_file,
+        )])
+        .await
+        .expect("the old record becomes an orphan");
+    let discovered = store
+        .create(global(claude()), &moved, fields("reviewer"))
+        .await
+        .expect("the watch can list the moved file with its unchanged name");
+    let adopted = store
+        .reattach(
+            created.definition_id,
+            &moved,
+            fields("reviewer"),
+            Some(&discovered),
+        )
+        .await
+        .expect("the picked file takes the old id");
+    assert_eq!(adopted.definition_id, created.definition_id);
+    assert!(!adopted.is_orphaned);
+    assert_eq!(
+        AgentDefinitionStore::list(&store.pool, None)
+            .await
+            .expect("the list reads"),
+        vec![adopted]
+    );
+    assert!(matches!(
+        store
+            .reattach(created.definition_id, &neighbor, fields("planner"), None)
+            .await,
+        Err(AgentDefinitionStoreError::Refused(
+            AgentDefinitionRefusal::UpdateRefused { .. }
+        ))
+    ));
     harness
         .store
         .delete(created.definition_id)
         .await
         .expect("the definition is deleted");
 
-    assert!(!agent_file.exists(), "the definition's own file is gone");
+    assert!(!moved.exists(), "the picked file is gone");
     assert!(neighbor.exists(), "no other file is touched");
     assert_eq!(
-        harness.store.list().await.expect("the list reads"),
+        AgentDefinitionStore::list(&harness.store.pool, None)
+            .await
+            .expect("the list reads"),
         Vec::new()
     );
 }

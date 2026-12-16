@@ -46,6 +46,9 @@ use tokio::time::{Instant, sleep_until};
 /// command's ending, every stopped process's end and every agent's terminal state.
 pub const UNDO_STOP_END_BOUND: Duration = Duration::from_secs(10);
 
+/// The position before any event, for the full set of work a provider restart would end.
+pub(crate) const SESSION_START: i64 = -1;
+
 // The payload member of `agent.command.ended` that names the command.
 const COMMAND_ID_PAYLOAD_KEY: &str = "commandId";
 
@@ -393,6 +396,17 @@ impl UndoStops {
             .read(
                 ReadLength::Long,
                 move |reader| -> Result<_, UndoStopError> {
+                    if after_sequence == SESSION_START {
+                        let agents = read_descendants(
+                            reader,
+                            &session_id,
+                            &SweepRoot::Session,
+                            None,
+                            read_bound,
+                        )?;
+                        let commands = starts.into_iter().map(|start| start.command_id).collect();
+                        return Ok((jiff::Timestamp::MIN, commands, agents));
+                    }
                     let point_at = SessionEventReads::new(reader, &*read_damaged_from_sequence)
                         .read_at_sequences(&session_id, &[after_sequence])?
                         .first()

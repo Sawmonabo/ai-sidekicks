@@ -155,6 +155,9 @@ function settleWait(
  * with the decision kept for the question's receipt.
  */
 function decideChain(run: WorkflowRunRecord, decision: ApprovalDecision): WorkflowRunRecord {
+  if (run.read.chainRoot === undefined) {
+    throw new Error("The chain question has no first run.");
+  }
   const decided: WorkflowRunRecord = {
     ...run,
     read: {
@@ -317,7 +320,7 @@ export function isDeleteRefused(
 ): boolean {
   const isHeldByLaterRun = runs.some(
     (later) =>
-      later.read.chainRoot.runId === run.read.workflowRunId &&
+      later.read.chainRoot?.runId === run.read.workflowRunId &&
       later.read.workflowRunId !== run.read.workflowRunId &&
       later.read.finishedAt === undefined,
   );

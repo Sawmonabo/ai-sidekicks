@@ -21,6 +21,7 @@ export function useMountedTranscript(
   acts: TranscriptActs,
   holdsRunGroup: boolean,
   transcript: MountedTranscript = mountedTranscript,
+  isActive = true,
 ): void {
   const ownerDocument = useOwnerWindow().document;
   const actsRef = useRef(acts);
@@ -36,13 +37,14 @@ export function useMountedTranscript(
   );
   const adoptionRef = useRef<TranscriptAdoption | undefined>(undefined);
   useEffect(() => {
+    if (!isActive) return undefined;
     const adoption = transcript.adopt(forwarding, ownerDocument, holdsRunGroupRef.current);
     adoptionRef.current = adoption;
     return () => {
       adoptionRef.current = undefined;
       adoption.release();
     };
-  }, [transcript, forwarding, ownerDocument]);
+  }, [transcript, forwarding, ownerDocument, isActive]);
   useEffect(() => {
     adoptionRef.current?.publishHoldsRunGroup(holdsRunGroup);
   }, [holdsRunGroup]);

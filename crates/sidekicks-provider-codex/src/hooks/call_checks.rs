@@ -1,5 +1,6 @@
 //! The daemon's own checks on a tool call at Codex's pre-tool hook, answered ahead of the pauses:
 //!
+//! - an agent whose list omits the patch tool cannot call it directly or through the shell;
 //! - a command that starts a provider's background work is refused at every level, the levels
 //!   where Codex never asks included, read through `sh -c` and `eval` as the asks are;
 //! - a call of a run at its token limit or its helper turn cap is denied, so the run stops there
@@ -25,7 +26,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::resolve_path_against;
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_policy::shell_commands::unwrap_shell_command_line;
-use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_background_work};
+use sidekicks_provider::background_work::{BackgroundWorkForms, refuse_shell_command};
 use sidekicks_provider::mcp::tool_name::TOOL_SERVER_TOOL_PREFIX;
 use sidekicks_provider::port::permission_ask::{
     DECLINED_REFUSAL, PermissionAskPort, ProviderAskAction, ProviderPermissionAnswer,
@@ -40,6 +41,7 @@ use tokio_util::task::TaskTracker;
 
 use crate::hooks::server::{CodexHookAnswer, CodexHookAnswerer, CodexHookEvent, CodexHookInput};
 use crate::session::errors::CodexError;
+use crate::tools::{CODEX_COMMAND_TOOL, CODEX_PATCH_TOOL, CodexBuiltInAccess};
 use crate::transport::connection::read_codex_object;
 
 pub(crate) mod runs;
@@ -47,8 +49,11 @@ pub(crate) mod runs;
 /// The tool Codex names a shell command by at its hooks.
 const CODEX_HOOK_SHELL_TOOL: &str = "Bash";
 
-/// The tool Codex names a file change by at its hooks.
-const CODEX_HOOK_PATCH_TOOL: &str = "apply_patch";
+const PATCH_REFUSAL: &str = "apply_patch is not in this agent's tool list; do not call it again.";
+const PATCH_COMMANDS: &[(&str, &str)] = &[
+    (CODEX_PATCH_TOOL, PATCH_REFUSAL),
+    ("applypatch", PATCH_REFUSAL),
+];
 
 /// The headers of a patch's lines that name a file it adds, changes, deletes or moves to.
 const PATCH_FILE_HEADERS: [&str; 4] = [
@@ -67,6 +72,8 @@ const SESSION_CLOSED_REASON: &str = "The session closed before anyone answered."
 /// The run a conversation's tool call belongs to.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct CodexHookCallRun {
+    /// The agent's grant of built-in tools for this run.
+    pub(crate) tools: Option<CodexBuiltInAccess>,
     /// The session.
     pub(crate) session_id: SessionId,
     /// The run.
@@ -79,6 +86,9 @@ pub(crate) trait CodexCallRuns: Send + Sync {
     /// `None` when no session does.
     fn find_call_session(&self, thread_id: &str) -> Option<SessionId>;
 
+    /// Whether the calling conversation is a read-only copy answering a side question.
+    fn is_side_question(&self, thread_id: &str) -> bool;
+
     /// The run a call in `thread_id`'s turn `turn_id` belongs to, or `None` when none is known.
     fn find_call_run(&self, thread_id: &str, turn_id: Option<&str>) -> Option<CodexHookCallRun>;
 
@@ -89,6 +99,9 @@ pub(crate) trait CodexCallRuns: Send + Sync {
 
 /// What the checks read the rules from, raise a held call's card through and read lines with.
 pub(crate) struct CodexCallChecksDependencies {
+    /// The fixed configuration of an agent working apart from the session's lead.
+    pub(crate) agent:
+        Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentRunSettings>>,
     /// The approval pipeline's intake, where a held call's card is raised.
     pub(crate) permission_asks: Arc<PortRegistration<Arc<dyn PermissionAskPort>>>,
     /// The rules in force on a session, and those revoked.
@@ -195,6 +208,31 @@ impl CodexCallChecks {
         if let Some(reason) = run.as_ref().and_then(|run| runs.read_limit_refusal(run)) {
             return Ok(Some(CodexHookAnswer::Deny { reason }));
         }
+        let tools = run.as_ref().and_then(|run| run.tools).or_else(|| {
+            self.dependencies
+                .agent
+                .as_deref()
+                .and_then(|agent| agent.agent_settings.as_ref())
+                .map(|settings| CodexBuiltInAccess::from_list(|name| settings.allows_tool(name)))
+        });
+        if let Some(tools) = tools
+            && let Some(tool) = input.tool_name.as_deref()
+        {
+            let name = if tool == CODEX_HOOK_SHELL_TOOL {
+                CODEX_COMMAND_TOOL
+            } else {
+                tool
+            };
+            if tools.denies(name) {
+                return Ok(Some(CodexHookAnswer::Deny {
+                    reason: if name == CODEX_PATCH_TOOL {
+                        PATCH_REFUSAL.to_owned()
+                    } else {
+                        format!("{name} is not in this agent's tool list.")
+                    },
+                }));
+            }
+        }
         let tool_input = input
             .tool_input
             .as_deref()
@@ -215,7 +253,7 @@ impl CodexCallChecks {
             return Ok(None);
         };
         if let (ProviderAskAction::Command { .. }, Some(line)) = (&action, command)
-            && let Some(reason) = self.refuse_background_work(line).await
+            && let Some(reason) = self.refuse_shell_command(line, tools).await
         {
             return Ok(Some(CodexHookAnswer::Deny { reason }));
         }
@@ -238,13 +276,22 @@ impl CodexCallChecks {
     }
 
     // The line is read once, on the bound's blocking thread, its `-c` and `eval` strings with it.
-    async fn refuse_background_work(&self, line: String) -> Option<String> {
+    async fn refuse_shell_command(
+        &self,
+        line: String,
+        tools: Option<CodexBuiltInAccess>,
+    ) -> Option<String> {
         let background_work = Arc::clone(&self.dependencies.background_work);
+        let denied = if tools.is_some_and(|tools| tools.denies(CODEX_PATCH_TOOL)) {
+            PATCH_COMMANDS
+        } else {
+            &[]
+        };
         self.dependencies
             .shell_lines
             .read(line.len(), move |reader| {
                 let reading = reader.read(&line);
-                refuse_background_work(&background_work, reader, &reading)
+                refuse_shell_command(&background_work, denied, reader, &reading)
             })
             .await
             .expect("a shell-line read never panics, and a panic ends the daemon")
@@ -412,7 +459,7 @@ fn read_hook_action(
             command: unwrap_shell_command_line(command, line_shells).into_owned(),
         });
     }
-    if tool_name == CODEX_HOOK_PATCH_TOOL {
+    if tool_name == CODEX_PATCH_TOOL {
         let base = input.cwd.as_deref().unwrap_or("/");
         let paths: Vec<String> = command
             .unwrap_or_default()
@@ -479,6 +526,10 @@ mod tests {
     }
 
     impl CodexCallRuns for OneRun {
+        fn is_side_question(&self, _thread_id: &str) -> bool {
+            false
+        }
+
         fn find_call_session(&self, _thread_id: &str) -> Option<SessionId> {
             Some(self.run.session_id)
         }
@@ -500,6 +551,7 @@ mod tests {
     fn one_run(is_at_limit: bool) -> OneRun {
         OneRun {
             run: CodexHookCallRun {
+                tools: None,
                 session_id: SessionId::try_from(mint_uuid_v7())
                     .expect("a minted UUID is a session id"),
                 run_id: RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
@@ -525,6 +577,7 @@ mod tests {
         let rule_port: Arc<dyn SessionRulePort> = Arc::new(RevokedPush);
         assert!(session_rules.register(rule_port).is_ok());
         let checks = Arc::new(CodexCallChecks::new(CodexCallChecksDependencies {
+            agent: None,
             permission_asks,
             session_rules,
             shell_lines: Arc::new(ShellLineReadingBound::new(4096)),
@@ -534,8 +587,12 @@ mod tests {
             tasks: TaskTracker::new(),
         }));
         let stopped_helpers = Arc::new(CodexStoppedHelpers::new(TaskTracker::new()));
+        let (pauses, _) = crate::hooks::pause::tests::pauses_over(Arc::new(PortRegistration::new(
+            "agent tree lookup",
+        )));
         let dispatch = Arc::new(CodexHookDispatch::new(compose_hook_answerers(
             &stopped_helpers,
+            &pauses,
             &checks,
         )));
         (checks, asks, dispatch)
@@ -657,7 +714,9 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn a_call_on_a_revoked_subject_is_held_until_its_card_is_answered() {
         let runs = one_run(false);
-        let CodexHookCallRun { session_id, run_id } = runs.run;
+        let CodexHookCallRun {
+            session_id, run_id, ..
+        } = runs.run;
         let (checks, asks, dispatch) = composed_checks(runs);
         let answer = |call_id: &'static str, token: CancellationToken| {
             let dispatch = Arc::clone(&dispatch);

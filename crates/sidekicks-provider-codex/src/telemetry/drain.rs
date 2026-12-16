@@ -160,7 +160,7 @@ impl CodexExportDrain {
     }
 
     // Routes one export's `responses`: those on threads a session of their service holds go onto
-    // that session's queue together, one hand-over per session; one on a thread another live
+    // their conversation's queue together, one hand-over per root; one on a thread another live
     // launch streams goes to the session its own service released the thread from; one on a
     // copy's thread, and any other, is answered as work for its launch, which this returns. A
     // response whose service or launch is gone, that no session takes, or on a thread another
@@ -178,11 +178,12 @@ impl CodexExportDrain {
             charge.charge(responses);
             return Vec::new();
         };
-        let mut held: Vec<(SessionId, Vec<CodexExportedResponse>)> = Vec::new();
+        let mut held: Vec<(SessionId, Option<String>, Vec<CodexExportedResponse>)> = Vec::new();
         let mut others: Option<Vec<Arc<CodexService>>> = None;
         let mut works = Vec::new();
         for response in responses {
             if let Some(session_id) = live_service.session_of_thread(&response.conversation_id) {
+                let root = live_service.agent_root(&response.conversation_id);
                 let exported = CodexExportedResponse {
                     response,
                     placed: None,
@@ -190,10 +191,10 @@ impl CodexExportDrain {
                 };
                 match held
                     .iter_mut()
-                    .find(|(held_id, _group)| *held_id == session_id)
+                    .find(|(held_id, owner, _)| *held_id == session_id && *owner == root)
                 {
-                    Some((_held_id, group)) => group.push(exported),
-                    None => held.push((session_id, vec![exported])),
+                    Some((_, _, group)) => group.push(exported),
+                    None => held.push((session_id, root, vec![exported])),
                 }
                 continue;
             }
@@ -226,8 +227,17 @@ impl CodexExportDrain {
                 },
             });
         }
-        for (session_id, group) in held {
-            push_exported_responses(&live_service, session_id, group, charge);
+        for (session_id, root, group) in held {
+            if let Some(root) = root {
+                let item = CodexSessionInbound::ExportedResponses(group);
+                if let Err(untaken) = live_service.push_thread_item(&session_id, &root, item)
+                    && let CodexSessionInbound::ExportedResponses(rows) = *untaken
+                {
+                    charge.charge_exported(rows);
+                }
+            } else {
+                push_exported_responses(&live_service, session_id, group, charge);
+            }
         }
         works
     }

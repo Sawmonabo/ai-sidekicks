@@ -125,6 +125,7 @@ impl Fixture {
             floor_reports,
         ));
         let windows = Arc::new(CommandWindows::new(CommandWindowsDeps {
+            file_writes: sidekicks_workflow::engine::files::WorkflowFileWrites::default(),
             pool: Arc::new(DatabaseReadPool::new(
                 database.path(),
                 COMMAND_WINDOWS_STATEMENT_CAPACITY,
@@ -158,6 +159,7 @@ impl Fixture {
     /// The session's checkpoint, under `run_id`, written.
     pub(crate) async fn insert_checkpoint(&self, run_id: RunId) {
         let checkpoint = Checkpoint {
+            boundary: crate::checkpoints::store::CheckpointBoundary::BeforeMessage,
             checkpoint_id: self.checkpoint_id.clone(),
             session_id: self.session_id,
             message_sequence: SafeInt::ZERO,
@@ -170,7 +172,7 @@ impl Fixture {
         };
         self.log
             .writer
-            .write(vec![insert_checkpoint_statement(&checkpoint)])
+            .write(vec![insert_checkpoint_statement(&checkpoint, None)])
             .await
             .expect("the checkpoint is written");
     }
@@ -215,6 +217,7 @@ impl Fixture {
             &self.checkpoint_id,
         )
         .expect("the checkpoint reads")
+        .map(|stored| stored.checkpoint)
     }
 
     /// Every path's earliest version in the session.

@@ -119,9 +119,7 @@ describe("DraftLine — the unsent body lives in the supplied draft store", () =
 });
 
 describe("DraftLine — a failed message comes back", () => {
-  it("takes its row out, puts the words back and leaves `Send failed` with the code's words", async () => {
-    // Nothing reached the queue, so the words go back to the line and one line in the flow says
-    // why, in the code's words and never the service's sentence.
+  it("takes its row out, puts the words back and leaves `Send failed` without an unknown cause", async () => {
     let rejectSend: (rejection: unknown) => void = () => undefined;
     const sessionStore = openSessionStore();
     const { line, result } = mountDraftLine({
@@ -161,7 +159,7 @@ describe("DraftLine — a failed message comes back", () => {
       {
         kind: "failed",
         key: pressed?.key,
-        label: "Send failed · Sidekick queue item persistence unavailable",
+        label: "Send failed",
         failedAt: expect.any(String),
         afterEventId: undefined,
       },
@@ -385,6 +383,7 @@ const IDLE_READING: SessionContextReading = {
   sessionId: SESSION_ID as SessionId,
   windowTokens: 200_000,
   compaction: {
+    modelWindowTokens: 200_000,
     boundPercent: 80,
     topStopPercent: 95,
     bottomStopPercent: null,

@@ -187,27 +187,8 @@ pub(crate) struct ClaudeAiSignIn {
     pub(crate) access_token: Zeroizing<String>,
     /// The scopes the token was granted.
     pub(crate) scopes: Vec<String>,
-    /// The token that renews the access token.
-    #[expect(
-        dead_code,
-        reason = "dictation renews the access token through this reader under Claude Code's own \
-                  refresh lock"
-    )]
-    pub(crate) refresh_token: Option<Zeroizing<String>>,
-    /// When the access token expires, in milliseconds since the epoch; `None` where it never does.
-    #[expect(
-        dead_code,
-        reason = "dictation renews the access token through this reader under Claude Code's own \
-                  refresh lock"
-    )]
+    /// The access token's expiry, in milliseconds since the epoch.
     pub(crate) expires_at: Option<i64>,
-    /// The sign-in client the token was issued to, where the record names one.
-    #[expect(
-        dead_code,
-        reason = "dictation renews the access token through this reader under Claude Code's own \
-                  refresh lock"
-    )]
-    pub(crate) client_id: Option<String>,
 }
 
 // The claude.ai record as stored; every member the read leaves out is skipped.
@@ -217,13 +198,9 @@ struct StoredSignIn {
     #[serde(default)]
     access_token: Option<String>,
     #[serde(default)]
-    refresh_token: Option<String>,
-    #[serde(default)]
     expires_at: Option<i64>,
     #[serde(default)]
     scopes: Option<Vec<String>>,
-    #[serde(default)]
-    client_id: Option<String>,
 }
 
 /// Reads an account's claude.ai sign-in from its file, else from its keychain item, which this
@@ -280,9 +257,7 @@ impl ClaudeSignInReader {
             return ClaudeSignInReading::Read(ClaudeAiSignIn {
                 access_token: Zeroizing::new(token.to_owned()),
                 scopes: read_handed_token_scopes(environment),
-                refresh_token: None,
                 expires_at: None,
-                client_id: None,
             });
         }
         if claude_credential_folder(environment).is_none() {
@@ -570,7 +545,6 @@ fn read_sign_in_record(
         tracing::debug!("{source} holds no claude.ai sign-in");
         return None;
     };
-    let refresh_token = record.refresh_token.map(Zeroizing::new);
     let Some(access_token) = record.access_token.map(Zeroizing::new) else {
         tracing::debug!("the claude.ai sign-in in {source} holds no access token");
         return None;
@@ -578,9 +552,7 @@ fn read_sign_in_record(
     Some(ClaudeAiSignIn {
         access_token,
         scopes: record.scopes.unwrap_or_default(),
-        refresh_token,
         expires_at: record.expires_at,
-        client_id: record.client_id,
     })
 }
 

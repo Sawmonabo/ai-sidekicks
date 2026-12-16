@@ -1,14 +1,14 @@
-/* The system message (`SystemMessage`): one line marking a provider switch, compaction, rollback
- * or a turn a provider process's end cut, with the last lines that process printed under it, or
- * the summary a compaction kept once the line is pressed open.
- */
-
 .meridian-system-message {
   margin: 0;
+  overflow-wrap: anywhere;
+}
+
+.meridian-system-message[data-has-detail] {
+  text-align: center;
 }
 
 .meridian-system-message > .meridian-clickable-word,
-.meridian-system-message > [role="alert"] {
+.meridian-system-message > span:not(.meridian-system-message__label) {
   margin-inline-start: var(--meridian-space-2);
 }
 
@@ -16,8 +16,11 @@
   color: var(--meridian-text);
 }
 
-/* A failed provider switch and a turn a crash ended are the caution bindings. */
-.meridian-system-message--caution .meridian-system-message__label {
+.meridian-system-message[data-tone="quiet"] .meridian-system-message__label {
+  color: var(--meridian-text-faint);
+}
+
+.meridian-system-message[data-tone="caution"] .meridian-system-message__label {
   color: var(--meridian-red-text);
 }
 

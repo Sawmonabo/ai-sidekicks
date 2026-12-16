@@ -33,6 +33,7 @@
 import { webAddressFault } from "@ai-sidekicks/contracts/web-address/rule";
 import { app, shell, type WebContents } from "electron";
 
+import type { MainOperatingSystem } from "../operating-system/contract.js";
 import type { MainDiagnosticLog } from "../services/diagnostic-log.js";
 import { describeFailure } from "#shared/failure-message.js";
 import { RENDERER_HOST, RENDERER_SCHEME } from "../services/renderer/scheme.js";
@@ -96,17 +97,20 @@ export function classifyNavigation(
 }
 
 /**
- * Hands a web address to the OS browser, and rejects when it may not be handed. Deferred by one
+ * Opens a web address, or the exact privacy pane main offers a bridge caller. Deferred by one
  * turn because `setWindowOpenHandler` runs inside Chromium's window-open path, and Electron's
  * security guidance opens externally from a deferred callback. The target is re-classified
  * here because this is the single place a URL reaches `shell.openExternal`; a guard that
  * depends on the caller classifying first is not a guard. The rejection names the class, not
  * the target.
  */
-export async function openExternalUrl(targetUrl: string): Promise<void> {
+export async function openExternalUrl(
+  targetUrl: string,
+  operatingSystem?: Pick<MainOperatingSystem, "microphoneSettings">,
+): Promise<void> {
   // With no in-window origins the verdict is `external` or `refused`.
   const verdict = classifyNavigation(targetUrl, []);
-  if (verdict.kind === "refused") {
+  if (verdict.kind === "refused" && targetUrl !== operatingSystem?.microphoneSettings) {
     throw new Error(`Refused to open an outside address: ${verdict.reason}.`);
   }
   await new Promise<void>((resolve) => {

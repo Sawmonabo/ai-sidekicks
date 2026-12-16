@@ -1,39 +1,50 @@
 // The Sidekicks pane's list view: a bar with `Stop all running` while anything is live and the
-// `hide finished` toggle, then one tree of every child run and provider helper in the order the
+// `Hide finished` toggle, then one tree of every child run and provider helper in the order the
 // work happened. Each row starts with the agent's mark, its name and its task, keeps its model and
 // effort beside them, says under that what it is doing or what it came back with, and ends with
 // its figures. The tree is one read of the daemon's child-run links, held by the session's models
 // for as long as this list is mounted and asked again on every run, helper or refused-create event.
 
-import { useCallback, useEffect, useMemo, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
-import type { AgentTreeMember } from "@ai-sidekicks/contracts/agent/tree";
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import type { AgentChildRunStopAllResponse } from "@ai-sidekicks/contracts/run/children";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
-import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { ChildRunView } from "./ChildRunView.js";
+import { AgentMark } from "#renderer/components/AgentIdentity/AgentIdentity.js";
+import { useChildMarks } from "../hooks/useChildMarks.js";
+import { useChildRunDisclosure } from "../hooks/useChildRunDisclosure.js";
+import { BackgroundMark } from "#renderer/components/BackgroundMark/BackgroundMark.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
+import { childActivityWords, runFailureWords } from "#renderer/lib/child-run-words.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
-import { parseInstant } from "#renderer/lib/instant.js";
+import { nextSecondMark, parseInstant } from "#renderer/lib/instant.js";
 import { RefusalError } from "#renderer/lib/refusal/contract.js";
 import { isRunSettled } from "#renderer/lib/run-state.js";
 import { formatCompactCount, formatDuration, formatUsdMicros } from "#renderer/lib/wire/figures.js";
 import type { ChildRunLinksRead } from "#renderer/services/daemon/child-run-links.js";
 import type { StopAllChildRuns } from "#renderer/services/daemon/child-run-stop.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
+import type { PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
-import { tokenReference } from "#renderer/styles/tokens.js";
-import { childRunTreeRows, type ChildRunTreeRow } from "../child-run-tree.js";
+import {
+  childRunTreeRows,
+  memberKeyOf,
+  linkMemberKeyOf,
+  parentKeyOf,
+  type ChildRunTreeRow,
+} from "../child-run-tree.js";
 import { type AgentsPaneModels } from "../models.js";
 
 /** What the list reads from and acts through: the session's models, its bridge and the stop. */
 export interface ChildRunTreeProps {
+  readonly context?: PaneContextOf<"agents"> | undefined;
   readonly models: AgentsPaneModels;
   readonly bridge: PlatformBridge;
   readonly stopAllChildRuns: StopAllChildRuns;
@@ -42,6 +53,28 @@ export interface ChildRunTreeProps {
 /** The session's dispatched children as the bar and one tree, or the line saying why there is none. */
 export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
   const read = useChildRunLinksLease(props.models);
+  const disclosure = useChildRunDisclosure(props.models.sessionId);
+  const requests = props.context?.frameStore.paneOpenRequests;
+  const sessionId = props.models.sessionId;
+  const [selectedId, setSelectedId] = useState<string>();
+  const previouslyShown = useRef<ChildRunLink | undefined>(undefined);
+  const selected = props.context?.entity;
+  const open = useCallback(
+    (link?: ChildRunLink) => {
+      if (requests !== undefined) {
+        requests.request({
+          sessionId,
+          address: {
+            kind: "agents",
+            entity: link === undefined ? undefined : { kind: "run", id: link.childRunId },
+          },
+        });
+      } else {
+        setSelectedId(link?.childRunId);
+      }
+    },
+    [requests, sessionId],
+  );
   const state = usePushDrivenRead(read);
   const readAgain = useCallback(() => {
     read?.refresh("user-request");
@@ -54,18 +87,45 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
     [state],
   );
   const links = useMemo(() => rows.map((row) => row.link), [rows]);
+  const markOf = useChildMarks(props.bridge, sessionId, links);
   // Every child the tree holds, so a root whose parent is one of them is not called orphaned.
   const memberKeys = useMemo(() => new Set(links.map(linkMemberKeyOf)), [links]);
-  // Finished rows hidden, the live ones are laid out again, so a live child under a hidden parent
-  // stands where its parent stood rather than indented under nothing.
-  const shownRows = useMemo(
-    () =>
-      isFinishedHidden ? childRunTreeRows(links.filter((link) => !isRunSettled(link.state))) : rows,
-    [isFinishedHidden, links, rows],
-  );
+  // A finished dispatcher stays on the path to any live descendant, at its original depth.
+  const shownRows = useMemo(() => {
+    if (!isFinishedHidden) return rows;
+    const shown = new Set<string>();
+    for (let i = rows.length - 1; i >= 0; i -= 1) {
+      const row = rows[i]!;
+      if (shown.has(row.key) || !isRunSettled(row.link.state)) {
+        shown.add(row.key);
+        shown.add(parentKeyOf(row.link));
+      }
+    }
+    return rows.filter((row) => shown.has(row.key));
+  }, [isFinishedHidden, rows]);
+  const selectedRun = selected?.id ?? selectedId;
+  const previous = previouslyShown.current;
+  const shown =
+    selected?.kind === "agent"
+      ? rows.findLast(({ link }) => link.kind === "run" && link.agentId === selected.id)
+      : (rows.find(({ link }) => link.childRunId === selectedRun) ??
+        (previous !== undefined && previous.childRunId === selectedRun
+          ? rows.find(({ link }) => link.childHandle === previous.childHandle)
+          : undefined));
+  useEffect(() => {
+    if (state.kind !== "loaded") return;
+    previouslyShown.current = shown?.link;
+    if (
+      shown !== undefined &&
+      selected?.kind !== "agent" &&
+      shown.link.childRunId !== selectedRun
+    ) {
+      open(shown.link);
+    }
+  }, [shown, state.kind, selected?.kind, selectedRun, open]);
   const isAnyLive = links.some((link) => !isRunSettled(link.state));
   const nowEpochMilliseconds = useDrawnInstant(useClock(), links, (instant) =>
-    isAnyLive ? nextWholeSecond(instant) : Number.POSITIVE_INFINITY,
+    shown === undefined && isAnyLive ? nextSecondMark(instant) : Number.POSITIVE_INFINITY,
   );
 
   if (state.kind === "not-loaded") {
@@ -87,6 +147,21 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
       <Nothing kind="empty" placement="block" title="No sidekicks dispatched from this session" />
     );
   }
+  if (shown !== undefined) {
+    return (
+      <ChildRunView
+        key={shown.link.childHandle}
+        context={props.context}
+        parentStore={props.models.subject.sessionStore}
+        disclosure={disclosure}
+        row={shown}
+        rows={rows}
+        definition={markOf(shown.link)}
+        hueTokenName={hueTokenNameOf(props.models, shown.link)}
+        onOpen={open}
+      />
+    );
+  }
   return (
     <>
       <ChildRunBar
@@ -106,6 +181,8 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
           <ChildRunRow
             key={row.key}
             row={row}
+            onOpen={open}
+            definition={markOf(row.link)}
             hueTokenName={hueTokenNameOf(props.models, row.link)}
             stopFailure={
               // The stop names an agent, not its run, and only a live run can fail to stop.
@@ -146,7 +223,7 @@ function useChildRunLinksLease(models: AgentsPaneModels): ChildRunLinksRead | un
 
 /**
  * The list's bar: `Stop all running` while any child is live, which the daemon carries out one
- * stop per child at every depth, and the `hide finished` toggle. A refused stop is said here.
+ * stop per child at every depth, and the `Hide finished` toggle. A refused stop is said here.
  */
 function ChildRunBar(props: {
   readonly isAnyLive: boolean;
@@ -184,8 +261,11 @@ function ChildRunBar(props: {
           props.onFinishedHiddenChange(!props.isFinishedHidden);
         }}
       >
-        hide finished
+        {props.isFinishedHidden ? "Show finished" : "Hide finished"}
       </button>
+      {props.isFinishedHidden && !props.isAnyLive ? (
+        <span className="meridian-child-runs__foot">All finished</span>
+      ) : null}
       {stopRefusalLine === undefined || !props.isAnyLive ? null : (
         <p className="meridian-child-runs__failed">{stopRefusalLine}</p>
       )}
@@ -195,12 +275,14 @@ function ChildRunBar(props: {
 
 /**
  * One child: its mark, name and task with its model and effort; what it is doing and its result
- * under them; a failed child's reason; and its figures. A press will open the child's view.
+ * under them; a failed child's reason; and its figures. A press opens the child's view.
  */
 function ChildRunRow(props: {
   readonly row: ChildRunTreeRow;
+  readonly onOpen: (link: ChildRunLink) => void;
   /** The agent's step on the hue wheel as a token; absent where the window gives it none. */
   readonly hueTokenName: string | undefined;
+  readonly definition: React.ComponentProps<typeof AgentMark>["definition"];
   readonly nowEpochMilliseconds: number;
   /** The daemon's reason the last stop could not stop this child; absent where it could. */
   readonly stopFailure: string | undefined;
@@ -218,12 +300,10 @@ function ChildRunRow(props: {
   ]
     .filter((name) => name !== undefined)
     .join(" ");
-  const activityLine = activityLineOf(link);
+  const activityLine = childActivityWords(head.activity);
+  const inBackground = link.kind === "providerChild" && link.isInBackground && !isSettled;
+  const failure = runFailureWords(head.failureReason?.failureCause, clockLocale);
   const tuning = [head.modelId, head.effort].filter((part) => part !== undefined).join(" · ");
-  const markStyle =
-    props.hueTokenName === undefined
-      ? undefined
-      : ({ "--meridian-glyph-color": tokenReference(props.hueTokenName) } as React.CSSProperties);
   return (
     <li
       className="meridian-child-runs__item"
@@ -234,24 +314,39 @@ function ChildRunRow(props: {
           This sidekick&apos;s dispatcher is missing from the record
         </p>
       ) : null}
-      <button type="button" className={className} data-state={state} data-depth={depth}>
+      <button
+        type="button"
+        className={className}
+        data-state={state}
+        data-depth={depth}
+        onClick={() => props.onOpen(link)}
+      >
         <span className="meridian-child-runs__line">
-          <span className="meridian-child-runs__mark" style={markStyle}>
-            <Glyph name="agent" />
-          </span>
+          <AgentMark definition={props.definition} fallbackHue={props.hueTokenName} />
           {head.agentName === null ? null : (
             <span className="meridian-child-runs__name" title={head.nickname}>
               {head.agentName}
             </span>
           )}
-          {head.ask === null ? null : <span className="meridian-child-runs__task">{head.ask}</span>}
+          {head.ask === null ? null : (
+            <span className="meridian-child-runs__task" title={head.ask}>
+              {head.ask}
+            </span>
+          )}
           <span className="meridian-child-runs__tuning">{tuning}</span>
         </span>
-        {activityLine === undefined ? null : (
-          <span className="meridian-child-runs__activity">{activityLine}</span>
+        {state === "waitingForApproval" || state === "waitingForInput" ? (
+          <span className="meridian-child-runs__waiting">Waiting on you</span>
+        ) : null}
+        {activityLine === undefined && !inBackground ? null : (
+          <span className="meridian-child-runs__activity">
+            {inBackground ? <BackgroundMark>{activityLine}</BackgroundMark> : activityLine}
+          </span>
         )}
         {state === "failed" ? (
-          <span className="meridian-child-runs__failed">{failedLineOf(link)}</span>
+          <span className="meridian-child-runs__failed">
+            {"✗ failed" + (failure === undefined ? "" : " · " + failure)}
+          </span>
         ) : head.result === null ? null : (
           <span className="meridian-child-runs__result">{head.result}</span>
         )}
@@ -269,15 +364,6 @@ function ChildRunRow(props: {
       </button>
     </li>
   );
-}
-
-/** What the child is doing: its newest call's subject, or `browsing…` for a search not yet named. */
-function activityLineOf(link: ChildRunLink): string | undefined {
-  const { activity } = link.head;
-  if (activity === null) {
-    return undefined;
-  }
-  return activity.subject ?? (activity.kind === "search" ? "browsing…" : undefined);
 }
 
 /** Each child the stop could not stop, by its member key. */
@@ -306,24 +392,6 @@ function isDispatcherMissing(row: ChildRunTreeRow, memberKeys: ReadonlySet<strin
   );
 }
 
-/** A tree member's key: an agent by its id, a provider's helper by its run and handle. */
-function memberKeyOf(member: AgentTreeMember): string {
-  return member.kind === "providerChild"
-    ? `helper:${member.runId}:${member.childHandle}`
-    : `agent:${member.agentId}`;
-}
-
-/** The member key of the child a link draws, matching `memberKeyOf`. */
-function linkMemberKeyOf(link: ChildRunLink): string {
-  return link.kind === "run" ? `agent:${link.agentId}` : `helper:${link.runId}:${link.childHandle}`;
-}
-
-/** `✗ failed`, then the provider's own words for why where its failure carried them. */
-function failedLineOf(link: ChildRunLink): string {
-  const detail = link.head.failureReason?.providerFailureDetail;
-  return detail === undefined ? "✗ failed" : `✗ failed · ${detail}`;
-}
-
 /** The time from its start to its end, or to now while it runs. */
 function durationOf(link: ChildRunLink, nowEpochMilliseconds: number): number {
   const startedAt = parseInstant(link.head.startedAt).epochMilliseconds;
@@ -334,14 +402,8 @@ function durationOf(link: ChildRunLink, nowEpochMilliseconds: number): number {
   return startedAt === undefined || endedAt === undefined ? Number.NaN : endedAt - startedAt;
 }
 
-/** The hue token of a run's agent; a provider's helper has no agent of its own on the wheel. */
+/** The step assigned on admission to the session's wheel, including provider helpers. */
 function hueTokenNameOf(models: AgentsPaneModels, link: ChildRunLink): string | undefined {
-  if (link.kind !== "run") {
-    return undefined;
-  }
-  return models.subject.sessionStore.hueAllocator.assignmentFor(link.agentId)?.tokenName;
-}
-
-function nextWholeSecond(instant: number): number {
-  return (Math.floor(instant / 1000) + 1) * 1000;
+  const identity = link.kind === "run" ? link.agentId : link.childHandle;
+  return models.subject.sessionStore.hueAllocator.assignmentFor(identity)?.tokenName;
 }

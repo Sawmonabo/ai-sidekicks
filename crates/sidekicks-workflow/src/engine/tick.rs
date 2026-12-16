@@ -30,22 +30,23 @@ use sidekicks_contracts::workflow::run::step::record::{
 use sidekicks_contracts::workflow::run::trigger::{WorkflowRunMode, WorkflowRunTrigger};
 use tokio_util::sync::CancellationToken;
 
-use crate::definitions::kept_values::WorkflowKeptValue;
 use crate::engine::ports::{AgentStepRun, StepAdmissionTicket};
 use crate::expressions::lineage::StepOutputs;
 use crate::kinds::step_context::{StepRecords, StepRunVariable};
 use crate::kinds::{PersonWait, StepFailure};
 use crate::secrets::redaction::RunRedaction;
+use sidekicks_contracts::workflow::kept_values::WorkflowKeptValue;
+use sidekicks_contracts::workflow::run::step::events::WorkflowStepPublication;
 
 mod admission;
 mod branch_cancellation;
 pub(crate) mod commit;
-mod dispatch;
+pub(super) mod dispatch;
 mod live_runs;
 pub(crate) mod node_settings;
 pub(crate) mod run_status;
 pub(crate) mod step_failure;
-mod turns;
+pub(super) mod turns;
 mod walk;
 
 pub(crate) use self::turns::{
@@ -56,7 +57,6 @@ pub(crate) use self::walk::{ReusedSeedStep, ReusedStepRecord, RunGraph, RunGraph
 
 /// What one run's steps share, built once by the run's start or its restart and held as an `Arc`
 /// by every step the run dispatches.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct RunScope {
     /// The session the run works in.
     pub(crate) session_id: SessionId,
@@ -109,7 +109,6 @@ pub(crate) struct RunScope {
 
 /// The test items pinned onto one node for a manual run, hashed once at the run's start.
 #[derive(Clone)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct RunPin {
     /// The pinned items, which the node gives in place of running.
     pub(crate) items: Vec<WorkflowPinnedItem>,
@@ -164,8 +163,10 @@ pub(crate) fn test_run_scope(mode: WorkflowRunMode, nodes: Vec<WorkflowNode>) ->
 /// What a run's steps had recorded when the turn began, handed to each step that turn dispatches
 /// so every one reads the same fixed copy.
 #[derive(Clone)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct RunSnapshot {
+    /// Active loop cursors, shared by the turn's steps.
+    pub(crate) loop_passes:
+        Arc<HashMap<WorkflowNodeId, Arc<crate::kinds::flow::loop_items::LoopPass>>>,
     /// Each node's executions so far.
     pub(crate) outputs: Arc<StepOutputs>,
     /// The values the run set with `Set variables`.
@@ -176,7 +177,6 @@ pub(crate) struct RunSnapshot {
 }
 
 /// A step the walk readied: its key, its loop's run index and its input.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct ReadyStep {
     /// The step.
     pub(crate) step: WorkflowStepKey,
@@ -192,11 +192,12 @@ pub(crate) struct ReadyStep {
     /// Whether the restart took the step back undispatched, so an agent step takes again the run
     /// it made before the stop, where it made one, rather than making a second.
     pub(crate) is_taken_back: bool,
+    /// A child workflow step already admitted and started before it was held or reloaded.
+    pub(crate) is_continuing: bool,
 }
 
 /// What one step reported to the tick, which the commit turns into events and rows. The commit
 /// writes `at` as the event's instant, so the live rows and the fold read the same instant.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct StepReport {
     /// The step that reported.
     pub(crate) step: WorkflowStepKey,
@@ -211,7 +212,6 @@ pub(crate) struct StepReport {
 /// any report from its driver; a step the gate weighs, and an agent step, whose run joins the gate
 /// when it is made, reports its hold and its admission from its driver. An agent step whose run
 /// leaves the gate's line unadmitted reports no `Admitted` before it settles.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) enum StepReportKind {
     /// The memory gate holds the step; every report of one hold carries the instant of its first,
     /// which the step makes while no hold report of it stands.
@@ -277,7 +277,6 @@ pub(crate) struct ParkedAgentRun {
 }
 
 /// How a step ended.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) enum StepSettlement {
     /// The step finished with its outputs.
     Completed {
@@ -285,6 +284,8 @@ pub(crate) enum StepSettlement {
         outputs: Vec<Vec<WorkflowItem>>,
         /// What the step cost, where a provider was billed.
         cost: Option<WorkflowCost>,
+        /// The message to publish in this step's write, if any.
+        publication: Option<WorkflowStepPublication>,
         /// The log lines it recorded, scrubbed.
         log_lines: Vec<String>,
         /// The run variables it set.
@@ -300,6 +301,10 @@ pub(crate) enum StepSettlement {
     /// The step was running when the daemon stopped: it settles stopped, with no error and no
     /// log, and parks its run for a Resume that runs it again.
     Stopped,
+    /// The chain's question holds this step's child before it starts.
+    ChainHeld,
+    /// The waiting step resumes at this instant.
+    Timer(WireInstant),
     /// The step waits on a person.
     PersonWait {
         /// What the person is asked and how long the step waits.

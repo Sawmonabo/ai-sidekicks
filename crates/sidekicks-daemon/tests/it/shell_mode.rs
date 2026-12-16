@@ -6,7 +6,7 @@ use std::process::Stdio;
 use std::time::Duration;
 
 use sidekicks_platforms::{default_shell, run_test_as_own_root};
-use sidekicks_terminal::test_support::{KeepAllOutput, NoListener};
+use sidekicks_terminal::raw::{KeepAllOutput, NoListener};
 use sidekicks_terminal::{CommandLine, ShellCommand, SpawnRequest, TerminalEvent, Terminals};
 
 use crate::helpers::{DAEMON_PROGRAM, spawner};

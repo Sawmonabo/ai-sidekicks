@@ -18,6 +18,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::controls::events::{
     SessionNotice, SessionNoticePostedPayload, SessionSideQuestionAnsweredPayload,
 };
+use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_contracts::session::controls::methods::{
     PermissionLevel, SessionMode, SideQuestionId, SideQuestionText,
 };
@@ -32,9 +33,7 @@ use sidekicks_provider::callback_tools::spawn_binding::CallbackToolSpawnBinding;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::error_causes::side_question_refusal;
-use sidekicks_provider::driver::session_control::{
-    SessionCommandAnswer, SideQuestionPurpose, UpdateSessionModeParams,
-};
+use sidekicks_provider::driver::session_control::{SideQuestionPurpose, UpdateSessionModeParams};
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::port::in_process_tool_servers::InProcessToolServers;
 use sidekicks_provider::port::session_rules::SessionRulePort;
@@ -352,7 +351,7 @@ impl ClaudeSessionControls {
 
     /// Answers typed text that is a command the daemon answers itself, for this session alone:
     /// `/output-style` and `/advisor` with a value the session takes apply it, stored, with a line
-    /// only once Claude Code's settings confirm it; with none or another they list what the
+    /// only once Claude Code's settings confirm it. With no argument they list what the
     /// session holds; a `/config` key a control owns is answered with no line. Any other text goes
     /// as typed. Fails as Claude Code refuses the change.
     pub(crate) async fn answer_session_command(
@@ -376,11 +375,12 @@ impl ClaudeSessionControls {
                     current.as_deref(),
                     &choices.output_styles,
                 ) {
-                    ClaudeCommandOutcome::Apply(style) => self
+                    None => return Ok(SessionCommandAnswer::NotAnswered {}),
+                    Some(ClaudeCommandOutcome::Apply(style)) => self
                         .set_output_style(live, &style)
                         .await?
                         .then(|| format!("Output style set to {style}.")),
-                    ClaudeCommandOutcome::Listing { line } => Some(line),
+                    Some(ClaudeCommandOutcome::Listing(answer)) => return Ok(answer),
                 }
             }
             ClaudeAnsweredCommand::Advisor { argument } => {
@@ -403,10 +403,15 @@ impl ClaudeSessionControls {
                         let attached = self.set_advisor_model(live, advisor.as_deref()).await?;
                         confirmed_advisor_line(live, advisor.as_deref(), &attached)
                     }
-                    ClaudeCommandOutcome::Listing { line } => Some(line),
+                    ClaudeCommandOutcome::Listing(answer) => return Ok(answer),
                 }
             }
-            ClaudeAnsweredCommand::Config => None,
+            ClaudeAnsweredCommand::Config { word, value } => {
+                return Ok(SessionCommandAnswer::ApplyControl {
+                    word: word.to_owned(),
+                    value,
+                });
+            }
         };
         Ok(SessionCommandAnswer::Answered { line })
     }
@@ -653,7 +658,7 @@ impl ClaudeSessionControls {
             let opened = match &reach {
                 ClaudeOneTurnReach::Session { callback_tools, .. } => open_claude_tool_servers(
                     in_process_tool_servers.port(),
-                    legs.session_id,
+                    &legs,
                     ToolServerConversation::mint(),
                     callback_tools.dispatcher(),
                 ),
@@ -698,6 +703,7 @@ impl ClaudeSessionControls {
             starts
                 .run_one_turn(ClaudeOneTurnRequest {
                     spawn: ClaudeSessionSpawn {
+                        agent_pack: &[],
                         legs: &legs,
                         session_rules: &session_rules,
                         step_bound: None,

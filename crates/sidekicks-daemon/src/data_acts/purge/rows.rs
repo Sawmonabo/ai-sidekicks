@@ -16,6 +16,7 @@ use sidekicks_contracts::run::queue::PlanMessageKind;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::worktree::lifecycle::WorktreeState;
 use sidekicks_session::checkpoints::store::shadows::{
@@ -90,7 +91,9 @@ static MARK_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-const WORKFLOW_RUN_IDS_SQL: &str = "SELECT id FROM workflow_runs WHERE session_id = @sessionId";
+const WORKFLOW_RUN_IDS_SQL: &str = "SELECT run.id, version.definition_id FROM workflow_runs AS run
+  JOIN workflow_versions AS version ON version.id = run.workflow_version_id
+  WHERE run.session_id = @sessionId";
 
 // The payloads the session's manifests name, and those of the versions of the chat folders whose
 // mounts `@lastHeldMountIds` lists and of those versions' first-page pictures.
@@ -210,7 +213,7 @@ const RUN_KEYED_DELETES: [&str; 5] = [
 // readers drop the session's entries, and an entry's delivery before the entry it is found through.
 // The messaging rows go at either end of a pair, a message held from the session or a wait on it
 // among them. A fork of the session stays whole and names no parent once its parent is gone.
-const DELETES_THROUGH_SESSION_ROW: [&str; 53] = [
+const DELETES_THROUGH_SESSION_ROW: &[&str] = &[
     "DELETE FROM session_snapshots WHERE session_id = @sessionId",
     "DELETE FROM recovery_checkpoints WHERE session_id = @sessionId",
     "DELETE FROM session_events WHERE session_id = @sessionId",
@@ -219,6 +222,7 @@ const DELETES_THROUGH_SESSION_ROW: [&str; 53] = [
     "DELETE FROM session_context_readings WHERE session_id = @sessionId",
     "DELETE FROM session_kept_schedules WHERE session_id = @sessionId",
     "DELETE FROM session_review_notes WHERE session_id = @sessionId",
+    "DELETE FROM cloud_tasks WHERE session_id = @sessionId",
     "DELETE FROM workflow_gate_resolutions WHERE approval_request_id IN
        (SELECT id FROM approval_requests WHERE session_id = @sessionId)",
     "DELETE FROM approval_resolutions WHERE request_id IN
@@ -232,6 +236,9 @@ const DELETES_THROUGH_SESSION_ROW: [&str; 53] = [
     "DELETE FROM artifact_payload_refs WHERE manifest_id IN
        (SELECT id FROM artifact_manifests WHERE session_id = @sessionId)",
     "DELETE FROM artifact_manifests WHERE session_id = @sessionId",
+    "DELETE FROM workflow_fix_sessions WHERE session_id = @sessionId",
+    "DELETE FROM workflow_run_receipts WHERE session_id = @sessionId",
+    "UPDATE workflow_definitions SET session_id = NULL WHERE session_id = @sessionId",
     "DELETE FROM workflow_payload_reservations WHERE session_id = @sessionId",
     "DELETE FROM session_restores WHERE session_id = @sessionId",
     "DELETE FROM session_restore_resends WHERE session_id = @sessionId",
@@ -250,6 +257,7 @@ const DELETES_THROUGH_SESSION_ROW: [&str; 53] = [
     "DELETE FROM agent_tree_nodes WHERE session_id = @sessionId",
     "DELETE FROM agent_bridge_handles WHERE session_id = @sessionId",
     "DELETE FROM agents WHERE session_id = @sessionId",
+    "DELETE FROM session_voice_calls WHERE session_id = @sessionId",
     "DELETE FROM session_budgets WHERE session_id = @sessionId",
     "DELETE FROM session_tool_server_switch_offs WHERE session_id = @sessionId",
     "DELETE FROM usage_sightings WHERE session_id = @sessionId",
@@ -330,7 +338,7 @@ pub(super) enum PurgedRow {
 /// manifests name, the managed folders it holds and its own folders on other volumes.
 pub(super) struct PurgeTargets {
     /// The session's workflow runs.
-    pub(super) workflow_run_ids: Vec<WorkflowRunId>,
+    pub(super) workflow_runs: Vec<(WorkflowRunId, WorkflowDefinitionId)>,
     /// The payloads the session's manifests name, and those of every version of each chat folder
     /// it is the last holder of.
     pub(super) payload_hashes: Vec<ContentHash>,
@@ -405,10 +413,13 @@ pub(super) fn read_purge_targets(
 ) -> Result<PurgeTargets, PurgeReadError> {
     let session_text = session_id.to_string();
     let session = named_params! { "@sessionId": session_text };
-    let workflow_run_ids = connection
+    let workflow_runs = connection
         .prepare_cached(WORKFLOW_RUN_IDS_SQL)?
         .query_map(session, |row| {
-            text_column(row, 0, |text| WorkflowRunId::new(&text))
+            Ok((
+                text_column(row, 0, |text| WorkflowRunId::new(&text))?,
+                text_column(row, 1, |text| WorkflowDefinitionId::new(&text))?,
+            ))
         })?
         .collect::<rusqlite::Result<_>>()?;
     let held_folders = read_held_managed_folders(connection, session_id)?;
@@ -429,7 +440,7 @@ pub(super) fn read_purge_targets(
         .map(|stored| Ok(ContentHash::from_stored(stored?)?))
         .collect::<Result<_, PurgeReadError>>()?;
     Ok(PurgeTargets {
-        workflow_run_ids,
+        workflow_runs,
         payload_hashes,
         held_folders,
         volume_folders: volume_folders(connection, session_id)?,

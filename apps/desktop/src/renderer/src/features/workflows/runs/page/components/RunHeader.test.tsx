@@ -64,6 +64,7 @@ function renderHeader(
       run={run}
       workflowName="Nightly digest"
       versionNumber={2}
+      onShowVersion={() => undefined}
       nodeKind={nodeKind}
       nodeName={(nodeId) => nodeId}
       payerOf={() => ({ kind: "unread" })}
@@ -73,7 +74,7 @@ function renderHeader(
       }}
       onOpenSession={() => Promise.resolve("opened")}
       onOpenMessage={() => Promise.resolve("opened")}
-      onOpenWorkflow={() => Promise.resolve("opened")}
+      onOpenWorkflow={() => undefined}
       onOpenReview={(from, to) => {
         reviews.push([from, to]);
         return Promise.resolve("opened");
@@ -186,6 +187,7 @@ describe("a run's header", () => {
         run={run}
         workflowName="Nightly digest"
         versionNumber={2}
+        onShowVersion={() => undefined}
         nodeKind={(nodeId) => NODE_KINDS[nodeId]}
         nodeName={(nodeId) => nodeId}
         payerOf={() => ({ kind: "unread" })}
@@ -197,7 +199,7 @@ describe("a run's header", () => {
             messageAnchorCursor: cursor,
           })
         }
-        onOpenWorkflow={() => Promise.resolve("opened")}
+        onOpenWorkflow={() => undefined}
         onOpenReview={() => Promise.resolve("opened")}
       />,
       { wrapper: withAnnouncer(bridgeWrapper(bridge, clock)) },

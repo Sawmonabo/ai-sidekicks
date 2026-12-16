@@ -66,6 +66,11 @@ interface AgentProviderBinding {
   largerWindow?: number;
 }
 
+// An edit preserves an unsupported binding until the person replaces it.
+type AgentListedProviderBinding =
+  | AgentProviderBinding
+  | (Omit<AgentProviderBinding, "providerName"> & { unsupportedProviderName: string });
+
 // A session option a provider's driver declares on its section of provider.list
 // (`sessionOptions`), drawn by its kind where its placement says, and shown on a session only where
 // the provider reports it available there. No option is per provider in the contract: today Claude
@@ -155,7 +160,10 @@ type AgentHooks = Record<
 type AgentResolvedConfiguration = {
   resolvedFromDefinitionId: AgentDefinitionId;
   resolvedBinding: AgentProviderBinding;
-} & Pick<AgentDefinition, "accentHue" | "toolAllowlist" | "instructions" | "goal">;
+} & Pick<
+  AgentDefinition,
+  "accentHue" | "toolAllowlist" | "instructions" | "goal" | "hooks" | "turnCap" | "memoryScope"
+>;
 
 // agent.definition.list — machine-local and unfiltered: every definition from its origins — ours
 // (`.ai-sidekicks/agents/`, global or in a project), each installed provider's own agent files, and a
@@ -172,6 +180,7 @@ type AgentDefinitionListEntry = AgentDefinition & {
   projectId?: ProjectId; // present exactly when scope is "project"
   sourcePath: string; // the file the record lives in, or for an orphaned record the last path its file was known at; display-only data
   place?: WslPlace; // the WSL 2 distribution the file is in, its path in Linux form there; absent elsewhere
+  memoryPath?: string; // the folder left in place when the definition is deleted
   orphaned: boolean; // a provider's file was renamed or deleted outside the app: the record keeps its extras until it is reattached or discarded
   disabledInProvider: boolean; // the provider's own configuration switches the agent off
   loadErrors: ProviderLoadError[]; // one per provider whose load of the file fails, unique by provider; [] when every provider loads it, so the entry grays only on the provider it fails on
@@ -212,8 +221,8 @@ interface AgentDefinitionCreateRequest {
   // stored-versus-draft grammar the rest of this surface uses: an author who has not added one submits
   // nothing, and the daemon stores an empty list rather than leaving the member absent.
   bindings: {
-    default: AgentProviderBinding;
-    overrides?: AgentProviderBinding[];
+    default: AgentListedProviderBinding;
+    overrides?: AgentListedProviderBinding[];
   };
   instructions?: string;
   goal?: string | null;
@@ -245,8 +254,8 @@ interface AgentDefinitionUpdateRequest {
   // need stable override identities and a three-way merge, which is more wire than the editor's own
   // save-the-whole-set gesture needs. Absent still leaves the stored bindings alone.
   bindings?: {
-    default: AgentProviderBinding;
-    overrides?: AgentProviderBinding[];
+    default: AgentListedProviderBinding;
+    overrides?: AgentListedProviderBinding[];
   };
   instructions?: string;
   goal?: string | null;
@@ -331,154 +340,115 @@ interface AgentCallbackToolListResponse {
   }>;
 }
 
-// ---- Plugins: each provider's own plugin verbs, over one daemon-owned plugin home per provider
-// ---- Plugins install into a plugin home the daemon owns, one per provider, never an account home
-// and never the person's own home: every `claude plugin` command runs with that folder as
-// `CLAUDE_CONFIG_DIR`, and Codex's `plugin/*` and `marketplace/*` verbs are answered by a `codex
-// app-server` the daemon starts on that folder while the view is open and stops 60 seconds after it
-// closes. An installed plugin's agents and skills are the read-only plugin origin (`plugin ·
-// <name>`) of the definition list and the skills list. Under Codex the view lists what Codex's own
-// `/plugins` lists for the account, the workspace's catalog and the plugins shared with the person
-// included, each as its own section below Codex's catalog and each row installed like any other.
-// Installing or removing a plugin raises the daemon's own `plugin.installed` / `plugin.uninstalled`
-// signal, which the origin reader, `agent.definition.subscribe` and the session pack follow;
-// neither is a session event.
-// `provider` on every plugin verb is the open ProviderId of a provider whose driver offers plugins;
-// one that offers none is refused with `provider.capability.unsupported`. plugin.catalog.list —
-// each provider's catalog, read once per opening of the view and held only while it is open. The
-// daemon filters by `query`, because neither provider's verb takes one.
+// The terminal and the browser use the same provider installation. Each managed account
+// follows changes through its own provider. A plugin's agents and skills are read-only.
+interface PluginSummary {
+  id: string;
+  provider: ProviderId;
+  name: string;
+  displayName: string;
+  description: string;
+  marketplace: string;
+  installed: boolean;
+  hasOptions: boolean;
+  loadError?: string;
+}
 interface PluginCatalogListRequest {
   provider: ProviderId;
   query?: string;
   cursor?: string;
 }
 interface PluginCatalogListResponse {
-  plugins: Array<{
-    id: string;
-    provider: ProviderId;
-    name: string;
-    displayName: string;
-    description: string;
-    marketplace: string;
-    // The section the row is drawn under: the provider's catalog, or on Codex `Workspace`
-    // (`workspaceDirectory`) or `Shared with me` (`sharedWithMe`).
-    section: "catalog" | "workspaceDirectory" | "sharedWithMe";
-    carries: { agents: number; skills: number; mcpServers: number; hooks: number };
-    installed: boolean;
-    installedInTerminal: boolean; // installed in the person's own terminal, read without writing; `Use in Sidekicks` installs the same plugin here
-  }>;
+  plugins: Array<
+    PluginSummary & {
+      section: "catalog" | "workspace" | "sharedWithMe";
+      carries: { agents: number; skills: number; mcpServers: number; hooks: number };
+    }
+  >;
+  marketplaces: Array<{ name: string; removable: boolean }>;
   nextCursor?: string;
 }
-// plugin.read — what one plugin carries, each item by name and description, its source, and on
-// Claude Code its options: the `userConfig` of the plugin's `plugin.json` in the marketplace's copy
-// in the plugin home, which `Browse plugins` opens before it installs. `PluginRef` names the plugin
-// plugin.read and plugin.uninstall act on.
 interface PluginRef {
   provider: ProviderId;
   id: string;
 }
+interface PluginItem {
+  name: string;
+  description: string | null;
+}
+// Options expose presence alone. The provider receives submitted values on stdin.
+interface PluginOption {
+  key: string;
+  title: string;
+  description: string;
+  isSensitive: boolean;
+  isRequired: boolean;
+  isSet: boolean;
+}
 interface PluginReadResponse {
-  items: Array<{
-    kind: "agent" | "skill" | "mcpServer" | "hook";
-    name: string;
-    description: string;
-  }>;
-  source: { marketplace: string; repository?: string; commit?: string }; // repository and commit for a plugin fetched from elsewhere
-  // Claude Code only. `isSensitive`: the plugin marks it `sensitive`; drawn as a password field.
-  options?: Array<{
-    key: string;
-    title: string;
-    description: string;
-    isSensitive: boolean;
-    isRequired: boolean;
-  }>;
+  items: {
+    agents: PluginItem[];
+    skills: PluginItem[];
+    mcpServers: PluginItem[];
+    hooks: PluginItem[];
+  };
+  source: { marketplace: string; repository?: string; commit?: string };
+  options: PluginOption[];
+  hasApps: boolean;
 }
-// plugin.options.read / plugin.options.update — an installed Claude Code plugin's options, read
-// through `claude plugin configure <id> --json` and saved through the same verb with
-// `--values-stdin`, so a value never rides a command line where another process could read it. A
-// sensitive value is never read back: `isSet` says only whether it holds one.
-interface PluginOptionsReadRequest {
-  provider: ProviderId; // a provider whose plugins carry options (Claude Code today)
-  id: string;
+interface PluginOptionsResponse {
+  options: PluginOption[];
 }
-interface PluginOptionsReadResponse {
-  options: Array<{
-    key: string;
-    title: string;
-    description: string;
-    isSensitive: boolean;
-    isSet: boolean;
-  }>;
-}
-interface PluginOptionsUpdateRequest {
-  provider: ProviderId; // a provider whose plugins carry options (Claude Code today)
-  id: string;
+interface PluginOptionsUpdateRequest extends PluginRef {
   values: Record<string, string>;
 }
-// plugin.install / plugin.uninstall — the provider's own install and uninstall in the daemon's
-// plugin home. `options` are saved through `claude plugin configure <id> --values-stdin` before the
-// plugin reaches any session. An install reaches a live session as a saved agent does: on
-// Claude Code by the resume at the session's next idle moment, on Codex by forking the lead's
-// conversation.
-interface PluginInstallRequest {
-  provider: ProviderId;
-  id: string;
+interface PluginInstallRequest extends PluginRef {
   options?: Record<string, string>;
 }
 interface PluginInstallResponse {
-  plugin: {
-    id: string;
-    provider: ProviderId;
-    name: string;
-    displayName: string;
-    description: string;
-    marketplace: string;
-    installed: boolean;
-    installedInTerminal: boolean;
-  };
+  plugin: PluginSummary;
 }
 interface PluginUninstallResponse {
   uninstalled: true;
 }
-// plugin.installed.list — the plugins in the daemon's plugin homes, and those the person installed
-// in their own terminal (`installedInTerminal`). A Claude Code row carries `loadError` when the
-// plugin did not load: the `errors` of its row in Claude Code's own plugin list,
-// `claude plugin list --json` run with the plugin home as `CLAUDE_CONFIG_DIR` and no session each
-// time this list is read, drawn as `Didn't load` with `Remove` and `Copy error`.
 interface PluginInstalledListRequest {
   provider?: ProviderId;
 }
 interface PluginInstalledListResponse {
-  plugins: Array<PluginCatalogListResponse["plugins"][number] & { loadError?: string }>;
+  plugins: PluginSummary[];
 }
-// plugin.marketplace.add / plugin.marketplace.remove — each provider's official marketplace is
-// present without adding it.
+// Only the host's native picker supplies a folder path.
 interface PluginMarketplaceAddRequest {
   provider: ProviderId;
-  source: string; // a repository address or a folder
+  source: { kind: "repository"; address: string } | { kind: "folder"; folderPath: string };
 }
 interface PluginMarketplaceRemoveRequest {
   provider: ProviderId;
   name: string;
 }
 interface PluginMarketplaceAddResponse {
-  name: string; // the name the provider gave the added marketplace
+  name: string;
 }
 interface PluginMarketplaceRemoveResponse {
   removed: true;
 }
-// plugin.app.list — a Codex plugin's apps, each with its link state on every Codex account, read
-// from that account's own Codex service. `connectUrl` opens the app's page in the browser, where
-// the person links it while signed in as that account. An API-key account carries no apps.
 interface PluginAppListRequest {
-  provider: ProviderId; // a provider whose plugins carry apps (Codex today)
+  provider: ProviderId;
   pluginId: string;
+  forceRefetch: boolean;
 }
 interface PluginAppListResponse {
   apps: Array<{
     appId: string;
     name: string;
-    accounts: Array<{ providerAccountId: ProviderAccountId; linked: boolean; connectUrl: string }>;
+    accounts: Array<{
+      providerAccountId: ProviderAccountId;
+      name: string;
+      linked: boolean;
+      // An unlinked account carries a provider HTTPS address or the reason it is unavailable.
+      connectUrl?: string;
+      unavailable?: string;
+    }>;
   }>;
 }
 

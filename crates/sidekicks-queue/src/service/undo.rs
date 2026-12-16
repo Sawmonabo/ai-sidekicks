@@ -30,8 +30,8 @@ use sidekicks_provider::runtime_binding::store::{
 };
 use sidekicks_session::checkpoints::resends::stage_resend_statement;
 use sidekicks_session::checkpoints::restore_cuts::record_cut_statement;
-use sidekicks_session::checkpoints::store::Checkpoint;
 use sidekicks_session::checkpoints::store::kept::{CheckpointReadError, read_checkpoint};
+use sidekicks_session::checkpoints::store::{Checkpoint, CheckpointBoundary};
 use sidekicks_session::run::binding_cursors::RunBindingCursorError;
 use sidekicks_session::run::engine::undo::{
     RollbackCheckError, RollbackCompanionCheck, RollbackCompanions, RunCut, RunRollback,
@@ -42,6 +42,7 @@ use sidekicks_session::run::superseded::StoredRollbackMismatchError;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::session::append_lock::SESSION_APPEND_LOCK;
+use tokio::sync::watch;
 
 use self::reach::cut_messages::read_cut_messages;
 use self::reach::{AskedMessage, CutMessage, ReachRead, UndoReach};
@@ -88,6 +89,8 @@ pub enum ConversationCut {
         /// What the release resends: the edit composed over the messages `reach` resends.
         resend: Option<SessionRestoreResend>,
     },
+    /// The provider refused an in-place cut and can restart at the message with consent.
+    RestartRequired,
     /// The provider took a fallback instead; nothing was written.
     Degraded {
         /// The fallback it took.
@@ -100,6 +103,8 @@ pub enum ConversationCut {
 pub enum ProviderCut {
     /// The provider's conversation still holds the point, so the provider is asked to cut it.
     ToMake,
+    /// The provider still holds the message, but cutting it may require a restart.
+    BeforeCompaction,
     /// The provider's conversation already ends before the point, as its own record read: only
     /// the rollback and the key's record are written.
     AlreadyMade,
@@ -126,6 +131,15 @@ pub enum ConversationCutError {
         #[source]
         source: Option<SessionEventCursorUnresolvable>,
     },
+    /// The log no longer has a readable event at the checkpoint.
+    #[error("The undo point is in damaged history")]
+    Damaged,
+    /// The driver could not find the message in its conversation.
+    #[error("{0}")]
+    MessageMissing(&'static str),
+    /// The driver could not find its conversation file.
+    #[error("{0}")]
+    FileGone(&'static str),
     /// A later undo cut the conversation back past the checkpoint's message, so there is nothing
     /// of it to cut.
     #[error("the undo's point lies in history a later undo cut away")]
@@ -217,19 +231,8 @@ impl RunQueue {
         undo_hold
     }
 
-    /// Whether an undo's cut before `reach`, read with the conversation in scope, asks the
-    /// provider of the reach's run to cut or records a cut it already made, read before anything
-    /// stops. A driver whose cut goes first ([`RewindTargetAsk::AfterRefusal`]) is asked to cut,
-    /// its provider's own check deciding; any other provider's record is read on the session's
-    /// live binding, so a retried undo never cuts twice: a conversation that no longer holds the
-    /// reach's message reads as the cut already made only while it still holds the person's
-    /// message just before the reach, or none stands there; a reach's message the record shows
-    /// gone only unconfirmed is cut, the provider's own check deciding. The message before is read
-    /// only once the reach's reads cut away, which a driver answers only after a cut or a refused
-    /// cut brought its record up to the provider's, so no undo is refused for a message still
-    /// there. Fails with [`ConversationCutError`]'s
-    /// `NoLiveBinding` where the session runs on none, `CutPastPoint` where the conversation was
-    /// cut back past the reach, and `Queue` carrying the provider's failure of a read.
+    /// Checks the target before stopping anything. A missing source refuses the whole undo.
+    /// A driver that checks the cut itself confirms a prior cut only after an in-place refusal.
     pub async fn read_provider_cut(
         &self,
         session_id: SessionId,
@@ -240,12 +243,8 @@ impl RunQueue {
             .binding_cursors()
             .current_binding(&session_id)
             .ok_or(ConversationCutError::NoLiveBinding)?;
-        match driver_of(reach).rewind_target_ask() {
-            RewindTargetAsk::AfterRefusal => Ok(ProviderCut::ToMake),
-            RewindTargetAsk::BeforeCut => {
-                self.ask_provider_cut(session_id, binding_id, reach).await
-            }
-        }
+        self.ask_provider_cut(session_id, binding_id, reach, true)
+            .await
     }
 
     // Whether the provider's own record on `binding_id` shows the cut before `reach` already
@@ -256,18 +255,34 @@ impl RunQueue {
         session_id: SessionId,
         binding_id: RuntimeBindingId,
         reach: &ReachRead,
+        before_cut: bool,
     ) -> Result<ProviderCut, ConversationCutError> {
+        let (driver, target) = reach.provider();
         let read = |message: &AskedMessage| {
             // A read cuts nothing, so it restarts nothing.
-            driver_of(reach).read_rewind_target(message.rewind_params(
-                session_id,
-                &binding_id,
-                false,
-            ))
+            driver.read_rewind_target(message.rewind_params(session_id, &binding_id, None))
         };
-        let presence = read(&reach.cut_target).await.map_err(QueueError::from)?;
+        let presence = read(target).await.map_err(QueueError::from)?;
         match presence {
             RewindTargetPresence::Held | RewindTargetPresence::UnconfirmedCut => {
+                return Ok(ProviderCut::ToMake);
+            }
+            RewindTargetPresence::MessageMissing(reason) => {
+                return Err(ConversationCutError::MessageMissing(reason));
+            }
+            RewindTargetPresence::FileGone(reason) => {
+                return Err(ConversationCutError::FileGone(reason));
+            }
+            RewindTargetPresence::BeforeCompaction => return Ok(ProviderCut::BeforeCompaction),
+            RewindTargetPresence::CutAway
+                if target.boundary
+                    != sidekicks_provider::driver::rewind::RewindBoundary::BeforeMessage =>
+            {
+                return Ok(ProviderCut::AlreadyMade);
+            }
+            RewindTargetPresence::CutAway
+                if before_cut && driver.rewind_target_ask() == RewindTargetAsk::AfterRefusal =>
+            {
                 return Ok(ProviderCut::ToMake);
             }
             RewindTargetPresence::CutAway => {}
@@ -276,7 +291,13 @@ impl RunQueue {
             return Ok(ProviderCut::AlreadyMade);
         };
         match read(&before).await.map_err(QueueError::from)? {
-            RewindTargetPresence::Held => Ok(ProviderCut::AlreadyMade),
+            RewindTargetPresence::Held | RewindTargetPresence::BeforeCompaction => {
+                Ok(ProviderCut::AlreadyMade)
+            }
+            RewindTargetPresence::FileGone(reason) => Err(ConversationCutError::FileGone(reason)),
+            RewindTargetPresence::MessageMissing(reason) => {
+                Err(ConversationCutError::MessageMissing(reason))
+            }
             // Read on a record the cut behind the reach's answer brought up to the provider's.
             RewindTargetPresence::CutAway | RewindTargetPresence::UnconfirmedCut => {
                 Err(ConversationCutError::CutPastPoint)
@@ -317,8 +338,7 @@ impl RunQueue {
     ) -> Result<ConversationCut, ConversationCutError> {
         self.cut_and_record(
             hold.session_id,
-            Some(&hold.undo_key),
-            hold.is_restart_agreed,
+            Some(hold),
             reach,
             companions,
             provider_cut,
@@ -327,19 +347,19 @@ impl RunQueue {
         .await
     }
 
-    // The cut `cut_conversation` makes of `session_id`'s conversation, recorded under `undo_key`
-    // with `edited`'s resend where an undo makes it, and with neither for a cut no undo asked; the
-    // provider restarts at the message only where `is_restart_agreed`.
+    // An undo's hold supplies both its recording key and the person's restart agreement.
+    // An automatic cut of a refused turn has neither.
     async fn cut_and_record(
         &self,
         session_id: SessionId,
-        undo_key: Option<&ClientUuid>,
-        is_restart_agreed: bool,
+        undo: Option<&UndoHold>,
         reach: &ReachRead,
         companions: RollbackCompanions,
         mut provider_cut: ProviderCut,
         edited: Option<&SessionRestoreResend>,
     ) -> Result<ConversationCut, ConversationCutError> {
+        let undo_key = undo.map(|hold| &hold.undo_key);
+        let is_restart_agreed = undo.is_some_and(|hold| hold.is_restart_agreed);
         let binding_id = self
             .provider_sessions
             .binding_cursors()
@@ -348,32 +368,45 @@ impl RunQueue {
         let cut_reach = self
             .read_cut_reach(session_id, reach, binding_id, &companions.check)
             .await?;
-        let driver = Arc::clone(driver_of(reach));
-        let rewind =
-            reach
-                .cut_target
-                .rewind_params(session_id, &cut_reach.binding.id, is_restart_agreed);
+        let (driver, target) = reach.provider();
+        let driver = Arc::clone(driver);
+        let (fence, restart) = watch::channel(false);
+        let rewind = target.rewind_params(
+            session_id,
+            &cut_reach.binding.id,
+            is_restart_agreed.then_some(restart),
+        );
         let mut fork = None;
-        if provider_cut == ProviderCut::ToMake {
+        if provider_cut != ProviderCut::AlreadyMade {
             // The draft's words come from the daemon's own queue items, never the provider's.
             match driver
                 .rewind_conversation(rewind.clone())
                 .await
                 .map_err(QueueError::from)?
             {
-                RewindConversationResult::Applied { fork: forked, .. } => fork = forked,
+                RewindConversationResult::Applied { fork: forked } => fork = forked,
+                RewindConversationResult::MessageMissing(reason) => {
+                    return Err(ConversationCutError::MessageMissing(reason));
+                }
+                RewindConversationResult::FileGone(reason) => {
+                    return Err(ConversationCutError::FileGone(reason));
+                }
                 RewindConversationResult::Degraded { fallback_action } => {
                     return Ok(ConversationCut::Degraded { fallback_action });
                 }
                 // The provider changed nothing: its record tells a cut it already made from a
                 // message it holds where its cut does not find it.
                 RewindConversationResult::TargetNotHeld {
-                    fallback_action, ..
+                    fallback_action,
+                    can_restart_at_message,
                 } => {
                     provider_cut = self
-                        .ask_provider_cut(session_id, rewind.binding_id.clone(), reach)
+                        .ask_provider_cut(session_id, rewind.binding_id.clone(), reach, false)
                         .await?;
-                    if provider_cut == ProviderCut::ToMake {
+                    if provider_cut != ProviderCut::AlreadyMade {
+                        if can_restart_at_message && !is_restart_agreed && undo_key.is_some() {
+                            return Ok(ConversationCut::RestartRequired);
+                        }
                         return Ok(ConversationCut::Degraded { fallback_action });
                     }
                 }
@@ -399,7 +432,8 @@ impl RunQueue {
             companion_write.statements.push(record_cut_statement(
                 session_id,
                 undo_key,
-                &reach.reach.checkpoint.checkpoint_id,
+                &reach.reach.checkpoint,
+                &cut_reach_messages.draft(),
                 resend.as_ref(),
             ));
             if let Some(resend) = &resend {
@@ -414,6 +448,7 @@ impl RunQueue {
             match compose_fork_statements(session_id, &cut_reach.binding, fork) {
                 Ok(statements) => companion_write.statements.extend(statements),
                 Err(refused) => {
+                    drop(fence);
                     return Err(self
                         .close_untaken_fork(driver, session_id, refused.into())
                         .await);
@@ -436,6 +471,7 @@ impl RunQueue {
                 new_binding_id: fork.binding_id.clone(),
             })
         {
+            drop(fence);
             drop(undo_write);
             drop(append_hold);
             drop(queue_hold);
@@ -465,6 +501,7 @@ impl RunQueue {
                 // The source conversation was never cut, so a retry cuts it once the fork goes;
                 // the session carries on from the binding it was cut on, unfrozen.
                 if let Some(fork) = &fork {
+                    drop(fence);
                     binding_cursors.lift_fork_fence(&source_binding_id);
                     binding_cursors.forget_binding(&fork.binding_id);
                     drop(append_hold);
@@ -482,7 +519,9 @@ impl RunQueue {
                 return Err(ConversationCutError::Unrecorded(error));
             }
         };
-        if fork.is_none() {
+        if fork.is_some() {
+            fence.send_replace(true);
+        } else {
             binding_cursors
                 .fence_cut(ConfirmedCut::InPlace {
                     binding_id: source_binding_id,
@@ -557,6 +596,7 @@ impl RunQueue {
                 );
                 match kept {
                     Ok(Some(_)) => {}
+                    Ok(None) if checkpoint.boundary == CheckpointBoundary::Start => {}
                     Ok(None) => return Err(ConversationCutError::NoCheckpoint { source: None }),
                     Err(CheckpointReadError::Superseded { .. }) => {
                         return Err(ConversationCutError::Superseded);
@@ -573,7 +613,19 @@ impl RunQueue {
                         return Err(ConversationCutError::Rollback(error));
                     }
                 }
-                let cut = cut_before(&checkpoint);
+                let cut = match checkpoint.boundary {
+                    CheckpointBoundary::Start => RunCut {
+                        run_id: checkpoint.run_id,
+                        target_position: RUN_START_POSITION.position,
+                    },
+                    CheckpointBoundary::AfterTurn { last_position, .. } => RunCut {
+                        run_id: checkpoint.run_id,
+                        target_position: last_position,
+                    },
+                    CheckpointBoundary::BeforeMessage | CheckpointBoundary::BringBack => {
+                        cut_before(&checkpoint)
+                    }
+                };
                 // A later run is cut before its first position, so every message it took goes.
                 let later_cuts: Vec<RunCut> = later_run_ids
                     .iter()
@@ -605,16 +657,19 @@ impl RunQueue {
                     .find(|reached| reached.run_id == binding.run_id)
                     .map(|reached| reached.target_position)
                     .ok_or(ConversationCutError::NoLiveBinding)?;
-                let cut_messages = read_cut_messages(
-                    reader,
-                    &*read_damaged_from_sequence,
-                    session_id,
-                    &checkpoint,
-                    &later_run_ids,
-                    &pressed_group,
-                    true,
-                )?
-                .cut_messages;
+                let cut_messages = if checkpoint.boundary == CheckpointBoundary::BeforeMessage {
+                    read_cut_messages(
+                        reader,
+                        &*read_damaged_from_sequence,
+                        session_id,
+                        &checkpoint,
+                        &later_run_ids,
+                        &pressed_group,
+                    )?
+                    .cut_messages
+                } else {
+                    Vec::new()
+                };
                 Ok(CutReach {
                     cut_messages,
                     cut,
@@ -674,14 +729,6 @@ impl Drop for UndoHold {
                 .await
         });
     }
-}
-
-// The driver of `reach`'s run, which a reach read with the conversation in scope resolves.
-fn driver_of(reach: &ReachRead) -> &Arc<dyn ProviderDriver> {
-    reach
-        .driver
-        .as_ref()
-        .expect("a reach read with the conversation in scope resolves its driver")
 }
 
 // The statements taking up `fork`, which a cut moved the session onto off `source`: the fork as a

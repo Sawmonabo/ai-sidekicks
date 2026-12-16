@@ -34,6 +34,7 @@ use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::agent_tools::{AgentToolInstructions, AgentToolLoading};
 use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
+use sidekicks_provider::driver::native_helpers::{AGENT_RUN, BRIDGE_TOOLS};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::hook_tool_server::{HookToolAnswer, HookToolCall};
 use sidekicks_provider::port::tool_server_route::ToolServerConversation;
@@ -177,10 +178,13 @@ impl AgentToolServer {
     // provider that marks what it loads up front, and only the up-front groups on the daemon's
     // own entry, the deferred ones on any other, for a provider that defers whole entries.
     fn listed_groups(&self, route: &AdmittedRoute) -> Vec<AgentToolGroup> {
-        let groups = [AgentToolGroup::session(
-            self.session_tools,
-            route.descriptor.own_wake_up_tool,
-        )];
+        let mut group =
+            AgentToolGroup::session(self.session_tools, route.descriptor.own_wake_up_tool);
+        group.tools.retain(|tool| {
+            let name = tool.description.name;
+            !BRIDGE_TOOLS.contains(&name) || route.entry.bridge.offered.contains(&name)
+        });
+        let groups = group.split_by_loading();
         match route.descriptor.agent_tool_loading {
             AgentToolLoading::MarkedOnListing { .. } => groups.into(),
             AgentToolLoading::EntryPerLoading => {
@@ -277,7 +281,7 @@ impl AgentToolServer {
         let mut tools = Vec::new();
         for group in self.listed_groups(&route) {
             for tool in &group.tools {
-                let listed = list_tool(tool);
+                let listed = list_tool(tool, route.entry.bridge.agents.as_deref());
                 tools.push(match mark {
                     Some(meta_key) if group.loading == ToolGroupLoading::UpFront => listed
                         .with_meta(MetaObject(JsonObject::from_iter([(
@@ -542,12 +546,23 @@ fn no_such_tool(name: &str) -> McpError {
 }
 
 // `tool` as a listing shows it, from its declared description and its arguments' schema.
-fn list_tool(tool: &AgentTool) -> Tool {
+fn list_tool(tool: &AgentTool, agents: Option<&str>) -> Tool {
     let SessionCallbackTool {
         name,
         description,
-        input_schema,
+        mut input_schema,
     } = tool.callback_tool();
+    if name == AGENT_RUN
+        && let Some(agents) = agents
+    {
+        let description = &mut input_schema
+            .get_mut("properties")
+            .expect("agent_run has fields")["agent"]["description"];
+        let summary = description
+            .as_str()
+            .expect("agent_run describes its agent field");
+        *description = Value::String(format!("{summary}\n\n{agents}"));
+    }
     Tool::new(name, description, Arc::new(input_schema))
 }
 

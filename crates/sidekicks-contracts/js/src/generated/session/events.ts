@@ -10,6 +10,7 @@ import type { WireInstant } from "../internal/wire-scalars.js";
 import type { Place } from "../place.js";
 import type { ProviderId } from "../provider/id.js";
 import type { RunId } from "../run/id.js";
+import type { WorkflowDefinitionId } from "../workflow/definition/document.js";
 import type { EventCursor, SessionId, UserId } from "./id.js";
 import type { SessionShape, SessionState } from "./methods.js";
 
@@ -34,12 +35,16 @@ export interface SessionCreatedParent {
    */
   sessionId: SessionId;
   /**
+   * The name or first message preview the source had at the fork.
+   */
+  title: string;
+  /**
    * The message the fork was taken at.
    */
   anchorCursor: EventCursor;
 }
 /**
- * A session's birth, bringing in its lead as `mainAgent`. `parent` is present exactly on a fork,
+ * A session's birth names its lead or the workflow that owns it. `parent` is present exactly on a fork,
  * `scratchForDefinitionId` names the saved definition a scratch session tries, and `place` is
  * where the session runs for its whole life.
  */
@@ -53,9 +58,13 @@ export interface SessionCreatedPayload {
    */
   shape: SessionShape;
   /**
-   * The session's lead.
+   * The lead of a person's session.
    */
-  mainAgent: AgentSubscribeEntry;
+  mainAgent?: AgentSubscribeEntry;
+  /**
+   * The workflow whose unattended runs this session holds.
+   */
+  workflowDefinitionId?: WorkflowDefinitionId;
   /**
    * The session forked from, on a fork.
    */

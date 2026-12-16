@@ -1,0 +1,170 @@
+import type { AgentId } from "@ai-sidekicks/contracts/agent/definition";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { ComposerControls } from "#renderer/hooks/useComposerControls.js";
+import type { ComposerProps } from "#renderer/registries/composer/registry.js";
+import type { SessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
+import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { SessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
+import { readCanMoveToBackground, requestMoveToBackground } from "../../background-requests.js";
+import type { FollowedSessionContext } from "../../followed-session-context.js";
+import { splitFirstWord } from "../../slash-command-syntax.js";
+import { readComposerTarget } from "../../target.js";
+import type { CommandExecutor, CommandOutcome } from "../../types.js";
+import { readComposerCommands } from "../registry-view.js";
+import type { ConsoleWord } from "./words.js";
+
+const AS_TYPED = { status: "send-as-typed" } as const;
+const APPLIED = { status: "applied" } as const;
+
+/** The target words accepted by both the completion list and the review sender. */
+export const REVIEW_TARGETS = ["working tree", "staged", "branch"] as const;
+
+/** Commands that can run as soon as a session exists, before its controls mount. */
+export function sessionActions({
+  bridge,
+  sessionId,
+  lead,
+}: SessionActions): Map<string, CommandExecutor> {
+  const actions = new Map<string, CommandExecutor>();
+  actions.set("goal", async (line) => {
+    const id = lead();
+    const text = splitFirstWord(line.text).rest.trim();
+    if (id === undefined || text === "") return AS_TYPED;
+    const agentId = heldIdAsWireId<AgentId>(id);
+    return text === "clear"
+      ? settled(await callDaemon(bridge, "session.goal.clear", { sessionId, agentId }))
+      : settled(
+          await callDaemon(bridge, "session.goal.update", { sessionId, agentId, goal: { text } }),
+        );
+  });
+  actions.set("btw", async (line) => {
+    const question = splitFirstWord(line.text).rest.trim();
+    return question === ""
+      ? AS_TYPED
+      : settled(await callDaemon(bridge, "session.sideQuestion.ask", { sessionId, question }));
+  });
+  actions.set("rename", async (line) => {
+    const name = splitFirstWord(line.text).rest.trim();
+    return name === ""
+      ? AS_TYPED
+      : settled(await callDaemon(bridge, "session.rename", { sessionId, name }));
+  });
+  actions.set("review", async (line) => {
+    const word = splitFirstWord(line.text).rest.trim().toLowerCase();
+    const choice = REVIEW_TARGETS.find((candidate) => candidate === word);
+    if (choice === undefined) return AS_TYPED;
+    return settled(
+      await callDaemon(bridge, "session.codeReview.start", {
+        sessionId,
+        target: choice === "working tree" ? "workingTree" : choice,
+        clientIdempotencyKey: crypto.randomUUID(),
+      }),
+    );
+  });
+  actions.set("reload", async (line) => {
+    if (splitFirstWord(line.text).rest.trim() !== "") return AS_TYPED;
+    return settled(await callDaemon(bridge, "session.definition.reload", { sessionId }));
+  });
+  actions.set("pause-memory", async (line) => {
+    if (splitFirstWord(line.text).rest.trim() !== "") return AS_TYPED;
+    const reply = await callDaemon(bridge, "session.memory.read", { sessionId });
+    if (reply.status === "refused") return reply;
+    const { reading, enabledAtNextTurn } = reply.value.autoMemory;
+    if (reading.state !== "read" || !reading.canChange) return AS_TYPED;
+    return settled(
+      await callDaemon(bridge, "session.autoMemory.update", {
+        sessionId,
+        enabled: !(enabledAtNextTurn ?? reading.enabled),
+      }),
+    );
+  });
+  return actions;
+}
+
+/** Presses use the current chips, panes and project of this composer only. */
+export function mountedActions(
+  input: ComposerProps &
+    SessionProject & {
+      readonly sessionId: SessionId;
+      readonly controls: ComposerControls;
+      readonly destinations: SessionDestinations | undefined;
+      readonly sessionContext: FollowedSessionContext;
+    },
+): Map<string, CommandExecutor> {
+  const { sessionId, sessionStore, bridge, project, session, controls, destinations } = input;
+  const actions = sessionActions({
+    sessionId,
+    bridge,
+    lead: () => readComposerTarget(sessionStore).agentId,
+  });
+  const press = (word: ConsoleWord, act: () => boolean): void => {
+    actions.set(word, async (line) =>
+      splitFirstWord(line.text).rest.trim() === "" && act() ? APPLIED : AS_TYPED,
+    );
+  };
+  actions.set("new", async (line) => {
+    if (destinations === undefined || (session?.shape === "project" && project === undefined))
+      return AS_TYPED;
+    const name = splitFirstWord(line.text).rest.trim();
+    if (name !== "") {
+      const renamed = await callDaemon(bridge, "session.rename", { sessionId, name });
+      if (renamed.status === "refused") return renamed;
+    }
+    destinations.openDraft(project);
+    return APPLIED;
+  });
+  press("sidekicks", () => {
+    input.frameStore.paneOpenRequests.request({ sessionId, address: { kind: "agents" } });
+    return true;
+  });
+  for (const word of ["status", "context", "usage", "memory", "hooks"] as const) {
+    press(
+      word,
+      () => readComposerCommands(input.route).invoke("paneLayout.openInspector").status === "ran",
+    );
+  }
+  press("background", () => {
+    if (!readCanMoveToBackground()) return false;
+    requestMoveToBackground();
+    return true;
+  });
+  actions.set("autocompact", async (line) => {
+    const argument = splitFirstWord(line.text).rest.trim().toLowerCase();
+    if (argument === "") return controls.apply("autocompact", "") ? APPLIED : AS_TYPED;
+    const reading = input.sessionContext.readNewest();
+    if (reading === undefined || reading.usage === null) return AS_TYPED;
+    const bound = reading.compaction;
+    const match = /^(\d+(?:\.\d+)?)(k|m|%)?$/u.exec(argument);
+    const number = Number(match?.[1]);
+    const percent =
+      argument === "auto"
+        ? null
+        : match?.[2] === "k" || match?.[2] === "m"
+          ? Math.round(
+              (number * (match[2] === "m" ? 1000000 : 1000) * 100) / bound.modelWindowTokens,
+            )
+          : number;
+    if (
+      percent !== null &&
+      (!Number.isFinite(percent) ||
+        bound.bottomStopPercent === null ||
+        percent < bound.bottomStopPercent ||
+        percent > bound.topStopPercent)
+    )
+      return AS_TYPED;
+    return settled(await callDaemon(bridge, "session.autoCompact.update", { sessionId, percent }));
+  });
+  return actions;
+}
+
+interface SessionActions {
+  readonly bridge: PlatformBridge;
+  readonly sessionId: SessionId;
+  readonly lead: () => string | undefined;
+}
+
+function settled(reply: DaemonReply<unknown>): CommandOutcome {
+  return reply.status === "refused" ? reply : APPLIED;
+}

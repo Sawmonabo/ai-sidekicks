@@ -21,6 +21,7 @@ export const ENTITY_KINDS = [
   // invalidate each other's selectors.
   "workflow-definition",
   "workflow-run",
+  "cloud-task",
   "browser-page",
   // A valid reference kind with a partition of its own, not a promise that a feature projects
   // rows into it; the empty partition costs one `Map` per session. The total map over this

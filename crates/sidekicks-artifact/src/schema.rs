@@ -11,9 +11,10 @@ use sidekicks_store::database::sql_list::sql_list_of_every;
 
 /// The statements the artifact services read through the shared read pool: the owner check's two,
 /// a client publish's lookup by its key, an attachment's payload read and a manifest's file name,
-/// the list's two, a read's four, the chat versions' read of a path's newest hash and their two
-/// reads of a chat folder's mount, and the payload store's reference count and referenced keys.
-pub const ARTIFACT_STATEMENT_CAPACITY: usize = 16;
+/// the list's two, a read's five, the chat versions' read of a path's newest hash and their two
+/// reads of a chat folder's mount, the payload store's reference count and referenced keys,
+/// staging's two reads, a workflow payload's key and the saved files for a workflow run.
+pub const ARTIFACT_STATEMENT_CAPACITY: usize = 21;
 
 /// The questions' list and the artifact tables' own part.
 pub(crate) fn schema_parts() -> SchemaParts {
@@ -55,6 +56,10 @@ CREATE TABLE artifact_manifests (
   CHECK ((first_page_of IS NULL) = (page_count IS NULL))
 ) STRICT;
 
+-- The outputs saved for the run's result in publication order.
+CREATE INDEX idx_artifact_manifests_workflow_output
+  ON artifact_manifests(json_extract(metadata, '$.workflowOutput.workflowRunId'), created_at, id)
+  WHERE created_by IS NULL AND json_extract(metadata, '$.saved') = 1;
 CREATE INDEX idx_artifact_manifests_session ON artifact_manifests(session_id);
 CREATE INDEX idx_artifact_manifests_run ON artifact_manifests(run_id) WHERE run_id IS NOT NULL;
 CREATE INDEX idx_artifact_manifests_hash ON artifact_manifests(content_hash);

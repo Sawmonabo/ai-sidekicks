@@ -20,7 +20,7 @@ import {
   RUN_LIFECYCLE_PROJECTOR_OWNER,
   RUN_LIFECYCLE_PROJECTORS,
 } from "#renderer/store/session/events/run/lifecycle-projector.js";
-import { registerAgentsPane } from "#renderer/features/agents/index.js";
+import { registerAgentsPane, registerAgentsScreen } from "#renderer/features/agents/index.js";
 import {
   registerComposerCommands,
   registerComposerView,
@@ -43,6 +43,7 @@ import {
   SessionScreen,
 } from "#renderer/features/sessions/index.js";
 import { registerSettingsScreen } from "#renderer/features/settings/index.js";
+import { registerSkillsScreen } from "#renderer/features/skills/index.js";
 import { registerTerminalPane } from "#renderer/features/terminal/index.js";
 import {
   registerTranscriptScreens,
@@ -52,7 +53,6 @@ import {
 import {
   createWorkflowCommandTargets,
   registerWorkflowCommands,
-  registerWorkflowPanes,
   registerWorkflowScreens,
 } from "#renderer/features/workflows/index.js";
 
@@ -92,13 +92,14 @@ export function registerFeatureContributions(registries: ContributionRegistries)
   registerTranscriptScreens(screens, { sessionScreen: SessionScreen });
   registerSessionsScreen(screens);
   registerSettingsScreen(screens);
+  registerAgentsScreen(screens);
+  registerSkillsScreen(screens);
   registerWorkflowScreens(screens, workflowCommandTargets);
 
   registerTranscriptPanes(panes);
   registerInspectorPane(panes);
   registerAgentsPane(panes);
   registerReposPanes(panes);
-  registerWorkflowPanes(panes);
   registerPreviewPanes(panes);
   registerTerminalPane(panes);
 

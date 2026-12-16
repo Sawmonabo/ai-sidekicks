@@ -20,6 +20,7 @@ pub(super) fn drawn_row(row: &CommandRow) -> RunningCommand {
     RunningCommand {
         command_id: row.start.command_id.clone(),
         run_id: row.start.run_id,
+        tool_call_id: row.start.tool_call_id.clone(),
         name: row.start.name.clone(),
         started_at: row.start.started_at.clone(),
         waiting_in_foreground: is_foreground,

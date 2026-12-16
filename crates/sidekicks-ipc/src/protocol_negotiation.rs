@@ -15,8 +15,8 @@
 //! admitted; any other is refused `auth.token.invalid` and changes nothing latched.
 //!
 //! A caller the check reads as the daemon's own program run by a provider's hook is admitted
-//! whatever token its handshake carries, for the hook method alone: every other call on its
-//! connection, a repeated handshake among them, is refused `auth.callerRefused` before dispatch.
+//! for that provider's hook method and the ping. Every other call, including a repeated handshake,
+//! is refused `auth.callerRefused` before dispatch.
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -101,7 +101,7 @@ pub enum CallerAdmission {
     TokenRequired,
     /// The caller is the daemon's own program run by a provider's hook: admitted with no token,
     /// any token its handshake carries ignored, for the hook method alone.
-    ProviderHook,
+    ProviderHook(&'static str),
 }
 
 /// Answers how a handshake from this pinned process is admitted; the flag says whether the
@@ -152,7 +152,7 @@ enum Admission {
     /// By this start's session token.
     Token,
     /// By the caller's chain as a provider's hook, for the hook method alone.
-    ProviderHook,
+    ProviderHook(&'static str),
 }
 
 /// What a connection's first handshake carried, read when its caller read starts, so the outcome
@@ -219,9 +219,8 @@ impl FirstHandshake {
     ) -> Result<(LatchedHandshake, Admission), ConnectionRefusal> {
         let admission = match caller_admission {
             CallerAdmission::Refused => return Err(ConnectionRefusal::CallerRefused),
-            // The client a hook runs reads the token file as every client does; the token grants
-            // such a caller nothing more.
-            CallerAdmission::ProviderHook => Admission::ProviderHook,
+            // Even a token holder cannot use a provider hook connection for other calls.
+            CallerAdmission::ProviderHook(provider) => Admission::ProviderHook(provider),
             // A handshake that carries a token is admitted by that token alone.
             CallerAdmission::Signature if self.is_tokenless => Admission::Signature,
             CallerAdmission::Signature | CallerAdmission::TokenRequired => {
@@ -324,10 +323,10 @@ impl ProtocolNegotiator {
     fn refusal_of(
         &self,
         method: &str,
-        transport: TransportId,
+        context: &mut HandlerContext,
         registry: &MethodRegistry,
     ) -> Option<DomainError> {
-        match self.connections().get(&transport) {
+        match self.connections().get(&context.transport_id) {
             Some(ConnectionNegotiation::Refused(refusal)) => Some(refusal.error()),
             None | Some(ConnectionNegotiation::ReadingCaller(..)) => {
                 (method != CONNECTION_INITIALIZE_METHOD).then(|| {
@@ -337,9 +336,14 @@ impl ProtocolNegotiator {
                     )
                 })
             }
-            Some(ConnectionNegotiation::Latched(_, Admission::ProviderHook))
-                if method != ProviderHookCall::DESCRIPTOR.method
-                    && method != DaemonPing::DESCRIPTOR.method =>
+            Some(ConnectionNegotiation::Latched(_, Admission::ProviderHook(provider)))
+                if method == ProviderHookCall::DESCRIPTOR.method =>
+            {
+                context.hook_provider = Some(provider);
+                None
+            }
+            Some(ConnectionNegotiation::Latched(_, Admission::ProviderHook(_)))
+                if method != DaemonPing::DESCRIPTOR.method =>
             {
                 Some(DomainError::new(
                     PROVIDER_HOOK_ONLY_MESSAGE,
@@ -538,11 +542,11 @@ impl Dispatch for NegotiationGate {
     fn dispatch(
         &self,
         request: Request,
-        context: HandlerContext,
+        mut context: HandlerContext,
     ) -> BoxFuture<'static, Result<Reply, DispatchError>> {
         match self
             .negotiator
-            .refusal_of(&request.method, context.transport_id, &self.registry)
+            .refusal_of(&request.method, &mut context, &self.registry)
         {
             Some(refusal) => futures::future::ready(Err(DispatchError::Refused(refusal))).boxed(),
             None => self.next.dispatch(request, context),

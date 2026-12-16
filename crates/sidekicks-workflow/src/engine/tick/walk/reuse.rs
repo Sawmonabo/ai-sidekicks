@@ -16,7 +16,6 @@ use sidekicks_contracts::workflow::run::step::record::{WorkflowStepKey, Workflow
 use super::{ReusedStepRecord, RunGraph, RunWalk, WalkSkip, WalkSkipReason, WalkTurn};
 
 /// One settled step of an earlier run that a seeded walk replays in place of running its node.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct ReusedSeedStep {
     /// The node whose step it stands in for, a node of the walk's graph.
     pub(crate) node_id: WorkflowNodeId,
@@ -28,7 +27,6 @@ pub(crate) struct ReusedSeedStep {
 
 /// A settled step of the walk's own run that a walk rebuilt on another version settles again
 /// under its own key in place of running its node, answered as nothing new.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct KeptStep {
     /// The step, of a node of the walk's graph.
     pub(crate) step: WorkflowStepKey,
@@ -41,7 +39,6 @@ impl RunWalk {
     /// covers every place), feeds nothing from `sealed`, a node run's target's place, and replays
     /// `reused`: each node's steps in the order its earlier run executed them, the next one
     /// settling each time the walk readies that node.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn reusing(
         graph: Arc<RunGraph>,
         run_id: WorkflowRunId,
@@ -65,7 +62,6 @@ impl RunWalk {
     /// its execution indices go on after this walk's, and each step of `again`, a step of this walk
     /// to run again whose node `graph` holds, in execution order, is carried: the next step the new
     /// walk readies to run at its node takes its next attempt.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn rebuilt(
         &self,
         graph: Arc<RunGraph>,
@@ -97,7 +93,6 @@ impl RunWalk {
 
     /// The place's next kept step, where it keeps one, which `step`, just taken at `place` with
     /// the last execution index, gives way to: that index goes back, since no step takes it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) fn take_kept(&mut self, place: usize, step: &WorkflowStepKey) -> Option<KeptStep> {
         let kept = self.kept.get_mut(&place).and_then(VecDeque::pop_front)?;
         debug_assert_eq!(
@@ -111,7 +106,6 @@ impl RunWalk {
 
     /// `step`, just readied at `place` to run, at the next attempt `place` carries, where it
     /// carries one, its live entry renumbered with it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) fn carry_attempt(&mut self, place: usize, step: WorkflowStepKey) -> WorkflowStepKey {
         let Some(attempt) = self
             .carried_attempts
@@ -132,7 +126,6 @@ impl RunWalk {
     /// Settles `step`, just readied at `place` on `run_index` from `sources`, as the place's next
     /// earlier step, answering it in `turn` as a reused skip ahead of what its outputs ready, and
     /// answers whether the place had one left.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(super) fn replay_reused(
         &mut self,
         place: usize,
@@ -148,7 +141,7 @@ impl RunWalk {
             step: step.clone(),
             run_index,
             reason: WalkSkipReason::Reused(reused.record),
-            sources: sources.to_vec(),
+            sources: self.output_sources(step, &reused.output_lengths, sources.to_vec()),
             output_lengths: reused.output_lengths.clone(),
         });
         self.settle_into(step, &reused.output_lengths, turn);

@@ -65,6 +65,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "channel.noCommonProfile": "unimplemented",
   "cloud.accountNotEntitled": "permissionDenied",
   "cloud.githubRemoteRequired": "failedPrecondition",
+  "cloud.task.applyFailed": "failedPrecondition",
   "cloud.task.attemptMissing": "notFound",
   "cloud.task.diffUnsupported": "invalidArgument",
   "cloud.task.environmentRequired": "invalidArgument",
@@ -200,6 +201,8 @@ export const REFUSAL_CODE_CATEGORIES = {
   "session.alreadyClosed": "failedPrecondition",
   "session.attachment.refused": "invalidArgument",
   "session.changeRefused": "failedPrecondition",
+  "session.checkpoint.damaged": "failedPrecondition",
+  "session.checkpoint.notFound": "notFound",
   "session.checkpoint.superseded": "failedPrecondition",
   "session.conversion.incomplete": "internal",
   "session.conversion.refused": "failedPrecondition",
@@ -217,14 +220,21 @@ export const REFUSAL_CODE_CATEGORIES = {
   "session.permissionLevel.notOffered": "invalidArgument",
   "session.rebuilding": "unavailable",
   "session.recovery.refused": "failedPrecondition",
+  "session.restore.failed": "failedPrecondition",
+  "session.restore.fileGone": "failedPrecondition",
+  "session.restore.messageMissing": "failedPrecondition",
   "session.reviewNote.notFound": "notFound",
   "session.search.cursorUnresolvable": "invalidArgument",
   "session.sideQuestion.refused": "failedPrecondition",
   "session.workingFolder.identityMismatch": "failedPrecondition",
   "session.workingFolder.missing": "failedPrecondition",
   "session.worktree.branchGone": "failedPrecondition",
+  "skill.fileUnreadable": "failedPrecondition",
+  "skill.idempotencyConflict": "invalidArgument",
   "skill.nameTaken": "alreadyExists",
   "skill.nameTooLong": "invalidArgument",
+  "skill.notFound": "notFound",
+  "skill.notUtf8": "failedPrecondition",
   "skill.pathRefused": "invalidArgument",
   "skill.writeRefused": "failedPrecondition",
   "system.internalError": "internal",
@@ -360,6 +370,7 @@ export type RefusalCode =
   | "channel.noCommonProfile"
   | "cloud.accountNotEntitled"
   | "cloud.githubRemoteRequired"
+  | "cloud.task.applyFailed"
   | "cloud.task.attemptMissing"
   | "cloud.task.diffUnsupported"
   | "cloud.task.environmentRequired"
@@ -495,6 +506,8 @@ export type RefusalCode =
   | "session.alreadyClosed"
   | "session.attachment.refused"
   | "session.changeRefused"
+  | "session.checkpoint.damaged"
+  | "session.checkpoint.notFound"
   | "session.checkpoint.superseded"
   | "session.conversion.incomplete"
   | "session.conversion.refused"
@@ -512,14 +525,21 @@ export type RefusalCode =
   | "session.permissionLevel.notOffered"
   | "session.rebuilding"
   | "session.recovery.refused"
+  | "session.restore.failed"
+  | "session.restore.fileGone"
+  | "session.restore.messageMissing"
   | "session.reviewNote.notFound"
   | "session.search.cursorUnresolvable"
   | "session.sideQuestion.refused"
   | "session.workingFolder.identityMismatch"
   | "session.workingFolder.missing"
   | "session.worktree.branchGone"
+  | "skill.fileUnreadable"
+  | "skill.idempotencyConflict"
   | "skill.nameTaken"
   | "skill.nameTooLong"
+  | "skill.notFound"
+  | "skill.notUtf8"
   | "skill.pathRefused"
   | "skill.writeRefused"
   | "system.internalError"

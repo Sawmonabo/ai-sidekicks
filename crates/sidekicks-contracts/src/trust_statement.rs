@@ -248,7 +248,7 @@ pub enum TrustStatementSignature {
         /// The device.
         device_id: DeviceId,
         /// The signature over the canonical bytes, standard base64. P-256: the 64-byte `r ‖ s`
-        /// (CryptoKit's `rawRepresentation`, WebCrypto's form).
+        /// (`CryptoKit`'s `rawRepresentation`, `WebCrypto`'s form).
         signature: Base64Text<1, SIGNATURE_PART_MAX_LEN>,
     },
     /// A machine key's signature.

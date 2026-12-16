@@ -25,7 +25,7 @@ use crate::session::rules::{
     settings_path,
 };
 use crate::session::settings_file::{ClaudeSettingsSources, list_managed_settings_files};
-use crate::spawn::one_shot_command::run_claude_one_shot;
+use crate::spawn::one_shot_command::{ClaudeCommandInput, run_claude_one_shot};
 
 /// The arguments after the Claude Code command that print its checks.
 const CLAUDE_DOCTOR_ARGUMENTS: [&str; 1] = ["doctor"];
@@ -275,7 +275,7 @@ async fn run_claude_doctor(
             account_home,
             working_folder,
             Some(&mut |chunk: &[u8]| output.push(chunk)),
-            false,
+            ClaudeCommandInput::Closed,
         ),
     )
     .await;

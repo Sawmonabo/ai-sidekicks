@@ -259,7 +259,7 @@ async fn dial_once(
         .await
         .map_err(classify_dial_failure)?;
     let (stream, hold) = provider_services
-        .hold_serving(stream)
+        .hold_serving(crate::DESCRIPTOR.id, stream)
         .await
         .map_err(|error| {
             DialAttemptError::Failed(transport_failure(

@@ -1,0 +1,826 @@
+//! Provider operations over the driver’s process and session services.
+
+use std::error::Error;
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
+
+use futures::FutureExt;
+use futures::future::{BoxFuture, ready};
+use secrecy::SecretString;
+use serde_json::{Map, Value};
+use sidekicks_contracts::machine::settings::ProviderRowValues;
+use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::declaration::{ProviderRow, ProviderSessionOption};
+use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
+use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
+use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
+use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
+use sidekicks_contracts::run::queue::QueuedSkillPick;
+use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
+use sidekicks_contracts::session::controls::methods::TerminalProviderSession;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_provider::cloud::ProviderCloudTasks;
+use sidekicks_provider::command::channel::stop::StoppedCommandParties;
+use sidekicks_provider::command::helper_background::HelperBackgroundParams;
+use sidekicks_provider::driver::agent_tools::AgentToolCaller;
+use sidekicks_provider::driver::context_window::CompactionSetting;
+use sidekicks_provider::driver::contract::ProviderDriver;
+use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
+use sidekicks_provider::driver::contract::params_and_results::{
+    ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, LeadBindingCheckParams,
+    LeadReadParams, ListModelsParams, ListModesParams, ListProviderCommandsParams, ObservedBinding,
+    ProviderCommandsSubscription, ProviderReportedLevel, RespondToRequestParams,
+    SessionProcessState, StartRunParams,
+};
+use sidekicks_provider::driver::contract::plan_verdict::{
+    AnswerPlanParams, PlanVerdictAnswer, answer_plan_holding_no_request,
+};
+use sidekicks_provider::driver::contract::sign_in::{
+    McpServerAddressRead, McpServerAddressReading, McpSignInEntryReading, ProviderSignInTakeover,
+    ProviderSignInTakeoverRequest,
+};
+use sidekicks_provider::driver::daemon_stop::DaemonStopIntent;
+use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
+use sidekicks_provider::driver::idle_sleep::{IdleSleepHolds, SessionSleepState};
+use sidekicks_provider::driver::mcp_server::read::{
+    McpServersReadRequest, ProviderMcpServersReading,
+};
+use sidekicks_provider::driver::mcp_server::resources::{McpResourceReadSource, McpResourceSource};
+use sidekicks_provider::driver::mcp_server::session_switch::SessionMcpServers;
+use sidekicks_provider::driver::mcp_server::write::{
+    McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
+};
+use sidekicks_provider::driver::message_handing::{HandMoment, MessageHanding, NextTurnHandMoment};
+use sidekicks_provider::driver::record_reading::{ReadRecordParams, RecordReading};
+use sidekicks_provider::driver::rewind::{
+    RewindConversationParams, RewindConversationResult, RewindTargetAsk, RewindTargetPresence,
+};
+use sidekicks_provider::driver::run_control::{
+    AnswerProviderChoiceParams, AnswerProviderChoiceResult, ApplyInterventionParams,
+    ApplyInterventionResponse, FasterModelRetryOutcome, FasterModelRetryParams,
+    FindTakenMessagesParams, HelperStopOutcome, HelperStopParams, InterruptRunRequest,
+    OverrideDenialParams, PauseRunParams, PickedSkill, ReattachHelpersParams, ResumeRunOutcome,
+    ResumeRunParams, TakenMessages, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
+};
+use sidekicks_provider::driver::session_control::{
+    AnswerSessionCommandParams, AskSideQuestionParams, ClearSessionGoalParams, CloseSessionParams,
+    CreateSessionParams, DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult,
+    EndKeptTurnsParams, ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding,
+    MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildChange,
+    ProviderCommandsListener, ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams,
+    RevokeRuleParams, SetSessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
+    StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
+    UpdateSessionModeParams,
+};
+use sidekicks_provider::driver::session_messages::{
+    SessionMessageDelivery, SessionMessageSent, SessionWaitWording, compose_waiting_on_text,
+};
+use sidekicks_provider::driver::task_list::{TaskListChange, ToolCallRecord};
+use sidekicks_provider::port::running_command_publisher::{
+    RunningCommandParams, StopCommandParams, WriteCommandInputParams, command_act_unsupported,
+};
+use sidekicks_provider::port::session_inbox_address::SessionInboxAddresser;
+use sidekicks_provider::pricing::receiver::TelemetryExportReader;
+use sidekicks_provider::pricing::rule::RequestPricer;
+
+use crate::delivery::turn_readings::read_codex_task_list_change;
+use crate::lifecycle::CodexDriver;
+use crate::mcp::compose_codex_mcp_entry;
+use crate::mcp::sign_in::{
+    read_codex_owner_client_secret, read_codex_server_addresses, read_codex_sign_in_entry,
+    sign_in_with_codex_client,
+};
+use crate::messages::compose_codex_end_your_turn_text;
+use crate::permission_level::list_codex_modes;
+
+use crate::pricing;
+
+/// Codex takes a message the run queue hands a running turn as a steer between its steps, has no
+/// verb that takes one back, keeps nothing past its run, marks no message as priority, and holds
+/// no message for after the turn, so the queue keeps a next turn's message until the turn ends.
+const CODEX_MESSAGE_HANDING: MessageHanding = MessageHanding {
+    hands_at: HandMoment::AtToolBoundary,
+    can_withdraw: false,
+    kept_by_process: false,
+    reads_priority_message: false,
+    hands_next_turn_at: NextTurnHandMoment::AtTurnEnd,
+};
+
+/// The session options the Codex driver declares: none.
+const CODEX_SESSION_OPTIONS: &[ProviderSessionOption] = &[];
+
+impl ProviderDriver for CodexDriver {
+    fn cloud_tasks(&self) -> Option<ProviderCloudTasks> {
+        Some(ProviderCloudTasks::Tasks(self.account_legs.clone()))
+    }
+
+    fn create_session(
+        &self,
+        params: CreateSessionParams,
+    ) -> BoxFuture<'_, Result<ProviderSessionHandle, DriverError>> {
+        self.create_session(params).boxed()
+    }
+
+    fn resume_session(
+        &self,
+        params: ResumeSessionParams,
+    ) -> BoxFuture<'_, Result<DriverResumeResult, DriverError>> {
+        self.resume_session(params).boxed()
+    }
+
+    fn end_kept_turns(
+        &self,
+        params: EndKeptTurnsParams,
+    ) -> BoxFuture<'_, Result<KeptTurnsEnding, DriverError>> {
+        self.end_kept_turns(params).map(Ok).boxed()
+    }
+
+    fn settle_session(&self, session_id: SessionId) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.settle_session(session_id).boxed()
+    }
+
+    fn start_run(&self, params: StartRunParams) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.start_run(params).boxed()
+    }
+
+    fn interrupt_run(&self, params: InterruptRunRequest) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.interrupt_run(params).boxed()
+    }
+
+    fn apply_intervention(
+        &self,
+        params: ApplyInterventionParams,
+    ) -> BoxFuture<'_, Result<ApplyInterventionResponse, DriverError>> {
+        async move {
+            let parts = self.run_parts(params.target_run_id())?;
+            parts.run_control.apply_intervention(params).await
+        }
+        .boxed()
+    }
+
+    fn fork_session(
+        &self,
+        params: ForkSessionParams,
+    ) -> BoxFuture<'_, Result<ProviderSessionHandle, DriverError>> {
+        async move { Ok(self.parts()?.establishment.fork_session(params).await?) }.boxed()
+    }
+
+    fn move_session_to_fork(
+        &self,
+        params: MoveSessionToForkParams,
+    ) -> BoxFuture<'_, Result<MoveSessionToForkResult, DriverError>> {
+        self.move_session_to_fork(params).boxed()
+    }
+
+    fn rewind_conversation(
+        &self,
+        params: RewindConversationParams,
+    ) -> BoxFuture<'_, Result<RewindConversationResult, DriverError>> {
+        async move { Ok(self.parts()?.rewind.rewind(&params).await?) }.boxed()
+    }
+
+    // A stale listing can omit a recent turn, so only a confirmed cut proves it gone.
+    // Search by the recorded turn id or the message id that a fork preserves.
+    fn read_rewind_target(
+        &self,
+        params: RewindConversationParams,
+    ) -> BoxFuture<'_, Result<RewindTargetPresence, DriverError>> {
+        async move { Ok(self.parts()?.rewind.read_target(&params).await?) }.boxed()
+    }
+
+    // The ask reads the driver's record and Codex's listing and cuts nothing, so a retried undo
+    // learns before anything stops whether its cut was made or went past its point.
+    fn rewind_target_ask(&self) -> RewindTargetAsk {
+        RewindTargetAsk::BeforeCut
+    }
+
+    // The driver reads a message cut away only from its own record, which the cut Codex applied,
+    // or the refused cut that showed it made, already brought to the cut, so nothing is left.
+    fn adopt_conversation_rewind(
+        &self,
+        _params: RewindConversationParams,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        async { Ok(()) }.boxed()
+    }
+
+    fn respond_to_request(
+        &self,
+        params: RespondToRequestParams,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.respond_to_request(params).boxed()
+    }
+
+    fn answer_plan(
+        &self,
+        params: AnswerPlanParams,
+    ) -> BoxFuture<'_, Result<PlanVerdictAnswer, DriverError>> {
+        // Codex holds no request for a plan.
+        answer_plan_holding_no_request(self, params).boxed()
+    }
+
+    fn override_denial(
+        &self,
+        params: OverrideDenialParams,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        async move {
+            let parts = self.run_parts(params.run_id)?;
+            Ok(parts.controls.override_denial(params).await?)
+        }
+        .boxed()
+    }
+
+    fn pause_run(&self, params: PauseRunParams) -> BoxFuture<'_, Result<(), DriverError>> {
+        async move {
+            let parts = self.run_parts(params.run_id)?;
+            Ok(parts.run_control.pause_run(params).await?)
+        }
+        .boxed()
+    }
+
+    fn resume_run(
+        &self,
+        params: ResumeRunParams,
+    ) -> BoxFuture<'_, Result<ResumeRunOutcome, DriverError>> {
+        async move {
+            let parts = self.run_parts(params.run_id)?;
+            parts.run_control.resume_run(params).await
+        }
+        .boxed()
+    }
+
+    fn read_record_after(
+        &self,
+        params: ReadRecordParams,
+    ) -> BoxFuture<'_, Result<RecordReading, DriverError>> {
+        self.read_record_after(params).boxed()
+    }
+
+    fn release_resumed_deliveries(
+        &self,
+        session_id: SessionId,
+        written_item_ids: std::collections::BTreeSet<String>,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.release_resumed_deliveries(session_id, written_item_ids)
+            .boxed()
+    }
+
+    fn find_taken_messages(
+        &self,
+        params: FindTakenMessagesParams,
+    ) -> BoxFuture<'_, Result<TakenMessages, DriverError>> {
+        self.find_taken_messages(params).boxed()
+    }
+
+    fn withdraw_queued_message(
+        &self,
+        params: WithdrawQueuedMessageParams,
+    ) -> BoxFuture<'_, Result<WithdrawQueuedMessageResult, DriverError>> {
+        ready(
+            self.run_parts(params.run_id)
+                .map(|parts| parts.run_control.withdraw_message(&params)),
+        )
+        .boxed()
+    }
+
+    fn message_handing(&self) -> MessageHanding {
+        CODEX_MESSAGE_HANDING
+    }
+
+    fn starts_process(
+        &self,
+        session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, bool> {
+        self.starts_process(session_id, provider_account_id).boxed()
+    }
+
+    fn resolve_skill_picks(
+        &self,
+        session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+        picks: Vec<QueuedSkillPick>,
+    ) -> BoxFuture<'_, Result<Vec<PickedSkill>, DriverError>> {
+        self.resolve_skill_picks(session_id, provider_account_id, picks)
+            .boxed()
+    }
+
+    // Codex holds no run on a refusal or a usage-credits choice.
+    fn answer_provider_choice(
+        &self,
+        _params: AnswerProviderChoiceParams,
+    ) -> BoxFuture<'_, Result<AnswerProviderChoiceResult, DriverError>> {
+        ready(Ok(AnswerProviderChoiceResult::NotPending {})).boxed()
+    }
+
+    fn retry_turn_on_faster_model(
+        &self,
+        params: FasterModelRetryParams,
+    ) -> BoxFuture<'_, Result<FasterModelRetryOutcome, DriverError>> {
+        async move { Ok(self.run_parts(params.run_id)?.retries.retry(params).await?) }.boxed()
+    }
+
+    fn read_lead(
+        &self,
+        params: LeadReadParams,
+    ) -> BoxFuture<'_, Result<ProviderLeadReadResponse, DriverError>> {
+        self.read_lead(params).boxed()
+    }
+
+    fn read_starting_level(
+        &self,
+        params: StartingLevelParams,
+    ) -> BoxFuture<'_, Result<StartingLevel, DriverError>> {
+        self.read_starting_level(params).boxed()
+    }
+
+    fn update_permission_level(
+        &self,
+        params: UpdatePermissionLevelParams,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.update_permission_level(params).boxed()
+    }
+
+    fn revoke_rule(&self, params: RevokeRuleParams) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.revoke_rule(params).boxed()
+    }
+
+    fn restart_session(
+        &self,
+        params: ResumeSessionParams,
+    ) -> BoxFuture<'_, Result<DriverResumeResult, DriverError>> {
+        self.restart_session(params).boxed()
+    }
+
+    fn move_to_provider_build(
+        &self,
+        change: ProviderBuildChange,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.move_to_provider_build(&change);
+        ready(Ok(())).boxed()
+    }
+
+    fn purge_session(&self, params: PurgeSessionParams) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.purge_session(params).boxed()
+    }
+
+    fn set_session_goal(
+        &self,
+        params: SetSessionGoalParams,
+    ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>> {
+        async move { Ok(self.parts()?.goals.set(params).await?) }.boxed()
+    }
+
+    fn clear_session_goal(
+        &self,
+        params: ClearSessionGoalParams,
+    ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>> {
+        async move { Ok(self.parts()?.goals.clear(params).await?) }.boxed()
+    }
+
+    fn close_session(&self, params: CloseSessionParams) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.close_session(params).boxed()
+    }
+
+    fn settle_held_tool_calls(
+        &self,
+        _params: SettleHeldToolCallsParams,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        // Codex holds no call in the background; its long calls ride the daemon's route.
+        async { Ok(()) }.boxed()
+    }
+
+    fn name_session(
+        &self,
+        params: NameSessionParams,
+    ) -> BoxFuture<'_, Result<Option<String>, DriverError>> {
+        self.name_session(params).boxed()
+    }
+
+    fn tell_session_name(
+        &self,
+        session_id: SessionId,
+        name: String,
+        is_automatic: bool,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.tell_session_name(session_id, name, is_automatic)
+            .boxed()
+    }
+
+    fn list_models(
+        &self,
+        params: ListModelsParams,
+    ) -> BoxFuture<'_, Result<Vec<ProviderModel>, DriverError>> {
+        self.list_models(params).boxed()
+    }
+
+    // Codex declares no session options.
+    fn check_lead_binding(&self, params: LeadBindingCheckParams) -> Result<(), DriverError> {
+        ProviderAxisInvalid::check_options(
+            params.agent_id,
+            params.options.as_ref(),
+            CODEX_SESSION_OPTIONS,
+        )
+        .map_err(DriverError::from)
+    }
+
+    fn list_modes(
+        &self,
+        _params: ListModesParams,
+    ) -> BoxFuture<'_, Result<Vec<ProviderMode>, DriverError>> {
+        ready(Ok(list_codex_modes())).boxed()
+    }
+
+    fn get_capabilities(&self) -> BoxFuture<'_, Result<GetCapabilitiesResult, DriverError>> {
+        self.get_capabilities().boxed()
+    }
+
+    fn read_mcp_servers(
+        &self,
+        request: McpServersReadRequest,
+    ) -> BoxFuture<'_, Result<ProviderMcpServersReading, DriverError>> {
+        self.read_mcp_servers(request).boxed()
+    }
+
+    fn observe_mcp_server(
+        &self,
+        binding: McpServerBindingRef,
+    ) -> BoxFuture<'_, Result<McpServerObserved, DriverError>> {
+        async move {
+            self.observe_mcp_server(&binding)
+                .await
+                .map_err(DriverError::from)
+        }
+        .boxed()
+    }
+
+    fn compose_mcp_server(
+        &self,
+        binding: &McpWritableBindingRef,
+        config: &McpServerConfigInput,
+        before: &McpServerObserved,
+    ) -> Result<McpServerEntry, McpServerWriteRefusal> {
+        compose_codex_mcp_entry(binding, config, &before.entry)
+    }
+
+    fn write_mcp_server(
+        &self,
+        write: McpServerWrite,
+        before: McpServerObserved,
+    ) -> BoxFuture<'_, McpServerWriteOutcome> {
+        async move { self.write_mcp_server(&write, &before).await }.boxed()
+    }
+
+    fn list_mcp_resources(
+        &self,
+        session_id: SessionId,
+        server_name: McpServerName,
+    ) -> BoxFuture<'_, Result<McpResourceSource, DriverError>> {
+        self.list_mcp_resources(session_id, server_name).boxed()
+    }
+
+    fn read_mcp_resource(
+        &self,
+        session_id: SessionId,
+        server_name: McpServerName,
+        uri: String,
+    ) -> BoxFuture<'_, Result<McpResourceReadSource, DriverError>> {
+        self.read_mcp_resource(session_id, server_name, uri).boxed()
+    }
+
+    fn compact_context(
+        &self,
+        params: CompactContextParams,
+    ) -> BoxFuture<'_, Result<CompactionAnswer, DriverError>> {
+        self.compact_context(params).boxed()
+    }
+
+    fn when_turn_changes(&self, session_id: SessionId) -> BoxFuture<'static, ()> {
+        self.when_turn_changes(session_id)
+    }
+
+    fn list_provider_commands(
+        &self,
+        params: ListProviderCommandsParams,
+    ) -> BoxFuture<'_, Result<ProviderCommandBindingGroup, DriverError>> {
+        self.list_provider_commands(params).boxed()
+    }
+
+    fn list_known_names(
+        &self,
+        params: KnownNamesParams,
+    ) -> BoxFuture<'_, Result<ProviderKnownNames, DriverError>> {
+        self.list_known_names(params).boxed()
+    }
+
+    fn stop_command(
+        &self,
+        params: StopCommandParams,
+    ) -> BoxFuture<'_, Result<StoppedCommandParties, DriverError>> {
+        self.stop_command(params).boxed()
+    }
+
+    fn move_command_to_background(
+        &self,
+        params: RunningCommandParams,
+    ) -> BoxFuture<'_, Result<bool, DriverError>> {
+        std::future::ready(Err(command_act_unsupported(&params.command_id).into())).boxed()
+    }
+
+    fn move_helper_to_background(
+        &self,
+        params: HelperBackgroundParams,
+    ) -> BoxFuture<'_, Result<bool, DriverError>> {
+        async move {
+            let parts = self.run_parts(params.run_id)?;
+            parts.run_control.move_helper_to_background(params).await
+        }
+        .boxed()
+    }
+
+    fn write_command_input(
+        &self,
+        params: WriteCommandInputParams,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.write_command_input(params).boxed()
+    }
+
+    // Sleeping a session cannot free the service its account shares.
+    fn idle_sleep_holds(
+        &self,
+        _session_id: SessionId,
+    ) -> BoxFuture<'_, Result<IdleSleepHolds, DriverError>> {
+        ready(Ok(IdleSleepHolds::default())).boxed()
+    }
+
+    fn sleep_session(
+        &self,
+        _session_id: SessionId,
+    ) -> BoxFuture<'_, Result<SessionSleepState, DriverError>> {
+        ready(Ok(SessionSleepState::Awake)).boxed()
+    }
+
+    fn wake_session(
+        &self,
+        _session_id: SessionId,
+    ) -> BoxFuture<'_, Result<SessionSleepState, DriverError>> {
+        ready(Ok(SessionSleepState::Awake)).boxed()
+    }
+
+    fn task_list_change(&self, call: &ToolCallRecord<'_>) -> Option<TaskListChange> {
+        read_codex_task_list_change(call)
+    }
+
+    fn stop_helper_at_token_limit(
+        &self,
+        params: HelperStopParams,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.stop_helper_at_token_limit(params).boxed()
+    }
+
+    fn stop_child_run(
+        &self,
+        params: HelperStopParams,
+    ) -> BoxFuture<'_, Result<HelperStopOutcome, DriverError>> {
+        async move {
+            let parts = self.run_parts(params.run_id)?;
+            Ok(parts.run_control.stop_child_run(&params).await?)
+        }
+        .boxed()
+    }
+
+    fn reattach_helpers(
+        &self,
+        params: ReattachHelpersParams,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        async move {
+            let parts = self.parts()?;
+            Ok(parts
+                .run_control
+                .reattach_helpers(&params, &parts.ports.usage)
+                .await?)
+        }
+        .boxed()
+    }
+
+    fn observed_binding_for(&self, session_id: &SessionId) -> ObservedBinding {
+        self.sessions.views.observed_binding(*session_id)
+    }
+
+    // Codex reports a level only where it fell back from the profile the session's level asked for.
+    fn reported_level(&self, session_id: &SessionId) -> Option<ProviderReportedLevel> {
+        self.sessions.views.reported_level(*session_id)
+    }
+
+    fn read_rows(
+        &self,
+        app_values: ProviderRowValues,
+    ) -> BoxFuture<'_, Result<Vec<ProviderRow>, DriverError>> {
+        ready(Ok(self.read_rows(&app_values))).boxed()
+    }
+
+    fn row_defaults(&self) -> ProviderRowValues {
+        CodexDriver::row_defaults()
+    }
+
+    fn apply_row_value(
+        &self,
+        params: ApplyRowValueParams,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.apply_row_value(params).boxed()
+    }
+
+    fn session_options(&self) -> BoxFuture<'_, Result<Vec<ProviderSessionOption>, DriverError>> {
+        ready(Ok(CODEX_SESSION_OPTIONS.to_vec())).boxed()
+    }
+
+    fn session_process_state(&self, session_id: &SessionId) -> SessionProcessState {
+        self.session_process_state(*session_id)
+    }
+
+    fn update_auto_compact(
+        &self,
+        session_id: SessionId,
+        setting: Option<CompactionSetting>,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.update_auto_compact(session_id, setting).boxed()
+    }
+
+    fn update_session_mode(
+        &self,
+        params: UpdateSessionModeParams,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.update_session_mode(params).boxed()
+    }
+
+    fn answer_session_command(
+        &self,
+        params: AnswerSessionCommandParams,
+    ) -> BoxFuture<'_, Result<SessionCommandAnswer, DriverError>> {
+        self.answer_session_command(params).boxed()
+    }
+
+    fn ask_side_question(
+        &self,
+        params: AskSideQuestionParams,
+    ) -> BoxFuture<'_, Result<Option<FreeFormText<{ usize::MAX }>>, DriverError>> {
+        self.ask_side_question(params).boxed()
+    }
+
+    fn export_handover_brief(
+        &self,
+        params: ExportHandoverBriefParams,
+    ) -> BoxFuture<'_, Result<DriverHandoverBriefResult, DriverError>> {
+        self.export_handover_brief(params).boxed()
+    }
+
+    fn subscribe_provider_commands(
+        &self,
+        params: SubscribeProviderCommandsParams,
+        listener: ProviderCommandsListener,
+    ) -> ProviderCommandsSubscription {
+        self.sessions.provider_commands.subscribe(
+            params.session_id,
+            params.provider_account_id,
+            listener,
+        )
+    }
+
+    fn shutdown(
+        &self,
+        intent: DaemonStopIntent,
+        deadline: tokio::time::Instant,
+    ) -> BoxFuture<'_, ()> {
+        self.shutdown(intent, deadline).boxed()
+    }
+
+    // A Codex session takes a message through the daemon's own steer and turn start, never
+    // through an inbox of its own.
+    fn session_inbox_addresser(&self) -> Option<Arc<dyn SessionInboxAddresser>> {
+        None
+    }
+
+    fn deliver_session_message(
+        &self,
+        delivery: SessionMessageDelivery,
+    ) -> BoxFuture<'_, Result<SessionMessageSent, DriverError>> {
+        self.deliver_session_message(delivery).boxed()
+    }
+
+    // Codex answers a wait's call at once and wakes the caller with a message later, so it words
+    // the line ending the caller's turn and the listing, never a held call's end.
+    fn compose_session_wait_text(&self, wording: SessionWaitWording) -> Option<String> {
+        match wording {
+            SessionWaitWording::Called { name } => Some(compose_codex_end_your_turn_text(&name)),
+            SessionWaitWording::Ended { .. } => None,
+            SessionWaitWording::Pending { awaited, now } => {
+                Some(compose_waiting_on_text(&awaited, now))
+            }
+        }
+    }
+
+    fn account_legs(&self) -> Arc<dyn ProviderAccountLegs> {
+        Arc::clone(&self.account_legs) as _
+    }
+
+    // The service stops on the driver's tracked tasks.
+    fn forget_account(&self, provider_account_id: &ProviderAccountId) {
+        let _stopping = self.account_legs.forget_account(provider_account_id);
+        self.model_windows.forget_account(provider_account_id);
+    }
+
+    fn expire_account_home_diagnostics(
+        &self,
+        home: &Path,
+        cutoff: SystemTime,
+    ) -> Result<u64, Box<dyn Error + Send + Sync>> {
+        self.log_expiry
+            .expire(home, cutoff, || self.registry.is_home_quiet(home))
+    }
+
+    fn running_service_log_files(&self) -> io::Result<Vec<PathBuf>> {
+        self.registry.running_service_log_files()
+    }
+
+    fn list_terminal_sessions(
+        &self,
+    ) -> BoxFuture<'_, Result<Vec<TerminalProviderSession>, DriverError>> {
+        async move { Ok(self.registry.list_terminal_sessions().await?) }.boxed()
+    }
+
+    fn sign_in_with_own_client(
+        &self,
+        request: ProviderSignInTakeoverRequest,
+    ) -> BoxFuture<'_, Result<ProviderSignInTakeover, DriverError>> {
+        sign_in_with_codex_client(&self.registry, &self.project_rules.home_folder, request).boxed()
+    }
+
+    fn remove_left_sign_in_folders(&self) -> BoxFuture<'_, Result<(), DriverError>> {
+        async move {
+            sidekicks_std::file::remove_tree_awaited(&self.registry.mcp_sign_in_folder())
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))
+        }
+        .boxed()
+    }
+
+    fn private_file_folders(&self) -> Vec<PathBuf> {
+        vec![self.registry.service_record_folder()]
+    }
+
+    fn request_pricer(&self) -> Option<Arc<dyn RequestPricer>> {
+        Some(Arc::new(pricing::CodexRequestPricer))
+    }
+
+    fn telemetry_export_reader(&self) -> Option<Arc<dyn TelemetryExportReader>> {
+        Some(Arc::clone(&self.exports) as _)
+    }
+
+    fn session_mcp_servers(&self) -> Option<Arc<dyn SessionMcpServers>> {
+        Some(Arc::clone(&self.session_servers) as _)
+    }
+
+    fn read_mcp_server_addresses(
+        &self,
+        requests: Vec<McpServerAddressRead>,
+    ) -> BoxFuture<'_, Vec<Result<McpServerAddressReading, DriverError>>> {
+        read_codex_server_addresses(&self.registry, &self.project_rules.home_folder, requests)
+            .boxed()
+    }
+
+    fn read_mcp_owner_client_secret(
+        &self,
+        request: McpServerAddressRead,
+    ) -> BoxFuture<'_, Result<Option<SecretString>, DriverError>> {
+        read_codex_owner_client_secret(&self.registry, &self.project_rules.home_folder, request)
+            .boxed()
+    }
+
+    fn read_mcp_sign_in_entry(
+        &self,
+        request: McpServerAddressRead,
+        is_owner_client_secret_read: bool,
+    ) -> BoxFuture<'_, Result<McpSignInEntryReading, DriverError>> {
+        read_codex_sign_in_entry(
+            &self.registry,
+            &self.project_rules.home_folder,
+            request,
+            is_owner_client_secret_read,
+        )
+        .boxed()
+    }
+
+    fn calling_run(
+        &self,
+        session_id: SessionId,
+        call_meta: Map<String, Value>,
+    ) -> BoxFuture<'_, Option<AgentToolCaller>> {
+        ready(self.calling_run(session_id, call_meta)).boxed()
+    }
+}

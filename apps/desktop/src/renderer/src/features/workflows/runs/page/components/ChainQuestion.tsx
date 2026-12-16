@@ -6,7 +6,7 @@ import type {
   WorkflowChainRoot,
 } from "@ai-sidekicks/contracts/workflow/run/records";
 
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
 import { formatCount, formatDayClock } from "#renderer/lib/wire/figures.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -142,7 +142,9 @@ function OpenChainQuestion(props: {
           </ActionButton>
         ))}
       </div>
-      {answer.state.kind === "refused" ? <InlineRefusal {...answer.state.refusal} /> : null}
+      {answer.state.kind === "refused" ? (
+        <WorkflowRefusal action="answer the chain question" refusal={answer.state.refusal} />
+      ) : null}
     </div>
   );
 }

@@ -9,10 +9,12 @@ use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use rmcp::model::Prompt;
+use rmcp::model::{ContentBlock, GetPromptRequestParams, Prompt, ResourceContents};
+use sidekicks_contracts::session::controls::methods::SessionMcpPromptReadRequest;
+
 use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_contracts::provider::driver::commands::{
-    ProviderCommandBinding, ProviderCommandEntry,
+    ProviderCommandBinding, ProviderCommandEntry, ProviderPromptArgument,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::{ComposedText, FreeFormText};
@@ -65,6 +67,51 @@ impl PromptWatchers {
                 listeners.remove(&session_id);
             }
         }
+    }
+}
+
+impl McpClient {
+    /// Reads all text in one prompt, refusing partial content and missing connections.
+    pub async fn read_prompt(
+        &self,
+        request: SessionMcpPromptReadRequest,
+    ) -> Result<ComposedText, Box<dyn std::error::Error + Send + Sync>> {
+        let connection = self
+            .session_connections(request.session_id)
+            .into_iter()
+            .find(|connection| connection.scope.server_name == request.server_name)
+            .ok_or("The tool server is no longer connected")?;
+        let mut params = GetPromptRequestParams::new(request.name.as_str());
+        if !request.arguments.as_map().is_empty() {
+            params = params.with_arguments(
+                request
+                    .arguments
+                    .into_map()
+                    .into_iter()
+                    .map(|(name, value)| (name, serde_json::Value::String(value)))
+                    .collect(),
+            );
+        }
+        let result = tokio::time::timeout(
+            super::requests::ORDINARY_REQUEST_TIMEOUT,
+            connection.requests.peer.get_prompt(params),
+        )
+        .await??;
+        let mut blocks = Vec::new();
+        for message in result.messages {
+            blocks.push(match message.content {
+                ContentBlock::Text(content) => content.text,
+                ContentBlock::Resource(resource) => match resource.resource {
+                    ResourceContents::TextResourceContents { text, .. } => text,
+                    _ => return Err("The prompt includes a binary resource".into()),
+                },
+                ContentBlock::ResourceLink(resource) => resource.uri,
+                _ => return Err("The prompt contains non-text content".into()),
+            });
+        }
+        ComposedText::new(blocks.join("\n\n"))
+            .filter(|text| !text.as_str().contains('\0'))
+            .ok_or_else(|| "The prompt has no usable text".into())
     }
 }
 
@@ -124,6 +171,17 @@ fn prompt_entry(
     server: &McpServerName,
     binding: &ProviderCommandBinding,
 ) -> Option<ProviderCommandEntry> {
+    let arguments = prompt
+        .arguments
+        .as_deref()
+        .unwrap_or_default()
+        .iter()
+        .map(|argument| ProviderPromptArgument {
+            name: argument.name.clone(),
+            required: argument.required.unwrap_or_default(),
+            description: argument.description.clone(),
+        })
+        .collect();
     let argument_hint = prompt
         .arguments
         .filter(|arguments| !arguments.is_empty())
@@ -145,6 +203,8 @@ fn prompt_entry(
         enabled: None,
         binding: binding.clone(),
         server: server.clone(),
+        call_form: None,
+        arguments,
         title: prompt.title.and_then(ComposedText::new),
     })
 }

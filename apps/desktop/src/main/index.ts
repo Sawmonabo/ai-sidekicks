@@ -33,6 +33,7 @@ import { fixtureLaunchSwitches, type FixtureLaunch } from "#shared/fixture-launc
 import { ConsoleThemeReport } from "./appearance/console-theme-report.js";
 import { KeptAppearance } from "./appearance/kept-record.js";
 import { APPEARANCE_FILE_NAME, AppearanceRecordFile } from "./appearance/record-file.js";
+import { installMicrophonePermission } from "./windows/microphone.js";
 import { readAppFacts } from "./bridge/app-facts.js";
 import { answerFilePathAsk } from "./bridge/daemon.js";
 import { FilePathRefs } from "./bridge/file-path/refs.js";
@@ -394,6 +395,7 @@ function startApplication(): void {
 
       // `did-finish-load` is registered in `beforeLoad` because the load starts inside the
       // factory; a listener attached afterward would depend on Electron's event timing.
+      installMicrophonePermission(openWindows, operatingSystem);
       openWindows.openHiddenWindow({
         // The app's facts and any fixture launch reach the console document as renderer switches,
         // which the preload reads once, before the page's first render.

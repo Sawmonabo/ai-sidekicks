@@ -21,6 +21,7 @@ use sidekicks_store::database::stored_column::{
 use strum::VariantArray;
 
 use crate::projector::is_probe_bearing;
+use crate::row_guards::CHECKOUT_ROOT_METADATA_PATH;
 use crate::schema::MountOrigin;
 
 /// The own environment rows of the project a mount serves.
@@ -42,7 +43,8 @@ static WORKING_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
     let attached = <&'static str>::from(RepoMountState::Attached);
     format!(
         "SELECT sessions.shape, workspace.fs_root, sessions.place,
-         mount.id, mount.canonical_root, mount.origin, mount.lineage_id, mount.vcs_type
+         mount.id, mount.canonical_root, mount.origin, mount.lineage_id, mount.vcs_type,
+         json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}')
     FROM sessions
     LEFT JOIN workspaces AS workspace
       ON workspace.id = (SELECT id FROM workspaces
@@ -86,6 +88,8 @@ pub struct WorkingFolderRepository {
     pub lineage_id: RepoMountId,
     /// Whether Git owns this folder or it is a plain project.
     pub vcs_type: VcsType,
+    /// The top of this workspace's own checkout, including a linked worktree.
+    pub checkout_root: Option<PathBuf>,
 }
 
 /// Why a session's working folder could not be read.
@@ -121,6 +125,7 @@ pub fn read_working_folder(
                             == MountOrigin::Attached,
                         lineage_id: text_column(row, 6, |text| RepoMountId::new(&text))?,
                         vcs_type: text_column(row, 7, closed_word)?,
+                        checkout_root: row.get::<_, Option<String>>(8)?.map(PathBuf::from),
                     }),
                     None => None,
                 },

@@ -1,0 +1,16 @@
+.meridian-composer-voice {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  min-inline-size: 0;
+  gap: var(--meridian-space-2);
+  overflow-wrap: anywhere;
+}
+.meridian-composer-voice__level {
+  display: inline-block;
+  inline-size: var(--meridian-space-2);
+  block-size: var(--meridian-space-2);
+  border-radius: 50%;
+  background: var(--meridian-accent);
+  transition: transform var(--meridian-motion-quick) var(--meridian-ease-settle);
+}

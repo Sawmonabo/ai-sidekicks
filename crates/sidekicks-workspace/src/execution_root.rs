@@ -80,7 +80,7 @@ mod rebuild;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_fixture;
 
-pub use self::bind::PlainFolderCapture;
+pub use self::bind::SessionStartCapture;
 pub(crate) use self::bind::last_error_detail;
 
 /// The statements the execution roots' reads keep prepared on each read connection: the mount's

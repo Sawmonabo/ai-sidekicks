@@ -15,7 +15,7 @@
 // of the event types the contracts generate, so a scenario plays only what the wire sends.
 
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
-import type { ResolvedAgent } from "@ai-sidekicks/contracts/run/queued";
+import type { AgentSubscribeEntry } from "@ai-sidekicks/contracts/agent/methods";
 import { RUN_INITIAL_STATE, type RunState } from "@ai-sidekicks/contracts/run/state";
 import { encodeEventCursor } from "@ai-sidekicks/contracts/session/event-cursor";
 
@@ -71,7 +71,7 @@ interface RunTransitionInput {
    */
   readonly parentRunId?: string;
   /** The agent this run's creation starts from its saved definition, as the agent list names it. */
-  readonly resolvedAgent?: ResolvedAgent;
+  readonly resolvedAgent?: AgentSubscribeEntry;
 }
 
 /** The ISO instant `atMs` after the scenario's start. */

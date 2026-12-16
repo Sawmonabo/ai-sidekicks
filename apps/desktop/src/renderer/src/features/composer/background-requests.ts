@@ -33,6 +33,10 @@ const backgroundRequests = new Emitter<BackgroundRequest>("composer background r
 
 /** Ask the mounted composer to move what its session's lead waits on to the background. */
 export function requestMoveToBackground(): void {
+  if (backgroundMoveAvailability.child !== undefined) {
+    backgroundMoveAvailability.child.move?.();
+    return;
+  }
   backgroundRequests.emit({});
 }
 
@@ -91,9 +95,7 @@ type HelperLink = Extract<ChildRunLink, { kind: "providerChild" }>;
 function findForegroundTargets(
   foreground: LeadForeground,
 ): readonly AgentCommandBackgroundTarget[] {
-  const childRunIds = new Set(
-    foreground.children.flatMap((link) => (link.kind === "run" ? [link.childRunId] : [])),
-  );
+  const childRunIds = new Set(foreground.children.map((link) => link.childRunId));
   const commands = foreground.commands
     .filter((command) => command.canMoveToBackground && !childRunIds.has(command.runId))
     .map(
@@ -128,10 +130,24 @@ function findForegroundTargets(
 class BackgroundMoveAvailability {
   readonly #changes = new Emitter<void>("composer background move availability");
   #canMove = false;
+  public child: { readonly move: (() => void) | undefined } | undefined;
 
-  public read = (): boolean => this.#canMove;
+  public read = (): boolean =>
+    this.child === undefined ? this.#canMove : this.child.move !== undefined;
 
   public subscribe = (listener: () => void): Unsubscribe => this.#changes.subscribe(listener);
+
+  public focus(move: (() => void) | undefined): Unsubscribe {
+    const focused = { move };
+    this.child = focused;
+    this.#changes.emit();
+    return () => {
+      if (this.child === focused) {
+        this.child = undefined;
+        this.#changes.emit();
+      }
+    };
+  }
 
   public publish(canMove: boolean): void {
     if (this.#canMove !== canMove) {
@@ -142,3 +158,19 @@ class BackgroundMoveAvailability {
 }
 
 const backgroundMoveAvailability = new BackgroundMoveAvailability();
+
+/** A child holding focus takes the background chord, even when it has nothing left to move. */
+export function focusChildBackground(
+  child: ChildRunLink,
+  canMoveHelpers: boolean,
+  move: (target: AgentCommandBackgroundTarget) => void,
+): Unsubscribe {
+  return backgroundMoveAvailability.focus(
+    child.kind === "providerChild" &&
+      canMoveHelpers &&
+      !child.isInBackground &&
+      !isRunSettled(child.state)
+      ? () => move({ kind: "helper", runId: child.runId, childHandle: child.childHandle })
+      : undefined,
+  );
+}

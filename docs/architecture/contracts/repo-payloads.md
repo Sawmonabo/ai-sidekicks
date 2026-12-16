@@ -26,31 +26,11 @@ type RepoMountHealth =
       isRepository: boolean;
       checkedAt: string;
     };
-// Why a moved repository's captures are held: "accessDenied" when the service may not read a
-// folder the move names, which granting it clears; "folderUnresolved" when that folder does not
-// resolve for another reason; "recordUnreadable" when the service's stored folder or record of
-// the project's folders does not read.
-type CapturesHeldCause = "accessDenied" | "folderUnresolved" | "recordUnreadable";
-// A moved repository's captures that cannot be carried to its new folder yet: no capture of the
-// project is taken, so nothing done in it can be undone, until they are (Spec-007 §Repo Mount
-// Health (V1 Definition)).
-interface CapturesHeld {
-  cause: CapturesHeldCause;
-  // The folder that holds them; absent for "recordUnreadable", and where the folder's path is
-  // longer than a path the wire carries.
-  folder?: string;
-}
-// repoMount.health.changed — sent on the stream of every session on the mount whenever the
-// verdict, or what holds its captures, changes: by the daemon's re-probe, or by the ask that finds
-// a held carry's cause or folder changed; and, for a mount a committed re-attach or move made,
-// with the new mount's first verdict, which the re-probe's pass of the new mount sends right after
-// the commit; the session's lost-folder banner reads it (Spec-007 §Fallback Behavior).
+// repoMount.health.changed reaches every session on the mount when its health changes and
+// after a move or re-attach, when the new mount has its first verdict.
 interface RepoMountHealthChangedPayload {
   repoMountId: RepoMountId;
   health: RepoMountHealth;
-  // Present while the moved repository's captures are held, beside any `health`; the change that
-  // drops it is the hold's end.
-  capturesHeld?: CapturesHeld;
   // The mount a re-attach (`repoMount.reattach`) or a move (`repoMount.move`) turned `detached` to
   // make this one; present only on that first verdict, once on each session the commit moved onto
   // the new mount, the ended mount's sessions, so the banner drawn for the ended mount ends on this
@@ -106,7 +86,6 @@ interface RepoMountReadResponse {
   vcsType: VcsType;
   state: RepoMountState;
   health: RepoMountHealth; // derived projection (defined above), never persisted
-  capturesHeld?: CapturesHeld; // present while the moved repository's captures are held
   attachedAt: string;
   origin: RepoMountOrigin;
   displayName?: ProjectName; // its project's name; absent on a chat's own workspace, which belongs to no project
@@ -136,25 +115,24 @@ interface RepoMountDetachResponse {
 // (reason notARepository), repoMount.alreadyAttached (conflictingRepoMountId, and
 // conflictingProjectId, null when a chat's own workspace holds the repository), or
 // repoMount.reattachConflict (runningSessionId, and runningHolder: { kind: 'agent', agentId } for
-// an agent's run or { kind: 'workflowRun', runId } for a workflow run) while a run is live anywhere
-// in the project. Its `RepoMountRequest` names the mount reading identityMismatch.
+// an agent's run or { kind: 'workflowRun', runId } for a workflow run). The newest live run in
+// the project supplies both fields. Its `RepoMountRequest` names the mount reading identityMismatch.
 interface RepoMountReattachResponse {
   repoMountId: RepoMountId; // the new mount
 }
 
 // RepoMountMove — a failed send's `Open folder…` on a mount reading unreachable or identityMismatch
-// (Spec-007 §Repo Mount Health). Where the picked folder's repository holds the first commit the
-// attach recorded (repo_mounts.metadata.rootCommit), it commits as a re-attach does with the new
-// row at the picked root: git's `worktree repair` points the daemon's worktrees at the moved
-// repository, and the project's folder and every workspace path inside the old root follow the new
-// root. With no recorded first commit the project follows the picked folder, including a plain
-// one. A folder missing a recorded first commit refuses repoMount.repositoryDiffers and the
-// screen attaches it as its own project. Other refusals include repoMount.reattachRefused on a healthy mount,
-// repoMount.rootResolutionFailed (also when git's worktree repair does not finish),
-// repoMount.distributionNotFound,
-// repoMount.alreadyAttached when another mount holds the repository or the folder, or
-// repoMount.reattachConflict while a run is live anywhere in the project. Answers a
-// `RepoMountReattachResponse`.
+// (Spec-007 §Repo Mount Health). If the mount recorded a first commit, the picked folder must
+// hold it. Otherwise the project follows the pick, even into another repository or a plain folder.
+// The move answers a RepoMountReattachResponse. Git repairs the links to its own worktrees,
+// and the project's folder and its workspaces under the old root follow the new one. If the old
+// captures cannot follow, each session gets a capturesLeftBehind notice in the same transaction
+// and new captures start immediately.
+// repoMount.repositoryDiffers means the recorded commit is missing. The screen opens that folder
+// as its own project. On repoMount.alreadyAttached it opens the existing project. Neither adds a
+// line or moves the lost project. Other refusals include repoMount.reattachRefused on a healthy
+// mount, repoMount.rootResolutionFailed if resolution or worktree repair fails,
+// repoMount.distributionNotFound and repoMount.reattachConflict with the newest live run.
 interface RepoMountMoveRequest {
   repoMountId: RepoMountId; // the lost mount
   localPath: string; // the picked folder, as repoMount.attach takes it
@@ -226,11 +204,11 @@ Plan-006's repo-attachment and workspace-binding surface is exposed as `repoMoun
 | `project.clone.start` | `mutation` | `ProjectCloneStartRequest` | `ProjectCloneStartResponse` |
 | `project.clone.subscribe` | `subscription` | `ProjectCloneRequest` | `ProjectCloneStatus` (stream) |
 | `project.clone.answer` | `mutation` | `ProjectCloneAnswerRequest` | `EmptyPayload` |
-| `project.clone.cancel` | `mutation` | `ProjectCloneRequest` | `EmptyPayload` |
-| `project.clone.folder.read` | `query` | `EmptyPayload` | `ProjectCloneFolderReadResponse` |
+| `project.clone.cancel` | `mutation` | `ProjectCloneCancelRequest` | `EmptyPayload` |
+| `project.clone.folder.read` | `query` | `ProjectCloneFolderReadRequest` | `ProjectCloneFolderReadResponse` |
 | `project.largeFile.pull` | `mutation` | `ProjectCloneRequest` | `EmptyPayload` |
 
-The Rust types live in `crates/sidekicks-contracts/src/repo/folders.rs` (`repoMount.attach`, `repoMount.read`, `repoMount.list`, `machine.folder.list`, `repoMount.detach`, `repoMount.reattach`, `repoMount.move`), `crates/sidekicks-contracts/src/repo/workspace.rs` (`workspace.bind`, `workspace.list`), `crates/sidekicks-contracts/src/project.rs` (the `project.*` methods) and `crates/sidekicks-contracts/src/repo/clone.rs` (`project.clone.start`, its card, its questions, its folder and `project.largeFile.pull`), the generated TypeScript at the matching `.ts` paths under `crates/sidekicks-contracts/js/src/`, per the api-payload-contracts.md §Source-of-Truth Policy; `crates/sidekicks-contracts/src/repo/methods.rs` declares every method of this table in the method table.
+The Rust types live in `crates/sidekicks-contracts/src/repo/folders.rs` (`repoMount.attach`, `repoMount.read`, `repoMount.list`, `machine.folder.list`, `repoMount.detach`, `repoMount.reattach`, `repoMount.move`), `crates/sidekicks-contracts/src/repo/workspace.rs` (`workspace.bind`, `workspace.list`), `crates/sidekicks-contracts/src/project.rs` (the `project.*` methods) and `crates/sidekicks-contracts/src/repo/clone.rs` (`project.clone.start`, its progress, its questions, its folder and `project.largeFile.pull`), the generated TypeScript at the matching `.ts` paths under `crates/sidekicks-contracts/js/src/`, per the api-payload-contracts.md §Source-of-Truth Policy; `crates/sidekicks-contracts/src/repo/methods.rs` declares every method of this table in the method table.
 
 **The folders the service can reach.** `repoMount.list {}` lists every folder the service can reach, each with its `path` in its place's own form, its `place` (absent on macOS and Linux; on Windows `"windows"` or `{distro}`, since a Linux path alone cannot tell two distributions apart), its origin (`attached`, `managed` or `worktree`) and how many sessions use it; a project's worktrees follow their project's folder and its place. `project.subscribe` rows carry the same `place`, fixed at attach, and `repoMount.attach`'s and `repoMount.read`'s answers carry the mount's `place`, the place both its paths are written in. `repoMount.attach` takes the picked path, `{localPath, place?}`, where `place` is a distribution, `{distro}`, given only with a Linux path given in that distribution and absent wherever the path's own form says, Windows itself among them; the daemon decides the mount's place from them: a drive path, `/mnt/<drive>` given inside a distribution included, is Windows; a `\\wsl.localhost\<distro>\…` or `\\wsl$\<distro>\…` path, or a Linux path given from inside a distribution, is that distribution; a folder in a WSL 1 distribution is refused `repoMount.distributionNeedsWsl2`, and a path in a distribution not on this computer `repoMount.distributionNotFound` (error-contracts.md §Repo Mount). `machine.folder.list` lists the machine's folders in place for another device. `machine.folder.list` takes one folder, `{place?, path?, filter?, showHidden?}`, which opens that place's home folder when no path is given, its `place` a distribution, `{distro}`, and absent for Windows itself and on macOS and Linux; or `{top: true}`, the top level of a Windows computer, which starts no distribution; macOS and Linux have no top level and refuse `{top: true}` with `machine.folder.topLevel.notOffered`. The top level answers `{top: true, entries}`: the Windows drives first, `{kind: "drive", path}`, then one entry per WSL 2 distribution, `{kind: "distribution", place: {distro}}`, drawn `Ubuntu (WSL)`, which opens with `machine.folder.list {place: {distro}}` on its home folder, listed through its WSL server. A folder answers `{place?, path, segments, entries, more}`, its segments `{kind: "top"}` or `{kind: "folder", name, path}`: on Windows the first is `top`, so the device can go back up and change drive or distribution; macOS and Linux have no top segment. The answer's `place` is absent on macOS and Linux. A folder's answer carries the folder in view as the service writes its path, the path's segments from the top down (the last is the folder in view, each pressable to go back), every folder in it with its `name`, its `path` and whether it `isRepository`, and `more: true` when the filter would narrow further. The entries come in the machine's language order with numbers read by value (`build-9` before `build-10`). The service may page the entries or load them incrementally, and no folder is unreachable from it. A place naming a WSL 1 distribution is refused `repoMount.distributionNeedsWsl2`, and one naming a distribution not on this computer `repoMount.distributionNotFound`.
 
@@ -274,4 +252,10 @@ The Rust types live in `crates/sidekicks-contracts/src/worktree/lifecycle.rs` (`
 - **The environment rows** are two lists. The machine-wide list is passed to every process the app starts and belongs to the machine's settings file, written through `machine.settings.update`; a project's own list, written through `project.environment.update`, is passed to every process that project's sessions start and belongs to the project record. A name in a project's list WINS over the same name machine-wide. The daemon reads both lists when it starts a project's process. A credential-shaped name is refused at save, in the list it was typed into, and nothing is written — credentials live in the account's credential home, never in an environment row — and so is a name the app sets itself on the processes it starts.
 - **The branch-name pattern** is written through `project.branchPattern.update {projectId, pattern | null}`, `null` returning the project to the machine's own pattern, the `Every project` pattern, a key in the machine's settings file written through `machine.settings.update`.
 
-**Cloning from a URL.** `Clone repository…` in the new-session picker clones a repository and attaches the finished folder as `Open folder…` attaches one; the session is minted at once. `project.clone.folder.read {}` → `{folder, place?, source: setting | lastProject | home}` is the one answer to where a clone goes, `place` the WSL 2 distribution a Linux folder is in and absent wherever the folder's own form says: the folder `Clone new repositories into` on Settings › Projects names (a key in the machine's settings file), else the folder holding the most recently attached project, else the home folder. `project.clone.start {url, parentFolder?, place?, projectId?, clientIdempotencyKey}` → `{projectId}`, `place` the distribution a Linux `parentFolder` is in, creates the project record at once (`clientIdempotencyKey`, a UUID, makes a resend under the same key after a reconnect answer the first clone's `projectId`, never start a second: return-or-conflict on the call's own record, a resend whose address, `parentFolder`, `place` or `projectId` differs refused `project.clone.idempotencyConflict` with the first `projectId`, the address compared with its credentials taken out), marked as cloning, and a `projectId` reruns a failed or canceled clone of that project. The address or path the person typed goes to git as typed, and git's own transport rules decide; submodules are included, and the clone's later steps find a submodule only in the index (`git ls-files -z --stage`, mode `160000`) and act only on one that, resolved, lies inside the repository, so a `.gitmodules` naming a folder outside the clone runs nothing there; a destination that exists and is not empty is refused before anything is fetched. A parent folder whose resolved path is not valid Unicode is refused `repoMount.rootResolutionFailed` with reason `notUnicode`, and a `parentFolder` naming no complete location with reason `notAbsolute`, before anything is written. A folder in a WSL 1 distribution is refused `repoMount.distributionNeedsWsl2`, and one in a distribution not on this computer `repoMount.distributionNotFound`, which `project.clone.folder.read` also answers for a folder set for clones in such a distribution. The daemon runs git as an argument list with the person's own git config and credentials, stores no credential, and routes git's questions — a user name, a password or token, a key's passphrase, whether to trust a host's key — through its own askpass mode, which git runs by its `sidekicks-git-askpass` link, so no command interpreter reads the question, to the clone card in the composer. `project.clone.subscribe {projectId}` streams the card's state — the phase, the percent, a question waiting, the failure line in git's own words, and done — at most four updates a second, the latest winning; a failure names its step: `clone`, `largeFiles`, or `sessions` when the sessions that waited on the clone could not be started after it attached; `project.clone.answer {projectId, questionId, answer}` answers git's question, and the answer goes to git and nowhere else; `project.clone.cancel {projectId}` stops git and removes the folder the clone made before the card offers `Clone` again. Where the cloned repository keeps large files in Git LFS and Git LFS is not installed, `project.largeFile.pull {projectId}` fetches them once it is. A finished clone ends in the daemon's ordinary attach, and the project then reads `active` in the live `project.subscribe`; `repoMount.attached` is the daemon's own record and has no wire shape.
+**Cloning from a URL.** `Clone repository…` in the new-session picker starts the session at once. The finished folder attaches as it does with `Open folder…`.
+
+`project.clone.folder.read {url?, parentFolder?, projectId?}` → `{folder, place?, source, destination?, retryUrl?, repository?}` previews the destination. The source is `chosen` for a folder picked for this clone or `previous` for a retry in its original parent. Otherwise the service uses the machine's `Clone new repositories into` setting (`setting`), the folder holding the most recently attached project (`lastProject`) or the home folder (`home`), in that order. The repository name and retry address omit credentials. The desktop ties the preview to the current address and folder choice. Main grants a token for the resolved parent that only `project.clone.start` can use. The desktop sends that parent and its `place` even when the preview used the machine's default.
+
+`project.clone.start {url, parentFolder?, place?, projectId?, clientIdempotencyKey}` → `{projectId}`, `place` the distribution a Linux `parentFolder` is in, creates the project record at once (`clientIdempotencyKey`, a UUID, makes a resend under the same key after a reconnect answer the first clone's `projectId`, never start a second: return-or-conflict on the call's own record, a resend whose address, `parentFolder`, `place` or `projectId` differs refused `project.clone.idempotencyConflict` with the first `projectId`, the address compared with its credentials taken out), marked as cloning, and a `projectId` reruns a failed or canceled clone of that project. The address or path the person typed goes to git as typed, and git's own transport rules decide; submodules are included, and the clone's later steps find a submodule only in the index (`git ls-files -z --stage`, mode `160000`) and act only on one that, resolved, lies inside the repository, so a `.gitmodules` naming a folder outside the clone runs nothing there; a destination that exists and is not empty is refused before anything is fetched. A parent folder whose resolved path is not valid Unicode is refused `repoMount.rootResolutionFailed` with reason `notUnicode`, and a `parentFolder` naming no complete location with reason `notAbsolute`, before anything is written. A folder in a WSL 1 distribution is refused `repoMount.distributionNeedsWsl2`, and one in a distribution not on this computer `repoMount.distributionNotFound`, which `project.clone.folder.read` also answers for a folder set for clones in such a distribution. The daemon runs git as an argument list with the person's own git config and credentials, stores no credential, and routes git's questions — a user name, a password or token, a key's passphrase, whether to trust a host's key — through its own askpass mode, which git runs by its `sidekicks-git-askpass` link, so no command interpreter reads the question, to the session’s working line. `project.clone.subscribe {projectId}` streams the clone’s state — the phase, the percent, a question waiting, the failure line in git's own words, and done — at most four updates a second, the latest winning; a failure names its step: `clone`, `largeFiles`, or `sessions` when the sessions that waited on the clone could not be started after it attached; `project.clone.answer {projectId, questionId, answer}` answers git's question, and the answer goes to git and nowhere else.
+
+`project.clone.cancel {kind: "start", clientIdempotencyKey}` withdraws that submission even before its first reply. Git stops and the service removes any unfinished folder the clone made. A delayed start or replay under a withdrawn key is refused with reason `canceled`. The picker opens no session after cancellation. On the working line the existing session stays open and `Try again` reopens the URL field. A `cloning` status carries the key of the submission running Git. A `pullingLargeFiles` status carries a fresh `pullId` for `project.clone.cancel {kind: "largeFiles", projectId, pullId}`. A `canceled` status names its `step`, either `clone` or `largeFiles`. Where the cloned repository keeps large files in Git LFS and Git LFS is not installed, `project.largeFile.pull {projectId}` fetches them once it is. A finished clone ends in the daemon's ordinary attach, and the project then reads `active` in the live `project.subscribe`; `repoMount.attached` is the daemon's own record and has no wire shape.

@@ -111,6 +111,8 @@ pub enum RegionPricing {
 /// the row repeats takes its last value, as a JSON reader does.
 #[derive(Debug)]
 pub struct PriceRow {
+    /// The explicit duration rate, in dollars, for services priced by the second.
+    pub input_cost_per_second: Option<ExactDecimal>,
     rate_fields: Vec<(RateKey, Option<ExactDecimal>)>,
     multipliers: Vec<(String, Option<ExactDecimal>)>,
     is_provider_specific_entry_refused: bool,
@@ -274,6 +276,7 @@ impl PriceRow {
         refused_fields: &mut Vec<RefusedPriceField>,
     ) -> Self {
         let mut row = Self {
+            input_cost_per_second: None,
             rate_fields: Vec::new(),
             multipliers: Vec::new(),
             is_provider_specific_entry_refused: false,
@@ -287,7 +290,16 @@ impl PriceRow {
             });
         };
         for (name, value) in fields {
-            if let Some(key) = RateKey::parse(&name) {
+            if name == "input_cost_per_second" {
+                row.input_cost_per_second = match FieldValue::read(value) {
+                    FieldValue::Kept(rate) => Some(rate),
+                    FieldValue::Absent => None,
+                    FieldValue::Refused => {
+                        refuse(name.into_owned());
+                        None
+                    }
+                };
+            } else if let Some(key) = RateKey::parse(&name) {
                 match FieldValue::read(value) {
                     FieldValue::Absent => remove_entry(&mut row.rate_fields, &key),
                     FieldValue::Kept(rate) => set_entry(&mut row.rate_fields, key, Some(rate)),

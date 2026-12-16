@@ -344,6 +344,10 @@ export interface WorkflowNodeKindSpec {
    */
   outputs: WorkflowOutputHandleSpec[];
   /**
+   * Whether the listed inputs are the base case of a set the node's params derive.
+   */
+  inputsDeriveFromParams?: boolean;
+  /**
    * Whether the listed outputs are the base case of a set the node's params derive.
    */
   outputsDeriveFromParams: boolean;

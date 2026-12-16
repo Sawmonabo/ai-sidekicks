@@ -275,7 +275,8 @@ impl SessionEventDraft {
         Self::checked(session_id, None, event)
     }
 
-    fn checked(
+    /// Validates the copied event while retaining its original author.
+    pub fn checked(
         session_id: SessionId,
         actor: Option<FreeFormText<EVENT_FIELD_MAX_LEN>>,
         event: &SessionEvent,

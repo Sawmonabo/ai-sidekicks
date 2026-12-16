@@ -250,13 +250,34 @@ impl CodexSessionContextReadings {
                 && let Some(composed) =
                     compose_report_reading(self.session_id, reading, bound.reading)
             {
+                let position = reading.turn_id.as_ref().map_or_else(
+                    || Some(record.turn_boundaries.len()),
+                    |turn| {
+                        record
+                            .turn_boundaries
+                            .iter()
+                            .rposition(|id| id == turn)
+                            .map(|index| index + 1)
+                    },
+                );
                 publish_counted(&self.published, None, || {
-                    publisher.publish_context_reading(DESCRIPTOR.provider_id(), composed);
+                    publisher.publish_context_reading(DESCRIPTOR.provider_id(), composed, position);
                 });
             }
         }
         self.published_for = Some(settings);
         self.keep_context(parts, record);
+    }
+
+    /// Invalidates any late pre-cut read, then restores the surviving report. The session task
+    /// holds later reports until the restored one is in place.
+    pub(crate) async fn restore_after_cut(&self, parts: &CodexDriverParts, kept_turns: usize) {
+        lock(&self.published).settings_generation += 1;
+        if let Some(publisher) = parts.ports.context_readings.port().map(Arc::clone) {
+            publisher
+                .restore_after_cut(self.session_id, kept_turns)
+                .await;
+        }
     }
 
     /// Publishes whether a compaction runs on the session's conversation, `is_compacting`, where

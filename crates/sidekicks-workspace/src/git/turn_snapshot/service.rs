@@ -35,18 +35,21 @@ use crate::git::turn_snapshot::capture::{
     CheckoutCaptureInput, EXCLUDE_PER_DIRECTORY_GITIGNORE, GitFloorReports, SparseListingPartition,
     TURN_SNAPSHOT_SUBJECT, WORKFLOW_RUN_SNAPSHOT_SUBJECT,
 };
-use crate::git::turn_snapshot::capture_folder::plain_capture_folder;
+use crate::git::turn_snapshot::capture_folder::{CaptureFolder, plain_capture_folder};
 use crate::git::turn_snapshot::capture_steps::{
     CaptureStepError, SnapshotCheckout, at, index_lock_path, joined,
 };
 use crate::git::turn_snapshot::command_capture::capture_checkout;
 use crate::git::turn_snapshot::diagnostics::{CaptureDiagnostic, CaptureStep};
 use crate::git::turn_snapshot::held_checkout::{CaptureStartFailure, HeldCheckout, hold_checkout};
-use crate::git::turn_snapshot::refs::{RunSnapshotPoint, SNAPSHOT_REFS_PREFIX, build_snapshot_ref};
+use crate::git::turn_snapshot::refs::{
+    RunSnapshotPoint, build_session_start_ref, build_snapshot_ref,
+};
 use crate::git::turn_snapshot::repack::{CapturePacking, CapturedCommit};
 use crate::git::turn_snapshot::retention::RunContextKey;
 
 pub mod prune;
+pub mod recovery;
 pub mod run_refs;
 #[cfg(test)]
 pub(crate) mod test_support;
@@ -234,15 +237,33 @@ impl TurnSnapshotService {
 
     /// Records the first files of this session and lineage before any copy or provider run.
     /// Its create-only ref is outside every run's own prefix, so deleting a run keeps it.
-    pub(crate) async fn capture_plain_start(
+    pub(crate) async fn capture_session_start(
         &self,
         place: Option<&Place>,
         checkout: &CheckoutCaptureInput,
+        common_folder: Option<&Path>,
     ) -> std::io::Result<()> {
-        let snapshot_ref = format!("{SNAPSHOT_REFS_PREFIX}session-start");
-        let folder = plain_capture_folder(&checkout.owner_folder, checkout.lineage_id);
-        // The private store uses file refs. A packed ref still wins the create-only write.
-        if tokio::fs::try_exists(folder.join(&snapshot_ref)).await? {
+        let snapshot_ref = build_session_start_ref();
+        let owner = &checkout.owner_folder;
+        let lineage = checkout.lineage_id;
+        let repository = match common_folder {
+            Some(folder) => folder.to_path_buf(),
+            None if checkout.is_plain => plain_capture_folder(owner, lineage),
+            None => crate::git::process::read_git_common_folder(
+                &self.git,
+                place,
+                &checkout.execution_root,
+                None,
+            )
+            .await
+            .map_err(std::io::Error::other)?,
+        };
+        // Locate through the packing service so a moved repository keeps its existing start.
+        // A packed ref or a concurrent caller still wins the create-only write below.
+        if let Some(store) =
+            CaptureFolder::open_existing(&self.packing, owner, &repository, lineage).await?
+            && tokio::fs::try_exists(store.folder().join(&snapshot_ref)).await?
+        {
             return Ok(());
         }
         let written = self

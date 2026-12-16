@@ -1,6 +1,8 @@
 //! A conversation's turns, and the turn one of the person's messages started, read back from
 //! Codex page by page, since a resume asks only for the newest turn.
 
+mod import;
+
 use std::collections::HashSet;
 
 use serde::{Deserialize, Serialize};
@@ -18,6 +20,8 @@ use crate::session::errors::CodexError;
 use crate::session::owed_turn_ends::is_codex_turn_in_progress;
 use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors, read_codex_object};
 
+pub(crate) mod record;
+
 /// The status of an item Codex has started and not yet ended.
 const CODEX_ITEM_IN_PROGRESS_STATUS: &str = "inProgress";
 
@@ -32,11 +36,30 @@ const CODEX_NOT_MATERIALIZED_MESSAGE: &str = "is not materialized yet";
 const CODEX_UNWRITTEN_ROLLOUT_MESSAGES: [&str; 2] =
     ["failed to read session metadata", " is empty"];
 
-/// The continuation a `thread/items/list` page names, sent back as it came: the daemon pages
-/// forward only, so it never sends Codex's item anchor.
+/// The continuation named by a page, or the exclusive anchor within a known turn.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(transparent)]
-pub(crate) struct CodexItemsCursor(pub(crate) String);
+#[serde(untagged)]
+pub(crate) enum CodexItemsCursor {
+    /// The opaque continuation as the server sent it.
+    Page(String),
+    /// The last known item of a partially listed turn.
+    Anchor(CodexItemAnchor),
+}
+
+/// A turn-local anchor whose item is excluded from the next page.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(
+    tag = "type",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase"
+)]
+pub(crate) enum CodexItemAnchor {
+    /// Continue after a specific item.
+    Item {
+        /// The item the next page starts after.
+        item_id: String,
+    },
+}
 
 /// One turn of a conversation as `thread/turns/list` lists it.
 #[derive(Debug)]
@@ -351,7 +374,7 @@ pub(crate) async fn read_codex_turn_reply(
     let mut cursors = CodexPageCursors::default();
     loop {
         let params = ThreadItemsListParams {
-            cursor: cursor.clone().map(CodexItemsCursor),
+            cursor: cursor.clone().map(CodexItemsCursor::Page),
             limit: None,
             sort_direction: Some(SortDirection::Desc),
             thread_id: thread_id.to_owned(),
@@ -494,17 +517,13 @@ async fn holds_message(
     let mut cursor = None;
     let mut cursors = CodexPageCursors::default();
     loop {
-        let params = ThreadItemsListParams {
-            cursor: cursor.clone().map(CodexItemsCursor),
-            limit: Some(CODEX_TURNS_PAGE_LIMIT),
-            sort_direction: None,
-            thread_id: thread_id.to_owned(),
-            turn_id: Some(turn_id.to_owned()),
-        };
-        let reply = connection
-            .request(THREAD_ITEMS_LIST_METHOD, &params)
-            .await?;
-        let page = read_page(THREAD_ITEMS_LIST_METHOD, &reply, "items")?;
+        let page = read_items_page(
+            connection,
+            thread_id,
+            turn_id,
+            cursor.map(CodexItemsCursor::Page),
+        )
+        .await?;
         let is_held = page.data.iter().any(|entry| {
             read_codex_object::<ListedItemEntry>(entry.get())
                 .and_then(|entry| entry.item)
@@ -518,6 +537,26 @@ async fn holds_message(
             return Ok(false);
         }
     }
+}
+
+// One turn's items from the given cursor, in order from oldest to newest.
+async fn read_items_page(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+    turn_id: &str,
+    cursor: Option<CodexItemsCursor>,
+) -> Result<CodexPage, CodexError> {
+    let params = ThreadItemsListParams {
+        cursor,
+        limit: Some(CODEX_TURNS_PAGE_LIMIT),
+        sort_direction: None,
+        thread_id: thread_id.to_owned(),
+        turn_id: Some(turn_id.to_owned()),
+    };
+    let reply = connection
+        .request(THREAD_ITEMS_LIST_METHOD, &params)
+        .await?;
+    read_page(THREAD_ITEMS_LIST_METHOD, &reply, "items")
 }
 
 // One page of `thread_id`'s turns, newest first, from `cursor`, each turn's items as `items_view`

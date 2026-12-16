@@ -140,10 +140,7 @@ pub(crate) fn read_claude_initialize_declaration(
             .available_output_styles
             .map_or_default(|styles| styles.0),
         output_style: filter_non_empty(reply.output_style),
-        commands: listed_command_rows(reply.commands)
-            .into_iter()
-            .map(|command| command.name)
-            .collect(),
+        commands: command_names(reply.commands),
         agents: read_listed_agents(reply.agents),
     }
 }
@@ -175,6 +172,20 @@ fn read_listed_agents(agents: Option<LenientList<AgentRow>>) -> Vec<ProviderAgen
                 description: filter_non_empty(agent.description),
             })
         })
+        .collect()
+}
+
+/// An omitted list leaves the current commands alone. An explicit empty list clears them.
+pub(crate) fn read_reloaded_commands(reply: Option<&RawValue>) -> Option<Vec<String>> {
+    read_reply(reply)
+        .commands
+        .map(|commands| command_names(Some(commands)))
+}
+
+fn command_names(commands: Option<LenientList<CommandRow>>) -> Vec<String> {
+    listed_command_rows(commands)
+        .into_iter()
+        .map(|command| command.name)
         .collect()
 }
 

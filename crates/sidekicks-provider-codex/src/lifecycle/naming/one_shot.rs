@@ -165,7 +165,7 @@ async fn run_title_exec(
     if left.is_zero() || cancel.is_cancelled() {
         return Ok(None);
     }
-    let ran = run_codex_command(&service.dependencies().spawner, native.launch, left).await;
+    let ran = run_codex_command(&service.dependencies().spawner, native.launch, left, None).await;
     Ok(Some(TitleExec {
         folder,
         model,

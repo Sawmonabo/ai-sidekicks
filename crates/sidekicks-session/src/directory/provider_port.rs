@@ -23,18 +23,21 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::{RepoMountState, VcsType, WorkspaceState};
-use sidekicks_contracts::session::controls::methods::SessionMode;
+use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::controls::methods::{AutoCompactPercent, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_mcp::binding::resolver::McpAttributionTable;
 use sidekicks_mcp::binding::session_tool_servers::{
     McpSessionToolServers, McpSessionToolServersError,
 };
 use sidekicks_mcp::status::McpServerStatusTracker;
+use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::ports::SessionRelaunchListener;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, DriverResumeResult, RequestedEffort, SessionAccountPin, SessionToolServer,
-    SubagentDefinition, SubagentPolicy,
+    CreateSessionParams, DriverResumeResult, ProviderTurnAnswer, RequestedEffort, ResumedRunAnswer,
+    SessionAccountPin, SessionToolServer, SubagentPolicy,
 };
 use sidekicks_provider::driver::{
     AccountFoldersError, ProviderAccountFolders, ProviderAccountReader, ProviderDescriptorLookup,
@@ -60,22 +63,24 @@ use sidekicks_workspace::project::records::{ProjectReadError, ProjectRecords};
 use sidekicks_workspace::row_guards::{BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH};
 use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
 
+pub mod agents;
+
 use self::function_legs::SessionFunctionLegsFor;
 use crate::console_state::{
-    read_session_advisor_model, read_session_auto_memory, read_session_max_steps_per_turn,
-    read_session_mode,
+    read_auto_compact, read_session_advisor_model, read_session_auto_memory,
+    read_session_max_steps_per_turn, read_session_mode,
 };
 use crate::permission_level::read_session_permission_level;
 use crate::run::agent::{SessionLead, read_session_lead};
 use crate::run::binding_cursors::{RunBindingCursorError, RunBindingCursors};
+use crate::run::read::RunStateReader;
 use crate::run::stored_leg::read_session_leg;
 
 pub mod function_legs;
 
-/// The statements the port prepares on a pooled connection: the lead, the working folder, the run
-/// folder, the level, the mode, the step bound, the advisor, the auto-memory switch, and the
-/// session's run ids and their bindings for its leg.
-pub const SESSION_DIRECTORY_PROVIDER_PORT_STATEMENT_CAPACITY: usize = 10;
+/// The statements the port prepares for a session's lead, folders, level, mode, compaction,
+/// step bound, advisor, auto-memory switch, run ids and bindings.
+pub const SESSION_DIRECTORY_PROVIDER_PORT_STATEMENT_CAPACITY: usize = 11;
 
 // The place the session works in and the folder its runs work in: its newest live own workspace's
 // prepared root, else, before its first run prepares one, the folder that workspace was bound to,
@@ -91,8 +96,11 @@ static RUN_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
            FROM sessions
            JOIN workspaces AS workspace ON workspace.session_id = sessions.id
            JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
-          WHERE sessions.id = ? AND workspace.state <> '{archived}'
-            AND workspace.workflow_run_id IS NULL AND mount.state = '{attached}'
+          WHERE sessions.id = ?1 AND workspace.state <> '{archived}'
+            AND mount.state = '{attached}' AND (
+                (?2 IS NULL AND workspace.workflow_run_id IS NULL)
+                OR workspace.id = (SELECT workspace_id FROM run_execution_contexts
+                    WHERE run_id = ?2 AND session_id = ?1))
           ORDER BY workspace.created_at DESC, workspace.id DESC
           LIMIT 1"
     )
@@ -107,6 +115,9 @@ struct RunFolder {
 /// Why the port could not answer for a session.
 #[derive(Debug, thiserror::Error)]
 pub enum SessionDirectoryProviderPortError {
+    /// A run named by the relaunch could not be reconciled before recording its new binding.
+    #[error("the provider's resumed runs could not be reconciled")]
+    ResumedRuns(#[source] Box<dyn Error + Send + Sync>),
     /// The session has no workspace whose root is ready to run a process in.
     #[error("session {session_id} has no workspace ready to run in")]
     NoWorkingFolder {
@@ -199,14 +210,16 @@ pub enum SessionGitFolder {
     Unavailable(GitFolderUnavailable),
 }
 
-/// Where an opening's tool servers come from.
+/// The project and tool servers a provider conversation opens on.
 #[derive(Debug)]
-pub enum OpeningToolServers {
+pub enum OpeningSource {
     /// The person's set at the session's project root, composed once the table's first fill of
     /// the provider ended, where the provider's driver takes a set.
     Composed,
     /// The set a resumed leg stored, sent as stored, with no wait on the table's first fill.
     Stored(Option<Vec<SessionToolServer>>),
+    /// A workflow step takes its own checkout and the project's tools.
+    Workflow(WorkflowRunId),
 }
 
 /// What a session's provider session opens with, composed from its lead as the session's log and
@@ -224,6 +237,8 @@ pub struct SessionProviderOpening {
 
 /// What [`SessionDirectoryProviderPort`] reads and records through.
 pub struct SessionDirectoryProviderPortDeps {
+    /// The queue's resumed-runs ingress, also used by a driver-initiated restart or wake.
+    pub resumed_runs: RelaunchRuns,
     /// The read pool every read goes through, sized with
     /// [`SESSION_DIRECTORY_PROVIDER_PORT_STATEMENT_CAPACITY`].
     pub pool: Arc<DatabaseReadPool>,
@@ -254,6 +269,17 @@ pub struct SessionDirectoryProviderPortDeps {
     pub callback_tools: SpawnCallbackTools,
 }
 
+/// Reconciles live runs before the directory publishes a driver-initiated relaunch.
+pub type RelaunchRuns = Arc<
+    dyn Fn(
+            SessionId,
+            ProviderId,
+            Vec<ResumedRunAnswer>,
+        ) -> BoxFuture<'static, Result<(), Box<dyn Error + Send + Sync>>>
+        + Send
+        + Sync,
+>;
+
 /// The daemon's own tools a spawn offers, given the tool its provider's descriptor names for
 /// waking itself later.
 pub type SpawnCallbackTools =
@@ -271,6 +297,7 @@ struct StandingOpening {
     git_folder: Option<FilesystemPath>,
     execution_posture: ExecutionPosture,
     mode: SessionMode,
+    auto_compact: Option<AutoCompactPercent>,
     provider_settings: ProviderSettingValues,
     provider_knobs: ProviderKnobValues,
 }
@@ -288,7 +315,7 @@ impl SessionDirectoryProviderPort {
         session_id: SessionId,
         lead: Option<SessionLead>,
         provider_account_id: ProviderAccountId,
-        tool_servers: OpeningToolServers,
+        tool_servers: OpeningSource,
     ) -> Result<SessionProviderOpening, SessionDirectoryProviderPortError> {
         let SessionLead { agent_id, binding } = match lead {
             Some(lead) => lead,
@@ -297,7 +324,11 @@ impl SessionDirectoryProviderPort {
                 .await?
                 .ok_or(SessionDirectoryProviderPortError::NoLead { session_id })?,
         };
-        let standing = self.read_standing_opening(session_id).await?;
+        let workflow = match &tool_servers {
+            OpeningSource::Workflow(run_id) => Some(*run_id),
+            OpeningSource::Stored(_) | OpeningSource::Composed => None,
+        };
+        let standing = self.read_standing_opening(session_id, workflow).await?;
         let row_values = row_values_of(&standing.provider_settings, &binding.provider_name);
         let knobs = standing.provider_knobs.knobs_of(&binding.provider_name);
         let root = self
@@ -309,15 +340,15 @@ impl SessionDirectoryProviderPort {
         let takes_tool_servers =
             descriptor.is_some_and(|descriptor| descriptor.takes_session_tool_servers);
         let tool_servers = match tool_servers {
-            OpeningToolServers::Stored(stored) => stored,
-            OpeningToolServers::Composed if takes_tool_servers => Some(
+            OpeningSource::Stored(stored) => stored,
+            OpeningSource::Composed | OpeningSource::Workflow(_) if takes_tool_servers => Some(
                 self.deps
                     .mcp_tool_servers
                     .compose(&binding.provider_name, root.as_ref())
                     .await
                     .map_err(SessionDirectoryProviderPortError::McpToolServers)?,
             ),
-            OpeningToolServers::Composed => None,
+            OpeningSource::Composed | OpeningSource::Workflow(_) => None,
         };
         let create_params = CreateSessionParams {
             session_id,
@@ -336,13 +367,18 @@ impl SessionDirectoryProviderPort {
             subagent_policy: Some(SubagentPolicy::from_helper_limit(
                 knobs.helpers_at_once_limit(),
                 knobs.helper_depth(),
-                read_spawn_subagent_definitions(),
+                Vec::new(),
             )),
-            auto_compact_percent: knobs.auto_compact_percent,
+            auto_compact_percent: CompactionSetting::for_session(
+                knobs.auto_compact_percent,
+                standing.auto_compact,
+            ),
             callback_tools: Some((self.deps.callback_tools)(
                 descriptor.and_then(|descriptor| descriptor.own_wake_up_tool),
             )),
             tool_servers,
+            agent_pack: Vec::new(),
+            agent_settings: None,
             output_schema: None,
             provider_account_id,
             account_pin: if binding.provider_account_id.is_some() {
@@ -391,21 +427,28 @@ impl SessionDirectoryProviderPort {
     async fn read_run_folder(
         &self,
         session_id: SessionId,
+        workflow: Option<WorkflowRunId>,
     ) -> Result<Option<RunFolder>, SessionDirectoryProviderPortError> {
         self.deps
             .pool
             .read(ReadLength::Short, move |reader| {
                 let row = reader
                     .prepare_cached(&RUN_FOLDER_SQL)?
-                    .query_row([session_id.text().as_str()], |row| {
-                        let place = place_column(row, 0)?;
-                        let vcs_type = text_column(row, 1, closed_word)?;
-                        Ok(row.get::<_, Option<String>>(2)?.map(|path| RunFolder {
-                            place,
-                            vcs_type,
-                            path: PathBuf::from(path),
-                        }))
-                    })
+                    .query_row(
+                        (
+                            session_id.text().as_str(),
+                            workflow.map(|id| id.text().as_str().to_owned()),
+                        ),
+                        |row| {
+                            let place = place_column(row, 0)?;
+                            let vcs_type = text_column(row, 1, closed_word)?;
+                            Ok(row.get::<_, Option<String>>(2)?.map(|path| RunFolder {
+                                place,
+                                vcs_type,
+                                path: PathBuf::from(path),
+                            }))
+                        },
+                    )
                     .optional()?;
                 Ok(row.flatten())
             })
@@ -418,7 +461,18 @@ impl SessionDirectoryProviderPort {
         &self,
         session_id: SessionId,
     ) -> Result<SessionGitFolder, SessionDirectoryProviderPortError> {
-        let Some(folder) = self.read_run_folder(session_id).await? else {
+        self.read_opening_folder(session_id, None).await
+    }
+
+    async fn read_opening_folder(
+        &self,
+        session_id: SessionId,
+        workflow: Option<WorkflowRunId>,
+    ) -> Result<SessionGitFolder, SessionDirectoryProviderPortError> {
+        let Some(folder) = self.read_run_folder(session_id, workflow).await? else {
+            if workflow.is_some() {
+                return Ok(SessionGitFolder::Plain);
+            }
             return Ok(SessionGitFolder::Unavailable(
                 GitFolderUnavailable::NoRunFolder,
             ));
@@ -460,19 +514,23 @@ impl SessionDirectoryProviderPort {
     async fn read_standing_opening(
         &self,
         session_id: SessionId,
+        workflow: Option<WorkflowRunId>,
     ) -> Result<StandingOpening, SessionDirectoryProviderPortError> {
-        let (level, mode) = self
+        let (level, mode, auto_compact) = self
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, SessionDirectoryProviderPortError>((
                     read_session_permission_level(reader, &session_id)?,
                     read_session_mode(reader, &session_id)?,
+                    read_auto_compact(reader, &session_id)?,
                 ))
             })
             .await?;
-        let (git_folder, settings) =
-            tokio::try_join!(self.read_git_folder(session_id), self.read_settings())?;
+        let (git_folder, settings) = tokio::try_join!(
+            self.read_opening_folder(session_id, workflow),
+            self.read_settings()
+        )?;
         let git_folder = match git_folder {
             SessionGitFolder::Available(git_folder) => Some(git_folder),
             SessionGitFolder::Plain => None,
@@ -487,6 +545,7 @@ impl SessionDirectoryProviderPort {
             execution_posture: compose_execution_posture(level, git_folder.clone()),
             git_folder,
             mode,
+            auto_compact,
             provider_settings: settings.provider_settings,
             provider_knobs: settings.provider_knobs,
         })
@@ -517,34 +576,41 @@ impl SessionDirectoryProviderPort {
         &self,
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
+        agent_folder: Option<(PathBuf, Option<PathBuf>)>,
     ) -> Result<SessionSpawnContext, SessionDirectoryProviderPortError> {
+        let is_agent = agent_folder.is_some();
         let (working_folder, step_bound, advisor_model, auto_memory) = self
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, SessionDirectoryProviderPortError>((
-                    read_working_folder(reader, &session_id)?,
+                    (!is_agent)
+                        .then(|| read_working_folder(reader, &session_id))
+                        .transpose()?,
                     read_session_max_steps_per_turn(reader, &session_id)?,
                     read_session_advisor_model(reader, &session_id)?,
                     read_session_auto_memory(reader, &session_id)?,
                 ))
             })
             .await?;
-        let (Some(path), Some(repository)) =
-            (working_folder.working_folder, working_folder.repository)
-        else {
-            return Err(SessionDirectoryProviderPortError::NoWorkingFolder { session_id });
-        };
-        let folder = RunFolder {
-            place: working_folder.place,
-            vcs_type: repository.vcs_type,
-            path,
-        };
-        let (git_common_folder, settings, project_rows, account_folders) = tokio::try_join!(
+        let (folder, settings, project_rows, account_folders) = tokio::try_join!(
             async {
-                self.read_common_folder(&folder)
-                    .await
-                    .map_err(SessionDirectoryProviderPortError::from)
+                if let Some(agent_folder) = agent_folder {
+                    return Ok::<_, SessionDirectoryProviderPortError>(agent_folder);
+                }
+                let working_folder = working_folder.expect("the lead read its working folder");
+                let (Some(path), Some(repository)) =
+                    (working_folder.working_folder, working_folder.repository)
+                else {
+                    return Err(SessionDirectoryProviderPortError::NoWorkingFolder { session_id });
+                };
+                let folder = RunFolder {
+                    place: working_folder.place,
+                    vcs_type: repository.vcs_type,
+                    path,
+                };
+                let common = self.read_common_folder(&folder).await?;
+                Ok((folder.path, common))
             },
             self.read_settings(),
             async {
@@ -557,9 +623,13 @@ impl SessionDirectoryProviderPort {
             self.read_account_folders(provider_account_id),
         )?;
         Ok(SessionSpawnContext {
-            working_directory: folder.path,
-            git_common_folder,
+            working_directory: folder.0,
+            git_common_folder: folder.1,
             every_project_rows: settings.environment_rows,
+            dictation_language: settings
+                .voice
+                .dictation_language
+                .map(sidekicks_contracts::wire::text::FreeFormText::into_string),
             project_rows,
             account_folders,
             step_bound,
@@ -574,7 +644,7 @@ impl SessionDirectoryProviderPort {
         result: DriverResumeResult,
     ) -> Result<(), SessionDirectoryProviderPortError> {
         let opened = self.deps.binding_cursors.take_driver_relaunch(session_id);
-        let (binding_id, resume_handle, spawned_version) = match result {
+        let (binding_id, resume_handle, spawned_version, runs) = match result {
             DriverResumeResult::Failed {
                 recovery_condition,
                 failure,
@@ -604,8 +674,9 @@ impl SessionDirectoryProviderPort {
                 binding_id,
                 resume_handle,
                 spawned_version,
+                runs,
                 ..
-            } => (binding_id, resume_handle, spawned_version),
+            } => (binding_id, resume_handle, spawned_version, runs),
         };
         // The leg the opening continued, read again only for a relaunch that opened nothing.
         let (opened, predecessor) = match opened {
@@ -619,6 +690,48 @@ impl SessionDirectoryProviderPort {
                     .ok_or(SessionDirectoryProviderPortError::NoLeg { session_id })?,
             ),
         };
+        // A wake can reopen the conversation without naming runs for the process to resume.
+        // Compare the runs it already had, leaving their state alone when the records agree.
+        let runs = if runs.is_empty() {
+            self.deps
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    let live = RunStateReader::new(reader).list_live_run_resumes(&session_id)?;
+                    Ok::<_, SessionDirectoryProviderPortError>(
+                        live.into_iter()
+                            .filter(|run| {
+                                !run.is_stopping
+                                    && !matches!(
+                                        run.run_state,
+                                        RunState::Starting | RunState::Queued
+                                    )
+                            })
+                            .map(|run| ResumedRunAnswer {
+                                run_id: run.run_id,
+                                turn: if run.run_state == RunState::Running
+                                    && !run.open_turns.is_empty()
+                                {
+                                    ProviderTurnAnswer::StillRunning
+                                } else {
+                                    ProviderTurnAnswer::Waiting
+                                },
+                            })
+                            .collect::<Vec<_>>(),
+                    )
+                })
+                .await?
+        } else {
+            runs
+        };
+        if !runs.is_empty()
+            && let Err(error) =
+                (self.deps.resumed_runs)(session_id, predecessor.provider_name.clone(), runs).await
+        {
+            if let Some((opened_id, _)) = opened {
+                self.deps.binding_cursors.forget_binding(&opened_id);
+            }
+            return Err(SessionDirectoryProviderPortError::ResumedRuns(error));
+        }
         // The hold of the binding recorded, kept until the record lands or this call ends.
         let _unrecorded = match opened {
             Some((opened_id, unrecorded)) if opened_id == binding_id => unrecorded,
@@ -669,9 +782,28 @@ impl SessionSpawnContextResolver for SessionDirectoryProviderPort {
         provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn Error + Send + Sync>>> {
         async move {
-            self.resolve_spawn_context_of(session_id, provider_account_id)
+            self.resolve_spawn_context_of(session_id, provider_account_id, None)
                 .await
                 .map_err(Into::into)
+        }
+        .boxed()
+    }
+
+    fn resolve_agent_spawn_context(
+        &self,
+        session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+        working_folder: PathBuf,
+        git_common_folder: Option<PathBuf>,
+    ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn Error + Send + Sync>>> {
+        async move {
+            self.resolve_spawn_context_of(
+                session_id,
+                provider_account_id,
+                Some((working_folder, git_common_folder)),
+            )
+            .await
+            .map_err(Into::into)
         }
         .boxed()
     }
@@ -684,7 +816,7 @@ impl SessionSpawnContextResolver for SessionDirectoryProviderPort {
         session_id: SessionId,
     ) -> BoxFuture<'_, Result<Option<PathBuf>, Box<dyn Error + Send + Sync>>> {
         async move {
-            let read = self.read_run_folder(session_id).await?;
+            let read = self.read_run_folder(session_id, None).await?;
             Ok::<_, Box<dyn Error + Send + Sync>>(read.map(|folder| folder.path))
         }
         .boxed()
@@ -739,13 +871,6 @@ impl SessionRelaunchListener for SessionDirectoryProviderPort {
         }
         .boxed()
     }
-}
-
-/// The saved agent definitions a session's spawn hands its provider as helpers, which a read of the
-/// names the session knows offers too, so both offer the same agents. Answers none: no saved agent
-/// definition reaches a spawn.
-pub fn read_spawn_subagent_definitions() -> Vec<SubagentDefinition> {
-    Vec::new()
 }
 
 // The row values set in the app on `provider`'s rows, empty where none is set.

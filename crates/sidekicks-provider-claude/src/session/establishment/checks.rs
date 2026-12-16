@@ -9,7 +9,9 @@ use sidekicks_provider::driver::session_control::permission_level_not_offered;
 
 use super::errors::ClaudeEstablishmentError;
 use super::{ClaudeModelCheck, ClaudeSessionEstablishment};
-use crate::compaction::bound::{ClaudeCompactionProcess, apply_claude_compaction_bound};
+use crate::compaction::bound::{
+    ClaudeCompaction, ClaudeCompactionProcess, apply_claude_compaction_bound,
+};
 use crate::output_speed::apply_claude_output_speed;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::transport::channel::set_claude_model;
@@ -18,7 +20,7 @@ use crate::session::ultracode::{ClaudeUltracodeReading, apply_claude_ultracode};
 use crate::spawn::launch::installed_build::ClaudeStartedSession;
 
 impl ClaudeSessionEstablishment {
-    /// Returns the applied speed and Ultracode reading. Claude Code decides an unlisted model
+    /// Returns the speed, Ultracode reading and compaction setting. Claude Code decides an unlisted model
     /// through `set_model`, and a level the process cannot run fails with `LevelNotOffered`.
     pub(super) async fn check_started(
         &self,
@@ -28,7 +30,14 @@ impl ClaudeSessionEstablishment {
         provider_account_id: &ProviderAccountId,
         output_speed: Option<&str>,
         (model_check, ultracode): (ClaudeModelCheck, Option<bool>),
-    ) -> Result<(Option<String>, Option<ClaudeUltracodeReading>), ClaudeEstablishmentError> {
+    ) -> Result<
+        (
+            Option<String>,
+            Option<ClaudeUltracodeReading>,
+            ClaudeCompaction,
+        ),
+        ClaudeEstablishmentError,
+    > {
         let session_id = legs.session_id;
         let channel = &*started.channel;
         if matches!(model_check, ClaudeModelCheck::Checked)
@@ -80,23 +89,27 @@ impl ClaudeSessionEstablishment {
             document_environment: &started.document_environment,
             legs,
         };
-        if let Some(percent) = legs.auto_compact_percent
-            && let Err(error) = apply_claude_compaction_bound(
+        let mut compaction = ClaudeCompaction::default();
+        if let Some(setting) = legs.auto_compact_percent {
+            match apply_claude_compaction_bound(
                 &self.figures,
                 &process,
                 &legs.model,
                 provider_account_id,
-                percent,
+                setting,
+                ClaudeCompaction::default(),
             )
             .await
-        {
-            record_unheard_claude_failure(
-                DriverDiagnosticKind::CompactionBoundApplyFailed,
-                session_id,
-                "setting the compaction bound",
-                &*error,
-            );
+            {
+                Ok(applied) => compaction = applied,
+                Err(error) => record_unheard_claude_failure(
+                    DriverDiagnosticKind::CompactionBoundApplyFailed,
+                    session_id,
+                    "setting the compaction bound",
+                    &*error,
+                ),
+            }
         }
-        Ok((applied, ultracode))
+        Ok((applied, ultracode, compaction))
     }
 }

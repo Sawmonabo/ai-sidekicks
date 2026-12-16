@@ -24,7 +24,9 @@ use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::workflow::run::status::{WorkflowRunStatus, WorkflowWaitCause};
-use sidekicks_contracts::workflow::run::step::events::WorkflowPhaseCancellationReason;
+use sidekicks_contracts::workflow::run::step::events::{
+    WorkflowPhaseCancellationReason, WorkflowStepSkipReason,
+};
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_std::mutex_lock::lock;
 
@@ -34,7 +36,6 @@ use crate::secrets::redaction::RunRedaction;
 
 /// Work the engine is about to dispatch, recorded before it is handed off and paired with its
 /// outcome; it says the work is being dispatched, never that it runs.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) enum EngineIntent {
     /// The step is being handed to its driver.
     DispatchingStep,
@@ -61,8 +62,9 @@ pub(crate) enum EngineIntent {
 }
 
 /// How dispatched work ended, recorded against its intent.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
-pub(crate) enum EngineOutcome {
+pub(crate) enum EngineOutcome<'step> {
+    /// The step could not be launched. Only its code reaches the record.
+    LaunchFailed(&'step StepFailure),
     /// The dispatch went through.
     Done,
     /// The dispatch failed.
@@ -73,7 +75,6 @@ pub(crate) enum EngineOutcome {
 }
 
 /// A decision the engine took, recorded once as it is taken.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) enum EngineDecision<'report> {
     /// A step's report moved it; a step's progress is no transition and is never recorded.
     StepReported(StepTransition<'report>),
@@ -107,12 +108,18 @@ pub(crate) enum EngineDecision<'report> {
         /// The instant it had been armed at.
         at: WireInstant,
     },
+    /// A node's round ended without dispatching its executor.
+    Skipped {
+        /// The node's zero-based round in this run.
+        run_index: u64,
+        /// Why this round needed no executor.
+        reason: WorkflowStepSkipReason,
+    },
     /// A transition was refused.
     Refused(RefusalCode),
 }
 
 /// What a step's report did to it, as the record carries it: the typed values only.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) enum StepTransition<'report> {
     /// The memory gate holds the step.
     WaitingOnMemory {
@@ -137,7 +144,6 @@ pub(crate) enum StepTransition<'report> {
 }
 
 /// How a step ended, carrying its failure where it failed.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) enum StepEnding<Failure> {
     /// It finished with its outputs.
     Completed,
@@ -154,7 +160,6 @@ pub(crate) enum StepEnding<Failure> {
 }
 
 /// A deadline the engine arms or clears.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) enum EngineDeadline {
     /// A person wait's deadline.
     Wait {
@@ -168,7 +173,6 @@ pub(crate) enum EngineDeadline {
 }
 
 /// A failure the engine met where no caller can answer it, recorded with its error chain.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) enum EngineFault {
     /// The stop of an agent step's run could not be sent; the run's outcome still ends the step.
     AgentRunStopFailed,
@@ -192,6 +196,8 @@ pub(crate) enum EngineFault {
     WaitNotReattached,
     /// The run's session could not leave a tree removed while the run worked in it.
     RemovedTreeSweepFailed,
+    /// The unused package versions of an ended run could not be pruned.
+    PackagePruneFailed,
     /// A wait's approval card could not be read or withdrawn; the restart's settle closes it.
     CardWithdrawFailed,
     /// A workspace or a payload a stop left before the run's row could not be deleted at the
@@ -201,7 +207,6 @@ pub(crate) enum EngineFault {
 
 /// An intent recorded and not yet answered; its outcome names it by `sequence`.
 #[must_use = "an intent is answered by its outcome"]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct PendingIntent {
     /// The intent line's sequence.
     sequence: u64,
@@ -209,13 +214,6 @@ pub(crate) struct PendingIntent {
 
 /// The engine's recorder for one daemon life: it hands each run its record under the life's id,
 /// and keeps each run's sequence for the whole life.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tick, its dispatch, the waits and the run start"
-    )
-)]
 pub(crate) struct EngineRecorder {
     /// Where the lines go.
     sink: Arc<dyn EngineRecordSink>,
@@ -229,13 +227,6 @@ pub(crate) struct EngineRecorder {
 /// The faults of runs that record nothing more in this life, a start's that wrote no row and a
 /// finished or rowless run's the restart's sweep found: each run's go through one record, so they
 /// carry one sequence, and each run's sequence is forgotten once, when this is dropped.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the run start's held start and the restart's leftover sweep"
-    )
-)]
 pub(crate) struct EndedRunFaults<'recorder> {
     /// The recorder the records come from and whose sequences are forgotten.
     recorder: &'recorder EngineRecorder,
@@ -246,13 +237,6 @@ pub(crate) struct EndedRunFaults<'recorder> {
 /// One run's record within one daemon life; a copy writes on the same sequence, after the run's end
 /// too.
 #[derive(Clone)]
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tick, its dispatch, the waits and the run start"
-    )
-)]
 pub(crate) struct RunEngineRecord {
     /// Where the lines go.
     sink: Arc<dyn EngineRecordSink>,
@@ -268,13 +252,6 @@ pub(crate) struct RunEngineRecord {
 
 impl EngineRecorder {
     /// A recorder writing to `sink` under a fresh life id.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the tick, its dispatch, the waits and the run start"
-        )
-    )]
     pub(crate) fn new(sink: Arc<dyn EngineRecordSink>) -> Self {
         Self {
             sink,
@@ -285,13 +262,6 @@ impl EngineRecorder {
 
     /// The record of `run_id`, scrubbed by `redaction`: its sequence starts at 1 the first time the
     /// life records the run and carries on from its last line every later time.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the tick, its dispatch, the waits and the run start"
-        )
-    )]
     pub(crate) fn for_run(
         &self,
         run_id: WorkflowRunId,
@@ -313,25 +283,11 @@ impl EngineRecorder {
 
     /// Forgets `run_id`'s sequence once the run has ended and records nothing more, so the life
     /// keeps no counter for a run that is over.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the tick's run end and the run start's held start"
-        )
-    )]
     pub(crate) fn end_run(&self, run_id: WorkflowRunId) {
         lock(&self.sequences).remove(&run_id);
     }
 
     /// The faults of runs that record nothing more in this life, none recorded yet.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the run start's held start and the restart's leftover sweep"
-        )
-    )]
     pub(crate) fn ended_run_faults(&self) -> EndedRunFaults<'_> {
         EndedRunFaults {
             recorder: self,
@@ -348,13 +304,6 @@ impl EngineRecorder {
 
 impl EndedRunFaults<'_> {
     /// Records `fault` and its `error` under `run_id`, after the run's earlier faults here.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the run start's held start and the restart's leftover sweep"
-        )
-    )]
     pub(crate) async fn fault(
         &mut self,
         run_id: WorkflowRunId,
@@ -380,7 +329,6 @@ impl Drop for EndedRunFaults<'_> {
 
 impl RunEngineRecord {
     /// Records `intent`, on `step` where one is named, before its work is dispatched.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) async fn intent(
         &self,
         step: Option<&WorkflowStepKey>,
@@ -434,12 +382,15 @@ impl RunEngineRecord {
     }
 
     /// Records how the work of `intent` ended.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
-    pub(crate) async fn outcome(&self, intent: PendingIntent, outcome: EngineOutcome) {
+    pub(crate) async fn outcome(&self, intent: PendingIntent, outcome: EngineOutcome<'_>) {
         let mut line = self.line(self.next_sequence(), "outcome", Some(intent.sequence), None);
         match outcome {
             EngineOutcome::Done => {
                 says(&mut line, "done", "The intent's dispatch went through.");
+            }
+            EngineOutcome::LaunchFailed(failure) => {
+                says(&mut line, "failed", "The step could not be launched.");
+                line.insert("failure".to_owned(), failure_code(failure));
             }
             EngineOutcome::Failed { code } => {
                 says(&mut line, "failed", "The intent's dispatch failed.");
@@ -452,7 +403,6 @@ impl RunEngineRecord {
     }
 
     /// Records `decision`, on `step` where one is named.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) async fn decision(
         &self,
         step: Option<&WorkflowStepKey>,
@@ -491,6 +441,11 @@ impl RunEngineRecord {
                 );
                 deadline_members(&mut line, &deadline, &at);
             }
+            EngineDecision::Skipped { run_index, reason } => {
+                says(&mut line, "skipped", "The step was skipped.");
+                line.insert("runIndex".to_owned(), json!(run_index));
+                line.insert("reason".to_owned(), json!(reason));
+            }
             EngineDecision::Refused(code) => {
                 says(&mut line, "refused", "The engine refused a transition.");
                 line.insert("code".to_owned(), json!(code));
@@ -501,7 +456,6 @@ impl RunEngineRecord {
 
     /// Records `fault`, on `step` where one is named, with `error`'s message and each of its
     /// sources' in order.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) async fn fault(
         &self,
         step: Option<&WorkflowStepKey>,
@@ -560,6 +514,11 @@ impl RunEngineRecord {
                 "removedTreeSweepFailed",
                 "The session could not leave a tree removed while the run worked in it.",
             ),
+            EngineFault::PackagePruneFailed => says(
+                &mut line,
+                "packagePruneFailed",
+                "The run's unused package versions could not be removed.",
+            ),
             EngineFault::CardWithdrawFailed => says(
                 &mut line,
                 "cardWithdrawFailed",
@@ -576,26 +535,12 @@ impl RunEngineRecord {
     }
 
     /// Takes the next line's sequence.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the tick, its dispatch, the waits and the run start"
-        )
-    )]
     fn next_sequence(&self) -> u64 {
         self.sequence.fetch_add(1, Ordering::Relaxed)
     }
 
     /// A line's leading members: the life, the run, the sequence and phase, the intent an outcome
     /// answers, and the step where one is named.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the tick, its dispatch, the waits and the run start"
-        )
-    )]
     fn line(
         &self,
         sequence: u64,
@@ -620,13 +565,6 @@ impl RunEngineRecord {
     }
 
     /// Scrubs every string of `line` with the run's redaction and hands it to the sink.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the tick, its dispatch, the waits and the run start"
-        )
-    )]
     async fn write(&self, mut line: Map<String, Value>) {
         for value in line.values_mut() {
             if let Value::String(text) = value
@@ -640,13 +578,6 @@ impl RunEngineRecord {
 }
 
 /// `error`'s message followed by each of its sources' in order, joined by `: `.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tick's dispatch and the run start, which record what no caller answers"
-    )
-)]
 fn error_chain(error: &(dyn Error + 'static)) -> String {
     let mut chain = error.to_string();
     let mut source = error.source();
@@ -659,20 +590,12 @@ fn error_chain(error: &(dyn Error + 'static)) -> String {
 }
 
 /// Writes the case's `record` word and its fixed engine sentence.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the tick, its dispatch, the waits and the run start"
-    )
-)]
 fn says(line: &mut Map<String, Value>, record: &str, sentence: &str) {
     line.insert("record".to_owned(), json!(record));
     line.insert("says".to_owned(), json!(sentence));
 }
 
 /// Writes a step report's case: the report's word and its typed values.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn step_reported(line: &mut Map<String, Value>, transition: &StepTransition<'_>) {
     says(line, "stepReported", "A step's report moved it.");
     match transition {
@@ -714,10 +637,11 @@ fn step_reported(line: &mut Map<String, Value>, transition: &StepTransition<'_>)
 
 /// A failure as the record carries it: its code, `uncoded` for a failure with none, or
 /// `declined` for a person's decline, whose words stay out.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn failure_code(failure: &StepFailure) -> Value {
     match failure {
-        StepFailure::Failed(error) | StepFailure::EndsRun(error) => match error.as_ref() {
+        StepFailure::Failed(error)
+        | StepFailure::Process { error, .. }
+        | StepFailure::EndsRun(error) => match error.as_ref() {
             WorkflowStepError::Uncoded(_) => json!("uncoded"),
             WorkflowStepError::Coded(coded) => json!(coded.code),
             WorkflowStepError::AgentResolution(resolution) => json!(resolution.code),
@@ -727,7 +651,6 @@ fn failure_code(failure: &StepFailure) -> Value {
 }
 
 /// Writes which deadline and its instant.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn deadline_members(line: &mut Map<String, Value>, deadline: &EngineDeadline, at: &WireInstant) {
     match deadline {
         EngineDeadline::Wait { wait_id } => {

@@ -30,3 +30,37 @@
 .meridian-run-composer__body:focus-within {
   border-color: var(--meridian-focus);
 }
+
+.meridian-run-composer__working {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  font-size: var(--meridian-text-12-5);
+  color: var(--meridian-text-muted);
+}
+
+.meridian-run-composer__working > .meridian-running-list,
+.meridian-run-composer__working > span {
+  flex: 1 1 auto;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meridian-run-composer__working > button {
+  border: 0;
+  padding: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  cursor: pointer;
+}
+
+.meridian-run-composer__working button[aria-pressed="true"] {
+  color: var(--meridian-amber-text);
+}
+
+.meridian-run-composer__failure {
+  color: var(--meridian-red-text);
+}

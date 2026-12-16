@@ -64,6 +64,14 @@ export type NavigationRequest = AppLinkTarget;
 /** Opaque reference to a file path; the renderer never sees the raw path, main dereferences it. */
 export type FilePathRef = string & { readonly __brand: "FilePathRef" };
 
+/** The file name a save dialog starts with. It cannot select a folder. */
+export interface SaveDialogOptions {
+  readonly suggestedName: string;
+}
+
+/** The export destination the person approved, or `null` on cancel. */
+export type SaveDialogResult = { readonly ref: FilePathRef } | null;
+
 /**
  * What an open dialog answers for each purpose, which also decides what a person can pick:
  * `attachFiles` several files for the composer, `importFile` one file, `pickFolder` one folder.
@@ -183,10 +191,10 @@ export interface ClipboardSnapshot {
 }
 
 /**
- * An install that cannot update itself, and what can: a package manager's own update
- * command, or, for a macOS copy outside a writable folder, moving it to Applications.
+ * Why this install cannot update itself. A local build has no updater or installation command.
  */
 export type UpdateSelfBlock =
+  | { readonly kind: "noUpdater" }
   | { readonly kind: "packageManager"; readonly command: string }
   | { readonly kind: "outsideApplications" };
 
@@ -207,6 +215,7 @@ export type UpdateFailedStep = "check" | "download" | "verify" | "restart";
  * updater's own message, which goes to the diagnostic log and never to the screen.
  */
 export type UpdateState = (
+  | { readonly status: "unavailable"; readonly cannotUpdateItself: UpdateSelfBlock }
   | { readonly status: "idle"; readonly lastCheckedAt?: string }
   | { readonly status: "checking" }
   | { readonly status: "available"; readonly version: string; readonly releasedAt: string }
@@ -221,8 +230,6 @@ export type UpdateState = (
   readonly notes?: string;
   /** An update a previous run staged and never applied, read at launch from the updater's cache. */
   readonly staged?: { readonly version: string };
-  /** Set on an install that cannot update itself. */
-  readonly cannotUpdateItself?: UpdateSelfBlock;
 };
 
 /** The step a background-service update is on. */
@@ -531,6 +538,7 @@ export interface PreloadApi {
     showOpenDialog<Purpose extends OpenDialogPurpose>(
       options: OpenDialogOptions<Purpose>,
     ): Promise<OpenDialogResults[Purpose]>;
+    showSaveDialog(options: SaveDialogOptions): Promise<SaveDialogResult>;
     /**
      * A token for a file dropped on the composer. Refused for a `File` the page built itself,
      * which has no path, and for a folder.
@@ -735,6 +743,7 @@ export function createStubBridge(app: AppFacts, lastUsedWindowId: string): Prelo
     },
     native: {
       showOpenDialog: () => stubThrow("native.showOpenDialog"),
+      showSaveDialog: () => stubThrow("native.showSaveDialog"),
       getDroppedFileRef: () => stubThrow("native.getDroppedFileRef"),
       savePastedImage: () => stubThrow("native.savePastedImage"),
       openExternal: () => stubThrow("native.openExternal"),

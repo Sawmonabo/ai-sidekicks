@@ -140,6 +140,8 @@ pub fn compose_test_resume_params(
         Vec::new(),
         ProviderRowValues::default(),
         None,
+        Vec::new(),
+        None,
         None,
         None,
         Vec::new(),

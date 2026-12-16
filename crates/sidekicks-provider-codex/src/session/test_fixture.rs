@@ -59,10 +59,13 @@ use tokio_util::task::TaskTracker;
 
 use crate::DESCRIPTOR;
 use crate::commands::CodexProviderCommandCache;
+use crate::delivery::failure_cause::settle_window_cuts;
 use crate::delivery::frames::{
     CodexFrameDelivery, CodexFrameDeliveryDependencies, CodexFrameEffects,
 };
 use crate::delivery::rows::CodexRowRun;
+use crate::hooks::call_checks::runs::CodexEngineCallRuns;
+use crate::hooks::pause::CodexRunPauses;
 use crate::hooks::tools::CodexHookTools;
 use crate::lifecycle::account_move::CodexBindingMove;
 use crate::lifecycle::intake::observe_codex_session_frame;
@@ -213,6 +216,7 @@ impl TestCodexSession {
         let ports = Arc::new(DriverPorts::new());
         let pricing = compose_codex_live_pricing(&ports);
         let delivery = Arc::new(CodexFrameDelivery::new(CodexFrameDeliveryDependencies {
+            calls: Arc::default(),
             engine: Arc::clone(&engine) as _,
             dispatch: Arc::clone(&engine) as _,
             run_routes: Arc::clone(&run_routes),
@@ -291,7 +295,18 @@ impl TestCodexSession {
                 dispatch: Arc::clone(&engine) as _,
             },
         ));
+        assert!(ports.inbound_dispatch.register(engine.clone()).is_ok());
         let run_control = Arc::new(CodexRunControl::new(CodexRunControlDependencies {
+            helper_pauses: Arc::new(CodexRunPauses::for_runs(
+                &ports,
+                &run_routes,
+                Arc::new(CodexEngineCallRuns::new(
+                    Arc::clone(&calls.forks.services),
+                    Arc::clone(&run_routes),
+                    Arc::clone(&ports.run_engine),
+                )),
+                &TaskTracker::new(),
+            )),
             slots: Arc::clone(&slots),
             config_forks: Arc::clone(&calls.runs.config_forks),
             run_routes: Arc::clone(&run_routes),
@@ -393,6 +408,7 @@ impl TestCodexSession {
             Arc::new(PortRegistration::new("provider accounts")),
         );
         CodexSessionEstablishment::new(CodexSessionEstablishmentDependencies {
+            agent: None,
             services,
             spawn_contexts,
             execution_postures: Arc::new(ExecutionPostureService::new(
@@ -562,7 +578,18 @@ impl TestCodexTask {
     }
 
     // What a frame's delivery reported, applied as the session's intake applies it.
-    async fn apply(&mut self, routed: CodexRoutedFrames) {
+    async fn apply(&mut self, mut routed: CodexRoutedFrames) {
+        settle_window_cuts(
+            &mut routed,
+            CodexSessionTask {
+                record: &mut self.record,
+                routing: &mut self.routing,
+                waiters: &mut self.waiters,
+                context_readings: &self.context_readings,
+            },
+            &self.calls.forks,
+        )
+        .await;
         apply_codex_routed_frames(
             &CodexRoutedFramesIntake {
                 ports: &self.ports,
@@ -650,16 +677,25 @@ pub(crate) async fn open_test_record(
 /// The shared services [`test_driver_services`] gives, with Codex's own reserved names and
 /// background work in place of the stand-in providers'. Called on a tokio runtime.
 pub(crate) fn codex_test_driver_services() -> DriverServices {
+    let services = test_driver_services();
+    sidekicks_provider::driver::test_registry::register_test_pack(
+        &services.ports.session_packs,
+        sidekicks_provider::driver::session_pack::SkillPack::default(),
+    );
     DriverServices {
         reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(&[&DESCRIPTOR])),
         background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
-        ..test_driver_services()
+        ..services
     }
 }
 
 /// The settings of a test session's conversation at Ask.
 pub(crate) fn test_thread_settings() -> CodexThreadSettings {
     CodexThreadSettings {
+        skill_pack: Arc::default(),
+        agent: None,
+        agent_hooks: None,
+        agent_settings: None,
         working_directory: PathBuf::from("/work/repository"),
         model: "gpt-5".to_owned(),
         model_context_window: None,
@@ -674,9 +710,10 @@ pub(crate) fn test_thread_settings() -> CodexThreadSettings {
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
             additional_writable_folders: Vec::new(),
+            memory_folders: Vec::new(),
             command_channel_folder: PathBuf::from("/data/command-channels/session"),
         },
-        command_environment: Vec::new(),
+        command_environment: Arc::default(),
         subagent_policy: None,
         helper_roles: Vec::new(),
         tool_servers: Vec::new(),
@@ -704,6 +741,8 @@ pub(crate) fn create_session_params(session_id: SessionId) -> CreateSessionParam
         subagent_policy: None,
         auto_compact_percent: None,
         tool_servers: None,
+        agent_pack: Vec::new(),
+        agent_settings: None,
         output_schema: None,
         provider_account_id: test_provider_account_id(),
         account_pin: SessionAccountPin::Pinned,

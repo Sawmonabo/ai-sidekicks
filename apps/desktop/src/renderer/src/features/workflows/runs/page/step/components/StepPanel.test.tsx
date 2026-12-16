@@ -95,6 +95,7 @@ function renderPanel(
         nowMs={WORKFLOW_FIXTURE_NOW_MS}
         answers={new Map()}
         onAnswered={() => undefined}
+        onCopyRun={() => undefined}
         onOpenRun={() => undefined}
         onOpenReview={() => Promise.resolve("opened")}
         onOpenSession={options.onOpenSession ?? (() => Promise.resolve("opened"))}

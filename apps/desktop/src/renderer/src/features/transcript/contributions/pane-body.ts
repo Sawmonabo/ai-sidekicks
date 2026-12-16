@@ -25,3 +25,5 @@ export const Body: (context: PaneContext) => React.ReactNode = paneBodyForKind(
   "transcript",
   (context) => createElement(TranscriptPane, { context }),
 );
+
+export { ChildTranscript } from "../TranscriptPane.js";

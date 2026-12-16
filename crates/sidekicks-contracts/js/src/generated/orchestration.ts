@@ -6,6 +6,7 @@
 import type { AgentDefinitionId, AgentId } from "./agent/definition.js";
 import type { AgentTreeMember, ChildHandle } from "./agent/tree.js";
 import type { WireInstant } from "./internal/wire-scalars.js";
+import type { ProviderId } from "./provider/id.js";
 import type { ToolCallAction } from "./provider/tool-call.js";
 import type { RunFailureCause } from "./run/failure-cause.js";
 import type { RunId } from "./run/id.js";
@@ -47,6 +48,10 @@ export type AgentRunCreateRequest =
        */
       targetAgentId: AgentId;
       /**
+       * The person's instruction that opens the run.
+       */
+      content: string;
+      /**
        * The key that makes a repeated create one run.
        */
       clientIdempotencyKey: string;
@@ -68,6 +73,10 @@ export type AgentRunCreateRequest =
        * The definition.
        */
       targetDefinitionId: AgentDefinitionId;
+      /**
+       * The person's instruction that opens the run.
+       */
+      content: string;
       /**
        * The key that makes a repeated create one run.
        */
@@ -94,6 +103,14 @@ export type ChildRunLink =
        */
       childRunId: RunId;
       /**
+       * Its queue's handle.
+       */
+      childHandle: ChildHandle;
+      /**
+       * The child's version for run controls.
+       */
+      runVersion: number;
+      /**
        * Its parent run; never the child itself.
        */
       parentRunId: RunId;
@@ -113,7 +130,15 @@ export type ChildRunLink =
   | {
       kind: "providerChild";
       /**
-       * The run it runs in.
+       * The helper's newest own run, whose transcript the pane opens.
+       */
+      childRunId: RunId;
+      /**
+       * The carrying run's version for helper controls.
+       */
+      runVersion: number;
+      /**
+       * The carrying run, addressed with the handle for controls.
        */
       runId: RunId;
       /**
@@ -224,6 +249,14 @@ export interface ChildRunFailureReason {
  * to its parent. Whether it waits on an approval is its link's state.
  */
 export interface ChildRunHead {
+  /**
+   * The provider the child runs on.
+   */
+  providerName: ProviderId;
+  /**
+   * Whether the child can take a steer, including after a resumable end.
+   */
+  canSteer: boolean;
   /**
    * The name the row starts with: a run's agent's name, or for a provider's helper the role its
    * provider started it in, as the provider wrote it, never its nickname; `null` where neither

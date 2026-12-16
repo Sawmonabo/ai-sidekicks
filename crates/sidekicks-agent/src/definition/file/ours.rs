@@ -89,12 +89,10 @@ const OWN_KEYS: [&str; 10] = [
     "memoryScope",
 ];
 
-/// Where a definition named `name` is kept at a scope whose root is `scope_root`, the home folder
-/// for a global one and the project's folder for a project's.
-pub fn own_agent_file_path(scope_root: &Path, name: &ToolName) -> PathBuf {
+/// The product's agent folder in a home or project.
+pub(crate) fn own_agent_folder(scope_root: &Path) -> PathBuf {
     let mut path = scope_root.to_path_buf();
     path.extend(OWN_AGENTS_FOLDER);
-    path.push(format!("{}.md", name.as_str()));
     path
 }
 
@@ -117,15 +115,17 @@ pub fn read_own_agent_file(
     let read: OwnFrontMatter = parse_strict_data(front_matter.yaml)
         .map_err(|failure| fail_everywhere(failure.to_string()))?;
     let listed = |binding: OwnBinding| listed_binding(binding, running_providers);
+    let bindings = AgentListedBindings {
+        default: listed(read.bindings.default),
+        overrides: read.bindings.overrides.into_iter().map(listed).collect(),
+    };
+    garde::Validate::validate(&bindings).map_err(|error| fail_everywhere(error.to_string()))?;
     Ok(AgentFileRecord {
         name: read.name,
         description: read.description,
         icon: read.icon,
         accent_hue: read.accent_hue,
-        bindings: Some(AgentListedBindings {
-            default: listed(read.bindings.default),
-            overrides: read.bindings.overrides.into_iter().map(listed).collect(),
-        }),
+        bindings,
         instructions: front_matter.body.to_owned(),
         goal: read.goal,
         tool_allowlist: read.tool_allowlist,
@@ -137,8 +137,7 @@ pub fn read_own_agent_file(
 
 /// Writes `record` whole into this product's own file at `file_path`, making its folder: every key
 /// the record holds is written and every one it lacks taken out, while a key or comment the person
-/// added stays. At a project's scope no binding carries its account. Fails on a record without
-/// bindings, which this file always holds, as [`AgentFileWriteError::Record`].
+/// added stays. At a project's scope no binding carries its account.
 pub async fn write_own_agent_file(
     file_path: &Path,
     record: &AgentFileRecord,
@@ -148,15 +147,53 @@ pub async fn write_own_agent_file(
         path: file_path.to_path_buf(),
         failure,
     };
+    let existing = match tokio::fs::read_to_string(file_path).await {
+        Ok(text) => match split_front_matter(&text) {
+            Ok(Some(_)) => text,
+            Ok(None) => EMPTY_FRONT_MATTER.to_owned(),
+            Err(failure) => {
+                return Err(AgentFileWriteError::FrontMatter {
+                    path: file_path.to_path_buf(),
+                    failure: failure.into(),
+                });
+            }
+        },
+        Err(failure) if failure.kind() == io::ErrorKind::NotFound => EMPTY_FRONT_MATTER.to_owned(),
+        Err(failure) => return Err(read_failure(failure)),
+    };
+    let text = render_file(file_path, record, scope, &existing)?;
+    if let Some(folder) = file_path.parent() {
+        tokio::fs::create_dir_all(folder).await.map_err(|failure| {
+            AgentFileWriteError::CreateFolder {
+                path: folder.to_path_buf(),
+                failure,
+            }
+        })?;
+    }
+    write_file_atomically(file_path, text, NEW_AGENT_FILE_MODE).await?;
+    Ok(())
+}
+
+/// Renders a complete new file without reading an existing target.
+pub(in crate::definition) fn new_file(
+    path: &Path,
+    record: &AgentFileRecord,
+    scope: AgentDefinitionScope,
+) -> Result<String, AgentFileWriteError> {
+    render_file(path, record, scope, EMPTY_FRONT_MATTER)
+}
+
+fn render_file(
+    file_path: &Path,
+    record: &AgentFileRecord,
+    scope: AgentDefinitionScope,
+    existing: &str,
+) -> Result<String, AgentFileWriteError> {
     let record_failure = |failure: serde_json::Error| AgentFileWriteError::Record {
         path: file_path.to_path_buf(),
         failure,
     };
-    let bindings = record.bindings.as_ref().ok_or_else(|| {
-        record_failure(<serde_json::Error as serde::ser::Error>::custom(
-            "the record has no bindings to write",
-        ))
-    })?;
+    let bindings = &record.bindings;
     let keeps_account = scope == AgentDefinitionScope::Global;
     let front_matter = OwnFrontMatter {
         name: record.name.clone(),
@@ -188,37 +225,12 @@ pub async fn write_own_agent_file(
             None => FrontMatterEdit::Remove { key },
         })
         .collect();
-    let existing = match tokio::fs::read_to_string(file_path).await {
-        Ok(text) => match split_front_matter(&text) {
-            Ok(Some(_)) => text,
-            Ok(None) => EMPTY_FRONT_MATTER.to_owned(),
-            Err(failure) => {
-                return Err(AgentFileWriteError::FrontMatter {
-                    path: file_path.to_path_buf(),
-                    failure: failure.into(),
-                });
-            }
-        },
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound => EMPTY_FRONT_MATTER.to_owned(),
-        Err(failure) => return Err(read_failure(failure)),
-    };
-    let text =
-        edit_front_matter(&existing, &edits, Some(&record.instructions)).map_err(|failure| {
-            AgentFileWriteError::FrontMatter {
-                path: file_path.to_path_buf(),
-                failure,
-            }
-        })?;
-    if let Some(folder) = file_path.parent() {
-        tokio::fs::create_dir_all(folder).await.map_err(|failure| {
-            AgentFileWriteError::CreateFolder {
-                path: folder.to_path_buf(),
-                failure,
-            }
-        })?;
-    }
-    write_file_atomically(file_path, text, NEW_AGENT_FILE_MODE).await?;
-    Ok(())
+    edit_front_matter(existing, &edits, Some(&record.instructions)).map_err(|failure| {
+        AgentFileWriteError::FrontMatter {
+            path: file_path.to_path_buf(),
+            failure,
+        }
+    })
 }
 
 fn listed_binding(
@@ -301,6 +313,7 @@ mod tests {
         "  overrides:\n",
         "    - providerName: gemini\n",
         "      modelId: pro\n",
+        "      providerAccountId: account-2\n",
         "---\n",
         "Review the change.\n",
     );
@@ -314,11 +327,8 @@ mod tests {
             .expect("the file writes");
         let mut record = read_own_agent_file(OWN_FILE, &running()).expect("the file reads");
         assert_eq!(
-            record
-                .bindings
-                .as_ref()
-                .map(|bindings| bindings.overrides[0].provider_name()),
-            Some(None),
+            record.bindings.overrides[0].provider_name(),
+            None,
             "a provider this app does not run is kept with no provider"
         );
         record.description = "Reviews a pull request.".to_owned();
@@ -351,5 +361,6 @@ mod tests {
             .expect("the file reads");
         assert!(!written.contains("providerAccountId"), "{written}");
         assert!(!written.contains("account-1"), "{written}");
+        assert!(!written.contains("account-2"), "{written}");
     }
 }

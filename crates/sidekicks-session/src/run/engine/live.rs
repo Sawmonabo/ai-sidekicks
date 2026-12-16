@@ -120,6 +120,8 @@ pub(super) struct LiveRuns {
     pub(super) carried_output_speeds: HashMap<RunId, ProviderToken>,
     /// The open turn's steps, counted against its step bound.
     pub(super) step_counts: HashMap<RunId, StepCount>,
+    /// Usage-counted agent turns, independent of the session's tool-step counter.
+    pub(super) agent_rounds: HashMap<RunId, sidekicks_provider::port::run_host::AgentRounds>,
     /// Every cut of each turn, by run and turn number, one per stop that cut it, from before its
     /// reached event is written until that turn's end is written, or until its stop withdraws it
     /// for want of a pending row naming the turn; a turn's list is never empty.

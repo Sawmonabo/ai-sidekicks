@@ -30,7 +30,6 @@ use sidekicks_contracts::provider::driver::length_limits::{
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
-use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
@@ -48,17 +47,20 @@ use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 
+use crate::driver::context_window::CompactionSetting;
 use crate::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use crate::driver::idle_sleep::KeptSchedule;
 use crate::driver::mcp_server::status::McpServerStatusProducer;
 use crate::driver::session_control::held_run_continue::HeldRunContinue;
 
 mod effort;
+mod fork;
 mod held_calls;
 pub mod held_run_continue;
 mod subagent_policy;
 
 pub use self::effort::RequestedEffort;
+pub use self::fork::{ForkSessionParams, MoveSessionToForkParams, MoveSessionToForkResult};
 pub use self::held_calls::{HeldCallsSettle, SettleHeldToolCallsParams};
 pub use self::subagent_policy::{SubagentDefinition, SubagentPolicy};
 
@@ -71,6 +73,10 @@ pub const NAME_SESSION_REPLY_MAX_BYTES: usize = 960;
 /// carriers are on [`StartRunParams`](super::contract::params_and_results::StartRunParams).
 #[derive(Clone)]
 pub struct CreateSessionParams {
+    /// The agents this conversation can reach on another provider.
+    pub agent_pack: Vec<super::native_helpers::PackAgent>,
+    /// The lead or independently running agent's own saved settings.
+    pub agent_settings: Option<super::agent_run::AgentSettings>,
     /// The session.
     pub session_id: SessionId,
     /// The session's lead, which a refusal of the session's model at its start names.
@@ -107,9 +113,8 @@ pub struct CreateSessionParams {
     pub callback_tools: Option<Vec<SessionCallbackTool>>,
     /// The provider-native subagent policy (gated on `subagents`).
     pub subagent_policy: Option<SubagentPolicy>,
-    /// The person's `Compact automatically at <N>% full` for the provider, which the driver maps
-    /// onto its provider's own compaction knob; `None` leaves the provider's own point.
-    pub auto_compact_percent: Option<CompactPercent>,
+    /// The session's compaction point or the provider setting. With neither, the model decides.
+    pub auto_compact_percent: Option<CompactionSetting>,
     /// Every tool server the session can reach, each switched on or off by the person (gated on
     /// `mcp`); the driver hands each to the provider as an entry on the daemon's route.
     pub tool_servers: Option<Vec<SessionToolServer>>,
@@ -144,6 +149,10 @@ pub enum SessionAccountPin {
 /// spawn record and never from the original request; a leg left out would be shed silently.
 #[derive(Clone)]
 pub struct ResumeSessionParams {
+    /// The agents this conversation can reach on another provider.
+    pub agent_pack: Vec<super::native_helpers::PackAgent>,
+    /// The lead or independently running agent's own saved settings.
+    pub agent_settings: Option<super::agent_run::AgentSettings>,
     /// The session.
     pub session_id: SessionId,
     /// The binding the resumed process runs under, minted by the caller through the binding
@@ -179,9 +188,8 @@ pub struct ResumeSessionParams {
     pub callback_tools: Option<Vec<SessionCallbackTool>>,
     /// The provider-native subagent policy.
     pub subagent_policy: Option<SubagentPolicy>,
-    /// The person's compaction bound for the provider as it stands now, which a resumed process
-    /// starts with; `None` leaves the provider's own point.
-    pub auto_compact_percent: Option<CompactPercent>,
+    /// The compaction setting a resumed process starts with, including the session's own choice.
+    pub auto_compact_percent: Option<CompactionSetting>,
     /// Every tool server the session can reach.
     pub tool_servers: Option<Vec<SessionToolServer>>,
     /// A JSON Schema the final output must meet.
@@ -571,20 +579,6 @@ pub struct AnswerSessionCommandParams {
     pub text: String,
 }
 
-/// What `answer_session_command` did with the text: it goes to the provider as typed, or the
-/// daemon answered it for the session alone, with no run and no row.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum SessionCommandAnswer {
-    /// The text goes to the provider as typed.
-    NotAnswered {},
-    /// The daemon answered it.
-    Answered {
-        /// The one line shown beside the message box, or `None` for a `/config` key whose console
-        /// control the composer presses, which adds no line of its own.
-        line: Option<String>,
-    },
-}
-
 /// Params of `subscribe_provider_commands`: the session whose command list is followed, and the
 /// account a read at rest reads it on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -599,16 +593,14 @@ pub struct SubscribeProviderCommandsParams {
 /// Receives each new command list a session's provider and its tool servers offer.
 pub type ProviderCommandsListener = Arc<dyn Fn(ProviderCommandListResponse) + Send + Sync>;
 
-/// The provider's own ids of an opened session, built by the driver; the handle is bounded where
-/// the daemon stores it.
+/// The provider's ids for an opened session or a durable fork. The store bounds the handle.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderSessionHandle {
     /// The provider's session id.
     pub provider_session_id: String,
     /// The handle a later resume names.
     pub resume_handle: String,
-    /// The build the session's own process reported when the create started it, which the
-    /// binding records.
+    /// The build that wrote the conversation, inherited for an offline copy.
     pub spawned_version: SpawnedVersionBindingCarriers,
     /// The recovery data the new binding keeps from the conversation's start, which every later
     /// binding of the conversation carries and a resume hands back.
@@ -623,9 +615,6 @@ pub enum DriverResumeResult {
     Resumed {
         /// The new binding, stored by the daemon.
         binding_id: RuntimeBindingId,
-        /// The driver's monotonic session position (a turn or event ordinal), which the daemon
-        /// compares with its recorded one to catch a provider that answered with a fresh session.
-        session_position: SafeInt<0>,
         /// The conversation the session runs on now, for the daemon to record: the one it was
         /// given, or a new one where the provider continued the conversation in a new thread.
         resume_handle: NonEmptyText,
@@ -645,40 +634,10 @@ pub enum DriverResumeResult {
         provider_failure_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     },
     /// No process was started, since every run in progress waits on the person, is pausing, or
-    /// stops: what the provider answered for each run, with no binding, position or build.
+    /// stops: what the provider answered for each run, with no binding or build.
     Deferred {
         /// What the provider holds of each run the resume's `live_runs` named.
         runs: Vec<ResumedRunAnswer>,
-    },
-}
-
-/// Params of `move_session_to_fork` (gated on `sessionFork`): fork the conversation at
-/// `position` and move the session onto the fork. A run has many bindings, so `binding_id` names
-/// the leg, resolved by the daemon at dispatch.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct MoveSessionToForkParams {
-    /// The session.
-    pub session_id: SessionId,
-    /// The driver's monotonic session position to fork at.
-    pub position: SafeInt<0>,
-    /// The leg to fork.
-    pub binding_id: RuntimeBindingId,
-}
-
-/// What a fork did, built by the driver from provider output. An applied fork has already moved
-/// the session's binding onto the new conversation; a fork with no confirmed position cannot be
-/// written.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum MoveSessionToForkResult {
-    /// The session moved onto the fork.
-    Applied {
-        /// The fork's session position.
-        session_position: SafeInt<0>,
-    },
-    /// The driver took a fallback instead.
-    Degraded {
-        /// The fallback it took.
-        fallback_action: Option<FreeFormText<PROVIDER_FALLBACK_ACTION_MAX_LEN>>,
     },
 }
 
@@ -706,8 +665,6 @@ impl LiveRunResume {
         }
         match self.run_state {
             RunState::WaitingForApproval | RunState::WaitingForInput => true,
-            // A lead's own pause wins over the resume; only a provider's helper waits paused.
-            RunState::Pausing | RunState::Paused => self.subagent_id.is_some(),
             RunState::Starting | RunState::Running => live_runs.iter().any(|run| {
                 run.subagent_id.is_some()
                     && !run.is_stopping
@@ -720,7 +677,11 @@ impl LiveRunResume {
                     )
                     && self.is_above(run, live_runs)
             }),
-            RunState::Queued
+            // A helper's held tool callback dies with the daemon. Its parent still waits on the
+            // person, but the helper itself must be resumed through a new turn.
+            RunState::Pausing
+            | RunState::Paused
+            | RunState::Queued
             | RunState::Completed
             | RunState::Interrupted
             | RunState::Stopped

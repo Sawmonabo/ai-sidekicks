@@ -160,7 +160,8 @@ fn read_helper(
         .optional()
 }
 
-fn read_helper_by_subagent_id(
+/// Reads the newest standing and stop trigger for the provider's helper in this session.
+pub fn read_helper_by_subagent_id(
     reader: &Connection,
     session_id: SessionId,
     provider_name: &ProviderId,

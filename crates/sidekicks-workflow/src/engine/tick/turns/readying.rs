@@ -31,19 +31,19 @@ impl EngineTick {
         outputs: Vec<Vec<WorkflowItem>>,
     ) {
         let output_lengths: Vec<usize> = outputs.iter().map(Vec::len).collect();
-        let walked = live.walk.settle(step, &output_lengths);
         let settled = live
             .remove_step(step.execution_index.get())
             .expect("a settled step is live");
+        let sources = live
+            .walk
+            .output_sources(step, &output_lengths, settled.sources);
+        let walked = live.walk.settle(step, &output_lengths);
         live.outputs.record(
             StepKey {
                 node_id: step.node_id.clone(),
                 execution_index: step.execution_index.get(),
             },
-            StepOutput {
-                sources: settled.sources,
-                outputs,
-            },
+            StepOutput { sources, outputs },
         );
         turn.last_readying_event = Some(readying.clone());
         self.take_walk(live, turn, walked, readying).await;

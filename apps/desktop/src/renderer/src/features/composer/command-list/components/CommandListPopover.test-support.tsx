@@ -3,11 +3,9 @@
 
 import { START_OF_LOG_POSITION } from "@ai-sidekicks/contracts/session/id";
 import { act, fireEvent, render } from "@testing-library/react";
-import { afterEach } from "vitest";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { WAITING_FOR_INPUT_SCENARIO } from "#fixtures/scenarios/waiting-for-input.js";
-import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import { RUN_LIFECYCLE_PROJECTORS } from "#renderer/store/session/events/run/lifecycle-projector.js";
 import { MAXIMUM_LIVE_DRAFT_COUNT } from "#renderer/store/persistence/caps.js";
 import { DraftStore } from "#renderer/store/drafts.js";
@@ -18,11 +16,6 @@ import { MessageComposer } from "../../Composer.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import { PlatformBridgeProvider } from "#renderer/services/platform/PlatformBridgeProvider.js";
 import { ServedProviderSections } from "#renderer/store/providers/ServedProviderSections.test-support.js";
-
-/** The id of the console command the suites register so the list has an act to offer. */
-export const TEST_COMMAND_ID = "composer-discovery-test.act";
-/** Command ids a case registered; removed from the registry after each test. */
-export const registeredIds: string[] = [];
 
 /** A mounted composer and the handles a case drives it through. */
 export interface MountedComposer {
@@ -100,11 +93,9 @@ export function optionNames(container: HTMLElement): readonly string[] {
   );
 }
 
-/**
- * Step focus into the open list, the way the line's own ArrowDown does. Activation keys are
- * handled by the list, so firing them at the textarea would test the wrong handler.
- */
+/** Move through the open list with focus still on the composing line. */
 export async function stepIntoList(mounted: MountedComposer): Promise<HTMLElement> {
+  mounted.line.focus();
   await act(async () => {
     fireEvent.keyDown(mounted.line, { key: "ArrowDown" });
     await crossMacrotaskBoundary();
@@ -113,13 +104,17 @@ export async function stepIntoList(mounted: MountedComposer): Promise<HTMLElemen
   if (!(list instanceof HTMLElement)) {
     throw new Error("the command list rendered no listbox");
   }
+  if (mounted.line.ownerDocument.activeElement !== mounted.line)
+    throw new Error("focus left the composer");
   return list;
 }
 
-/** Press one key on the focused list and let the act settle. */
+/** Press one key on the list from the composing line and let the act settle. */
 export async function pressOnList(list: HTMLElement, key: string): Promise<void> {
   await act(async () => {
-    fireEvent.keyDown(list, { key });
+    const line = list.closest(".meridian-composer")?.querySelector("textarea");
+    if (!line) throw new Error("no line");
+    fireEvent.keyDown(line, { key });
     await crossMacrotaskBoundary();
   });
 }
@@ -129,9 +124,3 @@ export function activeRow(container: HTMLElement, list: HTMLElement): HTMLElemen
   const activeId = list.getAttribute("aria-activedescendant");
   return activeId === null ? null : container.querySelector(`#${CSS.escape(activeId)}`);
 }
-
-afterEach(() => {
-  for (const commandId of registeredIds.splice(0)) {
-    commandRegistry.unregister(commandId);
-  }
-});

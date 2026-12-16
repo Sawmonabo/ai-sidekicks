@@ -159,6 +159,11 @@ pub enum WorkflowStartedBy {
     Webhook {},
     /// A file event.
     FileEvent {},
+    /// An event in a session.
+    SessionEvent {
+        /// The session whose log supplied the event.
+        session_id: SessionId,
+    },
     /// Another workflow's run.
     ParentWorkflow {
         /// The parent run.

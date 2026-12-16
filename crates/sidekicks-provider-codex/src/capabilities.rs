@@ -70,6 +70,7 @@ struct CodexModelCatalogReader {
     // When resolving a pick, read its effort on the same page as the model.
     selected_model: Option<CatalogText>,
     selected_effort: Option<CatalogText>,
+    programs: Option<crate::daybreak::Programs>,
     seen_ids: HashSet<String>,
     seen_cursors: CodexPageCursors,
     pages_read: usize,
@@ -117,6 +118,19 @@ pub(crate) async fn read_codex_lead_model(
         return Err(catalog.unreadable("the catalog names no default model"));
     };
     Ok((model, effort.or(catalog.selected_effort)))
+}
+
+/// Reads the selected model’s access programs and speed choices in one catalog traversal.
+pub(crate) async fn read_codex_turn_catalog(
+    connection: &CodexAppServerConnection,
+    model: Option<&str>,
+) -> Result<(Vec<ProviderModel>, Option<crate::daybreak::Programs>), DriverError> {
+    let selected = model.and_then(|name| CatalogText::new(name.to_owned()).ok());
+    if model.is_some() && selected.is_none() {
+        return Ok((Vec::new(), None));
+    }
+    let read = read_catalog(connection, selected).await?;
+    Ok((read.models, read.programs))
 }
 
 async fn read_catalog(
@@ -259,6 +273,7 @@ impl CodexModelCatalogReader {
             .as_ref()
             .map_or(is_default, |selected| selected == &id)
         {
+            self.programs = crate::daybreak::Programs::read(row);
             self.selected_model = Some(id.clone());
             self.selected_effort = read_catalog_text(row, "defaultReasoningEffort");
         }
@@ -421,6 +436,7 @@ impl Default for CodexModelCatalogReader {
             models: Vec::new(),
             selected_model: None,
             selected_effort: None,
+            programs: None,
             seen_ids: HashSet::new(),
             seen_cursors: CodexPageCursors::default(),
             pages_read: 0,

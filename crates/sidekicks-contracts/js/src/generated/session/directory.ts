@@ -3,7 +3,12 @@
 
 // The session directory as a client reads and moves it: the live sessions list, creating, converting and forking a session, moving its working folder and the details of the refusals a lost one raises, and the terminal pane's overview.
 
-import type { AgentId, AgentProviderBinding } from "../agent/definition.js";
+import type {
+  AgentDefinitionId,
+  AgentId,
+  AgentProviderBinding,
+  AgentResolvedConfiguration,
+} from "../agent/definition.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse, SubscriptionId } from "../jsonrpc/streaming.js";
 import type { EmptyPayload } from "../method-descriptor.js";
@@ -11,7 +16,9 @@ import type { Place } from "../place.js";
 import type { ProjectId } from "../project.js";
 import type { ProviderOptionSetting } from "../provider/declaration.js";
 import type { ProviderId } from "../provider/id.js";
+import type { GitObjectId } from "../repo/git-reads.js";
 import type { ExecutionMode, RepoMountId } from "../repo/mount.js";
+import type { WorkflowDefinitionId } from "../workflow/definition/document.js";
 import type { WorktreeId } from "../worktree/lifecycle.js";
 import type { PermissionLevel, SessionMode } from "./controls/methods.js";
 import type { SessionConvertRequest, SessionConvertResponse } from "./convert.js";
@@ -23,6 +30,11 @@ import type {
   SessionState,
   SessionStreamFrame,
 } from "./methods.js";
+import type {
+  SessionRestoreFailure,
+  SessionRestoreFileOutcome,
+  SessionRestorePreviewResponse,
+} from "./restore.js";
 
 /**
  * How old a `running` or `waiting` reading may be before a reader stops believing it: three
@@ -47,6 +59,10 @@ export type SessionListEntry =
        * The session.
        */
       sessionId: SessionId;
+      /**
+       * The workflow whose unattended runs this session holds.
+       */
+      workflowDefinitionId?: WorkflowDefinitionId;
       /**
        * Its name; absent while untitled, when the row shows `firstMessagePreview`.
        */
@@ -108,6 +124,10 @@ export type SessionListEntry =
        * The session.
        */
       sessionId: SessionId;
+      /**
+       * The workflow whose unattended runs this session holds.
+       */
+      workflowDefinitionId?: WorkflowDefinitionId;
       /**
        * Its name; absent while untitled, when the row shows `firstMessagePreview`.
        */
@@ -259,6 +279,40 @@ export type SessionCreateRequest =
        * Never present: a chat sits in no group.
        */
       groupId?: never;
+    }
+  | {
+      /**
+       * The key that makes a repeated create one session.
+       */
+      clientIdempotencyKey: string;
+      /**
+       * Where the session works.
+       */
+      binding: SessionBinding;
+      /**
+       * The saved sidekick to run as the lead.
+       */
+      leadDefinitionId: AgentDefinitionId;
+      /**
+       * Reuse the sidekick's open scratch chat.
+       */
+      scratch?: true;
+      /**
+       * Use this binding in place of the saved default.
+       */
+      lead?: SessionLead;
+      /**
+       * The draft's chosen access.
+       */
+      permissionLevel?: PermissionLevel;
+      /**
+       * The draft's chosen mode.
+       */
+      sessionMode?: SessionMode;
+      /**
+       * The project group in which to file this session.
+       */
+      groupId?: SessionGroupId;
     };
 /**
  * The fork. A project fork lands on a new worktree cut from the parent's current one; a chat fork
@@ -275,6 +329,14 @@ export type SessionForkResponse =
        * Its worktree.
        */
       worktreeId: WorktreeId;
+      /**
+       * Changes put back into the new worktree, including each path skipped.
+       */
+      files?: SessionRestoreFileOutcome;
+      /**
+       * Any files the fork could not put back.
+       */
+      failure?: SessionRestoreFailure;
     }
   | {
       shape: "chat";
@@ -446,6 +508,10 @@ export interface SessionCreateResponse {
    */
   lead: AgentProviderBinding;
   /**
+   * The saved settings the lead started with, present when the lead came from a definition.
+   */
+  resolvedConfiguration?: AgentResolvedConfiguration;
+  /**
    * The session's access at this read. A provisioning session cannot run yet.
    */
   permissionLevel: PermissionLevel;
@@ -471,6 +537,44 @@ export interface SessionCreateReadResponse {
    * The session as it reads now, or null if the key made no session.
    */
   session: SessionCreateResponse | null;
+}
+/**
+ * The message through which a proposed fork copies the conversation.
+ */
+export interface SessionForkPreviewRequest {
+  /**
+   * The source session.
+   */
+  sessionId: SessionId;
+  /**
+   * The last message to include.
+   */
+  anchorCursor: EventCursor;
+}
+/**
+ * The history and files a fork takes with it.
+ */
+export interface SessionForkPreviewResponse {
+  /**
+   * Lead turns through the selected message.
+   */
+  turnCount: number;
+  /**
+   * The checkout the fork takes its base from, absent for a chat.
+   */
+  workingFolder?: string;
+  /**
+   * The first available branch name for the new checkout.
+   */
+  worktreeName?: string;
+  /**
+   * The current commit of that checkout.
+   */
+  baseCommit?: GitObjectId;
+  /**
+   * The files the new worktree puts back where the session continued after this message.
+   */
+  files?: SessionRestorePreviewResponse;
 }
 /**
  * Forks a session from a message: a new session of the same shape carrying every row up to and
@@ -724,6 +828,11 @@ export interface SessionDirectoryMethodDescriptors {
     readonly procedureType: "mutation";
     readonly mutating: true;
   };
+  readonly "session.fork.preview": {
+    readonly method: "session.fork.preview";
+    readonly procedureType: "query";
+    readonly mutating: false;
+  };
   readonly "session.fork": {
     readonly method: "session.fork";
     readonly procedureType: "mutation";
@@ -763,6 +872,10 @@ export interface SessionDirectoryMethodTypes {
   readonly "session.convert": {
     readonly params: SessionConvertRequest;
     readonly result: SessionConvertResponse;
+  };
+  readonly "session.fork.preview": {
+    readonly params: SessionForkPreviewRequest;
+    readonly result: SessionForkPreviewResponse;
   };
   readonly "session.fork": {
     readonly params: SessionForkRequest;
@@ -804,6 +917,11 @@ export const SESSION_DIRECTORY_METHOD_DESCRIPTORS: SessionDirectoryMethodDescrip
       method: "session.convert",
       procedureType: "mutation",
       mutating: true,
+    }),
+    "session.fork.preview": /* @__PURE__ */ Object.freeze({
+      method: "session.fork.preview",
+      procedureType: "query",
+      mutating: false,
     }),
     "session.fork": /* @__PURE__ */ Object.freeze({
       method: "session.fork",

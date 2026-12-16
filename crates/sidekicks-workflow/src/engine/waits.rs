@@ -42,11 +42,11 @@ use crate::kinds::{PersonAsk, StepFailure, uncoded_step_error};
 
 pub mod answers;
 pub mod form_check;
+pub(crate) mod forms;
 
 /// A wait on a person the engine opened for a step: what the commit stores on the step's row and
 /// writes in its `workflow.phase.suspended`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct OpenedPersonWait {
     /// The wait's id, which the person's answer names.
     pub(crate) wait_id: UuidTextForm,
@@ -61,7 +61,6 @@ pub(crate) struct OpenedPersonWait {
 /// Opens a wait for `ask` at `at`, under a fresh wait id, giving up `timeout` after `at` where one
 /// is set. Fails the step, uncoded, when that deadline lies past the last instant a timestamp
 /// holds.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) fn open_person_wait(
     ask: &PersonAsk,
     timeout: Option<Duration>,
@@ -84,7 +83,6 @@ pub(crate) fn open_person_wait(
 }
 
 // `timeout` after `at`; fails when `at` does not read as a timestamp or the sum lies past the last.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn deadline_after(at: &WireInstant, timeout: Duration) -> Result<WireInstant, Box<dyn Error>> {
     let start = at.timestamp().ok_or(NotAnInstant)?;
     let deadline = start.checked_add(timeout)?;
@@ -93,7 +91,6 @@ fn deadline_after(at: &WireInstant, timeout: Duration) -> Result<WireInstant, Bo
 }
 
 // The wait cause `ask` opens.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn ask_cause(ask: &PersonAsk) -> WorkflowWaitCause {
     match ask {
         PersonAsk::Approval { .. } => WorkflowWaitCause::Approval,
@@ -105,7 +102,6 @@ fn ask_cause(ask: &PersonAsk) -> WorkflowWaitCause {
 /// The `workflow.phase.suspended` of `step` in the session `session_id`, waiting on `ask` as
 /// `opened` opened it: the arm `ask` names, carrying the wait's id, its deadline, `log_ref`, the
 /// log the step wrote before it waited, and what `ask` asks, so a restart can ask it again.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) fn suspended_payload(
     session_id: SessionId,
     step: &WorkflowStepKey,
@@ -175,7 +171,6 @@ pub(crate) fn suspended_payload(
 /// The ports a step waiting on a person asks through, held apart from the dispatch's: the
 /// approval cards and the session's questions.
 #[derive(Clone)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct PersonWaitPorts {
     /// Raises an approval wait's card.
     pub(crate) cards: Arc<dyn ApprovalCardRaiser>,
@@ -188,7 +183,6 @@ impl PersonWaitPorts {
     /// parking `admission`, the step's place at the memory gate, where it has one. Called once the
     /// write that stored the wait committed; the question store keeps the wait id, so no question
     /// id is answered. A failure fails the step uncoded, and the caller reports it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) async fn ask_person(
         &self,
         scope: &RunScope,
@@ -248,7 +242,6 @@ impl PersonWaitPorts {
 /// cards go in one call, whose cancels are queued together so the writer groups them into as few
 /// commits as it forms, then every outcome; a failed withdraw also records its error as a fault,
 /// and the restart's settle closes its card.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) async fn withdraw_cards(
     cards: &dyn ApprovalCardRaiser,
     record: &RunEngineRecord,
@@ -311,7 +304,6 @@ pub enum PersonWaitAnswer {
 
 impl PersonWaitAnswer {
     // The wait cause this answer settles.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     fn cause(&self) -> WorkflowWaitCause {
         match self {
             Self::Approval(_) => WorkflowWaitCause::Approval,
@@ -323,7 +315,6 @@ impl PersonWaitAnswer {
 
 /// A step a person wait holds, as the tick's live record keeps it.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct WaitingPersonStep {
     /// The step.
     pub(crate) step: WorkflowStepKey,
@@ -354,7 +345,6 @@ pub enum PersonWaitRefusal {
 /// item `{"reply": <text>}`, each paired to input item 0 where there is one. Refused `NotWaiting`
 /// when the answer is not of the wait's kind, or `at` is at or after the deadline, even before the
 /// deadline clock fires.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) fn settle_person_wait(
     waiting: &WaitingPersonStep,
     answer: PersonWaitAnswer,
@@ -391,6 +381,7 @@ pub(crate) fn settle_person_wait(
         }
     };
     Ok(StepSettlement::Completed {
+        publication: None,
         outputs,
         cost: None,
         log_lines: Vec::new(),
@@ -399,7 +390,6 @@ pub(crate) fn settle_person_wait(
 }
 
 // `items`, each paired to its own index in them.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn paired_to_their_index(items: Vec<WorkflowItem>) -> Vec<WorkflowItem> {
     items
         .into_iter()
@@ -415,7 +405,6 @@ fn paired_to_their_index(items: Vec<WorkflowItem>) -> Vec<WorkflowItem> {
 }
 
 // An item holding `json` and no binary value, its lineage `paired_item`.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn answer_item(json: Value, paired_item: Option<WorkflowPairedItems>) -> WorkflowItem {
     WorkflowItem {
         json: AnyValue(json),
@@ -427,7 +416,6 @@ fn answer_item(json: Value, paired_item: Option<WorkflowPairedItems>) -> Workflo
 
 /// The step key in the first four columns of `row`: the run, the node, the attempt and the
 /// execution index. Fails when a column does not read as its type.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) fn step_key(row: &Row<'_>) -> rusqlite::Result<WorkflowStepKey> {
     Ok(WorkflowStepKey {
         workflow_run_id: text_column(row, 0, |text| WorkflowRunId::new(&text))?,

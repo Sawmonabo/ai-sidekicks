@@ -4,9 +4,13 @@
 // Undo: the dry run, the undo itself with edit and resend, the event every undo settles with, and the list of a session's snapshots.
 
 import type { AgentTreeMember } from "../agent/tree.js";
-import type { AttachmentReferenceList } from "../artifacts/attachment-reference.js";
+import type {
+  AttachmentReferenceList,
+  MessageAttachmentSummary,
+} from "../artifacts/attachment-reference.js";
 import type { CommandId } from "../command.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
+import type { ToolCallId } from "../provider/tool-call.js";
 import type { RunId } from "../run/id.js";
 import type { QueueItemId, QueuedSkillPick } from "../run/queue.js";
 import type { EventCursor, SessionId } from "./id.js";
@@ -25,6 +29,20 @@ export type SessionRestoreTarget =
        * The message's cursor in the session's history.
        */
       anchorCursor: EventCursor;
+    }
+  | {
+      kind: "afterTurn";
+      /**
+       * The opening message's cursor in the session's history.
+       */
+      anchorCursor: EventCursor;
+    }
+  | {
+      kind: "bringBack";
+      /**
+       * The checkpoint taken before applying the changes.
+       */
+      snapshotId: SnapshotId;
     }
   | {
       kind: "snapshot";
@@ -55,7 +73,60 @@ export type SessionRestoreSkipReason =
   | "directoryMoved"
   | "tooLarge"
   | "noPlaceOnVolume"
-  | "branchMovedByCommand";
+  | "branchMovedByCommand"
+  | "alsoChanged";
+/**
+ * An action whose changes the checkpoint store could not establish.
+ */
+export type SessionRestoreUncoveredWork =
+  | {
+      kind: "command";
+      /**
+       * The command as run.
+       */
+      command: string;
+      /**
+       * The tool call where a provider named it.
+       */
+      toolCallId?: ToolCallId;
+    }
+  | {
+      kind: "edit";
+      /**
+       * The affected path.
+       */
+      path: string;
+      /**
+       * The file change item or tool call that wrote it.
+       */
+      toolCallId: ToolCallId;
+    }
+  | {
+      kind: "turn";
+      /**
+       * The run whose turn this was.
+       */
+      runId: RunId;
+      /**
+       * Its turn number on the run.
+       */
+      turnNumber: number;
+      /**
+       * The prompt that opened this turn.
+       */
+      openingWords: string;
+      /**
+       * The former working folder when the turn stayed behind on a move.
+       */
+      leftIn?: string;
+      /**
+       * Whether the capture could not be checked, so its absence is uncertain.
+       */
+      unchecked: boolean;
+    }
+  | {
+      kind: "unrecordedCommand";
+    };
 /**
  * What an undo, or an edit and resend, reports, split on `outcome`: a finished undo with what
  * was asked, what went back and the daemon's reason for every asked-for part that did not, an
@@ -65,6 +136,14 @@ export type SessionRestoreSkipReason =
 export type SessionRestoreOutcome =
   | {
       outcome: "restoreFinished";
+      /**
+       * The pressed message and its group in send order, empty when the conversation stayed.
+       */
+      draft: SessionRestoreResend[];
+      /**
+       * The files of the draft messages, in message and staging order.
+       */
+      draftFiles: MessageAttachmentSummary[];
       /**
        * What was asked.
        */
@@ -85,9 +164,24 @@ export type SessionRestoreOutcome =
   | {
       outcome: "resendUnapplied";
       /**
+       * The refusal of the edited send.
+       */
+      code: string;
+      /**
        * The send's reason.
        */
       reason: string;
+    }
+  | {
+      outcome: "restartRequired";
+      /**
+       * Whether the refusal left an earlier cut unconfirmed.
+       */
+      interrupted: boolean;
+      /**
+       * The full set of running work, including work started before the undo point.
+       */
+      stops: SessionRestoreStops;
     }
   | {
       outcome: "stopsChanged";
@@ -225,6 +319,10 @@ export interface SessionRestorePreviewResponse {
    */
   stops: SessionRestoreStops;
   /**
+   * Whether stopped agents will be unable to resume once the conversation is cut.
+   */
+  cannotResume: boolean;
+  /**
    * The folders the project ignores, never put back.
    */
   ignoredFolders: string[];
@@ -242,6 +340,26 @@ export interface SessionRestorePreviewResponse {
    * where the undo goes back to the target alone.
    */
   undoneTogether: QueueItemId[];
+  /**
+   * The number of messages the cut takes, including those past the pressed group.
+   */
+  undoneMessageCount: number;
+  /**
+   * The original pressed message, for an edit before resending.
+   */
+  pressedMessage?: SessionRestoreResend;
+  /**
+   * The pressed message's files in staging order.
+   */
+  pressedFiles: MessageAttachmentSummary[];
+  /**
+   * Words at the opening when a cut reaches past the pressed message.
+   */
+  openingWords?: string;
+  /**
+   * Edits, commands and turn ends with no confirmed capture.
+   */
+  uncoveredWork: SessionRestoreUncoveredWork[];
 }
 /**
  * The edited message an edit and resend sends once the undo has applied, with its files, the
@@ -300,6 +418,10 @@ export interface SessionRestoreRequest {
    */
   stops: SessionRestoreStops;
   /**
+   * The person agreed to restart with these stops after the driver offered it.
+   */
+  restartAgreed?: boolean;
+  /**
    * The edited message to send once the undo has applied.
    */
   resend?: SessionRestoreResend;
@@ -310,6 +432,10 @@ export interface SessionRestoreRequest {
  * else the daemon's.
  */
 export interface SessionRestoreFailure {
+  /**
+   * The refusal code, for choosing the line the caller shows.
+   */
+  code: string;
   /**
    * The reason.
    */
@@ -361,6 +487,10 @@ export interface SessionRestoreCompletedPayload {
    */
   target: SessionRestoreTarget;
   /**
+   * The name the inspector shows at this point, including its opening words.
+   */
+  snapshotName: string;
+  /**
    * What it reported.
    */
   result: SessionRestoreOutcome;
@@ -372,6 +502,7 @@ export {
   validateSessionRestoreFailures,
   validateSessionRestoreFileOutcome,
   validateSessionRestoreOutcome,
+  validateSessionRestoreResend,
   validateSessionRestoreScope,
   validateSessionRestoreSkipReason,
   validateSessionRestoreSkippedFile,

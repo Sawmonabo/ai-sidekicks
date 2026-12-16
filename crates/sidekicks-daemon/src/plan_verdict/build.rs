@@ -152,12 +152,12 @@ impl PlanBuild<'_, '_> {
             .await;
         if let Err(failure) = sent {
             self.move_back_to_plan().await;
-            return Err(match failure {
-                QueueError::Refused(refusal) => PlanResolveError::Refused(refusal),
-                other => PlanResolveError::Queue(other),
-            });
+            if let QueueError::Refused(refusal) = failure {
+                return Err(PlanResolveError::Refused(refusal));
+            }
+            return Err(PlanResolveError::Queue(failure));
         }
-        Ok(self.settle().await?)
+        self.settle().await
     }
 
     // Hands the build to the planning session's driver.

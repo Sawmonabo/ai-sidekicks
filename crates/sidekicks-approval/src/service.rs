@@ -45,6 +45,7 @@ use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventAppendError;
 use sidekicks_store::events::session::appender::{
@@ -68,12 +69,23 @@ use crate::store::{
     insert_correction_use_statement, insert_request_statement, insert_resolution_statement,
     run_live_statement, session_open_statement, settle_pending_statement,
 };
-use crate::workflow_gate::{ApprovalWaitAnswer, ApprovalWaits};
+use crate::workflow_gate::{ApprovalWaitAnswer, ApprovalWaits, wait_holder_statement};
 
-mod cancel;
+pub mod cancel;
 pub mod session_sweep;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_fixture;
+
+fn holder_live_statement(session_id: &SessionId, holder: &ApprovalHolder) -> WriteStatement {
+    match holder {
+        ApprovalHolder::Run { run_id } => run_live_statement(session_id, run_id),
+        ApprovalHolder::Wait {
+            workflow_run_id,
+            node_id,
+            ..
+        } => wait_holder_statement(session_id, workflow_run_id, node_id.as_ref()),
+    }
+}
 
 // The positions of a create's guards among its statements.
 const SESSION_OPEN_GUARD_INDEX: usize = 0;
@@ -87,8 +99,8 @@ const ANSWER_RUN_LIVE_GUARD_INDEX: usize = 1;
 /// and its own id.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub(crate) struct RaisedCardKey {
-    /// The run the card holds.
-    pub(crate) run_id: RunId,
+    /// The agent run the card holds, absent for a workflow action.
+    pub(crate) run_id: Option<RunId>,
     /// The card.
     pub(crate) approval_request_id: ApprovalRequestId,
 }
@@ -288,7 +300,7 @@ impl ApprovalService {
     ) -> Result<RaisedCard, ApprovalServiceError> {
         let ApprovalRequestCreateRequest {
             session_id,
-            run_id,
+            holder,
             requested_by,
             category,
             scope,
@@ -297,7 +309,7 @@ impl ApprovalService {
         let approval_request_id =
             ApprovalRequestId::try_from(mint_uuid_v7()).expect("a minted UUID is an ask's id");
         let created_at = WireInstant::now();
-        let holder = ApprovalHolder::Run { run_id };
+        let run_id = holder.run_id();
         let payload = ApprovalRequestedPayload {
             session_id,
             holder: holder.clone(),
@@ -328,7 +340,7 @@ impl ApprovalService {
             occurred_at: Some(created_at),
             transactional_prelude: vec![
                 session_open_statement(&session_id),
-                run_live_statement(&session_id, &run_id),
+                holder_live_statement(&session_id, &holder),
                 insert_request_statement(&inserted),
             ],
             ..SessionEventLinkage::default()
@@ -352,7 +364,9 @@ impl ApprovalService {
             };
             return Err(refusal.into());
         }
-        self.run_holds.spawn_reconcile(run_id);
+        if let Some(run_id) = run_id {
+            self.run_holds.spawn_reconcile(run_id);
+        }
         Ok(RaisedCard {
             approval_request_id,
             settled,
@@ -422,40 +436,45 @@ impl ApprovalService {
             resolved_at: resolved_at.clone(),
         };
         let settlement = ApprovalSettlement::Decided(answer.decision);
-        let run_id = match stored.holder.clone() {
-            ApprovalHolder::Run { run_id } => run_id,
-            ApprovalHolder::Wait {
+        if stored.category == ApprovalCategory::Gate
+            && let ApprovalHolder::Wait {
                 workflow_run_id,
                 wait_id,
                 node_id,
-            } => {
-                let wait_answer = ApprovalWaitAnswer::of(
-                    &stored,
-                    workflow_run_id,
-                    wait_id,
-                    node_id,
-                    payload,
-                    &resolution,
-                );
-                return self
-                    .hand_wait_answer(stored, &answer, wait_answer, resolution)
-                    .await;
-            }
-        };
+            } = stored.holder.clone()
+        {
+            let wait_answer = ApprovalWaitAnswer::of(
+                &stored,
+                workflow_run_id,
+                wait_id,
+                node_id,
+                payload,
+                &resolution,
+            );
+            return self
+                .hand_wait_answer(stored, &answer, wait_answer, resolution)
+                .await;
+        }
+        let run_id = stored.holder.run_id();
         let raised_key = RaisedCardKey {
             run_id,
             approval_request_id,
         };
-        let is_orphaned = match &stored.ask_id {
+        // Only an agent's call can return after restart to claim its answer.
+        let is_orphaned = run_id.is_some_and(|run_id| match &stored.ask_id {
             Some(ask_id) => !is_ask_held(run_id, ask_id),
             None => !self.raised_cards.is_armed(&raised_key),
-        };
+        });
+        if run_id.is_none() && !self.raised_cards.is_armed(&raised_key) {
+            self.cancel(&stored).await?;
+            return Err(approval_request_canceled(approval_request_id).into());
+        }
         let mut transactional_prelude = vec![
             settle_pending_statement(&approval_request_id, settlement, &resolved_at),
-            run_live_statement(&stored.session_id, &run_id),
+            holder_live_statement(&stored.session_id, &stored.holder),
             insert_resolution_statement(&resolution),
         ];
-        if is_orphaned {
+        if let Some(run_id) = run_id.filter(|_| is_orphaned) {
             transactional_prelude.push(insert_orphaned_answer_statement(
                 &stored,
                 run_id,
@@ -498,10 +517,12 @@ impl ApprovalService {
                 },
             },
         );
-        if is_orphaned {
-            self.run_holds.reconcile_or_log(run_id).await;
-        } else {
-            self.run_holds.spawn_reconcile(run_id);
+        if let Some(run_id) = run_id {
+            if is_orphaned {
+                self.run_holds.reconcile_or_log(run_id).await;
+            } else {
+                self.run_holds.spawn_reconcile(run_id);
+            }
         }
         if answer.decision == ApprovalDecision::Approved {
             self.mark_working_folder_stale(stored.session_id).await;
@@ -612,7 +633,7 @@ impl ApprovalService {
         approval_request_id: ApprovalRequestId,
     ) -> Option<ArmedWait<RaisedCardKey, RaisedRequestSettlement>> {
         self.raised_cards.arm_unless_armed(RaisedCardKey {
-            run_id,
+            run_id: Some(run_id),
             approval_request_id,
         })
     }

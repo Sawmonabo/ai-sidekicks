@@ -189,6 +189,32 @@ pub(crate) fn compose_codex_child_terminal(
     change
 }
 
+/// Translate a stored turn's status with the live failure reader. A still-running source
+/// stops at the copied boundary because its later frames belong to the source alone.
+pub(crate) fn recorded_codex_turn_end(
+    run_id: RunId,
+    status: &str,
+    error: Option<&Value>,
+) -> RunStateReport {
+    let status = match CodexTurnStatus::read(status) {
+        Some(CodexTurnStatus::InProgress) => Some(CodexTurnStatus::Interrupted),
+        status => status,
+    };
+    compose_run_end(
+        run_id,
+        status,
+        read_codex_error_message(error)
+            .map(scrub_credentials)
+            .as_deref(),
+        RunEnd {
+            is_intended_close: false,
+            failure_cause: None,
+            fallback_detail: None,
+        },
+    )
+    .0
+}
+
 impl CompletedTurn {
     // The error's message where it carries one as text, any credential it quotes masked.
     fn error_message(&self) -> Option<String> {

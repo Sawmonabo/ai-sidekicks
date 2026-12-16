@@ -206,6 +206,10 @@ CREATE TABLE run_execution_contexts (
   branch_context_id  TEXT REFERENCES branch_contexts(id),
   created_at         TEXT NOT NULL,
   released_at        TEXT,
+  -- The first failure that made this execution's checkout unavailable for review.
+  point_capture_error TEXT,
+  -- A step's approval snapshot survives a rebuild of the steps from the session log.
+  review_pauses_json TEXT NOT NULL DEFAULT '{{}}' CHECK(json_valid(review_pauses_json)),
   -- The mode names which root id is present; both modes carry their branch
   -- context.
   CHECK(

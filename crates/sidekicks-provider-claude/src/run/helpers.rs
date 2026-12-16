@@ -2,7 +2,11 @@
 //! denied so it reports and finishes, and from the console, where Claude Code's `stop_task` ends it
 //! for good.
 
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::MessageContent;
+use sidekicks_contracts::run::subagent::SubagentId;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::native_helpers::{NativeHelpers, compose_helper_followup};
 use sidekicks_provider::driver::run_control::{
     HelperStopOutcome, HelperStopParams, HelperStopReason,
 };
@@ -13,6 +17,42 @@ use crate::intervention::stop_on_cut_write;
 use crate::run::controls::ClaudeRunControls;
 use crate::session::errors::ClaudeSessionError;
 use crate::session::transport::control::ClaudeControlRequest;
+
+use crate::run::routes::ClaudeRunRoute;
+use crate::session::establishment::resume::ask_helper_again;
+
+impl NativeHelpers for ClaudeDriver {
+    fn uses_native_helper_memory(
+        &self,
+        tools: Option<&[sidekicks_contracts::agent::definition::ToolName]>,
+    ) -> bool {
+        // Native memory adds these tools to the role even when its own list omits them.
+        tools.is_none_or(|tools| {
+            crate::tools::MEMORY_TOOLS
+                .into_iter()
+                .all(|required| tools.iter().any(|tool| tool.as_str() == required))
+        })
+    }
+
+    fn has_held_helper(&self, run_id: RunId) -> bool {
+        let Ok(parts) = self.run_parts(run_id) else {
+            return false;
+        };
+        let Some(ClaudeRunRoute::Child(route)) = parts.run_start.routes.route_of(run_id) else {
+            return false;
+        };
+        lock(&parts.run_controls.pauses).is_helper_held(&route.session_id, route.agent_id.as_str())
+    }
+
+    fn helper_followup(
+        &self,
+        subagent_id: &SubagentId,
+        _provider_path: Option<&str>,
+        content: &MessageContent,
+    ) -> MessageContent {
+        compose_helper_followup(&ask_helper_again(subagent_id), content)
+    }
+}
 
 impl ClaudeRunControls {
     /// Stops a helper at its token limit: its next tool use, and each after, is denied with the
@@ -46,6 +86,7 @@ impl ClaudeRunControls {
         };
         // The helper's task id is its agent id.
         let agent_id = params.subagent_id.as_str();
+        let route = self.start.routes.child_route_for(session_id, agent_id);
         // Marked before anything is sent, so a tool use racing the stop is denied.
         lock(&self.pauses).stop_helper(session_id, agent_id, HelperStopReason::StopAll);
         let stopped = live
@@ -54,8 +95,16 @@ impl ClaudeRunControls {
                 task_id: agent_id.to_owned(),
             })
             .await;
+        let notify = || {
+            if let Some((_, route)) = &route
+                && !lock(&self.pauses).has_reported_interrupt(&session_id, agent_id)
+            {
+                live.interrupt_hooks.notify(&live, Some(route), false);
+            }
+        };
         match stopped {
             Ok(_) => {
+                notify();
                 // Claude Code withdraws a stopped helper's held callbacks itself, so the pause is
                 // dropped without answering them.
                 lock(&self.pauses).resume_helper(&session_id, agent_id, None);
@@ -67,6 +116,7 @@ impl ClaudeRunControls {
             }
             // Every helper ends with the process.
             Err(error) if stop_on_cut_write(&*live.channel, &error).await => {
+                notify();
                 Ok(HelperStopOutcome::Stopped)
             }
             Err(error) => Err(error.into()),
@@ -82,9 +132,9 @@ impl ClaudeDriver {
         params: &HelperStopParams,
     ) -> Result<HelperStopOutcome, DriverError> {
         // No part is composed before a session is live, so no helper runs.
-        let Ok(controls) = self.live_run_controls(params.session_id) else {
+        let Ok(parts) = self.run_parts(params.run_id) else {
             return Ok(HelperStopOutcome::AlreadyEnded);
         };
-        controls.stop_child_run(params).await
+        parts.run_controls.stop_child_run(params).await
     }
 }

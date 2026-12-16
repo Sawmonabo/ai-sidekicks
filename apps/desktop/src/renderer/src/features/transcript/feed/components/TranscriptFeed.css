@@ -41,6 +41,11 @@
   grid-area: 1 / 1;
 }
 
+.meridian-transcript-feed__unseen {
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text-faint);
+}
+
 /* The loading line, where the empty sentence would stand. */
 .meridian-transcript-feed__loading {
   align-self: start;

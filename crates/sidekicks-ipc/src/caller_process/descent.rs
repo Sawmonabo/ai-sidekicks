@@ -24,7 +24,7 @@ use sidekicks_platforms::{ParentProcess, PinnedProcess, ResponsibleProcess, Sign
 use tokio::sync::Semaphore;
 
 use crate::caller_process::contract::CallerProcessReader;
-use crate::caller_process::provider_hook::is_provider_hook_caller;
+use crate::caller_process::provider_hook::caller_hook_provider;
 use crate::caller_process::provider_services::ProviderServiceProcesses;
 use crate::protocol_negotiation::{CallerAdmission, CallerAdmissionCheck};
 
@@ -97,14 +97,14 @@ impl CallerCheck {
         caller: PinnedProcess,
         is_tokenless: bool,
     ) -> io::Result<CallerAdmission> {
-        if is_provider_hook_caller(
+        if let Some(provider) = caller_hook_provider(
             self.reader.as_ref(),
             &self.provider_services,
             caller.clone(),
         )
         .await?
         {
-            return Ok(CallerAdmission::ProviderHook);
+            return Ok(CallerAdmission::ProviderHook(provider));
         }
         let responsible = self.reader.read_responsible_process(caller.clone()).await?;
         let is_untracked = match &responsible {
@@ -323,7 +323,7 @@ pub(crate) mod tests {
                 CallerAdmission::Signature => CallerAdmission::TokenRequired,
                 CallerAdmission::Refused
                 | CallerAdmission::TokenRequired
-                | CallerAdmission::ProviderHook => expected,
+                | CallerAdmission::ProviderHook(_) => expected,
             }
         );
         assert!(!reader.was_signature_read.load(Ordering::SeqCst));
@@ -364,7 +364,7 @@ pub(crate) mod tests {
     // chain unchecked: the caller's program, the parent's against either program, the service's
     // hold, or a link that ended taken as pinned; each departing chain would then be admitted.
     #[rstest]
-    #[case::a_hook(HookChain::Hook, CallerAdmission::ProviderHook)]
+    #[case::a_hook(HookChain::Hook, CallerAdmission::ProviderHook("test"))]
     #[case::the_command_wrapper(HookChain::ParentRunsTheDaemonProgram, CallerAdmission::Refused)]
     #[case::the_services_executable(
         HookChain::ParentRunsTheServiceProgram,
@@ -407,11 +407,16 @@ pub(crate) mod tests {
             | HookChain::ServiceNotHeld => PathBuf::from("/bin/zsh"),
         };
         let provider_services = Arc::new(ProviderServiceProcesses::default());
-        let _hold = provider_services.hold(if chain == HookChain::ServiceNotHeld {
-            other_service.id()
-        } else {
-            service.id()
-        });
+        let _hold = provider_services
+            .hold(
+                "test",
+                if chain == HookChain::ServiceNotHeld {
+                    other_service.id()
+                } else {
+                    service.id()
+                },
+            )
+            .expect("one provider holds this service");
         let reader = ScriptedReader {
             // As for a service the daemon started: every check after the chain's refuses.
             responsible: ResponsibleProcess::ThisProcess,

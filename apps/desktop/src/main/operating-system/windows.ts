@@ -11,6 +11,7 @@ import { pcMainOperatingSystem } from "./pc.js";
 export const WINDOWS_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
   ...pcMainOperatingSystem("Windows"),
   platform: "win32",
+  microphoneSettings: "ms-settings:privacy-microphone",
   flushesFolderAfterRename: false,
   clipboardHost: windowsClipboardHost,
   hasPrimarySelection: false,

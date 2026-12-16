@@ -62,12 +62,22 @@ pub(crate) async fn read_codex_loaded_servers(
 ) -> Result<CodexLoadedServers, CodexError> {
     let trusts_project = purpose != CodexServerRead::UntrustedCopy;
     let read = read_codex_config::<Value>(connection, Some(worktree), trusts_project).await?;
-    let loaded = CodexLoadedServers::of_read(read);
+    let with_plugins = read.config["plugins"].as_object().is_some_and(|plugins| {
+        plugins.keys().any(|key| {
+            key.rsplit_once('@').is_some_and(|(_, market)| {
+                !market.starts_with(sidekicks_provider::driver::session_pack::MARKETPLACE_PREFIX)
+            })
+        })
+    });
+    let mut loaded = CodexLoadedServers::of_read(read);
+    if with_plugins {
+        loaded.note_plugins(crate::plugins::installed_servers(connection).await?);
+    }
     if purpose != CodexServerRead::Session && !loaded.has_connector_approvals() {
         return Ok(loaded);
     }
     let without_project = read_codex_config::<Value>(connection, None, false).await?;
-    Ok(loaded.with_home_approvals(without_project.config))
+    Ok(loaded.with_home_approvals(&without_project.config))
 }
 
 /// The `mcp_servers` table one start, resume or fork of `settings`' session carries over
@@ -83,7 +93,7 @@ pub(crate) async fn compose_codex_call_table(
     service: &CodexService,
     settings: &CodexThreadSettings,
     route: Option<&OpenedToolServerRoute>,
-    loaded: &CodexLoadedServers,
+    loaded: &mut CodexLoadedServers,
 ) -> Result<Map<String, Value>, CodexError> {
     let sandbox_wrap = compose_codex_sandbox_wrap(
         settings,
@@ -120,7 +130,7 @@ pub(crate) async fn compose_codex_call_table(
             })
             .await?
     };
-    Ok(compose_codex_session_table(CodexSessionTableInput {
+    let mut servers = compose_codex_session_table(CodexSessionTableInput {
         tool_servers: &settings.tool_servers,
         loaded,
         unloaded_entries: &unloaded_entries,
@@ -128,7 +138,16 @@ pub(crate) async fn compose_codex_call_table(
         repository_root,
         is_copy_fork: false,
         sandbox_wrap: sandbox_wrap.as_ref(),
-    }))
+    });
+    loaded
+        .switch_plugins(
+            &service.home().codex_home,
+            settings,
+            sandbox_wrap.as_ref(),
+            &mut servers,
+        )
+        .await;
+    Ok(servers)
 }
 
 /// Reads what Codex loads for `worktree` on `connection`, as [`read_codex_loaded_servers`] reads

@@ -161,9 +161,9 @@ const LOOP_KIND: &str = "flow.loopItems";
 
 /// What the graph check reads of a node's kind: its category, the handles the node has, whether
 /// it needs a project's repository and which param holds a trigger's `Repository`. For a kind
-/// whose outputs derive from its params, `outputs` is what this node's params give; a node that
-/// routes failures to an error output lists that output too.
-#[derive(Clone, Debug, PartialEq, Eq, Deserialize, JsonSchema)]
+/// with computed ports, these are the handles for this node's params. A node that routes
+/// failures to an error output lists that output too.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct WorkflowNodeHandles {
     /// The kind's category.
@@ -176,7 +176,11 @@ pub struct WorkflowNodeHandles {
     pub needs_repository: bool,
     /// The id of the kind's `project` param, which on a trigger is its `Repository`; absent for a
     /// kind that has none.
-    #[serde(default, deserialize_with = "crate::wire::present")]
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
     #[schemars(with = "WorkflowParamId")]
     pub repository_param: Option<WorkflowParamId>,
 }

@@ -32,6 +32,57 @@ pub struct DaemonTurnHeld {
     pub session_id: SessionId,
 }
 
+/// The last model response and remaining rounds of one capped agent turn. An assistant response
+/// can arrive once per content block, all with the same provider message id.
+pub struct AgentRounds {
+    last_response: Option<String>,
+    remaining: u64,
+}
+
+impl AgentRounds {
+    /// Opens a numbered helper turn so its report and its terminal state end together.
+    pub async fn open_helper(
+        engine: &dyn RunHost,
+        run_id: RunId,
+        cap: Option<SafeInt<1>>,
+    ) -> Option<SafeInt<1>> {
+        cap?;
+        match engine.start_turn(run_id, None, None, None).await {
+            Ok(started) => started.map(|turn| turn.turn_number),
+            Err(error) => {
+                tracing::error!(%run_id, %error, "opening a capped helper turn failed");
+                None
+            }
+        }
+    }
+
+    /// A fresh turn with the cap captured from the saved definition.
+    pub fn new(cap: SafeInt<1>) -> Self {
+        Self {
+            last_response: None,
+            remaining: cap.get(),
+        }
+    }
+
+    /// Counts a response once. A provider with one usage reading per response supplies no id.
+    pub fn count(&mut self, response_id: Option<&str>) {
+        if response_id.is_some() && response_id == self.last_response.as_deref() {
+            return;
+        }
+        self.last_response = response_id.map(str::to_owned);
+        self.remaining = self.remaining.saturating_sub(1);
+    }
+
+    /// Whether this turn can now only report its work.
+    pub fn is_at_cap(&self) -> bool {
+        self.remaining == 0
+    }
+}
+
+/// The instruction that lets the agent finish its answer after spending its last round.
+pub const TURN_CAP_REASON: &str =
+    "You have reached your turn limit. Report what you completed and what remains.";
+
 /// What a driver asks of the run engine; the daemon's start registers the engine as it.
 pub trait RunHost: Send + Sync {
     /// Opens and numbers `run_id`'s next turn, its steps counted against `step_bound`, recording
@@ -53,6 +104,12 @@ pub trait RunHost: Send + Sync {
     /// Counts one step of `run_id`'s open turn, stopping the run at its step limit. Fails as the
     /// limit's stop fails.
     fn count_step(&self, run_id: RunId) -> BoxFuture<'_, Result<(), RunHostError>>;
+
+    /// Counts a capped agent's model response before a hook may admit its next tool.
+    fn count_agent_round(&self, run_id: RunId, cap: SafeInt<1>, response_id: Option<&str>);
+
+    /// A capped agent reports its work before the run rests interrupted.
+    fn has_reached_turn_cap(&self, run_id: RunId) -> bool;
 
     /// Ends a turn whose end moves no run; answers whether the end was written. A limit's
     /// interrupt the end hands again and fails is logged, never failed.

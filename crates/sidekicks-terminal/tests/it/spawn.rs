@@ -7,7 +7,7 @@ use bytes::Bytes;
 use sidekicks_terminal::TerminalExit;
 
 use crate::helpers::{read_past_line, read_to_exit, request, terminals};
-use crate::test_support::{KeepAllOutput, NoListener};
+use sidekicks_terminal::raw::{KeepAllOutput, NoListener};
 
 /// How long tokio keeps an idle blocking thread before it ends.
 const BLOCKING_THREAD_IDLE_LIFE: Duration = Duration::from_secs(10);

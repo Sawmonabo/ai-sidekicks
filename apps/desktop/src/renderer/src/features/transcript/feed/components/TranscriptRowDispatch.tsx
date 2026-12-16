@@ -2,6 +2,7 @@
 // run's window, a system message, a row the window no longer holds, or a projected row for the
 // registered row renderer.
 
+import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { type AgentHueAssignment } from "#renderer/styles/agent-hue.js";
 import {
@@ -49,6 +50,21 @@ export interface TranscriptRowDispatchProps extends TranscriptRowDispatchOptions
 /** Draws one key of the viewport's list as the thing it names. */
 export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.JSX.Element {
   const { transcriptWindow, hueForAgent } = props;
+  const label = transcriptWindow.undone?.labelByKey.get(props.row.key);
+  if (label !== undefined) {
+    const isOpen = props.openedSummaryRowIds.has(props.row.key);
+    return (
+      <button
+        type="button"
+        className="meridian-disclosure-trigger"
+        aria-expanded={isOpen}
+        onClick={() => props.toggleSummary(props.row.key)}
+      >
+        <Glyph name={isOpen ? "chevron-down" : "chevron-right"} />
+        {label}
+      </button>
+    );
+  }
   // A run group header is a row of the list keyed by the group it heads, with no projected row
   // behind it, so it is dispatched before the body lookup.
   const runGroup = transcriptWindow.runGroupByHeaderKey.get(props.row.key);
@@ -87,8 +103,8 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
   // no body, being a change in the run's condition laid on one line. Delegating it would render
   // it as an ordinary receipt.
   const systemMessage = transcriptWindow.systemMessageByRowId.get(projected.id);
-  if (systemMessage !== undefined) {
-    return (
+  const content =
+    systemMessage !== undefined ? (
       <SystemMessage
         systemMessage={systemMessage}
         agentHue={agentHue}
@@ -97,22 +113,26 @@ export function TranscriptRowDispatch(props: TranscriptRowDispatchProps): React.
         isSummaryOpen={props.openedSummaryRowIds.has(projected.id)}
         onToggleSummary={props.toggleSummary}
       />
+    ) : (
+      <TranscriptFeedRow
+        row={projected}
+        agentHue={agentHue}
+        isSuperseded={isSuperseded}
+        // Read from the session's folds, not the row, so a folded call stays folded when it
+        // scrolls out of the drawn window and back.
+        density={densityFor(projected.id, props.foldedCallRowIds)}
+        isOutputOpened={props.openedOutputRowIds.has(projected.id)}
+        replyRowIds={transcriptWindow.replyRowIdsByFootRowId.get(projected.id)}
+        renderTranscriptRow={props.renderTranscriptRow}
+      />
+    );
+  if (projected.kind !== "general" && projected.unseen !== undefined) {
+    return (
+      <>
+        {content}
+        <div className="meridian-transcript-feed__unseen">not in the agent's context</div>
+      </>
     );
   }
-  // Through `TranscriptFeedRow` rather than straight into the row renderer: it is the memo
-  // boundary. The dispatch re-renders on every admitted event, but the six values below are
-  // identity-stable when the row did not move, so only the lookups run, not the card.
-  return (
-    <TranscriptFeedRow
-      row={projected}
-      agentHue={agentHue}
-      isSuperseded={isSuperseded}
-      // Read from the session's folds, not the row, so a folded call stays folded when it
-      // scrolls out of the drawn window and back.
-      density={densityFor(projected.id, props.foldedCallRowIds)}
-      isOutputOpened={props.openedOutputRowIds.has(projected.id)}
-      replyRowIds={transcriptWindow.replyRowIdsByFootRowId.get(projected.id)}
-      renderTranscriptRow={props.renderTranscriptRow}
-    />
-  );
+  return content;
 }

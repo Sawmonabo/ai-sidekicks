@@ -1,6 +1,7 @@
 //! The payloads of a session's own events: its creation, its lifecycle moves, its renames, its
 //! marks, its advisor, its output style and its provider's status.
 
+use crate::workflow::definition::document::WorkflowDefinitionId;
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
@@ -29,24 +30,48 @@ use crate::wire::text::FreeFormText;
 pub struct SessionCreatedParent {
     /// The session forked from.
     pub session_id: SessionId,
+    /// The name or first message preview the source had at the fork.
+    pub title: String,
     /// The message the fork was taken at.
     pub anchor_cursor: EventCursor,
 }
 
-/// A session's birth, bringing in its lead as `mainAgent`. `parent` is present exactly on a fork,
+/// A session's birth names its lead or the workflow that owns it. `parent` is present exactly on a fork,
 /// `scratchForDefinitionId` names the saved definition a scratch session tries, and `place` is
 /// where the session runs for its whole life.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
+#[garde(custom(|birth: &Self, (): &()| {
+    match (&birth.main_agent, birth.workflow_definition_id) {
+        (Some(_), None) => Ok(()),
+        (None, Some(_)) if birth.shape == SessionShape::Chat
+            && birth.parent.is_none() && birth.scratch_for_definition_id.is_none() => Ok(()),
+        _ => Err(garde::Error::new("a session needs a lead or a workflow owner")),
+    }
+}))]
 pub struct SessionCreatedPayload {
     /// The session.
     pub session_id: SessionId,
     /// The session's shape.
     pub shape: SessionShape,
-    /// The session's lead.
+    /// The lead of a person's session.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "AgentSubscribeEntry")]
     #[garde(dive)]
-    pub main_agent: AgentSubscribeEntry,
+    pub main_agent: Option<AgentSubscribeEntry>,
+    /// The workflow whose unattended runs this session holds.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WorkflowDefinitionId")]
+    pub workflow_definition_id: Option<WorkflowDefinitionId>,
     /// The session forked from, on a fork.
     #[serde(
         default,

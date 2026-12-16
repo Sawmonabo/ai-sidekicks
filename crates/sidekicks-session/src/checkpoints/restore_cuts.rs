@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::{
-    SessionRestoreFailure, SessionRestoreFileOutcome, SessionRestoreResend, SnapshotId,
+    SessionRestoreFailure, SessionRestoreFileOutcome, SessionRestoreResend,
 };
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_store::database::statement::{
@@ -21,13 +21,12 @@ use sidekicks_store::database::statement::{
 };
 
 use super::store::Checkpoint;
-use super::store::kept::read_kept_checkpoint;
 
 static RECORD_CUT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "INSERT INTO session_restore_cuts
-    (session_id, client_idempotency_key, checkpoint_id, resend, cut_sequence, created_at)
-  VALUES (@sessionId, @key, @checkpointId, @resend,
+    (session_id, client_idempotency_key, checkpoint, draft, resend, cut_sequence, created_at)
+  VALUES (@sessionId, @key, @checkpoint, @draft, @resend,
     (SELECT COALESCE(MAX(sequence), 0) FROM session_events WHERE session_id = @sessionId),
     {DATABASE_NOW_SQL})"
     )
@@ -39,7 +38,7 @@ const RECORD_FILES_SQL: &str = "UPDATE session_restore_cuts SET files_outcome = 
 // A turn of a lead run that started after the cut's write; a child run's turn leaves the files.
 static RECORDED_CUT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT checkpoint_id, resend, files_outcome,
+        "SELECT checkpoint, resend, files_outcome, draft,
     EXISTS (SELECT 1 FROM session_events AS started JOIN runs ON runs.run_id = started.run_id
       WHERE started.session_id = cut.session_id AND started.sequence > cut.cut_sequence
         AND started.type = '{turn_started}' AND runs.parent_run_id IS NULL)
@@ -71,6 +70,8 @@ pub enum FilesPutBack {
 pub struct RecordedCut {
     /// The checkpoint the undo's files go back to, as the cut read it.
     pub checkpoint: Checkpoint,
+    /// The original messages returned to the draft, even after a crash between cut and put-back.
+    pub draft: Vec<SessionRestoreResend>,
     /// The message the undo resends once its cut applied, `None` for an undo with no resend.
     pub resend: Option<SessionRestoreResend>,
     /// What the files' put-back did, `None` until one ran.
@@ -81,12 +82,13 @@ pub struct RecordedCut {
 }
 
 /// The statement that records the conversation cut of `session_id`'s undo `undo_key`, whose files
-/// go back to `checkpoint_id` and which resends `resend`; a second one under the same key is
+/// go back to `checkpoint` and which resends `resend`; a second one under the same key is
 /// refused, so a write holding it fails whole.
 pub fn record_cut_statement(
     session_id: SessionId,
     undo_key: &ClientUuid,
-    checkpoint_id: &SnapshotId,
+    checkpoint: &Checkpoint,
+    draft: &[SessionRestoreResend],
     resend: Option<&SessionRestoreResend>,
 ) -> WriteStatement {
     let resend = resend.map(|resend| serde_json::to_string(resend).expect("a resend is JSON"));
@@ -95,7 +97,14 @@ pub fn record_cut_statement(
         bindings: StatementBindings::Named(vec![
             text_binding("@sessionId", session_id.text().as_str()),
             text_binding("@key", undo_key.as_str()),
-            text_binding("@checkpointId", checkpoint_id.as_str()),
+            text_binding(
+                "@checkpoint",
+                &serde_json::to_string(checkpoint).expect("a point is JSON"),
+            ),
+            text_binding(
+                "@draft",
+                &serde_json::to_string(draft).expect("a draft is JSON"),
+            ),
             nullable_text_binding("@resend", resend.as_deref()),
         ]),
         expected_row_count: Some(1),
@@ -130,7 +139,7 @@ pub fn read_recorded_cut(
     session_id: SessionId,
     undo_key: &ClientUuid,
 ) -> rusqlite::Result<Option<RecordedCut>> {
-    let Some((checkpoint_id, resend, files, is_lead_turn_started_since)) = connection
+    let Some((checkpoint, resend, files, draft, is_lead_turn_started_since)) = connection
         .prepare_cached(RECORDED_CUT_SQL.as_str())?
         .query_row(
             named_params! {
@@ -142,7 +151,8 @@ pub fn read_recorded_cut(
                     row.get::<_, String>(0)?,
                     row.get::<_, Option<String>>(1)?,
                     row.get::<_, Option<String>>(2)?,
-                    row.get::<_, bool>(3)?,
+                    row.get::<_, String>(3)?,
+                    row.get::<_, bool>(4)?,
                 ))
             },
         )
@@ -153,10 +163,8 @@ pub fn read_recorded_cut(
     let conversion = |column: usize, error: Box<dyn std::error::Error + Send + Sync>| {
         rusqlite::Error::FromSqlConversionFailure(column, Type::Text, error)
     };
-    let checkpoint_id = SnapshotId::new(checkpoint_id)
-        .ok_or_else(|| conversion(0, "the cut's checkpoint id does not read".into()))?;
-    let checkpoint = read_kept_checkpoint(connection, session_id, &checkpoint_id)?
-        .ok_or_else(|| conversion(0, "the checkpoint the cut named is gone".into()))?;
+    let checkpoint =
+        serde_json::from_str(&checkpoint).map_err(|error| conversion(0, error.into()))?;
     let resend = resend
         .map(|resend| serde_json::from_str(&resend))
         .transpose()
@@ -167,8 +175,50 @@ pub fn read_recorded_cut(
         .map_err(|error| conversion(2, error.into()))?;
     Ok(Some(RecordedCut {
         checkpoint,
+        draft: serde_json::from_str(&draft).map_err(|error| conversion(3, error.into()))?,
         resend,
         files,
         is_lead_turn_started_since,
     }))
+}
+
+// The cut's own reach, bounded by the log at the rollback so a turn opened by the release cannot
+// lose its captures. A retryable earlier cut still owns any versions it might need.
+const RETIRED_CHECKPOINTS: &str = "SELECT checkpoints.checkpoint_id
+    FROM session_restore_cuts AS cut
+    JOIN session_checkpoints AS point ON point.checkpoint_id = json_extract(cut.checkpoint, '$.checkpoint_id')
+      AND json_extract(cut.checkpoint, '$.boundary') = 'BeforeMessage'
+    JOIN session_checkpoints AS checkpoints ON checkpoints.session_id = cut.session_id
+    WHERE cut.session_id = @sessionId AND cut.client_idempotency_key = @key
+      AND (checkpoints.run_id, checkpoints.epoch, checkpoints.position)
+        >= (point.run_id, point.epoch, point.position)
+      AND checkpoints.run_id <> checkpoints.checkpoint_id
+      AND checkpoints.message_sequence <= cut.cut_sequence
+      AND NOT EXISTS (SELECT 1 FROM session_restore_cuts AS pending
+        WHERE pending.session_id = cut.session_id AND pending.client_idempotency_key <> @key)
+      AND NOT EXISTS (SELECT 1 FROM checkpoint_commands AS running
+        WHERE running.checkpoint_id = checkpoints.checkpoint_id AND running.ended_at IS NULL)";
+
+/// Drops the cut's before-images with its saved result. Prompt rows still identify superseded
+/// targets, and the orphan sweep owns unreferenced files and retired shadows.
+pub fn retire_cut_statements(session_id: SessionId, key: &ClientUuid) -> Vec<WriteStatement> {
+    static RETIRE: LazyLock<[String; 4]> = LazyLock::new(|| {
+        [
+        format!("DELETE FROM checkpoint_versions WHERE checkpoint_id IN ({RETIRED_CHECKPOINTS})"),
+        format!("DELETE FROM checkpoint_commands WHERE checkpoint_id IN ({RETIRED_CHECKPOINTS})"),
+        format!("DELETE FROM checkpoint_uncaptured_turns WHERE checkpoint_id IN ({RETIRED_CHECKPOINTS})"),
+        "DELETE FROM session_restore_cuts WHERE session_id = @sessionId AND client_idempotency_key = @key".to_owned(),
+    ]
+    });
+    RETIRE
+        .iter()
+        .map(|sql| WriteStatement {
+            sql: Cow::Borrowed(sql.as_str()),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@sessionId", session_id.text().as_str()),
+                text_binding("@key", key.as_str()),
+            ]),
+            expected_row_count: None,
+        })
+        .collect()
 }

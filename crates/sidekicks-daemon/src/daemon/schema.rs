@@ -18,6 +18,8 @@ pub fn schema_parts() -> SchemaParts {
         .with_parts(sidekicks_session::agent_tree::schema::schema_parts())
         .with_parts(sidekicks_session::messaging::schema::schema_parts())
         .with_parts(sidekicks_agent::definition::schema::schema_parts())
+        .with_part(sidekicks_provider::cloud::projection::schema_part())
+        .with_parts(sidekicks_agent::skill::schema::schema_parts())
         .with_part(crate::agent_tools::bridge::schema::schema_part())
         .with_part(crate::remote::shared_ports::schema::schema_part())
 }

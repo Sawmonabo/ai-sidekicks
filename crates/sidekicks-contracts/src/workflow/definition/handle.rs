@@ -8,6 +8,132 @@ use serde::{Deserialize, Serialize};
 
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::integer::{SafeInt, canonical_index};
+use crate::wire::record::JsonRecord;
+use crate::wire::text::NonEmptyText;
+use crate::workflow::definition::document::WorkflowNodeOnError;
+use crate::workflow::definition::refusals::WorkflowNodeHandles;
+use crate::workflow::kind::{
+    InputMainHandleId, OutputMainHandleId, WorkflowInputHandleSpec, WorkflowNodeKindSpec,
+    WorkflowOutputHandleSpec,
+};
+
+/// The initial branch count on a switch and the initial input count on a merge.
+pub const DEFAULT_FLOW_BRANCHES: usize = 2;
+
+// A scalar from a document must not cause an unbounded allocation in a canvas or a run.
+const MAX_BRANCHES: usize = 1_024;
+
+/// The number of rules, before the fallback. An invalid count fails the step by name.
+pub fn switch_rule_count(rules: Option<&serde_json::Value>) -> Result<usize, String> {
+    branch_count(rules, "Rules", 1)
+}
+
+/// The number of single-edge inputs to a merge.
+pub fn merge_input_count(inputs: Option<&serde_json::Value>) -> Result<usize, String> {
+    branch_count(inputs, "Number of inputs", 2)
+}
+
+fn branch_count(
+    value: Option<&serde_json::Value>,
+    label: &str,
+    minimum: usize,
+) -> Result<usize, String> {
+    let Some(value) = value else {
+        return Ok(DEFAULT_FLOW_BRANCHES);
+    };
+    value
+        .as_u64()
+        .and_then(|number| usize::try_from(number).ok())
+        .filter(|count| (minimum..=MAX_BRANCHES).contains(count))
+        .ok_or_else(|| format!("{label} must be a whole number from {minimum} to {MAX_BRANCHES}."))
+}
+
+/// One input per branch. Each merge input takes one connection.
+pub fn merge_inputs(count: usize) -> Vec<WorkflowInputHandleSpec> {
+    (0..count)
+        .map(|index| WorkflowInputHandleSpec::Main {
+            id: InputMainHandleId::new(index as u64).expect("a branch index fits a handle"),
+            label: NonEmptyText::new(format!("Input {}", index + 1))
+                .expect("a numbered input has a label"),
+            max_connections: SafeInt::new(1),
+            required: None,
+        })
+        .collect()
+}
+
+fn labeled_output(index: usize, label: String) -> WorkflowOutputHandleSpec {
+    WorkflowOutputHandleSpec::Main {
+        id: OutputMainHandleId::new(index as u64).expect("a branch index fits a handle"),
+        label: NonEmptyText::new(label).expect("a branch has a label"),
+        max_connections: None,
+        required: None,
+    }
+}
+
+/// One output per switch rule, then the fallback.
+pub fn switch_outputs(count: usize) -> Vec<WorkflowOutputHandleSpec> {
+    (0..count)
+        .map(|index| labeled_output(index, format!("Rule {}", index + 1)))
+        .chain([labeled_output(count, "Fallback".to_owned())])
+        .collect()
+}
+
+/// How many main outputs `outputs` lists: those whose `is_tool()` is false. A kind's spec lists
+/// only what its executor gives; a node's handles also count the error output it adds.
+pub fn main_output_count(outputs: &[WorkflowOutputHandleSpec]) -> usize {
+    outputs.iter().filter(|output| !output.is_tool()).count()
+}
+
+impl WorkflowNodeKindSpec {
+    /// The outputs a configured node produces, excluding a separate error output.
+    pub fn main_output_count(&self, params: &JsonRecord) -> usize {
+        if self.outputs_derive_from_params {
+            switch_rule_count(params.as_map().get("rules").map(|value| &value.0))
+                .unwrap_or(DEFAULT_FLOW_BRANCHES)
+                + 1
+        } else {
+            main_output_count(self.outputs.as_slice())
+        }
+    }
+
+    /// The handles the graph and canvas use, including the optional error branch. An incomplete
+    /// edit keeps the default ports until its count reads as a valid number.
+    pub fn handles(
+        &self,
+        params: &JsonRecord,
+        on_error: Option<WorkflowNodeOnError>,
+    ) -> WorkflowNodeHandles {
+        let inputs = if self.inputs_derive_from_params {
+            merge_inputs(
+                merge_input_count(params.as_map().get("numberInputs").map(|value| &value.0))
+                    .unwrap_or(DEFAULT_FLOW_BRANCHES),
+            )
+        } else {
+            self.inputs.as_slice().to_vec()
+        };
+        let mut outputs = if self.outputs_derive_from_params {
+            switch_outputs(
+                switch_rule_count(params.as_map().get("rules").map(|value| &value.0))
+                    .unwrap_or(DEFAULT_FLOW_BRANCHES),
+            )
+        } else {
+            self.outputs.as_slice().to_vec()
+        };
+        if on_error == Some(WorkflowNodeOnError::ContinueErrorOutput) {
+            outputs.push(labeled_output(
+                main_output_count(&outputs),
+                "Error".to_owned(),
+            ));
+        }
+        WorkflowNodeHandles {
+            category: self.category,
+            inputs,
+            outputs,
+            needs_repository: self.needs_repository(),
+            repository_param: self.repository_param().cloned(),
+        }
+    }
+}
 
 /// The side of a node a handle stands on.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]

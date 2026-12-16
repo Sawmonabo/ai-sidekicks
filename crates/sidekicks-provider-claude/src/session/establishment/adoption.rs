@@ -30,6 +30,7 @@ use crate::session::arrivals::{
     drain_claude_session_arrivals,
 };
 use crate::session::ignored_settings::ClaudeSettingsWatch;
+use crate::session::naming::ClaudeSessionTitles;
 use crate::session::permission_mode::{ClaudePermissionModeRecord, follow_claude_reported_levels};
 use crate::session::permissions::{hold_claude_permission_sends, read_claude_session_rules};
 use crate::session::process::ClaudeTurnHolds;
@@ -59,6 +60,7 @@ impl ClaudeSessionEstablishment {
             agent_id,
             provider_session_id,
             conversation,
+            saved_title,
             legs,
             callback_tools,
             provider_account_id,
@@ -71,6 +73,7 @@ impl ClaudeSessionEstablishment {
             ultracode,
             step_bound,
             resumed_binding_id,
+            restart_fence,
             requested_spawn,
             continued_turn,
             began_at,
@@ -93,7 +96,9 @@ impl ClaudeSessionEstablishment {
         ));
         // Subscribed before any frame is read, so a report at start-up is followed once adopted.
         let level_reports = permission_mode.report_changes();
-        let (arrivals, receiver) = claude_session_arrivals(session_id);
+        let (arrivals, mut receiver) = claude_session_arrivals(session_id);
+        receiver.restart_fence = restart_fence;
+        let titles = ClaudeSessionTitles::for_start(&conversation, saved_title);
         let config_folder = claude_config_folder(&legs.spawn_environment, PathRules::NATIVE);
         let kept_calls =
             ClaudeKeptCallsSource::new(config_folder.clone(), provider_session_id.clone());
@@ -135,6 +140,7 @@ impl ClaudeSessionEstablishment {
             file: Mutex::new(goal_file),
         };
         let stream = Arc::new(ClaudeSessionStream::new(
+            &legs,
             provider_account_id.clone(),
             step_bound,
             goal,
@@ -186,8 +192,12 @@ impl ClaudeSessionEstablishment {
         // Opened before the process starts, since its `initialize` names the servers.
         let tool_servers = match open_claude_tool_servers(
             sources.ports.in_process_tool_servers.port(),
-            session_id,
-            ToolServerConversation::of_session(session_id),
+            &legs,
+            if sources.agent.is_some() {
+                ToolServerConversation::mint()
+            } else {
+                ToolServerConversation::of_session(session_id)
+            },
             callback_tools.dispatcher(),
         ) {
             Ok(tool_servers) => tool_servers,
@@ -197,10 +207,18 @@ impl ClaudeSessionEstablishment {
             }
         };
         let messaging_socket = self.task_services.inboxes.mint_process_socket(session_id);
+        let is_new_conversation = matches!(&conversation, ClaudeConversationStart::New { .. });
         let started = self
             .starts
             .start_session(ClaudeBringUpRequest {
                 spawn: ClaudeSessionSpawn {
+                    agent_pack: if crate::agent_list::bridge_listing(&legs).offered.len()
+                        == sidekicks_provider::driver::native_helpers::BRIDGE_TOOLS.len()
+                    {
+                        &requested_spawn.agent_pack
+                    } else {
+                        &[]
+                    },
                     legs: &legs,
                     session_rules: &session_rules,
                     step_bound: step_bound
@@ -247,7 +265,7 @@ impl ClaudeSessionEstablishment {
                 (model_check, ultracode),
             )
             .await;
-        let (applied_output_speed, ultracode_reading) = match checked {
+        let (applied_output_speed, ultracode_reading, compaction) = match checked {
             Ok(applied) => applied,
             Err(error) => {
                 self.end_unadopted(
@@ -278,6 +296,10 @@ impl ClaudeSessionEstablishment {
             return Err(ClaudeEstablishmentError::AdvisorRecord(error));
         }
         let live = Arc::new(LiveClaudeSession {
+            interrupt_hooks: crate::hooks::interrupt::ClaudeInterruptHooks::new(Arc::clone(
+                &sources.ports.agent_hooks,
+            )),
+            titles: tokio::sync::Mutex::new(titles),
             session_id,
             agent_id,
             provider_session_id: provider_session_id.clone(),
@@ -287,7 +309,10 @@ impl ClaudeSessionEstablishment {
             initialize: started.initialize.clone(),
             command_choices,
             account: stream.account(),
+            is_new_conversation,
+            compaction_changes: tokio::sync::Mutex::new(()),
             settings: Mutex::new(ClaudeLiveSettings {
+                compaction,
                 execution_posture: legs.execution_posture.clone(),
                 session_mode,
                 // An advisor no one picked is the one Claude Code resolved, which the session then
@@ -332,7 +357,9 @@ impl ClaudeSessionEstablishment {
         }
         // Bound while the claim holds the slot, so a close waits for it and releases the inbox
         // after, and a message meanwhile waits for the process, never waking a closed session.
-        self.task_services.inboxes.bind(session_id).await;
+        if sources.agent.is_none() {
+            self.task_services.inboxes.bind(session_id).await;
+        }
         // Taken before the session goes live and kept through the start's report, so a
         // permissions send made once it is live reports its newer reading after this one.
         let turn = hold_claude_permission_sends(session_id).await;

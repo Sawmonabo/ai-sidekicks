@@ -45,7 +45,6 @@ use crate::runs::gate_resolution::RunEventKeys;
 /// answered, which open its next turn, its step counts and person-wait columns as its last write
 /// left them, the waves of its steps winding down, how a failure stopped it and the ending it
 /// decided, its approval pauses, and the cards of the approval waits its turn ended unanswered.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct LiveRun {
     /// What the run's steps share.
     pub(crate) scope: Arc<RunScope>,
@@ -84,11 +83,15 @@ pub(crate) struct LiveRun {
     /// the run's cap, or took a late answer, so the deadline clock is read again once the turn's
     /// write commits.
     pub(crate) needs_deadline_read: bool,
+    /// A step reached its chain limit or came back still waiting on it.
+    pub(crate) needs_chain_check: bool,
     /// The deadline arm and clear lines of the run's turn, each on its step or, for the run's
     /// cap, on none, recorded once its write commits.
     pub(crate) deadline_lines: Vec<(Option<WorkflowStepKey>, EngineDecision<'static>)>,
     /// The run's cap deadline as its last line armed it, `None` while none is armed.
     pub(crate) cap_at: Option<WireInstant>,
+    /// A bound run must capture its checkout before any step of this execution runs.
+    pub(crate) needs_start_point: bool,
     /// The run's current execution, 0 for its first.
     pub(crate) epoch: WorkflowRunEpoch,
     /// The approval pauses the run's current execution has taken, so its next pause is this count
@@ -154,7 +157,6 @@ pub(crate) struct TurnAsk {
 /// A step of a live run readied and not yet settled: what its failure route and its next attempt
 /// read, where it stands, which its next report moves the run's counts from, its place at the
 /// memory gate, and how it is stopped.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct LiveStep {
     /// The step.
     pub(crate) step: WorkflowStepKey,
@@ -263,7 +265,6 @@ impl LiveRun {
 
     /// The run of `scope` before any step, on `walk`, recording through `record`, held as under
     /// way by `under_way` until the tick drops it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn new(
         scope: Arc<RunScope>,
         walk: RunWalk,
@@ -278,6 +279,7 @@ impl LiveRun {
         );
         Self {
             walk,
+            needs_start_point: scope.is_bound,
             scope,
             record,
             outputs,
@@ -291,6 +293,7 @@ impl LiveRun {
             ending: None,
             park_canceled: Vec::new(),
             cancel_replies: Vec::new(),
+            needs_chain_check: false,
             needs_deadline_read: false,
             deadline_lines: Vec::new(),
             cap_at: None,
@@ -324,7 +327,6 @@ impl LiveRun {
     /// Moves the live step at `execution_index` to `status`, waiting on `wait_cause` where it
     /// waits, as the turn's commit moved its row; the step leaves any wait it held, whose deadline
     /// or armed resume is cleared.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn move_step(
         &mut self,
         execution_index: u64,
@@ -416,6 +418,15 @@ impl LiveRun {
             .get_mut(&execution_index)
             .expect("a step the turn moved is live");
         live_step.parked_agent_run = Some(parked);
+        self.arm_resume(execution_index, resume_at);
+    }
+
+    /// Records a timed resume for an account or a timer and asks the durable clock to read it.
+    pub(crate) fn arm_resume(&mut self, execution_index: u64, resume_at: Option<WireInstant>) {
+        let live_step = self
+            .steps
+            .get_mut(&execution_index)
+            .expect("a waiting step is live");
         live_step.resume_at.clone_from(&resume_at);
         if let Some(at) = resume_at {
             let armed = EngineDecision::DeadlineArmed {
@@ -488,7 +499,6 @@ impl LiveRun {
     }
 
     /// The run's live steps as a resumption point reads them.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn live_steps(&self) -> impl Iterator<Item = RunLiveStep<'_>> {
         self.steps.values().map(|live_step| RunLiveStep {
             step: &live_step.step,

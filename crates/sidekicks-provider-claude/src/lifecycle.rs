@@ -82,10 +82,12 @@ use crate::spawn::launch::installed_build::{ClaudeInstalledBuild, ClaudeProcessS
 use crate::spawn::own_setup::ClaudeOwnSetup;
 use crate::telemetry::ClaudeExports;
 
+mod apart;
 mod controls;
 mod held_calls;
 mod inspector;
 mod runs;
+mod sandbox;
 mod sessions;
 mod side_question;
 
@@ -129,8 +131,11 @@ pub(crate) struct ClaudeDriver {
     // The windows and notes of every session's commands, which the command channels pair each
     // line with and every compose of the session pieces shares.
     command_windows: Arc<ClaudeCommandWindows>,
+    sandbox: sandbox::Sandboxes,
     /// Each session's list of the person's own tool servers and its switch of one.
     pub(crate) project_servers: Arc<ClaudeProjectServers>,
+    /// Independent conversations selected by a run or its binding.
+    pub(crate) agents: sidekicks_provider::driver::agent_run::AgentRuns<ClaudeSessionParts>,
     parts: Arc<OnceLock<Arc<ClaudeSessionParts>>>,
 }
 
@@ -240,6 +245,7 @@ impl ClaudeDriver {
             &services.ports.command_capture,
         )));
         let sources = Arc::new(ClaudeSpawnSources {
+            agent: None,
             spawner: services.spawner.clone(),
             runtime_bindings: Arc::clone(&services.runtime_bindings),
             pool: Arc::clone(&services.pool),
@@ -318,6 +324,8 @@ impl ClaudeDriver {
             )),
             agent_sdk,
             command_windows,
+            sandbox: sandbox::Sandboxes::new(Arc::clone(&services.child_records)),
+            agents: sidekicks_provider::driver::agent_run::AgentRuns::default(),
             parts,
         }
     }
@@ -332,7 +340,7 @@ impl ClaudeDriver {
         dispatch: &Arc<dyn InboundDispatch>,
     ) -> Result<Self, DriverError> {
         let driver = Self::with_starts(services, starts, keychain);
-        let parts = driver.compose(engine, dispatch)?;
+        let parts = driver.compose(engine, dispatch, None)?;
         drop(driver.parts.set(Arc::new(parts)));
         Ok(driver)
     }
@@ -346,7 +354,7 @@ impl ClaudeDriver {
         let ports = &self.sources.ports;
         let engine = ports.run_engine.require_port().map_err(internal)?;
         let dispatch = ports.inbound_dispatch.require_port().map_err(internal)?;
-        let composed = Arc::new(self.compose(engine, dispatch)?);
+        let composed = Arc::new(self.compose(engine, dispatch, None)?);
         // Two first calls may both compose; the one set first is kept, and the other, which
         // started nothing, is dropped.
         Ok(self.parts.get_or_init(|| composed))
@@ -378,8 +386,35 @@ impl ClaudeDriver {
         &self,
         engine: &Arc<dyn RunHost>,
         dispatch: &Arc<dyn InboundDispatch>,
+        agent: Option<Arc<sidekicks_provider::driver::agent_run::AgentRunSettings>>,
     ) -> Result<ClaudeSessionParts, DriverError> {
-        let ports = &self.sources.ports;
+        let (sources, command_windows, pending_compactions) = match agent {
+            Some(agent) => {
+                let ports = self.sources.ports.for_agent();
+                let windows = Arc::new(ClaudeCommandWindows::new(Arc::clone(
+                    &ports.command_capture,
+                )));
+                let sources = Arc::new(ClaudeSpawnSources {
+                    agent: Some(agent),
+                    processes: Arc::default(),
+                    command_channels: Arc::new(self.sources.command_channels.for_agent(
+                        LineCapture {
+                            capture: Arc::clone(&ports.command_capture),
+                            noted_calls: Some(Arc::clone(&windows) as _),
+                        },
+                    )),
+                    ports,
+                    ..(*self.sources).clone()
+                });
+                (sources, windows, PendingCompactionRegistry::default())
+            }
+            None => (
+                Arc::clone(&self.sources),
+                Arc::clone(&self.command_windows),
+                self.pending_compactions.clone(),
+            ),
+        };
+        let ports = &sources.ports;
         let bindings = Arc::clone(
             ports
                 .daemon_turn_bindings
@@ -393,13 +428,12 @@ impl ClaudeDriver {
         )));
         let resting_listings = ClaudeRestingListingReads {
             handshakes: Arc::clone(&handshakes),
-            sources: Arc::clone(&self.sources),
+            sources: Arc::clone(&sources),
             starts: Arc::clone(&self.starts),
         };
         let prompts = Arc::new(Mutex::new(ClaudeSentPrompts::default()));
         let pauses = Arc::new(Mutex::new(ClaudeRunPauses::default()));
         let helper_steers = Arc::new(Mutex::new(ClaudeHelperSteers::default()));
-        let command_windows = Arc::clone(&self.command_windows);
         let dialogs = Arc::new(ClaudeProviderDialogs::new(ClaudeStreamDialogPorts::new(
             Arc::clone(dispatch),
             Arc::clone(&routes),
@@ -424,7 +458,7 @@ impl ClaudeDriver {
                 answer_rules: ClaudeAnswerRules {
                     session_rules: Arc::clone(&ports.session_rules),
                     repositories: Arc::clone(&ports.repositories),
-                    home_folder: self.sources.home_folder.clone(),
+                    home_folder: sources.home_folder.clone(),
                     path_rules: PathRules::NATIVE,
                     waiting_changes: Arc::clone(&waiting_changes),
                 },
@@ -439,7 +473,7 @@ impl ClaudeDriver {
             Arc::clone(dispatch),
             Arc::clone(&streams),
             Arc::clone(&inspector_reads),
-            Arc::clone(&self.sources),
+            Arc::clone(&sources),
         ));
         let goal_endings = Arc::new(ClaudeGoalEndings::default());
         let pricing = Arc::clone(self.exports.pricing());
@@ -449,6 +483,7 @@ impl ClaudeDriver {
             routes: Arc::clone(&routes),
             dialogs: Arc::clone(&dialogs),
             pauses: Arc::clone(&pauses),
+            helper_steers: Arc::clone(&helper_steers),
             reviewer: Arc::clone(&reviewer),
             // Before the queue registers its intake there is no queue to tell.
             message_taken: Arc::new(move |session_id, message_id: &str, run_id| {
@@ -468,7 +503,7 @@ impl ClaudeDriver {
             session_message_readings: Arc::clone(&ports.session_message_readings),
             command_windows: Arc::clone(&command_windows),
             pricing: Arc::clone(&pricing),
-            pending_compactions: self.pending_compactions.clone(),
+            pending_compactions: pending_compactions.clone(),
         }));
         let goals = Arc::new(ClaudeGoalCommands::new(Arc::clone(&goal_endings)));
         let cuts = Arc::new(ClaudeConversationCuts {
@@ -522,18 +557,19 @@ impl ClaudeDriver {
                 Arc::clone(&requests),
                 Arc::clone(&helper_steers),
                 Arc::clone(&pauses),
+                Arc::clone(&ports.message_taken),
             ));
             let one_turn_tasks = TaskTracker::new();
             let session_controls = Arc::new(ClaudeSessionControls::new(
                 run_start.clone(),
                 Arc::clone(&self.starts),
-                Arc::clone(&self.sources),
+                Arc::clone(&sources),
                 self.staged_changes.clone(),
                 Arc::clone(&ports.session_rules),
                 Arc::clone(&ports.in_process_tool_servers),
                 compose_command_list_reader(slots.clone(), Arc::clone(&handshakes), &routes),
                 resting_listings.clone(),
-                Arc::clone(&self.sources.command_channels),
+                Arc::clone(&sources.command_channels),
                 ClaudeOneTurnPricing {
                     usage: Arc::clone(&ports.usage),
                     live: Arc::clone(&pricing),
@@ -551,7 +587,7 @@ impl ClaudeDriver {
                 pauses: Arc::clone(&pauses),
                 helper_steers: Arc::clone(&helper_steers),
                 interventions: Arc::clone(&interventions),
-                command_channels: Arc::clone(&self.sources.command_channels),
+                command_channels: Arc::clone(&sources.command_channels),
                 edit_checkpoint: Arc::clone(&ports.edit_checkpoint),
                 command_windows: Arc::clone(&command_windows),
             };
@@ -574,29 +610,29 @@ impl ClaudeDriver {
                 settlement: ClaudeTurnSettlement {
                     handshakes: Arc::clone(&handshakes),
                     engine: Arc::clone(engine),
-                    pending_compactions: self.pending_compactions.clone(),
+                    pending_compactions: pending_compactions.clone(),
                 },
                 cuts: Arc::clone(&cuts),
                 shell_lines: Arc::clone(&self.shell_lines),
                 scheduler: Arc::clone(&self.scheduler),
-                background_work: Arc::clone(&self.sources.background_work),
+                background_work: Arc::clone(&sources.background_work),
                 agent_tree_lookup: Arc::clone(&ports.agent_tree_lookup),
                 session_directory_lookup: Arc::clone(&ports.session_directory_lookup),
                 provider_account_registry: Arc::clone(&ports.provider_account_registry),
                 figures: Arc::clone(&self.figures),
-                base_environment: Arc::clone(&self.sources.base_environment),
+                base_environment: Arc::clone(&sources.base_environment),
                 edit_checkpoint: Arc::clone(&ports.edit_checkpoint),
                 command_windows,
-                processes: Arc::clone(&self.sources.processes),
+                processes: Arc::clone(&sources.processes),
                 restarts: Arc::clone(&restarts),
                 controls: Arc::clone(&session_controls),
                 idle_sleep,
                 inboxes,
                 context_readings,
                 ignored_settings: Arc::new(ClaudeIgnoredSettings::new(
-                    self.sources.spawner.clone(),
+                    sources.spawner.clone(),
                     Arc::clone(dispatch),
-                    &self.sources.data_folder,
+                    &sources.data_folder,
                 )),
                 added_folder_reports: Arc::new(ClaudeAddedFolderReports::new(Arc::clone(dispatch))),
                 exports: Arc::clone(&self.exports),
@@ -619,15 +655,17 @@ impl ClaudeDriver {
                 handshakes: Arc::clone(&handshakes),
                 routing,
                 task_services,
-                sources: Arc::clone(&self.sources),
+                sources: Arc::clone(&sources),
                 account_servers: Arc::clone(&self.account_servers),
                 inspector_reads,
             }
         });
         let (restarts, run_start, run_controls, interventions, session_controls) =
             composed.expect("the establishment's composition ran");
-        self.account_legs
-            .attach_sessions(Arc::downgrade(&establishment));
+        if sources.agent.is_none() {
+            self.account_legs
+                .attach_sessions(Arc::downgrade(&establishment));
+        }
         Ok(ClaudeSessionParts {
             establishment,
             restarts,
@@ -670,8 +708,8 @@ fn compose_command_list_reader(
     })
 }
 
-// A failure the caller cannot act on beyond reporting it.
-fn internal(error: impl std::error::Error + Send + Sync + 'static) -> DriverError {
+/// A failure the caller cannot act on beyond reporting it.
+pub(crate) fn internal(error: impl std::error::Error + Send + Sync + 'static) -> DriverError {
     DriverError::Internal(Box::new(error))
 }
 

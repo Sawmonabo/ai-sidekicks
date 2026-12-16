@@ -74,11 +74,9 @@ pub(crate) struct CodexHelperMessage {
 /// run it was started beneath, and the event of its `subagent.started` row, `None` when that row
 /// was refused.
 #[derive(Clone, Debug, PartialEq, Eq)]
-#[expect(
-    clippy::struct_field_names,
-    reason = "each member is an id, named for what it identifies"
-)]
 pub(crate) struct CodexBoundChildRun {
+    /// The open turn when this helper has a cap.
+    pub(crate) turn_number: Option<sidekicks_contracts::wire::integer::SafeInt<1>>,
     /// The child run.
     pub(crate) child_run_id: RunId,
     /// The run it was started beneath.
@@ -90,6 +88,10 @@ pub(crate) struct CodexBoundChildRun {
 /// A helper Codex started, as its child run, and the spawn call and binding it came from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexChildRun {
+    /// Role named by the provider. Only this role's hooks may answer the helper.
+    pub(crate) role: Option<String>,
+    /// The saved helper's model rounds per turn, retained across sends.
+    pub(crate) turn_cap: Option<sidekicks_contracts::wire::integer::SafeInt<1>>,
     /// The child run once started, or refused and ended; `None` when its start was absorbed, so no
     /// run owns the helper's rows.
     pub(crate) bound: Option<CodexBoundChildRun>,

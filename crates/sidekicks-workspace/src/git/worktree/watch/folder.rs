@@ -103,12 +103,10 @@ struct WatchedFolder<W> {
     folder: FolderKey,
     target: WatchTarget,
     signals: Arc<FolderSignals>,
-    // What the tree's watch covers, set once the start read what git ignores.
     coverage: Option<(IgnoredPaths, TreeCoverage)>,
     tree_watch: TreeWatch<W>,
     git_watch: Option<FileWatch<W>>,
-    // The folders the git-folder watch covers: the tree's own git folder, then the repository's
-    // common one where it is another folder.
+    // A linked tree can have both a private and a shared git folder.
     git_folders: Vec<PathBuf>,
     tick: Option<SlowTick>,
     mode: WorkingTreeChangeMode,
@@ -127,7 +125,6 @@ struct WatchedFolder<W> {
 
 // The tree's own watch.
 enum TreeWatch<W> {
-    // Not watching: not started yet, or on the slow tick for the watch limit or a failed watch.
     Off,
     // Watching the tree; boxed, since a watch is far larger than the other states.
     On(Box<FileWatch<W>>),
@@ -180,10 +177,7 @@ enum WatchTake {
 }
 
 impl<W: Watcher + Send + 'static> WatchedFolder<W> {
-    // Reads the git folders and what git ignores, watches the git folders, then the tree or the
-    // slow tick, then checks the branch and the tree's uncommitted work once, since either may have
-    // changed while nothing watched; answers the tree when it reads clean, `ready` or `merged`,
-    // whose merged check waits until the start is answered.
+    // Check the branch and work once to cover the gap before the watch was listening.
     async fn start(&mut self) -> Result<Option<CleanTree>, FolderStartError> {
         if self.target.vcs_type == VcsType::None {
             self.coverage = Some((IgnoredPaths::default(), TreeCoverage::plain()));
@@ -244,7 +238,8 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         #[cfg(not(test))]
         drop(git_feed);
         self.git_watch = Some(git_watch);
-        self.coverage = Some((ignored.clone(), TreeCoverage::new(ignored, is_linked_tree)));
+        let coverage = TreeCoverage::new(ignored.clone(), is_linked_tree, &self.shared);
+        self.coverage = Some((ignored, coverage));
         self.start_tree_watch().await;
         self.branch
             .check(&self.shared, &self.folder.key, &self.target)
@@ -282,7 +277,11 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                 }
                 FolderEvent::Raise => self.is_raise_pending = true,
                 FolderEvent::Rearm => self.rearm().await,
-                FolderEvent::Tick => self.take_tick().await,
+                FolderEvent::Tick => {
+                    self.shared
+                        .send_changed_paths(std::slice::from_ref(&self.folder.key));
+                    self.take_tick().await;
+                }
                 FolderEvent::IgnoredRead(read) => self.take_ignored_read(read).await,
                 FolderEvent::Flush => {
                     let clean = self.check_uncommitted_work().await;
@@ -303,18 +302,13 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         match notice {
             Some(FileWatchNotice::Changed(paths)) => self.take_tree_changes(paths).await,
             Some(FileWatchNotice::Incomplete) => {
-                tracing::warn!(
-                    "the machine's watch limit cut a working folder's watch short, so it is \
-                     checked on a slow tick until it is next started"
-                );
+                tracing::warn!("Watch limit reached, checking this folder on the slow tick");
                 self.fall_back_to_slow_tick();
                 self.is_raise_pending = true;
             }
             Some(FileWatchNotice::Failed(error)) => {
                 let is_root_gone = matches!(error, FileWatchError::RootRemoved { .. });
-                // A tree followed elsewhere is no root that went: its holders follow it, so the
-                // folder waits unwatched and unannounced, and its follow watches it again where it
-                // leaves the moved copy apart.
+                // A moved tree's holders follow it to the new root.
                 if is_root_gone && self.follow_held_tree().await {
                     self.stop_tree_watch();
                     self.tree_watch = TreeWatch::RootGone;
@@ -334,9 +328,9 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         }
     }
 
-    // A linked tree's `.git` pointer says the repository may have moved; a `.gitignore` or a new
-    // folder may change what git ignores; every other path is a change to the tree.
+    // A new folder can change what git ignores.
     async fn take_tree_changes(&mut self, paths: Vec<PathBuf>) {
+        self.shared.send_changed_paths(&paths);
         let Some(root) = self
             .tree_watch
             .watch()

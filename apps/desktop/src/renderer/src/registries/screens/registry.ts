@@ -2,7 +2,7 @@
 // looks up the renderer registered here and mounts it in an error boundary, so it imports no
 // feature. Registrars are called from `app/registrations.ts`. A screen name with no renderer is a
 // composition defect and the router throws, except the pane harness, registered by a fixture
-// launch, and the sidekicks and skills screens, which draw an empty frame until registered.
+// launch.
 
 import { createElement } from "react";
 

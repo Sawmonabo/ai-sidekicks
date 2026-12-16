@@ -12,6 +12,7 @@ use sidekicks_mcp::client::dispatch::restart_sweep::McpRestartSweep;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_queue::provider_session::resumed_runs::ResumedRunsIngress;
 use sidekicks_recovery::database_file::copy::DatabaseFileCopier;
+use sidekicks_recovery::divergence::RecoveryDecisions;
 use sidekicks_recovery::projection_rebuild::ProjectionRebuildService;
 use sidekicks_recovery::restart_settle::{RestartSettle, RestartSettleDeps};
 use sidekicks_recovery::resumed_runs::{ResumedRunsFinalize, ResumedRunsFinalizeDeps};
@@ -87,6 +88,8 @@ pub(super) struct RecoveryServiceStart<'start> {
 /// The stored data's methods and the startup recovery pass, which share the projection rebuild
 /// and the restart's settle.
 pub(super) struct RecoveryServices {
+    /// Writes and answers any question a resumed conversation raised.
+    pub(super) decisions: Arc<RecoveryDecisions>,
     /// The retention, lifecycle and damaged-history methods' inputs.
     pub(super) stored: StoredDataMethods,
     /// The recovery pass, run once the socket is bound and before any follow of the log begins.
@@ -139,13 +142,20 @@ pub(super) fn build_recovery_services(
         plans: Arc::clone(&session.plans),
         providers: Arc::clone(registry),
     }));
+    let decisions = Arc::new(RecoveryDecisions::new(
+        Arc::clone(reads),
+        Arc::clone(&session.engine),
+        Arc::clone(&session.appender),
+        Arc::clone(&database.status),
+        Arc::downgrade(&session.command_windows),
+        Arc::downgrade(&session.approvals.service),
+    ));
     // A resume settles the runs it named through recovery's finalize, registered before the start
     // serves anything, so no resume finds the port empty.
     session
         .resumed_runs
         .register(Arc::new(ResumedRunsFinalize::new(ResumedRunsFinalizeDeps {
-            reads: Arc::clone(reads),
-            run_engine: Arc::clone(&session.engine),
+            decisions: Arc::clone(&decisions),
             delivery: session.queue.delivery(),
             interventions: Arc::clone(&session.interventions),
         })) as Arc<dyn ResumedRunsIngress>)?;
@@ -189,6 +199,7 @@ pub(super) fn build_recovery_services(
         mcp_sweep: McpRestartSweep::new(Arc::clone(mcp_client), mcp_dispatch, Arc::clone(reads)),
     });
     Ok(RecoveryServices {
+        decisions,
         stored,
         recovery,
         restart_settle,

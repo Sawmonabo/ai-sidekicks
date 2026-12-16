@@ -6,12 +6,14 @@ import type {
   ProjectCloneStatus,
 } from "@ai-sidekicks/contracts/repo/clone";
 
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { formatPercent, formatWireString } from "#renderer/lib/wire/figures.js";
 import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
+import type { WindowStore } from "#renderer/store/window/store.js";
 import { useProjectClone } from "../hooks/useProjectClone.js";
 import { CloneRepositoryForm } from "./CloneRepositoryForm.js";
 import "./CloneLine.css";
@@ -43,6 +45,7 @@ export function CloneLine(props: CloneLineProps): React.JSX.Element | null {
 
 interface CloneLineProps {
   readonly bridge: PlatformBridge;
+  readonly frameStore: WindowStore;
   readonly projectId: ProjectId;
 }
 
@@ -50,6 +53,7 @@ type CloneActions = ReturnType<typeof useProjectClone>;
 
 function CloneStatus({
   bridge,
+  frameStore,
   projectId,
   status,
   clone,
@@ -64,7 +68,7 @@ function CloneStatus({
       : undefined;
   switch (status.state) {
     case "done":
-      return <span role="status">Cloned</span>;
+      return <AnnouncedLine element="span" politeness="polite" words="Cloned" />;
     case "largeFilesMissing":
       return (
         <>
@@ -119,21 +123,27 @@ function CloneStatus({
     case "failed":
     case "canceled": {
       const isCanceled = status.state === "canceled";
-      const step = isCanceled
-        ? project?.state === "active"
-          ? "largeFiles"
-          : "clone"
-        : status.step;
+      const { step } = status;
       const cause = isCanceled ? "" : failureCause(status.failureLine);
       if (step === "sessions") {
-        return <span role="status">Couldn't start the session · {cause}</span>;
+        return (
+          <AnnouncedLine
+            element="span"
+            politeness="assertive"
+            words={`Couldn't start the session · ${cause}`}
+          />
+        );
       }
       if (step === "largeFiles") {
         return (
           <>
-            <span role="status">
-              {isCanceled ? "Getting large files canceled" : `Couldn't get large files · ${cause}`}
-            </span>
+            <AnnouncedLine
+              element="span"
+              politeness={isCanceled ? "polite" : "assertive"}
+              words={
+                isCanceled ? "Getting large files canceled" : `Couldn't get large files · ${cause}`
+              }
+            />
             <button
               type="button"
               className="meridian-clickable-word"
@@ -148,6 +158,7 @@ function CloneStatus({
       return (
         <RetryClone
           bridge={bridge}
+          frameStore={frameStore}
           projectId={projectId}
           detail={isCanceled ? "Clone canceled" : `Couldn't clone · ${cause}`}
         />
@@ -162,17 +173,11 @@ function RetryClone(props: CloneLineProps & { readonly detail: string }): React.
   if (isEditing) {
     return (
       <CloneRepositoryForm
-        bridge={props.bridge}
-        projectId={props.projectId}
-        onCancel={() => {
+        {...props}
+        onClose={() => {
           setEditing(false);
         }}
-        onCloned={(project) => {
-          setEditing(false);
-          if (project.projectId !== props.projectId) {
-            destinations.openClone(project);
-          }
-        }}
+        onCloned={destinations.openClone}
       />
     );
   }

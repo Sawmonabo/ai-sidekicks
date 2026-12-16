@@ -9,6 +9,17 @@
 // an absent member and a hostile value contributes nothing. `code`, `detail` and `origin` are not
 // here: they are the refusal itself, and `wire/rejection.ts` classifies on them.
 
+import {
+  WORKFLOW_DEFINITION_REFUSED_CODE,
+  type WorkflowDefinitionFinding,
+} from "@ai-sidekicks/contracts/workflow/definition/refusals";
+import {
+  WORKFLOW_RUN_REPOSITORY_REQUIRED_CODE,
+  WORKFLOW_RUN_PROVIDER_REQUIRED_CODE,
+  WORKFLOW_RUN_NODE_KIND_UNAVAILABLE_CODE,
+  WORKFLOW_RUN_HANDLE_UNDECLARED_CODE,
+  WORKFLOW_CODE_PACKAGES_NOT_LOCKED_CODE,
+} from "@ai-sidekicks/contracts/workflow/run/control";
 import { PROJECT_CLONE_REFUSED_CODE } from "@ai-sidekicks/contracts/repo/clone";
 import { readGuardedProperty } from "../wire/errors.js";
 
@@ -58,6 +69,10 @@ export interface RefusalFolder {
 
 /** Every member a producer may carry on a refusal beyond the core three; each is optional. */
 export interface RefusalExtensions {
+  /** Every refused graph rule, in the service's order. */
+  readonly workflowFindings?: readonly WorkflowDefinitionFinding[];
+  /** The steps a start refusal named, resolved against the version the person is starting. */
+  readonly workflowNodes?: readonly string[];
   /** Registered by `wire/rejection.ts`: when a retry is allowed. */
   readonly retry?: WireRetryHint;
   /** Registered by `wire/rejection.ts`: the way back the refusal named for its account. */
@@ -78,6 +93,8 @@ export interface RefusalExtensions {
   readonly holder?: RefusalHolder;
   /** The actions available on this failed send's line. */
   readonly folder?: RefusalFolder;
+  /** A refused skill file, used only to locate the matching row of a folder draft. */
+  readonly skillPath?: string;
   /** The provider that ended, even when the start is outside the loaded page. */
   readonly provider?: string;
 }
@@ -88,7 +105,7 @@ export type ExtendedRefusal = Refusal & RefusalExtensions;
 /**
  * The named members a wire envelope's structured part carries (`data.fields` on JSON-RPC,
  * `details` on a flat envelope). Only the specific refusals naming a recovery folder may
- * forward a path. Keep an attach failure's plain cause separate from a provider's words.
+ * forward an absolute path. Keep an attach failure's plain cause separate from a provider's words.
  */
 export function wireDetailsExtension(code: string, source: unknown): RefusalExtensions {
   const remedy = readRemedy(readGuardedProperty(source, "remedy"));
@@ -101,6 +118,9 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
   const cause = readCause(readGuardedProperty(source, causeKey));
   const folder = readFolder(code, source);
   const provider = readProvider(code, source);
+  const workflowFindings = readWorkflowFindings(code, source, "findings");
+  const workflowNodes = readWorkflowNodes(code, source, "nodeIds");
+  const skillPath = readSkillPath(code, source, "path");
   const providerFailureDetail = readCause(readGuardedProperty(source, "providerFailureDetail"));
   const reason = readListedReason(readGuardedProperty(source, "reason"));
   // One read of `runningHolder`, so a getter answering differently cannot mix two runs.
@@ -119,6 +139,9 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
     ...(holder === undefined ? {} : { holder }),
     ...(folder === undefined ? {} : { folder }),
     ...(provider === undefined ? {} : { provider }),
+    ...(skillPath === undefined ? {} : { skillPath }),
+    ...(workflowFindings === undefined ? {} : { workflowFindings }),
+    ...(workflowNodes === undefined ? {} : { workflowNodes }),
   };
 }
 
@@ -230,6 +253,16 @@ function readFolder(code: unknown, source: unknown): RefusalFolder | undefined {
   }
 }
 
+function readSkillPath(
+  code: unknown,
+  source: unknown,
+  key: "path" | "skillPath",
+): string | undefined {
+  if (code !== "skill.pathRefused") return undefined;
+  const path = readGuardedProperty(source, key);
+  return isNonEmptyString(path) ? path : undefined;
+}
+
 function readProvider(code: unknown, source: unknown): string | undefined {
   if (code !== "provider.process.ended") {
     return undefined;
@@ -259,6 +292,34 @@ function carriedRetryHint(candidate: unknown): WireRetryHint | undefined {
   );
 }
 
+function readWorkflowFindings(
+  code: unknown,
+  source: unknown,
+  member: string,
+): readonly WorkflowDefinitionFinding[] | undefined {
+  if (code !== WORKFLOW_DEFINITION_REFUSED_CODE) return undefined;
+  const list = readGuardedProperty(source, member);
+  return Array.isArray(list) ? list : undefined;
+}
+function readWorkflowNodes(
+  code: unknown,
+  source: unknown,
+  member: string,
+): readonly string[] | undefined {
+  switch (code) {
+    case WORKFLOW_RUN_REPOSITORY_REQUIRED_CODE:
+    case WORKFLOW_RUN_PROVIDER_REQUIRED_CODE:
+    case WORKFLOW_RUN_NODE_KIND_UNAVAILABLE_CODE:
+    case WORKFLOW_RUN_HANDLE_UNDECLARED_CODE:
+    case WORKFLOW_CODE_PACKAGES_NOT_LOCKED_CODE: {
+      const list = readGuardedProperty(source, member);
+      return Array.isArray(list) ? list : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
 /** One reader per registered member; the mapped type keeps registry and interface identical. */
 const REFUSAL_EXTENSION_READERS: {
   readonly [Member in keyof Required<RefusalExtensions>]: (
@@ -266,6 +327,8 @@ const REFUSAL_EXTENSION_READERS: {
     code: unknown,
   ) => Required<RefusalExtensions>[Member] | undefined;
 } = {
+  workflowFindings: (candidate, code) => readWorkflowFindings(code, candidate, "workflowFindings"),
+  workflowNodes: (candidate, code) => readWorkflowNodes(code, candidate, "workflowNodes"),
   retry: carriedRetryHint,
   remedy: (candidate) => readRemedy(readGuardedProperty(candidate, "remedy")),
   cause: (candidate) => readCause(readGuardedProperty(candidate, "cause")),
@@ -275,6 +338,7 @@ const REFUSAL_EXTENSION_READERS: {
   holder: carriedHolder,
   folder: (candidate, code) => readFolder(code, readGuardedProperty(candidate, "folder")),
   provider: (candidate, code) => readProvider(code, candidate),
+  skillPath: (candidate, code) => readSkillPath(code, candidate, "skillPath"),
 };
 
 /**

@@ -1,283 +1,116 @@
-// The popover listing what the console can do, what the run's provider enumerated and the skills
-// that provider runs, in that order, each provider and skill row carrying its origin mark. Every
-// provider entry is one the provider enumerated for the addressed binding. A provider row's word
-// and a skill row are written into the message by the list's owner, and nothing here runs either;
-// a console row the composer runs from its own line is sent as that line by the owner too.
-// `CommandList.tsx` owns when the line asks for the popover; the popover draws only while a row
-// matches what is typed, because a word no row matches goes to the provider as typed.
-
-import { useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
-import type { SkillListState } from "#renderer/store/skills/list.js";
+import { Fragment, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
-import type { CommandOutcome } from "../../types.js";
+import { revealInColumn } from "#renderer/lib/scroll/chokepoint.js";
+import { draftLineIn } from "../../draft-line/caret.js";
+import { type CommandListEntry, isDeclaredUnavailable } from "../entries.js";
+import type { LineChoice } from "../hooks/useCommandListTrigger.js";
 import { CommandListRow } from "./CommandListRow.js";
-import { createConsoleCommandExecutor } from "../console/executor.js";
-import { noComposerCommandLineHandlers } from "../line-handlers.js";
-import { type ComposerCommands } from "../registry-view.js";
-import {
-  composeCommandList,
-  filterCommandList,
-  isDeclaredUnavailable,
-  selectAddressedBindingGroup,
-  type AddressedProviderBinding,
-  type CommandListEntry,
-  type ConsoleCommandEntry,
-  type ProviderCommandEntry,
-  type SkillCommandEntry,
-} from "../entries.js";
-import { useProviderCommandEnumeration } from "../hooks/useProviderCommandEnumeration.js";
-import type { LineEnterChoice } from "../hooks/useCommandListTrigger.js";
-import { type ProviderCommandReadState } from "../provider/read.js";
-import { EnumerationState } from "./EnumerationState.js";
 
-/**
- * A picked entry carries no typed argument, so an argument-reading command takes its palette
- * act.
- */
-const PICKED_ENTRY_READS_NO_LINE: readonly string[] = [];
-
-/**
- * The popover, mounted only while the line opens it so the active-entry cursor dies with the list.
- * The catalog is read on every render, not memoized: the command registry fills after a child
- * mounts, so a list captured once would stay empty. It draws nothing while no row matches, and
- * once every source has answered with none it closes the list for the typed text, so the line's
- * own keys work again; the next edit asks afresh.
- */
-export function CommandListPopover(props: CommandListPopoverProps): React.JSX.Element | null {
-  const { prefix, readCommands, enumeration, skills, addressed, stepIntoListToken } = props;
-  const { onDismiss, onPickProviderCommand, onPickSkill, onPickLineCommand } = props;
-  const { onReadSkillsAgain, lineEnterChoiceRef } = props;
-  const listId = useId();
-  const listRef = useRef<HTMLUListElement | null>(null);
-  const scrollerScrollbarRef = useDrawOverlayScrollbar<HTMLDivElement>();
-  const [activeIndex, setActiveIndex] = useState(0);
-  const [actionOutcome, setActionOutcome] = useState<CommandOutcome | undefined>(undefined);
-
-  // The addressed run's group, chosen before the catalog is composed; a reading with no group
-  // for this run contributes nothing, and the empty state beneath the list says so.
-  const addressedGroup =
-    enumeration.phase === "served"
-      ? selectAddressedBindingGroup(enumeration.groups, addressed)
-      : undefined;
-  const catalog = composeCommandList({
-    runnableCommands: readCommands().runnableCommands,
-    providerGroups: addressedGroup === undefined ? [] : [addressedGroup],
-    skills: skills.status === "served" ? skills.skills : [],
-    providerName: addressed.providerName,
-  });
-  const entries = filterCommandList(catalog, prefix);
-  const hasNoMatchToCome =
-    entries.length === 0 && haveAllSourcesAnswered(enumeration) && skills.status !== "reading";
-  useEffect(() => {
-    if (hasNoMatchToCome) {
-      onDismiss();
-    }
-  }, [hasNoMatchToCome, onDismiss]);
-
-  const executor = useMemo(
-    () =>
-      createConsoleCommandExecutor({
-        readCommands,
-        readCommandLineHandlers: noComposerCommandLineHandlers,
-        lineReadingCommandIds: PICKED_ENTRY_READS_NO_LINE,
-      }),
-    [readCommands],
-  );
-
-  // The cursor rests only on a row that can act, so the first of them takes it when the list
-  // opens and the keys step over a row the provider declared disabled.
-  const actableIndexes = entries.flatMap((entry, index) =>
-    isDeclaredUnavailable(entry) ? [] : [index],
-  );
-  const boundedIndex =
-    actableIndexes.find((index) => index >= activeIndex) ?? actableIndexes.at(-1) ?? -1;
-  // The token at mount is the baseline, so a reopened list does not steal focus on appearing.
-  const stepIntoListBaselineRef = useRef(stepIntoListToken);
-  useEffect(() => {
-    if (stepIntoListToken > stepIntoListBaselineRef.current) {
-      listRef.current?.focus();
-    }
-  }, [stepIntoListToken]);
-
-  // Enter, Space and a press on a row that can act come through here: a console entry the line runs
-  // is sent as that line, any other console entry runs, and a provider's word or a skill is
-  // written into the message.
-  const activateEntry = useCallback(
-    (entry: CommandListEntry) => {
-      switch (entry.source) {
-        case "console":
-          setActionOutcome(undefined);
-          if (onPickLineCommand(entry)) {
-            return;
-          }
-          void executor({ commandName: entry.commandId, text: `/${entry.commandId}` }).then(
-            setActionOutcome,
-          );
-          return;
-        case "skill":
-          onPickSkill(entry);
-          return;
-        case "provider":
-          onPickProviderCommand(entry);
-      }
-    },
-    [executor, onPickLineCommand, onPickProviderCommand, onPickSkill],
-  );
-
-  // Enter in the line chooses the active row. A console or provider row already typed whole is
-  // Send's, so on it the line's Enter goes on to Send.
-  const activeEntry = boundedIndex < 0 ? undefined : entries[boundedIndex];
-  useEffect(() => {
-    lineEnterChoiceRef.current = () => {
+/** One keyboard cursor and one activation path for every source, including argument completions. */
+export function CommandListPopover(props: {
+  readonly region: React.RefObject<HTMLElement | null>;
+  readonly lineChoice: LineChoice;
+  readonly entries: readonly CommandListEntry[];
+  readonly text: string;
+  readonly onPick: (entry: CommandListEntry, completeOnly: boolean) => void;
+  readonly children: React.ReactNode;
+}): React.JSX.Element | null {
+  const { region, lineChoice, entries, text, onPick } = props;
+  const id = useId();
+  const list = useRef<HTMLUListElement | null>(null);
+  const scrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
+  const [highlight, setHighlight] = useState<{ key: string; text: string }>();
+  const choices = entries.filter((entry) => !isDeclaredUnavailable(entry));
+  const active =
+    (highlight?.text === text ? choices.find((entry) => entry.key === highlight.key) : undefined) ??
+    choices[0];
+  const activeIndex = active === undefined ? -1 : entries.indexOf(active);
+  const current = activeIndex === -1 ? undefined : rowId(id, activeIndex);
+  const move = (event: Pick<KeyboardEvent, "key">): boolean => {
+    if (active === undefined) return false;
+    if (event.key === "Enter" || event.key === "Tab") {
       if (
-        activeEntry === undefined ||
-        (activeEntry.source !== "skill" && activeEntry.name === prefix)
-      ) {
+        event.key === "Enter" &&
+        ((active.source === "argument" && active.text.trimEnd() === text.trimEnd()) ||
+          (active.source === "provider" && text === "/" + active.name))
+      )
         return false;
-      }
-      activateEntry(activeEntry);
+      onPick(active, event.key === "Tab");
       return true;
-    };
+    }
+    if (event.key !== "ArrowDown" && event.key !== "ArrowUp") return false;
+    const next =
+      (choices.indexOf(active) + (event.key === "ArrowDown" ? 1 : -1) + choices.length) %
+      choices.length;
+    const row = choices[next];
+    if (row !== undefined) setHighlight({ text, key: row.key });
+    return true;
+  };
+  useLayoutEffect(() => {
+    lineChoice.current = move;
     return () => {
-      lineEnterChoiceRef.current = undefined;
+      lineChoice.current = undefined;
     };
-  }, [lineEnterChoiceRef, activeEntry, activateEntry, prefix]);
-
-  const onListKeyDown = useCallback(
-    (event: React.KeyboardEvent<HTMLUListElement>) => {
-      const movedIndex = cursorMove(event.key, actableIndexes, boundedIndex);
-      if (movedIndex !== undefined) {
-        event.preventDefault();
-        setActiveIndex(movedIndex);
-        return;
-      }
-      // Enter and Space act on the row aria-activedescendant names, from the same bounded index.
-      // Space is prevented because a listbox scrolls and Space would move it mid-press.
-      if (event.key === "Enter" || event.key === " ") {
-        event.preventDefault();
-        if (activeEntry !== undefined) {
-          activateEntry(activeEntry);
-        }
-        return;
-      }
-      if (event.key === "Escape") {
-        event.preventDefault();
-        onDismiss();
-      }
-    },
-    [activateEntry, activeEntry, actableIndexes, boundedIndex, onDismiss],
-  );
-
-  if (entries.length === 0) {
-    return null;
-  }
+  });
+  useEffect(() => {
+    const element = region.current;
+    const holder = list.current;
+    if (element === null || holder === null) return;
+    const line = draftLineIn(element);
+    if (line === null) return;
+    line.setAttribute("aria-controls", id);
+    line.setAttribute("aria-autocomplete", "list");
+    if (current !== undefined) {
+      line.setAttribute("aria-activedescendant", current);
+      const option = holder.ownerDocument.getElementById(current);
+      const parent = holder.parentElement;
+      if (parent !== null && option !== null) revealInColumn(parent, option, "row-reveal");
+    }
+    return () => {
+      line.removeAttribute("aria-controls");
+      line.removeAttribute("aria-autocomplete");
+      line.removeAttribute("aria-activedescendant");
+    };
+  }, [current, id, region, entries.length]);
+  if (entries.length === 0 && !props.children) return null;
   return (
     <div className="meridian-command-discovery">
-      {/* The bar is drawn inside the scroller, so the scroller is not the listbox: a listbox
-          holds only its options. */}
-      <div className="meridian-command-discovery__scroller" ref={scrollerScrollbarRef}>
-        <ul
-          className="meridian-command-discovery__list"
-          id={listId}
-          ref={listRef}
-          role="listbox"
-          tabIndex={0}
-          aria-label="Commands"
-          aria-activedescendant={boundedIndex < 0 ? undefined : rowId(listId, boundedIndex)}
-          onKeyDown={onListKeyDown}
-        >
-          {entries.map((entry, index) => (
-            <CommandListRow
-              key={entry.key}
-              entry={entry}
-              rowElementId={rowId(listId, index)}
-              isActive={index === boundedIndex}
-              onSelect={() => {
-                setActiveIndex(index);
-              }}
-              onActivate={() => {
-                activateEntry(entry);
-              }}
-            />
-          ))}
-        </ul>
-      </div>
-      <EnumerationState enumeration={enumeration} addressedGroup={addressedGroup} />
-      {skills.status === "failed" ? (
-        <div className="meridian-command-discovery__state">
-          Couldn't load skills <TryAgainButton onPress={onReadSkillsAgain} />
+      {entries.length === 0 ? null : (
+        <div className="meridian-command-discovery__scroller" ref={scrollbar}>
+          <ul
+            className="meridian-command-discovery__list"
+            id={id}
+            ref={list}
+            role="listbox"
+            aria-label="Commands"
+            aria-activedescendant={current}
+          >
+            {entries.map((entry, index) => (
+              <Fragment key={entry.key}>
+                {entry.group !== undefined && entry.group !== entries[index - 1]?.group ? (
+                  <li className="meridian-command-discovery__heading" role="presentation">
+                    {entry.group}
+                  </li>
+                ) : null}
+                <CommandListRow
+                  entry={entry}
+                  isActive={entry === active}
+                  rowElementId={rowId(id, index)}
+                  onSelect={() => {
+                    if (entry !== active) setHighlight({ key: entry.key, text });
+                  }}
+                  onActivate={() => onPick(entry, false)}
+                />
+              </Fragment>
+            ))}
+          </ul>
         </div>
-      ) : null}
-      {actionOutcome?.status === "refused" ? <InlineRefusal {...actionOutcome.refusal} /> : null}
+      )}
+      {props.children}
     </div>
   );
 }
 
-interface CommandListPopoverProps {
-  readonly prefix: string;
-  readonly readCommands: () => ComposerCommands;
-  readonly enumeration: ReturnType<typeof useProviderCommandEnumeration>;
-  /** The service's skills, of which the list offers those the addressed provider runs. */
-  readonly skills: SkillListState;
-  /** Reads the skills again after a failed read. */
-  readonly onReadSkillsAgain: () => void;
-  /** Writes a provider row's word at the head of the message. */
-  readonly onPickProviderCommand: (entry: ProviderCommandEntry) => void;
-  /** Picks a skill row into the message. */
-  readonly onPickSkill: (entry: SkillCommandEntry) => void;
-  /**
-   * Sends a console row the composer runs from its own line as that line, answering whether it
-   * did; a row it does not send runs its palette act here.
-   */
-  readonly onPickLineCommand: (entry: ConsoleCommandEntry) => boolean;
-  readonly addressed: AddressedProviderBinding;
-  readonly stepIntoListToken: number;
-  /** Where the popover answers Enter pressed in the line. */
-  readonly lineEnterChoiceRef: LineEnterChoice;
-  readonly onDismiss: () => void;
-}
-
-/**
- * The DOM id of one row, by position rather than entry key: a provider-published name can hold
- * whitespace, which an aria-activedescendant id reference cannot.
- */
-function rowId(listId: string, index: number): string {
-  return `${listId}-row-${String(index)}`;
-}
-
-/**
- * Where a cursor key moves the cursor among the rows that can act: the arrows one row, Home and
- * End to the first and last. `undefined` for any other key, or while no row can act.
- */
-function cursorMove(
-  key: string,
-  actableIndexes: readonly number[],
-  activeIndex: number,
-): number | undefined {
-  const position = actableIndexes.indexOf(activeIndex);
-  if (position < 0) {
-    return undefined;
-  }
-  switch (key) {
-    case "ArrowDown":
-      return actableIndexes[Math.min(position + 1, actableIndexes.length - 1)];
-    case "ArrowUp":
-      return actableIndexes[Math.max(position - 1, 0)];
-    case "Home":
-      return actableIndexes[0];
-    case "End":
-      return actableIndexes.at(-1);
-    default:
-      return undefined;
-  }
-}
-
-/**
- * Whether every source that could hold a match has answered. `not-checked` counts as answered:
- * this composer addresses a session, so no provider was asked and none is coming.
- */
-function haveAllSourcesAnswered(enumeration: ProviderCommandReadState): boolean {
-  return enumeration.phase === "served" || enumeration.phase === "not-checked";
+function rowId(id: string, index: number): string {
+  return id + "-row-" + String(index);
 }

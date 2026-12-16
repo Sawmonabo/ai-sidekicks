@@ -10,14 +10,14 @@ use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use tokio::sync::watch;
 
 use super::{
-    AgentStepOutcome, AgentStepRequest, AgentStepRun, AgentStepRunner, AgentStepStart, PortError,
-    StepAdmissionOutcome,
+    AdmissionOutcome, AgentStepOutcome, AgentStepRequest, AgentStepRun, AgentStepRunner,
+    AgentStepStart, PortError,
 };
 
 /// What a [`ScriptedAgentRunner`] shares with every run it answers, which the test sets.
 struct ScriptedAgentRunControls {
     /// Where every run stands at the memory gate.
-    admission: watch::Sender<Option<StepAdmissionOutcome>>,
+    admission: watch::Sender<Option<AdmissionOutcome>>,
     /// How many turn ends and tool calls every run has passed.
     progressed: watch::Sender<u64>,
     /// The level every run starts at, `None` until it starts.
@@ -51,7 +51,7 @@ struct ScriptedAgentRun {
 impl ScriptedAgentRunner {
     /// A runner whose runs start at the gate at `admission`: `None` holds, `Some(Admitted)` admits
     /// at once.
-    pub(crate) fn new(admission: Option<StepAdmissionOutcome>) -> Self {
+    pub(crate) fn new(admission: Option<AdmissionOutcome>) -> Self {
         Self {
             controls: Arc::new(ScriptedAgentRunControls {
                 admission: watch::Sender::new(admission),
@@ -151,7 +151,7 @@ impl AgentStepRunner for ScriptedAgentRunner {
 }
 
 impl AgentStepRun for ScriptedAgentRun {
-    fn admission(&self) -> watch::Receiver<Option<StepAdmissionOutcome>> {
+    fn admission(&self) -> watch::Receiver<Option<AdmissionOutcome>> {
         self.controls.admission.subscribe()
     }
 

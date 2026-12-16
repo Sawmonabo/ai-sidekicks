@@ -81,13 +81,13 @@ export function openReopeningSubscription<Payload = unknown>(
 }
 
 /** What an open that throws says, first open or re-open alike, while it is tried again. */
-const LIVE_UPDATES_PAUSED = "Live updates paused · Reconnecting…";
+export const REOPEN_FAILED_FALLBACK = {
+  code: "subscription-reopen-failed",
+  detail: "Live updates paused · Reconnecting…",
+} as const;
 
 /** The subsystem a failed re-open's refusal names. */
 const REOPEN_REFUSAL_ORIGIN = "subscription-reopen";
-
-/** The code of the app's own refusal for an open that failed with no code of its own. */
-const REOPEN_FAILED_CODE = "subscription-reopen-failed";
 
 /** One stream kept open, from its first open to its release. */
 class ReopeningSubscription<Payload> {
@@ -173,7 +173,13 @@ class ReopeningSubscription<Payload> {
             // An owner counting its retries counts any end before a delivery as a failed read, a
             // clean `completed` end too, since its stream's first delivery is the read; so it
             // never stands as still retrying with nothing armed.
-            this.#refuse(refuse(REOPEN_REFUSAL_ORIGIN, REOPEN_FAILED_CODE, LIVE_UPDATES_PAUSED));
+            this.#refuse(
+              refuse(
+                REOPEN_REFUSAL_ORIGIN,
+                REOPEN_FAILED_FALLBACK.code,
+                REOPEN_FAILED_FALLBACK.detail,
+              ),
+            );
           }
           this.#reopenOnReconnect();
         },
@@ -210,10 +216,7 @@ class ReopeningSubscription<Payload> {
       `${this.#options.subject}: ${lossyStringify(openFailure)}`,
     );
     this.#refuse(
-      normalizeWireRejection(REOPEN_REFUSAL_ORIGIN, openFailure, {
-        code: REOPEN_FAILED_CODE,
-        detail: LIVE_UPDATES_PAUSED,
-      }),
+      normalizeWireRejection(REOPEN_REFUSAL_ORIGIN, openFailure, REOPEN_FAILED_FALLBACK),
     );
     // Never at once: an open that just threw is tried again after a wait. An owner's own retries
     // armed that wait in `#refuse`, and only while retries were left.

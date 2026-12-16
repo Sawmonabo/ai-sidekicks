@@ -8,8 +8,8 @@ import type {
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { refusalCause } from "#renderer/lib/code-words.js";
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
+import { WorkflowRefusal } from "#renderer/features/workflows/components/WorkflowRefusal.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { ParamForm } from "#renderer/features/workflows/param-form/ParamForm.js";
@@ -49,8 +49,7 @@ export function StepForm(props: {
       <Nothing
         kind="error"
         placement="block"
-        title="Couldn't load form"
-        detail={refusalCause(read.refusal.code, read.refusal.reason, read.refusal.detail)}
+        title={refusedActWords("load form", read.refusal)}
         action={<TryAgainButton onPress={form.readAgain} />}
         attempt={read.refusal}
       />
@@ -75,13 +74,15 @@ export function StepForm(props: {
         idPrefix={idPrefix}
         pickFolder={() => props.bridge.native.showOpenDialog({ purpose: "pickFolder" })}
       />
-      {form.draftRefusal === undefined ? null : <InlineRefusal {...form.draftRefusal} />}
+      {form.draftRefusal === undefined ? null : (
+        <WorkflowRefusal action="save draft" refusal={form.draftRefusal} />
+      )}
       <div className="meridian-workflow-step__answer">
         <ActionButton type="submit" tone="primary" disabled={isSending}>
           Submit
         </ActionButton>
         {form.submitState.kind === "refused" ? (
-          <InlineRefusal {...form.submitState.refusal} />
+          <WorkflowRefusal action="submit form" refusal={form.submitState.refusal} />
         ) : null}
       </div>
     </form>

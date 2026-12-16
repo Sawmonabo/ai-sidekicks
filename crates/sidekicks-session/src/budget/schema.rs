@@ -20,4 +20,18 @@ CREATE TABLE session_budgets (
   CHECK(spend_limit_usd_micros IS NULL OR spend_limit_usd_micros >= 0),
   CHECK(tokens_per_run IS NULL OR tokens_per_run >= 1)
 ) STRICT;
+
+-- One duration and the price at the end of each call, including a plan account's list value.
+CREATE TABLE session_voice_calls (
+  session_id TEXT NOT NULL,
+  provider_name TEXT NOT NULL,
+  account_id TEXT NOT NULL,
+  model TEXT NOT NULL,
+  elapsed_ms INTEGER NOT NULL CHECK(elapsed_ms >= 0),
+  usd_micros INTEGER CHECK(usd_micros IS NULL OR usd_micros >= 0)
+) STRICT;
+CREATE INDEX idx_session_voice_calls ON session_voice_calls(session_id);
+CREATE INDEX idx_session_voice_notices ON session_events(session_id, sequence DESC)
+  WHERE type='session.notice.posted' AND CASE WHEN json_valid(payload) THEN
+  json_extract(payload, '$.kind') IN ('voiceStarted','voiceEnded') END;
 ";

@@ -14,15 +14,20 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
+use sidekicks_provider::driver::agent_run::AgentSettings;
+use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::session_control::{
     RequestedEffort, SessionToolServer, SubagentPolicy,
 };
-use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
+use sidekicks_provider::tool_server_name::{
+    DAEMON_HOOKS_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAMES,
+};
 use sidekicks_std::file::real_location::resolve_real_location;
 
 use crate::app_server_protocol::{
     ApprovalsReviewer, AskForApproval, CollaborationMode, ModeKind, ReasoningEffort, Settings,
-    ThreadForkParams, ThreadResumeParams, ThreadStartParams, TurnEnvironmentParams, UserInput,
+    ThreadForkParams, ThreadHistoryMode, ThreadResumeParams, ThreadStartParams,
+    TurnEnvironmentParams, UserInput,
 };
 use crate::lifecycle::naming::REASONING_EFFORT_KEY;
 use crate::mcp::session_table::CodexLoadedServers;
@@ -32,6 +37,7 @@ use crate::permission_level::{
     compose_codex_permission_config,
 };
 use crate::session::helper_roles::CodexHelperRole;
+use crate::tools::{CODEX_COMMAND_TOOL, CODEX_WEB_SEARCH_TOOL, CodexBuiltInAccess};
 
 pub(crate) mod hook_rows;
 pub(crate) mod memories;
@@ -39,6 +45,21 @@ pub(crate) mod tool_servers;
 
 /// The config table of the MCP servers, by name.
 pub(crate) const MCP_SERVERS_KEY: &str = "mcp_servers";
+
+/// The feature key that takes shell commands off the conversation.
+pub(crate) const SHELL_TOOL_FEATURE_KEY: &str = "features.shell_tool";
+
+/// The web search setting that turns it off.
+pub(crate) const WEB_SEARCH_OFF: (&str, &str) = (CODEX_WEB_SEARCH_TOOL, "disabled");
+
+/// Tool switches outside the agent catalog. Only a conversation with default tools can use them.
+pub(crate) const ADDITIONAL_TOOL_SWITCHES: [&str; 5] = [
+    "features.apps",
+    "features.image_generation",
+    "features.request_permissions_tool",
+    "features.view_image",
+    "tools.experimental_request_user_input.enabled",
+];
 
 /// Marks only this request's folder under both spellings Codex looks up. A question from
 /// another session runs without the project's config, hooks or rules.
@@ -51,6 +72,7 @@ pub(crate) async fn set_codex_project_config(
 ) {
     let config = config.get_or_insert_default();
     loaded.apply_connector_approvals(config, level);
+    loaded.apply_plugin_switches(config);
     let canonical = resolve_real_location(working_directory)
         .await
         .unwrap_or_else(|_unresolved| working_directory.to_owned());
@@ -64,10 +86,19 @@ pub(crate) async fn set_codex_project_config(
 }
 
 /// Everything one conversation's thread settings are composed from.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub(crate) struct CodexThreadSettings {
+    /// The account's installed project pack and its native skill overrides.
+    pub(crate) skill_pack: std::sync::Arc<sidekicks_provider::driver::session_pack::SkillPack>,
+    /// The fixed configuration of an agent working apart from the session's lead.
+    pub(crate) agent:
+        Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentRunSettings>>,
     /// The conversation's working folder, absolute.
     pub(crate) working_directory: PathBuf,
+    /// The fixed definition of the agent leading this conversation.
+    pub(crate) agent_settings: Option<AgentSettings>,
+    /// The same saved definitions supply the thread's rows and the handlers they reach.
+    pub(crate) agent_hooks: Option<std::sync::Arc<crate::hooks::agents::CodexAgentHooks>>,
     /// The model the conversation runs.
     pub(crate) model: String,
     /// The larger window the session chose for its model, in tokens, sent as
@@ -84,7 +115,7 @@ pub(crate) struct CodexThreadSettings {
     /// The folders and denies the level's profiles are built from.
     pub(crate) profile_folders: CodexProfileFolders,
     /// The whole environment each command the conversation runs receives, nothing inherited.
-    pub(crate) command_environment: Vec<(String, String)>,
+    pub(crate) command_environment: std::sync::Arc<[(String, String)]>,
     /// The session's helper policy; `None` runs no helpers.
     pub(crate) subagent_policy: Option<SubagentPolicy>,
     /// The role file of each helper the policy defines, written before the conversation starts.
@@ -98,6 +129,18 @@ pub(crate) struct CodexThreadSettings {
     pub(crate) auto_memory: Option<bool>,
 }
 
+// The command environment, tool servers and saved hook arguments can all hold credentials.
+impl std::fmt::Debug for CodexThreadSettings {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("CodexThreadSettings")
+            .field("model", &self.model)
+            .field("level", &self.level)
+            .field("has_agent_hooks", &self.agent_hooks.is_some())
+            .finish_non_exhaustive()
+    }
+}
+
 /// The members `thread/start`, `thread/resume` and `thread/fork` all carry.
 struct CodexThreadMembers {
     cwd: String,
@@ -106,6 +149,7 @@ struct CodexThreadMembers {
     approval_policy: AskForApproval,
     approvals_reviewer: ApprovalsReviewer,
     base_instructions: Option<String>,
+    developer_instructions: Option<String>,
     config: Map<String, Value>,
 }
 
@@ -122,6 +166,15 @@ pub(crate) struct CodexServiceTierChange(pub(crate) Option<String>);
 #[derive(Clone, Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct CodexTurnStartParams {
+    /// The model’s listed program for this turn. Authorization stays with the server.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) cyber_access_program: Option<crate::app_server_protocol::CyberAccessProgram>,
+    /// Resolve exclusions at serialization so a prepared turn also sees late installs.
+    #[serde(
+        rename = "disabledPluginIds",
+        serialize_with = "crate::session_pack::serialize_exclusions"
+    )]
+    pub(crate) skill_pack: std::sync::Arc<sidekicks_provider::driver::session_pack::SkillPack>,
     /// The conversation the turn runs on.
     pub(crate) thread_id: String,
     /// The turn's input.
@@ -216,6 +269,8 @@ pub(crate) fn compose_codex_thread_start_params(
 ) -> ThreadStartParams {
     let members = compose_thread_members(settings, mcp_servers, is_legacy_memories_key_set);
     ThreadStartParams {
+        // Paginated forks reference their source and prevent a parent session's purge.
+        history_mode: Some(ThreadHistoryMode::Legacy),
         environments: Some(compose_codex_relay_environments(
             environment_id,
             &settings.working_directory,
@@ -226,6 +281,7 @@ pub(crate) fn compose_codex_thread_start_params(
         approval_policy: Some(members.approval_policy),
         approvals_reviewer: Some(members.approvals_reviewer),
         base_instructions: members.base_instructions,
+        developer_instructions: members.developer_instructions,
         config: Some(members.config),
         ..ThreadStartParams::default()
     }
@@ -248,8 +304,8 @@ pub(crate) fn compose_codex_thread_resume_params(
         approval_policy: Some(members.approval_policy),
         approvals_reviewer: Some(members.approvals_reviewer),
         base_instructions: members.base_instructions,
+        developer_instructions: members.developer_instructions,
         config: Some(members.config),
-        developer_instructions: None,
         exclude_turns: None,
         history: None,
         initial_turns_page: None,
@@ -305,11 +361,11 @@ pub(crate) fn compose_codex_thread_fork_params(
         approval_policy: Some(members.approval_policy),
         approvals_reviewer: Some(members.approvals_reviewer),
         base_instructions: members.base_instructions,
+        developer_instructions: members.developer_instructions,
         config: Some(members.config),
         attach_to_source: None,
         before_turn_id: None,
         defer_goal_continuation: None,
-        developer_instructions: None,
         ephemeral: None,
         exclude_turns: None,
         experimental_disable_prediction_mcp: None,
@@ -414,8 +470,20 @@ fn compose_thread_members(
         approval_policy: level_settings.approval_policy.into(),
         approvals_reviewer: level_settings.approvals_reviewer.into(),
         base_instructions: settings.base_instructions.clone(),
+        developer_instructions: settings
+            .agent_settings
+            .as_ref()
+            .and_then(agent_instructions),
         config: compose_thread_config(settings, mcp_servers, is_legacy_memories_key_set),
     }
+}
+
+// Codex keeps the patch tool's schema even when its calls are refused by the pre-tool hook.
+fn agent_instructions(agent: &AgentSettings) -> Option<String> {
+    let mut instructions = agent.instructions().into_owned();
+    CodexBuiltInAccess::from_list(|name| agent.allows_tool(name))
+        .add_to_instructions(&mut instructions);
+    (!instructions.is_empty()).then_some(instructions)
 }
 
 // The `config` a start, resume and fork carry. Dotted keys are Codex's own paths into its config.
@@ -425,10 +493,11 @@ fn compose_thread_members(
 // hook rows go only beside its hooks entry, whose tools they call.
 fn compose_thread_config(
     settings: &CodexThreadSettings,
-    mcp_servers: Map<String, Value>,
+    mut mcp_servers: Map<String, Value>,
     is_legacy_memories_key_set: bool,
 ) -> Map<String, Value> {
     let mut config = Map::new();
+    crate::session_pack::apply_skill_config(&mut config, &settings.skill_pack);
     if let Some(limit) = settings.compaction.token_limit {
         config.insert("model_auto_compact_token_limit".to_owned(), json!(limit));
     }
@@ -438,21 +507,48 @@ fn compose_thread_config(
     if let Some(RequestedEffort::Level(level)) = &settings.effort {
         config.insert(REASONING_EFFORT_KEY.to_owned(), json!(level.as_str()));
     }
+    let restricted = settings
+        .agent_settings
+        .as_ref()
+        .filter(|agent| agent.tool_allowlist.is_some());
     config.insert(
         "features.default_mode_request_user_input".to_owned(),
-        json!(true),
+        Value::Bool(restricted.is_none()),
     );
     config.insert("model_reasoning_summary".to_owned(), json!("auto"));
-    // The task list tool is off unless enabled, and Codex reads the setting as a table.
-    config.insert("tools.update_plan.enabled".to_owned(), json!(true));
-    config.extend(compose_helper_limit(settings.subagent_policy.as_ref()));
-    if let Some(roles) = compose_helper_roles(settings) {
-        config.insert("agents".to_owned(), roles);
+    config.insert(
+        "tools.update_plan.enabled".to_owned(),
+        Value::Bool(restricted.is_none()),
+    );
+    if let Some(agent) = restricted {
+        config.extend(compose_helper_limit(None));
+        for key in ADDITIONAL_TOOL_SWITCHES {
+            config.insert(key.to_owned(), Value::Bool(false));
+        }
+        if !agent.allows_tool(CODEX_COMMAND_TOOL) {
+            config.insert(SHELL_TOOL_FEATURE_KEY.to_owned(), Value::Bool(false));
+        }
+        if !agent.allows_tool(CODEX_WEB_SEARCH_TOOL) {
+            let (key, value) = WEB_SEARCH_OFF;
+            config.insert(key.to_owned(), json!(value));
+        }
+        // The daemon entries already carry only the run's callbacks and private hooks.
+        for (name, server) in &mut mcp_servers {
+            if !DAEMON_TOOL_SERVER_NAMES.contains(&name.as_str()) && !agent.allows_tool(name) {
+                *server = json!({ (ENTRY_SWITCH_MEMBER): false });
+            }
+        }
+    } else {
+        config.extend(compose_helper_limit(settings.subagent_policy.as_ref()));
+        if let Some(roles) = compose_helper_roles(settings) {
+            config.insert("agents".to_owned(), roles);
+        }
     }
-    if mcp_servers.contains_key(DAEMON_HOOKS_TOOL_SERVER_NAME) {
+    let hooks = settings.hook_rows(mcp_servers.contains_key(DAEMON_HOOKS_TOOL_SERVER_NAME));
+    if !hooks.is_empty() {
         config.insert(
             hook_rows::HOOKS_KEY.to_owned(),
-            hook_rows::compose_codex_hooks_config(&hook_rows::codex_daemon_hook_rows()),
+            hook_rows::compose_codex_hooks_config(&hooks),
         );
     }
     config.insert(MCP_SERVERS_KEY.to_owned(), Value::Object(mcp_servers));
@@ -541,7 +637,9 @@ mod tests {
     use serde_json::{Map, Value, json};
     use sidekicks_contracts::agent::definition::binding::ProviderToken;
     use sidekicks_contracts::session::controls::methods::SessionMode;
+    use sidekicks_provider::driver::context_window::CompactionSetting;
     use sidekicks_provider::driver::session_control::RequestedEffort;
+    use std::sync::Arc;
 
     use super::{
         CodexThreadSettings, choose_codex_mode_effort, compose_codex_collaboration_mode,
@@ -565,6 +663,7 @@ mod tests {
         #[case] expected_limit: Option<u64>,
     ) {
         let mut settings = CodexThreadSettings {
+            skill_pack: Arc::default(),
             effort: stored.map(read_stored_effort),
             ..test_thread_settings()
         };
@@ -575,7 +674,9 @@ mod tests {
             auto_compact_token_limit: None,
         };
         settings.compaction.percent = percent.map(|percent| {
-            serde_json::from_value(json!(percent)).expect("the percent is on a step of five")
+            CompactionSetting::Provider(
+                serde_json::from_value(json!(percent)).expect("a provider step"),
+            )
         });
         settings.compaction.token_limit = settings
             .compaction

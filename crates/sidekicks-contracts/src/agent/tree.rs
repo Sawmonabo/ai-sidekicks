@@ -11,8 +11,7 @@ use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::text::branded_text;
 
 branded_text! {
-    /// The daemon-minted handle of a provider's own helper inside its parent's run: opaque, and
-    /// resolved only by the daemon's parent-to-child index that minted it.
+    /// The opaque handle of a child queue. The daemon resolves it within the named session.
     pub struct ChildHandle(1..=PROVIDER_WIRE_HANDLE_MAX_LEN);
 }
 

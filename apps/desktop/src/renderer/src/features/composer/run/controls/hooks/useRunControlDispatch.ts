@@ -43,7 +43,7 @@ export interface RunControlDispatchState {
   readonly dispatch: (
     subject: RunControlSubject,
     control: PaletteRunControl,
-    perform: (dispatcher: RunControlDispatcher) => Promise<RunControlOutcome>,
+    perform: (dispatcher: RunControlDispatcher) => Promise<RunControlOutcome | void>,
   ) => RunControlAdmission;
 }
 
@@ -84,7 +84,7 @@ export function useRunControlDispatch(
     (
       subject: RunControlSubject,
       control: PaletteRunControl,
-      perform: (held: RunControlDispatcher) => Promise<RunControlOutcome>,
+      perform: (held: RunControlDispatcher) => Promise<RunControlOutcome | void>,
     ): RunControlAdmission => {
       const key = inFlightKeyFor(subject, control);
       const claim = controlLatch.claim(bridge, key);

@@ -53,14 +53,17 @@ use crate::command_search::ProviderCommandSearch;
 use crate::compaction_wait::PendingCompactionRegistry;
 use crate::driver::attachments::{AttachmentReadError, AttachmentResolver, ProviderAttachment};
 use crate::driver::child_records::UnrecordedChildren;
+use crate::driver::contract::error::DriverError;
 use crate::driver::contract::{MockProviderDriver, ProviderDriver};
+use crate::driver::native_helpers::PackAgent;
 use crate::driver::ports::DriverPorts;
 use crate::driver::ports::{
     ContinueGivenBackListener, MessageGivenBackListener, MessageRefusedListener,
     MessageTakenListener,
 };
 use crate::driver::registry::ProviderRegistry;
-use crate::driver::session_control::SessionToolServer;
+use crate::driver::session_control::{SessionToolServer, SubagentDefinition};
+use crate::driver::session_pack::{SessionPackSource, SessionPacks, SkillPack};
 use crate::driver::stand_in_providers::{STAND_IN_PROVIDERS, stand_in_registration};
 use crate::driver::{
     AccountFoldersError, CurrentProviderAccount, DriverServices, ProviderAccountFolders,
@@ -270,6 +273,46 @@ pub fn registered_test_accounts(
         .register(Arc::new(TestProviderAccounts::new(current)) as Arc<dyn ProviderAccountReader>)
         .expect("a new registration takes its port");
     Arc::new(provider_accounts)
+}
+
+/// Registers a test inventory that is independent of a live database and provider build.
+pub fn register_test_pack(port: &SessionPacks, pack: SkillPack) {
+    port.register(Arc::new(TestPack(Arc::new(pack))))
+        .expect("the test registers one inventory");
+}
+
+struct TestPack(Arc<SkillPack>);
+
+impl SessionPackSource for TestPack {
+    fn skills(
+        &self,
+        _session_id: SessionId,
+        _provider: ProviderId,
+    ) -> BoxFuture<'_, Result<Arc<SkillPack>, DriverError>> {
+        std::future::ready(Ok(Arc::clone(&self.0))).boxed()
+    }
+
+    fn agents(
+        &self,
+        _session_id: SessionId,
+        _provider: ProviderId,
+    ) -> BoxFuture<'_, Result<Vec<PackAgent>, DriverError>> {
+        std::future::ready(Ok(Vec::new())).boxed()
+    }
+
+    fn native_agents(
+        &self,
+        _session_id: SessionId,
+        _provider: ProviderId,
+        _working_folder: PathBuf,
+        _auto_memory: bool,
+    ) -> BoxFuture<'_, Result<Vec<SubagentDefinition>, DriverError>> {
+        std::future::ready(Ok(Vec::new())).boxed()
+    }
+
+    fn plugins_installed(&self) {}
+
+    fn skills_changed(&self) {}
 }
 
 /// The shared services every driver's build takes, with every port unregistered, the spawn

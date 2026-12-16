@@ -26,6 +26,9 @@ afterEach(cleanup);
 
 /** The chain-held run as one of the runs its chain started, which holds no question of its own. */
 function heldBehindChain(run: WorkflowRunReadResponse): WorkflowRunReadResponse {
+  if (run.chainRoot === undefined) {
+    throw new Error("The held run has no first run.");
+  }
   const { chainQuestion: _chainQuestion, ...withoutQuestion } = run;
   return {
     ...withoutQuestion,
@@ -160,7 +163,7 @@ describe("a run's page", () => {
       ).toBe("Waiting on you");
     });
     expect(mounted.commandTargets.answerThisRun.unavailable(document)).toBe(
-      "This run is not waiting on you.",
+      "Answer on the first run in this chain.",
     );
     mounted.unmount();
   });

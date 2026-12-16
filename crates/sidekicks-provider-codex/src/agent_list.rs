@@ -1,0 +1,185 @@
+//! Codex learns the other providers' agents from the name field of the tool that calls them.
+
+use std::fmt::Write as _;
+use std::sync::Arc;
+
+use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
+use sidekicks_provider::driver::agent_run::AgentSettings;
+use sidekicks_provider::driver::native_helpers::{AGENT_RUN, BRIDGE_TOOLS, PackAgent};
+use sidekicks_provider::driver::session_control::{SubagentDefinition, SubagentPolicy};
+
+use crate::DESCRIPTOR;
+use crate::session::errors::CodexError;
+use crate::session::state::CodexSessionRecord;
+use crate::thread::settings::CodexThreadSettings;
+
+/// The tools to reopen when a conversation resumes or forks, including its own agent list.
+#[derive(Clone, Default)]
+pub(crate) struct CodexCallbackTools {
+    /// Callback tools permitted in this conversation.
+    pub(crate) tools: Vec<SessionCallbackTool>,
+    /// The agent names and descriptions shown with the tool that starts them.
+    pub(crate) agents: Option<Arc<str>>,
+    /// Installed before sending the thread request, one binding for each new tool route.
+    pub(crate) agent_hooks: crate::hooks::agents::AgentHookBinding,
+}
+
+impl CodexCallbackTools {
+    /// Removes tools the caller cannot use before binding the conversation's dispatcher.
+    pub(crate) fn new(
+        tools: Option<&[SessionCallbackTool]>,
+        agents: &[PackAgent],
+        caller: Option<&AgentSettings>,
+    ) -> Self {
+        let tools: Vec<_> = tools
+            .unwrap_or_default()
+            .iter()
+            .filter(|tool| {
+                !BRIDGE_TOOLS.contains(&tool.name.as_str())
+                    || caller.is_none_or(|agent| agent.allows_tool(&tool.name))
+            })
+            .cloned()
+            .collect();
+        let agents = tools
+            .iter()
+            .any(|tool| tool.name == AGENT_RUN)
+            .then(|| list_agents(agents));
+        Self {
+            tools,
+            agents,
+            agent_hooks: Arc::default(),
+        }
+    }
+}
+
+fn list_agents(agents: &[PackAgent]) -> Arc<str> {
+    if agents.is_empty() {
+        return "No agent in this session runs on another provider.".into();
+    }
+    let mut listing = String::new();
+    // The pack is in qualified name order, so every provider's roles sit together.
+    for group in agents.chunk_by(|left, right| left.provider == right.provider) {
+        let provider = &group[0].provider_display_name;
+        if !listing.is_empty() {
+            listing.push_str("\n\n");
+        }
+        write!(listing, "Agents that run on {provider}. Run one by its name with agent_run. \
+                         It works in its own {provider} conversation and answers through agent_wait.\
+                         \n\nAvailable agents:").expect("writing a string is infallible");
+        for agent in group {
+            write!(listing, "\n{}: {{\n{}\n}}", agent.name, agent.description)
+                .expect("writing a string is infallible");
+        }
+    }
+    listing.into()
+}
+
+/// Updates the list for the next connection. Codex caches its current listing until a fork.
+pub(crate) async fn refresh_agents(record: &mut CodexSessionRecord) -> Result<bool, CodexError> {
+    let has_changed = changed_definitions(record, &record.thread_settings)
+        .await?
+        .is_some();
+    let Some(servers) = &mut record.daemon_tool_servers else {
+        return Ok(has_changed);
+    };
+    let Some(current) = &mut servers.callback_tools.agents else {
+        return Ok(has_changed);
+    };
+    let Some(source) = record.service.dependencies().session_packs.port() else {
+        return Ok(has_changed);
+    };
+    let agents = source
+        .agents(record.session_id, DESCRIPTOR.provider_id())
+        .await
+        .map_err(CodexError::Driver)?;
+    let listing = list_agents(&agents);
+    if *current == listing {
+        return Ok(has_changed);
+    }
+    *current = listing;
+    Ok(true)
+}
+
+async fn changed_definitions(
+    record: &CodexSessionRecord,
+    settings: &CodexThreadSettings,
+) -> Result<Option<Vec<SubagentDefinition>>, CodexError> {
+    let Some(SubagentPolicy::Enabled { definitions, .. }) = &settings.subagent_policy else {
+        return Ok(None);
+    };
+    let Some(source) = record.service.dependencies().session_packs.port() else {
+        return Ok(None);
+    };
+    let next = source
+        .native_agents(
+            record.session_id,
+            DESCRIPTOR.provider_id(),
+            settings.working_directory.clone(),
+            settings.auto_memory != Some(false),
+        )
+        .await
+        .map_err(CodexError::Driver)?;
+    Ok((&next != definitions).then_some(next))
+}
+
+/// Keep the current thread's role files until the session can take its configuration fork.
+pub(crate) async fn refresh_native_agents(
+    record: &CodexSessionRecord,
+    settings: &mut CodexThreadSettings,
+) -> Result<(), CodexError> {
+    if let Some(next) = changed_definitions(record, settings).await?
+        && let Some(SubagentPolicy::Enabled { definitions, .. }) = &mut settings.subagent_policy
+    {
+        let folder = record
+            .service
+            .dependencies()
+            .data_folder
+            .join(crate::lifecycle::CODEX_HELPER_ROLES_FOLDER_NAME);
+        settings.helper_roles = crate::session::helper_roles::write_codex_helper_roles(
+            &folder,
+            record.session_id,
+            &next,
+        )
+        .await
+        .map_err(CodexError::Driver)?;
+        settings.profile_folders.memory_folders = memory_folders(
+            settings.agent_settings.as_ref(),
+            &next,
+            settings.auto_memory,
+        );
+        *definitions = next;
+    }
+    Ok(())
+}
+
+/// Agent notes are writable in every profile, even where the project itself is read-only.
+pub(crate) fn memory_folders(
+    agent: Option<&AgentSettings>,
+    helpers: &[SubagentDefinition],
+    auto_memory: Option<bool>,
+) -> Vec<std::path::PathBuf> {
+    if auto_memory == Some(false) {
+        return Vec::new();
+    }
+    agent
+        .into_iter()
+        .filter_map(|agent| agent.memory_folder().map(std::path::Path::to_path_buf))
+        .chain(
+            helpers
+                .iter()
+                .filter_map(|helper| helper.memory_folder.clone()),
+        )
+        .collect()
+}
+
+impl CodexThreadSettings {
+    /// The definition for the role reported on the thread, also after a restart.
+    pub(crate) fn helper_definition(&self, role: Option<&str>) -> Option<&SubagentDefinition> {
+        let name = role?;
+        self.subagent_policy
+            .as_ref()?
+            .definitions()
+            .iter()
+            .find(|agent| agent.name == name)
+    }
+}

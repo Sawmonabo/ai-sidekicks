@@ -1,0 +1,439 @@
+//! A fork has its own folder, run identities and provider conversation. Its first transaction
+//! stores the prefix, binding and outcome under the create key so a retry only finishes binding
+//! the workspace, even after the parent was purged.
+
+use std::borrow::Cow;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::git::shared::GitRefName;
+use sidekicks_contracts::repo::mount::ExecutionMode;
+use sidekicks_contracts::session::directory::{
+    SessionForkPreviewRequest, SessionForkPreviewResponse, SessionForkRequest, SessionForkResponse,
+};
+use sidekicks_contracts::session::events::{
+    SessionCreatedParent, SessionCreatedPayload, SessionRenameOrigin,
+};
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::restore::SessionRestorePreviewResponse;
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
+use sidekicks_provider::driver::session_control::{
+    ForkSessionParams, ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams,
+    SessionConversation,
+};
+use sidekicks_provider::runtime_binding::store::{
+    CreateRuntimeBindingInput, RuntimeBinding, compose_binding_insert, mint_runtime_binding_id,
+};
+use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
+use sidekicks_store::events::session::read::DamagedFromSequenceReader;
+use sidekicks_workspace::git::process::GitRunner;
+use sidekicks_workspace::git::worktree::creation::WorktreeCreator;
+use sidekicks_workspace::git::worktree::creation::fork::ForkWorktree;
+
+use self::history::History;
+use self::source::Source;
+use super::{ChatBeingCreated, CreateTarget, SessionCreation, created_prelude};
+use crate::changes::renamed_event;
+use crate::checkpoints::put_back::CheckpointFiles;
+use crate::checkpoints::restore_cuts::FilesPutBack;
+use crate::run::agent::SessionLead as StoredLead;
+
+mod errors;
+mod history;
+mod source;
+
+pub use errors::ForkError;
+use errors::refused;
+
+/// Composes the provider's source parameters without opening or moving its process.
+pub trait ForkResume: Send + Sync {
+    /// Uses the original account and configuration for the provider's own fork.
+    fn compose<'a>(
+        &'a self,
+        session_id: SessionId,
+        binding: &'a RuntimeBinding,
+        lead: StoredLead,
+    ) -> BoxFuture<'a, Result<ResumeSessionParams, DomainError>>;
+}
+
+/// The creation service and the existing workspace and queue ports a fork needs.
+pub struct SessionForks {
+    /// The same idempotency lock and provisioning as a new session.
+    pub creation: Arc<SessionCreation>,
+    /// The queue's provider session composer.
+    pub resume: Arc<dyn ForkResume>,
+    /// The session log's readable limits.
+    pub read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
+    /// The checkout operation that makes a fresh linked tree.
+    pub creator: Arc<WorktreeCreator>,
+    /// The parent's current commit.
+    pub git: GitRunner,
+    /// Reads from the parent and writes only into the new tree.
+    pub files: Arc<CheckpointFiles>,
+}
+
+struct Destination {
+    session_id: SessionId,
+    folder: PathBuf,
+    tree: Option<ForkWorktree>,
+}
+
+impl SessionForks {
+    /// Reads the turn count and the new worktree's base and file changes without opening a process.
+    pub async fn preview(
+        &self,
+        request: SessionForkPreviewRequest,
+    ) -> Result<SessionForkPreviewResponse, ForkError> {
+        let source = self.source(request).await?;
+        let mut preview = SessionForkPreviewResponse {
+            turn_count: source.turn_count,
+            base_commit: None,
+            working_folder: None,
+            worktree_name: None,
+            files: None,
+        };
+        if let Some(project) = &source.project {
+            preview.worktree_name = Some(
+                self.creator
+                    .fork_name(&project.mount_id, &source.session.id, &project.prompt)
+                    .await?,
+            );
+            preview.base_commit = Some(self.head(&source, project).await?);
+            preview.working_folder = Some(FilesystemPath::new(
+                project.folder.to_string_lossy().into_owned(),
+            )?);
+            if let Some(next) = &source.next {
+                let mut files = SessionRestorePreviewResponse::default();
+                self.files
+                    .preview(next, &mut files, source.read_bound)
+                    .await?;
+                preview.files = Some(files);
+            }
+        }
+        Ok(preview)
+    }
+
+    /// Makes a fork once per key. A caller going away never strands the copy between steps.
+    pub async fn fork(
+        self: &Arc<Self>,
+        request: SessionForkRequest,
+    ) -> Result<SessionForkResponse, ForkError> {
+        let service = Arc::clone(self);
+        let key = request.client_idempotency_key.clone();
+        self.creation.key_lock.run_held(key.clone(), async move {
+            service.fork_held(request).await
+        }, move |outcome: &Result<SessionForkResponse, ForkError>| {
+            if let Err(error) = outcome {
+                tracing::error!(%error, key = key.as_str(), "fork failed after the caller disconnected");
+            }
+        }).await?
+    }
+
+    async fn fork_held(
+        &self,
+        request: SessionForkRequest,
+    ) -> Result<SessionForkResponse, ForkError> {
+        let key = request.client_idempotency_key.clone();
+        if let Some(recorded) = self.creation.read_recorded(key.clone()).await? {
+            let result = self.read_answer(key).await?;
+            self.creation.answer_recorded(recorded).await?;
+            return Ok(result);
+        }
+        let source = self
+            .source(SessionForkPreviewRequest {
+                session_id: request.session_id,
+                anchor_cursor: request.anchor_cursor.clone(),
+            })
+            .await?;
+        let session_id = SessionId::try_from(mint_uuid_v7()).expect("a minted session id");
+        let history = self
+            .history(request.session_id, source.sequence, session_id)
+            .await?;
+        let resume = self
+            .resume
+            .compose(request.session_id, &source.binding, source.lead.clone())
+            .await?;
+        let _chat = source
+            .project
+            .is_none()
+            .then(|| ChatBeingCreated::enter(&self.creation.chats_being_created, session_id));
+        let destination = self.prepare_folder(&source, session_id).await?;
+        let result = match self
+            .make_copy(&source, &destination, history, resume, &request)
+            .await
+        {
+            Ok(result) => result,
+            Err(error) => {
+                let cleanup = match destination.tree {
+                    None => self
+                        .creation
+                        .managed_workspaces
+                        .delete(session_id)
+                        .await
+                        .err()
+                        .into_iter()
+                        .map(Into::into)
+                        .collect(),
+                    Some(tree) => self.creator.discard_fork(tree).await,
+                };
+                return Err(with_cleanup(error, cleanup));
+            }
+        };
+        let recorded = self
+            .creation
+            .read_recorded(key)
+            .await?
+            .ok_or_else(|| refused("The new session is no longer available"))?;
+        self.creation.answer_recorded(recorded).await?;
+        Ok(result)
+    }
+
+    async fn read_answer(&self, key: ClientUuid) -> Result<SessionForkResponse, ForkError> {
+        self.creation
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                let json: Option<String> = reader.prepare_cached(
+                "SELECT fork_result FROM session_create_requests WHERE client_idempotency_key = ?1"
+            )?.query_row([key.as_str()], |row| row.get(0))?;
+                let json =
+                    json.ok_or_else(|| refused("This request already created another session"))?;
+                Ok::<_, ForkError>(serde_json::from_str(&json)?)
+            })
+            .await
+    }
+
+    async fn prepare_folder(
+        &self,
+        source: &Source,
+        session_id: SessionId,
+    ) -> Result<Destination, ForkError> {
+        let Some(project) = &source.project else {
+            let chat = self.creation.managed_workspaces.create(session_id).await?;
+            return Ok(Destination {
+                session_id,
+                folder: chat.path,
+                tree: None,
+            });
+        };
+        let head = self.head(source, project).await?;
+        let tree = self
+            .creator
+            .prepare_fork(
+                session_id,
+                project.mount_id,
+                self.creator
+                    .fork_name(&project.mount_id, &source.session.id, &project.prompt)
+                    .await?,
+                GitRefName::new(head.as_str().to_owned())?,
+            )
+            .await?;
+        Ok(Destination {
+            session_id,
+            folder: tree.folder().to_path_buf(),
+            tree: Some(tree),
+        })
+    }
+
+    async fn make_copy(
+        &self,
+        source: &Source,
+        destination: &Destination,
+        history: History,
+        resume: ResumeSessionParams,
+        request: &SessionForkRequest,
+    ) -> Result<SessionForkResponse, ForkError> {
+        let session_id = destination.session_id;
+        let driver = self
+            .creation
+            .providers
+            .lookup(&source.binding.provider_name)?;
+        let handle = driver
+            .fork_session(ForkSessionParams {
+                session_id,
+                source: resume,
+                source_version: SpawnedVersionBindingCarriers {
+                    cli_version: source.binding.cli_version.clone(),
+                    resolved_executable_path: PathBuf::from(
+                        &source.binding.resolved_executable_path,
+                    ),
+                },
+                working_folder: destination.folder.clone(),
+                target_turn_id: source.turn_id.clone(),
+                target_message_id: source.message_id.to_string(),
+                is_user_message: source.is_user_message,
+                name: request.name.as_ref().map(|name| name.as_str().to_owned()),
+            })
+            .await?;
+        let answer = match &destination.tree {
+            None => SessionForkResponse::Chat { session_id },
+            Some(tree) => {
+                let (files, failure) = if let Some(point) = &source.next {
+                    match self
+                        .files
+                        .put_back(point, Some(destination.folder.clone()), true)
+                        .await
+                    {
+                        FilesPutBack::Restored(files) => (Some(files), None),
+                        FilesPutBack::Partial { outcome, failure } => {
+                            (Some(outcome), Some(failure))
+                        }
+                        FilesPutBack::Failed(failure) => (None, Some(failure)),
+                    }
+                } else {
+                    (None, None)
+                };
+                SessionForkResponse::Project {
+                    session_id,
+                    worktree_id: tree.id(),
+                    files,
+                    failure,
+                }
+            }
+        };
+        let conversation = SessionConversation {
+            resume_handle: handle.resume_handle.clone(),
+            provider_account_id: source.binding.spawn_config.provider_account_id.clone(),
+            runtime_metadata: handle.runtime_metadata.clone(),
+        };
+        if let Err(error) = self
+            .record(source, destination, history, handle, request, &answer)
+            .await
+        {
+            let purge = driver
+                .purge_session(PurgeSessionParams {
+                    session_id,
+                    conversations: vec![conversation],
+                    plan_file_paths: Vec::new(),
+                })
+                .await
+                .err()
+                .into_iter()
+                .map(Into::into)
+                .collect();
+            return Err(with_cleanup(error, purge));
+        }
+        Ok(answer)
+    }
+
+    async fn record(
+        &self,
+        source: &Source,
+        destination: &Destination,
+        mut history: History,
+        handle: ProviderSessionHandle,
+        request: &SessionForkRequest,
+        answer: &SessionForkResponse,
+    ) -> Result<(), ForkError> {
+        let session_id = destination.session_id;
+        let binding = &source.lead.binding;
+        let lead = super::definition::session_lead(binding);
+        let target = CreateTarget {
+            key: &request.client_idempotency_key,
+            lead: &lead,
+            permission_level: Some(source.session.permission_level),
+            session_mode: Some(source.session.session_mode),
+            shape: source.session.shape,
+            project_id: source.project.as_ref().map(|project| project.project_id),
+            execution_mode: ExecutionMode::BoundRoot,
+            group_id: None,
+            directory: destination
+                .tree
+                .as_ref()
+                .map(|_| destination.folder.to_string_lossy().into_owned()),
+        };
+        let (mut birth, account) = self
+            .creation
+            .prepare_birth(target, session_id, None)
+            .await?;
+        birth.place = source.session.place.clone();
+        let created_at = WireInstant::now();
+        let mut prelude = created_prelude(&birth, &account, &created_at);
+        prelude.push(WriteStatement {
+            sql: Cow::Borrowed("UPDATE session_create_requests SET fork_result = @result WHERE session_id = @session"),
+            bindings: StatementBindings::Named(vec![
+                text_binding("@session", session_id.text().as_str()),
+                text_binding("@result", &serde_json::to_string(answer)?),
+            ]),
+            expected_row_count: Some(1),
+        });
+        prelude.append(&mut history.statements);
+        let (binding_row, _) = compose_binding_insert(CreateRuntimeBindingInput {
+            id: mint_runtime_binding_id(),
+            run_id: history.lead_run,
+            provider_name: source.binding.provider_name.clone(),
+            contract_version: source.binding.contract_version.clone(),
+            spawned_version: handle.spawned_version,
+            resume_handle: Some(handle.resume_handle),
+            spawn_config: source.binding.spawn_config.clone(),
+            runtime_metadata: handle.runtime_metadata,
+        })?;
+        prelude.push(binding_row);
+        history.main_agent.binding = binding.clone();
+        history.main_agent.created_at = created_at.clone();
+        history.main_agent.pending_switch = None;
+        let created = SessionEvent::SessionCreated(Box::new(SessionCreatedPayload {
+            session_id,
+            shape: source.session.shape,
+            main_agent: Some(history.main_agent),
+            workflow_definition_id: None,
+            parent: Some(SessionCreatedParent {
+                session_id: request.session_id,
+                anchor_cursor: source.anchor.clone(),
+                title: source.title.clone(),
+            }),
+            scratch_for_definition_id: None,
+            actor: None,
+            place: birth.place,
+        }));
+        let mut appends = vec![(
+            SessionEventDraft::of_session(session_id, &created)?,
+            SessionEventLinkage {
+                transactional_prelude: prelude,
+                occurred_at: Some(created_at),
+                ..SessionEventLinkage::default()
+            },
+        )];
+        appends.append(&mut history.appends);
+        if let Some(name) = &request.name {
+            let rename = renamed_event(
+                session_id,
+                Some(name.clone()),
+                None,
+                SessionRenameOrigin::User,
+            );
+            appends.push((
+                SessionEventDraft::of_session(session_id, &rename)?,
+                SessionEventLinkage::default(),
+            ));
+        }
+        if let Some(tree) = &destination.tree {
+            tree.append_binding(&mut appends)?;
+        }
+        self.creation.appender.append_together(appends).await?;
+        Ok(())
+    }
+}
+
+fn with_cleanup(
+    error: ForkError,
+    failures: Vec<Box<dyn std::error::Error + Send + Sync>>,
+) -> ForkError {
+    if failures.is_empty() {
+        error
+    } else {
+        ForkError::Cleanup(Box::new(CleanupFailures::new(
+            error,
+            failures,
+            "creating a fork",
+        )))
+    }
+}

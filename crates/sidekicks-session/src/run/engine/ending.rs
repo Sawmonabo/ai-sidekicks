@@ -150,6 +150,7 @@ impl RunEngine {
         let mut live = lock(&self.live);
         live.carried_output_speeds.remove(run_id);
         live.step_counts.remove(run_id);
+        live.agent_rounds.remove(run_id);
         live.usage_tallies.remove(run_id);
         live.helper_runs
             .retain(|_, helper_run_id| helper_run_id != run_id);

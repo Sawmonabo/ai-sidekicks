@@ -1,4 +1,4 @@
-//! Publishes an artifact from a payload its producer holds whole: the payload is hashed, written to
+//! Publishes an artifact from a buffer or stream: the payload is hashed, written to
 //! a spool beside the ingest spools, moved into the content store, and its manifest and payload
 //! reference are written with its `artifact.published` in one transaction, the manifest first.
 //!
@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use bytes::Bytes as ByteBuffer;
 use sha2::{Digest as _, Sha256};
+use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::artifacts::manifest::{ArtifactManifest, ArtifactType, Extensible};
 use sidekicks_contracts::artifacts::publication::{
     ArtifactPublishRequest, ArtifactPublishResponse,
@@ -49,6 +50,8 @@ use crate::payload_store::{ContentHash, PayloadStore};
 use crate::refusals::{ArtifactError, file_publish_refused, publish_idempotency_conflict};
 use crate::validation::{SpooledPayload, normalize_metadata_file_name, validate_and_store};
 
+pub mod workflow;
+
 /// The mode of a spool file: its owner's alone.
 pub(crate) const SPOOL_FILE_MODE: u32 = 0o600;
 
@@ -65,7 +68,9 @@ pub enum PublishOrigin {
 }
 
 /// A payload the daemon produced, with the type and metadata its code names.
-pub(crate) struct DaemonPayload {
+pub(crate) struct DaemonPayload<Payload = ByteBuffer> {
+    /// The id minted for this payload before the write, so a producer can reserve it.
+    pub(crate) artifact_id: ArtifactId,
     /// The session it belongs to.
     pub(crate) session_id: SessionId,
     /// The run that produced it, when one did.
@@ -73,7 +78,7 @@ pub(crate) struct DaemonPayload {
     /// The artifact's kind.
     pub(crate) artifact_type: ArtifactType,
     /// The bytes.
-    pub(crate) payload: ByteBuffer,
+    pub(crate) payload: Payload,
     /// The type the producing code names.
     pub(crate) media_type: String,
     /// The manifest's freeform provenance.
@@ -87,7 +92,7 @@ struct PayloadScan {
     is_utf8: bool,
 }
 
-/// Publishes artifacts from whole payloads, a client's or the daemon's own.
+/// Publishes client uploads and the daemon's own artifacts.
 pub struct ArtifactPublishService {
     appender: Arc<SessionEventAppender>,
     reads: Arc<DatabaseReadPool>,
@@ -219,6 +224,7 @@ impl ArtifactPublishService {
         let manifest = self
             .store_daemon_payload(
                 DaemonPayload {
+                    artifact_id: mint_artifact_id(),
                     session_id: request.session_id,
                     run_id: request.run_id,
                     artifact_type: request.artifact_type,
@@ -233,8 +239,8 @@ impl ArtifactPublishService {
     }
 
     /// Spools and stores a payload the daemon produced, then awaits `record` with its manifest,
-    /// under a fresh id, inside the store's exclusion for the payload's key, for a producer that
-    /// writes the manifest's rows itself. Fails with `session.notFound` or `agent.run.notFound`
+    /// under its producer's id inside the store's exclusion for the payload's key. Fails with
+    /// `session.notFound` or `agent.run.notFound`
     /// before anything is spooled, as the spool or the store fails, or as `record` does; the spool
     /// of a payload the store did not take is deleted.
     pub(crate) async fn store_daemon_payload<Recorded, Recording>(
@@ -248,9 +254,26 @@ impl ArtifactPublishService {
         check_artifact_owner(&self.reads, payload.session_id, payload.run_id).await?;
         let content_hash = read_payload(payload.payload.clone()).await?.content_hash;
         let size_bytes = payload_size(&payload.payload);
-        let spool_path = self.spool(payload.payload).await?;
-        let recording = record(PublishedManifest {
-            artifact_id: mint_artifact_id(),
+        let spool_path = self.spool(payload.payload.clone()).await?;
+        let recording = record(self.daemon_manifest(payload, &content_hash, size_bytes));
+        match self
+            .payloads
+            .admit(spool_path.clone(), &content_hash, recording)
+            .await
+        {
+            Ok(recorded) => Ok(recorded),
+            Err(failure) => Err(remove_spool(spool_path, failure).await),
+        }
+    }
+
+    fn daemon_manifest<Payload>(
+        &self,
+        payload: DaemonPayload<Payload>,
+        content_hash: &ContentHash,
+        size_bytes: SafeInt<0>,
+    ) -> PublishedManifest {
+        PublishedManifest {
+            artifact_id: payload.artifact_id,
             session_id: payload.session_id,
             run_id: payload.run_id,
             created_by: None,
@@ -264,14 +287,6 @@ impl ArtifactPublishService {
             workspace_path: None,
             plan_id: None,
             created_at: manifest_created_at(self.clock.as_ref()),
-        });
-        match self
-            .payloads
-            .admit(spool_path.clone(), &content_hash, recording)
-            .await
-        {
-            Ok(recorded) => Ok(recorded),
-            Err(failure) => Err(remove_spool(spool_path, failure).await),
         }
     }
 

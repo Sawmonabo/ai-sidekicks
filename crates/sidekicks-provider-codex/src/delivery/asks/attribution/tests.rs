@@ -69,7 +69,10 @@ async fn a_helpers_ask_is_attributed_to_its_own_run(
         run_routes,
         HELPER_THREAD.to_owned(),
         CodexChildRun {
+            turn_cap: None,
+            role: None,
             bound: is_helper_bound.then_some(CodexBoundChildRun {
+                turn_number: None,
                 child_run_id: helper_run_id,
                 parent_run_id: lead.run_id,
                 start_row_event_id: None,

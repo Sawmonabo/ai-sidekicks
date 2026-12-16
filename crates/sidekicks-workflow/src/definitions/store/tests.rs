@@ -264,6 +264,13 @@ pub(super) async fn open_stores(
             ),
             Arc::new(ShellLineReadingBound::new(shell_line_limit)),
             Arc::clone(&payloads) as Arc<dyn StepPayloadArtifacts>,
+            crate::packages::test_packages(
+                database
+                    .path()
+                    .parent()
+                    .expect("the database folder")
+                    .to_owned(),
+            ),
         ),
         WorkflowDraftStore::new(pool, writer),
         payloads,

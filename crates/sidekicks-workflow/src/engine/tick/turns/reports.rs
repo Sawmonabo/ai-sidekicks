@@ -25,6 +25,7 @@ use super::{EngineTick, PausePoint, ReadiedNext, RunTurn, TurnReadied, step_fail
 use crate::definitions::kept_values::remove_dropped;
 use crate::engine::event_record::{EngineFault, EngineIntent, EngineOutcome};
 use crate::engine::ports::WorkflowRunSnapshotPointRequest;
+use crate::engine::snapshots::pause_point;
 use crate::engine::tick::branch_cancellation::WaveSettle;
 use crate::engine::tick::commit::{
     RunEnding, RunTurnCommit, SettlementAnswer, SettlementWriteFailure,
@@ -97,8 +98,19 @@ impl EngineTick {
             }
         }
         if let StepReportKind::BranchesCanceled { reason, count } = report.kind {
+            let tree = match self
+                .snapshot_points
+                .capture_wave(live.scope.workflow_id, live.scope.run_id)
+                .await
+            {
+                Ok(tree) => tree,
+                Err(error) => {
+                    turn.commit.capture_failed(&error);
+                    None
+                }
+            };
             turn.commit
-                .branches_canceled(report.step, &report.at, reason, count);
+                .branches_canceled(report.step, &report.at, reason, count, tree);
             return;
         }
         let execution_index = report.step.execution_index.get();
@@ -123,6 +135,7 @@ impl EngineTick {
             }
             None => return,
         }
+        super::timers::complete_timer(live, turn, &mut report);
         let hold = match &report.kind {
             StepReportKind::WaitingOnMemory { .. } => Some(Some(report.at.clone())),
             StepReportKind::Admitted { .. } => Some(None),
@@ -366,6 +379,23 @@ impl EngineTick {
                     is_point_taken: false,
                 });
             }
+            SettlementAnswer::Timer(resume_at) => {
+                let index = step.execution_index.get();
+                live.move_step(
+                    index,
+                    WorkflowStepStatus::Waiting,
+                    Some(WorkflowWaitCause::Timer),
+                );
+                live.arm_resume(index, Some(resume_at));
+            }
+            SettlementAnswer::ChainHeld => {
+                live.move_step(
+                    step.execution_index.get(),
+                    WorkflowStepStatus::Waiting,
+                    Some(WorkflowWaitCause::Chain),
+                );
+                live.needs_chain_check = true;
+            }
             SettlementAnswer::AccountSpent { parked, resume_at } => {
                 live.wait_on_account(step.execution_index.get(), parked, resume_at);
             }
@@ -512,14 +542,27 @@ impl EngineTick {
             SafeInt::new(pause_number).expect("a run's pause count is a safe integer"),
         );
         let request = WorkflowRunSnapshotPointRequest {
-            session_id: live.scope.session_id,
+            definition_id: live.scope.workflow_id,
             workflow_run_id: live.scope.run_id,
             point: WorkflowRunSnapshotPoint::Pause {
                 epoch: live.epoch,
                 pause_number,
             },
         };
-        let task = self.pause_points.spawn(self.snapshot_points.take(request));
+        let capture = self.snapshot_points.take(request);
+        let writer = Arc::clone(&self.writer);
+        let step = turn_ask.step.clone();
+        let epoch = live.epoch;
+        let is_bound = live.scope.is_bound;
+        let task = self.pause_points.spawn(async move {
+            let result = capture.await;
+            if is_bound {
+                writer
+                    .write(vec![pause_point(&step, epoch, pause_number, &result)])
+                    .await?;
+            }
+            result
+        });
         let point = PausePoint {
             run_id: live.scope.run_id,
             wait_id: turn_ask.opened.wait_id,
@@ -704,15 +747,19 @@ pub(super) async fn sort_losers(
                 live_step.is_merge_canceled |= is_merge_win;
                 SiblingState::Held(cancel.clone())
             }
-            (WorkflowStepStatus::Pending | WorkflowStepStatus::WaitingMemory, None) => {
+            (
+                WorkflowStepStatus::Pending
+                | WorkflowStepStatus::WaitingMemory
+                | WorkflowStepStatus::Running,
+                None,
+            ) => {
                 live_step.is_park_canceled = is_parked;
                 cancel_now(dispatch, live, turn, step, at, merge_cause).await;
                 continue;
             }
             (WorkflowStepStatus::Waiting, _) => SiblingState::Waiting,
             (
-                WorkflowStepStatus::Running
-                | WorkflowStepStatus::Succeeded
+                WorkflowStepStatus::Succeeded
                 | WorkflowStepStatus::Failed
                 | WorkflowStepStatus::Stopped
                 | WorkflowStepStatus::Skipped
@@ -751,7 +798,9 @@ fn ended_person_wait(live: &LiveRun, report: &StepReport) -> Option<EndedPersonW
     match live_step.wait_cause? {
         WorkflowWaitCause::Form | WorkflowWaitCause::Reply => {}
         WorkflowWaitCause::Approval => return Some(EndedPersonWait::Card { wait_id }),
-        WorkflowWaitCause::Account | WorkflowWaitCause::Chain => return None,
+        WorkflowWaitCause::Account | WorkflowWaitCause::Timer | WorkflowWaitCause::Chain => {
+            return None;
+        }
     }
     let outcome = if matches!(
         &report.kind,

@@ -19,11 +19,12 @@ export const PROJECT_CLONE_ANSWER_MAX_LEN = 4096 as const;
 export const PROJECT_CLONE_REFUSED_CODE = "project.clone.refused" as const;
 
 /**
- * The details of a `project.clone.refused` refusal: `destinationNotEmpty` when the destination
- * holds something, `noDirectoryName` when git can name no folder from the address, with git's
- * own line, which the clone card shows as it shows any clone's failure.
+ * Why a clone start was refused before git ran, including a canceled submission replayed.
  */
 export type ProjectCloneRefusedDetails =
+  | {
+      reason: "canceled";
+    }
   | {
       reason: "destinationNotEmpty";
     }
@@ -34,6 +35,36 @@ export type ProjectCloneRefusedDetails =
        */
       line: string;
     };
+/**
+ * One large-file pull, distinct from every other activity for its project.
+ */
+export type ClonePullId = string & { readonly __brand: "ClonePullId" };
+/**
+ * Stop only the submitted clone or the particular pull displayed on the working line.
+ */
+export type ProjectCloneCancelRequest =
+  | {
+      kind: "start";
+      /**
+       * The key on the clone start.
+       */
+      clientIdempotencyKey: string;
+    }
+  | {
+      kind: "largeFiles";
+      /**
+       * The project the files belong to.
+       */
+      projectId: ProjectId;
+      /**
+       * The pull whose progress was shown.
+       */
+      pullId: ClonePullId;
+    };
+/**
+ * The work that was canceled, so a retry repeats only that work.
+ */
+export type ProjectCloneCanceledStep = "clone" | "largeFiles";
 /**
  * One question git is waiting on, minted when git's askpass program asks it.
  */
@@ -52,6 +83,10 @@ export type ProjectCloneStatus =
   | {
       state: "cloning";
       /**
+       * The key of the request that actually started this clone.
+       */
+      clientIdempotencyKey: string;
+      /**
        * The project.
        */
       projectId: ProjectId;
@@ -66,6 +101,10 @@ export type ProjectCloneStatus =
     }
   | {
       state: "pullingLargeFiles";
+      /**
+       * This pull, for a cancellation that cannot stop a later one.
+       */
+      pullId: ClonePullId;
       /**
        * The project.
        */
@@ -104,6 +143,10 @@ export type ProjectCloneStatus =
     }
   | {
       state: "canceled";
+      /**
+       * The work that stopped.
+       */
+      step: ProjectCloneCanceledStep;
       /**
        * The project.
        */
@@ -166,8 +209,7 @@ export interface ProjectCloneStartResponse {
   projectId: ProjectId;
 }
 /**
- * `project.clone.subscribe`, `project.clone.cancel` and `project.largeFile.pull`: the project a
- * clone-card request is about.
+ * The project whose clone to follow or whose large files to pull.
  */
 export interface ProjectCloneRequest {
   /**

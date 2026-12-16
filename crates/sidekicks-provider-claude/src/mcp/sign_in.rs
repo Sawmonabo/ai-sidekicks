@@ -178,7 +178,7 @@ pub(crate) struct ClaudeMcpSignInStart {
 pub(crate) struct ClaudeMcpSignInSources<'sources> {
     /// The person's own config files, as their environment places them.
     pub(crate) person: ClaudePersonConfigFiles,
-    /// The daemon's plugin home for Claude Code.
+    /// The terminal's config folder for Claude Code.
     pub(crate) plugin_home: PathBuf,
     /// The servers of the administrator's MCP file Claude Code reads, `None` where none is
     /// deployed.

@@ -6,11 +6,11 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use crate::agent_list::CodexCallbackTools;
 use serde_json::Map;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
-use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::SessionSpawnContextResolver;
@@ -34,9 +34,7 @@ use crate::capabilities::read_codex_service_model_catalog;
 use crate::commands::CodexProviderCommandCache;
 use crate::compaction::bound::{CodexCompactionRequest, CodexCompactionSettings};
 use crate::delivery::frames::CodexFrameDelivery;
-use crate::exec_relay::session_environments::{
-    SessionEnvironment, SessionEnvironmentKind, hold_codex_session_environment,
-};
+use crate::exec_relay::session_environments::{SessionEnvironment, hold_codex_session_environment};
 use crate::hooks::tools::CodexHookTools;
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
 use crate::output_speed::{
@@ -48,7 +46,7 @@ use crate::service::home::CodexConversationHome;
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::service::threads::ThreadClaim;
-use crate::service::trust::confirm_codex_daemon_hook_rows;
+use crate::service::trust::confirm_codex_hook_rows;
 use crate::session::context_reading::CodexContextStart;
 use crate::session::errors::{CodexError, read_codex_failure_words};
 use crate::session::establishment::adoption::CodexRestoredHelper;
@@ -80,6 +78,7 @@ use crate::transport::connection::CodexAppServerConnection;
 pub(crate) mod adoption;
 pub(crate) mod answer_steer;
 pub(crate) mod continuation;
+mod fork;
 pub(crate) mod helpers;
 mod kept_writers;
 pub(super) mod mcp_read;
@@ -97,6 +96,9 @@ enum ResumeKind {
 
 /// What the establishment reads and composes through, shared by every session of the driver.
 pub(crate) struct CodexSessionEstablishmentDependencies {
+    /// The fixed configuration of an agent working apart from the session's lead.
+    pub(crate) agent:
+        Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentRunSettings>>,
     /// The services, one per credential home.
     pub(crate) services: Arc<CodexServiceRegistry>,
     /// Where each session runs, resolved at every start and resume.
@@ -167,7 +169,7 @@ pub(crate) struct CodexHandleResume {
     /// The result.
     pub(crate) result: DriverResumeResult,
     /// The session, `None` when the resume failed.
-    pub(crate) established: Option<CodexEstablishedSession>,
+    pub(crate) established: Option<Box<CodexEstablishedSession>>,
 }
 
 /// A resume in place's result, and whether it failed because its service went down under it.
@@ -268,7 +270,7 @@ impl CodexSessionEstablishment {
         params: &CreateSessionParams,
     ) -> Result<(ProviderSessionHandle, CodexEstablishedSession), CodexError> {
         // Composed before the service is touched, so an unresolvable context costs nothing.
-        let settings = self
+        let mut settings = self
             .compose_thread_settings(CodexSettingsRequest {
                 session_id: params.session_id,
                 model: params.model.as_str(),
@@ -277,6 +279,7 @@ impl CodexSessionEstablishment {
                 fixed_start_tokens: None,
                 effort: params.effort.as_ref(),
                 execution_posture: params.execution_posture.as_ref(),
+                agent_settings: params.agent_settings.as_ref(),
                 subagent_policy: params.subagent_policy.as_ref(),
                 tool_servers: params.tool_servers.as_deref(),
                 provider_account_id: &params.provider_account_id,
@@ -298,6 +301,7 @@ impl CodexSessionEstablishment {
                 .await?;
         }
         service.check_takes_new_work(THREAD_START_METHOD)?;
+        settings.skill_pack = service.load_skill_pack(params.session_id).await?;
         let connection = service.connection()?;
         let output_speed = resolve_codex_output_speed_level(
             || read_codex_service_model_catalog(&connection),
@@ -313,12 +317,12 @@ impl CodexSessionEstablishment {
         let environment = hold_codex_session_environment(
             &service,
             &connection,
-            SessionEnvironment {
-                session_id: params.session_id,
-                kind: SessionEnvironmentKind::Conversation,
-            },
+            SessionEnvironment::conversation(params.session_id, settings.agent.as_deref()),
         )
         .await?;
+        let can_use_daybreak = crate::daybreak::access(&service, &params.provider_account_id)
+            .await?
+            .is_some();
         let claim = service.begin_thread_start_claim(params.session_id);
         let service_tier =
             compose_codex_service_tier(output_speed.as_deref()).map(CodexServiceTierChange);
@@ -326,8 +330,20 @@ impl CodexSessionEstablishment {
         let tool_servers = self.open_tool_servers(
             &service,
             params.session_id,
-            params.callback_tools.clone().unwrap_or_default(),
+            CodexCallbackTools::new(
+                params.callback_tools.as_deref(),
+                &params.agent_pack,
+                settings.agent_settings.as_ref(),
+            ),
         )?;
+        crate::hooks::agents::prepare(
+            &mut settings,
+            &service,
+            params.session_id,
+            &params.provider_account_id,
+            tool_servers.as_ref(),
+        )
+        .await?;
         let route = tool_servers.as_ref().map(CodexDaemonToolServers::route);
         let services = &*self.dependencies.services;
         let (start_settings, start_connection, start_service, start_environment, start_claim) = (
@@ -341,7 +357,7 @@ impl CodexSessionEstablishment {
             start_connection,
             &settings.working_directory,
             CodexServerRead::Session,
-            move |loaded| {
+            move |mut loaded| {
                 let service_tier = service_tier.clone();
                 async move {
                     let table = compose_codex_call_table(
@@ -349,7 +365,7 @@ impl CodexSessionEstablishment {
                         start_service,
                         start_settings,
                         route,
-                        &loaded,
+                        &mut loaded,
                     )
                     .await?;
                     let mut start = compose_codex_thread_start_params(
@@ -367,6 +383,9 @@ impl CodexSessionEstablishment {
                     )
                     .await;
                     start.service_tier = service_tier;
+                    if can_use_daybreak {
+                        start.daybreak_enabled = loaded.daybreak_enabled;
+                    }
                     // The servers' read answered first, after every warning of `initialize`.
                     start_claim
                         .send_start(start_connection.request(THREAD_START_METHOD, &start))
@@ -386,8 +405,12 @@ impl CodexSessionEstablishment {
                 }
             };
         // A conversation whose hook rows would not run is let go before its first turn.
-        if sends_codex_daemon_hook_rows(route)
-            && let Err(error) = confirm_codex_daemon_hook_rows(&connection, &thread.id).await
+        if let Err(error) = confirm_codex_hook_rows(
+            &connection,
+            &thread.id,
+            &settings.hook_rows(sends_codex_daemon_hook_rows(route)),
+        )
+        .await
         {
             let_go_codex_thread(&service, &thread.id).await;
             return Err(error);
@@ -426,6 +449,7 @@ impl CodexSessionEstablishment {
             on_mcp_server_status: params.on_mcp_server_status.clone(),
             daemon_tool_servers: tool_servers,
         });
+        record.daybreak_enabled = thread.daybreak_enabled;
         record.note_running_profile(profile_fallback);
         // `id` is the resume key; `sessionId` groups a thread tree, so the two differ.
         let handle = ProviderSessionHandle {
@@ -455,7 +479,7 @@ impl CodexSessionEstablishment {
         &self,
         params: &ResumeSessionParams,
     ) -> Result<(Arc<CodexService>, CodexThreadSettings), CodexError> {
-        let settings = self
+        let mut settings = self
             .compose_thread_settings(compose_resume_settings_request(params))
             .await?
             .thread_settings;
@@ -465,6 +489,7 @@ impl CodexSessionEstablishment {
                 CodexConversationHome::read(&params.runtime_metadata),
             )
             .await?;
+        settings.skill_pack = service.load_skill_pack(params.session_id).await?;
         Ok((service, settings))
     }
 
@@ -479,6 +504,7 @@ impl CodexSessionEstablishment {
         &self,
         established: CodexEstablishedSession,
         prior_emitted: UsageAxisCounts,
+        compare: bool,
     ) -> CodexOpenedSession {
         let CodexEstablishedSession {
             mut record,
@@ -502,6 +528,12 @@ impl CodexSessionEstablishment {
             ThreadBaseEstablishment::Fresh
         };
         let mut routing = CodexSessionRouting::new();
+        // Even a turn completed offline routes its owed end through this hold.
+        if compare {
+            routing
+                .resumed_delivery_hold
+                .open(tokio::time::Instant::now());
+        }
         let thread_id = record.thread_id.clone();
         let delivery = &self.dependencies.delivery;
         let mut routed = routing
@@ -519,10 +551,7 @@ impl CodexSessionEstablishment {
                 .await;
             routed.extend(restored);
         }
-        record.service.attach_session(record.inbound.clone());
-        record
-            .service
-            .register_thread(record.thread_id.clone(), record.session_id);
+        self.attach_conversation(&record);
         self.record_service_process(record.session_id, &record.service);
         drop(claim);
         let ended = end_owed_codex_turns(&mut routing, delivery, &mut record, &listed_turns).await;
@@ -552,6 +581,22 @@ impl CodexSessionEstablishment {
         let processes = &self.dependencies.processes;
         if let Some(identity) = processes.process_identity(&session_id) {
             processes.remove_exited(session_id, identity);
+        }
+    }
+
+    // A loaded resume must install its queue before Codex repeats any held requests.
+    fn attach_conversation(&self, record: &CodexSessionRecord) {
+        if self.dependencies.agent.is_some() {
+            record.service.register_agent_thread(
+                record.thread_id.clone(),
+                record.inbound.clone(),
+                Arc::clone(&self.dependencies.hook_tools),
+            );
+        } else {
+            record.service.attach_session(record.inbound.clone());
+            record
+                .service
+                .register_thread(record.thread_id.clone(), record.session_id);
         }
     }
 
@@ -596,11 +641,11 @@ impl CodexSessionEstablishment {
             connection,
             &settings.working_directory,
             CodexServerRead::Session,
-            move |loaded| {
+            move |mut loaded| {
                 let service_tier = service_tier.clone();
                 async move {
                     let table =
-                        compose_codex_call_table(services, service, settings, route, &loaded)
+                        compose_codex_call_table(services, service, settings, route, &mut loaded)
                             .await?;
                     let mut resume = compose_codex_thread_resume_params(
                         settings,
@@ -630,8 +675,13 @@ impl CodexSessionEstablishment {
         .await?;
         let checked = async {
             let fallback = read_codex_profile_fallback(connection, &reply, settings).await?;
-            if kind != ResumeKind::LoadedAdoption && sends_codex_daemon_hook_rows(route) {
-                confirm_codex_daemon_hook_rows(connection, thread_id).await?;
+            if kind != ResumeKind::LoadedAdoption {
+                confirm_codex_hook_rows(
+                    connection,
+                    thread_id,
+                    &settings.hook_rows(sends_codex_daemon_hook_rows(route)),
+                )
+                .await?;
             }
             Ok((reply, fallback))
         }
@@ -668,7 +718,7 @@ impl CodexSessionEstablishment {
         &self,
         service: &Arc<CodexService>,
         session_id: SessionId,
-        callback_tools: Vec<SessionCallbackTool>,
+        callback_tools: CodexCallbackTools,
     ) -> Result<Option<CodexDaemonToolServers>, CodexError> {
         CodexDaemonToolServers::open(
             &self.dependencies.tool_server_route,

@@ -74,7 +74,7 @@ use crate::errors::{
     WorkspaceRefusal, WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind,
 };
 use crate::execution_root::{
-    ExecutionRootError, ExecutionRootService, PlainFolderCapture, WorkspacePreparationHold,
+    ExecutionRootError, ExecutionRootService, SessionStartCapture, WorkspacePreparationHold,
 };
 use crate::folder::absence::is_folder_gone;
 use crate::folder::canonical_path::canonical_folder_path;
@@ -347,9 +347,14 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
             return Ok(None);
         }
         let binding = self.resolve_run_context(run, &workspace).await?;
-        if workspace.vcs_type == VcsType::None && run.agent_run_id.is_some() {
+        if run.agent_run_id.is_some() {
             self.execution_roots
-                .capture_plain_start(run.session_id, workspace.repo_mount_id)
+                .capture_session_start(
+                    run.session_id,
+                    workspace.repo_mount_id,
+                    &binding.execution_root,
+                    &binding.checkout_root,
+                )
                 .await
                 .map_err(failed)?;
         }
@@ -738,7 +743,7 @@ impl<W: Watcher + Send + Sync + 'static> RunSetupGate for ExecutionRootSetupGate
                 agent_run_id: Some(context.run_id),
                 opening_words: context.opening_words.as_ref().map(FreeFormText::as_str),
                 workspace_id: named_workspace(context),
-                workflow_run_id: None,
+                workflow_run_id: context.parent_run.and_then(|parent| parent.workflow_run_id),
             };
             let Some(before) = self.read_workspace(&run).await? else {
                 return match run.workspace_id {

@@ -103,8 +103,10 @@ use crate::ipc::handlers::session::convert::register_session_convert;
 use crate::ipc::handlers::session::create::register_session_create;
 use crate::ipc::handlers::session::draft::register_session_draft;
 use crate::ipc::handlers::session::event_subscribe::register_session_event_subscribe;
+use crate::ipc::handlers::session::fork::register_fork;
 use crate::ipc::handlers::session::goal::register_session_goal_methods;
 use crate::ipc::handlers::session::group::register_session_groups;
+use crate::ipc::handlers::session::import::{SessionImports, register_import_methods};
 use crate::ipc::handlers::session::links::register_session_links;
 use crate::ipc::handlers::session::list::register_session_list;
 use crate::ipc::handlers::session::max_steps::register_session_max_steps;
@@ -112,6 +114,7 @@ use crate::ipc::handlers::session::mcp_servers::{McpServerMethods, register_mcp_
 use crate::ipc::handlers::session::read::register_session_read;
 use crate::ipc::handlers::session::recovery::register_session_recovery_methods;
 use crate::ipc::handlers::session::restart::register_session_restart;
+use crate::ipc::handlers::session::restore::{RestoreMethods, register_restore};
 use crate::ipc::handlers::session::review_note::register_session_review_notes;
 use crate::ipc::handlers::session::search::{SessionSearchMethods, register_session_search};
 use crate::ipc::handlers::session::snapshots::{
@@ -125,9 +128,12 @@ use crate::ipc::handlers::workspace::register_workspaces;
 use crate::ipc::handlers::worktree::register_worktrees;
 use crate::orchestration::goal_service::SessionGoals;
 use crate::orchestration::provider_switch::ProviderSwitches;
+use sidekicks_session::create::fork::SessionForks;
 
 /// Every service the method tables take, each table's own inputs where its owner bundles them.
 pub(crate) struct MethodTableServices {
+    /// Copies provider conversations into new sessions.
+    pub(crate) imports: Arc<SessionImports>,
     /// The status read's inputs.
     pub(crate) status: StatusMethodsDeps,
     /// The lifecycle verbs' inputs: the flush and the stop's acceptance.
@@ -148,6 +154,8 @@ pub(crate) struct MethodTableServices {
     pub(crate) driver_methods: Arc<DriverMethodSources>,
     /// The approval methods' sources.
     pub(crate) approval_methods: Arc<ApprovalMethodSources>,
+    /// Saved agent edits and subscriptions.
+    pub(crate) definitions: crate::ipc::handlers::agent::definition::DefinitionMethods,
     /// The agent switches shared by live updates and run admission.
     pub(crate) switches: Arc<ProviderSwitches>,
     /// The run control methods' services.
@@ -209,6 +217,10 @@ pub(crate) struct MethodTableServices {
     pub(crate) mcp_client: Arc<McpClient>,
     /// Each session's review notes.
     pub(crate) review_notes: Arc<SessionReviewNoteStore>,
+    /// The session's undo service and its file store.
+    pub(crate) restore: RestoreMethods,
+    /// Copies at the selected message.
+    pub(crate) forks: Arc<SessionForks>,
     /// The snapshot list's sources.
     pub(crate) session_snapshots: SessionSnapshotSources,
     /// The session and file search methods' inputs.
@@ -230,6 +242,8 @@ pub(crate) struct MethodTableServices {
     pub(crate) projects: Arc<ProjectService>,
     /// The live projects list.
     pub(crate) project_list_feed: Arc<ProjectListFeed>,
+    /// Skills, kept current by the machine's file watches.
+    pub(crate) skills: Arc<sidekicks_agent::skill::SkillLibrary>,
     /// The clones into projects, or why the clone service could not start, which each clone verb
     /// then answers.
     pub(crate) clones: Result<Arc<CloneService>, String>,
@@ -306,6 +320,7 @@ pub(crate) fn register_method_tables(
     )?;
     register_provider_account_methods(builder, services.provider_accounts)?;
     register_approval_methods(builder, &services.approval_methods)?;
+    crate::ipc::handlers::agent::definition::register_definitions(builder, services.definitions)?;
     register_agent_subscribe(builder, &services.switches, &services.event_log)?;
     register_agent_config_update(
         builder,
@@ -314,7 +329,7 @@ pub(crate) fn register_method_tables(
         services.run_queue.queue.admission(),
     )?;
     register_run_control(builder, &services.run_control)?;
-    register_child_run_controls(builder, services.child_run_controls)?;
+    register_child_run_controls(builder, services.child_run_controls, &services.run_queue)?;
     register_run_queue(builder, &services.run_queue)?;
     register_command_methods(builder, &services.command_methods)?;
     register_turn_methods(builder, &services.turn_readings)?;
@@ -329,6 +344,7 @@ pub(crate) fn register_method_tables(
         Arc::clone(&services.sessions),
         Arc::clone(&services.session_search.index),
     )?;
+    register_import_methods(builder, services.imports)?;
     register_session_list(builder, services.list_feed)?;
     register_mcp_methods(builder, services.mcp_methods)?;
     register_session_event_subscribe(builder, services.event_log, Arc::clone(&services.providers))?;
@@ -353,15 +369,22 @@ pub(crate) fn register_method_tables(
     )?;
     register_session_changes(builder, services.session_changes, services.mcp_client)?;
     register_session_review_notes(builder, services.review_notes)?;
+    register_restore(builder, services.restore)?;
+    register_fork(builder, services.forks)?;
     register_session_snapshots(builder, services.session_snapshots)?;
     register_session_search(builder, services.session_search)?;
-    register_context_subscribe(builder, services.context_readings)?;
+    register_context_subscribe(builder, Arc::clone(&services.context_readings))?;
     register_session_restart(
         builder,
         Arc::clone(&services.session_controls.provider_sessions),
     )?;
     let run_queue = Arc::clone(&services.session_controls.run_queue);
-    register_session_controls(builder, services.session_controls)?;
+    register_session_controls(
+        builder,
+        services.session_controls,
+        services.context_readings,
+        Arc::clone(&services.machine_settings_file),
+    )?;
     register_session_max_steps(builder, services.session_max_steps)?;
     register_mcp_servers(builder, mcp_servers)?;
     register_session_goal_methods(builder, services.session_goals, run_queue)?;
@@ -386,6 +409,8 @@ pub(crate) fn register_method_tables(
     )?;
     register_project_methods(builder, services.projects, services.project_list_feed)?;
     register_project_clone_methods(builder, services.clones)?;
+    crate::ipc::handlers::plugin::register_plugin_methods(builder, services.skills.plugins())?;
+    crate::ipc::handlers::skill::register_skill_methods(builder, &services.skills)?;
     register_repo_mounts(builder, services.repo_mounts)?;
     register_workspaces(builder, services.workspaces, services.execution_roots)?;
     register_worktrees(builder, services.worktree_methods)?;

@@ -94,18 +94,22 @@ impl RunEngine {
                         }),
                     )?,
                     preceding_events: Vec::new(),
-                    statements: vec![insert_checkpoint_statement(&Checkpoint {
-                        checkpoint_id: SnapshotId::new(mint_uuid_v7().to_string())
-                            .expect("a minted UUID is a snapshot id"),
-                        session_id,
-                        message_sequence,
-                        run_id,
-                        turn_number,
-                        turn: EpochPosition {
-                            epoch: standing.epoch,
-                            position,
+                    statements: vec![insert_checkpoint_statement(
+                        &Checkpoint {
+                            boundary: crate::checkpoints::store::CheckpointBoundary::BeforeMessage,
+                            checkpoint_id: SnapshotId::new(mint_uuid_v7().to_string())
+                                .expect("a minted UUID is a snapshot id"),
+                            session_id,
+                            message_sequence,
+                            run_id,
+                            turn_number,
+                            turn: EpochPosition {
+                                epoch: standing.epoch,
+                                position,
+                            },
                         },
-                    })],
+                        None,
+                    )],
                     occurred_at: None,
                 })
             })

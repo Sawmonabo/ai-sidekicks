@@ -14,8 +14,8 @@ use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::provider::account::record::ProviderAccountNotification;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::settings::{
-    ProviderBuiltInTool, ProviderList, ProviderListResponse, ProviderPlaceReading,
-    ProviderPlanWord, ProviderSection, ProviderSettingsResponse, ProviderSubscribe,
+    ProviderBuiltInTool, ProviderList, ProviderListResponse, ProviderPlaceReading, ProviderSection,
+    ProviderSettingsResponse, ProviderSubscribe,
 };
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::UniqueList;
@@ -237,14 +237,6 @@ async fn read_section(
             .supports(id, flag)
             .map(Option::unwrap_or_default)
     };
-    let plan_words = descriptor
-        .plan_words
-        .iter()
-        .map(|&(plan, word)| ProviderPlanWord {
-            plan: FreeFormText::new(plan.to_owned()).expect("a declared plan id fits"),
-            word: declaration_text(word),
-        })
-        .collect();
     let built_in_tools = descriptor
         .built_in_tools
         .iter()
@@ -264,7 +256,8 @@ async fn read_section(
         name: declaration_text(descriptor.name),
         command_word: declaration_text(descriptor.command_word()),
         settings_file_word: declaration_text(descriptor.settings_file_word),
-        plan_words: UniqueList::new(plan_words).expect("the driver declares distinct plan ids"),
+        plan_words: UniqueList::new(descriptor.plan_words())
+            .expect("the driver declares distinct plan ids"),
         built_in_tools: UniqueList::new(built_in_tools)
             .expect("the driver declares distinct tools"),
         app_set_environment_names: UniqueList::new(names).expect("the set holds distinct names"),

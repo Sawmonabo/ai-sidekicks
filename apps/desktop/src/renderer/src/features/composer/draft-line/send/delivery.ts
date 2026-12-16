@@ -13,10 +13,16 @@ import {
   type DaemonReply,
 } from "#renderer/services/daemon/reply.js";
 import type { SentDraftExtras } from "#renderer/store/session/composer-requests.js";
-import type { FailedCopy, SentFile } from "#renderer/store/session/sent-messages.js";
+import {
+  reportedMessages,
+  type FailedCopy,
+  type SentFile,
+  type UnansweredSend,
+} from "#renderer/store/session/sent-messages.js";
 import { selectTranscript } from "#renderer/store/session/selectors.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { ComposerStaging, PendingCopy } from "../../attachments/staging.js";
+import type { CommandOutcome } from "../../types.js";
 import { sentHistory } from "../sent-message-history.js";
 import type { DraftCaret } from "../caret.js";
 import type { ComposerSendRouter } from "./router.js";
@@ -38,6 +44,8 @@ export interface MessageDelivery {
   readonly refused?: () => void;
   readonly undoEdit?: (() => void) | undefined;
   readonly ready?: () => Promise<DaemonReply<void>>;
+  /** A first slash line can only run once its new session is ready. */
+  readonly command?: (() => Promise<CommandOutcome>) | undefined;
   readonly providerName: (provider: string) => string | undefined;
 }
 
@@ -56,6 +64,7 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
   const order = sessionStore.heldValues.valueOf(SEND_ORDER, () => new SendOrder());
   const send = async (
     files: readonly (SessionAttachmentSummary | PendingCopy)[],
+    firstCommand?: () => Promise<CommandOutcome>,
   ): Promise<void> => {
     let restored = taken;
     let sending: AgentQueueItemCreateRequest | undefined;
@@ -65,6 +74,31 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
           unwrapDaemonReply(await message.ready());
         }
         const pending = files.filter((file): file is PendingCopy => "source" in file);
+        if (firstCommand !== undefined) {
+          const command = await firstCommand();
+          if (command.status !== "send-as-typed") {
+            sentMessages.release(new Set([key]));
+            staging?.restore(pending);
+            const applied = command.status === "applied";
+            if (!applied || Object.keys(taken.extras).length > 0) {
+              void composerRequests.returnToDraft({
+                words: applied ? "" : request.content,
+                sent: taken,
+                ...(!applied && caret !== undefined ? { caret } : {}),
+              });
+            }
+            if (command.status === "refused") {
+              composerRequests.postLateRefusal(command.refusal);
+            } else if (command.status === "applied") {
+              void command.lateRefusal?.then((refusal) => {
+                if (refusal !== undefined) {
+                  composerRequests.postLateRefusal(refusal);
+                }
+              });
+            }
+            return undefined;
+          }
+        }
         const copying = staging?.copy(pending) ?? [];
         let next = 0;
         const settled = await Promise.all(
@@ -146,7 +180,7 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
         return await message.router.dispatch(sending);
       });
       if (result !== undefined) {
-        sentMessages.settle(key, result.queueItemId);
+        sentMessages.settle(key, result.queueItemId, request.clientIdempotencyKey);
         sentHistory(sessionStore).recordSent(request.content);
         message.accepted?.();
       }
@@ -157,32 +191,32 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
         CALL_REJECTED_FALLBACK,
       );
       const transcript = selectTranscript(sessionStore.snapshot());
+      let unanswered: UnansweredSend | undefined;
       if (
         sending !== undefined &&
-        (refusal.code === CONNECTION_UNAVAILABLE_CODE ||
+        ((refusal.code === CONNECTION_UNAVAILABLE_CODE &&
+          (refusal.reason === undefined || refusal.reason === "unreachable")) ||
           refusal.code === "call-rejected" ||
           refusal.code === "reply-unreadable")
       ) {
         const requestKey = sending.clientIdempotencyKey;
         const sent = sentMessages.snapshot().find((entry) => entry.key === key);
         const reported =
-          sent?.kind === "sent" && sent.queueItemId !== undefined
+          sent?.kind === "sent" &&
+          (sent.clientIdempotencyKey ?? sent.key) === requestKey &&
+          sent.queueItemId !== undefined
             ? sent.queueItemId
-            : transcript.find(
-                (event) =>
-                  event.kind === "user.message.sent" &&
-                  event.payload?.["clientIdempotencyKey"] === requestKey,
-              )?.payload?.["queueItemId"];
-        if (typeof reported === "string") {
-          sentMessages.settle(key, reported);
+            : reportedMessages(transcript, []).get(requestKey);
+        if (reported !== undefined) {
+          sentMessages.settle(key, reported, requestKey);
           sentHistory(sessionStore).recordSent(request.content);
           message.accepted?.();
           return;
         }
-        order.keepUnanswered(sending);
+        unanswered = sentMessages.awaitConfirmation(sending, key);
       }
       const failure = {
-        key,
+        key: request.clientIdempotencyKey,
         label: sendFailedLabel(
           refusal,
           refusal.provider === undefined ? undefined : message.providerName(refusal.provider),
@@ -191,28 +225,32 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
         afterEventId: transcript.at(-1)?.id,
         ...(refusal.folder === undefined ? {} : { folder: refusal.folder }),
       };
-      if (undoEdit === undefined) {
-        sentMessages.fail(failure);
-      } else {
-        undoEdit();
-      }
+      undoEdit?.();
+      sentMessages.fail(failure);
       if (sending === undefined) {
         staging?.restore(files.filter((file): file is PendingCopy => "source" in file));
       }
       const handBack = composerRequests.returnToDraft({
         words: request.content,
         sent: restored,
+        ...(unanswered === undefined ? {} : { unanswered }),
         ...(caret === undefined ? {} : { caret }),
       });
       message.refused?.();
       const saveRefusal = await handBack;
-      if (saveRefusal !== undefined && undoEdit === undefined) {
+      if (
+        saveRefusal !== undefined &&
+        unanswered?.confirmed !== true &&
+        sentMessages
+          .snapshot()
+          .some((entry) => entry.key === failure.key && entry.kind === "failed")
+      ) {
         const cause = refusalCause(saveRefusal.code, saveRefusal.reason, saveRefusal.detail);
         sentMessages.relabel({ ...failure, label: `${failure.label} · ${cause}` });
       }
     }
   };
-  await send(message.copies);
+  await send(message.copies, message.command);
 }
 
 /** The instant drawn on a pressed message and any failure left in its place. */

@@ -372,11 +372,15 @@ fn a_helpers_reported_effort_comes_before_the_effort_its_call_asked() {
     let tree = session.read();
     let effort_of = |handle: &ChildHandle| head(helper_link(&tree, handle)).effort.clone();
     assert_eq!(
-        effort_of(&reporting).as_ref().map(|effort| effort.as_str()),
+        effort_of(&reporting)
+            .as_ref()
+            .map(sidekicks_contracts::wire::text::FreeFormText::as_str),
         Some("medium")
     );
     assert_eq!(
-        effort_of(&silent).as_ref().map(|effort| effort.as_str()),
+        effort_of(&silent)
+            .as_ref()
+            .map(sidekicks_contracts::wire::text::FreeFormText::as_str),
         Some("high")
     );
     assert_eq!(effort_of(&levelless), None);

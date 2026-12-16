@@ -1,0 +1,74 @@
+//! The command a workflow asks its session's driver to launch in the provider's sandbox.
+
+use std::error::Error;
+use std::ffi::OsString;
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use tokio::process::Command;
+
+/// What a workflow step asks its provider to run in the provider's own sandbox.
+pub struct SandboxRequest {
+    /// The program and its arguments. A shell line carries variable references only.
+    pub argv: Vec<OsString>,
+    /// The working folder, writable.
+    pub working_folder: PathBuf,
+    /// The only writable root besides the working folder.
+    pub temporary_folder: PathBuf,
+    /// The run's environment and the step's own variables.
+    pub environment: Vec<(String, String)>,
+    /// The private input to the step.
+    pub input: Option<Vec<u8>>,
+}
+
+/// Writes a broker's inherited child nonce before the protected command.
+pub type BrokerOverlay = Box<dyn FnOnce(&mut Command, &str) + Send>;
+
+/// A provider's protected command. The caller starts it through the recorded spawn.
+pub struct SandboxCommand {
+    /// The command to record and start.
+    pub command: Command,
+    /// The step's private input, including any provider framing.
+    pub input: Option<Vec<u8>>,
+    /// Finishes the broker's arguments when the broker creates a fresh environment.
+    pub overlay: Option<BrokerOverlay>,
+    /// Keeps the provider's network proxy alive until this process ends.
+    pub lease: Option<Arc<dyn Send + Sync>>,
+}
+
+/// The shell and sandbox a provider supplies for workflow commands.
+pub trait StepCommands {
+    /// The shell this provider starts a command in, failing if its selection cannot be read.
+    fn command_shell(&self) -> io::Result<PathBuf>;
+
+    /// Wraps the exact argument list. A wrapper failure must prevent the launch.
+    fn sandbox_command(
+        &self,
+        request: SandboxRequest,
+    ) -> BoxFuture<'_, Result<SandboxCommand, Box<dyn Error + Send + Sync>>>;
+}
+
+#[cfg(any(test, feature = "test-support"))]
+impl StepCommands for super::contract::MockProviderDriver {
+    fn command_shell(&self) -> io::Result<PathBuf> {
+        Err(io::Error::new(
+            io::ErrorKind::Unsupported,
+            "this test driver starts no shell",
+        ))
+    }
+
+    fn sandbox_command(
+        &self,
+        _request: SandboxRequest,
+    ) -> BoxFuture<'_, Result<SandboxCommand, Box<dyn Error + Send + Sync>>> {
+        Box::pin(async {
+            Err(io::Error::new(
+                io::ErrorKind::Unsupported,
+                "this test driver starts no sandbox",
+            )
+            .into())
+        })
+    }
+}

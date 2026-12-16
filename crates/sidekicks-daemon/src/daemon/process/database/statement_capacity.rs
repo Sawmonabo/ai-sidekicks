@@ -1,5 +1,6 @@
 //! The read pool's statement capacity: every reading service's prepared set, summed.
 
+use sidekicks_agent::definition::AGENT_DEFINITION_STORE_STATEMENT_CAPACITY;
 use sidekicks_approval::reviewer_denials::REVIEWER_DENIALS_STATEMENT_CAPACITY;
 use sidekicks_approval::rules::APPROVAL_RULES_STATEMENT_CAPACITY;
 use sidekicks_approval::store::APPROVAL_REQUEST_READER_STATEMENT_CAPACITY;
@@ -33,6 +34,7 @@ use sidekicks_session::budget::spend::SESSION_SPEND_STATEMENT_CAPACITY;
 use sidekicks_session::changes::SESSION_CHANGES_STATEMENT_CAPACITY;
 use sidekicks_session::checkpoints::command_windows::COMMAND_WINDOWS_STATEMENT_CAPACITY;
 use sidekicks_session::checkpoints::edits::EDIT_CHECKPOINTS_STATEMENT_CAPACITY;
+use sidekicks_session::checkpoints::put_back::RESTORE_STATEMENT_CAPACITY;
 use sidekicks_session::checkpoints::sweep::CHECKPOINT_SWEEP_STATEMENT_CAPACITY;
 use sidekicks_session::conversations::SESSION_CONVERSATIONS_STATEMENT_CAPACITY;
 use sidekicks_session::convert::SESSION_CONVERSION_STATEMENT_CAPACITY;
@@ -72,6 +74,7 @@ use sidekicks_workflow::definitions::kept_values::WORKFLOW_KEPT_VALUE_STORE_STAT
 use sidekicks_workflow::definitions::library::WORKFLOW_LIBRARY_STATEMENT_CAPACITY;
 use sidekicks_workflow::definitions::store::WORKFLOW_DEFINITION_STORE_STATEMENT_CAPACITY;
 use sidekicks_workflow::definitions::versions::history::WORKFLOW_VERSIONS_STATEMENT_CAPACITY;
+use sidekicks_workflow::engine::WORKFLOW_ENGINE_STATEMENT_CAPACITY;
 use sidekicks_workflow::runs::attention::WORKFLOW_RUN_ATTENTION_STATEMENT_CAPACITY;
 use sidekicks_workflow::runs::deletion::WORKFLOW_RUN_DELETION_STATEMENT_CAPACITY;
 use sidekicks_workflow::runs::step_payload::WORKFLOW_STEP_PAYLOAD_STATEMENT_CAPACITY;
@@ -104,13 +107,16 @@ use crate::daemon::configuration::DAEMON_CONFIGURATION_STATEMENT_CAPACITY;
 use crate::daemon::retention_methods::RETENTION_STATEMENT_CAPACITY;
 use crate::data_acts::purge::rows::SESSION_PURGE_STATEMENT_CAPACITY;
 use crate::ipc::handlers::approval::APPROVAL_METHODS_STATEMENT_CAPACITY;
+use crate::ipc::handlers::session::import::SESSION_IMPORT_STATEMENT_CAPACITY;
 use crate::ipc::handlers::session::snapshots::SESSION_SNAPSHOTS_STATEMENT_CAPACITY;
 use crate::provider_table::DRIVERS_STATEMENT_CAPACITY;
 
 /// The statements each read connection keeps prepared: every reading service's set, summed, so a
 /// statement stays prepared on whichever connection a read borrows. A statement another set in the
 /// sum already counts is not counted twice: each set counts only the statements no other one holds.
-pub(super) const READ_POOL_STATEMENT_CAPACITY: usize = AGENT_TREE_LOOKUP_STATEMENT_CAPACITY
+pub(super) const READ_POOL_STATEMENT_CAPACITY: usize = AGENT_DEFINITION_STORE_STATEMENT_CAPACITY
+    + sidekicks_agent::skill::schema::STATEMENT_CAPACITY
+    + AGENT_TREE_LOOKUP_STATEMENT_CAPACITY
     // The agent tree read's set holds the sweep's, which reads through the same statements.
     + AGENT_TREE_READ_STATEMENT_CAPACITY
     + APPROVAL_METHODS_STATEMENT_CAPACITY
@@ -121,6 +127,7 @@ pub(super) const READ_POOL_STATEMENT_CAPACITY: usize = AGENT_TREE_LOOKUP_STATEME
     + ATTENTION_SERVICE_STATEMENT_CAPACITY
     + BACKUP_STATEMENT_CAPACITY
     + CHECKPOINT_SWEEP_STATEMENT_CAPACITY
+    + RESTORE_STATEMENT_CAPACITY
     + CLONE_REQUESTS_STATEMENT_CAPACITY
     + COMMAND_WINDOWS_STATEMENT_CAPACITY
     + SESSION_CONVERSATIONS_STATEMENT_CAPACITY
@@ -174,6 +181,7 @@ pub(super) const READ_POOL_STATEMENT_CAPACITY: usize = AGENT_TREE_LOOKUP_STATEME
     + RUN_ENGINE_STATEMENT_CAPACITY
     + RUN_PAUSE_STATEMENT_CAPACITY
     + RUN_QUEUE_STATEMENT_CAPACITY
+    + crate::agent_tools::bridge::handles::BRIDGE_HANDLES_STATEMENT_CAPACITY
     + RUNTIME_BINDING_STORE_STATEMENT_CAPACITY
     + SESSION_AUTO_TITLE_STATEMENT_CAPACITY
     + SESSION_CHANGES_STATEMENT_CAPACITY
@@ -181,6 +189,7 @@ pub(super) const READ_POOL_STATEMENT_CAPACITY: usize = AGENT_TREE_LOOKUP_STATEME
     + SESSION_CREATION_STATEMENT_CAPACITY
     + SESSION_DIRECTORY_PROVIDER_PORT_STATEMENT_CAPACITY
     + SESSION_DRAFT_STORE_STATEMENT_CAPACITY
+    + SESSION_IMPORT_STATEMENT_CAPACITY
     + SESSION_LINK_SERVICE_STATEMENT_CAPACITY
     + SESSION_LIST_ROWS_STATEMENT_CAPACITY
     + SESSION_LIVE_RUN_FOLDERS_STATEMENT_CAPACITY
@@ -199,6 +208,9 @@ pub(super) const READ_POOL_STATEMENT_CAPACITY: usize = AGENT_TREE_LOOKUP_STATEME
     + WEB_ADDRESS_SENDER_STATEMENT_CAPACITY
     + WORKFLOW_DEFINITION_STORE_STATEMENT_CAPACITY
     + WORKFLOW_DRAFT_STORE_STATEMENT_CAPACITY
+    // A workflow's gate card and its resolution, both read through the approval service.
+    + 2
+    + WORKFLOW_ENGINE_STATEMENT_CAPACITY
     + WORKFLOW_KEPT_VALUE_STORE_STATEMENT_CAPACITY
     + WORKFLOW_LIBRARY_STATEMENT_CAPACITY
     + WORKFLOW_RUN_ATTENTION_STATEMENT_CAPACITY

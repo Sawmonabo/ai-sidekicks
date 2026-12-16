@@ -120,7 +120,7 @@ impl CodexExecRelay {
         };
         let session = client
             .environment
-            .filter(|environment| environment.kind == SessionEnvironmentKind::Conversation)
+            .filter(|environment| environment.kind != SessionEnvironmentKind::Copy)
             .map(|conversation| conversation.session_id);
         let Some(mut touch) = FileTouch::read(connection, name, params) else {
             return Some(line);

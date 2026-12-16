@@ -289,11 +289,11 @@ fn parse_worktree_record(
     })
 }
 
-// A value git printed C-quoted where it needed quoting (`"a\"b\303\251"` reads `a"bé`): a
-// backslash escape for a quote, a backslash and the control characters, three octal digits for
-// any other byte, each one byte of the name. A value not wrapped in quotes is git's as it stands.
-// `None` for an escape git never writes.
-fn unquote_git_text(value: &[u8]) -> Option<Cow<'_, [u8]>> {
+/// A value git printed C-quoted where it needed quoting (`"a\"b\303\251"` reads `a"bé`): a
+/// backslash escape for a quote, a backslash and the control characters, three octal digits for
+/// any other byte, each one byte of the name. A value not wrapped in quotes is git's as it stands.
+/// `None` for an escape git never writes.
+pub(crate) fn unquote_git_text(value: &[u8]) -> Option<Cow<'_, [u8]>> {
     let Some(mut rest) = value
         .strip_prefix(b"\"")
         .and_then(|inner| inner.strip_suffix(b"\""))
@@ -575,7 +575,7 @@ pub(crate) async fn read_remote_default_branch(
 
 /// The branch `folder` has checked out, or `None` while its HEAD is detached or names no branch.
 /// Fails as [`GitRunner::run`] does.
-pub(crate) async fn read_current_branch(
+pub async fn read_current_branch(
     git: &GitRunner,
     place: Option<&Place>,
     folder: &Path,

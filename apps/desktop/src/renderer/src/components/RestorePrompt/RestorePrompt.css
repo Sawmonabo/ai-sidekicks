@@ -1,0 +1,28 @@
+.meridian-restore {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: var(--meridian-space-1);
+  padding-block: var(--meridian-space-2);
+  overflow-wrap: anywhere;
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-restore__actions {
+  display: flex;
+  gap: var(--meridian-space-2);
+  align-items: center;
+}
+
+.meridian-restore__count,
+.meridian-restore__quiet {
+  white-space: pre-wrap;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+}
+
+.meridian-restore__failure {
+  color: var(--meridian-red-text);
+  font-size: var(--meridian-text-xs);
+}

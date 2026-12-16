@@ -96,7 +96,7 @@ impl QueueAdmission {
                 self.read_waiting(run_id)
                     .await?
                     .into_iter()
-                    .filter(|item| item.child_handle.is_none())
+                    .filter(QueueItemRecord::goes_to_lead)
                     .collect()
             } else {
                 Vec::new()
@@ -268,7 +268,7 @@ impl QueueAdmission {
                 .read_waiting(run_id)
                 .await?
                 .into_iter()
-                .filter(|item| item.child_handle.is_none())
+                .filter(QueueItemRecord::goes_to_lead)
                 .collect();
             if waiting.is_empty() {
                 None
@@ -348,7 +348,7 @@ impl QueueAdmission {
             Placed::TimedOut => {
                 let hold = self.deps.session_lock.hold_session(session_id).await;
                 let (compactions, rest) = self.partition_held_compactions(run_id).await?;
-                for item in rest.iter().filter(|item| item.child_handle.is_none()) {
+                for item in rest.iter().filter(|item| item.goes_to_lead()) {
                     self.record_not_delivered(item, QueueItemNotDeliveredReason::TimedOut {})
                         .await?;
                 }

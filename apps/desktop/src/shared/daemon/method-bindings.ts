@@ -17,6 +17,11 @@ import {
   type AgentMethodTypes,
 } from "@ai-sidekicks/contracts/agent/methods";
 import {
+  APPROVAL_METHOD_DESCRIPTORS,
+  type ApprovalMethodDescriptors,
+  type ApprovalMethodTypes,
+} from "@ai-sidekicks/contracts/approval";
+import {
   ARTIFACT_METHOD_DESCRIPTORS,
   type ArtifactMethodDescriptors,
   type ArtifactMethodTypes,
@@ -27,10 +32,30 @@ import {
   type AttentionMethodTypes,
 } from "@ai-sidekicks/contracts/attention";
 import {
+  CALLBACK_TOOL_METHOD_DESCRIPTORS,
+  type CallbackToolMethodDescriptors,
+  type CallbackToolMethodTypes,
+} from "@ai-sidekicks/contracts/callback-tool";
+import {
+  CLOUD_METHOD_DESCRIPTORS,
+  type CloudMethodDescriptors,
+  type CloudMethodTypes,
+} from "@ai-sidekicks/contracts/cloud";
+import {
+  TURN_METHOD_DESCRIPTORS,
+  type TurnMethodDescriptors,
+  type TurnMethodTypes,
+} from "@ai-sidekicks/contracts/turn";
+import {
   COMMAND_METHOD_DESCRIPTORS,
   type CommandMethodDescriptors,
   type CommandMethodTypes,
 } from "@ai-sidekicks/contracts/command";
+import {
+  DAEMON_CONFIG_METHOD_DESCRIPTORS,
+  type DaemonConfigMethodDescriptors,
+  type DaemonConfigMethodTypes,
+} from "@ai-sidekicks/contracts/daemon/config";
 import {
   DAEMON_STATUS_METHOD_DESCRIPTORS,
   type DaemonStatusMethodDescriptors,
@@ -61,6 +86,11 @@ import {
   type OrchestrationMethodDescriptors,
   type OrchestrationMethodTypes,
 } from "@ai-sidekicks/contracts/orchestration";
+import {
+  PLUGIN_METHOD_DESCRIPTORS,
+  type PluginMethodDescriptors,
+  type PluginMethodTypes,
+} from "@ai-sidekicks/contracts/plugin";
 import {
   PRESENCE_METHOD_DESCRIPTORS,
   type PresenceMethodDescriptors,
@@ -112,6 +142,16 @@ import {
   type SessionDraftMethodTypes,
 } from "@ai-sidekicks/contracts/session/draft";
 import {
+  SESSION_GOAL_METHOD_DESCRIPTORS,
+  type SessionGoalMethodDescriptors,
+  type SessionGoalMethodTypes,
+} from "@ai-sidekicks/contracts/session/goal";
+import {
+  SESSION_IMPORT_METHOD_DESCRIPTORS,
+  type SessionImportMethodDescriptors,
+  type SessionImportMethodTypes,
+} from "@ai-sidekicks/contracts/provider/import";
+import {
   SESSION_INSPECTOR_METHOD_DESCRIPTORS,
   type SessionInspectorMethodDescriptors,
   type SessionInspectorMethodTypes,
@@ -121,6 +161,11 @@ import {
   type SessionMethodDescriptors,
   type SessionMethodTypes,
 } from "@ai-sidekicks/contracts/session/methods";
+import {
+  SESSION_RESTORE_METHOD_DESCRIPTORS,
+  type SessionRestoreMethodDescriptors,
+  type SessionRestoreMethodTypes,
+} from "@ai-sidekicks/contracts/session/restore";
 import {
   SKILL_METHOD_DESCRIPTORS,
   type SkillMethodDescriptors,
@@ -134,6 +179,11 @@ import {
   type TerminalMethodDescriptors,
   type TerminalMethodTypes,
 } from "@ai-sidekicks/contracts/terminal";
+import {
+  VOICE_METHOD_DESCRIPTORS,
+  type VoiceMethodDescriptors,
+  type VoiceMethodTypes,
+} from "@ai-sidekicks/contracts/voice";
 import {
   TRANSCRIPT_METHOD_DESCRIPTORS,
   type TranscriptMethodDescriptors,
@@ -150,6 +200,11 @@ import {
   type WorkflowKeptValueMethodTypes,
 } from "@ai-sidekicks/contracts/workflow/kept-values";
 import {
+  WORKFLOW_KIND_METHOD_DESCRIPTORS,
+  type WorkflowKindMethodDescriptors,
+  type WorkflowKindMethodTypes,
+} from "@ai-sidekicks/contracts/workflow/kind";
+import {
   WORKFLOW_RUN_CONTROL_METHOD_DESCRIPTORS,
   type WorkflowRunControlMethodDescriptors,
   type WorkflowRunControlMethodTypes,
@@ -165,6 +220,11 @@ import {
   type WorkflowStepMethodTypes,
 } from "@ai-sidekicks/contracts/workflow/run/step/methods";
 import {
+  WORKFLOW_SECRET_METHOD_DESCRIPTORS,
+  type WorkflowSecretMethodDescriptors,
+  type WorkflowSecretMethodTypes,
+} from "@ai-sidekicks/contracts/workflow/secret";
+import {
   WORKFLOW_SUBSCRIPTION_METHOD_DESCRIPTORS,
   type WorkflowSubscriptionMethodDescriptors,
   type WorkflowSubscriptionMethodTypes,
@@ -176,15 +236,21 @@ const ATTENTION_SUBSCRIBE: AttentionMethodDescriptors["attention.subscribe"] =
 
 /** Every generated method table a window reaches, merged and keyed by each method's wire name. */
 type WindowMethodTables = AgentMethodDescriptors &
+  Pick<ApprovalMethodDescriptors, "approval.list" | "approval.resolve"> &
   ArtifactMethodDescriptors &
   Pick<AttentionMethodDescriptors, typeof ATTENTION_SUBSCRIBE.method> &
+  CallbackToolMethodDescriptors &
+  CloudMethodDescriptors &
+  TurnMethodDescriptors &
   CommandMethodDescriptors &
+  DaemonConfigMethodDescriptors &
   DaemonStatusMethodDescriptors &
   GitMethodDescriptors &
   HighlightMethodDescriptors &
   McpEventMethodDescriptors &
   McpMethodDescriptors &
   OrchestrationMethodDescriptors &
+  PluginMethodDescriptors &
   Omit<PresenceMethodDescriptors, "presence.heartbeat.send"> &
   ProviderAccountMethodDescriptors &
   ProviderDriverMethodDescriptors &
@@ -195,30 +261,42 @@ type WindowMethodTables = AgentMethodDescriptors &
   SessionControlMethodDescriptors &
   SessionDirectoryMethodDescriptors &
   SessionDraftMethodDescriptors &
+  SessionGoalMethodDescriptors &
+  SessionImportMethodDescriptors &
   SessionInspectorMethodDescriptors &
   SessionMethodDescriptors &
+  SessionRestoreMethodDescriptors &
+  VoiceMethodDescriptors &
   SkillMethodDescriptors &
   TerminalControlMethodDescriptors &
   Omit<TerminalMethodDescriptors, "terminal.write"> &
   TranscriptMethodDescriptors &
   WorkflowDefinitionMethodDescriptors &
   WorkflowKeptValueMethodDescriptors &
+  WorkflowKindMethodDescriptors &
   WorkflowRunControlMethodDescriptors &
   WorkflowRunRecordMethodDescriptors &
   WorkflowStepMethodDescriptors &
+  WorkflowSecretMethodDescriptors &
   WorkflowSubscriptionMethodDescriptors;
 
 /** The params, result and emission types of every method a window reaches, by its wire name. */
 export type WindowMethodTypes = AgentMethodTypes &
+  Pick<ApprovalMethodTypes, "approval.list" | "approval.resolve"> &
   ArtifactMethodTypes &
   Pick<AttentionMethodTypes, typeof ATTENTION_SUBSCRIBE.method> &
+  CallbackToolMethodTypes &
+  CloudMethodTypes &
+  TurnMethodTypes &
   CommandMethodTypes &
+  DaemonConfigMethodTypes &
   DaemonStatusMethodTypes &
   GitMethodTypes &
   HighlightMethodTypes &
   McpEventMethodTypes &
   McpMethodTypes &
   OrchestrationMethodTypes &
+  PluginMethodTypes &
   Omit<PresenceMethodTypes, "presence.heartbeat.send"> &
   ProviderAccountMethodTypes &
   ProviderDriverMethodTypes &
@@ -229,17 +307,23 @@ export type WindowMethodTypes = AgentMethodTypes &
   SessionControlMethodTypes &
   SessionDirectoryMethodTypes &
   SessionDraftMethodTypes &
+  SessionGoalMethodTypes &
+  SessionImportMethodTypes &
   SessionInspectorMethodTypes &
   SessionMethodTypes &
+  SessionRestoreMethodTypes &
+  VoiceMethodTypes &
   SkillMethodTypes &
   TerminalControlMethodTypes &
   Omit<TerminalMethodTypes, "terminal.write"> &
   TranscriptMethodTypes &
   WorkflowDefinitionMethodTypes &
   WorkflowKeptValueMethodTypes &
+  WorkflowKindMethodTypes &
   WorkflowRunControlMethodTypes &
   WorkflowRunRecordMethodTypes &
   WorkflowStepMethodTypes &
+  WorkflowSecretMethodTypes &
   WorkflowSubscriptionMethodTypes;
 
 // A window's writes to a shell go through the client's one queue for that shell, never as a call.
@@ -295,15 +379,22 @@ export type DaemonStreamEmission<StreamMethod extends DaemonStreamMethod> =
 export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDescriptor>> =
   Object.freeze({
     ...AGENT_METHOD_DESCRIPTORS,
+    "approval.list": APPROVAL_METHOD_DESCRIPTORS["approval.list"],
+    "approval.resolve": APPROVAL_METHOD_DESCRIPTORS["approval.resolve"],
     ...ARTIFACT_METHOD_DESCRIPTORS,
     [ATTENTION_SUBSCRIBE.method]: ATTENTION_SUBSCRIBE,
+    ...CALLBACK_TOOL_METHOD_DESCRIPTORS,
+    ...CLOUD_METHOD_DESCRIPTORS,
+    ...TURN_METHOD_DESCRIPTORS,
     ...COMMAND_METHOD_DESCRIPTORS,
+    ...DAEMON_CONFIG_METHOD_DESCRIPTORS,
     ...DAEMON_STATUS_METHOD_DESCRIPTORS,
     ...GIT_METHOD_DESCRIPTORS,
     ...HIGHLIGHT_METHOD_DESCRIPTORS,
     ...MCP_EVENT_METHOD_DESCRIPTORS,
     ...MCP_METHOD_DESCRIPTORS,
     ...ORCHESTRATION_METHOD_DESCRIPTORS,
+    ...PLUGIN_METHOD_DESCRIPTORS,
     "presence.read": PRESENCE_METHOD_DESCRIPTORS["presence.read"],
     "presence.subscribe": PRESENCE_METHOD_DESCRIPTORS["presence.subscribe"],
     ...PROVIDER_ACCOUNT_METHOD_DESCRIPTORS,
@@ -315,17 +406,23 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
     ...SESSION_CONTROL_METHOD_DESCRIPTORS,
     ...SESSION_DIRECTORY_METHOD_DESCRIPTORS,
     ...SESSION_DRAFT_METHOD_DESCRIPTORS,
+    ...SESSION_GOAL_METHOD_DESCRIPTORS,
+    ...SESSION_IMPORT_METHOD_DESCRIPTORS,
     ...SESSION_INSPECTOR_METHOD_DESCRIPTORS,
     ...SESSION_METHOD_DESCRIPTORS,
+    ...SESSION_RESTORE_METHOD_DESCRIPTORS,
+    ...VOICE_METHOD_DESCRIPTORS,
     ...SKILL_METHOD_DESCRIPTORS,
     ...TERMINAL_CONTROL_METHOD_DESCRIPTORS,
     ...WINDOW_TERMINAL_METHOD_DESCRIPTORS,
     ...TRANSCRIPT_METHOD_DESCRIPTORS,
     ...WORKFLOW_DEFINITION_METHOD_DESCRIPTORS,
     ...WORKFLOW_KEPT_VALUE_METHOD_DESCRIPTORS,
+    ...WORKFLOW_KIND_METHOD_DESCRIPTORS,
     ...WORKFLOW_RUN_CONTROL_METHOD_DESCRIPTORS,
     ...WORKFLOW_RUN_RECORD_METHOD_DESCRIPTORS,
     ...WORKFLOW_STEP_METHOD_DESCRIPTORS,
+    ...WORKFLOW_SECRET_METHOD_DESCRIPTORS,
     ...WORKFLOW_SUBSCRIPTION_METHOD_DESCRIPTORS,
   });
 

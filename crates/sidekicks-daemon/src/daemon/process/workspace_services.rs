@@ -16,7 +16,7 @@ use futures::FutureExt as _;
 use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_session::changes::SessionChanges;
-use sidekicks_session::checkpoints::store::CHECKPOINT_COMMON_FOLDER;
+use sidekicks_session::checkpoints::store::relocation::CHECKPOINT_RELOCATION;
 use sidekicks_session::convert::{
     SessionConversion, SessionConversionDeps, SessionConversionError,
 };
@@ -39,7 +39,6 @@ use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_workspace::execution_root::{ExecutionRootService, ExecutionRootServiceDeps};
 use sidekicks_workspace::folder::usage::RepoFolderUsage;
 use sidekicks_workspace::git::process::GitRunner;
-use sidekicks_workspace::git::turn_snapshot::repack::CapturePacking;
 use sidekicks_workspace::git::worktree::copy_progress::WorktreeCopiesUnderWay;
 use sidekicks_workspace::git::worktree::creation::WorktreeCreator;
 use sidekicks_workspace::git::worktree::moved_tree::{MovedTreeFollower, MovedTreeFollowerDeps};
@@ -211,8 +210,7 @@ pub(crate) struct WorkspaceWork {
     // Follows each worktree moved while the service runs, with the watch's moves it reads, until
     // the start's task takes them.
     tree_moves: Option<(Arc<MovedTreeFollower>, broadcast::Receiver<MovedTree>)>,
-    // Ends the carry of the captures an opener's ask made and the following of moved worktrees, at
-    // the stop.
+    // Ends the following of moved worktrees at the stop.
     background_stop: CancellationToken,
     cleanup: WorktreeCleanupRequests,
     removed: Arc<RemovedWorktreeStore>,
@@ -265,8 +263,6 @@ pub(crate) struct RepoMountMethods {
     pub(crate) mounts: Arc<RepoMountService>,
     /// Detects Git added to a plain project or initializes it on request.
     pub(crate) health: Arc<RepoMountHealthReprobe>,
-    /// The capture folders' packing, which says whether a moved repository's captures are held.
-    pub(crate) packing: Arc<CapturePacking>,
     /// The folders the service can reach and the sessions using each.
     pub(crate) usage: Arc<RepoFolderUsage>,
     /// Re-attaches a mount whose folder holds another repository now, or moves a lost one to a
@@ -364,7 +360,7 @@ pub(crate) fn build_execution_root_services(
             holders: live_run_folders,
             packing: Arc::clone(&repo.packing),
             data_folder,
-            common_folder_columns: vec![CHECKPOINT_COMMON_FOLDER],
+            checkpoints: Some(CHECKPOINT_RELOCATION),
             attach_notice: Arc::clone(repo.mounts.attach_notice()),
             health: Arc::clone(&repo.mount_health),
         },
@@ -468,6 +464,7 @@ pub(crate) fn build_workspace_services(start: WorkspaceServiceStart<'_>) -> Work
         }),
     };
     let creation = Arc::new(SessionCreation::new(SessionCreationDeps {
+        writer: Arc::clone(&writer),
         reads: Arc::clone(&reads),
         appender,
         providers,
@@ -490,7 +487,6 @@ pub(crate) fn build_workspace_services(start: WorkspaceServiceStart<'_>) -> Work
             projects,
             mounts: Arc::clone(&repo.mounts),
             health: Arc::clone(&repo.mount_health),
-            packing: Arc::clone(&repo.packing),
             usage: Arc::new(RepoFolderUsage::new(
                 Arc::clone(&reads),
                 repo.occupancy.clone(),
@@ -647,20 +643,14 @@ impl WorktreeCleanup {
 }
 
 impl WorkspaceWork {
-    /// Holds pending the carry of each moved mount's captures a stop cut off, so nothing captured
-    /// before the carry runs opens a capture folder of theirs uncarried; a mount whose carry cannot
-    /// be made holds only its own capture folders. Called before anything captures. Fails only as
-    /// the records cannot be read, which fails the start, so no capture folder opens before they
-    /// are known.
+    /// Registers interrupted moves before anything opens a capture folder. Fails at startup
+    /// if the list of interrupted moves cannot be read.
     pub(crate) async fn expect_moved_captures(&mut self) -> Result<(), CaptureCarryError> {
         self.moved_captures = Some(self.reattach.expect_moved_captures().await?);
         Ok(())
     }
 
-    /// Begins in the background the finish of the creates, the removal of the copies and the carry
-    /// of the moved mounts' captures a stop cut off, then the carry of each one an opener's ask
-    /// makes until the stop, the following of moved worktrees until the stop, and the worktree
-    /// cleanup, now and on each wake. Called once the start's recovery pass has ended.
+    /// Resumes interrupted work, follows moved worktrees and starts cleanup after recovery.
     pub(crate) fn start(&mut self) {
         let creation = Arc::clone(&self.creation);
         self.start_tasks.push((
@@ -678,7 +668,6 @@ impl WorkspaceWork {
         ));
         let reattach = Arc::clone(&self.reattach);
         let moved_captures = self.moved_captures.take();
-        let carry_stop = self.background_stop.clone();
         self.start_tasks.push((
             "moved projects' capture carry",
             tokio::spawn(async move {
@@ -694,7 +683,6 @@ impl WorkspaceWork {
                         );
                     }
                 }
-                reattach.carry_lifted_captures(&carry_stop).await;
             }),
         ));
         if let Some((tree_moves, moves)) = self.tree_moves.take() {

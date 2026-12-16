@@ -48,9 +48,9 @@ export interface ApprovalCardProps {
   readonly refusal: Refusal | undefined;
   readonly onResolve: (request: ApprovalResolveRequest) => void;
   /** Where the ask acts; absent for a session with no worktree, which drops the place. */
-  readonly place?: ApprovalPlace;
+  readonly place?: ApprovalPlace | undefined;
   /** Who asked, given only when it is not the session's own agent. */
-  readonly askedBy?: string;
+  readonly askedBy?: string | undefined;
   /**
    * Extra body between the header and the action row, where a provider's permission ask is
    * framed.
@@ -76,8 +76,6 @@ const DECLINE_FACE_CLASS = "meridian-action-button--outline meridian-action-butt
 /**
  * The `Approve once` action of the card for `approvalRequestId`, or `undefined`. The id is
  * compared as a string, never interpolated into a selector, because it is a wire value.
- *
- * @consumedBy the composer announcement for a newly pending approval
  */
 export function findApprovalCardAction(
   root: ParentNode,
@@ -168,11 +166,9 @@ export function ApprovalCard(props: ApprovalCardProps): React.JSX.Element {
         />
       </header>
 
-      {record.action === undefined ? null : (
-        <p className="meridian-approval-card__summary">
-          {approvalSummaryLine(record.action, props.place, props.askedBy)}
-        </p>
-      )}
+      <p className="meridian-approval-card__summary">
+        {approvalSummaryLine(record.action, props.place, props.askedBy)}
+      </p>
       {record.reason === undefined ? null : (
         <p className="meridian-approval-card__reason">{record.reason}</p>
       )}

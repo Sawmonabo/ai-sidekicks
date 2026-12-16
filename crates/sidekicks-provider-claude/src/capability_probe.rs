@@ -17,7 +17,7 @@ use crate::session::transport::control::ClaudeControlSubtype;
 const FAST_MODE_PROBE_NAME: &str = ClaudeControlSubtype::Initialize.as_str();
 
 /// How the registry starts its refusal of a subtype it does not know.
-const UNSUPPORTED_SUBTYPE_PREFIX: &str = "Unsupported control request subtype:";
+pub(crate) const UNSUPPORTED_SUBTYPE_PREFIX: &str = "Unsupported control request subtype:";
 
 /// Claude Code's rules for the capability read.
 pub(super) const CAPABILITY_PROBE_RULES: CapabilityProbeRules = CapabilityProbeRules {

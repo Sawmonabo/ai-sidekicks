@@ -56,7 +56,7 @@ Step statuses are these:
 | `pending` | The step has not started. It is waiting for all its `main` inputs to settle. |
 | `waitingMemory` | The step is ready, and the memory gate is holding it until the machine has room for it. It starts itself when room appears. |
 | `running` | The step is executing. |
-| `waiting` | The step has suspended on one of the wait causes and holds a resume token under its `waitId`. |
+| `waiting` | The step has suspended and its row records what it waits on. |
 | `succeeded` | The step finished and produced its output. |
 | `failed` | The step ended in failure. A step cut by a time limit — its own `Timeout`, its wait's deadline or the run cap — reads `failed · timed out`. |
 | `skipped` | The step did not run: its input carried no items, its node is disabled and passed its input on, or a partial run reused an earlier step's data in its place. |
@@ -67,8 +67,8 @@ Allowed transitions:
 - `pending -> waitingMemory` (the step is ready and the memory gate holds it)
 - `pending -> running`, `waitingMemory -> running` (the gate admits the step)
 - `-> skipped` (the walk decides a new step is skipped because its input carries no items, its node is disabled, or a partial run reuses an earlier step's data; the step is written `skipped` when decided, with no `pending` row before it)
-- `running -> waiting` (the step suspends on a person, a held child run or a spent provider account)
-- `waiting -> running` (the wait is answered, the chain's question is answered with `Keep going`, or the account recovers)
+- `running -> waiting` (the step suspends on a person, a held child run, a spent provider account or a timer)
+- `waiting -> running` (the wait is answered, the chain's question is answered with `Keep going`, the account recovers or a timer fires)
 - `running -> succeeded` (execution succeeds)
 - `running -> failed` (execution fails or a time limit cuts it)
 - `waiting -> failed` (the wait's deadline passes)
@@ -80,7 +80,7 @@ Allowed transitions:
 
 ## Waiting
 
-A node that suspends stores a resume token on the run under its `waitId`, sets the wait's deadline where one exists, offloads its run data, and resumes on the matching answer or timer. Approval, form and chat-reply waits ride this one mechanism.
+Approval, form and chat-reply waits store a `waitId` and any deadline with the step. A timer stores its resume instant. When the service starts, it resumes any due timers and arms the clock for the next one.
 
 | Cause | Where it comes from | What ends it |
 | --- | --- | --- |
@@ -88,6 +88,7 @@ A node that suspends stores a resume token on the run under its `waitId`, sets t
 | `form` | a `human.form` step | the person's submission in the step's panel |
 | `reply` | a `human.waitForChatReply` step | the person's answer on the session's question card or in the step's panel |
 | `chain` | a `flow.executeWorkflow` step whose child is held behind its chain's question | `Keep going`, which starts every held run, or `Stop them all`, which cancels every run of the chain |
+| `timer` | a `flow.wait` step | the saved resume instant, passing the original items on once |
 | `account` | an agent step whose provider account is spent | the account recovering, at the resume instant where one is armed |
 
 - The kinds that wait on a person carry a `Timeout` param, empty by default, meaning the step waits until it is answered. Set, the deadline is written on the step's row when it starts waiting, and a deadline that passed while the daemon was stopped fires at once on start. At the deadline the step fails with `workflow.step.timedOut`, and the node's `onError` decides what follows.

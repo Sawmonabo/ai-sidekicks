@@ -15,7 +15,7 @@
 // - No session left unbound because the wire was away when it opened:
 //   `failed-subscription-retry.ts` remembers failed opens, and sessions still waiting on their
 //   read, and retries them on the returning edge. A read that fails with the wire still there
-//   gets no such edge, so it is asked for again after the re-open waits.
+//   gets no such edge, so it gets the timed retries of any failed read.
 // - No feed lost when it stops: a stream that ends after it opened is opened again from the
 //   cursor of the last change it delivered, so the daemon catches up from there and nothing is
 //   missed or applied twice. One that delivered since it opened is opened again through the
@@ -96,6 +96,7 @@ export class SessionEventSubscriber {
   readonly #appliedEventCountBySessionId = new Map<string, number>();
   /** Each open session's place in the re-open waits, from its stream's first end. */
   readonly #backoffBySessionId = new Map<string, ReopenBackoff>();
+  readonly #releaseReadRetryBySessionId = new Map<string, Unsubscribe>();
   /** Which failed opens are remembered, and what one returning edge is worth. */
   readonly #retry: FailedSubscriptionRetry;
   readonly #diagnostics: SessionDiagnostics;
@@ -228,6 +229,10 @@ export class SessionEventSubscriber {
       backoff.cancel();
     }
     this.#backoffBySessionId.clear();
+    for (const release of this.#releaseReadRetryBySessionId.values()) {
+      release();
+    }
+    this.#releaseReadRetryBySessionId.clear();
     // A retained id is a promise to re-attempt, and a disposed subscriber makes none.
     this.#retry.clear();
   }
@@ -341,6 +346,7 @@ export class SessionEventSubscriber {
     if (this.#disposed || !this.#registry.has(sessionId)) {
       return;
     }
+    this.#settleRead(sessionId);
     this.#deliveredPositionBySessionId.set(sessionId, { cursor: opening.afterCursor });
     const binding = this.#bindingBySessionId.get(sessionId);
     if (binding !== undefined) {
@@ -368,27 +374,31 @@ export class SessionEventSubscriber {
     this.#registry.requestRefresh(sessionId, "subscribe");
   }
 
-  /**
-   * A read failed. A session whose stream waits on it is asked for again after the next re-open
-   * wait, since a read the daemon refused with the wire up brings no returning edge; with the
-   * wire away, the edge asks instead. A session already streaming or placed waits for none.
-   */
+  /** A first read or a repair failed. While the wire is away the returning edge asks instead. */
   #askAgainForFailedRead(sessionId: string): void {
+    const reads = this.#registry.peek(sessionId)?.failedDependentReads;
     if (
       this.#disposed ||
-      !this.#registry.has(sessionId) ||
-      this.#bindingBySessionId.has(sessionId) ||
-      this.#deliveredPositionBySessionId.has(sessionId) ||
-      this.#readPositionFor(sessionId) !== undefined ||
+      reads === undefined ||
+      this.#registry.isGone(sessionId) ||
       this.#bridge.transportReconnect.reachability === "unreachable"
     ) {
+      this.#settleRead(sessionId);
       return;
     }
-    const backoff = this.#backoffFor(sessionId);
-    backoff.skipImmediateReopen();
-    backoff.schedule(() => {
-      this.#bindSession(sessionId);
+    this.#releaseReadRetryBySessionId.set(sessionId, () => reads.settleSessionRead());
+    reads.retrySessionRead(this.#clock, () => {
+      if (this.#bridge.transportReconnect.reachability === "unreachable") {
+        this.#settleRead(sessionId);
+        return;
+      }
+      this.#registry.requestRefresh(sessionId, "timed-retry");
     });
+  }
+
+  #settleRead(sessionId: string): void {
+    this.#releaseReadRetryBySessionId.get(sessionId)?.();
+    this.#releaseReadRetryBySessionId.delete(sessionId);
   }
 
   /**
@@ -438,6 +448,7 @@ export class SessionEventSubscriber {
   }
 
   #unbindSession(sessionId: string): void {
+    this.#settleRead(sessionId);
     // Dropped whether or not a subscription was taken; this bounds the retained set by the open
     // set.
     this.#retry.forget(sessionId);

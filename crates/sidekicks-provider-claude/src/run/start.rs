@@ -547,7 +547,9 @@ impl ClaudeRunStart {
         attachment_blocks: Vec<ClaudeUserContentBlock>,
         params: Option<&StartRunParams>,
     ) -> Result<(), DriverError> {
-        if text.origin != OutboundTextOrigin::SystemNarration && is_reset_request(&text.text) {
+        if text.origin != OutboundTextOrigin::SystemNarration
+            && is_reset_request(&text.text, || self.lists_command(live, "new"))
+        {
             return Err(
                 claude_run_refusal(live, CLAUDE_RESET_REFUSAL_SENTENCE.to_owned())
                     .unwrap_or_else(|| reset_refusal().into()),

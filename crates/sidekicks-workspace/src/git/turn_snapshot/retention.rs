@@ -48,7 +48,7 @@ impl From<WorkflowRunId> for RunContextKey {
 
 /// One run's context row as the prune reads it by its `RunContextKey`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct RunContextRow {
+pub struct RunContextRow {
     /// The repository's common git folder, recorded when the run's context was made, which outlives
     /// the run's execution root.
     pub(crate) git_common_dir: Option<PathBuf>,

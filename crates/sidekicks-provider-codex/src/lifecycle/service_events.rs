@@ -56,6 +56,7 @@ impl CodexServiceEvents for CodexDriverServiceEvents {
             if let Some(exit) = &exit {
                 parts.recovery.remember_exit(service, exit.clone());
             }
+            parts.voice_calls.service_closed(service, &parts.tasks);
             parts.recovery.begin_turn_ends(service);
         }
         self.spawn(service, "process exited", |parts, service| async move {
@@ -131,6 +132,7 @@ impl CodexServiceEvents for CodexDriverServiceEvents {
     // is dropped as the service goes.
     fn retired(&self, service: &Arc<CodexService>) {
         if let Some(parts) = self.link.parts() {
+            parts.voice_calls.service_closed(service, &parts.tasks);
             parts.recovery.forget_retired(service);
         }
     }

@@ -65,6 +65,10 @@ export interface SessionStoreState {
    * Whether the session is a chat or a project, as its newest read said; unknown until one lands.
    */
   readonly shape: SessionShape | undefined;
+  /** Present on the unattended runs’ own session. */
+  readonly workflowDefinitionId?: SessionRecord["workflowDefinitionId"];
+  /** An absent override lets the machine choose the bound. */
+  readonly maxStepsPerTurn: number | undefined;
   /** The pending working-folder move as its newest read said; unknown until one lands. */
   readonly pendingWorkingFolderRead: PendingWorkingFolderRead | undefined;
   /** Entity maps, one per kind. Only touched partitions change identity. */
@@ -171,6 +175,8 @@ export type RepairResumePoint =
 export interface SessionBaseState {
   /** Whether the session is a chat or a project, as the session's record says. */
   readonly shape: SessionShape;
+  readonly workflowDefinitionId?: SessionRecord["workflowDefinitionId"];
+  readonly maxStepsPerTurn?: number | undefined;
   /** The pending working-folder move the session's record carried. */
   readonly pendingWorkingFolderRead?: PendingWorkingFolderRead;
   /**
@@ -285,6 +291,7 @@ export function uninitializedState(input: {
     sessionId: input.sessionId,
     initialized: false,
     shape: undefined,
+    maxStepsPerTurn: undefined,
     pendingWorkingFolderRead: undefined,
     partitions: emptyPartitions(),
     transcript: [],
@@ -336,6 +343,8 @@ export function establishedState(input: {
     sessionId: input.sessionId,
     initialized: true,
     shape: input.baseState.shape,
+    workflowDefinitionId: input.baseState.workflowDefinitionId,
+    maxStepsPerTurn: input.baseState.maxStepsPerTurn,
     pendingWorkingFolderRead: input.baseState.pendingWorkingFolderRead,
     partitions: input.partitions,
     transcript: input.orderedTranscript,

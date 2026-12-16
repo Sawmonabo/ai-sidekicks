@@ -103,6 +103,8 @@ pub(crate) trait CodexFrameEffects: Send + Sync {
 
 /// What the frame delivery reads and acts through.
 pub(crate) struct CodexFrameDeliveryDependencies {
+    /// The spoken conversation, if one is active on this thread.
+    pub(crate) calls: Arc<crate::realtime::Calls>,
     /// The run engine, which opens each turn and counts its steps.
     pub(crate) engine: Arc<dyn RunHost>,
     /// The run engine's inbound dispatch, where every row and move goes.
@@ -183,8 +185,10 @@ pub(crate) struct CodexTurnMove {
 }
 
 /// What one frame told the rest of the driver.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct CodexFrameDispatch {
+    /// A context-window failure awaiting the cut on the session's task.
+    pub(crate) window_cut: Option<Box<crate::delivery::failure_cause::CodexWindowCut>>,
     /// The steers Codex took into a turn.
     pub(crate) taken_messages: Vec<CodexTakenMessage>,
     /// The messages Codex echoed into a turn that no steer registered, a start's opening among
@@ -286,6 +290,10 @@ impl CodexFrameDelivery {
         // what it lacks.
         let members: Map<String, Value> = serde_json::from_str(params.get()).unwrap_or_default();
         let mut dispatch = CodexFrameDispatch::default();
+        self.dependencies
+            .calls
+            .deliver(record, method, &members)
+            .await;
         if self.take_compaction_frame(record, method, &members).await {
             return dispatch;
         }

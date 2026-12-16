@@ -340,6 +340,7 @@ impl ClaudeDriver {
             &self.sources,
             session_id,
             account.clone(),
+            None,
             read_claude_conversation_home(&leg.runtime_metadata).as_deref(),
             spawn_config.tool_servers,
             spawn_config.execution_posture,
@@ -382,7 +383,7 @@ impl ClaudeDriver {
         );
         let servers = match open_claude_tool_servers(
             in_process_tool_servers,
-            session_id,
+            &legs,
             ToolServerConversation::mint(),
             callback_tools.dispatcher(),
         ) {
@@ -404,6 +405,7 @@ impl ClaudeDriver {
             .starts
             .start_session(ClaudeBringUpRequest {
                 spawn: ClaudeSessionSpawn {
+                    agent_pack: &[],
                     legs: &legs,
                     session_rules: &[],
                     step_bound: None,

@@ -1,33 +1,26 @@
-use std::error::Error;
 use std::ffi::OsString;
-use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::params;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::repo::folders::RepoMountMoveRequest;
-use sidekicks_contracts::repo::mount::{CapturesHeldCause, RepoMountId, WorkspaceId};
+use sidekicks_contracts::repo::mount::{RepoMountId, WorkspaceId};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{CAN_OPEN_INSIDE_UNREADABLE_FOLDER, is_superuser, make_unreadable};
 use sidekicks_store::data_folder::session_storage_folder;
-use tokio_util::sync::CancellationToken;
+use sidekicks_store::database::schema::session_directory::insert_session_row;
 
-use super::{RUN_ID, ReattachFixture};
+use super::{RUN_ID, ReattachFixture, SECOND_SESSION_ID};
 use crate::execution_root::test_fixture::{MOUNT_ID, SESSION_ID};
 use crate::git::process::test_repository::{git_in, make_test_repository};
 use crate::git::process::{GitCall, GitRunner};
+use crate::git::turn_snapshot::capture_folder::carry::CaptureMove;
 use crate::git::turn_snapshot::capture_folder::{
-    CAPTURES_SEGMENT, CaptureFolder, capture_folder_name, git_folder_argument,
+    CAPTURES_SEGMENT, CaptureFolder, capture_folder_name, git_folder_argument, plain_capture_folder,
 };
 use crate::repo::mount::reattach::moved_captures::UncarriedCaptures;
 use crate::test_rows::{PARENT_ROWS_AT, project_and_mount_rows};
-
-// Another project's mount, moved into a folder whose carry cannot be made.
-const HELD_MOUNT_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e95";
-
-// A past run whose context names a common folder the daemon may not enter.
-const UNREACHABLE_RUN_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e96";
 
 // Another project's mount, attached at the folder a moved project left, with a workspace of the
 // moved project's session on it and a run of that session there.
@@ -54,311 +47,143 @@ struct AnotherProjectCapture {
     blob: String,
 }
 
-// A capture taken before a first move is found and read after a second move made before the first
-// move's carry ran: the second move's write takes the first record forward and its carry renames
-// the folder from the oldest name. So it is when the start could not make the first carry, its
-// middle folder one the daemon may not enter, which the mount's health tells, and the second move
-// commits once that folder reads again, before any opener asks: the move makes the carry it took
-// forward, the hold ends, and the moved project's one capture folder is left, at the newest name,
-// found by the lineage both moves kept. A detach of the first mount pressed once the second move's
-// write ended it, before the move takes its carry forward, is refused and lets go nothing that move
-// takes forward. Killed by the record left on the ended mount (the folder stays at the oldest name
-// and the context names the oldest folder), by a carry from the middle name only, by an unmade
-// carry the move leaves behind, keys to the ended mount's folders or a refused detach lets go, by a
-// hold the health never tells or never ends, and by a move that starts a lineage of its own.
-// Another project attached at the old folder while the carry is pending, where the same session
-// holds a workspace too, opens its own capture folder there in that session's folder, and neither
-// move's carry renames its folder or rewrites its run's row. Killed by an opener matched by its
-// path or its owner alone, which the moved project's carry renames or hands the moved repository's
-// objects, and by a carry that renames every folder of an old folder in an owner or rewrites every
-// row of an old folder in a session.
+// One session also has a workspace on an unrelated mount in the old location. Its new
+// captures must stay there when a second move finishes the first one's interrupted carry.
 #[tokio::test]
 async fn a_capture_taken_before_two_moves_is_found_and_read_after_both() {
-    // A folder the daemon may not enter cannot be made everywhere.
-    let can_lock_a_folder = !is_superuser() && !CAN_OPEN_INSIDE_UNREADABLE_FOLDER;
-    for is_middle_folder_locked in [false, true] {
-        if is_middle_folder_locked && !can_lock_a_folder {
-            continue;
-        }
-        let fixture = ReattachFixture::new().await;
-        let captured = capture_before_a_move(&fixture).await;
-        let scratch = fixture
-            .roots
-            .repository
-            .parent()
-            .expect("the repository sits in the scratch folder")
-            .to_path_buf();
-        let locked = scratch.join("locked");
-        std::fs::create_dir(&locked).expect("the middle folder's parent is made");
-        let moved = locked.join("moved");
-        std::fs::rename(&fixture.roots.repository, &moved).expect("the repository moves");
-        let first = fixture
-            .move_to(MOUNT_ID, &moved)
-            .await
-            .expect("the mount follows its repository");
-        let middle_name = capture_folder_name(moved_lineage(), &moved.join(".git"))
-            .await
-            .expect("the middle common folder resolves");
-        if is_middle_folder_locked {
-            leave_the_carry(&fixture, &captured, Some(&middle_name));
-            let unreadable = make_unreadable(&locked).expect("the folder is made unreadable");
+    let fixture = ReattachFixture::new().await;
+    let captured = capture_before_a_move(&fixture).await;
+    let scratch = fixture
+        .roots
+        .repository
+        .parent()
+        .expect("the scratch folder");
+    let moved = scratch.join("moved");
+    std::fs::rename(&fixture.roots.repository, &moved).expect("the repository moves");
+    let first = fixture
+        .move_to(MOUNT_ID, &moved)
+        .await
+        .expect("the project moves");
+    stop_before_the_carry(&fixture, &captured, &moved.join(".git")).await;
+    let another = capture_in_another_project(&fixture, &captured).await;
+
+    let moved_again = scratch.join("moved-again");
+    std::fs::rename(&moved, &moved_again).expect("the repository moves again");
+    fixture
+        .move_to(first.repo_mount_id.text().as_str(), &moved_again)
+        .await
+        .expect("the project moves again");
+    let newest_common = moved_again.join(".git");
+    assert_found_at(&fixture, &captured, &newest_common).await;
+    let captures = captured.owner.join(CAPTURES_SEGMENT);
+    let mut capture_folders: Vec<PathBuf> = std::fs::read_dir(&captures)
+        .expect("the owner's captures folder lists")
+        .map(|entry| entry.expect("an entry lists").path())
+        .collect();
+    capture_folders.sort();
+    let newest_name = capture_folder_name(moved_lineage(), &newest_common)
+        .await
+        .expect("the newest common folder resolves");
+    let mut expected = vec![captures.join(newest_name), another.folder.clone()];
+    expected.sort();
+    assert_eq!(capture_folders, expected);
+    assert_kept_its_own(&fixture, &captured, &another).await;
+    assert_eq!(
+        fixture.roots.count(
+            "SELECT count(*) FROM session_events
+        WHERE json_extract(payload, '$.kind') = 'capturesLeftBehind'"
+        ),
+        0
+    );
+}
+
+#[tokio::test]
+async fn a_move_without_a_carry_leaves_old_captures_and_starts_new_ones() {
+    let fixture = ReattachFixture::new().await;
+    let captured = capture_before_a_move(&fixture).await;
+    let rows = &fixture.roots.rows;
+    insert_session_row(rows, SECOND_SESSION_ID, None, None);
+    rows.execute(
+        "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, state,
+                                 created_at, updated_at)
+         SELECT ?1, ?2, repo_mount_id, execution_mode, state, created_at, updated_at
+           FROM workspaces WHERE id = ?3",
+        params![
+            ANOTHER_WORKSPACE_ID,
+            SECOND_SESSION_ID,
+            captured.workspace_id.to_string()
+        ],
+    )
+    .expect("a second session works on this project");
+
+    let old = &fixture.roots.repository;
+    let scratch = old.parent().expect("the scratch folder");
+    let moved = scratch.join("moved");
+    std::fs::rename(old, &moved).expect("the repository moves");
+    // On a host where directory permissions cannot block this process, a move from an
+    // unborn Git repository to a plain folder also cannot carry the Git captures.
+    let mut destination = moved.clone();
+    let blocked = if is_superuser() || CAN_OPEN_INSIDE_UNREADABLE_FOLDER {
+        rows.execute(
+            "UPDATE repo_mounts SET metadata = json_remove(metadata, '$.rootCommit')",
+            [],
+        )
+        .expect("the mount has no recorded first commit");
+        destination = scratch.join("plain");
+        std::fs::create_dir(&destination).expect("the plain destination is made");
+        None
+    } else {
+        std::fs::create_dir(old).expect("a closed folder stands at the old location");
+        Some(make_unreadable(old).expect("the old folder becomes inaccessible"))
+    };
+    fixture
+        .move_to(MOUNT_ID, &destination)
+        .await
+        .expect("the project moves");
+    drop(blocked);
+    assert_eq!(records(&fixture, MOUNT_ID), 0);
+    let repository = if destination == moved {
+        destination.join(".git")
+    } else {
+        plain_capture_folder(&captured.owner, moved_lineage())
+    };
+    let fresh = CaptureFolder::open_or_create(
+        &fixture.roots.git,
+        None,
+        &fixture.packing,
+        &captured.owner,
+        &repository,
+        moved_lineage(),
+    )
+    .await
+    .expect("new captures start immediately");
+    assert!(fresh.is_made_in_this_run());
+    assert_ne!(fresh.folder(), captured.capture_folder.folder());
+    assert!(captured.capture_folder.folder().is_dir());
+    fixture
+        .service
+        .carry_moved_captures(
             fixture
                 .service
                 .expect_moved_captures()
                 .await
-                .expect("one record holds back no start");
-            let held = fixture
-                .packing
-                .carries()
-                .captures_held(first.repo_mount_id)
-                .expect("the mount's health tells the hold");
-            assert_eq!(held.cause, CapturesHeldCause::AccessDenied);
-            let held_folder = held.folder.expect("the hold names the folder to grant");
-            assert!(
-                Path::new(held_folder.as_str()).ends_with("locked/moved/.git"),
-                "the hold names the middle folder: {held_folder:?}"
-            );
-            drop(unreadable);
-        } else {
-            stop_before_the_carry(&fixture, &captured, Some(&middle_name)).await;
-        }
-        let another = capture_in_another_project(&fixture, &captured).await;
-
-        let moved_again = scratch.join("moved-again");
-        std::fs::rename(&moved, &moved_again).expect("the repository moves again");
-        let written = fixture.service.written_pause.arm();
-        let second = tokio::spawn({
-            let service = Arc::clone(&fixture.service);
-            let request = RepoMountMoveRequest {
-                repo_mount_id: first.repo_mount_id,
-                local_path: FilesystemPath::new(moved_again.to_string_lossy().into_owned())
-                    .expect("the path is short"),
-                place: None,
-            };
-            async move { service.move_to_folder(&request).await }
-        });
-        written.reached.await.expect("the move's write commits");
-        // The detach handler's let-go, after a detach the move's write refused.
-        fixture
-            .service
-            .let_go_detached_carry(first.repo_mount_id)
-            .await
-            .expect("the mount's state reads");
-        written
-            .release
-            .send(())
-            .expect("the move waits at its pause");
-        let second = second
-            .await
-            .expect("the move ends")
-            .expect("the mount follows its repository again");
-
-        let newest_common = moved_again.join(".git");
-        assert_found_at(&fixture, &captured, &newest_common).await;
-        let carries = fixture.packing.carries();
-        assert_eq!(
-            (
-                carries.captures_held(first.repo_mount_id),
-                carries.captures_held(second.repo_mount_id)
-            ),
-            (None, None)
-        );
-        let captures = captured.owner.join(CAPTURES_SEGMENT);
-        let mut capture_folders: Vec<PathBuf> = std::fs::read_dir(&captures)
-            .expect("the owner's captures folder lists")
-            .map(|entry| entry.expect("an entry lists").path())
-            .collect();
-        capture_folders.sort();
-        let newest_name = capture_folder_name(moved_lineage(), &newest_common)
-            .await
-            .expect("the newest common folder resolves");
-        let mut expected = vec![captures.join(newest_name), another.folder.clone()];
-        expected.sort();
-        assert_eq!(
-            capture_folders, expected,
-            "no capture folder of the moved project is left unnamed, and the other's stays"
-        );
-        assert_kept_its_own(&fixture, &captured, &another).await;
-    }
-}
-
-// A start whose stored carry of one project's captures cannot be made, its record unread or its
-// new folder one the daemon may not enter, holds only that project: the start goes on, the other
-// project's carry runs, passing over a stored folder it cannot resolve, and each opener of the held
-// project's capture folder is refused with the cause. Once the folder may be entered, the next
-// opener's ask carries the folder and it opens, and the carry clears the record; an unread record
-// has nothing to try, and holds its folder until a detach ends the mount, which lets the carry go
-// so the folder attached again opens. Killed by a start that fails on the one record, by a carry
-// that stops at the unresolved stored folder, by an opener that opens a held folder, by an ask
-// that tries nothing, and by a detach that leaves the carry held.
-#[tokio::test]
-async fn a_carry_that_cannot_be_made_holds_only_its_own_mount() {
-    // A folder the daemon may not enter cannot be made here.
-    if is_superuser() || CAN_OPEN_INSIDE_UNREADABLE_FOLDER {
-        return;
-    }
-    for does_record_read in [false, true] {
-        let fixture = ReattachFixture::new().await;
-        let captured = capture_before_a_move(&fixture).await;
-        let scratch = fixture
-            .roots
-            .repository
-            .parent()
-            .expect("the repository sits in the scratch folder")
-            .to_path_buf();
-        let moved = scratch.join("moved");
-        std::fs::rename(&fixture.roots.repository, &moved).expect("the repository moves");
-        fixture
-            .move_to(MOUNT_ID, &moved)
-            .await
-            .expect("the mount follows its repository");
-        let new_common = moved.join(".git");
-        let new_name = capture_folder_name(moved_lineage(), &new_common)
-            .await
-            .expect("the new common folder resolves");
-        leave_the_carry(&fixture, &captured, Some(&new_name));
-
-        let locked = scratch.join("locked");
-        let held_common = locked.join("held").join(".git");
-        std::fs::create_dir_all(&held_common).expect("the held project's folder is made");
-        let held_old = scratch.join("held-old").join(".git");
-        let captures = captured.owner.join(CAPTURES_SEGMENT);
-        let held_mount_id = RepoMountId::new(HELD_MOUNT_ID).expect("the id is a UUID");
-        let held_old_folder = captures.join(
-            capture_folder_name(held_mount_id, &held_old)
-                .await
-                .expect("the held project's old folder resolves"),
-        );
-        std::fs::create_dir_all(&held_old_folder).expect("its capture folder is at the old name");
-        for row in project_and_mount_rows(HELD_MOUNT_ID, None) {
-            fixture
-                .roots
-                .rows
-                .execute_batch(&row)
-                .expect("the held project and its mount are stored");
-        }
-        // A single folder where a list belongs does not read as the record.
-        let record = if does_record_read {
-            "json_array(?2)"
-        } else {
-            "?2"
-        };
-        fixture
-            .roots
-            .rows
-            .execute(
-                &format!(
-                    "UPDATE repo_mounts SET metadata = json_set(metadata, '$.commonDir', ?1, \
-                     '$.capturesMovedFrom', {record}) WHERE id = '{HELD_MOUNT_ID}'"
-                ),
-                params![held_common.to_string_lossy(), held_old.to_string_lossy()],
-            )
-            .expect("the held mount records its carry");
-        let unreachable = locked.join("other").join(".git");
-        fixture
-            .roots
-            .rows
-            .execute(
-                "INSERT INTO run_execution_contexts (run_id, session_id, workspace_id, \
-                 execution_mode, execution_root, checkout_root, git_common_dir, \
-                 branch_context_id, created_at, released_at) \
-                 SELECT ?1, session_id, workspace_id, execution_mode, execution_root, \
-                 checkout_root, ?2, branch_context_id, created_at, released_at \
-                 FROM run_execution_contexts WHERE run_id = ?3",
-                params![UNREACHABLE_RUN_ID, unreachable.to_string_lossy(), RUN_ID],
-            )
-            .expect("a past run names a folder the daemon may not enter");
-        let unreadable = make_unreadable(&locked).expect("the folder is made unreadable");
-
-        let uncarried = fixture
-            .service
-            .expect_moved_captures()
-            .await
-            .expect("one record holds back no start");
-        fixture
-            .service
-            .carry_moved_captures(uncarried)
-            .await
-            .expect("the other project's carry runs");
-        assert_found_at(&fixture, &captured, &new_common).await;
-        assert_eq!(
-            fixture.text(&format!(
-                "SELECT git_common_dir FROM run_execution_contexts \
-                 WHERE run_id = '{UNREACHABLE_RUN_ID}'"
-            )),
-            Some(unreachable.to_string_lossy().into_owned())
-        );
-        let refused = CaptureFolder::open_existing(
-            &fixture.packing,
-            &captured.owner,
-            &held_common,
-            held_mount_id,
+                .expect("a restart reads the moves"),
         )
         .await
-        .expect_err("the held project's capture folder opens for no one");
-        assert!(
-            is_refused_with_the_cause(&refused, does_record_read),
-            "the opener hears why: {refused:?}"
-        );
-
-        drop(unreadable);
-        let reopened = CaptureFolder::open_existing(
-            &fixture.packing,
-            &captured.owner,
-            &held_common,
-            held_mount_id,
-        )
-        .await;
-        if does_record_read {
-            let opened = reopened
-                .expect("the ask carries the folder")
-                .expect("the capture folder is found at the new name");
-            let held_name = capture_folder_name(held_mount_id, &held_common)
-                .await
-                .expect("the held folder resolves now");
-            assert_eq!(opened.folder(), captures.join(held_name));
-            assert!(!held_old_folder.exists(), "the old name is carried");
-            let stop = CancellationToken::new();
-            stop.cancel();
-            fixture.service.carry_lifted_captures(&stop).await;
-            assert_eq!(records(&fixture, HELD_MOUNT_ID), 0);
-        } else {
-            reopened.expect_err("a record that does not read has nothing to try");
-            assert_eq!(records(&fixture, HELD_MOUNT_ID), 1);
-            fixture
-                .service
-                .let_go_detached_carry(held_mount_id)
-                .await
-                .expect("the mount's state reads");
-            CaptureFolder::open_existing(
-                &fixture.packing,
-                &captured.owner,
-                &held_common,
-                held_mount_id,
+        .expect("a restart has nothing left to carry");
+    assert!(captured.capture_folder.folder().is_dir());
+    for session in [SESSION_ID, SECOND_SESSION_ID] {
+        let notices: i64 = rows
+            .query_row(
+                "SELECT count(*) FROM session_events WHERE type = 'session.notice.posted'
+               AND session_id = ?1 AND json_extract(payload, '$.sessionId') = ?1
+               AND json_extract(payload, '$.kind') = 'capturesLeftBehind'
+               AND json_extract(payload, '$.path') = ?2",
+                params![session, old.to_string_lossy()],
+                |row| row.get(0),
             )
-            .await
-            .expect_err("an attached mount keeps its held carry");
-            fixture
-                .roots
-                .rows
-                .execute_batch(&format!(
-                    "UPDATE repo_mounts SET state = 'detached' WHERE id = '{HELD_MOUNT_ID}'"
-                ))
-                .expect("the held mount is detached");
-            fixture
-                .service
-                .let_go_detached_carry(held_mount_id)
-                .await
-                .expect("the mount's state reads");
-            CaptureFolder::open_existing(
-                &fixture.packing,
-                &captured.owner,
-                &held_common,
-                held_mount_id,
-            )
-            .await
-            .expect("a detached mount's carry holds no opener of its folder");
-        }
+            .expect("the notices read");
+        assert_eq!(notices, 1);
     }
 }
 
@@ -382,10 +207,7 @@ async fn a_carry_a_newer_move_overtook_leaves_every_row_at_the_newest_folder() {
         .move_to(MOUNT_ID, &moved)
         .await
         .expect("the mount follows its repository");
-    let middle_name = capture_folder_name(moved_lineage(), &moved.join(".git"))
-        .await
-        .expect("the middle common folder resolves");
-    let uncarried = stop_before_the_carry(&fixture, &captured, Some(&middle_name)).await;
+    let uncarried = stop_before_the_carry(&fixture, &captured, &moved.join(".git")).await;
 
     let older_paused = fixture.service.carry_write_pause.arm();
     let newer_paused = fixture.service.carry_write_pause.arm();
@@ -431,23 +253,6 @@ async fn a_carry_a_newer_move_overtook_leaves_every_row_at_the_newest_folder() {
         .expect("the mount follows its repository again");
 
     assert_found_at(&fixture, &captured, &moved_again.join(".git")).await;
-}
-
-// Whether `refused` carries the cause of the held carry: the folder the daemon may not enter when
-// the record reads, the record itself when it does not.
-fn is_refused_with_the_cause(refused: &io::Error, does_record_read: bool) -> bool {
-    std::iter::successors(Some(refused as &(dyn Error + 'static)), |&error| {
-        error.source()
-    })
-    .any(|cause| {
-        if does_record_read {
-            cause
-                .downcast_ref::<io::Error>()
-                .is_some_and(|cause| cause.kind() == io::ErrorKind::PermissionDenied)
-        } else {
-            cause.is::<serde_json::Error>()
-        }
-    })
 }
 
 // What git printed, trimmed, for `arguments` against the capture folder with the repository's
@@ -676,46 +481,46 @@ async fn assert_kept_its_own(
     );
 }
 
-// Puts the rows back as a stop between the first move's write and its carry leaves them, and the
-// capture folder too from `carried_name` when given, then holds the carry as the start does and
-// answers it.
+// The move committed its two names, but the process stopped before renaming the folder.
 async fn stop_before_the_carry(
     fixture: &ReattachFixture,
     captured: &CapturedBeforeMove,
-    carried_name: Option<&str>,
+    new_common: &Path,
 ) -> UncarriedCaptures {
-    leave_the_carry(fixture, captured, carried_name);
+    let step = CaptureMove::resolve(moved_lineage(), &captured.old_common, new_common)
+        .await
+        .expect("the capture names resolve");
+    let record = serde_json::to_string(&[step]).expect("the move serializes");
+    fixture
+        .roots
+        .rows
+        .execute(
+            "UPDATE repo_mounts SET metadata = json_set(metadata, '$.capturesMovedFrom', json(?1))
+          WHERE state = 'attached'",
+            params![record],
+        )
+        .expect("the move was committed");
+    fixture
+        .roots
+        .rows
+        .execute(
+            "UPDATE run_execution_contexts SET git_common_dir = ?1",
+            params![captured.old_common.to_string_lossy()],
+        )
+        .expect("the past run still names the old folder");
+    let carried_name = capture_folder_name(moved_lineage(), new_common)
+        .await
+        .expect("the name resolves");
+    std::fs::rename(
+        captured.owner.join(CAPTURES_SEGMENT).join(carried_name),
+        captured.capture_folder.folder(),
+    )
+    .expect("the capture folder still has the old name");
     fixture
         .service
         .expect_moved_captures()
         .await
         .expect("the start holds the carry before anything captures")
-}
-
-// Puts the rows back as a stop between the first move's write and its carry leaves them, and the
-// capture folder too from `carried_name` when given.
-fn leave_the_carry(
-    fixture: &ReattachFixture,
-    captured: &CapturedBeforeMove,
-    carried_name: Option<&str>,
-) {
-    fixture
-        .roots
-        .rows
-        .execute_batch(&format!(
-            "UPDATE repo_mounts SET metadata = json_set(metadata, \
-             '$.capturesMovedFrom', json_array('{old}')) WHERE state = 'attached';
-             UPDATE run_execution_contexts SET git_common_dir = '{old}'",
-            old = captured.old_common.to_string_lossy(),
-        ))
-        .expect("the stop leaves the move's write alone");
-    if let Some(carried_name) = carried_name {
-        std::fs::rename(
-            captured.owner.join(CAPTURES_SEGMENT).join(carried_name),
-            captured.capture_folder.folder(),
-        )
-        .expect("the capture folder is as it was before the carry");
-    }
 }
 
 // The carry is done: the run's context names `common`, no mount records a carry, the session's

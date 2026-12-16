@@ -21,9 +21,11 @@ import { Emitter } from "#renderer/lib/emitter.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { SessionDraftFrame } from "#renderer/services/daemon/session-draft.js";
-import type { DraftStore } from "#renderer/store/drafts.js";
-import type { SentDraftExtras } from "#renderer/store/session/composer-requests.js";
+import type { DraftEntry, DraftStore } from "#renderer/store/drafts.js";
+import type { UnansweredSend } from "#renderer/store/session/sent-messages.js";
+import type { DraftHandBack, SentDraftExtras } from "#renderer/store/session/composer-requests.js";
 import { COMPOSER_DRAFT_SAVE_PAUSE_MILLISECONDS } from "../bounds.js";
+import { wordsAheadOf } from "../draft-line/returned-words.js";
 import { mergeDrafts } from "./merge.js";
 
 /** What the composer draws beside the words: the draft's extras, its files, a refused save. */
@@ -59,6 +61,12 @@ export class ComposerHeldDraft {
   readonly #saving: DraftSaving | undefined;
   readonly #changes = new Emitter<void>("composer held draft");
   #reading: HeldDraftReading = NOTHING_HELD;
+  /** Failed presses form an ordered prefix ahead of whatever the person has typed since. */
+  #returned: DraftHandBack[] = [];
+  #returnedEntry: DraftEntry | undefined;
+  #returnedExtras: SessionDraftExtras | undefined;
+  #beforeReturns: SessionDraftExtras | undefined;
+  #isRestoring = false;
   /** The newest revision taken or saved here: the one the next save is typed over. */
   #revision = 0;
   /** The draft as the daemon last held it to this holder's knowledge. */
@@ -67,6 +75,8 @@ export class ComposerHeldDraft {
   #inFlight: SessionDraft | undefined;
   #saveAgain = false;
   #pause: ScheduledHandle | undefined;
+  #views = 0;
+  #stopFollowing: (() => void) | undefined;
   #stopWatchingLine: (() => void) | undefined;
   /** The call each skill picked here wrote into the line, by the pick's key. */
   readonly #callFormByPick = new Map<string, string>();
@@ -113,17 +123,31 @@ export class ComposerHeldDraft {
   }
 
   /** Follow the line's words, saving after each pause, until `stop` saves what is left. */
-  public start(): void {
+  public start(follow?: () => () => void): void {
+    this.#views += 1;
+    if (this.#views > 1) {
+      return;
+    }
+    this.#stopFollowing = follow?.();
     if (!sameDraft(this.#current(), this.#synced)) {
       this.#armPause();
     }
     this.#stopWatchingLine ??= this.#draftStore.subscribe(this.#draftKey, () => {
+      if (!this.#isRestoring) {
+        this.#checkReturnedWords();
+      }
       this.#armPause();
     });
   }
 
   /** Stop following the line and save any unsaved words now: the session is being left. */
   public stop(): void {
+    this.#views -= 1;
+    if (this.#views > 0) {
+      return;
+    }
+    this.#stopFollowing?.();
+    this.#stopFollowing = undefined;
     this.#stopWatchingLine?.();
     this.#stopWatchingLine = undefined;
     this.saveNow();
@@ -165,17 +189,17 @@ export class ComposerHeldDraft {
     return kept.length === 0 ? rest : { ...rest, skills: kept };
   }
 
-  /** Swap the draft's files for a waiting message's, or the other way back after an edit. */
-  public replaceFiles(files: readonly MessageAttachmentSummary[]): void {
-    const { attachments: _dropped, ...extras } = this.#reading.extras;
-    this.#publish({
-      ...this.#reading,
-      extras:
-        files.length === 0
-          ? extras
-          : { ...extras, attachments: files.map((file) => file.artifactId) },
-      files,
-    });
+  /** A historical edit needs confirmation when the person changed any part of it. */
+  public matches(message: { readonly content: string } & SessionDraftExtras): boolean {
+    return sameDraft(this.#current(), { text: message.content, extras: message });
+  }
+
+  /** Take a message's own files and picks into the editor, or restore the saved draft. */
+  public replaceExtras(
+    extras: SessionDraftExtras,
+    files: readonly MessageAttachmentSummary[],
+  ): void {
+    this.#publish({ ...this.#reading, extras, files });
     this.#armPause();
   }
 
@@ -223,9 +247,10 @@ export class ComposerHeldDraft {
   /**
    * Drop from what rides with the words what a send carried, and save the draft without it. What
    * was picked or staged after the send left stays for the next message. Answers what was taken,
-   * which `restoreSent` puts back.
+   * which `restoreMessage` puts back.
    */
   public clearSent(sent: SessionDraftExtras): SentDraftExtras {
+    this.#forgetReturns();
     const { extras, files } = this.#reading;
     const sentFiles = new Set(sent.attachments ?? []);
     const sentSkills = new Set((sent.skills ?? []).map(skillPickKey));
@@ -263,37 +288,79 @@ export class ComposerHeldDraft {
     };
   }
 
-  /**
-   * Put back what a send that came back carried, ahead of what was picked or staged since, and
-   * save the draft with it. A turn speed or repository chosen since stays as chosen. Answers the
-   * refusal of the save that carries it, or `undefined` once that save lands.
-   */
-  public async restoreSent(sent: SentDraftExtras): Promise<ExtendedRefusal | undefined> {
+  /** A fresh queue reading must account for any uncertain presses before sending this draft. */
+  public get hasUnanswered(): boolean {
+    return this.#returned.some((part) => part.unanswered !== undefined);
+  }
+
+  /** Only an untouched return of one unanswered press can replay that press's exact request. */
+  public unansweredRetry(): UnansweredSend | undefined {
+    const retry = this.#returned[0]?.unanswered;
+    return retry !== undefined &&
+      this.#returned.length === 1 &&
+      this.#draftStore.read(this.#draftKey) === this.#returnedEntry &&
+      this.#reading.extras === this.#returnedExtras &&
+      this.matches(retry.request)
+      ? retry
+      : undefined;
+  }
+
+  /** Insert a failed press after earlier returns and before the next draft, then save it. */
+  public async restoreMessage(handBack: DraftHandBack): Promise<ExtendedRefusal | undefined> {
+    const { unanswered } = handBack;
+    if (unanswered?.confirmed === true) {
+      return undefined;
+    }
+    this.#checkReturnedWords();
+    const typed = this.#typedSinceReturns();
     const { extras, files } = this.#reading;
-    const sentFiles = new Set(sent.extras.attachments ?? []);
-    const sentSkills = new Set((sent.extras.skills ?? []).map(skillPickKey));
+    const { sent } = handBack;
+    const previousFiles = new Set(
+      this.#returned.flatMap((part) => part.sent?.extras.attachments ?? []),
+    );
+    const previousSkills = new Set(
+      this.#returned.flatMap((part) => part.sent?.extras.skills?.map(skillPickKey) ?? []),
+    );
     const attachments = [
-      ...(sent.extras.attachments ?? []),
-      ...(extras.attachments ?? []).filter((id) => !sentFiles.has(id)),
+      ...new Set([
+        ...(extras.attachments ?? []).filter((id) => previousFiles.has(id)),
+        ...(sent?.extras.attachments ?? []),
+        ...(extras.attachments ?? []),
+      ]),
     ];
+    const available = new Map(
+      [...(sent?.files ?? []), ...files].map((file) => [file.artifactId, file]),
+    );
     const skills = [
-      ...(sent.extras.skills ?? []),
-      ...(extras.skills ?? []).filter((pick) => !sentSkills.has(skillPickKey(pick))),
+      ...new Map(
+        [
+          ...(extras.skills ?? []).filter((pick) => previousSkills.has(skillPickKey(pick))),
+          ...(sent?.extras.skills ?? []),
+          ...(extras.skills ?? []),
+        ].map((pick) => [skillPickKey(pick), pick]),
+      ).values(),
     ];
-    for (const [key, callForm] of sent.callFormByPick) {
+    const outputSpeedForTurn = extras.outputSpeedForTurn ?? sent?.extras.outputSpeedForTurn;
+    const workspaceId = extras.workspaceId ?? sent?.extras.workspaceId;
+    for (const [key, callForm] of sent?.callFormByPick ?? []) {
       this.#callFormByPick.set(key, callForm);
     }
-    const outputSpeedForTurn = extras.outputSpeedForTurn ?? sent.extras.outputSpeedForTurn;
-    const workspaceId = extras.workspaceId ?? sent.extras.workspaceId;
+    this.#beforeReturns ??= extras;
+    this.#returned.push(handBack);
+    if (unanswered !== undefined) {
+      unanswered.onConfirmation = () => this.#withdraw(handBack);
+    }
+    this.#writeReturns(typed);
+    this.#returnedExtras = {
+      ...(attachments.length === 0 ? {} : { attachments }),
+      ...(skills.length === 0 ? {} : { skills }),
+      ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
+      ...(workspaceId === undefined ? {} : { workspaceId }),
+    };
     this.#publish({
       ...this.#reading,
-      extras: {
-        ...(attachments.length === 0 ? {} : { attachments }),
-        ...(skills.length === 0 ? {} : { skills }),
-        ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
-        ...(workspaceId === undefined ? {} : { workspaceId }),
-      },
-      files: [...sent.files, ...files.filter((file) => !sentFiles.has(file.artifactId))],
+      extras: this.#returnedExtras,
+      files: attachments.flatMap((id) => available.get(id) ?? []),
     });
     return await new Promise<ExtendedRefusal | undefined>((resolve) => {
       this.#saveWatchers.push(resolve);
@@ -327,6 +394,115 @@ export class ComposerHeldDraft {
       this.#inFlight = undefined;
       this.#settle(draft, expectedRevision, reply, watchers);
     });
+  }
+
+  #returnedWords(): string {
+    return this.#returned
+      .map((part) => part.words)
+      .filter(Boolean)
+      .join("\n");
+  }
+
+  #typedSinceReturns(): string {
+    const text = this.#draftStore.read(this.#draftKey)?.text ?? "";
+    const prefix = this.#returnedWords();
+    return prefix.length === 0 ? text : text.slice(prefix.length + 1);
+  }
+
+  #writeReturns(typed: string): void {
+    this.#isRestoring = true;
+    try {
+      this.#draftStore.write(this.#draftKey, wordsAheadOf(this.#returnedWords(), typed));
+      this.#returnedEntry = this.#draftStore.read(this.#draftKey);
+    } finally {
+      this.#isRestoring = false;
+    }
+  }
+
+  #checkReturnedWords(): void {
+    if (this.#returned.length === 0) {
+      return;
+    }
+    const entry = this.#draftStore.read(this.#draftKey);
+    if (entry === this.#returnedEntry) {
+      return;
+    }
+    const prefix = this.#returnedWords();
+    if (prefix.length > 0 && !entry?.text.startsWith(`${prefix}\n`)) {
+      this.#forgetReturns();
+    }
+  }
+
+  #forgetReturns(): void {
+    for (const part of this.#returned) {
+      part.unanswered?.forget();
+    }
+    this.#returned = [];
+    this.#returnedEntry = undefined;
+    this.#returnedExtras = undefined;
+    this.#beforeReturns = undefined;
+  }
+
+  // A delayed queue report owns just this press, never a newer pick or the rest of the line.
+  #withdraw(part: DraftHandBack): void {
+    this.#checkReturnedWords();
+    const before = this.#beforeReturns;
+    if (before === undefined || !this.#returned.includes(part)) {
+      return;
+    }
+    const typed = this.#typedSinceReturns();
+    this.#returned = this.#returned.filter((each) => each !== part);
+    if (this.#returned.length === 0) {
+      this.#beforeReturns = undefined;
+    }
+    const sent = part.sent?.extras;
+    const { extras, files } = this.#reading;
+    const keptFiles = new Set([
+      ...(before.attachments ?? []),
+      ...this.#returned.flatMap((each) => each.sent?.extras.attachments ?? []),
+    ]);
+    const keptSkills = new Set(
+      [
+        ...(before.skills ?? []),
+        ...this.#returned.flatMap((each) => each.sent?.extras.skills ?? []),
+      ].map(skillPickKey),
+    );
+    const attachments = (extras.attachments ?? []).filter(
+      (id) => keptFiles.has(id) || !sent?.attachments?.includes(id),
+    );
+    const skills = (extras.skills ?? []).filter((pick) => {
+      const key = skillPickKey(pick);
+      if (keptSkills.has(key) || !sent?.skills?.some((each) => skillPickKey(each) === key)) {
+        return true;
+      }
+      this.#callFormByPick.delete(key);
+      return false;
+    });
+    const outputSpeedForTurn =
+      extras.outputSpeedForTurn === sent?.outputSpeedForTurn
+        ? (before.outputSpeedForTurn ??
+          this.#returned.find((each) => each.sent?.extras.outputSpeedForTurn !== undefined)?.sent
+            ?.extras.outputSpeedForTurn)
+        : extras.outputSpeedForTurn;
+    const workspaceId =
+      extras.workspaceId === sent?.workspaceId
+        ? (before.workspaceId ??
+          this.#returned.find((each) => each.sent?.extras.workspaceId !== undefined)?.sent?.extras
+            .workspaceId)
+        : extras.workspaceId;
+    this.#writeReturns(typed);
+    this.#returnedExtras = {
+      ...(attachments.length === 0 ? {} : { attachments }),
+      ...(skills.length === 0 ? {} : { skills }),
+      ...(outputSpeedForTurn === undefined ? {} : { outputSpeedForTurn }),
+      ...(workspaceId === undefined ? {} : { workspaceId }),
+    };
+    this.#publish({
+      ...this.#reading,
+      extras: this.#returnedExtras,
+      files: files.filter((file) => attachments.includes(file.artifactId)),
+    });
+    this.saveNow();
   }
 
   #settle(

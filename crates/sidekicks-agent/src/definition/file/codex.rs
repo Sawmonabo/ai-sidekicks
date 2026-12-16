@@ -7,9 +7,7 @@ use std::path::Path;
 use std::str::FromStr;
 
 use serde::Deserialize;
-use sidekicks_contracts::agent::definition::binding::{
-    AgentListedBindings, AgentListedProviderBinding, ProviderToken, SupportedListedBinding,
-};
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::agent::definition::{ProviderLoadError, ToolName};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_std::file::atomic_write::rewrite_file_in_place;
@@ -42,25 +40,12 @@ pub fn read_codex_role_file(
 ) -> Result<AgentFileRecord, ProviderLoadError> {
     let read: CodexRoleFile = toml_edit::de::from_str(text)
         .map_err(|failure| load_failure(provider, &failure.to_string()))?;
-    let bindings = read.model.map(|model_id| AgentListedBindings {
-        default: AgentListedProviderBinding::Supported(SupportedListedBinding {
-            provider_name: provider.clone(),
-            unsupported_provider_name: None,
-            model_id,
-            provider_account_id: None,
-            effort: read.model_reasoning_effort,
-            output_speed: None,
-            options: None,
-            larger_window: None,
-        }),
-        overrides: Vec::new(),
-    });
     Ok(AgentFileRecord {
         name: read.name.unwrap_or_else(|| file_name.clone()),
         description: read.description,
         icon: None,
         accent_hue: None,
-        bindings,
+        bindings: super::native_binding(provider, read.model, read.model_reasoning_effort),
         instructions: read.developer_instructions,
         goal: None,
         tool_allowlist: None,

@@ -27,6 +27,13 @@ const READ_ONLY_MODE: u32 = 0o444;
 // The mode of a file whose read-only attribute is clear: read and write for everyone.
 const WRITABLE_MODE: u32 = 0o666;
 
+/// The disk blocks allocated to a regular file, in bytes. Fails with the system's read error.
+pub fn allocated_file_bytes(path: &Path) -> io::Result<u64> {
+    let standard: FILE_STANDARD_INFO =
+        read_information(&open_for_attributes(path)?, FileStandardInfo)?;
+    u64::try_from(standard.AllocationSize).map_err(io::Error::other)
+}
+
 /// The facts of the file at `path`, read from one handle opened through any link: its volume
 /// serial and 128-bit file id, its size, its link count, and its last write and change times.
 /// Fails with the system's error from the open or a read, `NotFound` when nothing is there.

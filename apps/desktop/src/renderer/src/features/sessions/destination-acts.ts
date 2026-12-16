@@ -2,6 +2,7 @@ import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import type { SessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { HeldValueKey, type HeldValues } from "#renderer/store/session/held-values.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
+import { CloneStartView } from "./clone/view.js";
 import type { NewSessionProject } from "./new-session/control-contract.js";
 
 /** A pick held by its originating window, including the state of the draft at that address. */
@@ -10,36 +11,46 @@ export type SessionDraft = {
   readonly held: HeldValues;
 } & DraftDestination;
 
+/** An explicitly submitted clone, held until its own session exists. */
+export type CloneDraft = Extract<SessionDraft, { isClone: true }>;
+
 /** Open a session or a fresh draft. No project or draft content goes into the address. */
-export function sessionDestinationActs(context: DestinationContext): SessionDestinations {
+export function sessionDestinationActs(
+  context: DestinationContext,
+  startClone: (draft: CloneDraft) => void,
+): SessionDestinations {
   const { frameStore, draftStore } = context;
-  function open(destination: DraftDestination): void {
-    const draftId = crypto.randomUUID();
-    frameStore.navigate(
-      { kind: "draft", draftId },
-      {
-        afterCommit: () => {
-          // A leave guard can still decline the move. Reserve space only once it commits.
-          const held = draftStore.newSession(draftId);
-          held.valueOf(DRAFT_DESTINATION, () => ({
-            owner: new WeakRef(frameStore),
-            draftId,
-            held,
-            ...destination,
-          }));
-        },
-      },
-    );
+  function hold(draftId: string, destination: DraftDestination): void {
+    const held = draftStore.newSession(draftId);
+    const draft = { owner: new WeakRef(frameStore), draftId, held, ...destination };
+    held.valueOf(DRAFT_DESTINATION, () => draft);
+    if (draft.isClone) {
+      startClone(draft);
+    }
   }
   return {
     openSession: (sessionId) => {
       frameStore.navigate({ kind: "session", sessionId });
     },
-    openDraft: (project) => {
-      open({ isClone: false, project });
+    openDraft: (project, text) => {
+      const draftId = crypto.randomUUID();
+      frameStore.navigate(
+        { kind: "draft", draftId },
+        {
+          afterCommit: () => {
+            hold(draftId, { isClone: false, project });
+            if (text !== undefined) draftStore.write(draftId, text);
+          },
+        },
+      );
     },
-    openClone: (project) => {
-      open({ isClone: true, project });
+    openClone: (project, focus) => {
+      // Git already has this project. Even a refused navigation must keep its session start.
+      const draftId = crypto.randomUUID();
+      hold(draftId, { isClone: true, project, view: new CloneStartView() });
+      if (focus) {
+        frameStore.navigate({ kind: "draft", draftId });
+      }
     },
   };
 }
@@ -54,12 +65,11 @@ export function sessionDraftAt(
   return draft?.owner.deref() === context.frameStore ? draft : undefined;
 }
 
-/** The stores that identify a view and hold the contents of its unsent drafts. */
 type DestinationContext = Pick<ScreenContext, "frameStore" | "draftStore">;
 
 type DraftDestination =
   | { readonly isClone: false; readonly project: NewSessionProject | undefined }
-  | { readonly isClone: true; readonly project: NewSessionProject };
+  | { readonly isClone: true; readonly project: NewSessionProject; readonly view: CloneStartView };
 
 // The app shares a draft store across windows, so a copied address must not grant access.
 const DRAFT_DESTINATION = new HeldValueKey<

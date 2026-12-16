@@ -23,6 +23,11 @@ use crate::wire::text::NonEmptyText;
 use crate::wire::{NullableSchema, literal, nullable};
 
 ts_constants! {
+    /// The speech service's language codes, in the order listed in dictation settings.
+    pub const VOICE_DICTATION_LANGUAGES: &[&str] = &[
+        "en", "es", "fr", "ja", "de", "pt", "it", "ko", "hi", "id", "ru", "pl", "tr", "nl",
+        "uk", "el", "cs", "da", "sv", "no",
+    ];
     /// The bytes in one 100 ms frame of 16 kHz 16-bit mono audio.
     pub const VOICE_DICTATION_FRAME_MAX_BYTES: usize = 16_000 * 2 / 10;
     /// Every reason an account is not entitled to voice, for the composer strip's refusal line.

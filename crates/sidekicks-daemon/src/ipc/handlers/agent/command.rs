@@ -9,14 +9,17 @@ use futures::FutureExt as _;
 use sidekicks_contracts::agent::tree::ChildHandle;
 use sidekicks_contracts::command::{
     AgentCommandBackground, AgentCommandBackgroundResponse, AgentCommandBackgroundTarget,
-    AgentCommandStop, AgentCommandStopResponse, AgentCommandSubscribe, AgentCommandSubscribeFrame,
+    AgentCommandLocate, AgentCommandLocation, AgentCommandRequest, AgentCommandStop,
+    AgentCommandStopResponse, AgentCommandSubscribe, AgentCommandSubscribeFrame,
     AgentCommandSubscribeRequest, AgentCommandWrite,
 };
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::method_descriptor::NullPayload;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::subagent::SubagentId;
+use sidekicks_contracts::session::event_cursor::encode_event_cursor;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::{False, True};
 use sidekicks_ipc::domain_error::DomainError;
@@ -37,6 +40,7 @@ use sidekicks_session::agent_tree::controls::ChildRunControlError;
 use sidekicks_session::agent_tree::read::{AgentTreeReadError, ResolvedChild, resolve_child};
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::driver_resolution::read_session_driver;
+use sidekicks_session::transcript::turn_attribution::{RunTurnReads, TurnAttributionError};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -69,9 +73,12 @@ enum SessionReadError {
     /// A helper's node or its own run could not be read.
     #[error(transparent)]
     Tree(#[from] AgentTreeReadError),
+    /// The command's tool call could not be read.
+    #[error(transparent)]
+    ToolCall(#[from] TurnAttributionError),
 }
 
-/// Registers `agent.command.subscribe`, `.stop`, `.background` and `.write` over `sources`; a
+/// Registers the running command reads and controls over `sources`; a
 /// session this daemon holds no row for, or for an act no binding, is refused with
 /// `session.notFound`, and a helper the session's agent tree does not name under the run given
 /// with `agent.childRun.notFound`. Fails the start when one is already registered.
@@ -94,6 +101,11 @@ pub(crate) fn register_command_methods(
             .boxed()
         },
     )?;
+    let locate_sources = Arc::clone(sources);
+    registry.register::<AgentCommandLocate, _>(move |request, _context: HandlerContext| {
+        let sources = Arc::clone(&locate_sources);
+        async move { sources.locate(request).await }.boxed()
+    })?;
     let stop_sources = Arc::clone(sources);
     registry.register::<AgentCommandStop, _>(move |request, _context: HandlerContext| {
         let sources = Arc::clone(&stop_sources);
@@ -190,12 +202,62 @@ impl From<SessionReadError> for HandlerError {
             SessionReadError::Refused(refusal) => Self::Refused(refusal),
             failure @ (SessionReadError::Read(_)
             | SessionReadError::Pool(_)
+            | SessionReadError::ToolCall(_)
             | SessionReadError::Tree(_)) => Self::Internal(Box::new(failure)),
         }
     }
 }
 
 impl CommandMethodSources {
+    // Resolve the run and tool call on the session's own live set. The client need not retain
+    // old transcript pages just because a command they opened is still running.
+    async fn locate(
+        &self,
+        request: AgentCommandRequest,
+    ) -> Result<AgentCommandLocation, HandlerError> {
+        let session_id = request.session_id;
+        let start = self
+            .running
+            .running_starts(session_id)
+            .into_iter()
+            .find(|start| start.command_id == request.command_id);
+        let damaged = Arc::clone(&self.read_damaged_from_sequence);
+        let sequence = self
+            .pool
+            .read(
+                ReadLength::Short,
+                move |reader| -> Result<_, SessionReadError> {
+                    if !session_exists(reader, &session_id)? {
+                        return Err(SessionReadError::Refused(session_not_found(&session_id)));
+                    }
+                    let Some((run_id, call_id)) =
+                        start.and_then(|row| row.tool_call_id.map(|call| (row.run_id, call)))
+                    else {
+                        return Ok(None);
+                    };
+                    Ok(
+                        RunTurnReads::new(reader, &*damaged).read_tool_call_opening_sequence(
+                            &session_id,
+                            &run_id,
+                            call_id.as_str(),
+                            i64::MAX,
+                        )?,
+                    )
+                },
+            )
+            .await?
+            .ok_or_else(|| {
+                DomainError::new(
+                    "This command has no opening in the session's transcript.",
+                    RefusalCode::TranscriptRowNotFound,
+                )
+            })?;
+        Ok(AgentCommandLocation {
+            cursor: encode_event_cursor(sequence).expect("a stored event position"),
+            after_cursor: encode_event_cursor(sequence - 1).expect("a position before an event"),
+        })
+    }
+
     // The provider `session_id` runs on and its driver; refused `session.notFound` for a session
     // this daemon holds no binding for, and `provider.notFound` for a provider no driver answers.
     async fn session_driver(

@@ -1,7 +1,7 @@
 //! How large one environment entry, and the whole environment, may be when a program starts; each
 //! platform's module reads its own bounds.
 
-use sidekicks_contracts::workflow::run::failures::WorkflowStepValueMeasure;
+use sidekicks_contracts::machine::settings::EnvironmentValueMeasure;
 
 /// The bounds a program's environment must fit to start, each counted in `measure`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -12,5 +12,5 @@ pub struct EnvironmentValueLimits {
     /// subtracts what the start already carries; `None` where the system sets no such bound.
     pub total: Option<usize>,
     /// The unit both bounds count in.
-    pub measure: WorkflowStepValueMeasure,
+    pub measure: EnvironmentValueMeasure,
 }

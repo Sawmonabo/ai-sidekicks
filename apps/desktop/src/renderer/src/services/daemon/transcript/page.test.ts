@@ -31,7 +31,7 @@ it("admits a packed body and stops at a terminal page even when it carries a cur
     joinedThrough,
   };
 
-  const page = readTranscriptPage(response);
+  const page = readTranscriptPage({ status: "served", value: response });
   expect(page.edge).toStrictEqual({ cursor: nextCursor, hasMore: true });
   expect(page.events[0]).toMatchObject({
     id: "event-7",
@@ -45,6 +45,6 @@ it("admits a packed body and stops at a terminal page even when it carries a cur
   expect(body).toBeInstanceOf(PackedText);
   expect(body.slice(0)).toBe("Done.");
 
-  const terminal = readTranscriptPage({ ...response, hasMore: false });
+  const terminal = readTranscriptPage({ status: "served", value: { ...response, hasMore: false } });
   expect(terminal.edge).toStrictEqual({ cursor: nextCursor, hasMore: false });
 });

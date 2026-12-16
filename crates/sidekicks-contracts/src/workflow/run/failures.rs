@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
 use crate::jsonrpc::refusal::RefusalCode;
+use crate::machine::settings::EnvironmentValueMeasure;
 use crate::provider::id::ProviderId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::integer::SafeInt;
@@ -21,18 +22,6 @@ pub enum WorkflowStepTimedOutCause {
     StepTimeout,
     /// The run's cap.
     RunCap,
-}
-
-/// The unit a filled value's or an environment's bound counts in.
-#[derive(
-    Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema, VariantArray,
-)]
-#[serde(rename_all = "camelCase")]
-pub enum WorkflowStepValueMeasure {
-    /// Bytes, as macOS and Linux count a program's arguments and environment.
-    Bytes,
-    /// UTF-16 code units, as Windows counts an environment variable.
-    Utf16Units,
 }
 
 /// The time-limit failure's details: which limit, and the limit itself in milliseconds.
@@ -119,7 +108,7 @@ ts_constants! {
     /// bound.
     WORKFLOW_STEP_VALUE_TOO_LARGE_CODE = RefusalCode::WorkflowStepValueTooLarge;
     /// Every unit a step value's bound counts in.
-    WORKFLOW_STEP_VALUE_MEASURES = WorkflowStepValueMeasure::VARIANTS;
+    WORKFLOW_STEP_VALUE_MEASURES = EnvironmentValueMeasure::VARIANTS;
     /// A full-tier Code step or a sandboxed shell step whose provider sandbox did not start; the
     /// step never runs unprotected instead.
     WORKFLOW_SANDBOX_UNAVAILABLE_CODE = RefusalCode::WorkflowSandboxUnavailable;
@@ -141,7 +130,6 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<WorkflowStepTimedOutDetails>(),
         Definition::read::<WorkflowStepThreadFailedReason>(),
         Definition::read::<WorkflowStepThreadFailedDetails>(),
-        Definition::read::<WorkflowStepValueMeasure>(),
         Definition::read::<WorkflowSandboxUnavailableDetails>(),
         Definition::read::<WorkflowCodeInstallFailedReason>(),
         Definition::read::<WorkflowCodeInstallFailedDetails>(),

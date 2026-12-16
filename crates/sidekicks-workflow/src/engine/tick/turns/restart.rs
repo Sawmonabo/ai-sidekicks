@@ -9,13 +9,6 @@
 //! wait, asked again where its ask is gone. A run with no step left to run ends crashed, and a run
 //! whose version or log no longer reads ends crashed with the reason, each of its steps canceled
 //! on an event of its own.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the daemon's restart, which hands each recovered session's runs to the tick"
-    )
-)]
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -75,6 +68,7 @@ impl EngineTick {
             keys,
             run_id,
             is_admitted,
+            is_bound,
             person_wait,
             posts_results,
             steps,
@@ -85,6 +79,7 @@ impl EngineTick {
             keys,
             run_id,
             is_admitted,
+            is_bound,
             person_wait: person_wait.clone(),
             posts_results,
             epoch: replayed_epoch(&events),
@@ -229,6 +224,8 @@ impl EngineTick {
         } = replayed;
         let run_id = live.scope.run_id;
         live.person_wait = person_wait;
+        // A stop can split a new run's creation from its first point. Capture is create-only.
+        live.needs_start_point &= !is_admitted;
         if is_admitted {
             live.counts.admitted();
         }
@@ -267,6 +264,13 @@ impl EngineTick {
                 WorkflowStepStatus::Stopped => live.counts.stop_parked(),
                 WorkflowStepStatus::Running if live_step.is_winding_down => {
                     canceling.push(live_step.step.clone());
+                }
+                WorkflowStepStatus::Running
+                    if live.scope.nodes[&live_step.step.node_id].kind.0.as_str()
+                        == crate::kinds::execute::KIND =>
+                {
+                    // Reattach by the stored parent execution, even if the child has ended.
+                    live.held.dispatches.push(live_step.step.clone());
                 }
                 WorkflowStepStatus::Running => stopping.push(live_step.step.clone()),
                 WorkflowStepStatus::WaitingMemory => {
@@ -393,7 +397,8 @@ impl EngineTick {
             live.ending = Some(RunEnding::Crashed { error: None });
         }
         live.follow_cap(&self.deadlines, false);
-        let is_batched = !live.next_batch.is_empty()
+        let is_batched = live.needs_chain_check
+            || !live.next_batch.is_empty()
             || !live.held.dispatches.is_empty()
             || !live.pausing.is_empty()
             || live.ending.is_some();

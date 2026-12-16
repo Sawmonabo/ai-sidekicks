@@ -260,7 +260,8 @@ macro_rules! state_change_swap {
     }};
 }
 
-fn state_change_swap_of(event: &SessionEvent) -> Option<RunStateSwap> {
+/// The transition carried by a run state event, including one copied into a fork.
+pub(crate) fn state_change_swap_of(event: &SessionEvent) -> Option<RunStateSwap> {
     state_change_swap!(
         event,
         AgentRunStarting => Starting,
@@ -274,6 +275,29 @@ fn state_change_swap_of(event: &SessionEvent) -> Option<RunStateSwap> {
         AgentRunStopped => Stopped,
         AgentRunFailed => Failed,
     )
+}
+
+/// A model retry advances a live run without a state change. An interrupt has its own end event.
+pub(crate) fn retry_advance_of(event: &SessionEvent) -> Option<(&SessionId, &RunId)> {
+    let (kind, session, run) = if let SessionEvent::AgentInterventionApplied(applied) = event {
+        (
+            applied.intervention_type,
+            &applied.session_id,
+            &applied.target_run_id,
+        )
+    } else if let SessionEvent::AgentInterventionDegraded(degraded) = event {
+        (
+            degraded.intervention_type,
+            &degraded.session_id,
+            &degraded.target_run_id,
+        )
+    } else {
+        return None;
+    };
+    match kind {
+        InterventionType::Interrupt => None,
+        InterventionType::FasterModelRetry => Some((session, run)),
+    }
 }
 
 /// The `runs` rows as a rebuild replaces them: one per run, at its last state and version.
@@ -347,30 +371,8 @@ impl SessionProjectionFold for RunsFold {
             statements.push(rolled_back_run_version_statement(rollback));
             return Ok(());
         }
-        // An interrupt's verdict ends its run in the same write, which the run's own end event
-        // moves, or finds the run already ended; neither advances the version.
-        let verdict = if let SessionEvent::AgentInterventionApplied(applied) = event {
-            Some((
-                applied.intervention_type,
-                &applied.session_id,
-                &applied.target_run_id,
-            ))
-        } else if let SessionEvent::AgentInterventionDegraded(degraded) = event {
-            Some((
-                degraded.intervention_type,
-                &degraded.session_id,
-                &degraded.target_run_id,
-            ))
-        } else {
-            None
-        };
-        if let Some((intervention_type, session_id, run_id)) = verdict {
-            match intervention_type {
-                InterventionType::Interrupt => {}
-                InterventionType::FasterModelRetry => {
-                    statements.push(advance_run_version_statement(session_id, run_id));
-                }
-            }
+        if let Some((session_id, run_id)) = retry_advance_of(event) {
+            statements.push(advance_run_version_statement(session_id, run_id));
             return Ok(());
         }
         let Some(swap) = state_change_swap_of(event) else {

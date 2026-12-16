@@ -7,8 +7,7 @@ import type { RunId } from "../run/id.js";
 import type { AgentId } from "./definition.js";
 
 /**
- * The daemon-minted handle of a provider's own helper inside its parent's run: opaque, and
- * resolved only by the daemon's parent-to-child index that minted it.
+ * The opaque handle of a child queue. The daemon resolves it within the named session.
  */
 export type ChildHandle = string & { readonly __brand: "ChildHandle" };
 /**

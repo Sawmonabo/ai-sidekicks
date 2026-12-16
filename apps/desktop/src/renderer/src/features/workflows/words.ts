@@ -69,6 +69,7 @@ export const WAIT_CAUSE_WORDS: Readonly<Record<WorkflowWaitCause, string>> = {
   reply: "a reply",
   account: "the account that is spent",
   chain: "you",
+  timer: "a timer",
 };
 
 /**
@@ -94,6 +95,7 @@ const STARTED_BY_WORDS: Readonly<Record<WorkflowStartedBy["kind"], string>> = {
   agent: "a sidekick",
   webhook: "a webhook",
   fileEvent: "a file event",
+  sessionEvent: "a session event",
   parentWorkflow: "a parent workflow",
 };
 
@@ -106,6 +108,9 @@ export function spentAccountWords(
   account: WorkflowSpentAccount,
   providerSections: readonly ProviderSection[],
 ): string {
+  if (account.provider === undefined || account.label === undefined) {
+    return "removed account";
+  }
   return `${providerNameOf(providerSections, account.provider)} account ${account.label}`;
 }
 

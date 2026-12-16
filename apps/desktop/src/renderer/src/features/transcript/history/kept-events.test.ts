@@ -13,7 +13,7 @@ import { longRunEvents, onlyRunGroupOf } from "../runs/call-window.test-support.
 import { runGroupHeadingOf } from "../runs/heading.js";
 import { TranscriptWindowDerivation } from "../window/transcript-window.js";
 import { keptEventCursors } from "./kept-events.js";
-import { fixtureProviderNameOf } from "../system-messages/provider-names.test-support.js";
+import { fixtureMessageContext } from "../system-messages/kinds.test-support.js";
 
 /** The run's own events, between the person's two messages. */
 const RUN_EVENT_COUNT = 400;
@@ -57,7 +57,7 @@ describe("letting go of the calls a long run's window leaves out", () => {
       derivation.derive(
         store.snapshot().transcript,
         store.snapshot().partitions.run,
-        fixtureProviderNameOf,
+        fixtureMessageContext,
       );
     const figures = () => {
       const runGroup = onlyRunGroupOf(derive());
@@ -148,7 +148,7 @@ describe("letting go of the calls a long run's window leaves out", () => {
       const model = derivation.derive(
         store.snapshot().transcript,
         store.snapshot().partitions.run,
-        fixtureProviderNameOf,
+        fixtureMessageContext,
       );
       const runGroup = onlyRunGroupOf(model);
       const drawn = new RunGroupFold().fold(model, new Set(), {

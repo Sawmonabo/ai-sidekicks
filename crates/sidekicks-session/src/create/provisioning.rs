@@ -155,6 +155,75 @@ static SELECT_SESSION_NEVER_BORN_SQL: LazyLock<String> =
 const SELECT_CREATE_KEY_SQL: &str =
     "SELECT client_idempotency_key FROM session_create_requests WHERE session_id = @sessionId";
 
+/// Draft the guarded activation so imports can commit their history in the same write.
+pub(super) fn activation_events(
+    session_id: SessionId,
+    group_id: Option<&SessionGroupId>,
+    level: PermissionLevel,
+    mode: SessionMode,
+    provider_warning: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+) -> Result<Vec<(SessionEventDraft, SessionEventLinkage)>, SessionCreateError> {
+    let activated_at = WireInstant::now();
+    let mut transactional_prelude = vec![WriteStatement {
+        sql: Cow::Borrowed(PROVISIONING_GUARD_SQL.as_str()),
+        bindings: StatementBindings::Named(vec![text_binding(
+            "@sessionId",
+            session_id.text().as_str(),
+        )]),
+        expected_row_count: Some(1),
+    }];
+    // A group removed since the create took its sessions out with it, so a placement that
+    // matches no group leaves this one out too.
+    if let Some(group_id) = group_id {
+        let mut placement = session_group_placement_statement(&session_id, group_id);
+        placement.expected_row_count = None;
+        transactional_prelude.push(placement);
+    }
+    transactional_prelude.push(permission_level_change_statement(&session_id, level));
+    transactional_prelude.push(session_mode_change_statement(
+        &session_id,
+        mode,
+        activated_at.as_str(),
+    ));
+    let draft = SessionEventDraft::of_session(
+        session_id,
+        &SessionEvent::SessionActivated(SessionLifecycleChangePayload {
+            session_id,
+            previous_state: Some(SessionState::Provisioning),
+            new_state: SessionState::Active,
+            actor: None,
+        }),
+    )?;
+    // The activation and its prelude come first, so the guard keeps its index in the write.
+    let mut appends = vec![(
+        draft,
+        SessionEventLinkage {
+            occurred_at: Some(activated_at.clone()),
+            transactional_prelude,
+            ..SessionEventLinkage::default()
+        },
+    )];
+    if let Some(text) = provider_warning {
+        let notice = SessionNotice::ProviderWarning {
+            session_id,
+            source: ProviderWarningSource::Warning,
+            text: Some(text),
+            details: None,
+        };
+        appends.push((
+            SessionEventDraft::of_session(
+                session_id,
+                &SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(notice)),
+            )?,
+            SessionEventLinkage {
+                occurred_at: Some(activated_at),
+                ..SessionEventLinkage::default()
+            },
+        ));
+    }
+    Ok(appends)
+}
+
 /// A session a create made, with what its finish binds and starts it on.
 pub(crate) struct SessionToFinish {
     /// The session.
@@ -335,64 +404,13 @@ impl SessionCreation {
         provider_warning: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     ) -> Result<SessionState, SessionCreateError> {
         let session_id = session.session_id;
-        let activated_at = WireInstant::now();
-        let mut transactional_prelude = vec![WriteStatement {
-            sql: Cow::Borrowed(PROVISIONING_GUARD_SQL.as_str()),
-            bindings: StatementBindings::Named(vec![text_binding(
-                "@sessionId",
-                session_id.text().as_str(),
-            )]),
-            expected_row_count: Some(1),
-        }];
-        // A group removed since the create took its sessions out with it, so a placement that
-        // matches no group leaves this one out too.
-        if let Some(group_id) = &session.group_id {
-            let mut placement = session_group_placement_statement(&session_id, group_id);
-            placement.expected_row_count = None;
-            transactional_prelude.push(placement);
-        }
-        transactional_prelude.push(permission_level_change_statement(&session_id, level));
-        transactional_prelude.push(session_mode_change_statement(
-            &session_id,
-            mode,
-            activated_at.as_str(),
-        ));
-        let draft = SessionEventDraft::of_session(
+        let appends = activation_events(
             session_id,
-            &SessionEvent::SessionActivated(SessionLifecycleChangePayload {
-                session_id,
-                previous_state: Some(SessionState::Provisioning),
-                new_state: SessionState::Active,
-                actor: None,
-            }),
+            session.group_id.as_ref(),
+            level,
+            mode,
+            provider_warning,
         )?;
-        // The activation and its prelude come first, so the guard keeps its index in the write.
-        let mut appends = vec![(
-            draft,
-            SessionEventLinkage {
-                occurred_at: Some(activated_at.clone()),
-                transactional_prelude,
-                ..SessionEventLinkage::default()
-            },
-        )];
-        if let Some(text) = provider_warning {
-            let notice = SessionNotice::ProviderWarning {
-                session_id,
-                source: ProviderWarningSource::Warning,
-                text: Some(text),
-                details: None,
-            };
-            appends.push((
-                SessionEventDraft::of_session(
-                    session_id,
-                    &SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(notice)),
-                )?,
-                SessionEventLinkage {
-                    occurred_at: Some(activated_at),
-                    ..SessionEventLinkage::default()
-                },
-            ));
-        }
         #[cfg(test)]
         self.activated_append_pause.pass().await;
         let appended = self.appender.append_together(appends).await;

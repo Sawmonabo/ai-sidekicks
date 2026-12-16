@@ -9,10 +9,11 @@
 
 use std::collections::HashMap;
 use std::pin::pin;
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use serde_json::Value;
 use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -20,7 +21,10 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
 
+use crate::hooks::call_checks::CodexHookCallRun;
+use crate::hooks::pause::PauseState;
 use crate::session::state::CodexSessionRecord;
+use crate::tools::CodexBuiltInAccess;
 
 /// The binding a run's deliveries go on, the agent whose run it is, and the bound on the steps
 /// one of its turns may take.
@@ -44,6 +48,14 @@ pub(crate) struct CodexHelperRoute {
     pub(crate) session_id: SessionId,
     /// The helper's own conversation, which its turns run on.
     pub(crate) thread_id: String,
+    /// The binding the helper's first held call reports its pause on.
+    pub(crate) binding_id: RuntimeBindingId,
+    /// The account on which the helper started.
+    pub(crate) provider_account_id: ProviderAccountId,
+    /// The helper role's built-ins, independent of its lead's picks.
+    pub(crate) tools: Option<CodexBuiltInAccess>,
+    /// Whether the helper can reach the daemon's pre-tool and post-tool hooks.
+    pub(crate) has_hooks: bool,
     /// Whether the daemon's interrupt is stopping the helper's turn.
     pub(crate) is_interrupted_by_daemon: bool,
 }
@@ -79,6 +91,8 @@ pub(crate) enum CodexGoalReplaceEnd {
 #[derive(Default)]
 pub(crate) struct CodexRunRoutes {
     routes: Mutex<Routes>,
+    /// The paused calls and waiting steers that must end with the helper's route.
+    pub(crate) helper_holds: Arc<Mutex<PauseState>>,
     /// Told each time a goal's claim on a session's next turn is let go.
     goal_turn_claims_taken: Notify,
 }
@@ -92,10 +106,23 @@ struct Routes {
     helpers: HashMap<RunId, CodexHelperRoute>,
     // By Codex's turn id, each live lead turn's session and run, which a hook call names its turn
     // by.
-    turn_runs: HashMap<String, (SessionId, RunId)>,
+    turn_runs: HashMap<String, CodexHookCallRun>,
     // By session.
     goal_turn_claims: HashMap<SessionId, RunId>,
     goal_replaces: HashMap<SessionId, CodexGoalReplace>,
+}
+
+impl Routes {
+    fn helper_on(
+        &self,
+        session_id: SessionId,
+        thread_id: &str,
+    ) -> Option<(RunId, &CodexHelperRoute)> {
+        self.helpers
+            .iter()
+            .find(|(_, helper)| helper.session_id == session_id && helper.thread_id == thread_id)
+            .map(|(id, route)| (*id, route))
+    }
 }
 
 impl CodexRunRoutes {
@@ -167,49 +194,70 @@ impl CodexRunRoutes {
         turn_id: String,
         run_id: RunId,
     ) {
-        self.bind_turn(record.session_id, &turn_id, run_id);
+        self.bind_turn(record, &turn_id, run_id);
         record.add_active_turn(turn_id, run_id);
     }
 
     /// Routes the lead turn `turn_id` of `session_id`, which its record holds active, to `run_id`,
     /// until its route is retired, so a hook call naming the turn finds its run. An adoption adds
     /// its turns first and binds only the turns of a run it binds.
-    pub(crate) fn bind_turn(&self, session_id: SessionId, turn_id: &str, run_id: RunId) {
-        self.lock()
-            .turn_runs
-            .insert(turn_id.to_owned(), (session_id, run_id));
-    }
-
-    /// The run the live lead turn `turn_id` of `session_id` belongs to, or `None` once its route
-    /// is retired.
-    pub(crate) fn run_of_turn(&self, session_id: SessionId, turn_id: &str) -> Option<RunId> {
-        self.lock()
-            .turn_runs
-            .get(turn_id)
-            .filter(|(turn_session_id, _)| *turn_session_id == session_id)
-            .map(|(_, run_id)| *run_id)
-    }
-
-    /// Routes a helper's child run to the helper's own conversation `thread_id`, until the helper
-    /// ends.
-    pub(crate) fn bind_helper_run(&self, run_id: RunId, session_id: SessionId, thread_id: &str) {
-        self.lock().helpers.insert(
-            run_id,
-            CodexHelperRoute {
-                session_id,
-                thread_id: thread_id.to_owned(),
-                is_interrupted_by_daemon: false,
+    pub(crate) fn bind_turn(&self, record: &CodexSessionRecord, turn_id: &str, run_id: RunId) {
+        let tools = record
+            .thread_settings
+            .agent_settings
+            .as_ref()
+            .map(|settings| CodexBuiltInAccess::from_list(|name| settings.allows_tool(name)));
+        self.lock().turn_runs.insert(
+            turn_id.to_owned(),
+            CodexHookCallRun {
+                session_id: record.session_id,
+                run_id,
+                tools,
             },
         );
     }
 
-    /// Marks a helper's child run interrupted by the daemon and answers its route, in one step so
+    /// The live turn or helper run the calling conversation belongs to.
+    pub(crate) fn hook_run(
+        &self,
+        session_id: SessionId,
+        thread_id: &str,
+        turn_id: Option<&str>,
+    ) -> Option<CodexHookCallRun> {
+        let routes = self.lock();
+        if let Some((run_id, route)) = routes.helper_on(session_id, thread_id) {
+            return Some(CodexHookCallRun {
+                session_id,
+                run_id,
+                tools: route.tools,
+            });
+        }
+        routes
+            .turn_runs
+            .get(turn_id?)
+            .filter(|run| run.session_id == session_id)
+            .copied()
+    }
+
+    /// Routes a helper's child run to the helper's own conversation `thread_id`, until the helper
+    /// ends.
+    pub(crate) fn bind_helper_run(&self, run_id: RunId, route: CodexHelperRoute) {
+        self.lock().helpers.insert(run_id, route);
+    }
+
+    /// The native helper reached by the run, until its turn ends.
+    pub(crate) fn helper_route(&self, run_id: RunId) -> Option<CodexHelperRoute> {
+        self.lock().helpers.get(&run_id).cloned()
+    }
+
+    /// Marks a helper's child run interrupted by the daemon and answers its previous route, in one step so
     /// the helper's end cannot be read ahead of the mark; `None` for a run with no helper route.
     pub(crate) fn begin_helper_interrupt(&self, run_id: RunId) -> Option<CodexHelperRoute> {
         let mut routes = self.lock();
         let route = routes.helpers.get_mut(&run_id)?;
+        let previous = route.clone();
         route.is_interrupted_by_daemon = true;
-        Some(route.clone())
+        Some(previous)
     }
 
     /// Clears the daemon's interrupt mark of a helper's child run whose interrupt failed, so its
@@ -230,15 +278,15 @@ impl CodexRunRoutes {
     /// helper ends.
     pub(crate) fn helper_run_on(&self, session_id: SessionId, thread_id: &str) -> Option<RunId> {
         self.lock()
-            .helpers
-            .iter()
-            .find(|(_, helper)| helper.session_id == session_id && helper.thread_id == thread_id)
-            .map(|(run_id, _)| *run_id)
+            .helper_on(session_id, thread_id)
+            .map(|(id, _)| id)
     }
 
     /// Removes and answers the route of a helper's child run that ended.
     pub(crate) fn retire_helper_run(&self, run_id: RunId) -> Option<CodexHelperRoute> {
-        self.lock().helpers.remove(&run_id)
+        let route = self.lock().helpers.remove(&run_id)?;
+        lock(&self.helper_holds).forget_thread(&route.thread_id);
+        Some(route)
     }
 
     /// Claims the next turn Codex starts by itself on `session_id` for `run_id`, a goal's run
@@ -354,7 +402,7 @@ impl CodexRunRoutes {
         goal_replaces.remove(&session_id);
         sessions.retain(|_, bound_session_id| *bound_session_id != session_id);
         helpers.retain(|_, helper| helper.session_id != session_id);
-        turn_runs.retain(|_, (turn_session_id, _)| *turn_session_id != session_id);
+        turn_runs.retain(|_, run| run.session_id != session_id);
         bindings.retain(|run_id, binding| {
             let is_kept = binding.session_id != session_id;
             if !is_kept {
@@ -362,6 +410,8 @@ impl CodexRunRoutes {
             }
             is_kept
         });
+        drop(routes);
+        lock(&self.helper_holds).forget_session(&session_id);
     }
 
     fn lock(&self) -> MutexGuard<'_, Routes> {

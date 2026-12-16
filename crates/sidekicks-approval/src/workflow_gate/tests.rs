@@ -368,7 +368,7 @@ async fn a_run_s_cards_are_withdrawn_in_one_commit_and_an_answered_one_stays_ans
 /// whose step at execution index 1 waits on an approval, and an ended one, the first run of a
 /// chain whose later run's step at execution index 4 is held by the chain's question.
 async fn gate_fixture() -> ApprovalFixture {
-    let fixture = ApprovalFixture::with_workflow_tables().await;
+    let fixture = ApprovalFixture::with_workflow_tables(true).await;
     let reader = fixture.database.reader();
     insert_workflow_version(
         &reader,

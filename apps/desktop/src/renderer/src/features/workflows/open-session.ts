@@ -15,13 +15,12 @@ export type SessionPointerOutcome = "opened" | "gone";
 
 /**
  * The workflows screen's controls that point into a session: the run header's link to the message
- * that started the run, its link to the fix session, `Open the workflow` and `Open in Review`, and
+ * that started the run, its link to the fix session, and `Open in Review`, and
  * the step's `Fix in a fresh session` and an approval step's `Open in Review`.
  */
 export type SessionPointerControl =
   | "run-started-by-message"
   | "run-fix-session"
-  | "run-open-workflow"
   | "run-open-review"
   | "step-fix-session"
   | "step-open-review";

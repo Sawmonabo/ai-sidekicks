@@ -84,13 +84,7 @@ async fn a_refusal_claude_code_marks_sendable_is_sent_once_more_after_the_turn_s
         targets,
         [json!(TARGET_MESSAGE_ID), json!(TARGET_MESSAGE_ID)]
     );
-    assert_eq!(
-        result,
-        RewindConversationResult::Applied {
-            fork: None,
-            cut_message_text: None,
-        }
-    );
+    assert_eq!(result, RewindConversationResult::Applied { fork: None });
 }
 
 // Killed by sending again a refusal Claude Code marks final, by a third send, and by sending again
@@ -177,10 +171,7 @@ async fn an_undo_to_a_merged_message_is_cut_before_its_command_from_any_member(
         .into_iter()
         .map(|request| request["target_message_uuid"].clone())
         .collect();
-    let applied_result = RewindConversationResult::Applied {
-        fork: None,
-        cut_message_text: Some("one\ntwo\nthree".to_owned()),
-    };
+    let applied_result = RewindConversationResult::Applied { fork: None };
     match member {
         MergedMember::Middle => {
             assert_eq!(targets, [json!(TARGET_MESSAGE_ID), json!("u-3")]);
@@ -306,10 +297,7 @@ async fn a_missing_target_is_sent_once_more_under_the_forks_own_id(
     assert_eq!(
         result,
         match refusal_reason {
-            None => RewindConversationResult::Applied {
-                fork: None,
-                cut_message_text: None,
-            },
+            None => RewindConversationResult::Applied { fork: None },
             Some(reason) => RewindConversationResult::TargetNotHeld {
                 fallback_action: Some(format!("rewind-refused: {reason}")),
                 can_restart_at_message: true,
@@ -567,26 +555,27 @@ pub(super) fn cut_requests(session: &ScriptedSession) -> Vec<Value> {
 // Runs the person's undo back to the target off the test's task, with no approvals registered
 // and no agreement to restart.
 fn spawn_rewind(session: &ScriptedSession) -> tokio::task::JoinHandle<RewindConversationResult> {
-    spawn_agreed_rewind(session, false)
+    spawn_agreed_rewind(session, None)
 }
 
 // Runs the person's undo back to the target off the test's task, with no approvals registered,
-// the person's agreement to restart Claude Code at the message as `is_restart_agreed` says.
+// optionally agreeing to restart with the queue's binding fence.
 pub(super) fn spawn_agreed_rewind(
     session: &ScriptedSession,
-    is_restart_agreed: bool,
+    restart: Option<tokio::sync::watch::Receiver<bool>>,
 ) -> tokio::task::JoinHandle<RewindConversationResult> {
     let cuts = cuts_of(session);
     let live = Arc::clone(&session.live);
     let (driver, parts) = (Arc::clone(&session.driver), Arc::clone(&session.parts));
     let params = RewindConversationParams {
+        boundary: sidekicks_provider::driver::rewind::RewindBoundary::BeforeMessage,
         session_id: session.session_id,
         // The driver reads the session's live process, never this id.
         binding_id: binding_id("lead"),
         target_message_id: TARGET_MESSAGE_ID.to_owned(),
         target_turn_opener_id: None,
         target_turn_id: None,
-        is_restart_agreed,
+        restart,
     };
     tokio::spawn(async move {
         let restart = ClaudeForkRestart {

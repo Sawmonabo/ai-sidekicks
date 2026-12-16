@@ -22,6 +22,7 @@ use sidekicks_provider::driver::session_control::{
     CreateSessionParams, DriverResumeResult, ProviderSessionHandle,
 };
 use sidekicks_provider::run::posture::CredentialPolicyResolveError;
+use tokio::sync::watch;
 
 use self::callback_binding::ClaudeCallbackBinding;
 use self::errors::ClaudeEstablishmentError;
@@ -106,6 +107,7 @@ struct ClaudeSessionStart {
     agent_id: AgentId,
     provider_session_id: String,
     conversation: ClaudeConversationStart,
+    saved_title: Option<String>,
     legs: ClaudeSpawnBoundLegs,
     callback_tools: ClaudeCallbackBinding,
     provider_account_id: ProviderAccountId,
@@ -119,6 +121,8 @@ struct ClaudeSessionStart {
     step_bound: Option<SafeInt<1>>,
     // The binding a resume answers once the process is up; `None` for a create or a fork.
     resumed_binding_id: Option<RuntimeBindingId>,
+    // Only the undo queue opens this binding after the process comes up.
+    restart_fence: Option<watch::Receiver<bool>>,
     requested_spawn: ClaudeRequestedSpawn,
     // The turn a resume's process continues; `None` for any other start.
     continued_turn: Option<ClaudeContinuedTurn>,
@@ -155,6 +159,8 @@ impl ClaudeSessionEstablishment {
             model: params.model.as_str().to_owned(),
             execution_posture: params.execution_posture,
             callback_tools: params.callback_tools,
+            agent_pack: params.agent_pack,
+            agent_settings: params.agent_settings,
             subagent_policy: params.subagent_policy,
             auto_compact_percent: params.auto_compact_percent,
             tool_servers: params.tool_servers,
@@ -214,11 +220,12 @@ impl ClaudeSessionEstablishment {
             .open(session_id)
             .await
             .map_err(ClaudeEstablishmentError::CommandChannel)?;
-        let spawned = spawn(
+        // Keep the process bring-up off the stack of every caller that can trigger a relaunch.
+        let spawned = Box::pin(spawn(
             opening
                 .as_ref()
                 .map(|opening| Arc::clone(opening.channel())),
-        )
+        ))
         .await;
         if spawned.is_err()
             && matches!(opening, Some(ClaudeSessionChannel::Opened(_)))
@@ -251,8 +258,8 @@ impl ClaudeSessionEstablishment {
     ) -> Result<ClaudeSessionStart, ClaudeEstablishmentError> {
         let sources = &self.sources;
         let context = context::resolve_claude_spawn_context(
-            &sources.ports.spawn_contexts,
-            &sources.pool,
+            sources,
+            None,
             request.session_id,
             request.provider_account_id.clone(),
             &request.row_values,
@@ -264,10 +271,11 @@ impl ClaudeSessionEstablishment {
         let session_id = request.session_id;
         let requested_spawn = ClaudeRequestedSpawn {
             callback_tools: request.callback_tools.clone(),
+            agent_pack: request.agent_pack,
             row_values: request.row_values,
         };
         let provider_account_id = request.provider_account_id;
-        let legs = build_claude_spawn_bound_legs(
+        let mut legs = build_claude_spawn_bound_legs(
             ClaudeSpawnLegsRequest {
                 session_id,
                 model: request.model,
@@ -290,6 +298,15 @@ impl ClaudeSessionEstablishment {
         )
         .await
         .map_err(|error| legs_failure(error, session_id))?;
+        legs.agent = sources.agent.clone();
+        legs.agent_settings = request.agent_settings;
+        if let Some(agent) = &mut legs.agent_settings {
+            agent
+                .apply_memory_switch(legs.auto_memory != Some(false))
+                .await
+                .map_err(ClaudeEstablishmentError::AgentMemory)?;
+        }
+        legs.set_agent_memory();
         let (legs, binding) = bind_claude_callback_tools(
             legs,
             &ClaudeCallbackToolRegistry {
@@ -317,6 +334,7 @@ impl ClaudeSessionEstablishment {
             agent_id: request.agent_id,
             provider_session_id,
             conversation,
+            saved_title: None,
             legs,
             callback_tools: ClaudeCallbackBinding::Own(binding),
             provider_account_id,
@@ -329,6 +347,7 @@ impl ClaudeSessionEstablishment {
             ultracode: request.ultracode,
             step_bound,
             resumed_binding_id: None,
+            restart_fence: None,
             requested_spawn,
             continued_turn: request.continued_turn,
             began_at: request.began_at,
@@ -381,6 +400,7 @@ fn legs_failure(error: ClaudeSpawnLegsError, session_id: SessionId) -> ClaudeEst
         }
         .into(),
         error @ (ClaudeSpawnLegsError::CredentialPolicy(_)
+        | ClaudeSpawnLegsError::Skills(_)
         | ClaudeSpawnLegsError::Environment(_)) => error.into(),
     }
 }

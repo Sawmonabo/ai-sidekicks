@@ -29,7 +29,9 @@
 
 /* The handles are geometry an edge attaches to, never a control: nothing connects here. */
 .meridian-run-graph-node__handle {
-  visibility: hidden;
+  pointer-events: none;
+  background: var(--meridian-edge-strong);
+  border-color: var(--meridian-surface);
 }
 
 /* The name and the first output's count share the top line; the count never truncates. */
@@ -68,6 +70,9 @@
 
 /* Held whole on one line: the box's width is derived from it, so it never truncates. */
 .meridian-run-graph-node__kind {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-workflow-canvas-space-1);
   color: var(--meridian-text-muted);
   font-size: var(--meridian-workflow-canvas-text-xs);
   white-space: nowrap;

@@ -1,0 +1,144 @@
+//! The provider copy a new session keeps at rest until its first resume.
+
+use sidekicks_provider::driver::session_control::{ForkSessionParams, ProviderSessionHandle};
+use sidekicks_provider::spawned_version::to_binding_version_carriers;
+use tokio::time::Instant;
+
+use super::CodexSessionEstablishment;
+use crate::app_server_protocol::{
+    AskForApproval, SandboxMode, THREAD_FORK_METHOD, THREAD_NAME_SET_METHOD, ThreadForkParams,
+    ThreadSetNameParams,
+};
+use crate::lifecycle::naming::compose_quiet_thread_config;
+use crate::service::home::CodexConversationHome;
+use crate::session::errors::CodexError;
+use crate::session::history::{CodexSoughtMessage, CodexTurnListing, find_codex_turn};
+use crate::session::purge::delete_conversation;
+use crate::session::slots::{CODEX_LET_GO_TIMEOUT, let_go_codex_thread};
+use crate::thread::view::read_thread;
+
+impl CodexSessionEstablishment {
+    /// Copies the source through the selected turn. The new session starts its tools and binds
+    /// its own permissions on first resume. Fails if the copy cannot be made or unloaded.
+    pub(crate) async fn fork_session(
+        &self,
+        params: ForkSessionParams,
+    ) -> Result<ProviderSessionHandle, CodexError> {
+        let source = params.source;
+        let service = self
+            .start_service(
+                &source.provider_account_id,
+                CodexConversationHome::read(&source.runtime_metadata),
+            )
+            .await?;
+        let connection = service.connection()?;
+        let version = service
+            .version_reading()
+            .ok_or_else(|| CodexError::Transport {
+                detail: "Codex reported no version for the fork.".to_owned(),
+                cause: None,
+            })?;
+        let turn_id = if let Some(turn) = params.target_turn_id {
+            turn.as_str().to_owned()
+        } else {
+            let sought = CodexSoughtMessage {
+                message_id: &params.target_message_id,
+                opener_id: None,
+                turn_id: None,
+            };
+            let listing = find_codex_turn(&connection, &source.resume_handle, sought).await?;
+            let CodexTurnListing::Listed { turn_id } = listing else {
+                return Err(CodexError::Transport {
+                    detail: "Codex could not find the selected message.".to_owned(),
+                    cause: None,
+                });
+            };
+            turn_id
+        };
+        let config = compose_quiet_thread_config(&connection, &params.working_folder).await?;
+        let claim = service.begin_thread_claim();
+        let reply = connection
+            .request(
+                THREAD_FORK_METHOD,
+                &ThreadForkParams {
+                    thread_id: source.resume_handle.clone(),
+                    last_turn_id: Some(turn_id),
+                    cwd: Some(params.working_folder.to_string_lossy().into_owned()),
+                    model: Some(source.model.as_str().to_owned()),
+                    config: Some(config),
+                    approval_policy: Some(AskForApproval::Never),
+                    sandbox: Some(SandboxMode::ReadOnly),
+                    runtime_workspace_roots: Some(Vec::new()),
+                    exclude_turns: Some(true),
+                    ephemeral: Some(false),
+                    attach_to_source: Some(false),
+                    before_turn_id: None,
+                    approvals_reviewer: None,
+                    base_instructions: None,
+                    defer_goal_continuation: None,
+                    developer_instructions: None,
+                    experimental_disable_prediction_mcp: None,
+                    experimental_prediction_mode: None,
+                    model_provider: None,
+                    path: None,
+                    permissions: None,
+                    service_tier: None,
+                    thread_source: None,
+                },
+            )
+            .await?;
+        let thread = read_thread(&reply, THREAD_FORK_METHOD)?;
+        if thread.id == source.resume_handle || service.session_of_thread(&thread.id).is_some() {
+            return Err(CodexError::Transport {
+                detail: "The Codex fork did not start a new conversation.".to_owned(),
+                cause: None,
+            });
+        }
+        claim.mark_own(thread.id.clone());
+        let prepared = async {
+            if let Some(name) = params.name {
+                connection
+                    .request(
+                        THREAD_NAME_SET_METHOD,
+                        &ThreadSetNameParams {
+                            name,
+                            thread_id: thread.id.clone(),
+                        },
+                    )
+                    .await?;
+            }
+            let_go_codex_thread(&service, &thread.id).await;
+            if !service
+                .await_unloaded(&thread.id, Instant::now() + CODEX_LET_GO_TIMEOUT)
+                .await
+            {
+                return Err(CodexError::Transport {
+                    detail: "Codex did not unload the new conversation.".to_owned(),
+                    cause: None,
+                });
+            }
+            Ok(())
+        }
+        .await;
+        if let Err(error) = prepared {
+            if let Err(cleanup) =
+                delete_conversation(&service, service.dependencies().startup_timeout, &thread.id)
+                    .await
+            {
+                return Err(CodexError::Transport {
+                    detail: format!(
+                        "{error}. The unused conversation could not be deleted: {cleanup}"
+                    ),
+                    cause: Some(Box::new(error)),
+                });
+            }
+            return Err(error);
+        }
+        Ok(ProviderSessionHandle {
+            provider_session_id: thread.session_id,
+            resume_handle: thread.id,
+            spawned_version: to_binding_version_carriers(&version),
+            runtime_metadata: source.runtime_metadata,
+        })
+    }
+}

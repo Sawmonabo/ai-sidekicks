@@ -151,6 +151,8 @@ pub(crate) enum StandingStreamEvent {
 pub struct ToolServerEntry {
     /// The provider the spawn runs.
     provider: ProviderId,
+    /// The agents this conversation may address through the bridge.
+    pub(super) bridge: sidekicks_provider::driver::native_helpers::BridgeListing,
     /// Each server the spawn opened.
     servers: Box<[OpenedServer]>,
     /// Answers the spawn's tool calls, bound to the spawn's own installation.
@@ -225,6 +227,7 @@ impl ToolServerEntries {
             .collect();
         let entry = Arc::new(ToolServerEntry {
             provider: spawn.provider,
+            bridge: spawn.bridge,
             servers,
             dispatcher: spawn.dispatcher,
             hook_tools: spawn.hook_tools,
@@ -582,6 +585,7 @@ pub(super) mod tests {
             conversation: path.conversation,
             provider: ProviderId::new(provider.to_owned()).expect("the id is well formed"),
             dispatcher: dispatcher(),
+            bridge: sidekicks_provider::driver::native_helpers::BridgeListing::default(),
             hook_tools: None,
         }
     }

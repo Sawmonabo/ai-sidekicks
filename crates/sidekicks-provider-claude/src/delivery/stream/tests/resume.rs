@@ -101,7 +101,7 @@ async fn a_resume_answered_by_another_session_fails_its_run_before_its_turn_open
         )),
         "{calls:?}"
     );
-    assert!(other.ports.taken().is_empty());
+    assert_eq!(other.ports.taken(), []);
     let lead_kinds: Vec<_> = other
         .engine
         .deliveries()

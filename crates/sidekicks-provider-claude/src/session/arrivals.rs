@@ -17,7 +17,7 @@ use sidekicks_provider::driver::delivery_dispatch::dispatch_delivery;
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::run::delivery::{InboundDelivery, InboundOutcome};
 use sidekicks_std::mutex_lock::lock;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::Instant;
 
 use crate::delivery::claude_delivery_origin;
@@ -138,6 +138,8 @@ pub(crate) struct ClaudeArrivalSender {
 pub(crate) struct ClaudeArrivalReceiver {
     session_id: SessionId,
     receiver: mpsc::UnboundedReceiver<ClaudeSessionArrival>,
+    /// A restart during undo waits for the queue to record the new binding.
+    pub(crate) restart_fence: Option<watch::Receiver<bool>>,
     depth: Arc<QueueDepth>,
 }
 
@@ -216,6 +218,7 @@ pub(crate) fn claude_session_arrivals(
         },
         ClaudeArrivalReceiver {
             session_id,
+            restart_fence: None,
             receiver,
             depth,
         },
@@ -296,6 +299,12 @@ pub(crate) async fn drain_claude_session_arrivals(
     handler: &mut impl ClaudeSessionArrivalHandler,
     account: ClaudeProcessAccount,
 ) {
+    // The queue drops the fence before closing an unrecorded fork. Drain only its exit so
+    // shutdown can reap it without ever delivering on an unknown binding.
+    let is_recorded = match receiver.restart_fence.take() {
+        Some(mut fence) => fence.wait_for(|recorded| *recorded).await.is_ok(),
+        None => true,
+    };
     let place = ClaudeDeliveryPlace {
         session_id: receiver.session_id,
         account,
@@ -319,7 +328,9 @@ pub(crate) async fn drain_claude_session_arrivals(
         };
         receiver.depth.taken();
         let is_exit = matches!(arrival, ClaudeSessionArrival::Exit(_));
-        place.clone().scope(handler.arrive(arrival)).await;
+        if is_recorded || is_exit {
+            place.clone().scope(handler.arrive(arrival)).await;
+        }
         if is_exit {
             return;
         }

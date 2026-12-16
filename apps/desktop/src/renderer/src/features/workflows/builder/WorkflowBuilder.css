@@ -1,0 +1,286 @@
+.meridian-workflow-editor {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+  flex: 1;
+  min-block-size: 26rem;
+  min-inline-size: 0;
+  font-size: var(--meridian-text-sm);
+}
+.meridian-workflow-tag-field {
+  inline-size: 7rem;
+}
+.meridian-workflow-name {
+  inline-size: 18rem;
+}
+.meridian-workflow-workspace {
+  display: flex;
+  flex: 1;
+  min-block-size: 0;
+  min-inline-size: 0;
+  border: 1px solid var(--meridian-edge);
+}
+.meridian-workflow-palette,
+.meridian-workflow-inspector {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+  min-inline-size: 0;
+  min-block-size: 0;
+  padding: var(--meridian-space-3);
+  background: var(--meridian-surface);
+}
+.meridian-workflow-palette {
+  inline-size: clamp(11rem, 18%, 20rem);
+  border-inline-end: 1px solid var(--meridian-edge);
+}
+.meridian-workflow-inspector {
+  inline-size: clamp(16rem, 29%, 34rem);
+  border-inline-start: 1px solid var(--meridian-edge);
+}
+.meridian-workflow-scroll {
+  overflow: auto;
+  min-block-size: 0;
+  flex: 1;
+}
+.meridian-workflow-scroll summary {
+  cursor: pointer;
+  font-weight: 600;
+  padding-block: var(--meridian-space-2);
+}
+.meridian-workflow-kind {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  gap: var(--meridian-space-1) var(--meridian-space-2);
+  padding: var(--meridian-space-2);
+  inline-size: 100%;
+  text-align: start;
+  font: inherit;
+  color: var(--meridian-text);
+  border: 1px solid transparent;
+  background: var(--meridian-surface);
+  border-radius: var(--meridian-radius-sm);
+  cursor: grab;
+}
+.meridian-workflow-kind:hover {
+  background: var(--meridian-surface-raised);
+  border-color: var(--meridian-edge-strong);
+}
+.meridian-workflow-kind small {
+  grid-column: 2;
+  overflow-wrap: anywhere;
+}
+.meridian-workflow-kind .meridian-glyph {
+  color: var(--meridian-accent-text);
+}
+.meridian-workflow-editor small {
+  color: var(--meridian-text-muted);
+}
+.meridian-workflow-canvas {
+  flex: 1;
+  position: relative;
+  min-inline-size: 12rem;
+  background: var(--meridian-surface-sunken);
+  overflow: hidden;
+}
+.meridian-workflow-drawing {
+  position: absolute;
+  inset: 0;
+}
+.meridian-workflow-drawing .react-flow {
+  --xy-edge-stroke: var(--meridian-edge-strong);
+  --xy-edge-stroke-selected: var(--meridian-accent);
+  --xy-connectionline-stroke: var(--meridian-accent);
+  --xy-background-pattern-dots-color: var(--meridian-edge-strong);
+  --xy-minimap-background-color: var(--meridian-surface-raised);
+  --xy-minimap-mask-background-color: color-mix(
+    in oklab,
+    var(--meridian-surface-sunken) 65%,
+    transparent
+  );
+  --xy-minimap-node-background-color: var(--meridian-edge-strong);
+  --xy-controls-button-background-color: var(--meridian-surface-raised);
+  --xy-controls-button-background-color-hover: var(--meridian-surface);
+  --xy-controls-button-color: var(--meridian-text);
+  --xy-controls-button-border-color: var(--meridian-edge);
+  --xy-attribution-background-color: var(--meridian-surface);
+}
+.meridian-workflow-drawing .react-flow__attribution a {
+  color: var(--meridian-text-muted);
+}
+.meridian-workflow-drawing:not([data-in-view="true"]) .react-flow__edge.animated path {
+  animation-play-state: paused;
+}
+.meridian-workflow-edge--disabled path {
+  stroke-dasharray: 2 4;
+}
+.meridian-workflow-midpoint {
+  position: absolute;
+  pointer-events: all;
+  display: flex;
+  align-items: center;
+  font-size: var(--meridian-workflow-canvas-text-xs);
+}
+.meridian-workflow-midpoint button {
+  background: var(--meridian-surface-raised);
+  border-radius: var(--meridian-radius-sm);
+  color: var(--meridian-text);
+  cursor: pointer;
+  border: 1px solid var(--meridian-edge-strong);
+}
+.meridian-workflow-midpoint:not(:is(:hover, :focus-within, [data-selected="true"]))
+  button:last-child {
+  opacity: 0;
+}
+.meridian-workflow-node {
+  position: relative;
+  display: flex;
+  flex-direction: column;
+  justify-content: center;
+  block-size: 100%;
+  box-sizing: border-box;
+  gap: var(--meridian-workflow-canvas-space-1);
+  padding: var(--meridian-workflow-canvas-space-2) var(--meridian-workflow-canvas-space-3);
+  background: var(--meridian-surface);
+  border: var(--meridian-workflow-canvas-ring) solid var(--meridian-edge);
+  border-radius: var(--meridian-workflow-canvas-radius-sm);
+  color: var(--meridian-text);
+  font-size: var(--meridian-workflow-canvas-text-sm);
+}
+.meridian-workflow-node__title {
+  display: flex;
+  gap: var(--meridian-workflow-canvas-space-1);
+  align-items: center;
+}
+.meridian-workflow-node :is(strong, small) {
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.meridian-workflow-node small {
+  font-size: var(--meridian-workflow-canvas-text-xs);
+}
+.meridian-workflow-node[data-selected="true"] {
+  outline: var(--meridian-workflow-canvas-ring) solid var(--meridian-accent);
+  outline-offset: var(--meridian-workflow-canvas-ring);
+}
+.meridian-workflow-node[data-status="running"] {
+  border-color: var(--meridian-accent);
+}
+.meridian-workflow-node[data-status="failed"] {
+  border-color: var(--meridian-red-mark);
+}
+.meridian-workflow-node[data-status="succeeded"] {
+  border-color: var(--meridian-edge-strong);
+}
+.meridian-workflow-node[data-status="waitingMemory"] {
+  border-style: dashed;
+  border-color: var(--meridian-edge-strong);
+}
+.meridian-workflow-node[data-waiting="true"] {
+  border-color: var(--meridian-amber-mark);
+}
+.meridian-workflow-node[data-disabled="true"] {
+  color: var(--meridian-text-faint);
+  border-style: dashed;
+}
+.meridian-workflow-node .react-flow__handle {
+  inline-size: var(--meridian-workflow-canvas-space-3);
+  block-size: var(--meridian-workflow-canvas-space-3);
+  border: 1px solid var(--meridian-edge-strong);
+  border-radius: 50%;
+  background: var(--meridian-surface-raised);
+}
+.meridian-workflow-node .react-flow__handle[data-tool="true"] {
+  border-radius: 0;
+  border-color: var(--meridian-accent);
+}
+.meridian-workflow-node .react-flow__handle span {
+  position: absolute;
+  inset-inline-start: 100%;
+  inset-block-end: 100%;
+  white-space: nowrap;
+  pointer-events: none;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-workflow-canvas-text-xs);
+}
+.meridian-workflow-note-grip {
+  block-size: var(--meridian-workflow-canvas-space-3);
+  background: var(--meridian-edge-strong);
+  cursor: grab;
+}
+.meridian-workflow-note {
+  block-size: calc(100% - var(--meridian-workflow-canvas-space-3));
+  inline-size: 100%;
+  resize: none;
+}
+.meridian-workflow-triggers {
+  position: absolute;
+  inset: var(--meridian-space-4);
+  margin: auto;
+  background: var(--meridian-surface-raised);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-lg);
+  padding: var(--meridian-space-4);
+  max-inline-size: 45rem;
+  block-size: fit-content;
+  max-block-size: 90%;
+  overflow: auto;
+}
+.meridian-workflow-triggers h2 {
+  margin: 0;
+}
+.meridian-workflow-triggers > div {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 14rem), 1fr));
+  gap: var(--meridian-space-2);
+}
+.meridian-workflow-fields label {
+  display: flex;
+  flex-flow: row wrap;
+  gap: var(--meridian-space-1);
+  align-items: center;
+  min-inline-size: 0;
+}
+.meridian-workflow-fields :is(input:not([type="checkbox"]), select, textarea) {
+  inline-size: 100%;
+}
+.meridian-workflow-fields textarea {
+  min-block-size: 5rem;
+  resize: vertical;
+}
+.meridian-workflow-fields .meridian-workflow-code {
+  min-block-size: 10rem;
+  font-family: var(--meridian-font-mono);
+}
+.meridian-workflow-fields pre,
+.meridian-workflow-popup pre {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.meridian-workflow-schema .meridian-workflow-schema {
+  padding-inline-start: var(--meridian-space-3);
+}
+.meridian-workflow-schema button {
+  font-family: var(--meridian-font-mono);
+  cursor: grab;
+}
+.meridian-workflow-validation {
+  display: flex;
+  gap: var(--meridian-space-3);
+  flex-wrap: wrap;
+  max-block-size: 7rem;
+  overflow: auto;
+  color: var(--meridian-text-muted);
+}
+.meridian-workflow-reason {
+  position: absolute;
+  inset: auto var(--meridian-space-2) var(--meridian-space-2);
+  padding: var(--meridian-space-1);
+  background: var(--meridian-surface-raised);
+}
+.meridian-workflow-reason,
+.meridian-workflow-validation strong,
+.meridian-workflow-fields [role="alert"] {
+  color: var(--meridian-red-text);
+}

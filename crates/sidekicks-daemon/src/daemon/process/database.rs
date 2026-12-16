@@ -550,6 +550,9 @@ fn session_projection_statements(
 ) -> Result<Vec<WriteStatement>, ProjectionError> {
     let mut statements = directory_statements_for(&DirectoryEvent::from(envelope))?;
     statements.extend(agents_projection_statements(envelope)?);
+    statements.extend(sidekicks_provider::cloud::projection::cloud_statement(
+        envelope,
+    )?);
     statements.extend(question_projection_statements(envelope));
     statements.extend(attention_projection_statements(envelope)?);
     statements.extend(usage_turn_projection_statements(

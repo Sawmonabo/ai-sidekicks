@@ -1,0 +1,10 @@
+.meridian-catalog-failure {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-2);
+  min-inline-size: 0;
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+}

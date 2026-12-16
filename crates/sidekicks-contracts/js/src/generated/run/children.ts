@@ -135,8 +135,8 @@ export interface AgentChildRunSteerRequest {
    */
   clientIdempotencyKey: string;
   /**
-   * A retry of the child's steer that reads not delivered, with its own words: it goes again as
-   * a new message at the end of the child's queue, and the failed one reads `superseded`.
+   * An edit replaces a queued message in place. A retry with the failed message's own words
+   * goes to the end of the queue, and the failed one reads `superseded`.
    */
   replacesQueueItemId?: QueueItemId;
 }

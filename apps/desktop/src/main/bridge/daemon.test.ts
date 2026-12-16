@@ -56,6 +56,20 @@ describe("a window's file tokens", () => {
     const attachRef = filePathRefs.mint(WINDOW, "attach", folder);
     const repoMountId = randomUUID();
     const clone = { url: "https://example.org/app.git", clientIdempotencyKey: randomUUID() };
+    const preview = REPO_METHOD_DESCRIPTORS["project.clone.folder.read"].method;
+    const start = REPO_METHOD_DESCRIPTORS["project.clone.start"].method;
+    const minted = answerFilePathAsk(services, WINDOW, {
+      kind: "filePaths.mint",
+      askId: 3,
+      windowId: WINDOW.id,
+      method: preview,
+      params: {},
+      value: { folder, source: "setting" },
+    });
+    if (minted.kind !== "filePaths.minted") {
+      throw new Error("Expected a clone parent");
+    }
+    const parent = minted.fileRefs[folder] ?? expect.fail("Missing clone parent");
 
     for (const [method, paramsWith] of [
       [SUBMIT, (path: string) => submitWith(path, folderRef)],
@@ -64,14 +78,8 @@ describe("a window's file tokens", () => {
         (localPath: string) => ({ repoMountId, localPath }),
       ],
       [REPO_METHOD_DESCRIPTORS["repoMount.attach"].method, (localPath: string) => ({ localPath })],
-      [
-        REPO_METHOD_DESCRIPTORS["project.clone.folder.read"].method,
-        (parentFolder: string) => ({ parentFolder }),
-      ],
-      [
-        REPO_METHOD_DESCRIPTORS["project.clone.start"].method,
-        (parentFolder: string) => ({ ...clone, parentFolder }),
-      ],
+      [preview, (parentFolder: string) => ({ parentFolder })],
+      [start, (parentFolder: string) => ({ ...clone, parentFolder })],
     ] as const) {
       const swap = (path: string) =>
         answerFilePathAsk(services, WINDOW, {
@@ -81,12 +89,13 @@ describe("a window's file tokens", () => {
           method,
           params: paramsWith(path),
         });
-      expect(swap(folderRef)).toStrictEqual({
+      expect(swap(method === start ? parent : folderRef)).toStrictEqual({
         kind: "filePaths.swapped",
         askId: 4,
         params: paramsWith(folder),
-        readsReply: false,
+        readsReply: method === preview,
       });
+      expect(() => swap(method === start ? folderRef : parent)).toThrow(TypeError);
       expect(() => swap(folder)).toThrow(TypeError);
       expect(() => swap(attachRef)).toThrow(TypeError);
     }

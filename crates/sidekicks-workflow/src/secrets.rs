@@ -3,6 +3,7 @@
 //! run's resolved values from what it records. The daemon's table records a secret's place and
 //! name; a value leaves the daemon only into the step that resolves it.
 
+pub mod records;
 pub mod redaction;
 pub mod resolution;
 pub mod store;

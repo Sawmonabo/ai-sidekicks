@@ -11,6 +11,7 @@
 use std::error::Error;
 use std::sync::Arc;
 
+use super::agent::LeadOpening;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -35,8 +36,7 @@ use sidekicks_provider::runtime_binding::store::{
     RuntimeBinding, RuntimeBindingRelaunch, mint_runtime_binding_id,
 };
 use sidekicks_session::agent_tree::reattach::read_helpers_to_reattach;
-use sidekicks_session::console_state::read_session_mode;
-use sidekicks_session::directory::provider_port::OpeningToolServers;
+use sidekicks_session::directory::provider_port::OpeningSource;
 use sidekicks_session::idle_sleep::kept_schedules::read_session_schedules;
 use sidekicks_session::idle_sleep::openings::{
     SessionProcessWaker, SessionStartTurn, take_start_turn,
@@ -146,26 +146,28 @@ impl ProviderSessions {
         // The resume runs on the account the leg ran on, with the tool servers it stored, both read
         // back from its spawn record; a switch keeps that set current, so none is composed afresh.
         let is_targeted = lead.is_some();
-        let opening = self
+        let mut opening = self
             .compose(
                 session_id,
                 lead,
                 leg.spawn_config.provider_account_id.clone(),
-                OpeningToolServers::Stored(leg.spawn_config.tool_servers.clone()),
+                OpeningSource::Stored(leg.spawn_config.tool_servers.clone()),
             )
             .await?;
         let execution_posture = posture_of(session_id, &opening)?;
-        let (mode, kept_schedules, live_runs) = self
+        let agent_id = opening.create_params.agent_id;
+        let (settings, kept_schedules, live_runs) = self
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, ProviderSessionError>((
-                    read_session_mode(reader, &session_id)?,
+                    LeadOpening::read(reader, session_id, agent_id)?,
                     read_session_schedules(reader, session_id)?,
                     RunStateReader::new(reader).list_live_run_resumes(&session_id)?,
                 ))
             })
             .await?;
+        settings.apply(self, &mut opening).await?;
         let mut params = compose_resume_session_params(
             session_id,
             opening.create_params.agent_id,
@@ -174,11 +176,13 @@ impl ProviderSessions {
             opening.create_params.model,
             opening.create_params.larger_window,
             opening.create_params.effort,
-            mode,
+            opening.create_params.mode,
             execution_posture.clone(),
             opening.create_params.options,
             opening.create_params.row_values,
             opening.create_params.callback_tools,
+            opening.create_params.agent_pack,
+            opening.create_params.agent_settings,
             opening.create_params.subagent_policy,
             opening.create_params.auto_compact_percent,
             kept_schedules,
@@ -492,7 +496,7 @@ impl ProviderSessions {
                     .map_err(|cause| ProviderSessionError::OrphanedAnswers { session_id, cause })?;
                 let named_run_ids = runs.iter().map(|run| run.run_id).collect();
                 // No process was started, so an untaken run has none to close.
-                self.take_resumed_runs(Arc::clone(&driver), session_id, runs)
+                self.take_resumed_runs(Arc::clone(&driver), session_id, runs, false)
                     .await?;
                 return Ok((
                     None,
@@ -574,7 +578,7 @@ impl ProviderSessions {
         // on the resumed process ahead of its settlement. A failure from here on gives nothing
         // back: a continue the lead did not take was given back above, and one it took reached it.
         let taken = self
-            .take_resumed_runs(Arc::clone(&driver), session_id, runs)
+            .take_resumed_runs(Arc::clone(&driver), session_id, runs, true)
             .await;
         let is_binding_recorded = binding_id == minted_id;
         if is_binding_recorded {
@@ -689,11 +693,19 @@ impl ProviderSessions {
         driver: Arc<dyn ProviderDriver>,
         session_id: SessionId,
         runs: Vec<ResumedRunAnswer>,
+        has_process: bool,
     ) -> Result<(), ProviderSessionError> {
         self.deps
             .resumed_runs
             .require_port()?
-            .take_resumed_runs(driver, ResumedRuns { session_id, runs })
+            .take_resumed_runs(
+                driver,
+                ResumedRuns {
+                    session_id,
+                    has_process,
+                    runs,
+                },
+            )
             .await
             .map_err(|cause| ProviderSessionError::ResumedRuns { session_id, cause })
     }

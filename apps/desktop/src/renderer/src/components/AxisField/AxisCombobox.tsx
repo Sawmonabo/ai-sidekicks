@@ -15,6 +15,8 @@ export interface AxisComboboxProps {
   readonly label: string;
   /** The provider-published choices. `undefined` or empty renders nothing (see the header). */
   readonly options: readonly string[] | undefined;
+  /** The words for a choice when its stored value is an id or a provider spelling. */
+  readonly labelOf?: (value: string) => string;
   readonly value: string | undefined;
   readonly onValueChange: (value: string | undefined) => void;
   /** Where popups portal. The frame's overlay root; `undefined` is its own window's body. */
@@ -31,6 +33,7 @@ export function AxisCombobox(props: AxisComboboxProps): React.JSX.Element | null
   if (options === undefined || options.length === 0) {
     return null;
   }
+  const labelOf = props.labelOf ?? ((value: string) => value);
   return (
     <label className="meridian-axis-field meridian-form__field">
       <span className="meridian-form__label">
@@ -45,6 +48,7 @@ export function AxisCombobox(props: AxisComboboxProps): React.JSX.Element | null
       <Combobox.Root
         items={options as string[]}
         value={props.value ?? null}
+        itemToStringLabel={labelOf}
         onValueChange={(next: string | null) => props.onValueChange(next ?? undefined)}
       >
         <Combobox.Trigger className="meridian-axis-field__trigger meridian-form__input">
@@ -64,7 +68,7 @@ export function AxisCombobox(props: AxisComboboxProps): React.JSX.Element | null
           <Combobox.List className="meridian-axis-field__list">
             {options.map((option) => (
               <Combobox.Item key={option} value={option} className="meridian-axis-field__option">
-                {option}
+                {labelOf(option)}
               </Combobox.Item>
             ))}
           </Combobox.List>

@@ -464,6 +464,8 @@ fn sessions_named(event: &CommittedEvent) -> Result<Vec<SessionId>, serde_json::
         | SessionEventType::AgentRunContextWindowExceeded
         | SessionEventType::AgentRunStepLimitReached
         | SessionEventType::AgentRunTokenLimitReached
+        | SessionEventType::AgentRunRecoveryRequested
+        | SessionEventType::AgentRunRecoveryStepsUnseen
         | SessionEventType::AgentRunRecoveryStepsAdded
         | SessionEventType::AgentRunRecoveryResolved
         | SessionEventType::AgentRunRefusalChoiceRequested
@@ -552,6 +554,7 @@ fn sessions_named(event: &CommittedEvent) -> Result<Vec<SessionId>, serde_json::
         | SessionEventType::SessionWaitingChangesChanged
         | SessionEventType::SessionAddedFoldersChanged
         | SessionEventType::TerminalControlChanged
+        | SessionEventType::CloudTaskCheckpointed
         | SessionEventType::CloudTaskUpdated
         | SessionEventType::ApprovalRequested
         | SessionEventType::ApprovalApproved

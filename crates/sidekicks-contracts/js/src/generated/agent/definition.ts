@@ -285,11 +285,11 @@ export interface AgentDefinitionBindingsDraft {
   /**
    * The default binding.
    */
-  default: AgentProviderBinding;
+  default: AgentListedProviderBinding;
   /**
    * One binding per further provider.
    */
-  overrides?: AgentProviderBinding[];
+  overrides?: AgentListedProviderBinding[];
 }
 /**
  * A definition's bindings as the list serves them, each provider bound once.
@@ -412,6 +412,19 @@ export interface AgentDefinition {
   updatedAt: WireInstant;
 }
 /**
+ * One execution provider's identifier and the exact words that mention it.
+ */
+export interface AgentDefinitionCallForm {
+  /**
+   * Name reported by an active child.
+   */
+  identifier: string;
+  /**
+   * Name with the driver's mention prefix.
+   */
+  text: string;
+}
+/**
  * One definition as the list serves it: the record, where it lives, and its provider facts,
  * none excluding another, since an orphaned record can also carry a load error.
  */
@@ -476,6 +489,12 @@ export interface AgentDefinitionListEntry {
    */
   updatedAt: WireInstant;
   /**
+   * The exact invocation spelling in each provider's session.
+   */
+  callForms: {
+    [k: string]: AgentDefinitionCallForm | undefined;
+  };
+  /**
    * Which files it came from.
    */
   origin: AgentDefinitionOrigin;
@@ -504,6 +523,10 @@ export interface AgentDefinitionListEntry {
    * The WSL 2 distribution the file is in, its path in Linux form; absent elsewhere.
    */
   place?: WslPlace;
+  /**
+   * The memory folder left in place on deletion, when its location is known.
+   */
+  memoryPath?: string;
   /**
    * A provider's file was renamed or deleted outside the app; the record keeps its extras
    * until it is reattached or discarded.
@@ -540,6 +563,24 @@ export interface AgentResolvedConfiguration {
    * The tool allowlist as applied.
    */
   toolAllowlist: string[] | null;
+  /**
+   * The hooks in effect at start.
+   */
+  hooks: {
+    [k: string]: AgentHookGroup[] | undefined;
+  } | null;
+  /**
+   * The memory scope in effect at start.
+   */
+  memoryScope: AgentMemoryScope | null;
+  /**
+   * The packed name whose notes follow this agent across providers and restarts.
+   */
+  memoryName: string | null;
+  /**
+   * The agent's own turn limit.
+   */
+  turnCap: number | null;
   /**
    * The instructions as applied.
    */
@@ -822,7 +863,9 @@ export interface AgentDefinitionUpdateRefusedDetails {
 export {
   validateAgentAccentHue,
   validateAgentDefinitionId,
+  validateAgentHookGroup,
   validateAgentId,
+  validateAgentMemoryScope,
   validateAgentProviderBinding,
   validateAgentResolvedConfiguration,
 } from "../checks/agent/definition.js";

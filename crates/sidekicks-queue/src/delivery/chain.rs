@@ -223,7 +223,7 @@ impl QueueDelivery {
         {
             let mut state = self.lock_state();
             if state.is_hand_stopped_by_interrupt(run_id, payload.rank)
-                || state.is_lead_held_beyond(session_id, behind_hold)
+                || (item.goes_to_lead() && state.is_lead_held_beyond(session_id, behind_hold))
             {
                 state.forget_hand(&item.id);
                 return Ok(());
@@ -284,7 +284,8 @@ impl QueueDelivery {
             let mut state = self.lock_state();
             let is_lead_held = state.lead_holds.contains_key(&session_id);
             let (stopped, sent): (Vec<_>, Vec<_>) = hands.into_iter().partition(|hand| {
-                is_lead_held || state.is_hand_stopped_by_interrupt(run_id, hand.payload.rank)
+                (is_lead_held && hand.item.goes_to_lead())
+                    || state.is_hand_stopped_by_interrupt(run_id, hand.payload.rank)
             });
             for hand in &stopped {
                 state.forget_hand(&hand.item.id);
@@ -454,7 +455,11 @@ impl QueueDelivery {
                     self.continue_if_interrupted(session_id, handed.run_id)
                         .await
                 }
-                HandRoute::Continue { is_kept: true, .. } => match item {
+                HandRoute::Continue { is_kept: true, .. }
+                | HandRoute::Continue {
+                    waits_for_hook: true,
+                    ..
+                } => match item {
                     Some(item) if item.state == RecordedQueueItemState::Queued => {
                         self.record_admission(&item, run_id).await
                     }

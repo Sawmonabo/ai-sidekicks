@@ -7,7 +7,9 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use sidekicks_contracts::agent::definition::binding::{AgentListedBindings, ProviderToken};
+use sidekicks_contracts::agent::definition::binding::{
+    AgentListedBindings, AgentListedProviderBinding, ProviderToken, SupportedListedBinding,
+};
 use sidekicks_contracts::agent::definition::{
     AGENT_REASON_MAX_LEN, AgentAccentHue, AgentHooks, AgentMemoryScope, ProviderLoadError, ToolName,
 };
@@ -24,7 +26,7 @@ pub mod ours;
 
 /// The mode a new agent file is made with, less the umask: the person's to read and write, every
 /// other account's to read, as an editor makes a file.
-const NEW_AGENT_FILE_MODE: u32 = 0o644;
+pub(super) const NEW_AGENT_FILE_MODE: u32 = 0o644;
 
 /// One agent file read into the record's shape: what its form holds, and `None` or empty for what
 /// it has no place for, which the record beside the file supplies.
@@ -38,9 +40,8 @@ pub struct AgentFileRecord {
     pub icon: Option<NonEmptyText>,
     /// The hue; only this product's own file holds one.
     pub accent_hue: Option<AgentAccentHue>,
-    /// The bindings: every binding in this product's own file, and in a provider's file its
-    /// provider's binding where the file names a model; `None` where the file names none.
-    pub bindings: Option<AgentListedBindings>,
+    /// The default binding and its overrides. A native file can inherit the provider model.
+    pub bindings: AgentListedBindings,
     /// The instructions: the Markdown body, or a role file's developer instructions.
     pub instructions: String,
     /// The goal; only this product's own file holds one.
@@ -53,6 +54,29 @@ pub struct AgentFileRecord {
     pub hooks: Option<AgentHooks>,
     /// Where its memory lives.
     pub memory_scope: Option<AgentMemoryScope>,
+}
+
+/// A provider file can name an effort while leaving its model to the provider.
+pub(super) fn native_binding(
+    provider: &ProviderId,
+    model: Option<ProviderToken>,
+    effort: Option<ProviderToken>,
+) -> AgentListedBindings {
+    AgentListedBindings {
+        default: AgentListedProviderBinding::Supported(SupportedListedBinding {
+            provider_name: provider.clone(),
+            unsupported_provider_name: None,
+            model_id: model.unwrap_or_else(|| {
+                ProviderToken::new(super::resolver::INHERIT_MODEL.to_owned()).expect("inherit fits")
+            }),
+            provider_account_id: None,
+            effort,
+            output_speed: None,
+            options: None,
+            larger_window: None,
+        }),
+        overrides: Vec::new(),
+    }
 }
 
 /// The fields one edit changes: `None` leaves a field's key as the file has it, and an inner

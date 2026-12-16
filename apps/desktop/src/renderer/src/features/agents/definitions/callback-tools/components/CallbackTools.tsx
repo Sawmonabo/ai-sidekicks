@@ -1,41 +1,98 @@
-// Which daemon-hosted tools an agent can reach. Two states never merge: registry withheld (the
-// daemon's approval service is not running, or its tool route does not serve the tools to the
-// provider, so a stray invocation is denied), and exposed. The registry is never synthesized from
-// observed tool rows.
-
 import "./CallbackTools.css";
 
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
-import { CallbackToolRows } from "./CallbackToolRows.js";
-import { type CallbackToolRegistryReading } from "../registry.js";
+import { useEffect } from "react";
+import type { CallbackToolEntry } from "@ai-sidekicks/contracts/callback-tool";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
+import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 
-/** What the daemon-hosted tools section renders from: the registry. */
+/** The definition holds tool names. A read-only definition supplies no toggle. */
 export interface CallbackToolsProps {
-  /**
-   * What the registry read settled on, or `undefined` while in flight. A discriminated reading
-   * rather than a list beside a flag, which would admit combinations that mean neither.
-   */
-  readonly registry: CallbackToolRegistryReading | undefined;
+  readonly selected: readonly string[];
+  readonly onToggle?: ((name: string) => void) | undefined;
+  readonly onListed: (names: readonly string[] | undefined) => void;
 }
 
-/** The daemon-hosted tools section: reading, withheld, or exposed, never merged. */
-export function CallbackTools(props: CallbackToolsProps): React.JSX.Element {
-  if (props.registry === undefined) {
-    return <Nothing kind="not-loaded" placement="block" title="Loading…" />;
+/** Lists the tools the daemon offers and reports their names for the editor's unknown picks. */
+export function CallbackTools({
+  selected,
+  onToggle,
+  onListed,
+}: CallbackToolsProps): React.JSX.Element {
+  const bridge = usePlatformBridge();
+  const clock = useBridgeClock();
+  const { read, state } = useWindowTriggeredRead(
+    bridge.transportReconnect,
+    bridge,
+    undefined,
+    () =>
+      new PushDrivenRead<readonly CallbackToolEntry[]>({
+        clock,
+        origin: "agent.callbackTool.list",
+        read: async (signal) =>
+          unwrapDaemonReply(await callDaemon(bridge, "agent.callbackTool.list", {}, { signal }))
+            .tools,
+        subscribe: () => () => undefined,
+        shouldRetryFailedReads: true,
+      }),
+  );
+  const tools = state.kind === "loaded" ? state.value : undefined;
+  useEffect(() => {
+    onListed(tools?.map((tool) => tool.name));
+  }, [tools, onListed]);
+  if (state.kind === "not-loaded") {
+    return <LoadingNotice clock={clock} title="Loading…" />;
   }
-  if (props.registry.kind === "withheld") {
+  if (state.kind === "failed") {
     return (
-      <div className="meridian-callback-tools">
-        <p className="meridian-callback-tools__note">
-          A sidekick cannot use these tools yet, and a call to one is denied.
-        </p>
-        <CallbackToolRows tools={props.registry.tools} deniedTone />
-      </div>
+      <InlineRefusal
+        code={state.refusal.code}
+        detail="Couldn't load callback tools"
+        isQuiet
+        onTryAgain={
+          state.retryStanding === "spent"
+            ? () => {
+                read.refresh("user-request");
+              }
+            : undefined
+        }
+        attempt={state.refusal}
+      />
     );
   }
   return (
-    <div className="meridian-callback-tools">
-      <CallbackToolRows tools={props.registry.tools} />
-    </div>
+    <ul className="meridian-callback-tools">
+      {state.value.map(({ name, label, description }) => {
+        const checked = selected.includes(name);
+        const words = callbackToolLabel(name, label);
+        if (onToggle === undefined && !checked) {
+          return null;
+        }
+        return (
+          <li key={name}>
+            {onToggle === undefined ? (
+              words
+            ) : (
+              <label>
+                <input
+                  type="checkbox"
+                  checked={checked}
+                  onChange={() => {
+                    onToggle(name);
+                  }}
+                />
+                {words}
+              </label>
+            )}
+            <span>{description}</span>
+          </li>
+        );
+      })}
+    </ul>
   );
 }

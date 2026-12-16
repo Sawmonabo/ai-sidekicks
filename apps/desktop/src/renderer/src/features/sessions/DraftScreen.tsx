@@ -1,108 +1,121 @@
-import { createElement, useEffect } from "react";
+import { createElement } from "react";
+import { useStore } from "zustand";
 
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { refusalCause } from "#renderer/lib/code-words.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import {
   findComposerRenderers,
   type DraftComposerProps,
 } from "#renderer/registries/composer/registry.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
 import { CloneLine } from "./clone/components/CloneLine.js";
-import { sessionDraftAt, type SessionDraft } from "./destination-acts.js";
-import { useSessionStartFlight } from "./hooks/useSessionStartFlight.js";
-import { useDraftLead } from "./lead/hooks/useDraftLead.js";
-import { pendingCreate } from "./new-session/create.js";
+import { sessionDraftAt, type CloneDraft, type SessionDraft } from "./destination-acts.js";
+import { useDraftStart } from "./hooks/useDraftStart.js";
 import { SessionFrame } from "./SessionFrame.js";
 import { SessionsScreen } from "./SessionsScreen.js";
-import { startSession } from "./start.js";
 
 /** A draft is local to its originating window. A stale address opens the empty sessions view. */
 export function DraftScreen(context: ScreenContext): React.JSX.Element {
   const { route } = context;
   const draft = route.kind === "draft" ? sessionDraftAt(context, route.draftId) : undefined;
-  return draft === undefined ? (
-    <SessionsScreen frameStore={context.frameStore} />
+  if (draft === undefined) {
+    return <SessionsScreen frameStore={context.frameStore} />;
+  }
+  return draft.isClone ? (
+    <CloneConversation context={context} draft={draft} />
   ) : (
-    <DraftConversation context={context} draft={draft} />
+    <UnsentConversation context={context} draft={draft} />
+  );
+}
+
+interface ConversationProps {
+  readonly context: ScreenContext;
+  readonly draft: SessionDraft;
+}
+
+function UnsentConversation({ context, draft }: ConversationProps): React.JSX.Element {
+  const { choice, flight, start } = useDraftStart(context, draft);
+  return (
+    <DraftConversation
+      context={context}
+      draft={draft}
+      providerName={choice.lead?.providerName}
+      controls={choice.chips}
+      compaction={choice.compaction}
+      start={start}
+      isStartingSession={flight.isOutstanding}
+      workingLine={choice.notice}
+    />
+  );
+}
+
+function CloneConversation({
+  context,
+  draft,
+}: {
+  readonly context: ScreenContext;
+  readonly draft: CloneDraft;
+}): React.JSX.Element {
+  const view = useStore(draft.view.readable);
+  const refusal = view?.refusal;
+  return (
+    <DraftConversation
+      context={context}
+      draft={draft}
+      providerName={view?.providerName}
+      controls={view?.chips}
+      compaction={view?.compaction}
+      start={undefined}
+      isStartingSession={view?.isOutstanding === true}
+      workingLine={
+        <>
+          {view?.notice}
+          <CloneLine
+            bridge={context.bridge}
+            frameStore={context.frameStore}
+            projectId={draft.project.projectId}
+          />
+          {refusal === undefined ? null : (
+            <InlineRefusal
+              code={refusal.code}
+              detail={refusedActWords("start session", refusal)}
+              attempt={refusal}
+              onTryAgain={view?.retry}
+              isQuiet
+            />
+          )}
+        </>
+      }
+    />
   );
 }
 
 function DraftConversation({
   context,
   draft,
-}: {
-  readonly context: ScreenContext;
-  readonly draft: SessionDraft;
-}): React.JSX.Element {
+  workingLine,
+  ...composer
+}: ConversationProps &
+  Pick<
+    DraftComposerProps,
+    "providerName" | "controls" | "compaction" | "start" | "isStartingSession"
+  > & {
+    readonly workingLine: React.ReactNode;
+  }): React.JSX.Element {
   const { bridge, draftStore, frameStore, route } = context;
-  const { draftId, held, project } = draft;
+  const { draftId, project } = draft;
   const clock = useClock();
-  const { recheckDirectory } = useAttention();
-  const flight = useSessionStartFlight(held);
-  const choice = useDraftLead({
-    bridge,
-    frameStore,
-    project,
-    held,
-    disabled: flight.isOutstanding,
-  });
-  // Only a person's pick overrides the driver's fresh reading at session creation.
-  const controls = choice.explicitControls;
-  const request = pendingCreate({
-    project,
-    defaultCheckout: choice.defaultCheckout,
-    lead: choice.lead,
-    permissionLevel: controls.permissionLevel,
-    sessionMode: controls.sessionMode,
-  });
-  const start: DraftComposerProps["start"] =
-    flight.isOutstanding || request === undefined
-      ? undefined
-      : (promote) => startSession({ context, draft, flight, request, recheckDirectory, promote });
-
   const renderers = findComposerRenderers();
   if (renderers === undefined) {
     throw new Error("No composer is registered for new sessions.");
   }
-  const startClone =
-    draft.isClone && start !== undefined
-      ? () => {
-          void start((store) => {
-            renderers.promote({ draftStore, draftId }, bridge, store, clock);
-          });
-        }
-      : undefined;
-  // Clone is an explicit submit. Start once its lead is ready, then wait for a person's retry.
-  useEffect(() => {
-    if (!flight.hasStarted) {
-      startClone?.();
-    }
-  });
-
-  const { refusal } = flight;
   return (
     <SessionFrame
-      context={context}
       sessionId={undefined}
       draftShape={project === undefined ? "chat" : "project"}
-      workingLine={
-        <>
-          {choice.notice}
-          {draft.isClone ? <CloneLine bridge={bridge} projectId={draft.project.projectId} /> : null}
-          {draft.isClone && refusal !== undefined ? (
-            <InlineRefusal
-              code={refusal.code}
-              detail={`Couldn't start session · ${refusalCause(refusal.code, refusal.reason, refusal.detail)}`}
-              attempt={refusal}
-              onTryAgain={startClone}
-              isQuiet
-            />
-          ) : null}
-        </>
-      }
+      workingLine={workingLine}
       transcript={
         <ErrorBoundary regionName="conversation" clock={clock}>
           {createElement(renderers.draftMessages, { draftStore, draftId })}
@@ -115,9 +128,8 @@ function DraftConversation({
         route,
         draftId,
         projectName: project?.name,
-        controls: choice.chips,
-        boundPercent: choice.boundPercent,
-        start: draft.isClone ? undefined : start,
+        projectId: project?.projectId,
+        ...composer,
       })}
     />
   );

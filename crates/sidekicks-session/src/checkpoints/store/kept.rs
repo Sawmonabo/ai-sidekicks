@@ -12,6 +12,7 @@ use sidekicks_contracts::event::envelope::EventCategory;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::event_cursor::{
     SessionEventCursorUnresolvable, decode_event_cursor,
 };
@@ -20,18 +21,108 @@ use sidekicks_contracts::session::restore::{SessionRestoreTarget, SnapshotId};
 use sidekicks_contracts::transcript::turn_attribution::{
     SupersededTurns, TURN_END_EVENT_TYPES, transcript_run_stamp_at,
 };
+use sidekicks_contracts::turn::ProviderTurnId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_store::database::sql_list::sql_list_of;
-use sidekicks_store::database::stored_column::{safe_int_column, text_column};
-use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
+use sidekicks_store::database::stored_column::{
+    optional_text_column, safe_int_column, text_column,
+};
+use sidekicks_store::events::session::read::{
+    DamagedFromSequenceReader, readable_event_sql, session_read_bound,
+};
 
-use super::{Checkpoint, ReachedBindings, StoredCheckpoint, stored_checkpoint_of};
+use super::{
+    Checkpoint, CheckpointBoundary, ReachedBindings, StoredCheckpoint, stored_checkpoint_of,
+};
 use crate::run::superseded::{
     StoredRollbackMismatchError, SupersededTurnsReadError, read_superseded_turns,
 };
 
+// The provider's id of the turn of `@run_id` numbered `@turn_number` that the message at
+// `@message_sequence` opened or steered: the start of that number nearest the message, since a
+// prompt's turn starts just after it and a steer's turn last started before it.
+static PROVIDER_TURN_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT json_extract(started.payload, '$.providerTurnId')
+  FROM session_events AS started
+  WHERE started.session_id = @session_id AND started.run_id = @run_id AND started.type = '{}'
+    AND {}
+    AND json_extract(started.payload, '$.turnNumber') = @turn_number
+  ORDER BY abs(started.sequence - @message_sequence)
+  LIMIT 1",
+        SessionEventType::AgentTurnStarted.as_str(),
+        readable_event_sql("started"),
+    )
+});
+
+/// The queue id recorded in the provider's conversation. Copying a conversation keeps that
+/// id even though the fork has queue entries of its own.
+pub fn read_provider_message_id(
+    reader: &Connection,
+    item: QueueItemId,
+) -> rusqlite::Result<QueueItemId> {
+    reader
+        .prepare_cached("SELECT coalesce(provider_message_id, id) FROM queue_items WHERE id = ?1")?
+        .query_row([item.to_string()], |row| {
+            text_column(row, 0, |text| QueueItemId::new(&text))
+        })
+}
+
+/// The provider's id of the turn `checkpoint`'s message opened or steered, where its start recorded
+/// one.
+pub fn read_provider_turn_id(
+    reader: &Connection,
+    read_damaged: &DamagedFromSequenceReader,
+    session_id: SessionId,
+    checkpoint: &Checkpoint,
+) -> rusqlite::Result<Option<ProviderTurnId>> {
+    Ok(reader
+        .prepare_cached(&PROVIDER_TURN_SQL)
+        .and_then(|mut statement| {
+            statement
+                .query_row(
+                    named_params! {
+                        "@session_id": session_id.text().as_str(),
+                        "@run_id": checkpoint.run_id.text().as_str(),
+                        "@turn_number": i64::from(checkpoint.turn_number),
+                        "@message_sequence": i64::from(checkpoint.message_sequence),
+                        "@read_bound": session_read_bound(read_damaged, &session_id, None),
+                    },
+                    |row| optional_text_column(row, 0, ProviderTurnId::new),
+                )
+                .optional()
+        })?
+        .flatten())
+}
+
+// The session's lead runs made after `@run_id` that have left `queued`, oldest first: a run id is
+// a UUIDv7, so the ids' order is the order the runs were made.
+static LATER_LEAD_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT run_id FROM runs
+  WHERE session_id = @session_id
+    AND parent_run_id IS NULL
+    AND state <> '{}'
+    AND run_id > @run_id
+  ORDER BY run_id",
+        <&'static str>::from(RunState::Queued)
+    )
+});
+
 const CHECKPOINT_BY_ID_SQL: &str =
     select_checkpoints!("WHERE checkpoint_id = @checkpointId AND session_id = @sessionId");
+
+// A cloud prompt has no local turn. The local conversation is restored to the preceding
+// prompt the lead took, even when cloud delivery wrote no checkpoint.
+static CLOUD_MESSAGE_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT EXISTS (SELECT 1 FROM session_events AS sent WHERE session_id = @sessionId
+       AND sequence = @messageSequence AND type = '{}' AND {}
+       AND json_extract(payload, '$.cloudTask') IS NOT NULL)",
+        SessionEventType::UserMessageSent.as_str(),
+        readable_event_sql("sent")
+    )
+});
 
 const CHECKPOINT_BY_MESSAGE_SQL: &str =
     select_checkpoints!("WHERE session_id = @sessionId AND message_sequence = @messageSequence");
@@ -113,6 +204,7 @@ static LEAD_MESSAGE_BEFORE_SQL: LazyLock<String> = LazyLock::new(|| {
   WHERE kept.session_id = @sessionId AND kept.message_sequence < @messageSequence
     AND runs.parent_run_id IS NULL AND sent.type = '{sent}'
     AND json_extract(sent.payload, '$.queueItemId') IS NOT NULL AND {readable_sent}
+    AND json_extract(sent.payload, '$.cloudTask') IS NULL
     AND NOT EXISTS (SELECT 1 FROM rollbacks WHERE rollbacks.run_id = kept.run_id
       AND rollbacks.rewound_epoch >= kept.epoch AND rollbacks.point < kept.position)
   ORDER BY kept.message_sequence DESC LIMIT 1",
@@ -160,6 +252,109 @@ impl From<SupersededTurnsReadError> for CheckpointReadError {
     }
 }
 
+// When the provider recorded work after the last local turn, the end capture is the only
+// checkpoint. The start and the last steer are both needed: one names the saved tree, the other
+// is the last run position kept by the rollback.
+fn after_turn(
+    connection: &Connection,
+    read_damaged: impl Fn(&SessionId) -> Option<i64>,
+    pressed: &Checkpoint,
+) -> Result<Option<StoredCheckpoint>, CheckpointReadError> {
+    static END: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT event.sequence FROM session_events AS event
+         WHERE event.session_id = @session AND event.run_id = @run AND event.type IN ({})
+           AND json_extract(event.payload, '$.turnNumber') = @turn AND {}
+         ORDER BY event.sequence DESC LIMIT 1",
+            sql_list_of(TURN_END_EVENT_TYPES),
+            readable_event_sql("event")
+        )
+    });
+    let session_id = pressed.session_id;
+    let later = pressed.later_runs(connection)?;
+    let reached = checkpoints_reached_from(connection, &read_damaged, session_id, pressed, &later)?;
+    let mut last_position = pressed.turn.position;
+    let next = reached
+        .into_iter()
+        .filter(|next| {
+            let point = &next.checkpoint;
+            if point.run_id == pressed.run_id && point.turn_number == pressed.turn_number {
+                if point.turn.position.0 > last_position.0 {
+                    last_position = point.turn.position;
+                }
+                false
+            } else {
+                true
+            }
+        })
+        .min_by_key(|next| {
+            let point = &next.checkpoint;
+            (point.run_id, point.turn_number, point.turn.position.0)
+        });
+    if next.is_some() {
+        return Ok(next);
+    }
+    let Some(end) = connection
+        .prepare_cached(&END)?
+        .query_row(
+            named_params! {
+                "@session": session_id.text().as_str(),
+                "@run": pressed.run_id.text().as_str(),
+                "@turn": i64::from(pressed.turn_number),
+                "@read_bound": session_read_bound(read_damaged, &session_id, None),
+            },
+            |row| safe_int_column(row, 0),
+        )
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let opening =
+        turn_start_checkpoint(connection, session_id, pressed.run_id, pressed.turn_number)?;
+    Ok(opening.map(|mut stored| {
+        stored.checkpoint.boundary = CheckpointBoundary::AfterTurn { end, last_position };
+        stored
+    }))
+}
+
+// The first provider turn may have no matching local message at all. In that case the run at
+// the start of the log anchors the empty conversation, with no local messages for the draft.
+fn start(
+    connection: &Connection,
+    read_damaged: impl Fn(&SessionId) -> Option<i64>,
+    session_id: SessionId,
+) -> Result<Option<StoredCheckpoint>, CheckpointReadError> {
+    static FIRST: LazyLock<String> = LazyLock::new(|| {
+        format!(
+            "SELECT runs.run_id, runs.session_id, 0, runs.run_id, 1, 0, 0, event.occurred_at, NULL
+           FROM runs JOIN session_events AS event ON event.run_id = runs.run_id
+          WHERE runs.session_id = @session AND runs.parent_run_id IS NULL AND {}
+          ORDER BY event.sequence LIMIT 1",
+            readable_event_sql("event")
+        )
+    });
+    if let Some(first) = list_checkpoints(connection, &read_damaged, session_id)?
+        .into_iter()
+        .find(|point| !point.checkpoint.is_bring_back())
+    {
+        return Ok(Some(first));
+    }
+    let first = connection
+        .prepare_cached(&FIRST)?
+        .query_row(
+            named_params! {
+                "@session": session_id.text().as_str(),
+                "@read_bound": session_read_bound(read_damaged, &session_id, None),
+            },
+            stored_checkpoint_of,
+        )
+        .optional()?;
+    Ok(first.map(|mut stored| {
+        stored.checkpoint.boundary = CheckpointBoundary::Start;
+        stored
+    }))
+}
+
 /// The checkpoint of `session_id` that `target` names: the one before the message its cursor
 /// places, or the snapshot it names. `None` when the session holds no such checkpoint. The undos
 /// that superseded it are read from the log as far as `read_damaged_from_sequence` lets it read.
@@ -174,39 +369,61 @@ pub fn read_checkpoint(
 ) -> Result<Option<StoredCheckpoint>, CheckpointReadError> {
     let session = session_id.text();
     let checkpoint = match target {
-        SessionRestoreTarget::Message { anchor_cursor } => {
-            // The start of the log is no message, so no checkpoint stands there.
+        SessionRestoreTarget::Message { anchor_cursor }
+        | SessionRestoreTarget::AfterTurn { anchor_cursor } => {
             let Ok(sequence) = u64::try_from(decode_event_cursor(anchor_cursor)?) else {
+                if matches!(target, SessionRestoreTarget::AfterTurn { .. }) {
+                    return start(connection, read_damaged_from_sequence, session_id);
+                }
                 return Ok(None);
             };
             let sequence =
                 SafeInt::<0>::new(sequence).expect("a decoded cursor's position is a safe integer");
-            connection
-                .prepare_cached(CHECKPOINT_BY_MESSAGE_SQL)?
-                .query_row(
-                    named_params! {
-                        "@sessionId": session.as_str(),
-                        "@messageSequence": i64::from(sequence),
-                    },
-                    stored_checkpoint_of,
-                )
-                .optional()?
+            let cloud: bool = connection
+                    .prepare_cached(&CLOUD_MESSAGE_SQL)?
+                    .query_row(
+                        named_params! {
+                            "@sessionId": session.as_str(),
+                            "@messageSequence": i64::from(sequence),
+                            "@read_bound": session_read_bound(&read_damaged_from_sequence, &session_id, None),
+                        },
+                        |row| row.get(0),
+                    )?;
+            if cloud {
+                lead_message_checkpoint_before(
+                    connection,
+                    &read_damaged_from_sequence,
+                    session_id,
+                    sequence,
+                )?
+                .map(|(stored, _)| stored)
+            } else {
+                connection
+                    .prepare_cached(CHECKPOINT_BY_MESSAGE_SQL)?
+                    .query_row(
+                        named_params! {
+                            "@sessionId": session.as_str(),
+                            "@messageSequence": i64::from(sequence),
+                        },
+                        stored_checkpoint_of,
+                    )
+                    .optional()?
+            }
         }
-        SessionRestoreTarget::Snapshot { snapshot_id } => connection
-            .prepare_cached(CHECKPOINT_BY_ID_SQL)?
-            .query_row(
-                named_params! {
-                    "@checkpointId": snapshot_id.as_str(),
-                    "@sessionId": session.as_str(),
-                },
-                stored_checkpoint_of,
-            )
-            .optional()?,
+        SessionRestoreTarget::Snapshot { snapshot_id }
+        | SessionRestoreTarget::BringBack { snapshot_id } => {
+            read_kept_checkpoint(connection, session_id, snapshot_id)?
+        }
     };
     if let Some(stored) = &checkpoint {
+        if stored.checkpoint.is_bring_back()
+            != matches!(target, SessionRestoreTarget::BringBack { .. })
+        {
+            return Ok(None);
+        }
         let turns = read_superseded_turns(
             connection,
-            read_damaged_from_sequence,
+            &read_damaged_from_sequence,
             &session_id,
             &stored.checkpoint.run_id,
         )?;
@@ -215,8 +432,30 @@ pub fn read_checkpoint(
                 checkpoint_id: stored.checkpoint.checkpoint_id.clone(),
             });
         }
+
+        if matches!(target, SessionRestoreTarget::AfterTurn { .. }) {
+            return after_turn(connection, read_damaged_from_sequence, &stored.checkpoint);
+        }
     }
     Ok(checkpoint)
+}
+
+/// Later lead runs in execution order. Conversation and file restores take each one whole.
+pub fn read_later_run_ids(
+    reader: &Connection,
+    session_id: SessionId,
+    run_id: RunId,
+) -> rusqlite::Result<Vec<RunId>> {
+    reader
+        .prepare_cached(&LATER_LEAD_RUNS_SQL)?
+        .query_map(
+            named_params! {
+                "@session_id": session_id.text().as_str(),
+                "@run_id": run_id.text().as_str(),
+            },
+            |row| text_column(row, 0, |text| RunId::new(&text)),
+        )?
+        .collect()
 }
 
 /// The checkpoint `checkpoint_id` of `session_id` as its row holds it, whether or not a cut took
@@ -225,8 +464,8 @@ pub fn read_kept_checkpoint(
     connection: &Connection,
     session_id: SessionId,
     checkpoint_id: &SnapshotId,
-) -> rusqlite::Result<Option<Checkpoint>> {
-    Ok(connection
+) -> rusqlite::Result<Option<StoredCheckpoint>> {
+    connection
         .prepare_cached(CHECKPOINT_BY_ID_SQL)?
         .query_row(
             named_params! {
@@ -235,8 +474,7 @@ pub fn read_kept_checkpoint(
             },
             stored_checkpoint_of,
         )
-        .optional()?
-        .map(|stored| stored.checkpoint))
+        .optional()
 }
 
 /// `session_id`'s checkpoints, oldest prompt first, but those a later undo cut away, read from the
@@ -366,7 +604,7 @@ pub fn sent_message_checkpoint(
     .pop())
 }
 
-/// The newest checkpoint of a lead run before `reach` in `session_id` that stands at a prompt sent
+/// The newest checkpoint of a lead run before `before_sequence` in `session_id` that stands at a prompt sent
 /// through the queue, with its queue item, past those a later undo cut away and the starts of
 /// turns no new prompt opened; `None` where none stands before it. One read however many
 /// checkpoints earlier undos cut away, the rollbacks read as far as `read_damaged_from_sequence`
@@ -375,19 +613,19 @@ pub fn lead_message_checkpoint_before(
     connection: &Connection,
     read_damaged_from_sequence: impl Fn(&SessionId) -> Option<i64>,
     session_id: SessionId,
-    reach: &Checkpoint,
-) -> rusqlite::Result<Option<(Checkpoint, QueueItemId)>> {
+    before_sequence: SafeInt<0>,
+) -> rusqlite::Result<Option<(StoredCheckpoint, QueueItemId)>> {
     connection
         .prepare_cached(&LEAD_MESSAGE_BEFORE_SQL)?
         .query_row(
             named_params! {
                 "@sessionId": session_id.text().as_str(),
-                "@messageSequence": i64::from(reach.message_sequence),
+                "@messageSequence": i64::from(before_sequence),
                 "@read_bound": session_read_bound(read_damaged_from_sequence, &session_id, None),
             },
             |row| {
                 Ok((
-                    stored_checkpoint_of(row)?.checkpoint,
+                    stored_checkpoint_of(row)?,
                     text_column(row, 9, |text| QueueItemId::new(&text))?,
                 ))
             },

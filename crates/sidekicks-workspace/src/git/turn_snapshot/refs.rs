@@ -13,6 +13,11 @@ use crate::git::turn_snapshot::retention::RunContextKey;
 /// snapshots stay out of branch history, pull request preparation and diffs.
 pub(crate) const SNAPSHOT_REFS_PREFIX: &str = "refs/sidekicks/runs/";
 
+/// The first files of a session and lineage, kept outside each individual run.
+pub(crate) fn build_session_start_ref() -> String {
+    format!("{SNAPSHOT_REFS_PREFIX}session-start")
+}
+
 // The spellings of an epoch and of each point in a snapshot ref's name.
 const EPOCH_PREFIX: &str = "epoch-";
 const TURN_PREFIX: &str = "turn-";

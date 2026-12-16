@@ -28,6 +28,8 @@ import {
 import { composeScriptBeats, createRunEntryBuilders } from "#fixtures/data/script-entries.js";
 import { SendButton } from "./SendButton.js";
 import { ComposerHeldDraft } from "../../held-draft/holder.js";
+import { useComposerControls } from "#renderer/hooks/useComposerControls.js";
+import { ProviderCommandEnumeration } from "../../command-list/provider/enumeration.js";
 import { useComposerCommandLineHandlers } from "../../command-list/hooks/useComposerCommandLineHandlers.js";
 import { useFollowedSessionContext } from "../../hooks/useFollowedSessionContext.js";
 import { useServeComposerRequests } from "../../hooks/useServeComposerRequests.js";
@@ -120,8 +122,10 @@ function LineAndSend(props: {
 }): React.JSX.Element {
   const { bridge, draftStore, sessionStore } = props.composerProps;
   const sessionContext = useFollowedSessionContext(bridge, sessionStore.sessionId);
-  const commandLineHandlers = useComposerCommandLineHandlers({
-    bridge,
+  const controls = useComposerControls();
+  const { commandLineHandlers } = useComposerCommandLineHandlers({
+    ...props.composerProps,
+    controls,
     sessionId: sessionStore.sessionId,
     workflowStartOperations: props.workflowStartOperations,
     sessionContext,
@@ -135,6 +139,7 @@ function LineAndSend(props: {
     ...props.composerProps,
     calls: props.calls,
     commandLineHandlers,
+    commandEnumeration: new ProviderCommandEnumeration(),
     heldDraft,
     lineCaret,
   });

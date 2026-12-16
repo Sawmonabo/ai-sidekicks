@@ -743,11 +743,16 @@ async fn a_task_listed_before_its_start_pairs_with_its_wrapper_at_the_start() {
         WrapperCommand::Line("npm test".to_owned()),
     );
     assert!(!*paired.borrow());
+    let mut feed = fixture.sets.subscribe(session());
+    let initial = next_sent_set_where(&mut feed, |_| true).await;
+    assert_eq!(row(&initial, "task-1").tool_call_id, None);
     let call = ToolCallId::new("call-1".to_owned()).expect("a call id");
     fixture.sets.command_started(CommandStart {
         tool_call_id: Some(call.clone()),
         ..start("task-1", "npm test")
     });
+    let linked = next_sent_set_where(&mut feed, |_| true).await;
+    assert_eq!(row(&linked, "task-1").tool_call_id.as_ref(), Some(&call));
     assert_eq!(
         fixture.sets.paired_wrapper(session(), &command("task-1")),
         Some(31)

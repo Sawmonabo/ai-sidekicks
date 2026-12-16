@@ -167,6 +167,16 @@ export function compareInstants(
   return Math.sign(order === "newest-first" ? -ascending : ascending);
 }
 
+/** The clock's next whole second after `fromMilliseconds`. */
+export function nextSecondMark(fromMilliseconds: number): number {
+  return wholeSecondAtOrBefore(fromMilliseconds) + MILLISECONDS_PER_SECOND;
+}
+
+/** The most recent second boundary, in epoch milliseconds. */
+export function wholeSecondAtOrBefore(epochMilliseconds: number): number {
+  return Math.floor(epochMilliseconds / MILLISECONDS_PER_SECOND) * MILLISECONDS_PER_SECOND;
+}
+
 /** Days in `month` of `year`, by the Gregorian leap rule. */
 function daysInMonth(year: number, month: number): number {
   if (month === 2) {

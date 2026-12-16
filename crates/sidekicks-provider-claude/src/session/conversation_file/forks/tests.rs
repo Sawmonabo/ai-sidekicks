@@ -5,6 +5,7 @@ use std::time::Duration;
 use serde_json::{Value, json};
 
 use super::resolve_claude_message;
+
 // Writes conversation `id` into project folder `project` under `config`, one entry per line.
 fn write_conversation(config: &Path, project: &str, id: &str, entries: &[Value]) {
     let folder = config.join("projects").join(project);
@@ -83,11 +84,16 @@ async fn a_message_is_found_through_each_fork_and_a_queued_prompt_by_its_source_
     let config = tempfile::tempdir().expect("a scratch folder");
     write_forks(config.path());
 
+    assert!(matches!(
+        resolve_claude_message(config.path(), "e", "m2").await,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound
+    ));
+
     for (conversation, message, expected) in [
         ("c", "m2", Some(("c2", true))),
         ("a", "s", Some(("q", false))),
+        ("c", "s", Some(("cq", true))),
         ("d", "m2", None),
-        ("e", "m2", None),
         ("f", "m2", None),
     ] {
         let found = tokio::time::timeout(
@@ -100,7 +106,7 @@ async fn a_message_is_found_through_each_fork_and_a_queued_prompt_by_its_source_
 
         let found = found
             .as_ref()
-            .map(|entry| (entry.uuid.as_str(), entry.is_fork_copy));
+            .map(|entry| (entry.uuid.as_str(), entry.needs_resend));
         assert_eq!(found, expected, "{conversation}/{message}");
     }
 }

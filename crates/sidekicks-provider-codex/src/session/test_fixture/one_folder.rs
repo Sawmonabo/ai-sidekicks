@@ -44,10 +44,19 @@ impl OneFolder {
 impl SessionSpawnContextResolver for OneFolder {
     fn resolve_spawn_context(
         &self,
+        session_id: SessionId,
+        provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn std::error::Error + Send + Sync>>> {
+        self.resolve_agent_spawn_context(session_id, provider_account_id, self.0.clone(), None)
+    }
+
+    fn resolve_agent_spawn_context(
+        &self,
         _session_id: SessionId,
         _provider_account_id: ProviderAccountId,
+        working_directory: PathBuf,
+        git_common_folder: Option<PathBuf>,
     ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn std::error::Error + Send + Sync>>> {
-        let working_directory = self.0.clone();
         let account_folders = self
             .accounts()
             .account_folders()
@@ -55,13 +64,14 @@ impl SessionSpawnContextResolver for OneFolder {
         async move {
             Ok(SessionSpawnContext {
                 working_directory,
-                git_common_folder: None,
+                git_common_folder,
                 every_project_rows: Vec::new(),
                 project_rows: Vec::new(),
                 account_folders,
                 step_bound: None,
                 advisor_model: None,
                 auto_memory: None,
+                dictation_language: None,
             })
         }
         .boxed()

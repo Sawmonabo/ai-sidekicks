@@ -12,6 +12,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::MessageContent;
 use sidekicks_provider::run::start_request::DriverStep;
 use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_workspace::run_setup_gates::ParentRun;
 
 /// What a run's start and its continue both take: the run, the workspace its send bound, the
 /// posture requested, and the driver's start and interrupt of the run's turn.
@@ -20,6 +21,8 @@ pub struct RunTurnStart {
     pub run_id: RunId,
     /// The workspace the send bound the run to; absent where none was named.
     pub workspace_id: Option<WorkspaceId>,
+    /// The run whose checkout this turn inherits, for a workflow step.
+    pub parent_run: Option<ParentRun>,
     /// The posture the run's turn was requested at; the posture gate checks it, and its resolved
     /// form is what the driver is handed and `agent.run.running` is stamped with.
     pub execution_posture: ExecutionPosture,

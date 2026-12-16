@@ -6,6 +6,7 @@ pub(crate) mod activity;
 pub(crate) mod bridge;
 pub(crate) mod executor;
 pub(crate) mod session;
+pub(crate) mod workflow;
 
 use std::error::Error;
 

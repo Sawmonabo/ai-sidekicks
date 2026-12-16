@@ -231,7 +231,7 @@ enum StopOutcome {
     NeverSleeps,
 }
 
-/// A hold a part of the daemon keeps on a session's process, a voice call's: while it lives the
+/// A hold a part of the daemon keeps on a session's process, including a recording or call: while it lives the
 /// session never sleeps, and its drop starts the session's idle clock.
 pub struct SleepHold {
     idle_sleep: Weak<SessionIdleSleep>,

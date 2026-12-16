@@ -1,0 +1,145 @@
+import { useContext, useState, useSyncExternalStore } from "react";
+import { childActivityWords } from "#renderer/lib/child-run-words.js";
+import { isRunSettled } from "#renderer/lib/run-state.js";
+import { readWireString } from "#renderer/lib/wire/strings.js";
+import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import type { ComposerProps } from "#renderer/registries/composer/registry.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import {
+  createChildRunLinks,
+  readChildRunLinks,
+} from "#renderer/services/daemon/child-run-links.js";
+import { usePushDrivenRead } from "#renderer/store/reads/hooks/usePushDrivenRead.js";
+import { useSessionChildRunLinks } from "#renderer/store/session/hooks/useSessionChildRunLinks.js";
+import {
+  useSessionPartition,
+  useSessionStore,
+} from "#renderer/store/session/hooks/useOpenSessionStore.js";
+import { payloadOf } from "#renderer/store/session/entities/vocabulary.js";
+import { selectTranscript } from "#renderer/store/session/selectors.js";
+import { RunningCommandsContext } from "#renderer/store/session/commands.js";
+import type { FollowedSessionContext } from "../followed-session-context.js";
+import { useComposerAddress } from "../hooks/useComposerAddress.js";
+import { leadRunOf } from "../run/controls/lead-run.js";
+import {
+  dispatchRunControlCommand,
+  runControlCommandRows,
+} from "../run/controls/contributions/commands.js";
+import type { RunControlDispatchState } from "../run/controls/hooks/useRunControlDispatch.js";
+import { inFlightKeyFor } from "../run/controls/keys.js";
+import { WorkingLine } from "./WorkingLine.js";
+
+/** Show what the lead is doing and share the palette’s dispatcher with the inline controls. */
+export function LeadWorkingLine(
+  props: ComposerProps & {
+    readonly dispatchState: RunControlDispatchState;
+    readonly sessionContext: FollowedSessionContext;
+  },
+): React.JSX.Element | null {
+  const { sessionStore, bridge, sessionContext, dispatchState } = props;
+  const target = useComposerAddress(sessionStore);
+  const runs = useSessionPartition(sessionStore, "run");
+  const run = leadRunOf(target, runs);
+  const body = run === undefined ? undefined : runs[run.runId]?.body;
+  const compacting = useSyncExternalStore(
+    sessionContext.subscribe,
+    sessionContext.readNewest,
+  )?.isCompacting;
+  const clock = useClock();
+  const links = useSessionChildRunLinks(sessionStore, () =>
+    createChildRunLinks(bridge, sessionStore, clock, readChildRunLinks),
+  );
+  const children = usePushDrivenRead(links);
+  const background =
+    children.kind === "loaded"
+      ? children.value.children.filter(
+          (link) =>
+            link.kind === "providerChild" && link.isInBackground && !isRunSettled(link.state),
+        ).length
+      : 0;
+  const rows = useContext(RunningCommandsContext)?.rows;
+  const running = rows?.findLast(
+    ({ command }) => command.runId === run?.runId && command.waitingInForeground,
+  );
+  const [failure, setFailure] = useState<Refusal>();
+  const step = useSessionStore(sessionStore, (state) =>
+    run === undefined
+      ? undefined
+      : selectTranscript(state).findLast(
+          (event) =>
+            event.kind === "agent.toolCall.invoked" && event.payload?.["runId"] === run.runId,
+        ),
+  );
+  const action = step === undefined ? undefined : payloadOf(step, "agent.toolCall.invoked")?.action;
+  const words = childActivityWords(action ?? null);
+  const activity = compacting
+    ? "Compacting…"
+    : run === undefined
+      ? undefined
+      : run.state === "starting" || run.state === "queued"
+        ? "Sending…"
+        : run.state === "waitingForApproval"
+          ? "Waiting for approval"
+          : run.state === "waitingForInput"
+            ? "Waiting for an answer"
+            : running !== undefined
+              ? "Running " + running.command.name
+              : words === undefined
+                ? "Thinking"
+                : words.slice(0, 1).toUpperCase() + words.slice(1);
+  if (run === undefined && activity === undefined && background === 0 && !rows?.length) return null;
+  return (
+    <>
+      <WorkingLine
+        key={run?.runId ?? sessionStore.sessionId}
+        bridge={bridge}
+        sessionId={sessionStore.sessionId}
+        runId={run?.runId}
+        state={run?.state}
+        activity={activity}
+        turnId={readWireString(body?.["providerTurnId"])}
+        startedAt={readWireString(body?.["turnStartedAt"])}
+      >
+        {background === 0 ? null : (
+          <button
+            className="meridian-running-list__action"
+            type="button"
+            onClick={() =>
+              props.frameStore.paneOpenRequests.request({
+                sessionId: sessionStore.sessionId,
+                address: { kind: "agents" },
+              })
+            }
+          >
+            {background} in background
+          </button>
+        )}
+        {runControlCommandRows(run).map((row) => {
+          const interrupt = row.control === "interrupt";
+          return (
+            <button
+              key={row.control}
+              className="meridian-running-list__action"
+              type="button"
+              aria-pressed={
+                interrupt ? undefined : run?.state === "pausing" || run?.state === "paused"
+              }
+              disabled={dispatchState.inFlightKeys.has(inFlightKeyFor(row, row.control))}
+              onClick={() => {
+                setFailure(undefined);
+                void dispatchRunControlCommand(row, { run, dispatchState }).catch(
+                  (reason: unknown) => setFailure(coerceToRefusal(reason, "lead-control")),
+                );
+              }}
+            >
+              {interrupt ? "Interrupt" : "Pause"}
+            </button>
+          );
+        })}
+      </WorkingLine>
+      {failure === undefined ? null : <InlineRefusal {...failure} />}
+    </>
+  );
+}

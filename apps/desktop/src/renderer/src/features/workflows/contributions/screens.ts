@@ -4,8 +4,11 @@ import {
   type ScreenRegistration,
   type ScreenRegistry,
 } from "#renderer/registries/screens/registry.js";
+import { workflowSession } from "#renderer/registries/workflows.js";
+import { WorkflowSession } from "../WorkflowSession.js";
 import type { WorkflowCommandTargets } from "../command-target.js";
-import { WORKFLOWS_OWNER } from "./panes.js";
+/** The owner of the workflows destination and its commands. */
+export const WORKFLOWS_OWNER = "workflows";
 
 /**
  * Claim this feature's screen, the rail's workflows destination, against a registry rather than the
@@ -27,4 +30,5 @@ export function registerWorkflowScreens(
       })),
   };
   registry.register(registration);
+  workflowSession.register({ owner: WORKFLOWS_OWNER, render: WorkflowSession });
 }

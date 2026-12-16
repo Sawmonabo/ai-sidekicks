@@ -32,15 +32,17 @@ CREATE TABLE projects (
 ) STRICT;
 
 -- Owner: Plan-006
--- A clone start's own record (**Clone start key** below): a resend under the same key answers the project the key first answered.
+-- A clone start answers its project until withdrawn. Only the key survives withdrawal.
 CREATE TABLE project_clone_requests (
-  client_idempotency_key TEXT PRIMARY KEY,      -- the start's clientIdempotencyKey
-  project_id             TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
-                                                -- the project the key first answered; a forgotten project takes its key with it
-  clone_url              TEXT NOT NULL,         -- the address as typed, any user and password taken out
-  parent_folder          TEXT,                  -- the request's parentFolder as sent; NULL when it named none
-  place                  TEXT,                  -- the request's place as sent, stored as projects.place stores it
-  rerun_project_id       TEXT                   -- the request's projectId as sent; NULL on a first clone
+  client_idempotency_key TEXT PRIMARY KEY,
+  project_id             TEXT REFERENCES projects(id) ON DELETE CASCADE,
+  clone_url              TEXT,                  -- the address without credentials
+  parent_folder          TEXT,                  -- the request's parentFolder
+  place                  TEXT,                  -- stored as projects.place stores it
+  rerun_project_id       TEXT,                  -- the request's projectId
+  canceled               INTEGER NOT NULL DEFAULT 0 CHECK (canceled IN (0, 1)),
+  CHECK ((project_id IS NULL) = (clone_url IS NULL)),
+  CHECK ((project_id IS NULL) = (canceled = 1))
 ) STRICT;
 
 -- Owner: Plan-006
@@ -270,6 +272,6 @@ CREATE TABLE git_folder_start_records (
 
 **Project record.** An attached repository is a project, and each project keeps a durable record beside its mount, the `projects` row: its display name, the folder slug fixed at attach, the setup steps its worktrees run after preparation, its own environment rows, its own branch-name pattern when one is set, its place on a Windows computer (Windows or a WSL 2 distribution, fixed at attach, with the folder's path in that place's form), whether it is archived, and a cloning mark (`state = 'cloning'`, with the address and the failure line) while `project.clone.start` fetches it. The repository's identity is its mount's anchor, `repo_mounts.metadata.commonDir`, and attach keeps one project record per repository, so attaching a folder that is already a project finds that project. A project's attached mount names it in `repo_mounts.project_id`, and a re-attach writes its new mount row under the same record. Renaming a project edits the display name alone. Deleting a project forgets the record and detaches its mount; its sessions and the folder on disk stay ([Spec-007 §Required Behavior](../../specs/007-repo-attachment-and-workspace-binding.md#required-behavior)). The removed-worktree records, the agent definitions and the workflow secrets key a project by this record's id.
 
-**Clone start key.** `project.clone.start` carries a `clientIdempotencyKey`, and its record is a `project_clone_requests` row, written in the same write as the project row the start inserts or retargets, or alone for a start answered with no project written: an address whose repository an attached project holds, or a rerun of a clone still running. Under the start's lock the key is looked up first: a key on record answers its `project_id` when the request's own fields (the address with its credentials taken out, `parentFolder`, `place` and `projectId`, as sent) equal the row's, and is refused `project.clone.idempotencyConflict` when any differs; a request refused before anything is written records nothing, so its resend is checked again. No credential is stored, so two requests that differ only in their credentials answer the first project, which clones the same repository. Forgetting the project deletes its key rows, after which a resend is a new start.
+**Clone start key.** `project.clone.start` carries a `clientIdempotencyKey`, and its record is a `project_clone_requests` row, written in the same write as the project row the start inserts or retargets, or alone for a start answered with no project written: an address whose repository an attached project holds, or a rerun of a clone still running. Under the start's lock the key is looked up first: a key on record answers its `project_id` when the request's own fields (the address with its credentials taken out, `parentFolder`, `place` and `projectId`, as sent) equal the row's, and is refused `project.clone.idempotencyConflict` when any differs; a request refused before anything is written records nothing, so its resend is checked again. No credential is stored, so two requests that differ only in their credentials answer the first project, which clones the same repository. Cancel stores only the key and its withdrawal, even if it arrives before Start. A withdrawn key always refuses a later start with reason `canceled`. Forgetting a project deletes its remaining project-linked rows, leaving withdrawals intact.
 
 **Git folder start record.** Before a session's provider process starts, the daemon records, for every name a provider's sandbox is known to leave in the repository's common git folder, in a linked worktree's own folder under it and in the session's working folder, whether anything was there and its kind, size and identity (`crates/sidekicks-provider/src/git_folder/start_record.rs`), then makes an empty `modules` folder where there is none; it records a folder once until its next sweep. A record's first write for a common folder wins, so a later session never records an earlier one's leftovers as the person's. Each provider process holds its folder from its start to its exit. When the last one holding the folder exits, and at the daemon's next start for a folder whose end it did not see, the sweep removes each recorded name that was absent at the start and still holds a leftover's form (an empty file no one may write, an empty folder, or a folder holding only the sandbox's own empty marker folder), and a top-level `commondir` that is not a folder and was absent at the start, whatever it holds, then deletes the record; a name with content is kept, a failed removal keeps the record for the next start, and a folder with no record has nothing removed and is logged.

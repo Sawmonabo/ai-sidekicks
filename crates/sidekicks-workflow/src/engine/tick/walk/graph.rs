@@ -12,16 +12,14 @@ use sidekicks_contracts::workflow::definition::document::{
     WorkflowEdge, WorkflowNode, WorkflowNodeId,
 };
 use sidekicks_contracts::workflow::definition::handle::{
-    WorkflowHandleMode, WorkflowHandleType, parse_workflow_handle,
+    WorkflowHandleMode, WorkflowHandleType, main_output_count, parse_workflow_handle,
 };
 use sidekicks_contracts::workflow::definition::refusals::WorkflowNodeHandles;
 
-use crate::engine::tick::node_settings::main_output_count;
 use crate::kinds::NodeKindTable;
 
 /// Why a run's graph could not be built from its pinned version.
 #[derive(Debug, thiserror::Error)]
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) enum RunGraphError {
     /// The table no longer lists the node's kind at the version the node records.
     #[error("the kind of node {} is not listed at its version", .node_id.as_str())]
@@ -49,7 +47,6 @@ pub(crate) struct SlotTarget {
 }
 
 /// One main input slot of a node: slot k is the input whose id is `inputs/main/k`.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct InputSlot {
     /// The input's position among the kind's inputs, tool inputs included.
     pub(crate) spec_position: usize,
@@ -59,7 +56,6 @@ pub(crate) struct InputSlot {
 }
 
 /// One node of a run's graph.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct RunGraphNode {
     /// The node.
     pub(crate) id: WorkflowNodeId,
@@ -68,6 +64,8 @@ pub(crate) struct RunGraphNode {
     /// For a node of the loop kind, each of whose steps starts a pass of its loop, the main output
     /// that starts its body; `None` for any other node.
     pub(crate) loop_output: Option<usize>,
+    /// Whether a body return advances the current batch sequence.
+    pub(crate) keeps_batches: bool,
     /// Whether the node's step runs on the first main input that settles with items, the branches
     /// feeding its other inputs canceled; never for a disabled node, whose rounds wait for every
     /// input.
@@ -83,7 +81,6 @@ pub(crate) struct RunGraphNode {
 
 /// A run's graph: its nodes sorted by `(order, id)`, so a node's place is its visiting rank and no
 /// hash order reaches the walk.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 pub(crate) struct RunGraph {
     /// The nodes in visiting order.
     nodes: Vec<RunGraphNode>,
@@ -105,7 +102,6 @@ impl RunGraph {
     /// handles read from `kinds`. Fails with [`RunGraphError::UnknownKind`] when the table no
     /// longer lists a node's kind at its version, and with [`RunGraphError::UndeclaredHandle`]
     /// when a main edge names a handle its node's kind does not declare.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn new(
         nodes: &HashMap<WorkflowNodeId, WorkflowNode>,
         trigger: &WorkflowNodeId,
@@ -147,6 +143,13 @@ impl RunGraph {
                 id: node.id.clone(),
                 is_disabled,
                 loop_output: kind.and_then(|kind| kind.loop_output),
+                keeps_batches: node.kind.0.as_str() == "flow.loopItems"
+                    && !is_disabled
+                    && !node
+                        .params
+                        .as_map()
+                        .get("reset")
+                        .is_some_and(|value| value.0 == true),
                 readies_on_first_input: !is_disabled
                     && kind.is_some_and(|kind| kind.executor.readies_on_first_input(node)),
                 input_count: rules.handles.inputs.len(),
@@ -224,53 +227,45 @@ impl RunGraph {
     }
 
     /// The node at `place`.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn node(&self, place: usize) -> &RunGraphNode {
         &self.nodes[place]
     }
 
     /// How many nodes the graph holds; their places run from 0 below it.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn node_count(&self) -> usize {
         self.nodes.len()
     }
 
     /// The trigger's place.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn trigger(&self) -> usize {
         self.trigger
     }
 
     /// The place of the node `node_id`, which the graph holds.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn place(&self, node_id: &WorkflowNodeId) -> usize {
         self.find_place(node_id)
             .expect("a step's node is a node of its run's graph")
     }
 
     /// The place of the node `node_id`, `None` where the graph holds no such node.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn find_place(&self, node_id: &WorkflowNodeId) -> Option<usize> {
         self.places.get(node_id).copied()
     }
 
     /// The places of the nodes that precede the node at `place` along forward main edges, lowest
     /// first; two nodes of one loop are never each other's ancestors.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn ancestors(&self, place: usize) -> impl Iterator<Item = usize> + '_ {
         self.ancestors[place].ones()
     }
 
     /// Whether the node at `place` is in the body of the loop node at `loop_place`, so it runs
     /// once a pass of that loop; never when `loop_place` holds no loop node.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn is_in_loop_body(&self, place: usize, loop_place: usize) -> bool {
         self.loop_bodies[loop_place].contains(place)
     }
 
     /// The places of the nodes that feed the node at `place` along forward main edges, each once;
     /// a loop's back edge is left out.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
     pub(crate) fn forward_feeders(&self, place: usize) -> &[usize] {
         &self.forward_feeders[place]
     }
@@ -284,7 +279,6 @@ impl RunGraph {
 /// that one's loop output while that one is not inside its own, is inner, and only the others are
 /// cut first, so an inner loop keeps the outer body's edge into it as its entry; where none is
 /// outer, all are cut. No order of nodes or edges decides which edge closes a loop.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn forward_feeders(nodes: &[RunGraphNode]) -> Vec<Vec<usize>> {
     let mut feeders: Vec<Vec<usize>> = vec![Vec::new(); nodes.len()];
     for (place, node) in nodes.iter().enumerate() {
@@ -348,7 +342,6 @@ fn forward_feeders(nodes: &[RunGraphNode]) -> Vec<Vec<usize>> {
 }
 
 /// The groups of more than one of `members` that all reach one another along `feeders`.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn looping_groups(members: &BTreeSet<usize>, feeders: &[Vec<usize>]) -> Vec<BTreeSet<usize>> {
     let mut group: DiGraph<usize, ()> = DiGraph::with_capacity(members.len(), members.len());
     let indices: HashMap<usize, NodeIndex> = members
@@ -373,7 +366,6 @@ fn looping_groups(members: &BTreeSet<usize>, feeders: &[Vec<usize>]) -> Vec<BTre
 /// The nodes `is_inside` accepts that the node at `header` reaches from its loop output along main
 /// edges without coming back through it, one bit per place: its loop's body among them, empty for
 /// a node with no loop output.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn loop_body(
     nodes: &[RunGraphNode],
     is_inside: impl Fn(usize) -> bool,
@@ -401,7 +393,6 @@ fn loop_body(
 }
 
 /// Each node's ancestors along `forward_feeders`, one bit per place.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn forward_ancestors(forward_feeders: &[Vec<usize>]) -> Vec<FixedBitSet> {
     let node_count = forward_feeders.len();
     forward_feeders
@@ -420,7 +411,6 @@ fn forward_ancestors(forward_feeders: &[Vec<usize>]) -> Vec<FixedBitSet> {
 }
 
 /// The refusal of an edge naming `handle` on `node_id`, whose kind declares no such main handle.
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 fn undeclared_handle(node_id: &WorkflowNodeId, handle: &NonEmptyText) -> RunGraphError {
     RunGraphError::UndeclaredHandle {
         node_id: node_id.clone(),

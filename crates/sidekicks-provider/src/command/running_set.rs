@@ -641,7 +641,8 @@ impl RunningCommandPublisher for RunningCommandSets {
             // The set is sent again only when the row changed.
             let mut row = commands.rows.remove(index);
             let is_filled = (row.start.line.is_none() && start.line.is_some())
-                || (row.start.process_id.is_none() && start.process_id.is_some());
+                || (row.start.process_id.is_none() && start.process_id.is_some())
+                || (row.start.tool_call_id.is_none() && start.tool_call_id.is_some());
             row.start.line = row.start.line.take().or(start.line);
             row.start.process_id = row.start.process_id.take().or(start.process_id);
             row.start.tool_call_id = row.start.tool_call_id.take().or(start.tool_call_id);
@@ -719,7 +720,14 @@ impl RunningCommandPublisher for RunningCommandSets {
             match commands.row_mut(&start.command_id) {
                 // A list of the background commands puts a listed one the agent waited on there.
                 Some(row) => {
-                    if scope == ReseedScope::BackgroundCommands && row.move_to_background() {
+                    let is_linked =
+                        row.start.tool_call_id.is_none() && start.tool_call_id.is_some();
+                    if is_linked {
+                        row.start.tool_call_id = start.tool_call_id;
+                    }
+                    let is_moved =
+                        scope == ReseedScope::BackgroundCommands && row.move_to_background();
+                    if is_moved || is_linked {
                         commands.publish_commands();
                     }
                 }

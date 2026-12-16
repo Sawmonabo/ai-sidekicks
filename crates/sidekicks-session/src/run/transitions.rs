@@ -69,12 +69,14 @@ fn next_states(from: RunState) -> &'static [RunStateChangeState] {
             Next::Stopped,
         ],
         RunState::WaitingForInput => &[
+            Next::Paused,
             Next::Running,
             Next::Interrupted,
             Next::Failed,
             Next::Stopped,
         ],
         RunState::Pausing => &[
+            Next::WaitingForInput,
             Next::Paused,
             Next::Running,
             Next::Interrupted,

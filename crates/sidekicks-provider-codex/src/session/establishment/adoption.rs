@@ -28,9 +28,7 @@ use super::{
 };
 use crate::app_server_protocol::TurnItemsView;
 use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun};
-use crate::exec_relay::session_environments::{
-    SessionEnvironment, SessionEnvironmentKind, add_codex_session_environment,
-};
+use crate::exec_relay::session_environments::{SessionEnvironment, add_codex_session_environment};
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::run::turn_interrupt::interrupt_codex_running_turn;
 use crate::service::home::CodexConversationHome;
@@ -38,7 +36,7 @@ use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::service::supervisor::start::read_codex_loaded_threads;
 use crate::service::supervisor::{CODEX_UNLOAD_TIMEOUT, CodexService};
-use crate::service::trust::confirm_codex_daemon_hook_rows;
+use crate::service::trust::confirm_codex_hook_rows;
 use crate::session::context_reading::{CodexContextStart, read_codex_kept_context};
 use crate::session::errors::CodexError;
 use crate::session::establishment::kept_writers::{let_go_on_kept_services, still_written};
@@ -46,7 +44,7 @@ use crate::session::establishment::settings::{
     compose_resume_settings_request, require_execution_posture,
 };
 use crate::session::history::{
-    CodexListedTurn, compose_codex_newest_turn_page, read_codex_newest_turn, read_codex_open_wait,
+    CodexListedTurn, compose_codex_newest_turn_page, read_codex_open_wait,
     read_codex_resumed_newest_turn,
 };
 use crate::session::inbound::codex_session_inbound;
@@ -58,8 +56,8 @@ use crate::thread::settings::{
     compose_codex_bare_thread_resume_params, hook_rows::sends_codex_daemon_hook_rows,
     tool_servers::CodexDaemonToolServers,
 };
-use crate::thread::view::{CodexThreadPaths, CodexThreadStatus, request_thread_reading};
-use crate::transport::connection::{CODEX_REQUEST_TIMEOUT, CodexAppServerConnection};
+use crate::thread::view::{CodexThreadPaths, CodexThreadStatus};
+use crate::transport::connection::CodexAppServerConnection;
 
 /// A helper an adopted conversation holds again: its conversation, its newest turn, and what was
 /// already metered on it, which its usage is based on.
@@ -78,6 +76,8 @@ pub(crate) struct CodexRestoredHelper {
 /// A live helper run, with the run it was started beneath, whether the service holds its
 /// conversation loaded, whether it is held on the person, and its newest turn and model once read.
 struct AdoptedHelper {
+    role: Option<String>,
+    turn_number: Option<sidekicks_contracts::wire::integer::SafeInt<1>>,
     // Its id, which is its conversation's.
     subagent_id: SubagentId,
     run_id: RunId,
@@ -89,6 +89,7 @@ struct AdoptedHelper {
     multi_agent_version: CodexMultiAgentVersion,
     is_loaded: bool,
     is_held: bool,
+    has_lost_hook: bool,
     newest_turn: Option<CodexListedTurn>,
     open_wait: Option<String>,
     model: Option<String>,
@@ -99,15 +100,25 @@ impl CodexSessionEstablishment {
     /// Failure releases the new binding and leaves any existing conversation alone.
     pub(crate) async fn resume_by_handle(&self, params: &ResumeSessionParams) -> CodexHandleResume {
         let mut service = None;
-        match self.adopt_conversation(params, &mut service).await {
+        match Box::pin(self.adopt_conversation(params, &mut service)).await {
             Ok((result, established)) => CodexHandleResume {
                 result,
-                established: Some(established),
+                established: Some(Box::new(established)),
             },
-            Err(error) => CodexHandleResume {
-                result: compose_failed_resume(service.as_deref(), &error).await,
-                established: None,
-            },
+            Err(error) => {
+                if let Some(agent) = self.dependencies.agent.as_deref()
+                    && let Some(relay) = service.as_ref().and_then(|service| service.exec_relay())
+                {
+                    relay.retire_session_environment(SessionEnvironment::conversation(
+                        params.session_id,
+                        Some(agent),
+                    ));
+                }
+                CodexHandleResume {
+                    result: compose_failed_resume(service.as_deref(), &error).await,
+                    established: None,
+                }
+            }
         }
     }
 
@@ -116,7 +127,7 @@ impl CodexSessionEstablishment {
         params: &ResumeSessionParams,
         started: &mut Option<Arc<CodexService>>,
     ) -> Result<(DriverResumeResult, CodexEstablishedSession), CodexError> {
-        let composed = self
+        let mut composed = self
             .compose_thread_settings(compose_resume_settings_request(params))
             .await?;
         let execution_posture = require_execution_posture(params.execution_posture.as_ref())?;
@@ -127,6 +138,7 @@ impl CodexSessionEstablishment {
                     .await?,
             ),
         );
+        composed.thread_settings.skill_pack = service.load_skill_pack(params.session_id).await?;
         let connection = service.connection()?;
         let loaded = read_codex_loaded_threads(&connection).await?;
         let session_id = params.session_id;
@@ -137,7 +149,11 @@ impl CodexSessionEstablishment {
             .tool_server_route
             .port()
             .is_some_and(|route| route.has_moved_for(session_id));
-        let callback_tools = params.callback_tools.clone().unwrap_or_default();
+        let callback_tools = crate::agent_list::CodexCallbackTools::new(
+            params.callback_tools.as_deref(),
+            &params.agent_pack,
+            params.agent_settings.as_ref(),
+        );
         // A loaded conversation takes no new table, so it keeps calling at the address and with
         // the secret a start of the daemon gave it, which the adopted entries answer. Once the
         // servers moved off an earlier start's address, a session this start opened no entry of is
@@ -154,12 +170,20 @@ impl CodexSessionEstablishment {
         } else {
             self.open_tool_servers(&service, session_id, callback_tools)?
         };
+        crate::hooks::agents::prepare(
+            &mut composed.thread_settings,
+            &service,
+            session_id,
+            &params.provider_account_id,
+            daemon_tool_servers.as_ref(),
+        )
+        .await?;
         let (inbound, receiver) = codex_session_inbound(session_id);
         let mut record = CodexSessionRecord::new(CodexEstablishedConversation {
             session_id,
             lead_agent_id: params.agent_id,
             service: Arc::clone(&service),
-            inbound: inbound.clone(),
+            inbound,
             thread_id: thread_id.clone(),
             binding_id: Some(params.binding_id.clone()),
             provider_account_id: params.provider_account_id.clone(),
@@ -197,8 +221,8 @@ impl CodexSessionEstablishment {
         // waiting asks again right after its reply, and one no session's conversation names is
         // refused.
         let adoption = service.begin_request_adoption(&registered);
-        service.attach_session(inbound);
-        for registering in &registered {
+        self.attach_conversation(&record);
+        for registering in registered.iter().skip(1) {
             service.register_thread(registering.clone(), session_id);
         }
         let (reply, profile_fallback) = match self
@@ -234,7 +258,7 @@ impl CodexSessionEstablishment {
                 &self.dependencies.services,
                 &mut helpers,
             )
-            .await;
+            .await?;
             let runs = answer_live_runs(&params.live_runs, &resumed, &helpers);
             let will_continue = params.held_run_continue.is_some()
                 || (service.kind().is_daemons_own()
@@ -298,6 +322,7 @@ impl CodexSessionEstablishment {
             .iter()
             .map(|listed| listed.id.clone())
             .collect();
+        record.daybreak_enabled = resumed.daybreak_enabled;
         record.declared_output_speed = resumed.declared_output_speed.take();
         record.reasoning_effort = resumed.reasoning_effort.take();
         record.thread_paths = std::mem::take(&mut resumed.thread_paths);
@@ -383,10 +408,10 @@ impl CodexSessionEstablishment {
         add_codex_session_environment(
             service,
             connection,
-            SessionEnvironment {
-                session_id: record.session_id,
-                kind: SessionEnvironmentKind::Conversation,
-            },
+            SessionEnvironment::conversation(
+                record.session_id,
+                record.thread_settings.agent.as_deref(),
+            ),
         )
         .await?;
         let deadline = Instant::now() + CODEX_UNLOAD_TIMEOUT;
@@ -412,17 +437,16 @@ impl CodexSessionEstablishment {
                     record.is_config_fork_owed = true;
                     return Ok(reply);
                 }
-                Ok(reply)
-                    if is_loaded
-                        && sends_codex_daemon_hook_rows(
-                            record
-                                .daemon_tool_servers
-                                .as_ref()
-                                .map(CodexDaemonToolServers::route),
-                        ) =>
-                {
+                Ok(reply) if is_loaded => {
+                    let route = record
+                        .daemon_tool_servers
+                        .as_ref()
+                        .map(CodexDaemonToolServers::route);
+                    let rows = record
+                        .thread_settings
+                        .hook_rows(sends_codex_daemon_hook_rows(route));
                     let Err(error) =
-                        confirm_codex_daemon_hook_rows(connection, &record.thread_id).await
+                        confirm_codex_hook_rows(connection, &record.thread_id, &rows).await
                     else {
                         record.is_config_fork_owed = reply.1.is_some();
                         return Ok(reply);
@@ -453,7 +477,7 @@ impl CodexSessionEstablishment {
             }
             if is_let_go {
                 // The let-go dropped the registration the adoption made before its resume.
-                service.register_thread(record.thread_id.clone(), record.session_id);
+                self.attach_conversation(record);
             }
             // A moved conversation's entries were opened fresh, never adopted.
             if is_loaded && !is_moved {
@@ -473,25 +497,15 @@ impl CodexSessionEstablishment {
         let Some(adopted) = record.daemon_tool_servers.take() else {
             return Ok(());
         };
-        let callback_tools = adopted.callback_tools().to_vec();
+        let callback_tools = adopted.callback_tools.clone();
         adopted.rollback();
         record.daemon_tool_servers =
             self.open_tool_servers(service, record.session_id, callback_tools)?;
         Ok(())
     }
 
-    // Binds each lead run not in `continued` by its answer in `result`, which binds nothing where
-    // it answers no runs. A lead Codex still runs or ended has each open turn Codex lists bound
-    // to it, numbered and started as its log recorded it, and its deliveries onto `binding`; a
-    // listed turn Codex ended is bound too, so its end, which Codex sent while the daemon was
-    // away, ends it, and a pausing lead's turn listed running is marked to pause at its next step
-    // end, as a pause asked of it would. A lead waiting on the person, and a pausing or paused one
-    // with no turn Codex runs and no stop pending, binds no turn, since a cut turn's listed end
-    // would end the run, but keeps its deliveries' binding for the person's continue; that
-    // binding leaves with the run's routes, at its next turn's end, once a turn Codex started
-    // takes the session, or at the session's close. Any
-    // other lead Codex holds no turn of binds nothing: its turns are the daemon's to end. A run in
-    // `continued` is skipped: its cut turns are ended in the log.
+    // Bind every listed lead turn except those a continuation already ended. A paused lead
+    // keeps its binding without a turn, so the person's continue still reaches it.
     fn bind_listed_turns(
         &self,
         record: &mut CodexSessionRecord,
@@ -533,7 +547,7 @@ impl CodexSessionEstablishment {
             if is_bound {
                 for (turn_id, turn_run_id) in &record.active_turns {
                     if *turn_run_id == run.run_id {
-                        run_routes.bind_turn(record.session_id, turn_id, run.run_id);
+                        run_routes.bind_turn(record, turn_id, run.run_id);
                     }
                 }
                 run_routes.bind_run(run.run_id, record.session_id);
@@ -663,8 +677,11 @@ fn find_live_helpers(live_runs: &[LiveRunResume], loaded: &[String]) -> Vec<Adop
                 .and_then(|parent| parent.subagent_id.as_ref())
                 .map(|parent| parent.as_str().to_owned());
             Some(AdoptedHelper {
+                role: None,
+                turn_number: run.open_turns.last().map(|turn| turn.turn_number),
                 is_loaded: loaded.iter().any(|held| held == subagent_id.as_str()),
                 is_held: run.is_held(live_runs),
+                has_lost_hook: matches!(run.run_state, RunState::Paused | RunState::Pausing),
                 subagent_id,
                 run_id: run.run_id,
                 parent_run_id,
@@ -688,24 +705,32 @@ async fn read_helper_newest_turns(
     record: &CodexSessionRecord,
     services: &CodexServiceRegistry,
     helpers: &mut [AdoptedHelper],
-) {
+) -> Result<(), CodexError> {
     let session_id = record.session_id;
     for helper in helpers {
         let thread_id = helper.subagent_id.as_str();
+        if helper.has_lost_hook {
+            if helper.is_loaded {
+                interrupt_codex_running_turn(connection, thread_id, None).await?;
+            }
+            continue;
+        }
         let read = if helper.is_loaded {
             record
                 .reopen_thread(services, connection, thread_id, TurnItemsView::Full, false)
                 .await
-                .map(|reply| {
-                    let reopened = CodexReopenedHelper::of_reply(&reply);
-                    let version = reopened.multi_agent_version;
-                    (reopened.newest_turn, reopened.model, version)
-                })
+                .map(|reply| CodexReopenedHelper::of_reply(&reply))
         } else {
-            read_unloaded_helper(connection, thread_id).await
+            CodexReopenedHelper::read_unloaded(connection, thread_id).await
         };
         match read {
-            Ok((newest_turn, model, multi_agent_version)) => {
+            Ok(CodexReopenedHelper {
+                newest_turn,
+                model,
+                multi_agent_version,
+                role,
+            }) => {
+                helper.role = role;
                 helper.open_wait = newest_turn.as_ref().and_then(read_codex_open_wait);
                 helper.newest_turn = newest_turn;
                 helper.multi_agent_version = multi_agent_version;
@@ -735,27 +760,7 @@ async fn read_helper_newest_turns(
             }
         }
     }
-}
-
-// An unloaded helper's newest turn, listed, which loads nothing, and the multi-agent tools Codex's
-// `thread/read` of it reports; it names no model. Fails as either request fails.
-async fn read_unloaded_helper(
-    connection: &CodexAppServerConnection,
-    thread_id: &str,
-) -> Result<
-    (
-        Option<CodexListedTurn>,
-        Option<String>,
-        CodexMultiAgentVersion,
-    ),
-    CodexError,
-> {
-    let newest_turn = read_codex_newest_turn(connection, thread_id).await?;
-    let reading = request_thread_reading(connection, thread_id, CODEX_REQUEST_TIMEOUT).await?;
-    let version = reading.map_or(CodexMultiAgentVersion::V1, |reading| {
-        reading.multi_agent_version
-    });
-    Ok((newest_turn, None, version))
+    Ok(())
 }
 
 // Each live run's answer. A lead whose turns the service's end cut answers `Waiting` where it is
@@ -833,7 +838,13 @@ fn restore_helper(
         return None;
     };
     let child = CodexChildRun {
+        turn_cap: record
+            .thread_settings
+            .helper_definition(helper.role.as_deref())
+            .and_then(|agent| agent.turn_cap),
+        role: helper.role,
         bound: Some(CodexBoundChildRun {
+            turn_number: helper.turn_number,
             child_run_id: helper.run_id,
             parent_run_id: helper.parent_run_id,
             start_row_event_id: None,
@@ -874,5 +885,7 @@ fn release_registered(service: &CodexService, record: &CodexSessionRecord, regis
     for thread_id in registered {
         service.release_thread(thread_id);
     }
-    service.detach_session(&record.session_id);
+    if record.thread_settings.agent.is_none() {
+        service.detach_session(&record.session_id);
+    }
 }

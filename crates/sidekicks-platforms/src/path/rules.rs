@@ -98,6 +98,39 @@ impl PathRules {
         }
     }
 
+    /// Whether this folder resolves another case of an existing name to the same entry.
+    /// For an empty or missing folder, use the nearest existing folder's spelling.
+    pub fn folds_case_in(self, folder: &Path) -> std::io::Result<bool> {
+        for parent in folder.ancestors() {
+            let mut children = match std::fs::read_dir(parent) {
+                Ok(children) => children,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => return Err(error),
+            };
+            for child in &mut children {
+                let child = child?;
+                let name = child.file_name();
+                let Some(name) = name.to_str() else { continue };
+                let Some(at) = name.find(|c: char| c.is_ascii_alphabetic()) else {
+                    continue;
+                };
+                let mut variant = name.to_owned();
+                if name.as_bytes()[at].is_ascii_uppercase() {
+                    variant[at..=at].make_ascii_lowercase();
+                } else {
+                    variant[at..=at].make_ascii_uppercase();
+                }
+                let id = crate::entry_identity(&child.path())?.identity;
+                return match crate::entry_identity(&parent.join(variant)) {
+                    Ok(other) => Ok(other.identity == id),
+                    Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
+                    Err(error) => Err(error),
+                };
+            }
+        }
+        Ok(self.has_case_insensitive_names())
+    }
+
     /// Whether two names that differ only in case name one file, so comparisons fold their case.
     pub fn has_case_insensitive_names(self) -> bool {
         match self {

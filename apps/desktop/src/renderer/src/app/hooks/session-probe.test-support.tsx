@@ -14,7 +14,7 @@ import {
   RUN_LIFECYCLE_PROJECTOR_OWNER,
   RUN_LIFECYCLE_PROJECTORS,
 } from "#renderer/store/session/events/run/lifecycle-projector.js";
-import { useActiveSessionStore } from "./useActiveSessionStore.js";
+import { useActiveSessionStore } from "#renderer/store/session/hooks/useActiveSessionStore.js";
 import { useSessionStoreRegistry } from "./useSessionStoreRegistry.js";
 
 /** What a probe saw on one render: the window's registry and the active session's store. */

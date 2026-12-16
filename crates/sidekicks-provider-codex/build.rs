@@ -28,8 +28,13 @@ const CODEX_PROTOCOL_BUNDLE_SHA3_256: &str =
 const CODEX_PROTOCOL_RELEASE: &str = "rust-v0.166.0";
 
 /// The protocol types this driver sends, generated with every type they reach.
-const CODEX_SENT_TYPES: [&str; 42] = [
+const CODEX_SENT_TYPES: [&str; 47] = [
     "ThreadStartParams",
+    "ThreadMetadataUpdateParams",
+    "ThreadRealtimeStartParams",
+    "ThreadRealtimeStopParams",
+    "ThreadRealtimeListVoicesParams",
+    "ThreadRealtimeAppendSpeechParams",
     "ThreadResumeParams",
     "ThreadForkParams",
     "TurnStartParams",
@@ -319,12 +324,12 @@ fn point_service_tier_at_its_change(
             .any(|(hand_written, _)| hand_written == type_name)
     });
     for type_name in generated_types {
-        let properties = definitions
+        // A request with an empty params object has no properties or tier to rewrite.
+        if let Some(schema) = definitions
             .get_mut(type_name)
             .and_then(|schema| schema.get_mut("properties"))
-            .and_then(Value::as_object_mut)
-            .ok_or_else(|| format!("the v2 schema file's {type_name} names no members"))?;
-        if let Some(schema) = properties.get_mut(member) {
+            .and_then(|properties| properties.get_mut(member))
+        {
             if *schema != serde_json::json!({ "type": ["string", "null"] }) {
                 return Err(
                     format!("{type_name}'s {member} is no longer a nullable string").into(),

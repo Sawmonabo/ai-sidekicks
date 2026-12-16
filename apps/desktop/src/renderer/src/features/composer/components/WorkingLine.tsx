@@ -1,0 +1,245 @@
+import { useContext, useEffect, useId, useRef, useState } from "react";
+import type { RunState } from "@ai-sidekicks/contracts/run/state";
+import type { TurnTask, TurnTasksUpdate, TurnUsageUpdate } from "@ai-sidekicks/contracts/turn";
+import { WorkingIndicator } from "#renderer/components/WorkingIndicator/WorkingIndicator.js";
+import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { useBindComposerControls } from "#renderer/hooks/useComposerControls.js";
+import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
+import { nextSecondMark, parseInstant } from "#renderer/lib/instant.js";
+import { formatCount, formatCompactCount, formatDuration } from "#renderer/lib/wire/figures.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import {
+  isLiveRunState,
+  readRunId,
+  readSessionId,
+} from "#renderer/services/daemon/wire/identifiers.js";
+import { followTurn } from "#renderer/services/daemon/session/turn.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
+import { RunningCommandsContext } from "#renderer/store/session/commands.js";
+import { RunningCommandList } from "./RunningCommandList.js";
+import "./RunningCommandList.css";
+
+/** A single row for the active conversation. Only the clock ticks, and its two lists are exclusive. */
+export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
+  const { bridge, sessionId, runId, state, turnId, isChild = false } = props;
+  const commands = useContext(RunningCommandsContext);
+  const wireRun = runId === undefined ? undefined : readRunId(runId);
+  const active = state !== undefined && isLiveRunState(state);
+  const [usage, setUsage] = useState<TurnUsageUpdate>();
+  const [tasks, setTasks] = useState<TurnTasksUpdate>();
+  const [failures, setFailures] = useState<Partial<Record<"tasks" | "usage", Refusal | undefined>>>(
+    {},
+  );
+  const [open, setOpen] = useState<"tasks" | "commands">();
+  const root = useRef<HTMLDivElement | null>(null);
+  const id = useId();
+  const locale = useClockLocale();
+  const rows = commands?.rows.filter((row) => !isChild || row.command.runId === wireRun) ?? [];
+  const latest = rows.at(-1);
+  const list =
+    active && tasks?.runId === runId && (turnId === undefined || tasks?.turnId === turnId)
+      ? (tasks?.tasks ?? [])
+      : [];
+  const tokens =
+    usage?.runId === runId && (turnId === undefined || usage?.turnId === turnId)
+      ? (usage?.tokensReceived ?? 0)
+      : 0;
+  const count =
+    formatCount(list.filter((item) => item.state === "done").length, locale) +
+    " of " +
+    formatCount(list.length, locale);
+  const stopAll = (): void => {
+    for (const row of rows) row.stop();
+  };
+  const toggle = (which: "tasks" | "commands"): void => setOpen(open === which ? undefined : which);
+  useBindComposerControls(
+    isChild
+      ? {}
+      : {
+          ...(list.length === 0
+            ? {}
+            : {
+                tasks: {
+                  press: (argument: string) => {
+                    if (argument !== "") return false;
+                    toggle("tasks");
+                    return true;
+                  },
+                },
+              }),
+          ...(latest === undefined
+            ? {}
+            : {
+                stop: {
+                  press: (argument: string) => {
+                    if (argument === "") setOpen("commands");
+                    else if (argument === "all") stopAll();
+                    else return false;
+                    return true;
+                  },
+                },
+              }),
+        },
+  );
+  useEffect(() => {
+    const session = readSessionId(sessionId);
+    if (!active || wireRun === undefined || session === undefined) return;
+    return followTurn(
+      bridge,
+      { sessionId: session, runId: wireRun },
+      setTasks,
+      setUsage,
+      (stream, refusal) => setFailures((current) => ({ ...current, [stream]: refusal })),
+    );
+  }, [bridge, sessionId, wireRun, active]);
+  const available = open === "tasks" ? list.length > 0 : rows.length > 0;
+  useEffect(() => {
+    const line = root.current;
+    if (open === undefined || line === null) return;
+    if (!available) {
+      setOpen(undefined);
+      return;
+    }
+    const outside = (event: PointerEvent): void => {
+      if (!event.composedPath().includes(line)) setOpen(undefined);
+    };
+    const key = (event: KeyboardEvent): void => {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        event.stopPropagation();
+        setOpen(undefined);
+      }
+    };
+    const document = line.ownerDocument;
+    document.addEventListener("pointerdown", outside, true);
+    document.addEventListener("keydown", key, true);
+    return () => {
+      document.removeEventListener("pointerdown", outside, true);
+      document.removeEventListener("keydown", key, true);
+    };
+  }, [open, available]);
+
+  const paused = state === "paused" || state === "pausing";
+  const stopped = paused || state === "interrupted";
+  const activity =
+    props.activity ?? (latest === undefined ? undefined : "Running " + latest.command.name);
+  const failure = failures.tasks ?? failures.usage;
+  if (activity === undefined && !props.children) return null;
+  const start =
+    props.startedAt === undefined ? undefined : parseInstant(props.startedAt).epochMilliseconds;
+  return (
+    <div className="meridian-running-list" ref={root}>
+      {open === undefined || !available ? null : (
+        <div className="meridian-running-list__rows" id={id}>
+          {open === "tasks" ? (
+            <TaskList count={count} tasks={list} />
+          ) : (
+            <RunningCommandList
+              rows={rows}
+              childRunId={isChild ? wireRun : undefined}
+              stopAll={stopAll}
+              show={(row) => {
+                setOpen(undefined);
+                commands?.show.emit({
+                  command: row.command,
+                  childRunId: isChild ? wireRun : undefined,
+                });
+              }}
+            />
+          )}
+        </div>
+      )}
+      <div className="meridian-working-line" data-stopped={stopped || undefined}>
+        {active && !stopped ? <WorkingIndicator /> : null}
+        {activity === undefined ? null : latest === undefined ? (
+          <span className="meridian-working-line__action">{activity}</span>
+        ) : (
+          <button
+            className="meridian-running-list__action meridian-working-line__action"
+            type="button"
+            title="What is running"
+            aria-expanded={open === "commands"}
+            aria-controls={open === "commands" ? id : undefined}
+            onClick={() => toggle("commands")}
+          >
+            {activity}
+          </button>
+        )}
+        {start === undefined ? null : (
+          <>
+            <Elapsed start={start} stopped={stopped} />
+            <span title={formatCount(tokens, locale)}>
+              <span className="meridian-working-line__arrow">↓</span>{" "}
+              {formatCompactCount(tokens, locale).toLowerCase()}
+            </span>
+          </>
+        )}
+        {stopped ? (
+          <span>{state === "pausing" ? "Pausing" : paused ? "Paused" : "Interrupted"}</span>
+        ) : null}
+        {list.length === 0 ? null : (
+          <button
+            className="meridian-running-list__action"
+            type="button"
+            aria-expanded={open === "tasks"}
+            aria-controls={open === "tasks" ? id : undefined}
+            onClick={() => toggle("tasks")}
+          >
+            {count} {list.length === 1 ? "task" : "tasks"}
+          </button>
+        )}
+        {props.children}
+      </div>
+      {active && failure !== undefined ? <InlineRefusal {...failure} /> : null}
+    </div>
+  );
+}
+
+interface WorkingLineProps {
+  readonly bridge: PlatformBridge;
+  readonly sessionId: string;
+  readonly runId: string | undefined;
+  readonly isChild?: boolean;
+  readonly state: RunState | undefined;
+  readonly turnId?: string | undefined;
+  readonly startedAt: string | undefined;
+  readonly activity: string | undefined;
+  readonly children: React.ReactNode;
+}
+
+function Elapsed({
+  start,
+  stopped,
+}: {
+  readonly start: number;
+  readonly stopped: boolean;
+}): React.JSX.Element {
+  const clock = useClock();
+  const now = useDrawnInstant(clock, [start, stopped], stopped ? frozen : nextSecondMark);
+  return <span>{formatDuration(Math.max(0, now - start), useClockLocale())}</span>;
+}
+function frozen(): number {
+  return Infinity;
+}
+
+function TaskList(props: {
+  readonly tasks: readonly TurnTask[];
+  readonly count: string;
+}): React.JSX.Element {
+  return (
+    <>
+      <span>Tasks · {props.count}</span>
+      {props.tasks.map((task, index) => (
+        <div key={String(index) + task.text}>
+          <span className="meridian-working-line__mark" data-state={task.state}>
+            {task.state === "done" ? "✓" : task.state === "inProgress" ? "●" : "○"}
+          </span>{" "}
+          {task.text}
+          {task.state === "inProgress" ? " · in progress" : ""}
+        </div>
+      ))}
+    </>
+  );
+}

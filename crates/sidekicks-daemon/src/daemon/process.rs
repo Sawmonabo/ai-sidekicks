@@ -68,7 +68,7 @@ mod provider_accounts;
 mod provider_port;
 pub(crate) mod providers;
 mod repo_services;
-mod session_services;
+pub(crate) mod session_services;
 mod shell_table;
 pub(crate) mod start;
 pub(crate) mod stop;
@@ -174,6 +174,8 @@ pub(crate) struct DaemonProcess {
     /// The start's recovery pass, kept past it so the stop waits out the name drops it left
     /// waiting on a session's kept turns.
     pub(crate) recovery: Option<StartupRecovery>,
+    /// The workflow tick and its follower of changes to run limits.
+    pub(crate) workflows: Option<crate::orchestration::workflow::WorkflowRuntime>,
     /// The attention service's decision task, which ends with the work's stop and is waited out.
     pub(crate) attention: Option<JoinHandle<()>>,
     /// Keep-awake's task, which lets go of the hold at the work's stop and is waited out.
@@ -268,6 +270,7 @@ impl DaemonProcess {
             session_attachments: None,
             turn_capturing: None,
             recovery: None,
+            workflows: None,
             attention: None,
             keep_awake: None,
             provider_accounts: None,
@@ -280,7 +283,7 @@ impl DaemonProcess {
             workspace_work: None,
             plan_hand_off: None,
         };
-        let started = process.run_start(options).await;
+        let started = Box::pin(process.run_start(options)).await;
         match started {
             Ok(()) => Ok(process),
             Err(error) => Err(process.release(error).await),

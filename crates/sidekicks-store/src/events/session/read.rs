@@ -518,6 +518,16 @@ where
         session_id: &SessionId,
         after_position: i64,
     ) -> Result<HydratedPage, SessionLogReadError> {
+        self.read_hydrated_rows(session_id, after_position, HYDRATED_PAGE_ROWS)
+    }
+
+    /// Reads up to one page after a position, limiting body hydration for sparse readers.
+    pub fn read_hydrated_rows(
+        &self,
+        session_id: &SessionId,
+        after_position: i64,
+        limit: i64,
+    ) -> Result<HydratedPage, SessionLogReadError> {
         let read_bound = self.read_bound(session_id, None);
         self.read_hydrated_page(
             &SESSION_PAGE_HYDRATED_SQL,
@@ -525,7 +535,7 @@ where
                 "@session_id": session_id.text().as_str(),
                 "@after_position": after_position,
                 "@read_bound": read_bound,
-                "@limit": HYDRATED_PAGE_ROWS,
+                "@limit": limit.clamp(1, HYDRATED_PAGE_ROWS),
             },
         )
     }

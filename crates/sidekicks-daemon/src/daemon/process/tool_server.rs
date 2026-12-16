@@ -16,14 +16,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sidekicks_agent::tools::entries::ToolServerEntries;
-use sidekicks_agent::tools::gate::gates_by_tool;
 use sidekicks_agent::tools::in_process::InProcessAgentToolServers;
 use sidekicks_agent::tools::listener::ToolServerListener;
 use sidekicks_agent::tools::route::AgentToolServerRoute;
 use sidekicks_agent::tools::secret_key::ToolServerSecretKey;
 use sidekicks_agent::tools::server::AgentToolServer;
 use sidekicks_approval::callback_tool_approvals::CallbackToolApprovals;
-use sidekicks_approval::permission_check::PermissionCheck;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -53,6 +51,8 @@ const LISTENER_TASK: &str = "tool servers' listener";
 
 /// What the tool server's start takes from the steps before it.
 pub(crate) struct ToolServerStart<'start> {
+    /// Executes agent calls after the session's approval check.
+    pub(crate) bridge: Arc<crate::agent_tools::bridge::AgentBridge>,
     /// The ports the drivers read, on which the host, the routes and the directory register.
     pub(crate) ports: &'start DriverPorts,
     /// Every driver, whose descriptors say how each provider loads its tools.
@@ -79,8 +79,10 @@ pub(crate) struct ToolServerStart<'start> {
     pub(crate) branches: Arc<BranchListReader>,
     /// The sessions' transcripts.
     pub(crate) sessions: Arc<SessionService>,
+    /// Workflow calls, using the engine serving the socket.
+    pub(crate) workflows: crate::agent_tools::workflow::WorkflowExecutor,
     /// The gate every sensitive action passes, which adjudicates each call.
-    pub(crate) check: Arc<PermissionCheck>,
+    pub(crate) approvals: Arc<CallbackToolApprovals>,
 }
 
 /// The listener serving the tool servers, until the stop ends it.
@@ -135,6 +137,7 @@ pub(crate) fn register_tool_server(
     start: ToolServerStart<'_>,
 ) -> Result<Option<ToolServerServing>, PortRegistrationError> {
     let ToolServerStart {
+        bridge,
         ports,
         providers,
         listener,
@@ -148,7 +151,8 @@ pub(crate) fn register_tool_server(
         related,
         branches,
         sessions,
-        check,
+        workflows,
+        approvals,
     } = start;
     let session_tools = offered_session_tools(key.is_some());
     assert!(
@@ -157,6 +161,7 @@ pub(crate) fn register_tool_server(
     );
     let entries = Arc::new(ToolServerEntries::default());
     let executor = SessionToolExecutor {
+        bridge,
         directory: Arc::clone(&directory),
         line_reads,
         providers: Arc::clone(&providers),
@@ -165,13 +170,13 @@ pub(crate) fn register_tool_server(
         related,
         branches,
         sessions,
+        workflows,
         cursor_key: key.as_ref().map(LineCursorKey::of),
     };
-    let approvals = CallbackToolApprovals::new(check, Arc::clone(&providers), gates_by_tool());
     let host = Arc::new(CallbackToolHost::new(
         Arc::new(executor),
         Arc::new(CallbackToolActivityLog),
-        Some(Arc::new(approvals)),
+        Some(approvals),
     ));
     let server = {
         let (entries, host) = (Arc::clone(&entries), Arc::clone(&host));

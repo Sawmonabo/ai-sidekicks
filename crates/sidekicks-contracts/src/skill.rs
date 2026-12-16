@@ -91,6 +91,14 @@ pub struct SkillProviderCallForm {
     pub provider: ProviderId,
     /// What a person types there.
     pub call_form: SkillCallForm,
+    /// Extra words identifying the folder when several skills have the same spelling.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "NonEmptyText")]
+    pub hint: Option<NonEmptyText>,
 }
 
 impl ListKey for SkillProviderCallForm {
@@ -146,6 +154,8 @@ pub struct SkillFile {
     transform = add_project_scope_rule
 )]
 pub struct SkillListEntry {
+    /// The folder version to supply with a save, including changes made outside the app.
+    pub folder_revision: NonEmptyText,
     /// The skill.
     pub skill_id: SkillId,
     /// The front matter's name, or the folder's where it has none.
@@ -244,13 +254,19 @@ pub struct SkillFileReadRequest {
     pub skill_id: SkillId,
     /// The file.
     pub path: FilesystemPath,
+    /// How many UTF-8 bytes the editor can show.
+    pub max_bytes: SafeInt<1>,
 }
 
-/// The file's text as it is on disk.
+/// One UTF-8 prefix of the file, excluding the front matter of `SKILL.md`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct SkillFileReadResponse {
+    /// The full text's byte count.
+    pub size: SafeInt<0>,
+    /// Bytes in this prefix, smaller than the full size only for a partial read.
+    pub shown_bytes: SafeInt<0>,
     /// The text.
     pub content: String,
 }
@@ -297,8 +313,8 @@ pub enum SkillFileChange {
 }
 
 /// `skill.create`: a new skill, written whole in one save under the scope's
-/// `.ai-sidekicks/skills/`: the name folded into the folder name (case folded, anything but letters
-/// and digits to hyphens), and a colliding folder suffixed rather than overwritten; a folder named
+/// `.ai-sidekicks/skills/`: the name folded into the folder name (compatibility folded to ASCII letters,
+/// digits and hyphens), and a colliding folder suffixed rather than overwritten; a folder named
 /// `new` keeps its name. `description` and `body` become `SKILL.md` and `files` are the other
 /// files. It is available on every installed provider. `scope` defaults to `global`; a project
 /// scope names its project.
@@ -375,8 +391,16 @@ pub struct SkillUpdateRequest {
     pub name: Option<NewSkillName>,
     /// Its description.
     pub description: String,
-    /// The body of `SKILL.md`.
-    pub body: String,
+    /// The body of `SKILL.md`, omitted to keep its bytes on disk.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "String")]
+    pub body: Option<String>,
+    /// The folder version the editor opened.
+    pub expected_revision: NonEmptyText,
     /// The changed files.
     pub files: Vec<SkillFileChange>,
     /// The removed files.
@@ -471,6 +495,18 @@ pub struct SkillCallFormCollision {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct SkillCallFormReadResponse {
+    /// The folded name as it would be saved.
+    pub name: FreeFormText<FILE_PATH_MAX_LEN>,
+    /// Its destination on this machine.
+    pub folder_path: FilesystemPath,
+    /// The distribution holding the folder, where it belongs to one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WslPlace")]
+    pub place: Option<WslPlace>,
     /// What it would be called by.
     #[garde(dive)]
     pub call_forms: SkillCallForms,
@@ -603,13 +639,15 @@ pub struct SkillRecordDiscardResponse {
 )]
 #[serde(rename_all = "camelCase")]
 pub enum SkillPathRefusedReason {
+    /// Folding the name or cleaning the path left it empty.
+    EmptyName,
     /// It would land outside the folder.
     EscapesFolder,
     /// The folder already holds it.
     DuplicatePath,
     /// It names `SKILL.md`.
     NamesEntryFile,
-    /// A send's picked skill is not a row of `skill.list`.
+    /// The picked folder, file or skill is absent from the current list.
     NotListed,
 }
 
@@ -631,6 +669,10 @@ pub struct SkillPathRefusedDetails {
 )]
 #[serde(rename_all = "camelCase")]
 pub enum SkillWriteRefusedReason {
+    /// Another save or an external change replaced what the editor opened.
+    FolderChanged,
+    /// Only a skill of ours can be renamed here.
+    NameReadOnly,
     /// A plugin's skill is read-only.
     PluginReadOnly,
     /// The record is not orphaned.
@@ -686,56 +728,56 @@ methods! {
             mutating: false,
             params: SkillFileReadRequest,
             result: SkillFileReadResponse,
-            refusals: [],
+            refusals: [SkillNotFound, SkillPathRefused, SkillFileUnreadable, SkillNotUtf8],
         },
         /// Creates a skill.
         SkillCreate = mutation "skill.create" {
             mutating: true,
             params: SkillCreateRequest,
             result: SkillEntryResponse,
-            refusals: [SkillPathRefused, SkillNameTooLong, ProjectNotFound],
+            refusals: [SkillIdempotencyConflict, SkillPathRefused, SkillNameTooLong, ProjectNotFound],
         },
         /// Saves a skill's folder whole.
         SkillUpdate = mutation "skill.update" {
             mutating: true,
             params: SkillUpdateRequest,
             result: SkillEntryResponse,
-            refusals: [SkillPathRefused, SkillWriteRefused, SkillNameTaken, SkillNameTooLong],
+            refusals: [SkillNotFound, SkillPathRefused, SkillWriteRefused, SkillNameTaken, SkillNameTooLong, SkillFileUnreadable, SkillNotUtf8],
         },
         /// The name a typed skill would be called by.
         SkillCallFormRead = query "skill.callForm.read" {
             mutating: false,
             params: SkillCallFormReadRequest,
             result: SkillCallFormReadResponse,
-            refusals: [ProjectNotFound],
+            refusals: [SkillNotFound, ProjectNotFound, SkillPathRefused],
         },
         /// Sets one provider on or off.
         SkillAvailabilityUpdate = mutation "skill.availability.update" {
             mutating: true,
             params: SkillAvailabilityUpdateRequest,
             result: SkillAvailabilityUpdateResponse,
-            refusals: [ProviderNotFound, SkillWriteRefused],
+            refusals: [SkillNotFound, ProviderNotFound, SkillWriteRefused],
         },
         /// The scan a widening runs.
         SkillScan = query "skill.scan" {
             mutating: false,
             params: SkillScanRequest,
             result: SkillScanResponse,
-            refusals: [ProviderNotFound],
+            refusals: [SkillNotFound, ProviderNotFound],
         },
         /// Reattaches an orphaned record.
         SkillRecordReattach = mutation "skill.record.reattach" {
             mutating: true,
             params: SkillRecordReattachRequest,
             result: SkillEntryResponse,
-            refusals: [SkillWriteRefused],
+            refusals: [SkillNotFound, SkillPathRefused, SkillWriteRefused],
         },
         /// Drops an orphaned record.
         SkillRecordDiscard = mutation "skill.record.discard" {
             mutating: true,
             params: SkillRecordDiscardRequest,
             result: SkillRecordDiscardResponse,
-            refusals: [SkillWriteRefused],
+            refusals: [SkillNotFound, SkillWriteRefused],
         },
     ];
 }

@@ -153,7 +153,7 @@ const DATE_TIME_STYLES: Readonly<Record<DateTimeStyle, Intl.DateTimeFormatOption
 };
 
 const numberFormatters = new Map<NumberStyle, LocaleKeyedFormatters<Intl.NumberFormat>>();
-const dateTimeFormatters = new Map<DateTimeStyle, LocaleKeyedFormatters<Intl.DateTimeFormat>>();
+const dateTimeFormatters = new Map<string, LocaleKeyedFormatters<Intl.DateTimeFormat>>();
 
 /** The one `Intl.NumberFormat` held for `style` in `locale`; two asks answer with one object. */
 export function numberFormatFor(style: NumberStyle, locale?: string): Intl.NumberFormat {
@@ -167,14 +167,20 @@ export function numberFormatFor(style: NumberStyle, locale?: string): Intl.Numbe
   return formatters.formatterFor(locale);
 }
 
-/** The one `Intl.DateTimeFormat` held for `style` in `locale`; two asks answer with one object. */
-export function dateTimeFormatFor(style: DateTimeStyle, locale: string): Intl.DateTimeFormat {
-  let formatters = dateTimeFormatters.get(style);
+/** The formatter held for this style, locale and optional explicit time zone. */
+export function dateTimeFormatFor(
+  style: DateTimeStyle,
+  locale: string,
+  timeZone?: string,
+): Intl.DateTimeFormat {
+  const key = timeZone === undefined ? style : `${style}/${timeZone}`;
+  let formatters = dateTimeFormatters.get(key);
   if (formatters === undefined) {
     formatters = new LocaleKeyedFormatters(
-      (requested) => new Intl.DateTimeFormat(requested, DATE_TIME_STYLES[style]),
+      (requested) => new Intl.DateTimeFormat(requested, { ...DATE_TIME_STYLES[style], timeZone }),
     );
-    dateTimeFormatters.set(style, formatters);
+    dropOldestEntry(dateTimeFormatters, LOCALE_FORMATTER_CAP);
+    dateTimeFormatters.set(key, formatters);
   }
   return formatters.formatterFor(locale);
 }

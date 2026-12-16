@@ -28,6 +28,8 @@ use crate::wire::text::{ComposedText, NulFreeText};
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct SessionCompactionBound {
+    /// The full model window that the bound applies to, before any usable headroom.
+    pub model_window_tokens: SafeInt<1>,
     /// The bound, in percent of the window.
     pub bound_percent: Percent,
     /// The slider's top stop.

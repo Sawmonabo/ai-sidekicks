@@ -4,6 +4,26 @@
 //! post handler posts it for `/workflow results` and the agent's tool, refused for a run there is
 //! none of and for one that has not finished.
 
+use super::WorkflowEngine;
+use super::ports::StepPayloadArtifacts;
+use futures::FutureExt as _;
+use rusqlite::OptionalExtension as _;
+use sidekicks_contracts::wire::True;
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
+use sidekicks_contracts::workflow::definition::document::WorkflowName;
+use sidekicks_contracts::workflow::definition::item::{WorkflowBinaryRef, WorkflowStepError};
+use sidekicks_contracts::workflow::run::control::{
+    WorkflowResultsPost, WorkflowResultsPostResponse,
+};
+use sidekicks_contracts::workflow::run::status::WorkflowRunStatus;
+use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
+use sidekicks_store::database::connection::read_pool::{
+    DatabaseReadError, DatabaseReadPool, ReadLength,
+};
+use sidekicks_store::database::stored_column::closed_word;
+use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 use std::borrow::Cow;
 use std::sync::{Arc, LazyLock};
 
@@ -58,6 +78,12 @@ pub(crate) enum WorkflowResultsPostError {
         /// The run asked for.
         workflow_run_id: WorkflowRunId,
     },
+    /// The run or its saved outputs could not be read.
+    #[error("the workflow results could not be read")]
+    Read(#[from] rusqlite::Error),
+    /// No reader could be borrowed.
+    #[error(transparent)]
+    Pool(#[from] DatabaseReadError),
     /// The results event broke one of its type's checks.
     #[error("the run's results event could not be drafted")]
     Draft(#[from] SessionEventDraftError),
@@ -67,14 +93,9 @@ pub(crate) enum WorkflowResultsPostError {
 }
 
 /// Posts finished runs' results into the sessions that ask, appending through the event log.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the results post handler, which posts a finished run's results"
-    )
-)]
 pub(crate) struct WorkflowResultsPoster {
+    pool: Arc<DatabaseReadPool>,
+    artifacts: Arc<dyn StepPayloadArtifacts>,
     appender: SessionEventAppender,
 }
 
@@ -97,56 +118,158 @@ pub(crate) fn run_posts_results(
     }
 }
 
-/// The results event of run `workflow_run_id` posted into `session_id`, with its summary line.
-pub(crate) fn results_posted_event(
-    session_id: SessionId,
-    workflow_run_id: WorkflowRunId,
+/// The facts behind both a run's last event and a later request for its results.
+pub(crate) struct RunResults {
+    /// The definition that owns these results.
+    pub(crate) definition_id: WorkflowDefinitionId,
+    run_id: WorkflowRunId,
+    name: WorkflowName,
+    started_at: WireInstant,
+    finished_at: Option<WireInstant>,
+    status: WorkflowRunStatus,
     summary: Option<NonEmptyText>,
-) -> SessionEvent {
-    SessionEvent::WorkflowResultsPosted(WorkflowResultsPostedPayload {
-        session_id,
-        workflow_run_id,
-        summary,
-    })
+    files: Vec<WorkflowBinaryRef>,
+}
+
+impl RunResults {
+    /// Reads the pinned name, summary, status and file metadata from a single snapshot.
+    pub(crate) async fn read(
+        pool: &DatabaseReadPool,
+        artifacts: Arc<dyn StepPayloadArtifacts>,
+        run_id: WorkflowRunId,
+    ) -> Result<Self, WorkflowResultsPostError> {
+        pool.read(ReadLength::Short, move |reader| {
+            let snapshot = reader.unchecked_transaction()?;
+            let result = Self::from_snapshot(&snapshot, &*artifacts, run_id)?.ok_or(
+                WorkflowNotFound::Run {
+                    workflow_run_id: run_id,
+                },
+            )?;
+            snapshot.commit()?;
+            Ok::<_, WorkflowResultsPostError>(result)
+        })
+        .await
+    }
+
+    /// Reads the same facts within a cancel's snapshot.
+    pub(crate) fn from_snapshot(
+        snapshot: &rusqlite::Connection,
+        artifacts: &dyn StepPayloadArtifacts,
+        run_id: WorkflowRunId,
+    ) -> rusqlite::Result<Option<Self>> {
+        let Some(mut result) = snapshot
+            .query_row(
+                "SELECT version.definition_id, json_extract(version.definition_body, '$.name'),
+                    run.started_at, run.finished_at, run.status,
+                    COALESCE(run.summary, CASE WHEN run.finished_at IS NOT NULL
+                        THEN json_extract(run.error_json, '$.message') END)
+                 FROM workflow_runs AS run JOIN workflow_versions AS version
+                   ON version.id = run.workflow_version_id WHERE run.id = ?1",
+                [run_id.text().as_str()],
+                |row| {
+                    Ok(Self {
+                        definition_id: text_column(row, 0, |id| WorkflowDefinitionId::new(&id))?,
+                        run_id,
+                        name: text_column(row, 1, closed_word)?,
+                        started_at: text_column(row, 2, WireInstant::try_from)?,
+                        finished_at: optional_text_column(row, 3, WireInstant::try_from)?,
+                        status: text_column(row, 4, closed_word)?,
+                        summary: optional_text_column(row, 5, closed_word)?,
+                        files: Vec::new(),
+                    })
+                },
+            )
+            .optional()?
+        else {
+            return Ok(None);
+        };
+        result.files = artifacts.saved_outputs(snapshot, run_id)?;
+        Ok(Some(result))
+    }
+
+    /// The end event and this post share a write, so the row still holds the preceding status.
+    pub(crate) fn at_end(
+        mut self,
+        session: SessionId,
+        status: WorkflowRunStatus,
+        at: &WireInstant,
+        error: Option<&WorkflowStepError>,
+        latest_summary: Option<NonEmptyText>,
+    ) -> SessionEvent {
+        self.status = status;
+        self.summary = latest_summary.or(self.summary);
+        if self.summary.is_none() {
+            self.summary = error.map(|cause| match cause {
+                WorkflowStepError::Uncoded(error) => error.message.clone(),
+                WorkflowStepError::Coded(error) => error.message.clone(),
+                WorkflowStepError::AgentResolution(error) => error.message.clone(),
+            });
+        }
+        self.event(session, at, true)
+    }
+
+    fn event(self, session_id: SessionId, at: &WireInstant, automatic: bool) -> SessionEvent {
+        let start = self
+            .started_at
+            .unix_millisecond()
+            .expect("a stored start is an instant");
+        let end = at.unix_millisecond().expect("a run ends at an instant");
+        let elapsed = u64::try_from(end - start).unwrap_or(0);
+        SessionEvent::WorkflowResultsPosted(WorkflowResultsPostedPayload {
+            session_id,
+            workflow_run_id: self.run_id,
+            name: self.name,
+            status: self.status,
+            duration_ms: SafeInt::new(elapsed).expect("a run fits a safe duration"),
+            summary: self.summary,
+            files: self.files,
+            automatic,
+        })
+    }
 }
 
 impl WorkflowResultsPoster {
-    /// The poster appending to `event_log`.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the results post handler, which posts a finished run's results"
-        )
-    )]
-    pub(crate) fn new(event_log: Arc<EventLogService>) -> Self {
+    /// The poster over the engine's shared stores.
+    pub(crate) fn new(
+        event_log: Arc<EventLogService>,
+        pool: Arc<DatabaseReadPool>,
+        artifacts: Arc<dyn StepPayloadArtifacts>,
+    ) -> Self {
         Self {
+            pool,
+            artifacts,
             appender: SessionEventAppender::new(event_log, SESSION_EVENT_VERSION.clone()),
         }
     }
 
-    /// Appends `workflow.results.posted` for run `workflow_run_id` with `summary` to
-    /// `session_id`'s log, the session that asked, in a write that first checks a row has the run
-    /// and the run has finished. Fails with [`WorkflowResultsPostError::NotFound`] for a run there
-    /// is none of, deleted ones included, and [`WorkflowResultsPostError::Unfinished`] for one
-    /// still going or parked, appending nothing.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the results post handler, which posts a finished run's results"
-        )
-    )]
-    pub(crate) async fn post(
+    /// Reads a finished run for an explicit post. A parked failure has no finish time.
+    pub(crate) async fn finished(
         &self,
         workflow_run_id: WorkflowRunId,
+    ) -> Result<RunResults, HandlerError> {
+        let source =
+            RunResults::read(&self.pool, Arc::clone(&self.artifacts), workflow_run_id).await?;
+        if source.finished_at.is_none() {
+            return Err(WorkflowResultsPostError::Unfinished { workflow_run_id }.into());
+        }
+        Ok(source)
+    }
+
+    /// Writes an explicit post and the receiving session's file references together.
+    /// The guards refuse a run deleted after the read or still waiting for its end.
+    pub(crate) async fn post(
+        &self,
+        mut source: RunResults,
         session_id: SessionId,
-        summary: Option<NonEmptyText>,
     ) -> Result<(), WorkflowResultsPostError> {
-        let draft = SessionEventDraft::of_session(
-            session_id,
-            &results_posted_event(session_id, workflow_run_id, summary),
-        )?;
+        let workflow_run_id = source.run_id;
+        let at = source
+            .finished_at
+            .take()
+            .ok_or(WorkflowResultsPostError::Unfinished { workflow_run_id })?;
+        let files = self.artifacts.post_files(&mut source.files, session_id);
+        let draft =
+            SessionEventDraft::of_session(session_id, &source.event(session_id, &at, false))?;
         let run_check = |sql: &'static str| WriteStatement {
             sql: Cow::Borrowed(sql),
             bindings: StatementBindings::Named(vec![text_binding(
@@ -159,7 +282,10 @@ impl WorkflowResultsPoster {
             transactional_prelude: vec![
                 run_check(RUN_ROW_SQL),
                 run_check(FINISHED_RUN_SQL.as_str()),
-            ],
+            ]
+            .into_iter()
+            .chain(files)
+            .collect(),
             ..SessionEventLinkage::default()
         };
         match self.appender.append(draft, linkage).await {
@@ -189,21 +315,43 @@ impl From<WorkflowResultsPostError> for HandlerError {
                     RefusalCode::WorkflowInvalidTransition,
                 ))
             }
-            fault @ (WorkflowResultsPostError::Draft(_) | WorkflowResultsPostError::Append(_)) => {
-                Self::Internal(Box::new(fault))
-            }
+            fault @ (WorkflowResultsPostError::Draft(_)
+            | WorkflowResultsPostError::Append(_)
+            | WorkflowResultsPostError::Read(_)
+            | WorkflowResultsPostError::Pool(_)) => Self::Internal(Box::new(fault)),
         }
     }
+}
+
+/// Registers the results post, refusing a duplicate registration.
+pub(super) fn register(
+    builder: &mut MethodRegistryBuilder,
+    engine: &Arc<WorkflowEngine>,
+) -> Result<(), RegistrationError> {
+    let engine = Arc::clone(engine);
+    builder.register::<WorkflowResultsPost, _>(move |request, _| {
+        let engine = Arc::clone(&engine);
+        async move {
+            let workflow_run_id = request.workflow_run_id;
+            let results = engine.poster.finished(workflow_run_id).await?;
+            engine.poster.post(results, request.session_id).await?;
+            Ok(WorkflowResultsPostResponse {
+                workflow_run_id,
+                posted: True::default(),
+            })
+        }
+        .boxed()
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
 
+    use crate::engine::ports::kept_payloads::KeptPayloads;
     use rusqlite::Connection;
     use serde_json::{Value, json};
     use sidekicks_contracts::session::id::SessionId;
-    use sidekicks_contracts::wire::text::NonEmptyText;
     use sidekicks_contracts::workflow::run::id::WorkflowRunId;
     use sidekicks_contracts::workflow::run::status::WorkflowRunStatus;
     use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
@@ -214,9 +362,10 @@ mod tests {
     };
     use sidekicks_store::events::session::followers::SessionEventFollowers;
 
-    use super::WorkflowResultsPostError::Unfinished;
     use super::WorkflowResultsPoster;
     use crate::test_rows::{insert_run, insert_workflow_version};
+    use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+    use sidekicks_ipc::registry::HandlerError;
 
     const DEFINITION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e50";
     const VERSION_ID: &str = "0199c1a2-7b3e-7c4d-8e5f-0a1b2c3d4e51";
@@ -247,7 +396,10 @@ mod tests {
         }));
         let rows = database.reader();
         insert_workflow_version(&rows, DEFINITION_ID, VERSION_ID, "Nightly");
-        (WorkflowResultsPoster::new(event_log), rows)
+        (
+            WorkflowResultsPoster::new(event_log, pool, Arc::new(KeptPayloads::default())),
+            rows,
+        )
     }
 
     fn run_id() -> WorkflowRunId {
@@ -292,25 +444,25 @@ mod tests {
             None,
         );
 
-        let refused = poster.post(run_id(), asking_session_id(), None).await;
+        let refused = poster.finished(run_id()).await;
         assert!(matches!(
             refused,
-            Err(Unfinished { workflow_run_id }) if workflow_run_id == run_id()
+            Err(HandlerError::Refused(reason)) if reason.code == RefusalCode::WorkflowInvalidTransition
         ));
         assert_eq!(posted_events(&rows), [] as [(String, Value); 0]);
 
+        let summary = "One step failed.";
         rows.execute(
-            "UPDATE workflow_runs SET finished_at = ?1 WHERE id = ?2",
-            [ENDED, RUN_ID],
+            "UPDATE workflow_runs SET finished_at = ?1, summary = ?3 WHERE id = ?2",
+            [ENDED, RUN_ID, summary],
         )
         .expect("the run ends");
-        let summary = "One step failed.";
+        let results = poster
+            .finished(run_id())
+            .await
+            .expect("the run has results");
         poster
-            .post(
-                run_id(),
-                asking_session_id(),
-                Some(NonEmptyText::new(summary.to_owned()).expect("the test's summary")),
-            )
+            .post(results, asking_session_id())
             .await
             .expect("a finished run's results post");
 
@@ -322,6 +474,11 @@ mod tests {
                     "sessionId": ASKING_SESSION_ID,
                     "workflowRunId": RUN_ID,
                     "summary": summary,
+                    "name": "Nightly",
+                    "durationMs": 86_400_000,
+                    "automatic": false,
+                    "status": "failed",
+                    "files": [],
                 }),
             )]
         );

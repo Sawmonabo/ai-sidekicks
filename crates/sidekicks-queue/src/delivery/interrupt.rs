@@ -67,7 +67,7 @@ impl QueueDelivery {
             .pool
             .read(ReadLength::Short, move |reader| {
                 let run = RunStateReader::new(reader).read_run(&run_id)?;
-                let waiting = QueueItemReader::new(reader).list_waiting_for_run(&run_id)?;
+                let waiting = QueueItemReader::new(reader).public_waiting_for_run(&run_id)?;
                 Ok::<_, DeliveryError>((run, waiting))
             })
             .await?;

@@ -25,8 +25,8 @@ use crate::engine::ports::noticed_sessions::NoticedSessions;
 use crate::engine::ports::run_limits::ScriptedRunLimits;
 use crate::engine::ports::scripted_agent_runs::ScriptedAgentRunner;
 use crate::engine::ports::{
-    AgentStepRunner, ApprovalCardRaiser, EnginePorts, PersonWaitQuestions, RunSnapshotPoints,
-    ScriptedGate, StepAdmission, StepAdmissionOutcome, StepPayloadArtifacts, WorkflowRunLimits,
+    AdmissionOutcome, AgentStepRunner, ApprovalCardRaiser, EnginePorts, PersonWaitQuestions,
+    RunSnapshotPoints, ScriptedGate, StepAdmission, StepPayloadArtifacts, WorkflowRunLimits,
     refusing_engine_ports,
 };
 use crate::engine::start::reload::RunReloader;
@@ -83,9 +83,7 @@ impl DaemonLife {
             runs_under_way,
         } = *parts;
         let gate = Arc::new(ScriptedGate::new());
-        let agents = Arc::new(ScriptedAgentRunner::new(Some(
-            StepAdmissionOutcome::Admitted,
-        )));
+        let agents = Arc::new(ScriptedAgentRunner::new(Some(AdmissionOutcome::Admitted)));
         let ports = EnginePorts {
             admission: Arc::clone(&gate) as Arc<dyn StepAdmission>,
             agent_steps: Arc::clone(&agents) as Arc<dyn AgentStepRunner>,
@@ -126,7 +124,12 @@ impl DaemonLife {
             },
             deadlines: Arc::clone(&deadlines),
             snapshot_points: Arc::clone(points) as Arc<dyn RunSnapshotPoints>,
-            binder: Arc::clone(notices) as Arc<dyn SessionRunBinder>,
+            release: crate::engine::release::RunRelease {
+                binder: Arc::clone(notices) as Arc<dyn SessionRunBinder>,
+                packages: crate::packages::test_packages(
+                    database.path().with_extension("packages"),
+                ),
+            },
             runs_under_way: Arc::clone(runs_under_way),
         });
         Self {
@@ -184,7 +187,7 @@ impl Harness {
                 .await
                 .expect("the new loop takes its inputs");
         }
-        self.tick_task = tokio::spawn(tick.run());
+        self.tick_task = tokio::spawn(tick.run(tokio_util::sync::CancellationToken::new()));
         self.reports = reports;
         self.deadlines = deadlines;
         self.agents = agents;

@@ -4,6 +4,7 @@
 // `callDaemon`, so each reply is parsed against its method's registered shape; a refusal rejects
 // the read and becomes its failed state.
 
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { WorkflowDefinitionListResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import type { WorkflowRunAttentionListResponse } from "@ai-sidekicks/contracts/workflow/run/attention";
@@ -58,6 +59,7 @@ export function createRunCountRead(sources: WorkflowReadSources): PushDrivenRead
 export function createRunListRead(
   sources: WorkflowReadSources,
   readAsk: () => RunListAsk,
+  sessionId?: SessionId,
 ): PushDrivenRead<RunListAnswer> {
   const { bridge, clock, feed } = sources;
   const listRead: PushDrivenRead<RunListAnswer> = new PushDrivenRead({
@@ -65,7 +67,8 @@ export function createRunListRead(
     origin: "workflow-runs",
     read: async (signal) => {
       const ask = readAsk();
-      const request = runListRequestFor(ask.filters, clock.now());
+      const request =
+        sessionId === undefined ? runListRequestFor(ask.filters, clock.now()) : { sessionId };
       const readPage = (limit: number, cursor: WorkflowRunListCursor | undefined) =>
         callDaemon(
           bridge,
@@ -128,13 +131,27 @@ export function createDefinitionListRead(
   return new PushDrivenRead({
     clock,
     origin: "workflow-definitions",
-    read: async (signal) =>
-      unwrapDaemonReply(await callDaemon(bridge, "workflow.definition.list", {}, { signal })),
+    read: async (signal) => {
+      let page = unwrapDaemonReply(
+        await callDaemon(bridge, "workflow.definition.list", {}, { signal }),
+      );
+      const definitions = [...page.definitions];
+      while (page.nextCursor !== undefined) {
+        page = unwrapDaemonReply(
+          await callDaemon(
+            bridge,
+            "workflow.definition.list",
+            { cursor: page.nextCursor },
+            { signal },
+          ),
+        );
+        definitions.push(...page.definitions);
+      }
+      return { definitions };
+    },
     subscribe: (onChange) =>
-      feed.onRunSignal((runSignal) => {
-        if (runSignal.scope === "all") {
-          onChange();
-        }
+      feed.onRunSignal((signal) => {
+        if (signal.scope === "all" || signal.isAnswered === undefined) onChange();
       }),
   });
 }

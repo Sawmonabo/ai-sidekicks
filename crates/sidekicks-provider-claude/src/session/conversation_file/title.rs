@@ -4,30 +4,36 @@ use std::io;
 use std::ops::ControlFlow;
 use std::path::Path;
 
-use super::{find_claude_conversation_file, read_entries};
+use super::{ConversationEntry, read_entries};
 
 // The type of the entry Claude Code writes each time a conversation is titled.
 const CUSTOM_TITLE_ENTRY_TYPE: &str = "custom-title";
 
-/// The title of conversation `conversation_id`: the `customTitle` of its newest `custom-title`
-/// entry; `None` where it has none or its file is gone. Fails as the conversation's file cannot be
-/// found or read.
+impl ConversationEntry {
+    /// The provider's latest title, including a cleared name.
+    pub(super) fn take_title(&mut self) -> Option<String> {
+        if self.entry_type.as_deref() == Some(CUSTOM_TITLE_ENTRY_TYPE) {
+            return self.custom_title.take();
+        }
+        None
+    }
+}
+
+/// Reads the newest custom title, empty if unset. When a fork requires a message, returns
+/// `None` if it disappeared while waiting for the SDK. Fails on an open or read error.
 pub(crate) async fn read_claude_title(
-    config_folder: &Path,
-    conversation_id: &str,
+    file: &Path,
+    message_uuid: Option<&str>,
 ) -> io::Result<Option<String>> {
-    let Some(file) = find_claude_conversation_file(config_folder, conversation_id).await? else {
-        return Ok(None);
-    };
-    let mut title = None;
-    read_entries(&file, |entry| {
-        if entry.entry_type.as_deref() == Some(CUSTOM_TITLE_ENTRY_TYPE)
-            && let Some(custom_title) = entry.custom_title
-        {
-            title = Some(custom_title);
+    let mut title = String::new();
+    let mut holds_message = message_uuid.is_none();
+    read_entries(file, |mut entry| {
+        holds_message |= entry.uuid.as_deref() == message_uuid;
+        if let Some(custom_title) = entry.take_title() {
+            title = custom_title;
         }
         ControlFlow::Continue(())
     })
     .await?;
-    Ok(title)
+    Ok(holds_message.then_some(title))
 }

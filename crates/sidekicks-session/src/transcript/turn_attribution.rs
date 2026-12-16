@@ -17,7 +17,9 @@ use sidekicks_contracts::run::control::AgentRunRolledBackEvent;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::event_cursor::START_OF_LOG_POSITION;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::transcript::row::{TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE, TranscriptRunStamp};
+use sidekicks_contracts::transcript::row::{
+    TRANSCRIPT_ROLLBACK_BOUNDARY_TYPE, TranscriptRunStamp, UnseenMarker,
+};
 use sidekicks_contracts::transcript::run_attribution::transcript_run_id_of;
 use sidekicks_contracts::transcript::run_facts::USER_MESSAGE_EVENT_TYPE;
 use sidekicks_contracts::transcript::turn_attribution::{
@@ -29,7 +31,7 @@ use sidekicks_contracts::transcript::turn_attribution::{
 use sidekicks_contracts::wire::id::IdError;
 use sidekicks_store::database::schema::SESSION_EVENTS_RUN_INDEX;
 use sidekicks_store::database::sql_list::sql_list_of;
-use sidekicks_store::database::stored_column::json_object_column;
+use sidekicks_store::database::stored_column::{json_object_column, safe_int_column};
 use sidekicks_store::events::session::insert::TOOL_CALL_ID_PAYLOAD_KEY;
 use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
 
@@ -145,11 +147,31 @@ pub struct RunEventAttribution {
 struct RunFold {
     standing: EpochPosition,
     turns: SupersededTurns,
+    unseen: Vec<(i64, UnseenMarker)>,
     // The turn each tool call opened in, held until the call's result, error or move to the
     // background takes it or the run ends; a row after that reads the opening from the log, so
     // the map holds only calls still open.
     opened_tool_calls: HashMap<String, EpochPosition>,
 }
+
+impl RunFold {
+    fn stamp(&self, source: EpochPosition, sequence: i64) -> TranscriptRunStamp {
+        let mut stamp = transcript_run_stamp_at(&self.turns, source);
+        stamp.unseen = self.unseen.iter().find_map(|(end, marker)| {
+            (sequence < *end && i64::from(marker.from_sequence) <= sequence).then_some(*marker)
+        });
+        stamp
+    }
+}
+
+static SELECT_UNSEEN: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT sequence, json_extract(payload, '$.fromSequence') FROM session_events AS event
+         WHERE session_id = @session_id AND run_id = @run_id AND type = @type
+         AND {} ORDER BY sequence DESC",
+        readable_event_sql("event")
+    )
+});
 
 /// The log reads that seed a run's fold on the daemon's read-only connection, none reading past a
 /// damaged session's last good point or in a range it skipped. Each fails with
@@ -330,7 +352,16 @@ where
         run_id: &RunId,
         before_sequence: i64,
     ) -> Result<RunFold, TurnAttributionError> {
+        let unseen = self.reader.prepare_cached(&SELECT_UNSEEN)?.query_map(
+            named_params! {
+                "@session_id":session_id.text().as_str(),
+                "@run_id":run_id.text().as_str(),
+                "@type":SessionEventType::AgentRunRecoveryStepsUnseen.as_str(),
+                "@read_bound":session_read_bound(&self.read_damaged_from_sequence,session_id,None),
+            }, |row| Ok((row.get(0)?, UnseenMarker {from_sequence:safe_int_column(row,1)?}))
+        )?.collect::<rusqlite::Result<Vec<_>>>()?;
         Ok(RunFold {
+            unseen,
             standing: self.read_standing_before(session_id, run_id, before_sequence)?,
             turns: read_superseded_turns(
                 self.reader,
@@ -383,7 +414,7 @@ impl SessionTurnAttribution {
         let mut fold = self.take_fold(reads, &run_id, sequence)?;
         let stamp = if RUN_POSITION_EVENT_TYPES.contains(&event_type) {
             fold.standing = standing_after_message_taken(fold.standing, &event.payload);
-            transcript_run_stamp_at(&fold.turns, fold.standing)
+            fold.stamp(fold.standing, sequence)
         } else {
             let tool_call_id = transcript_tool_call_id_of(Some(event.category), &event.payload);
             match tool_call_id {
@@ -391,11 +422,11 @@ impl SessionTurnAttribution {
                     let opening = stamped_source_of(&event.payload).unwrap_or(fold.standing);
                     fold.opened_tool_calls
                         .insert(tool_call_id.to_owned(), opening);
-                    transcript_run_stamp_at(&fold.turns, opening)
+                    fold.stamp(opening, sequence)
                 }
                 Some(_) | None => {
                     let source = self.source_of(reads, event, &run_id, &mut fold, tool_call_id)?;
-                    transcript_run_stamp_at(&fold.turns, source)
+                    fold.stamp(source, sequence)
                 }
             }
         };
@@ -441,7 +472,7 @@ impl SessionTurnAttribution {
         };
         let moved = reads.read_seed(&self.session_id, &run_id, move_sequence)?;
         Ok(Some(RunEventAttribution {
-            stamp: transcript_run_stamp_at(&moved.turns, moved.standing),
+            stamp: moved.stamp(moved.standing, i64::from(event.sequence)),
             rollback: None,
         }))
     }
@@ -468,7 +499,7 @@ impl SessionTurnAttribution {
             position: rollback.target_position,
         };
         fold.standing = standing_after_rollback(fold.standing, rollback.target_position);
-        let stamp = transcript_run_stamp_at(&fold.turns, boundary);
+        let stamp = fold.stamp(boundary, sequence);
         self.fold_by_run_id.insert(rollback.run_id, fold);
         Ok(RunEventAttribution {
             stamp,

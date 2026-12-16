@@ -136,10 +136,10 @@ interface ApprovalCanceledPayload {
   category: ApprovalCategory;
   scope: string;
 }
-// A rule is offered only on a run's card, so the rule's record names the run.
+// An agent or a workflow step can make a session rule.
 interface ApprovalRuleRememberedPayload {
   sessionId: SessionId;
-  runId: RunId;
+  holder: ApprovalHolder;
   approvalRequestId: ApprovalRequestId;
   category: ApprovalCategory;
   scope: string;
@@ -154,7 +154,7 @@ interface ApprovalRuleRevokedPayload {
   ruleId: RememberedRuleId;
   invalidationTrigger: InvalidationTrigger;
   // absent where no ask was in flight, as when a project is detached or a tool server is removed
-  runId?: RunId;
+  holder?: ApprovalHolder;
   approvalRequestId?: ApprovalRequestId; // ditto
 }
 

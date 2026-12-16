@@ -135,9 +135,18 @@ impl ClaudeSelfStartedTurns {
             return;
         }
         match send_claude_interrupt(live, false).await {
-            Ok(_) => live
-                .is_self_started_turn_interrupted
-                .store(true, Ordering::Relaxed),
+            Ok(outcome) => {
+                live.interrupt_hooks.notify(
+                    live,
+                    None,
+                    matches!(
+                        outcome,
+                        crate::intervention::ClaudeInterruptOutcome::Stopped
+                    ),
+                );
+                live.is_self_started_turn_interrupted
+                    .store(true, Ordering::Relaxed);
+            }
             Err(error) => report(
                 live,
                 frame_kind,

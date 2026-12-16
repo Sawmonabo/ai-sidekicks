@@ -35,6 +35,7 @@ use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventLinkage,
 };
 
+use crate::id::mint_artifact_id;
 use crate::manifest_write::{
     PublishedManifestWrite, manifest_write_failure, published_manifest_write,
 };
@@ -357,6 +358,7 @@ impl PlanVerdicts {
         text: String,
     ) -> Result<(), PlanError> {
         let payload = DaemonPayload {
+            artifact_id: mint_artifact_id(),
             session_id: fresh_session_id,
             run_id: None,
             artifact_type: ArtifactType::Summary,

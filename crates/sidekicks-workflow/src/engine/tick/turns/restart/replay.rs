@@ -3,7 +3,7 @@
 //! read back, so the walk's rounds, loops and joins stand as they stood when the daemon stopped,
 //! with the ending a cancel or a failure decided and each wave of branches it canceled.
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use serde_json::Value;
@@ -24,7 +24,7 @@ use sidekicks_contracts::workflow::run::step::record::{WorkflowPayloadRef, Workf
 use super::super::resuming::{RepinTarget, move_run};
 use crate::engine::ports::StepPayloadArtifacts;
 use crate::engine::start::{ReloadedRepin, ReplayedEvent, StartedReusedStep};
-use crate::engine::tick::commit::{RunEnding, StoredRunVariable};
+use crate::engine::tick::commit::RunEnding;
 use crate::engine::tick::live_runs::LiveRun;
 use crate::engine::tick::step_failure::RunStop;
 use crate::engine::tick::walk::{
@@ -32,9 +32,11 @@ use crate::engine::tick::walk::{
 };
 use crate::expressions::lineage::{StepKey, StepOutput};
 use crate::kinds::PersonAsk;
-use crate::kinds::step_context::{StepRecords, StepRunVariable};
+use crate::kinds::step_context::StepRecords;
 use crate::runs::projection::{step_key, suspended_step};
-use crate::runs::step_payload::{read_step_payload, split_step_outputs, stored_output_lengths};
+use crate::runs::step_payload::{
+    read_run_variables, read_step_payload, split_step_outputs, stored_output_lengths,
+};
 
 /// A reloaded run walked again: its live run, its kept failures and the steps a park canceled, both
 /// still in its walk, and what its log says of its steps still to settle.
@@ -516,6 +518,7 @@ impl Replay<'_> {
             .find(|ready| ready.step == *step)
             .map(|ready| ready.sources)
             .expect("the walk holds the step unsettled");
+        let sources = live.walk.output_sources(step, &output_lengths, sources);
         let walked = live.walk.settle(step, &output_lengths);
         self.output_lengths
             .insert(step.execution_index.get(), output_lengths);
@@ -592,7 +595,7 @@ impl Replay<'_> {
     }
 }
 
-/// What the person wait `suspended` asks, `None` for a wait on an account or a chain's question.
+/// What a person wait asks, absent on timers, account waits and a chain's own question.
 fn suspended_ask(suspended: &WorkflowPhaseSuspendedPayload) -> Option<PersonAsk> {
     match suspended {
         WorkflowPhaseSuspendedPayload::Approval { prompt, .. } => Some(PersonAsk::Approval {
@@ -610,7 +613,8 @@ fn suspended_ask(suspended: &WorkflowPhaseSuspendedPayload) -> Option<PersonAsk>
             prompt: prompt.clone(),
         }),
         WorkflowPhaseSuspendedPayload::Account { .. }
-        | WorkflowPhaseSuspendedPayload::Chain { .. } => None,
+        | WorkflowPhaseSuspendedPayload::Chain { .. }
+        | WorkflowPhaseSuspendedPayload::Timer { .. } => None,
     }
 }
 
@@ -641,30 +645,6 @@ async fn read_parked_records(
         records.run_variables = read_run_variables(payloads, run_variables_ref).await?;
     }
     Ok(records)
-}
-
-/// The run variables `run_variables_ref` stores, one item each, read through `payloads`. Fails
-/// with the reason when they do not read.
-async fn read_run_variables(
-    payloads: &dyn StepPayloadArtifacts,
-    run_variables_ref: &WorkflowPayloadRef,
-) -> Result<BTreeMap<String, StepRunVariable>, String> {
-    read_step_payload(payloads, run_variables_ref)
-        .await
-        .map_err(|error| error.to_string())?
-        .into_iter()
-        .map(|item| {
-            let stored: StoredRunVariable =
-                serde_json::from_value(item.json.0).map_err(|error| error.to_string())?;
-            Ok((
-                stored.name,
-                StepRunVariable {
-                    value: stored.value,
-                    is_kept: stored.is_kept,
-                },
-            ))
-        })
-        .collect()
 }
 
 /// The outputs `output_ref` stores, read through `payloads` and split by `output_lengths`. Fails

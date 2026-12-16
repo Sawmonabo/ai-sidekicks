@@ -89,6 +89,9 @@ pub(crate) struct CrossSessionInboundAccepted;
 #[derive(Clone, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct ClaudeSpawnSettings {
+    /// Native skills disabled just for this process.
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub(crate) skill_overrides: BTreeMap<String, &'static str>,
     /// [`CLAUDE_CLEANUP_PERIOD_DAYS`].
     pub(crate) cleanup_period_days: u32,
     /// The agent view, off.
@@ -98,6 +101,9 @@ pub(crate) struct ClaudeSpawnSettings {
     /// The session's advisor model, `""` for none, absent where none was picked.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) advisor_model: Option<String>,
+    /// The machine's selected language, omitted to follow the provider's own settings.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) language: Option<String>,
     /// The session's output style.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) output_style: Option<String>,
@@ -105,6 +111,9 @@ pub(crate) struct ClaudeSpawnSettings {
     /// the session never set it, so Claude Code's own settings decide.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) auto_memory_enabled: Option<bool>,
+    /// The saved agent's hooks. The daemon's own callbacks are registered over the wire.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) hooks: Option<sidekicks_contracts::agent::definition::AgentHooks>,
     /// Every hook of the person's off, for a process no one watches, written only where `true`.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub(crate) disable_all_hooks: bool,
@@ -186,12 +195,15 @@ impl ClaudeSpawnSettings {
     /// advisor or style.
     pub(crate) fn short_process() -> Self {
         Self {
+            skill_overrides: BTreeMap::new(),
             cleanup_period_days: CLAUDE_CLEANUP_PERIOD_DAYS,
             disable_agent_view: AgentViewOff,
             cross_session_inbound: CrossSessionInboundAccepted,
             advisor_model: None,
+            language: None,
             output_style: None,
             auto_memory_enabled: None,
+            hooks: None,
             disable_all_hooks: true,
             env: compose_app_variables(),
             otel_headers_helper: None,
@@ -365,12 +377,15 @@ impl fmt::Debug for ClaudeSpawnSettings {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("ClaudeSpawnSettings")
+            .field("skill_overrides", &self.skill_overrides)
             .field("cleanup_period_days", &self.cleanup_period_days)
             .field("disable_agent_view", &self.disable_agent_view)
             .field("cross_session_inbound", &self.cross_session_inbound)
             .field("advisor_model", &self.advisor_model)
+            .field("language", &self.language)
             .field("output_style", &self.output_style)
             .field("auto_memory_enabled", &self.auto_memory_enabled)
+            .field("has_agent_hooks", &self.hooks.is_some())
             .field("disable_all_hooks", &self.disable_all_hooks)
             .field("env", &self.env.keys().collect::<Vec<_>>())
             .field("otel_headers_helper", &self.otel_headers_helper)
@@ -440,12 +455,18 @@ pub(crate) fn compose_claude_spawn_settings(legs: &ClaudeSpawnBoundLegs) -> Clau
         .map(|(name, value)| (Cow::Borrowed(name), value)),
     );
     ClaudeSpawnSettings {
+        skill_overrides: BTreeMap::new(),
         cleanup_period_days: CLAUDE_CLEANUP_PERIOD_DAYS,
         disable_agent_view: AgentViewOff,
         cross_session_inbound: CrossSessionInboundAccepted,
         advisor_model: legs.advisor.setting(),
+        language: legs.language.clone(),
         output_style: legs.output_style.clone(),
         auto_memory_enabled: legs.auto_memory,
+        hooks: legs
+            .agent_settings
+            .as_ref()
+            .and_then(|agent| agent.hooks.clone()),
         disable_all_hooks: false,
         env,
         otel_headers_helper: None,
@@ -720,7 +741,7 @@ mod tests {
         let live = scripted_live_session(new_session_id(), Arc::new(ScriptedChannel::default()));
         let legs = ClaudeSpawnBoundLegs {
             auto_memory,
-            ..live.spawn_bound_legs.clone()
+            ..live.spawn_bound_legs
         };
 
         let document = serde_json::to_value(compose_claude_spawn_settings(&legs))
@@ -736,7 +757,7 @@ mod tests {
     #[tokio::test]
     async fn only_configured_helper_limits_reach_the_settings_document() {
         let live = scripted_live_session(new_session_id(), Arc::new(ScriptedChannel::default()));
-        let mut legs = live.spawn_bound_legs.clone();
+        let mut legs = live.spawn_bound_legs;
         for (count, depth) in [(Some(4), Some(1)), (None, None)] {
             legs.subagent_policy = Some(SubagentPolicy::from_helper_limit(
                 count.and_then(SafeInt::new),

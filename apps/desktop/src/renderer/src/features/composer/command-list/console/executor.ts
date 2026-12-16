@@ -1,11 +1,24 @@
 // Wait for a recognized command before clearing the line. A failure reaches the dispatching
 // window's toast and leaves the words in place. The provider receives an unrecognized line.
 
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { stateCommandFailure } from "#renderer/registries/commands/refusal.js";
 import type { CommandExecutor, CommandOutcome, ComposerCommandLine } from "../../types.js";
 import { CONSOLE_COMMAND_REFUSAL_ORIGIN } from "./recognizer.js";
-import { type ComposerCommands } from "../registry-view.js";
-import { type ComposerCommandLineHandlers } from "../line-handlers.js";
+import { readComposerCommands, type ComposerCommands } from "../registry-view.js";
+import {
+  composerLineHandlers,
+  LINE_READING_COMMAND_IDS,
+  type ComposerCommandLineHandlers,
+} from "../line-handlers.js";
+import { compactCommandDefinition } from "../compaction.js";
+import { WORKFLOW_COMMAND_ROOT, WORKFLOW_COMMAND_TITLE } from "../workflow/grammar.js";
+import { workflowStartOperationsOver } from "../workflow/start-from-line.js";
+import { sessionActions } from "./session.js";
+import { consoleWord } from "./words.js";
+import { readSlashCommandName, splitFirstWord } from "../../slash-command-syntax.js";
 
 /**
  * Build the executor for one composer. Commands and handlers are read through thunks: the
@@ -13,7 +26,10 @@ import { type ComposerCommandLineHandlers } from "../line-handlers.js";
  * over the composer's address, which moves.
  */
 export function createConsoleCommandExecutor(options: {
-  readonly readCommands: () => ComposerCommands;
+  readonly readCommands: () => {
+    readonly runnableCommands: readonly Pick<CommandDefinition, "id" | "title" | "name">[];
+    readonly invoke: ComposerCommands["invoke"];
+  };
   readonly readCommandLineHandlers: () => ComposerCommandLineHandlers;
   /**
    * Commands that read their arguments off the typed line. One with no handler settles as
@@ -24,7 +40,7 @@ export function createConsoleCommandExecutor(options: {
   return async (line: ComposerCommandLine): Promise<CommandOutcome> => {
     const commands = options.readCommands();
     const command = commands.runnableCommands.find(
-      (candidate) => candidate.id === line.commandName,
+      (candidate) => candidate.id === (consoleWord(line.commandName) ?? line.commandName),
     );
     if (command === undefined) {
       // The registry changed since the router claimed the name or the list was drawn.
@@ -40,6 +56,7 @@ export function createConsoleCommandExecutor(options: {
       if (options.lineReadingCommandIds.includes(command.id)) {
         return { status: "not-run" };
       }
+      if (splitFirstWord(line.text).rest.length !== 0) return { status: "send-as-typed" };
       const outcome = commands.invoke(command.id);
       if (outcome.status !== "ran") {
         return { status: "send-as-typed" };
@@ -51,4 +68,41 @@ export function createConsoleCommandExecutor(options: {
       return { status: "not-run" };
     }
   };
+}
+
+/** Run a first line with the new session's handlers even before its palette rows mount. */
+export function firstLineCommand(
+  bridge: PlatformBridge,
+  sessionId: SessionId,
+  text: string,
+  lead: () => string | undefined,
+): (() => Promise<CommandOutcome>) | undefined {
+  const commandName = readSlashCommandName(text);
+  if (commandName === undefined || commandName.length === 0) {
+    return undefined;
+  }
+  const handlers = new Map(
+    composerLineHandlers(
+      { operations: workflowStartOperationsOver(bridge), sessionId },
+      { bridge, sessionId },
+    ),
+  );
+  for (const [word, handler] of sessionActions({ bridge, sessionId, lead }))
+    handlers.set(word, handler);
+  const execute = createConsoleCommandExecutor({
+    readCommands: () => {
+      const commands = readComposerCommands({ kind: "session", sessionId }, handlers);
+      return {
+        invoke: commands.invoke,
+        runnableCommands: [
+          compactCommandDefinition(bridge, sessionId),
+          { id: WORKFLOW_COMMAND_ROOT, title: WORKFLOW_COMMAND_TITLE },
+          ...commands.runnableCommands,
+        ],
+      };
+    },
+    readCommandLineHandlers: () => handlers,
+    lineReadingCommandIds: LINE_READING_COMMAND_IDS,
+  });
+  return () => execute({ commandName, text: text.trim() });
 }

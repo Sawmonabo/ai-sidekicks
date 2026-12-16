@@ -21,6 +21,7 @@ use sidekicks_contracts::daemon::recovery::{
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::Method;
+use sidekicks_contracts::provider::hook::ProviderHookCall;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{SessionRecoveryContinue, SessionRecoveryDelete};
 use sidekicks_ipc::domain_error::DomainError;
@@ -89,10 +90,12 @@ impl RecoveryWriteGate {
     /// The refusal of `request`, `None` when the gate takes it.
     fn refusal_of(&self, request: &Request) -> Option<DomainError> {
         let method = request.method.as_str();
-        let is_mutating = self
-            .registry
-            .descriptor(method)
-            .is_some_and(|descriptor| descriptor.is_mutating);
+        // A hook query can open an approval card and write its answer.
+        let is_mutating = method == ProviderHookCall::DESCRIPTOR.method
+            || self
+                .registry
+                .descriptor(method)
+                .is_some_and(|descriptor| descriptor.is_mutating);
         if !is_mutating || METHODS_TAKEN_WHILE_RECOVERING.contains(&method) {
             return None;
         }
@@ -207,6 +210,7 @@ mod tests {
     use sidekicks_contracts::daemon::lifecycle::DaemonStop;
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::method::Method;
+    use sidekicks_contracts::provider::hook::ProviderHookCall;
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::session::methods::{SessionArchive, SessionRecoveryContinue};
     use sidekicks_contracts::wire::id::mint_uuid_v7;
@@ -352,6 +356,12 @@ mod tests {
         SessionArchive::DESCRIPTOR.method,
         Params::Object,
         Some(RefusalCode::SessionHistoryDamaged)
+    )]
+    #[case::a_provider_hook_cannot_open_an_approval_after_store_failure(
+        Stage::StoreFailed,
+        ProviderHookCall::DESCRIPTOR.method,
+        Params::Object,
+        Some(RefusalCode::DaemonWriteRefused)
     )]
     #[case::a_write_once_the_store_failed(
         Stage::StoreFailed,

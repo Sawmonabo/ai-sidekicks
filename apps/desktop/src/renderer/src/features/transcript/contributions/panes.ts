@@ -1,7 +1,12 @@
 import { createElement, lazy, Suspense } from "react";
 import { draftConversation } from "#renderer/registries/composer/registry.js";
 import { type PaneRegistry } from "#renderer/registries/panes/registry.js";
+import { childConversation } from "#renderer/registries/transcript/child.js";
 import { TRANSCRIPT_OWNER } from "./screens.js";
+
+const ChildConversation = lazy(async () => ({
+  default: (await import("./pane-body.js")).ChildTranscript,
+}));
 
 const DraftConversation = lazy(async () => ({
   default: (await import("../queue/components/DraftConversation.js")).DraftConversation,
@@ -13,6 +18,11 @@ const DraftConversation = lazy(async () => ({
  * can perform is left out rather than drawn disabled.
  */
 export function registerTranscriptPanes(registry: PaneRegistry): void {
+  childConversation.register({
+    owner: TRANSCRIPT_OWNER,
+    render: (props) =>
+      createElement(Suspense, { fallback: null }, createElement(ChildConversation, props)),
+  });
   draftConversation.register({
     owner: TRANSCRIPT_OWNER,
     render: (messages) =>

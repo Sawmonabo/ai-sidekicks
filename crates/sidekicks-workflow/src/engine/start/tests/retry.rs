@@ -301,6 +301,7 @@ fn store_steps(fixture: &Fixture, run_id: &str, finished_at: &str, steps: &[Stor
 
 fn retry_of(run_id: &str, node_id: &str) -> WorkflowRunRetry {
     WorkflowRunRetry {
+        receipt: None,
         source_run_id: WorkflowRunId::new(run_id).expect("the test's run id"),
         from_node_id: WorkflowNodeId::new(node_id.to_owned()).expect("a node id"),
         started_by: WorkflowStartedBy::User {

@@ -176,7 +176,7 @@ describe("useSendController — a settlement is keyed to the address it was sent
       await secondSend;
     });
 
-    expect(driven.draftAt(SESSION_A)).toBe("actually, hold on\nship it");
+    expect(driven.draftAt(SESSION_A)).toBe("ship it\nactually, hold on");
     expect(driven.latest().refusal).toBeUndefined();
   });
 });

@@ -27,7 +27,8 @@ use rusqlite::OptionalExtension as _;
 use serde_json::Value;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
+use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::ports::ProcessGoneListener;
@@ -35,7 +36,7 @@ use sidekicks_provider::port::run_pause::ContinuedMessages;
 use sidekicks_session::queue_store::{QueueItemReader, QueueItemRecord};
 use sidekicks_session::run::engine::RunEngine;
 use sidekicks_session::run::pause::{RunPauseControl, RunPauseError};
-use sidekicks_session::run::read::read_run_through;
+use sidekicks_session::run::read::{RunStateReader, read_run_through};
 use sidekicks_session::run::stored_state_change::{
     StoredRunStateChange, read_stored_run_state_change,
 };
@@ -175,9 +176,25 @@ impl QueueRunLifecycle {
         let envelope = &event.envelope;
         let session_id = envelope.session_id();
         let event_type = envelope.event_type();
+        if matches!(
+            event_type,
+            SessionEventType::AgentToolCallInvoked
+                | SessionEventType::AgentTurnCompleted
+                | SessionEventType::AgentTurnFailed
+                | SessionEventType::AgentTurnInterrupted
+        ) && let Some(Value::String(run)) = envelope.payload().get("runId")
+        {
+            self.deps.admission.note_workflow_progress(RunId::new(run)?);
+        }
         if let Some(change) = read_stored_run_state_change(event_type.as_str(), envelope.payload())?
         {
             self.deps.memory_gate.weigh();
+            if self.deps.admission.note_workflow_change(&change)
+                && !matches!(change, StoredRunStateChange::Running(_))
+                && !RunState::from(change.new_state()).is_terminal()
+            {
+                return Ok(());
+            }
             self.deps.admission.note_run_change(session_id);
             self.schedule(session_id, |work| {
                 let run_id = *change.run_id();
@@ -331,7 +348,7 @@ impl QueueRunLifecycle {
             .read_waiting(run_id)
             .await?
             .iter()
-            .any(|item| item.child_handle.is_none());
+            .any(QueueItemRecord::goes_to_lead);
         if has_waiting && !delivery.is_message_kept_for_run(session_id, run_id) {
             self.deps.admission.continue_run(session_id, run_id);
         }
@@ -624,28 +641,30 @@ impl QueueRunLifecycle {
     }
 
     async fn reconcile_now(self: &Arc<Self>, session_id: SessionId) -> Result<(), QueueError> {
-        let (waiting, live_run_id) = self
+        let run_ids = self
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
                 let items = QueueItemReader::new(reader);
-                let waiting = items.list(&session_id, None, Some(QueueItemState::Queued))?;
-                Ok::<_, QueueError>((waiting, items.read_live_lead_run(&session_id)?))
+                let mut targets = items.waiting_targets(&session_id)?;
+                if let Some(lead) = items.read_live_lead_run(&session_id)?
+                    && !targets.contains(&lead)
+                {
+                    targets.push(lead);
+                }
+                Ok::<_, QueueError>(targets)
             })
             .await?;
-        let mut run_ids: Vec<RunId> = Vec::new();
-        for run_id in waiting
-            .iter()
-            .filter_map(|item| item.target_run_id)
-            .chain(live_run_id)
-        {
-            if !run_ids.contains(&run_id) {
-                run_ids.push(run_id);
-            }
-        }
         let admission = &self.deps.admission;
         for run_id in run_ids {
-            let Some(run) = read_run_through::<QueueError>(&self.deps.pool, run_id).await? else {
+            let Some(run) = self
+                .deps
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, QueueError>(RunStateReader::new(reader).read_run_parentage(&run_id)?)
+                })
+                .await?
+            else {
                 continue;
             };
             match run.state {
@@ -656,7 +675,11 @@ impl QueueRunLifecycle {
                     self.end_run(session_id, run_id).await?;
                 }
                 RunState::Queued => {
-                    if !admission.is_admitting(run_id) {
+                    if let Some(parent) = run.parent_run_id {
+                        if run.reached_by == Some(ChildRunProvenance::BridgeRun) {
+                            admission.start_child(session_id, run_id, parent, None);
+                        }
+                    } else if !admission.is_admitting(run_id) {
                         admission.start(session_id, run_id);
                     }
                 }
@@ -691,7 +714,18 @@ impl QueueRunLifecycle {
     ) -> Result<(), QueueError> {
         let session_id = *hold.key();
         let provider_sessions = &self.deps.provider_sessions;
-        if !provider_sessions.is_opened(session_id)
+        if (!provider_sessions.is_opened(session_id)
+            && !self
+                .deps
+                .pool
+                .read(ReadLength::Short, move |reader| {
+                    Ok::<_, QueueError>(
+                        RunStateReader::new(reader)
+                            .read_run_parentage(&run_id)?
+                            .is_some_and(|run| run.parent_run_id.is_some()),
+                    )
+                })
+                .await?)
             || provider_sessions.has_open_ask(session_id, run_id).await?
         {
             return Ok(());
@@ -816,7 +850,7 @@ impl QueueRunLifecycle {
         self.deps
             .pool
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, QueueError>(QueueItemReader::new(reader).list_waiting_for_run(&run_id)?)
+                Ok::<_, QueueError>(QueueItemReader::new(reader).public_waiting_for_run(&run_id)?)
             })
             .await
     }

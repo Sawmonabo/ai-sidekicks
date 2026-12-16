@@ -32,7 +32,14 @@ export const WORKFLOW_STEP_STATUSES = [
 ] as const;
 
 /** Every wait cause. */
-export const WORKFLOW_WAIT_CAUSES = ["approval", "form", "reply", "account", "chain"] as const;
+export const WORKFLOW_WAIT_CAUSES = [
+  "approval",
+  "form",
+  "reply",
+  "account",
+  "chain",
+  "timer",
+] as const;
 
 /**
  * A run's status; no screen shows any other. `waiting` covers a run held by a person, a chain's
@@ -69,6 +76,8 @@ export type WorkflowStepStatus =
   | "canceled";
 /**
  * What a waiting step waits on: a person's approval, form or chat reply, its chain's question, or
- * a spent provider account. Only the account wait needs nobody.
+ * a spent provider account or a timer.
  */
-export type WorkflowWaitCause = "approval" | "form" | "reply" | "account" | "chain";
+export type WorkflowWaitCause = "approval" | "form" | "reply" | "account" | "chain" | "timer";
+
+export { validateWorkflowRunStatus } from "../../checks/workflow/run/status.js";

@@ -52,7 +52,13 @@ describe("McpServersPage — Add a server", () => {
     const { container, clock } = await renderSettledMcpPage(
       operationsServing([], {
         listInventory: async () =>
-          await Promise.resolve({ servers: served, failedProviders: [], failedRoots: [] }),
+          await Promise.resolve({
+            servers: served,
+            failedProviders: [],
+            failedAccounts: [],
+            failedConfigFiles: [],
+            failedRoots: [],
+          }),
         subscribeInventoryChanges: (onChange) => {
           announceChange = onChange;
           return () => undefined;

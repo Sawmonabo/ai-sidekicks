@@ -15,7 +15,10 @@ import type { SessionStreamFrame } from "@ai-sidekicks/contracts/session/methods
 import type { TranscriptRunStamp } from "@ai-sidekicks/contracts/transcript/row";
 
 import type { FilePathRef } from "#shared/preload-api.js";
-import type { ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
+import {
+  payloadOf,
+  type ProjectedSessionEvent,
+} from "#renderer/store/session/entities/vocabulary.js";
 import { withBytesPlaced } from "../../wire/attachments.js";
 
 /** What one frame tells the app. */
@@ -67,8 +70,7 @@ export function readSessionStreamFrame(
       unreadableEventCount += 1;
       continue;
     }
-    const eventFileRefs = fileRefsNamedBy(event.payload, fileRefs);
-    events.push(eventFileRefs === undefined ? event : { ...event, fileRefs: eventFileRefs });
+    events.push(withEventFileRefs(event, fileRefs));
   }
   return { events, unreadableEventCount, isBehind: false, resumeCursor };
 }
@@ -108,38 +110,16 @@ export function projectSessionEvent(
   };
 }
 
-/**
- * The frame's tokens whose path one of `payload`'s string members spells, or `undefined` for none:
- * a frame's tokens are keyed by path across its events, and each event keeps only its own.
- */
-function fileRefsNamedBy(
-  payload: unknown,
-  fileRefs: Readonly<Record<string, FilePathRef>> | undefined,
-): Readonly<Record<string, FilePathRef>> | undefined {
+/** Attach only this notice's editor token, whether it arrived live or in a transcript page. */
+export function withEventFileRefs(
+  event: ProjectedSessionEvent,
+  fileRefs: ProjectedSessionEvent["fileRefs"],
+): ProjectedSessionEvent {
   if (fileRefs === undefined) {
-    return undefined;
+    return event;
   }
-  const named: Record<string, FilePathRef> = {};
-  for (const text of stringMembersOf(payload)) {
-    const ref = Object.hasOwn(fileRefs, text) ? fileRefs[text] : undefined;
-    if (ref !== undefined) {
-      named[text] = ref;
-    }
-  }
-  return Object.keys(named).length === 0 ? undefined : named;
-}
-
-/** Every string `value` holds, at any depth. */
-function* stringMembersOf(value: unknown): Generator<string> {
-  if (typeof value === "string") {
-    yield value;
-  } else if (Array.isArray(value)) {
-    for (const element of value) {
-      yield* stringMembersOf(element);
-    }
-  } else if (typeof value === "object" && value !== null) {
-    for (const member of Object.values(value)) {
-      yield* stringMembersOf(member);
-    }
-  }
+  const notice = payloadOf(event, "session.notice.posted");
+  const file = notice?.kind === "settingsIgnored" ? notice.file : undefined;
+  const ref = file !== undefined && Object.hasOwn(fileRefs, file) ? fileRefs[file] : undefined;
+  return file === undefined || ref === undefined ? event : { ...event, fileRefs: { [file]: ref } };
 }

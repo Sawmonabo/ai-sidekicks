@@ -38,6 +38,7 @@ pub(crate) struct CodexHookTools {
 
 /// One spawn's hooks entry, answering for the conversations of its session alone.
 struct CodexSessionHookTools {
+    agent_hooks: super::agents::AgentHookBinding,
     session_id: SessionId,
     /// The service the spawn's conversation is loaded on.
     service: Arc<CodexService>,
@@ -91,15 +92,23 @@ impl CodexHookTools {
                 CodexCallOwner::Canceled => return String::new(),
             }
         }
+        let agent = thread_id.as_deref().and_then(|thread_id| {
+            services
+                .iter()
+                .find_map(|service| service.agent_hooks(thread_id))
+        });
         // A call naming no conversation is left to the dispatch point, which refuses it.
-        let meta = thread_id
-            .map(|thread_id| Map::from_iter([("threadId".to_owned(), Value::from(thread_id))]))
-            .unwrap_or_default();
+        let meta = thread_id.map_or_default(|thread_id| {
+            Map::from_iter([("threadId".to_owned(), Value::from(thread_id))])
+        });
         let call = CodexHookCall {
             arguments: input,
             meta,
         };
-        self.dispatch
+        agent
+            .as_deref()
+            .unwrap_or(self)
+            .dispatch
             .answer(event, call, token)
             .await
             .map_or_else(String::new, |answer| answer.to_hook_output(event))
@@ -111,8 +120,10 @@ impl CodexHookTools {
         self: &Arc<Self>,
         session_id: SessionId,
         service: &Arc<CodexService>,
+        agent_hooks: super::agents::AgentHookBinding,
     ) -> Arc<dyn HookToolServer> {
         Arc::new(CodexSessionHookTools {
+            agent_hooks,
             session_id,
             service: Arc::clone(service),
             tools: Arc::clone(self),
@@ -135,10 +146,31 @@ impl HookToolServer for CodexSessionHookTools {
         call: HookToolCall,
         token: &'a CancellationToken,
     ) -> BoxFuture<'a, HookToolAnswer> {
-        let Some(hook) = CodexHook::of_hook_tool(&call.tool_name) else {
-            return std::future::ready(HookToolAnswer::NoSuchTool).boxed();
-        };
         async move {
+            super::record_hook_input(&self.service.dependencies().raw_messages, &call.arguments)
+                .await;
+            if call.tool_name == super::agents::AGENT_HOOK_TOOL {
+                let Some(agent_hooks) = self.agent_hooks.get() else {
+                    return HookToolAnswer::NoSuchTool;
+                };
+                let Ok(thread_id) = read_hook_thread_id(call.meta) else {
+                    return HookToolAnswer::NoSuchTool;
+                };
+                // A start may precede route registration. The entry itself belongs to one spawn.
+                if self
+                    .service
+                    .session_of_thread(&thread_id)
+                    .is_some_and(|id| id != self.session_id)
+                {
+                    return HookToolAnswer::NoSuchTool;
+                }
+                return agent_hooks
+                    .answer(&self.service, &thread_id, call.arguments, token)
+                    .await;
+            }
+            let Some(hook) = CodexHook::of_hook_tool(&call.tool_name) else {
+                return HookToolAnswer::NoSuchTool;
+            };
             let conversation = read_hook_thread_id(call.meta.clone());
             if let Ok(thread_id) = &conversation {
                 let services = [Arc::clone(&self.service)];
@@ -147,7 +179,12 @@ impl HookToolServer for CodexSessionHookTools {
                     CodexCallOwner::Released => None,
                     CodexCallOwner::Canceled => return HookToolAnswer::Canceled,
                 };
-                if owner != Some(self.session_id) {
+                if owner != Some(self.session_id)
+                    || self
+                        .service
+                        .agent_hooks(thread_id)
+                        .is_some_and(|hooks| !Arc::ptr_eq(&hooks, &self.tools))
+                {
                     tracing::warn!(
                         session_id = %self.session_id,
                         thread_id,
@@ -312,8 +349,11 @@ mod tests {
 
     // The hooks entry of `session`'s spawn, its dispatch point asking the hook-only refusal alone.
     fn entry_of(session: &TestCodexSession) -> Arc<dyn HookToolServer> {
-        Arc::new(CodexHookTools::new(vec![Arc::new(CodexHookOnlyTools)]))
-            .for_session(session.task.record.session_id, &session.task.record.service)
+        Arc::new(CodexHookTools::new(vec![Arc::new(CodexHookOnlyTools)])).for_session(
+            session.task.record.session_id,
+            &session.task.record.service,
+            Arc::default(),
+        )
     }
 
     // Killed by answering an unregistered conversation at once (it no longer waits), by dropping

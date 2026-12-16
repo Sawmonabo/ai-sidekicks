@@ -205,7 +205,7 @@ mod tests {
             revoked[0].invalidation_trigger,
             InvalidationTrigger::SessionEnd
         );
-        assert_eq!(revoked[0].run_id, None);
+        assert_eq!(revoked[0].holder, None);
     }
 
     // The ask whose answer made a rule that replaces a standing one.
@@ -239,11 +239,7 @@ mod tests {
         let replacing = replacing_ask(ask, run);
         let run_id = RunId::new(run).expect("a run id");
 
-        let revoked = revoked_payload(
-            &row,
-            InvalidationTrigger::Explicit,
-            Some((run_id, &replacing)),
-        );
+        let revoked = revoked_payload(&row, InvalidationTrigger::Explicit, Some(&replacing));
 
         assert_eq!(revoked.rule_id.text().as_str(), replaced_rule);
         assert_eq!(revoked.invalidation_trigger, InvalidationTrigger::Explicit);
@@ -253,9 +249,6 @@ mod tests {
                 .map(|id| id.text().as_str().to_owned()),
             Some(ask.to_owned())
         );
-        assert_eq!(
-            revoked.run_id.map(|id| id.text().as_str().to_owned()),
-            Some(run.to_owned())
-        );
+        assert_eq!(revoked.holder, Some(ApprovalHolder::Run { run_id }));
     }
 }

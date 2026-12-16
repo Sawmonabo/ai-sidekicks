@@ -17,17 +17,20 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::{WorktreeId, WorktreeState};
 use sidekicks_store::database::statement::{
-    StatementBindings, StatementResult, WriteStatement, nullable_text_binding, text_binding,
+    StatementBindings, StatementResult, WriteStatement, json_list_binding, nullable_text_binding,
+    text_binding,
 };
 use sidekicks_store::database::stored_column::returned_parsed;
 
 use super::moved_captures::CAPTURES_MOVED_FROM_METADATA_PATH;
+use crate::git::turn_snapshot::capture_folder::carry::CaptureMove;
 use crate::git::worktree::rows::LIVE_WORKTREE_STATE_PREDICATE;
 use crate::repo::mount::SELECT_IDENTITY_HOLDER_SQL;
+use crate::repo::mount::health::SELECT_SESSIONS_ON_MOUNT_SQL;
 use crate::repo::mount::health::first_verdict::{
     MOVED_SESSIONS_METADATA_PATH, REPLACED_REPO_MOUNT_METADATA_PATH,
 };
-use crate::repo::mount::service::detach::SELECT_RUNNING_RUN_SQL;
+use crate::repo::mount::service::detach::SELECT_NEWEST_RUN_SQL;
 use crate::repo::root_resolver::vcs_type_of;
 use crate::row_guards::{
     BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH,
@@ -43,6 +46,25 @@ const MOVED_WORKSPACES_STATEMENT: usize = 2;
 pub(super) const DETACH_OLD_MOUNT_STATEMENT: usize = 3;
 const INSERT_NEW_MOUNT_STATEMENT: usize = 4;
 const UNLISTED_WORKTREES_STATEMENT: usize = 8;
+
+/// Refuses the write if concurrent session changes would leave a notice missing or misplaced.
+pub(super) fn moved_sessions_guard(
+    new_mount: RepoMountId,
+    sessions: &[SessionId],
+) -> WriteStatement {
+    WriteStatement {
+        sql: format!(
+            "SELECT 1 FROM repo_mounts WHERE id = @new_repo_mount_id
+             AND metadata -> '{MOVED_SESSIONS_METADATA_PATH}' = @sessions"
+        )
+        .into(),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@new_repo_mount_id", new_mount.text().as_str()),
+            json_list_binding("@sessions", &sessions),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
 
 // The workspaces that move, read inside the write so the list and the move agree.
 static SELECT_MOVED_WORKSPACES_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -84,14 +106,12 @@ static INSERT_NEW_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
                   '{ROOT_COMMIT_METADATA_PATH}', @root_commit,
                   '{REPLACED_REPO_MOUNT_METADATA_PATH}', @repo_mount_id,
                   '{MOVED_SESSIONS_METADATA_PATH}', json((
-                    SELECT json_group_array(DISTINCT session_id) FROM workspaces
-                     WHERE repo_mount_id = @repo_mount_id AND state <> '{}'
-                       AND workflow_run_id IS NULL)))
+                    SELECT json_group_array(session_id) FROM ({}))))
     FROM repo_mounts
    WHERE id = @repo_mount_id
   RETURNING project_id",
         <&'static str>::from(RepoMountState::Attached),
-        <&'static str>::from(WorkspaceState::Archived)
+        *SELECT_SESSIONS_ON_MOUNT_SQL
     )
 });
 
@@ -173,28 +193,16 @@ const UPDATE_PROJECT_FOLDER_SQL: &str = "UPDATE projects
   WHERE id = (SELECT project_id FROM repo_mounts WHERE id = @new_repo_mount_id)
     AND folder_path <> @canonical_root";
 
-// A move records the old common folder its captures are carried from until the carry clears it,
-// after the ones the old mount still carried, oldest first, so a carry a later move cut off is
-// finished by the newest mount's carry; a re-attach in place of a mount still carrying takes its
-// record forward the same way. An old record that is no list names no old folder, so none of it is
-// taken forward. Read before the old row's record is removed below.
+// Only an agreed rename takes the earlier moves forward. If the new move cannot carry them,
+// the older record stays with its own mount until that earlier carry finishes.
 static RECORD_CAPTURES_MOVED_FROM_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "UPDATE repo_mounts
     SET metadata = json_set(metadata, '{CAPTURES_MOVED_FROM_METADATA_PATH}', json_insert(
-          (SELECT CASE
-                    WHEN json_type(old.metadata, '{CAPTURES_MOVED_FROM_METADATA_PATH}') = 'array'
-                    THEN old.metadata -> '{CAPTURES_MOVED_FROM_METADATA_PATH}'
-                    ELSE '[]'
-                  END
-             FROM repo_mounts AS old WHERE old.id = @repo_mount_id),
-          '$[#]', @old_common_dir))
-  WHERE id = @new_repo_mount_id
-    AND @old_common_dir IS NOT NULL AND @common_dir IS NOT NULL
-    AND (@is_moved OR EXISTS (
-      SELECT 1 FROM repo_mounts AS old
-       WHERE old.id = @repo_mount_id
-         AND json_extract(old.metadata, '{CAPTURES_MOVED_FROM_METADATA_PATH}') IS NOT NULL))"
+          coalesce((SELECT metadata -> '{CAPTURES_MOVED_FROM_METADATA_PATH}'
+                      FROM repo_mounts WHERE id = @repo_mount_id), '[]'),
+          '$[#]', json(@capture_move)))
+  WHERE id = @new_repo_mount_id"
     )
 });
 
@@ -235,9 +243,8 @@ pub(super) struct ReattachBindings {
     pub(super) new_repo_mount_id: RepoMountId,
     /// The old mount's anchor, which the detach compares.
     pub(super) old_common_dir: Option<String>,
-    /// Whether the root moved, so the old anchor is recorded on the new mount until its captures
-    /// are carried.
-    pub(super) is_moved: bool,
+    /// The names this move can carry, absent when captures stay in place.
+    pub(super) capture_move: Option<CaptureMove>,
     /// The repository's common folder now, the new mount's anchor.
     pub(super) common_dir: Option<String>,
     /// The new mount's path as entered: the old one's for a re-attach in place.
@@ -281,11 +288,7 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
         expected_row_count,
     };
     let mut statements = vec![
-        statement(
-            SELECT_RUNNING_RUN_SQL.as_str(),
-            vec![mount.clone()],
-            Some(0),
-        ),
+        statement(SELECT_NEWEST_RUN_SQL.as_str(), vec![mount.clone()], Some(0)),
         statement(
             SELECT_IDENTITY_HOLDER_SQL.as_str(),
             vec![mount.clone(), common_dir.clone(), canonical_root.clone()],
@@ -312,7 +315,7 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
                 mount.clone(),
                 text_binding("@local_path", &bindings.local_path),
                 canonical_root.clone(),
-                common_dir.clone(),
+                common_dir,
                 text_binding(
                     "@vcs_type",
                     <&'static str>::from(vcs_type_of(
@@ -359,20 +362,6 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
             vec![canonical_root.clone(), new_mount.clone(), now.clone()],
             None,
         ),
-        statement(
-            RECORD_CAPTURES_MOVED_FROM_SQL.as_str(),
-            vec![
-                new_mount.clone(),
-                mount.clone(),
-                common_dir,
-                nullable_text_binding("@old_common_dir", bindings.old_common_dir.as_deref()),
-                (
-                    "@is_moved".into(),
-                    Value::Integer(i64::from(bindings.is_moved)),
-                ),
-            ],
-            None,
-        ),
     ];
     if bindings.common_dir.is_none() {
         statements.push(statement(
@@ -380,7 +369,19 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
             vec![new_mount.clone(), canonical_root],
             None,
         ));
-    } else if bindings.old_common_dir.is_some() {
+    } else if let Some(step) = &bindings.capture_move {
+        statements.push(statement(
+            RECORD_CAPTURES_MOVED_FROM_SQL.as_str(),
+            vec![
+                new_mount.clone(),
+                mount.clone(),
+                text_binding(
+                    "@capture_move",
+                    &serde_json::to_string(step).expect("stored common folders are text"),
+                ),
+            ],
+            Some(1),
+        ));
         statements.push(statement(CLEAR_TAKEN_CARRY_SQL.as_str(), vec![mount], None));
     }
     // Last, so every statement position named above holds.

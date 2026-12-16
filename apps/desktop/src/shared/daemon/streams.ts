@@ -34,6 +34,10 @@ export const MCP_NOTICE_STREAM: Subscription<"mcp.subscribe"> = "mcp.subscribe";
 export const PROVIDER_ACCOUNT_NOTICE_STREAM: Subscription<"provider.account.subscribe"> =
   "provider.account.subscribe";
 
+/** Counts and the last settled result for one provider's import. */
+export const SESSION_IMPORT_STREAM: Subscription<"session.import.subscribe"> =
+  "session.import.subscribe";
+
 /** The subscription name for the machine's providers: each one's whole section as it changes. */
 export const PROVIDER_NOTICE_STREAM: Subscription<"provider.subscribe"> = "provider.subscribe";
 
@@ -67,6 +71,10 @@ export const TERMINAL_OUTPUT_STREAM: Subscription<"terminal.output.subscribe"> =
 export const SESSION_DRAFT_STREAM: Subscription<"session.draft.subscribe"> =
   "session.draft.subscribe";
 
+/** The session's own commands and working tool-server prompts, even between turns. */
+export const SESSION_PROVIDER_COMMAND_STREAM: Subscription<"session.providerCommand.subscribe"> =
+  "session.providerCommand.subscribe";
+
 /** A session's tool servers' subscription name: the whole list, then again on each change. */
 export const SESSION_MCP_SERVER_STREAM: Subscription<"session.mcpServer.subscribe"> =
   "session.mcpServer.subscribe";
@@ -75,8 +83,32 @@ export const SESSION_MCP_SERVER_STREAM: Subscription<"session.mcpServer.subscrib
 export const SESSION_CONTEXT_STREAM: Subscription<"session.context.subscribe"> =
   "session.context.subscribe";
 
+/** The session's cloud tasks as a whole, on opening and on every change. */
+export const CLOUD_TASK_STREAM: Subscription<"cloud.task.subscribe"> = "cloud.task.subscribe";
+
+/** Every saved agent, resent when the machine's registry changes. */
+export const AGENT_DEFINITION_STREAM: Subscription<"agent.definition.subscribe"> =
+  "agent.definition.subscribe";
+
 /** The subscription name for the machine's skills: the whole list again on each change. */
 export const SKILL_LIST_STREAM: Subscription<"skill.subscribe"> = "skill.subscribe";
+
+/** Words from one recording and its final result. */
+export const VOICE_DICTATION_STREAM: Subscription<"voice.dictation.subscribe"> =
+  "voice.dictation.subscribe";
+
+/** The live call and its transcripts. */
+export const VOICE_CALL_STREAM: Subscription<"voice.call.subscribe"> = "voice.call.subscribe";
+
+/** Which conversation is accepting voice on this machine. */
+export const VOICE_STATE_STREAM: Subscription<"voice.state.subscribe"> = "voice.state.subscribe";
+/** A turn’s cumulative token count. */
+export const TURN_USAGE_STREAM: Subscription<"agent.turn.usage.subscribe"> =
+  "agent.turn.usage.subscribe";
+
+/** A turn’s complete task list, in the agent's order. */
+export const TURN_TASK_STREAM: Subscription<"agent.turn.task.subscribe"> =
+  "agent.turn.task.subscribe";
 
 /** The subscription name for a session's running commands: the whole set, then its output. */
 export const RUNNING_COMMAND_STREAM: Subscription<"agent.command.subscribe"> =
@@ -98,6 +130,7 @@ export type DaemonStream =
   | typeof RUN_QUEUE_EVENT_STREAM
   | typeof PRESENCE_EVENT_STREAM
   | typeof MCP_NOTICE_STREAM
+  | typeof SESSION_IMPORT_STREAM
   | typeof PROVIDER_ACCOUNT_NOTICE_STREAM
   | typeof PROVIDER_NOTICE_STREAM
   | typeof WORKFLOW_NOTICE_STREAM
@@ -107,10 +140,18 @@ export type DaemonStream =
   | typeof PROJECT_CLONE_STREAM
   | typeof TERMINAL_LIST_STREAM
   | typeof TERMINAL_OUTPUT_STREAM
+  | typeof AGENT_DEFINITION_STREAM
   | typeof AGENT_LIST_STREAM
   | typeof SESSION_DRAFT_STREAM
+  | typeof SESSION_PROVIDER_COMMAND_STREAM
   | typeof SESSION_MCP_SERVER_STREAM
   | typeof SESSION_CONTEXT_STREAM
+  | typeof CLOUD_TASK_STREAM
+  | typeof VOICE_STATE_STREAM
+  | typeof VOICE_CALL_STREAM
+  | typeof VOICE_DICTATION_STREAM
   | typeof SKILL_LIST_STREAM
+  | typeof TURN_USAGE_STREAM
+  | typeof TURN_TASK_STREAM
   | typeof RUNNING_COMMAND_STREAM
   | typeof MACHINE_SETTINGS_STREAM;

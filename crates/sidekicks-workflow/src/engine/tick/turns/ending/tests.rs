@@ -298,6 +298,7 @@ async fn report_run_cap(harness: &Harness, node_id: &str) {
 /// The step's completion passing its one item on, as its driver would report it.
 fn completed() -> StepReportKind {
     StepReportKind::Settled(StepSettlement::Completed {
+        publication: None,
         outputs: vec![vec![item(json!({}))]],
         cost: None,
         log_lines: Vec::new(),

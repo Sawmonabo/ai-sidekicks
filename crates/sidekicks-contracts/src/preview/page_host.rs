@@ -18,7 +18,7 @@ use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::platform::Platform;
 use crate::preview::marks::PreviewPoint;
-use crate::preview::page::{PreviewAddress, PreviewPageId};
+use crate::preview::page::{PreviewAddress, PreviewPageId, PreviewPageRequest};
 use crate::preview::screencast::{PreviewInputMessageId, PreviewMenuEdit, PreviewMenuEditResponse};
 use crate::preview::staging::{
     PREVIEW_STAGED_FILE_ID_MAX_LEN, PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES, PreviewDownloadState,
@@ -461,6 +461,20 @@ methods! {
     /// The `preview.*` methods main's page host answers. The daemon is their only caller, over the
     /// connection the app dials, so they never join the daemon's own method map.
     pub const PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS = [
+        /// Creates the session's isolated native view at a blank page and returns its target.
+        PreviewPageViewOpen = mutation "preview.page.view.open" {
+            mutating: true,
+            params: PreviewPageRequest,
+            result: PreviewPageTargetReportRequest,
+            refusals: [],
+        },
+        /// Disposes the page's native view and debugger.
+        PreviewPageViewClose = mutation "preview.page.view.close" {
+            mutating: true,
+            params: PreviewPageRequest,
+            result: PreviewReceivedResponse,
+            refusals: [],
+        },
         /// Sends a debugger command to a page.
         PreviewPageDebuggerSend = mutation "preview.page.debugger.send" {
             mutating: true,

@@ -5,8 +5,15 @@ use std::sync::Mutex;
 use futures::future::BoxFuture;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
+use sidekicks_contracts::workflow::definition::item::WorkflowBinaryRef;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
+use tokio::io::AsyncReadExt as _;
 use tokio::sync::Notify;
+
+use super::artifacts::{ArtifactSource, ArtifactStream, StepArtifact};
 
 use crate::engine::ports::{PortError, REFUSED_PORT_CALL, StepPayloadArtifacts};
 
@@ -83,6 +90,72 @@ impl KeptPayloads {
 }
 
 impl StepPayloadArtifacts for KeptPayloads {
+    fn saved_outputs(
+        &self,
+        _connection: &rusqlite::Connection,
+        _run_id: sidekicks_contracts::workflow::run::id::WorkflowRunId,
+    ) -> rusqlite::Result<Vec<WorkflowBinaryRef>> {
+        Ok(Vec::new())
+    }
+
+    fn post_files(
+        &self,
+        files: &mut [WorkflowBinaryRef],
+        _session_id: SessionId,
+    ) -> Vec<sidekicks_store::database::statement::WriteStatement> {
+        assert_eq!(files, []);
+        Vec::new()
+    }
+
+    fn open(
+        &self,
+        session_id: SessionId,
+        artifact_id: ArtifactId,
+    ) -> BoxFuture<'_, Result<ArtifactStream, PortError>> {
+        let payload = self
+            .writes()
+            .into_iter()
+            .find(|kept| kept.session_id == session_id && kept.artifact_id == artifact_id);
+        Box::pin(async move {
+            let bytes = payload.ok_or(REFUSED_PORT_CALL)?.bytes;
+            Ok(ArtifactStream {
+                size: bytes.len() as u64,
+                reader: Box::new(std::io::Cursor::new(bytes)),
+            })
+        })
+    }
+
+    fn publish<'call>(
+        &'call self,
+        session_id: SessionId,
+        step: &'call WorkflowStepKey,
+        output: StepArtifact,
+    ) -> BoxFuture<'call, Result<WorkflowBinaryRef, PortError>> {
+        Box::pin(async move {
+            let bytes = match output.source {
+                ArtifactSource::Bytes(bytes) => bytes,
+                ArtifactSource::Stored(id) => self.read(&id).await?,
+                ArtifactSource::Stream { mut reader, size } => {
+                    let mut bytes = Vec::new();
+                    reader.read_to_end(&mut bytes).await?;
+                    if size.is_some_and(|size| size != bytes.len() as u64) {
+                        return Err(REFUSED_PORT_CALL.into());
+                    }
+                    bytes
+                }
+            };
+            let artifact_id = ArtifactId::try_from(mint_uuid_v7()).expect("a minted artifact id");
+            let reference = WorkflowBinaryRef {
+                artifact_id,
+                mime_type: NonEmptyText::new(output.media_type).ok_or(REFUSED_PORT_CALL)?,
+                file_name: BoundedText::new(output.name).ok_or(REFUSED_PORT_CALL)?,
+                size: SafeInt::new(bytes.len() as u64).ok_or(REFUSED_PORT_CALL)?,
+            };
+            self.write(session_id, step, artifact_id, bytes, 1).await?;
+            Ok(reference)
+        })
+    }
+
     fn write<'call>(
         &'call self,
         session_id: SessionId,

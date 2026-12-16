@@ -22,7 +22,8 @@ use super::call::{
 // fork's id.
 const FORK_SCRIPT: &str = agent_sdk_script!(
     "const [sessionId, upToMessageId, title] = inputs; \
-     const forked = await sdk.forkSession(sessionId, { upToMessageId, title }); \
+     const options = title ? { upToMessageId, title } : { upToMessageId }; \
+     const forked = await sdk.forkSession(sessionId, options); \
      process.stdout.write(JSON.stringify({ sessionId: forked.sessionId }));"
 );
 

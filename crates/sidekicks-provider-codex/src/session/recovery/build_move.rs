@@ -548,7 +548,9 @@ impl CodexServiceRecovery {
         let released = self
             .dependencies
             .release
-            .release_session_threads(from, &session_id, |released| released != thread_id)
+            .release_session_threads(from, &session_id, |released| {
+                released != thread_id && from.belongs_to(released, None)
+            })
             .await;
         loaded_on.extend(
             released

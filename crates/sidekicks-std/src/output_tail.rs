@@ -69,6 +69,12 @@ impl<const CAP: usize> OutputTail<CAP> {
         decoder.push(chunk, |text| reader.push(text.as_bytes(), shown));
     }
 
+    /// The rolling buffer of characters already shown, before the final grapheme cut. A reader
+    /// waiting for a complete line can inspect this while the command still runs.
+    pub fn shown_text(&self) -> &str {
+        &self.shown.text
+    }
+
     /// The tail as text: what the output shows on a terminal, its printed characters, line breaks
     /// and tabs with every other control left out and each line redrawn in place read as its last
     /// drawing, cut to its last `CAP` code points moved forward to the next grapheme boundary so no

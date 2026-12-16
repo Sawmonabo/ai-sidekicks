@@ -7,6 +7,7 @@
 pub mod account_homes;
 pub mod damaged_history;
 pub mod database_file;
+pub mod divergence;
 pub mod projection_rebuild;
 pub mod restart_settle;
 pub mod resumed_runs;

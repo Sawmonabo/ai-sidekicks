@@ -28,7 +28,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::recovery::SessionRebuildingDetails;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_provider::driver::capabilities::{
     DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
@@ -52,7 +51,7 @@ use sidekicks_provider::runtime_binding::test_store::{
 use sidekicks_session::agent_tree::sweep::AgentTreeSweep;
 use sidekicks_session::agents::schema::insert_test_agent_row;
 use sidekicks_session::changes::{SESSION_CHANGES_STATEMENT_CAPACITY, SessionChanges};
-use sidekicks_session::directory::provider_port::OpeningToolServers;
+use sidekicks_session::directory::provider_port::OpeningSource;
 use sidekicks_session::directory::row::{DirectoryEvent, directory_statements_for};
 use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
 use sidekicks_session::interventions::service::test_fixture::test_intervention_service;
@@ -193,6 +192,14 @@ impl Opening {
             &lead_id,
             first_provider().as_str(),
         );
+        database
+            .reader()
+            .execute_batch(
+                "UPDATE session_events SET payload = json_set(payload, '$.mainAgent.binding.effort', 'high')
+                  WHERE type = 'session.created';
+                 UPDATE agents SET effort = 'high';",
+            )
+            .expect("the test lead starts with high effort");
         queue_on_test_account(&database, session_id, &lead_id, earlier_run_id, 1);
         queue_on_test_account(&database, session_id, &lead_id, run_id, 2);
         let pool = Arc::new(DatabaseReadPool::new(
@@ -313,7 +320,6 @@ impl Opening {
                     }
                     Ok(DriverResumeResult::Resumed {
                         binding_id,
-                        session_position: SafeInt::new(1).expect("a position"),
                         resume_handle: NonEmptyText::new("conversation-1".to_owned())
                             .expect("a resume handle"),
                         spawned_version: spawned_build("1.0.1", "/opt/provider/bin"),
@@ -390,14 +396,15 @@ impl Opening {
         })));
         let orphaned_approvals = Arc::new(OrphanedAnswersStandIn::default());
         let sessions = Arc::new(ProviderSessions::new(ProviderSessionsDeps {
-            pool,
+            data_folder: std::path::PathBuf::new(),
+            pool: Arc::clone(&pool),
             appender: Arc::new(SessionEventAppender::new(
                 Arc::clone(&event_log),
                 SESSION_EVENT_VERSION.clone(),
             )),
             binding_cursors,
             providers,
-            compose_opening: recording_composer(&handed_ids, &stored_sets, &git_folder),
+            compose_opening: recording_composer(pool, &handed_ids, &stored_sets, &git_folder),
             read_git_folder: recording_git_folder(&git_folder),
             transition_lock: Arc::clone(changes.transition_lock()),
             process_follower: Arc::clone(&following) as Arc<dyn SessionProcessFollower>,
@@ -520,18 +527,19 @@ fn queue_on_test_account(
 // The test composer's opening, its callbacks recording each binding they are bound to and each
 // composition's stored set, on `git_folder` once it is set.
 fn recording_composer(
+    pool: Arc<DatabaseReadPool>,
     handed_ids: &Arc<Mutex<Vec<RuntimeBindingId>>>,
     stored_sets: &Arc<Mutex<Vec<StoredSet>>>,
     git_folder: &Arc<Mutex<Option<FilesystemPath>>>,
 ) -> ProviderSessionOpeningComposer {
-    let composer = test_opening_composer();
+    let composer = test_opening_composer(pool);
     let (handed_ids, git_folder) = (Arc::clone(handed_ids), Arc::clone(git_folder));
     let stored_sets = Arc::clone(stored_sets);
     Arc::new(move |session_id, lead, provider_account_id, tool_servers| {
         let (composer, handed_ids) = (Arc::clone(&composer), Arc::clone(&handed_ids));
         lock(&stored_sets).push(match &tool_servers {
-            OpeningToolServers::Stored(stored) => Some(stored.clone()),
-            OpeningToolServers::Composed => None,
+            OpeningSource::Stored(stored) => Some(stored.clone()),
+            OpeningSource::Composed | OpeningSource::Workflow(_) => None,
         });
         let git_folder = lock(&git_folder).clone();
         async move {

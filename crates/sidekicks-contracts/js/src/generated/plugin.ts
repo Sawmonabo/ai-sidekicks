@@ -7,8 +7,30 @@ import type { ProviderAccountId } from "./provider/account/record.js";
 import type { ProviderId } from "./provider/id.js";
 
 /**
- * One plugin: its provider's id for it, its names, its description, the marketplace it comes
- * from, and where it is installed.
+ * Where a provider lists the plugin, independently of the marketplace's display name.
+ */
+export type PluginSection = "catalog" | "workspace" | "sharedWithMe";
+/**
+ * The two ways a person can name a marketplace. Only the folder goes through the chooser.
+ */
+export type PluginMarketplaceSource =
+  | {
+      kind: "repository";
+      /**
+       * The address as entered.
+       */
+      address: string;
+    }
+  | {
+      kind: "folder";
+      /**
+       * The path main puts in place of the chooser token.
+       */
+      folderPath: string;
+    };
+
+/**
+ * One plugin's names, marketplace and installation state.
  */
 export interface PluginSummary {
   /**
@@ -36,13 +58,17 @@ export interface PluginSummary {
    */
   marketplace: string;
   /**
-   * Whether it is installed in the daemon's plugin home.
+   * Whether the provider reports it installed.
    */
   installed: boolean;
   /**
-   * Whether it is installed in the person's own terminal, independent of `installed`.
+   * Whether the installed plugin offers editable options.
    */
-  installedInTerminal: boolean;
+  hasOptions: boolean;
+  /**
+   * The provider's reason for being unable to load it.
+   */
+  loadError?: string;
 }
 /**
  * How many of each kind of item a plugin carries.
@@ -64,6 +90,19 @@ export interface PluginCarriedCounts {
    * Hooks.
    */
   hooks: number;
+}
+/**
+ * A marketplace, including one that currently lists no plugins.
+ */
+export interface PluginMarketplace {
+  /**
+   * Its provider-assigned name.
+   */
+  name: string;
+  /**
+   * Whether the provider allows removing it.
+   */
+  removable: boolean;
 }
 /**
  * One catalog row: the plugin, and what it carries.
@@ -94,13 +133,21 @@ export interface PluginCatalogEntry {
    */
   marketplace: string;
   /**
-   * Whether it is installed in the daemon's plugin home.
+   * Whether the provider reports it installed.
    */
   installed: boolean;
   /**
-   * Whether it is installed in the person's own terminal, independent of `installed`.
+   * Whether the installed plugin offers editable options.
    */
-  installedInTerminal: boolean;
+  hasOptions: boolean;
+  /**
+   * The provider's reason for being unable to load it.
+   */
+  loadError?: string;
+  /**
+   * Where it appears in the provider's catalog.
+   */
+  section: PluginSection;
   /**
    * What it carries.
    */
@@ -134,6 +181,10 @@ export interface PluginCatalogListResponse {
    */
   plugins: PluginCatalogEntry[];
   /**
+   * The provider's marketplaces, even when no rows match the query.
+   */
+  marketplaces: PluginMarketplace[];
+  /**
    * Where the next page starts.
    */
   nextCursor?: string;
@@ -153,8 +204,8 @@ export interface PluginRef {
   id: string;
 }
 /**
- * `plugin.install`: the plugin to install into the daemon's plugin home, and the option values
- * saved before it reaches any session.
+ * `plugin.install`: the plugin to install for the person, with the option values saved before
+ * it reaches any session.
  */
 export interface PluginInstallRequest {
   /**
@@ -173,8 +224,64 @@ export interface PluginInstallRequest {
   };
 }
 /**
- * One item a plugin carries. A hook is named by its event, which the view puts in plain words;
- * `description` is `null` where the item has none.
+ * One option as declared by a plugin. The service never reads back the value.
+ */
+export interface PluginOption {
+  /**
+   * The key to use when submitting values.
+   */
+  key: string;
+  /**
+   * The field label.
+   */
+  title: string;
+  /**
+   * The plugin's explanation.
+   */
+  description: string;
+  /**
+   * Whether to conceal what is typed.
+   */
+  isSensitive: boolean;
+  /**
+   * Whether the plugin needs an answer.
+   */
+  isRequired: boolean;
+  /**
+   * Whether a value is already stored.
+   */
+  isSet: boolean;
+}
+/**
+ * Options for an installed plugin, as the provider last read them.
+ */
+export interface PluginOptionsResponse {
+  /**
+   * The fields, with which ones have values.
+   */
+  options: PluginOption[];
+}
+/**
+ * `plugin.options.update`: set only the fields the person supplied.
+ */
+export interface PluginOptionsUpdateRequest {
+  /**
+   * The provider.
+   */
+  provider: ProviderId;
+  /**
+   * The provider's plugin id.
+   */
+  id: string;
+  /**
+   * The submitted answers, never passed as command-line arguments.
+   */
+  values: {
+    [k: string]: string | undefined;
+  };
+}
+/**
+ * One item a plugin carries. A driver names a hook by its event in plain words.
  */
 export interface PluginItem {
   /**
@@ -237,11 +344,17 @@ export interface PluginReadResponse {
    * Where it comes from.
    */
   source: PluginSource;
+  /**
+   * Fields to fill in before installation.
+   */
+  options: PluginOption[];
+  /**
+   * Whether the app links for this plugin can be read per account.
+   */
+  hasApps: boolean;
 }
 /**
- * The installed plugin. The same method serves a plugin installed in the person's own terminal:
- * it installs that plugin, from the same marketplace, into the daemon's plugin home. An install
- * reaches a live session the way a saved agent does.
+ * The installed plugin. An install reaches a live session the way a saved agent does.
  */
 export interface PluginInstallResponse {
   /**
@@ -269,8 +382,7 @@ export interface PluginInstalledListRequest {
   provider?: ProviderId;
 }
 /**
- * The plugins installed in the daemon's plugin homes, and those installed in the person's own
- * terminal, each saying which.
+ * The provider's installed plugins, including those installed in the terminal.
  */
 export interface PluginInstalledListResponse {
   /**
@@ -292,7 +404,7 @@ export interface PluginMarketplaceAddRequest {
   /**
    * The repository address or folder.
    */
-  source: string;
+  source: PluginMarketplaceSource;
 }
 /**
  * The name the provider gave the added marketplace.
@@ -340,12 +452,15 @@ export interface PluginAppListRequest {
    * The plugin.
    */
   pluginId: string;
+  /**
+   * Ask the provider to refresh account links when the user returns from the browser.
+   */
+  forceRefetch: boolean;
 }
 /**
  * One provider account's link to an app. `connectUrl` is the app's page on the provider's site,
  * where the person links it while signed in as that account; the view opens it in the browser and
- * reads the list again when the window regains focus. An account signed in with an API key
- * answers no apps, so it has no line.
+ * reads the list again when the window regains focus.
  */
 export interface PluginAppAccountLink {
   /**
@@ -353,13 +468,21 @@ export interface PluginAppAccountLink {
    */
   providerAccountId: ProviderAccountId;
   /**
+   * The account label to show when there is more than one.
+   */
+  name: string;
+  /**
    * Whether the app is linked on it.
    */
   linked: boolean;
   /**
    * The app's page on the provider's site.
    */
-  connectUrl: string;
+  connectUrl?: string;
+  /**
+   * Why this account cannot link an app, in the provider's words.
+   */
+  unavailable?: string;
 }
 /**
  * One app a plugin carries, and its link on each account of its provider.
@@ -400,6 +523,16 @@ export interface PluginMethodDescriptors {
     readonly procedureType: "query";
     readonly mutating: false;
   };
+  readonly "plugin.options.read": {
+    readonly method: "plugin.options.read";
+    readonly procedureType: "query";
+    readonly mutating: false;
+  };
+  readonly "plugin.options.update": {
+    readonly method: "plugin.options.update";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+  };
   readonly "plugin.install": {
     readonly method: "plugin.install";
     readonly procedureType: "mutation";
@@ -438,6 +571,14 @@ export interface PluginMethodTypes {
     readonly result: PluginCatalogListResponse;
   };
   readonly "plugin.read": { readonly params: PluginRef; readonly result: PluginReadResponse };
+  readonly "plugin.options.read": {
+    readonly params: PluginRef;
+    readonly result: PluginOptionsResponse;
+  };
+  readonly "plugin.options.update": {
+    readonly params: PluginOptionsUpdateRequest;
+    readonly result: PluginOptionsResponse;
+  };
   readonly "plugin.install": {
     readonly params: PluginInstallRequest;
     readonly result: PluginInstallResponse;
@@ -474,6 +615,16 @@ export const PLUGIN_METHOD_DESCRIPTORS: PluginMethodDescriptors = /* @__PURE__ *
     method: "plugin.read",
     procedureType: "query",
     mutating: false,
+  }),
+  "plugin.options.read": /* @__PURE__ */ Object.freeze({
+    method: "plugin.options.read",
+    procedureType: "query",
+    mutating: false,
+  }),
+  "plugin.options.update": /* @__PURE__ */ Object.freeze({
+    method: "plugin.options.update",
+    procedureType: "mutation",
+    mutating: true,
   }),
   "plugin.install": /* @__PURE__ */ Object.freeze({
     method: "plugin.install",

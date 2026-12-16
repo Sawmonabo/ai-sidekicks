@@ -43,6 +43,7 @@ import type {
   WorkflowVersionId,
 } from "./document.js";
 import type {
+  WorkflowCodePackageWarning,
   WorkflowVersionDiffReadRequest,
   WorkflowVersionDiffReadResponse,
   WorkflowVersionListRequest,
@@ -127,6 +128,10 @@ export interface WorkflowDefinitionCreateResponse {
    */
   workflowVersionId: WorkflowVersionId;
   /**
+   * Each Code step without a package lock and why. Empty when all packages are locked.
+   */
+  packageWarnings: WorkflowCodePackageWarning[];
+  /**
    * When it was saved.
    */
   createdAt: WireInstant;
@@ -188,6 +193,10 @@ export interface WorkflowDefinitionReadWithWebhookToken {
    * That version's document.
    */
   document: WorkflowDocument;
+  /**
+   * The Code steps without package locks and why.
+   */
+  packageWarnings: WorkflowCodePackageWarning[];
   /**
    * The workflow's own level, which every run of it uses and the builder's level pill
    * reads.
@@ -254,6 +263,10 @@ export interface WorkflowDefinitionReadWithoutWebhookToken {
    * That version's document.
    */
   document: WorkflowDocument;
+  /**
+   * The Code steps without package locks and why.
+   */
+  packageWarnings: WorkflowCodePackageWarning[];
   /**
    * The workflow's own level, which every run of it uses and the builder's level pill
    * reads.
@@ -435,7 +448,7 @@ export interface WorkflowDefinitionListResponse {
 /**
  * The `workflow.definition.update` input (Save, Restore, a schedule change): it writes a new
  * version only while `expectedVersionNumber` is the latest, else refuses `workflow.version.stale`,
- * and a document identical to the latest writes none and answers with that version. A Restore
+ * and identical content and locks keep the current version. A Restore
  * names the version it repeats in `restoredVersionNumber`, whose package locks it keeps, and a
  * name another workflow holds, compared ignoring case, is refused with
  * `workflow.definition.refused`, finding `nameTaken`.
@@ -460,7 +473,7 @@ export interface WorkflowDefinitionUpdateRequest {
 }
 /**
  * The `workflow.definition.update` result: the new version of the requested definition, or its
- * latest where the document was identical to it.
+ * latest where both the document and its locks are unchanged.
  */
 export interface WorkflowDefinitionUpdateResponse {
   /**
@@ -479,6 +492,10 @@ export interface WorkflowDefinitionUpdateResponse {
    * The hash of its hashed body.
    */
   contentHash: WorkflowContentHash;
+  /**
+   * Each Code step without a package lock and why. Empty when all packages are locked.
+   */
+  packageWarnings: WorkflowCodePackageWarning[];
   /**
    * When it was saved.
    */

@@ -9,10 +9,13 @@
 use std::path::Path;
 
 use serde_json::{Map, Value};
+use sidekicks_provider::driver::agent_run::AgentSettings;
 use sidekicks_provider::driver::session_control::{RequestedEffort, SubagentPolicy};
 
+use crate::hooks::registration::CLAUDE_HELPER_TOOL_NAME;
 use crate::session::transport::control::ClaudePermissionMode;
 use crate::spawn::system_prompt::claude_appended_system_prompt_arguments;
+use crate::tools::CLAUDE_BUILT_IN_TOOLS;
 
 /// The flag that has Claude Code load no MCP server but those its command line names; under an
 /// administrator's MCP file it makes Claude Code exit at start instead.
@@ -83,6 +86,8 @@ pub(crate) enum ClaudeToolServerSources<'a> {
 
 /// What one spawn's command line is composed from.
 pub(crate) struct ClaudeArgumentsRequest<'a> {
+    /// Instructions and tool choices frozen when the agent started.
+    pub(crate) agent: Option<&'a AgentSettings>,
     /// The session's model.
     pub(crate) model: &'a str,
     /// The effort the session asked for; a level is passed as `--effort`, the model's default and
@@ -139,7 +144,14 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
     if let Some(RequestedEffort::Level(level)) = request.effort {
         arguments.extend(["--effort".to_owned(), level.as_str().to_owned()]);
     }
-    arguments.extend(claude_appended_system_prompt_arguments().map(str::to_owned));
+    let [flag, mut prompt] = claude_appended_system_prompt_arguments().map(str::to_owned);
+    if let Some(instructions) = request.agent.map(AgentSettings::instructions)
+        && !instructions.is_empty()
+    {
+        prompt.push_str("\n\n");
+        prompt.push_str(&instructions);
+    }
+    arguments.extend([flag, prompt]);
     arguments.extend(
         conversation_arguments(&request.conversation)
             .into_iter()
@@ -164,12 +176,25 @@ pub(crate) fn compose_claude_arguments(request: &ClaudeArgumentsRequest<'_>) -> 
     let mut disallowed_tools = Vec::new();
     // The wire names the helper tool `Agent` while `system/init` advertises it as `Task`.
     if matches!(request.subagent_policy, Some(SubagentPolicy::Disabled {})) {
-        disallowed_tools.extend(["Agent", "Task"]);
+        disallowed_tools.extend([CLAUDE_HELPER_TOOL_NAME, "Task"]);
     }
     // `--tools` reaches only the built-in tools, so every tool server's are denied beside them.
-    if !request.offers_tools {
+    let allowlist = request
+        .agent
+        .and_then(|agent| agent.tool_allowlist.as_deref());
+    if !request.offers_tools || matches!(allowlist, Some([])) {
         arguments.extend(["--tools", ""].map(str::to_owned));
         disallowed_tools.push("mcp__*");
+    } else if let Some(tools) = allowlist {
+        let built_ins = CLAUDE_BUILT_IN_TOOLS
+            .into_iter()
+            .map(|(name, _)| name)
+            .filter(|name| tools.iter().any(|tool| tool.as_str() == *name))
+            .collect::<Vec<_>>();
+        arguments.extend(["--tools".to_owned(), built_ins.join(",")]);
+        if built_ins.len() == tools.len() {
+            disallowed_tools.push("mcp__*");
+        }
     }
     if !disallowed_tools.is_empty() {
         arguments.push("--disallowedTools".to_owned());
@@ -271,6 +296,7 @@ mod tests {
         });
 
         let arguments = compose_claude_arguments(&ClaudeArgumentsRequest {
+            agent: None,
             model: "claude-opus-4-1",
             effort: effort.as_ref(),
             permission_mode: ClaudePermissionMode::Default,

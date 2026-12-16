@@ -1,15 +1,11 @@
-//! The servers of the plugins installed in the daemon's plugin home for Codex, laid out as Codex
-//! lays out its own home's plugins: `plugins/cache/<marketplace>/<plugin>/<version>/`, each
-//! plugin's servers in the MCP file its manifest names, or written inline in the manifest, or, for
-//! a plugin in the Agent Plugins format, in its own servers' file.
+//! Resolve only the server entries Codex declared in its selected installation. A probe,
+//! sign-in or sandbox wrap needs the transport in that installation's own files.
 
-use std::cmp::Ordering;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
 
 use agent_format::read_agent_format_servers;
-use semver::Version;
 use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
@@ -24,13 +20,12 @@ use crate::mcp::config::server_entry::{
     CWD_MEMBER, CodexServerTransport, OAUTH_MEMBER, read_codex_server_entry,
     read_codex_server_transport,
 };
+use crate::plugins::InstalledServers;
+use crate::session::errors::CodexError;
+use crate::transport::connection::CodexAppServerConnection;
 
 mod agent_format;
 
-// The folder of a Codex home that holds each installed plugin's versions.
-const PLUGIN_CACHE_FOLDER: [&str; 2] = ["plugins", "cache"];
-// The version folder a plugin installed from a local source keeps, which wins over any other.
-const LOCAL_PLUGIN_VERSION: &str = "local";
 // Where a plugin's manifest may sit under its folder, in the order Codex looks.
 const MANIFEST_PATHS: [[&str; 2]; 3] = [
     [".codex-plugin", "plugin.json"],
@@ -53,7 +48,7 @@ const OAUTH_MEMBER_SPELLINGS: [(&str, &str); 4] = [
     ("clientSecret", "client_secret"),
 ];
 
-/// One server a plugin in the daemon's plugin home declares: its redacted declaration, and its
+/// One server a plugin declares, with its redacted declaration and its
 /// entry as the plugin's file writes it, credential values included, for the probe that sends it.
 /// It derives no `Debug`, so nothing prints a value.
 pub(crate) struct CodexPluginServer {
@@ -131,77 +126,83 @@ impl CodexPluginServer {
     }
 }
 
-/// The servers each plugin in `plugin_home` declares, read-only and bound to their plugin, with the
-/// entries their files write. A malformed server entry is skipped, and a plugin whose files cannot
-/// be read is logged and declares none. A log names a plugin by its key, never by its folder.
-pub(crate) async fn read_plugin_server_entries(plugin_home: &Path) -> Vec<CodexPluginServer> {
-    let cache = PLUGIN_CACHE_FOLDER
-        .iter()
-        .fold(plugin_home.to_path_buf(), |folder, name| folder.join(name));
+/// Reads transports from the provider-selected cache versions for this service.
+pub(crate) async fn read_plugin_server_entries(
+    connection: &CodexAppServerConnection,
+    home: &Path,
+) -> Result<Vec<CodexPluginServer>, CodexError> {
+    let plugins = crate::plugins::installed_servers(connection).await?;
+    Ok(server_entries(home, &plugins).await)
+}
+
+/// The transport records needed by a sandbox wrap, a sign-in or a machine probe.
+pub(crate) async fn server_entries(
+    home: &Path,
+    plugins: &[InstalledServers],
+) -> Vec<CodexPluginServer> {
     let mut servers: Vec<CodexPluginServer> = Vec::new();
-    for marketplace in list_folder_names(&cache, "the plugin cache").await {
-        let marketplace_folder = cache.join(&marketplace);
-        for plugin in list_folder_names(&marketplace_folder, &marketplace).await {
-            let Ok(plugin_name) = PluginToken::new(plugin.clone()) else {
+    for plugin in plugins {
+        let Ok(plugin_name) = PluginToken::new(plugin.name.clone()) else {
+            continue;
+        };
+        let plugin_key = plugin.id.clone();
+        let Some(path) = plugin.cache.as_deref().and_then(Path::to_str) else {
+            continue;
+        };
+        let Some(plugin_root) = sidekicks_provider::driver::plugin::inventory::child(home, path)
+        else {
+            continue;
+        };
+        let entries = match read_plugin_server_map(&plugin_root, &plugin_key).await {
+            Ok(entries) => entries,
+            Err(error) => {
+                tracing::warn!(
+                    plugin = %plugin_key,
+                    error = &error as &(dyn Error + 'static),
+                    "a codex plugin's mcp servers could not be read; it declares none"
+                );
+                continue;
+            }
+        };
+        for (name, entry) in entries {
+            if !plugin.servers.contains(&name) {
+                continue;
+            }
+            let Ok(server_name) = McpServerName::new(name) else {
                 continue;
             };
-            let plugin_key = format!("{plugin}@{marketplace}");
-            let plugin_folder = marketplace_folder.join(&plugin);
-            let Some(version) =
-                pick_active_version(list_folder_names(&plugin_folder, &plugin_key).await)
+            let (Some(declared), Value::Object(entry)) = (read_codex_server_entry(&entry), entry)
             else {
                 continue;
             };
-            let plugin_root = plugin_folder.join(version);
-            let entries = match read_plugin_server_map(&plugin_root, &plugin_key).await {
-                Ok(entries) => entries,
-                Err(error) => {
-                    tracing::warn!(
-                        plugin = %plugin_key,
-                        error = &error as &(dyn Error + 'static),
-                        "a codex plugin's mcp servers could not be read; it declares none"
-                    );
-                    continue;
-                }
+            let binding = McpServerBindingRef::Plugin {
+                provider: DESCRIPTOR.provider_id(),
+                scope_ref: plugin_name.clone(),
+                server_name,
             };
-            for (name, entry) in entries {
-                let Ok(server_name) = McpServerName::new(name) else {
-                    continue;
-                };
-                let (Some(declared), Value::Object(entry)) =
-                    (read_codex_server_entry(&entry), entry)
-                else {
-                    continue;
-                };
-                let binding = McpServerBindingRef::Plugin {
-                    provider: DESCRIPTOR.provider_id(),
-                    scope_ref: plugin_name.clone(),
-                    server_name,
-                };
-                if servers
-                    .iter()
-                    .any(|kept| kept.declaration.binding == binding)
-                {
-                    continue;
-                }
-                servers.push(CodexPluginServer {
-                    declaration: McpServerDeclaration {
-                        binding,
-                        config: declared.config,
-                        superseded_in: Vec::new(),
-                        disabled_in: Vec::new(),
-                        is_read_only: true,
-                        sign_in_settings: declared.sign_in_settings,
-                        is_switch_kept_by_daemon: true,
-                        tool_defaults: declared.tool_defaults,
-                        organization_managed: None,
-                        plugin_verdict: None,
-                    },
-                    plugin_key: plugin_key.clone(),
-                    entry,
-                    plugin_root: plugin_root.clone(),
-                });
+            if servers
+                .iter()
+                .any(|kept| kept.declaration.binding == binding)
+            {
+                continue;
             }
+            servers.push(CodexPluginServer {
+                declaration: McpServerDeclaration {
+                    binding,
+                    config: declared.config,
+                    superseded_in: Vec::new(),
+                    disabled_in: Vec::new(),
+                    is_read_only: true,
+                    sign_in_settings: declared.sign_in_settings,
+                    is_switch_kept_by_daemon: true,
+                    tool_defaults: declared.tool_defaults,
+                    organization_managed: None,
+                    plugin_verdict: None,
+                },
+                plugin_key: plugin_key.clone(),
+                entry,
+                plugin_root: plugin_root.clone(),
+            });
         }
     }
     servers
@@ -310,68 +311,4 @@ async fn read_json_file(
             file: file.to_path_buf(),
             failure: Some(failure),
         })
-}
-
-// The names of the folders in `folder`, sorted; none where it cannot be listed, which is logged
-// unless it is absent, naming the folder by `listed`, what it lists, never by its path.
-async fn list_folder_names(folder: &Path, listed: &str) -> Vec<String> {
-    let names_read = async {
-        let mut entries = tokio::fs::read_dir(folder).await?;
-        let mut names = Vec::new();
-        while let Some(entry) = entries.next_entry().await? {
-            if entry.file_type().await?.is_dir()
-                && let Ok(name) = entry.file_name().into_string()
-            {
-                names.push(name);
-            }
-        }
-        Ok::<_, io::Error>(names)
-    }
-    .await;
-    match names_read {
-        Ok(mut names) => {
-            names.sort();
-            names
-        }
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound => Vec::new(),
-        Err(failure) => {
-            tracing::warn!(
-                listed = %listed,
-                error = &failure as &(dyn Error + 'static),
-                "a codex plugin folder could not be listed; its plugins declare no servers"
-            );
-            Vec::new()
-        }
-    }
-}
-
-// The version Codex runs of a plugin with these version folders: `local` where it is one, else the
-// highest, by semantic version where both read as one and by name otherwise.
-fn pick_active_version(versions: Vec<String>) -> Option<String> {
-    let mut versions: Vec<String> = versions
-        .into_iter()
-        .filter(|version| is_version_folder_name(version))
-        .collect();
-    if versions
-        .iter()
-        .any(|version| version == LOCAL_PLUGIN_VERSION)
-    {
-        return Some(LOCAL_PLUGIN_VERSION.to_owned());
-    }
-    versions.sort_by(|left, right| compare_plugin_versions(left, right));
-    versions.pop()
-}
-
-fn is_version_folder_name(version: &str) -> bool {
-    !matches!(version, "." | "..")
-        && version.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '-' | '_' | '.' | '+')
-        })
-}
-
-fn compare_plugin_versions(left: &str, right: &str) -> Ordering {
-    match (Version::parse(left), Version::parse(right)) {
-        (Ok(left), Ok(right)) => left.cmp(&right),
-        _ => left.cmp(right),
-    }
 }

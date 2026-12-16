@@ -12,14 +12,24 @@
 use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::io;
+use std::num::NonZeroUsize;
 use std::pin::pin;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 use std::time::Duration;
 
+use futures::future::BoxFuture;
+use lru::LruCache;
 use sidekicks_provider::driver::ProviderDescriptor;
+use sidekicks_workflow::engine::ports::{
+    AdmissionOutcome, PortError, ScriptRuntime, StepAdmission, StepAdmissionTicket,
+    StepAdmissionWork,
+};
 use tokio::sync::{Notify, watch};
 use tokio::task::JoinError;
 use tokio::time::{Instant, sleep_until};
+
+// An evicted node uses its kind's estimate until the next run measures it.
+const LEARNED_NODE_CAPACITY: NonZeroUsize = NonZeroUsize::new(1024).expect("positive capacity");
 
 const MEBIBYTE: u64 = 1024 * 1024;
 
@@ -37,10 +47,6 @@ const SCRIPT_STARTING_BYTES: u64 = 160 * MEBIBYTE;
 
 /// What each pixel an ingest worker draws costs.
 const INGEST_BYTES_PER_PIXEL: u64 = 9;
-
-/// A quick Code step's thread beyond its interpreter's budget, the gate's
-/// [`MemoryGateFigures::quick_thread_bytes`].
-pub const QUICK_THREAD_BYTES: u64 = 32 * MEBIBYTE;
 
 /// An ingest worker's own memory beyond the file it reads and the picture it draws, the gate's
 /// [`MemoryGateFigures::ingest_worker_bytes`].
@@ -73,25 +79,11 @@ pub(crate) struct ProviderStartEstimate {
     starting_bytes: u64,
 }
 
-/// The interpreter a script step runs in.
-#[expect(dead_code, reason = "the workflow engine's bun and Python steps")]
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub(crate) enum ScriptRuntime {
-    /// Bun.
-    Bun,
-    /// Python.
-    Python,
-}
-
 /// What an admitted entry runs, which sets its reservation. A provider process and a script step
 /// are estimates, replaced by the peak their workflow node, or else their kind, last reached; a
 /// quick Code step reserves its budget, replaced by its node's interpreter peak, plus its thread,
 /// its input and its output; an ingest worker reserves its file, its picture and its own memory.
 /// `workflow_node_key` names the workflow node an entry runs, unique across workflows.
-#[expect(
-    dead_code,
-    reason = "the workflow engine's script and quick Code steps and the ingest worker"
-)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) enum AdmissionWork {
     /// A provider process.
@@ -101,25 +93,10 @@ pub(crate) enum AdmissionWork {
         /// The workflow node it runs, `None` for a person's run.
         workflow_node_key: Option<String>,
     },
-    /// A bun or Python step.
-    Script {
-        /// Its interpreter.
-        runtime: ScriptRuntime,
-        /// The workflow node it runs.
-        workflow_node_key: Option<String>,
-    },
-    /// A quick Code step.
-    QuickCode {
-        /// Its interpreter's memory budget.
-        budget_bytes: u64,
-        /// Its input text, moved into its thread.
-        input_bytes: u64,
-        /// The most output text it may return.
-        output_max_bytes: u64,
-        /// The workflow node it runs.
-        workflow_node_key: String,
-    },
+    /// A workflow script or quick Code step.
+    Step(StepAdmissionWork),
     /// An ingest worker.
+    #[cfg_attr(not(test), expect(dead_code, reason = "the ingest worker"))]
     Ingest {
         /// The file it reads.
         file_bytes: u64,
@@ -148,15 +125,6 @@ pub enum MemoryAdmissionState {
     Admitted,
     /// Waiting on a person or a provider limit, holding nothing.
     Parked,
-}
-
-/// How a wait in the line ended: admitted, or released before its turn came.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum AdmissionOutcome {
-    /// Admitted.
-    Admitted,
-    /// Released before its turn came.
-    Withdrawn,
 }
 
 /// A use of an admission its state does not allow, or a peak read that failed.
@@ -192,7 +160,7 @@ struct GateState {
     line: VecDeque<EntryId>,
     entries: HashMap<EntryId, AdmissionEntry>,
     next_entry_id: EntryId,
-    learned_peak_by_node: HashMap<String, u64>,
+    learned_peak_by_node: LruCache<String, u64>,
     learned_peak_by_kind: HashMap<EstimatedKind, u64>,
     held_bytes: u64,
     admitted_count: usize,
@@ -249,7 +217,7 @@ impl MemoryGate {
                 line: VecDeque::new(),
                 entries: HashMap::new(),
                 next_entry_id: 0,
-                learned_peak_by_node: HashMap::new(),
+                learned_peak_by_node: LruCache::new(LEARNED_NODE_CAPACITY),
                 learned_peak_by_kind: HashMap::new(),
                 held_bytes: 0,
                 admitted_count: 0,
@@ -325,27 +293,6 @@ impl MemoryAdmission {
         Ok(())
     }
 
-    /// Keeps a quick step's interpreter peak, in bytes, for the release to learn. Refused unless
-    /// admitted or parked.
-    #[expect(
-        dead_code,
-        reason = "the workflow step runner reports a quick Code step's interpreter peak here"
-    )]
-    pub(crate) fn observe_interpreter_peak(
-        &self,
-        peak_bytes: u64,
-    ) -> Result<(), MemoryAdmissionError> {
-        let mut state = self.shared.lock();
-        let entry = state.entry_mut(self.id);
-        require(
-            entry,
-            "observe an interpreter peak",
-            &[MemoryAdmissionState::Admitted, MemoryAdmissionState::Parked],
-        )?;
-        keep_peak(entry, peak_bytes);
-        Ok(())
-    }
-
     /// Gives up the reservation while the entry waits on a person or a provider limit. Refused
     /// unless admitted.
     pub(crate) fn park(&self) -> Result<(), MemoryAdmissionError> {
@@ -385,6 +332,48 @@ impl MemoryAdmission {
     }
 }
 
+impl StepAdmission for MemoryGate {
+    fn enqueue(&self, work: StepAdmissionWork) -> Box<dyn StepAdmissionTicket> {
+        Box::new(self.enqueue(AdmissionWork::Step(work)))
+    }
+
+    fn weigh(&self) {
+        self.weigh();
+    }
+}
+
+impl StepAdmissionTicket for MemoryAdmission {
+    fn admitted(&self) -> watch::Receiver<Option<AdmissionOutcome>> {
+        self.admitted()
+    }
+
+    fn park(&self) -> Result<(), PortError> {
+        Ok(self.park()?)
+    }
+
+    fn resume(&self) -> Result<(), PortError> {
+        Ok(self.resume()?)
+    }
+
+    fn observe_process_peak(&self, process_id: u32) -> BoxFuture<'_, Result<(), PortError>> {
+        Box::pin(async move { Ok(self.observe_process_peak(process_id).await?) })
+    }
+
+    /// Keeps a quick step's interpreter peak, in bytes, for the release to learn. Refused unless
+    /// admitted or parked.
+    fn observe_interpreter_peak(&self, peak_bytes: u64) -> Result<(), PortError> {
+        let mut state = self.shared.lock();
+        let entry = state.entry_mut(self.id);
+        require(
+            entry,
+            "observe an interpreter peak",
+            &[MemoryAdmissionState::Admitted, MemoryAdmissionState::Parked],
+        )?;
+        keep_peak(entry, peak_bytes);
+        Ok(())
+    }
+}
+
 impl ProviderStartEstimate {
     /// The estimate of one start of `descriptor`'s provider: a conversation joining a running
     /// process of it where `joins_running_process` and the provider runs conversations that way,
@@ -413,8 +402,10 @@ impl AdmissionWork {
     fn estimated_kind(&self) -> Option<EstimatedKind> {
         match self {
             Self::Provider { start, .. } => Some(start.estimated_kind()),
-            Self::Script { runtime, .. } => Some(EstimatedKind::Script(*runtime)),
-            Self::QuickCode { .. } | Self::Ingest { .. } => None,
+            Self::Step(StepAdmissionWork::Script { runtime, .. }) => {
+                Some(EstimatedKind::Script(*runtime))
+            }
+            Self::Step(StepAdmissionWork::QuickCode { .. }) | Self::Ingest { .. } => None,
         }
     }
 
@@ -422,13 +413,11 @@ impl AdmissionWork {
         match self {
             Self::Provider {
                 workflow_node_key, ..
-            }
-            | Self::Script {
-                workflow_node_key, ..
             } => workflow_node_key.as_deref(),
-            Self::QuickCode {
-                workflow_node_key, ..
-            } => Some(workflow_node_key),
+            Self::Step(
+                StepAdmissionWork::Script { node_key, .. }
+                | StepAdmissionWork::QuickCode { node_key, .. },
+            ) => Some(node_key.as_str()),
             Self::Ingest { .. } => None,
         }
     }
@@ -498,15 +487,14 @@ impl GateShared {
     fn weigh(&self, room_bytes: Option<u64>) -> Weighed {
         let mut state = self.lock();
         while let Some(&head) = state.line.front() {
-            let work = &state.entry(head).work;
-            let is_estimate = work.estimated_kind().is_some();
+            let is_estimate = state.entry(head).work.estimated_kind().is_some();
             if is_estimate
                 && let Some((_, last)) = state.last_estimated_start
                 && Instant::now() < last + ESTIMATED_START_SPACING
             {
                 return Weighed::WaitUntil(last + ESTIMATED_START_SPACING);
             }
-            let bytes = state.reservation_bytes(work, &self.figures);
+            let bytes = state.reservation_bytes(head, &self.figures);
             if state.admitted_count > 0 {
                 let Some(room_bytes) = room_bytes else {
                     return Weighed::NeedsReading;
@@ -567,18 +555,19 @@ impl GateState {
             .expect("an admission's entry lives until the admission is dropped")
     }
 
-    fn reservation_bytes(&self, work: &AdmissionWork, figures: &MemoryGateFigures) -> u64 {
+    fn reservation_bytes(&mut self, head: EntryId, figures: &MemoryGateFigures) -> u64 {
+        let work = &self.entries[&head].work;
         let node_peak = work
             .workflow_node_key()
             .and_then(|key| self.learned_peak_by_node.get(key))
             .copied();
         match work {
-            AdmissionWork::QuickCode {
+            AdmissionWork::Step(StepAdmissionWork::QuickCode {
                 budget_bytes,
                 input_bytes,
                 output_max_bytes,
                 ..
-            } => {
+            }) => {
                 node_peak.unwrap_or(*budget_bytes)
                     + figures.quick_thread_bytes
                     + input_bytes
@@ -595,7 +584,7 @@ impl GateState {
                         .copied()
                 })
                 .unwrap_or(start.starting_bytes),
-            AdmissionWork::Script { runtime, .. } => node_peak
+            AdmissionWork::Step(StepAdmissionWork::Script { runtime, .. }) => node_peak
                 .or_else(|| {
                     self.learned_peak_by_kind
                         .get(&EstimatedKind::Script(*runtime))
@@ -628,7 +617,7 @@ impl GateState {
             return;
         }
         if let Some(key) = entry.work.workflow_node_key() {
-            self.learned_peak_by_node.insert(key.to_owned(), peak_bytes);
+            self.learned_peak_by_node.put(key.to_owned(), peak_bytes);
         }
         if let Some(kind) = entry.work.estimated_kind() {
             self.learned_peak_by_kind.insert(kind, peak_bytes);

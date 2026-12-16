@@ -1,7 +1,7 @@
 // The open session owns its saved panes. Their read and save failures go to diagnostics while
 // the pane layout keeps the arrangement on screen, including unsaved changes.
 
-import { createElement, useCallback, useMemo } from "react";
+import { createElement, useCallback, useMemo, useSyncExternalStore } from "react";
 
 import {
   diagnosticStampAt,
@@ -20,6 +20,7 @@ import { isUnreadableRecordRefusal } from "#renderer/store/persistence/durable-v
 import { CloneLine } from "./clone/components/CloneLine.js";
 import { PendingProviderSwitch } from "./lead/components/PendingProviderSwitch.js";
 import { cloningSessionFor } from "./start.js";
+import { RunningCommands } from "./components/RunningCommands.js";
 import { SessionCatchUpLine } from "./components/SessionCatchUpLine.js";
 import { PaneBody } from "./pane-layout/components/PaneBody.js";
 import { usePaneLayoutStore } from "./pane-layout/hooks/usePaneLayoutStore.js";
@@ -33,6 +34,7 @@ import {
 } from "#renderer/registries/composer/registry.js";
 import { parsePaneAddress } from "#renderer/routing/panes/parse-address.js";
 import { type PaneContext } from "#renderer/registries/panes/context.js";
+import { workflowSession } from "#renderer/registries/workflows.js";
 import { SessionFrame } from "./SessionFrame.js";
 
 /** The stores and pane registry that belong to this session's window. */
@@ -135,7 +137,14 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
     [sessionStoreRegistry, clock],
   );
 
-  const composer = findComposerRenderers();
+  const { sessionStore } = props;
+  const workflowDefinitionId = useSyncExternalStore(
+    sessionStore?.readable.subscribe ?? subscribeToNothing,
+    () => sessionStore?.snapshot().workflowDefinitionId ?? entry?.workflowDefinitionId,
+  );
+  const isWorkflow = workflowDefinitionId !== undefined;
+  const WorkflowSession = workflowSession.renderer();
+  const composer = isWorkflow ? undefined : findComposerRenderers();
 
   // The conversation's transcript, mounted by kind like a pane but standing outside the block, so
   // it is never moved, closed or taken full width.
@@ -157,9 +166,8 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
     throw new Error("no body is registered for the transcript pane kind");
   }
 
-  return (
+  const screen = (
     <SessionFrame
-      context={props}
       sessionId={sessionId}
       panes={{
         layout,
@@ -170,20 +178,32 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
         onPaneSizesRefused: paneSizesRefused,
       }}
       transcript={
-        <PaneBody
-          descriptor={transcriptDescriptor}
-          context={transcriptContext}
-          isSessionOpen={props.sessionStore !== undefined}
-          sessionId={sessionId}
-        />
+        isWorkflow && wireSessionId !== undefined && WorkflowSession !== undefined ? (
+          <WorkflowSession
+            key={wireSessionId}
+            frameStore={props.frameStore}
+            activity={{ kind: "history", sessionId: wireSessionId }}
+          />
+        ) : (
+          <PaneBody
+            descriptor={transcriptDescriptor}
+            context={transcriptContext}
+            isSessionOpen={props.sessionStore !== undefined}
+            sessionId={sessionId}
+          />
+        )
       }
       workingLine={
         props.sessionStore === undefined ? null : (
           <>
             {clone === undefined ? null : (
-              <CloneLine bridge={props.bridge} projectId={clone.projectId} />
+              <CloneLine
+                bridge={props.bridge}
+                frameStore={props.frameStore}
+                projectId={clone.projectId}
+              />
             )}
-            {wireSessionId === undefined ? null : (
+            {isWorkflow || wireSessionId === undefined ? null : (
               <PendingProviderSwitch bridge={props.bridge} sessionId={wireSessionId} />
             )}
             <SessionCatchUpLine sessionStore={props.sessionStore} onTryAgain={tryAgain} />
@@ -197,7 +217,9 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
         ) : (
           <OpenComposer
             renderOpen={composer.open}
-            {...(clone === undefined ? {} : { waitForProject: clone.waitForProject })}
+            {...(clone?.waitForProject === undefined
+              ? {}
+              : { waitForProject: clone.waitForProject })}
             sessionStore={props.sessionStore}
             bridge={props.bridge}
             frameStore={props.frameStore}
@@ -208,10 +230,27 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
       }
     />
   );
+  return composer === undefined ||
+    props.sessionStore === undefined ||
+    wireSessionId === undefined ? (
+    screen
+  ) : (
+    <RunningCommands key={wireSessionId} sessionId={wireSessionId} bridge={props.bridge}>
+      {createElement(composer.approvals, {
+        bridge: props.bridge,
+        sessionStore: props.sessionStore,
+        children: screen,
+      })}
+    </RunningCommands>
+  );
 }
 
 /** The transcript's identity as a pane, the one the conversation mounts. */
 const CONVERSATION_PANE_ID = "conversation";
+
+function subscribeToNothing(): () => void {
+  return () => undefined;
+}
 
 /** The open composer, drawn from its own render so a throw in the renderer lands in its boundary. */
 function OpenComposer(

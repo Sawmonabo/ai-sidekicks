@@ -14,7 +14,6 @@ use std::path::{Path, PathBuf};
 
 use serde::Deserialize;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::lenient_json::{Lenient, LenientElement, LenientList, read_lenient};
 use sidekicks_provider::{lenient_object, skip_other_shapes};
@@ -31,9 +30,11 @@ use crate::spawn::environment::{claude_config_folder, compose_claude_scratch_fol
 
 pub(crate) mod cut_rows;
 pub(crate) mod forks;
+mod import;
 pub(crate) mod lines;
 pub(crate) mod peer_replies;
 pub(crate) mod plans;
+pub(crate) mod record;
 pub(crate) mod title;
 
 /// The turns of one conversation, as the Agent SDK reads its messages.
@@ -130,6 +131,8 @@ struct ConversationAttachment {
     attachment_type: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     source_uuid: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    prompt: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -269,33 +272,6 @@ pub(crate) async fn find_claude_taken_messages(
         .collect())
 }
 
-/// The uuid of the command Claude Code merged the person's message `message_uuid` into with
-/// others, the message not being its last: messages that waited together are taken as one `user`
-/// entry under the last member's uuid, its `mergedSendUuids` naming the others in send order.
-/// `None` where no entry lists the message; stops at the first that does, and fails with the
-/// file's open or read failure.
-pub(crate) async fn find_claude_command_holding(
-    file: &Path,
-    message_uuid: &str,
-) -> io::Result<Option<String>> {
-    let mut found = None;
-    read_entries(file, |entry| {
-        let holds = entry.entry_type.as_deref() == Some("user")
-            && entry.merged_send_uuids.is_some_and(|LenientList(members)| {
-                members.iter().any(|uuid| uuid == message_uuid)
-            });
-        match entry.uuid.filter(|uuid| holds && !uuid.is_empty()) {
-            Some(uuid) => {
-                found = Some(uuid);
-                ControlFlow::Break(())
-            }
-            None => ControlFlow::Continue(()),
-        }
-    })
-    .await?;
-    Ok(found)
-}
-
 /// Lists the project folders of `config_folder` for the files of each of `session_ids`. Fails with
 /// `InvalidInput`, before anything is listed, for an id that is not one plain path component,
 /// else with the first read failure.
@@ -431,47 +407,47 @@ pub(crate) async fn conversation_file_of(
     find_claude_conversation_file(&config_folder, handle).await
 }
 
-/// How many turns conversation `handle` holds in the Claude Code home `spawn_environment` names,
-/// counted in file order, which a resume reports as where the conversation stood and reads to
-/// check the file reads; one with no file yet holds none. Fails as its home cannot be listed or
-/// its file read.
-pub(crate) async fn read_turn_count(
-    spawn_environment: &[(String, String)],
-    handle: &str,
-) -> io::Result<SafeInt<0>> {
-    let count = match conversation_file_of(spawn_environment, handle).await? {
-        Some(file) => count_turns_in_file_order(&file).await?,
-        None => 0,
-    };
-    Ok(u64::try_from(count)
-        .ok()
-        .and_then(SafeInt::new)
-        .expect("a conversation's turn count is far below the wire's integer cap"))
+/// The conversation just before its process resumes it.
+pub(crate) struct ClaudeResumeState {
+    /// Whether the file holds a turn that the process can inherit.
+    pub(crate) has_turns: bool,
+    /// The last name Claude Code wrote, which it can repeat before or after init.
+    pub(crate) title: Option<String>,
+    /// A fork with no turns of its own yet.
+    pub(crate) is_copy: bool,
 }
 
-// The turns `file` holds in file order: each person's prompt opens one, which counts once an entry
-// with a uuid has been read. A line that is not a JSON object is skipped.
-async fn count_turns_in_file_order(file: &Path) -> io::Result<usize> {
-    let mut count = 0;
+/// Reads the conversation's title and whether it has turns. Fails if the file cannot be read.
+pub(crate) async fn read_resume_state(
+    spawn_environment: &[(String, String)],
+    handle: &str,
+) -> io::Result<ClaudeResumeState> {
+    let mut state = ClaudeResumeState {
+        has_turns: false,
+        title: None,
+        is_copy: false,
+    };
+    let Some(file) = conversation_file_of(spawn_environment, handle).await? else {
+        return Ok(state);
+    };
     let mut is_uuid_seen = false;
     let mut is_prompt_seen = false;
-    read_entries(file, |entry| {
-        if entry.is_person_prompt() {
-            if is_prompt_seen && is_uuid_seen {
-                count += 1;
-            }
-            is_prompt_seen = true;
+    read_entries(&file, |mut entry| {
+        if let Some(title) = entry.take_title() {
+            state.title = Some(title);
         }
+        if matches!(entry.entry_type.as_deref(), Some("user" | "assistant")) {
+            state.is_copy = entry.forked_from.is_some();
+        }
+        is_prompt_seen |= entry.is_person_prompt();
         if entry.uuid.is_some_and(|uuid| !uuid.is_empty()) {
             is_uuid_seen = true;
         }
         ControlFlow::Continue(())
     })
     .await?;
-    if is_prompt_seen && is_uuid_seen {
-        count += 1;
-    }
-    Ok(count)
+    state.has_turns = is_prompt_seen && is_uuid_seen;
+    Ok(state)
 }
 
 // Refuses an id that is not one plain path component, `[A-Za-z0-9_-]+`, since the purge joins it
@@ -556,6 +532,15 @@ impl ConversationEntry {
                     Some(MessageContent::Blocks { has_tool_result }) => !has_tool_result,
                     None => false,
                 })
+    }
+
+    // The earlier members of a command share its last member's entry.
+    fn merged_message(&self, message_id: &str) -> bool {
+        self.entry_type.as_deref() == Some("user")
+            && self
+                .merged_send_uuids
+                .as_ref()
+                .is_some_and(|LenientList(members)| members.iter().any(|uuid| uuid == message_id))
     }
 
     // The id the person's message was sent with: a prompt taken mid-turn's non-empty

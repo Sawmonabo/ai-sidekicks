@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::agent::definition::{AgentHooks, AgentMemoryScope};
 use sidekicks_contracts::wire::integer::SafeInt;
+use std::path::PathBuf;
 
 /// Which helpers a provider can run inside the session. The provider enforces its own limits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -68,16 +70,45 @@ pub struct SubagentDefinition {
         deserialize_with = "sidekicks_contracts::wire::present"
     )]
     pub effort: Option<ProviderToken>,
-    /// How many turns it may take.
+    /// The model rounds the daemon counts before asking the agent for its report.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "sidekicks_contracts::wire::present"
     )]
-    pub max_turns: Option<SafeInt<1>>,
+    pub turn_cap: Option<SafeInt<1>>,
+    /// Only this agent's own hooks, kept apart from the daemon's hooks.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sidekicks_contracts::wire::present"
+    )]
+    pub hooks: Option<AgentHooks>,
+    /// The provider's native memory scope, absent when memory is off.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sidekicks_contracts::wire::present"
+    )]
+    pub memory: Option<AgentMemoryScope>,
+    /// The exact note folder to grant the helper.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "sidekicks_contracts::wire::present"
+    )]
+    pub memory_folder: Option<PathBuf>,
 }
 
 impl SubagentPolicy {
+    /// The active native helpers, empty while delegation is disabled.
+    pub fn definitions(&self) -> &[SubagentDefinition] {
+        match self {
+            Self::Enabled { definitions, .. } => definitions,
+            Self::Disabled {} => &[],
+        }
+    }
+
     /// Zero withholds the helper tool. An unset limit leaves the provider's own value in effect.
     pub fn from_helper_limit(
         helpers_at_once: Option<SafeInt<0>>,

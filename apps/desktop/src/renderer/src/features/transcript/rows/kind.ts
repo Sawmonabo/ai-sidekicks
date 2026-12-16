@@ -25,6 +25,7 @@ export const TRANSCRIPT_ROW_KINDS = [
   "agent-message",
   "thinking",
   "tool-call",
+  "workflow",
 ] as const;
 
 /** One row kind. Derived from the enumeration, never restated. */
@@ -62,6 +63,7 @@ const DESCRIPTORS_BY_ROW_KIND: { readonly [TKind in TranscriptRowKind]: Descript
     glyph: "dot",
     label: "Reasoning",
   },
+  workflow: { kind: "workflow", glyph: "workflow", label: "Workflow" },
   "tool-call": {
     kind: "tool-call",
     glyph: "run",
@@ -83,6 +85,7 @@ const ROW_KIND_BY_EVENT_TYPE: ReadonlyMap<string, TranscriptRowKind> = new Map([
   ["agent.message.sent", "agent-message"],
   ["agent.thinking.updated", "thinking"],
   [TOOL_CALL_OPENING_EVENT_TYPE, "tool-call"],
+  ["agent.command.ended", "tool-call"],
   ["agent.toolCall.completed", "tool-call"],
   [TOOL_CALL_FAILED_EVENT_TYPE, "tool-call"],
 ] satisfies readonly (readonly [SessionEventType, TranscriptRowKind])[]);
@@ -90,9 +93,12 @@ const ROW_KIND_BY_EVENT_TYPE: ReadonlyMap<string, TranscriptRowKind> = new Map([
 /**
  * The kind this row belongs to, or `undefined` for a type this table does not name.
  *
- * `undefined` is the ordinary case: only six event types carry a body a transcript card draws.
+ * Events with no card are left to the rest of the feed.
  */
 export function classifyTranscriptRow(row: ProjectedTranscriptRow): RowKindDescriptor | undefined {
+  // Keep a failed command's summary on its own body row. Its status belongs to the opening.
+  if (row.workflow !== undefined) return DESCRIPTORS_BY_ROW_KIND.workflow;
+  if (row.hasCommandOpening && !hasToolBody(row)) return undefined;
   const kind = ROW_KIND_BY_EVENT_TYPE.get(row.type);
   return kind === undefined ? undefined : DESCRIPTORS_BY_ROW_KIND[kind];
 }
@@ -111,7 +117,11 @@ export function isFoldableCall(row: ProjectedTranscriptRow, hasLiveText: boolean
   if (classifyTranscriptRow(row)?.kind !== "tool-call") {
     return false;
   }
-  return hasLiveText || (readWireCount(projectedPayload(row), CONTENT_LENGTH_PAYLOAD_KEY) ?? 0) > 0;
+  return hasLiveText || hasToolBody(row);
+}
+
+function hasToolBody(row: ProjectedTranscriptRow): boolean {
+  return (readWireCount(projectedPayload(row), CONTENT_LENGTH_PAYLOAD_KEY) ?? 0) > 0;
 }
 
 /**

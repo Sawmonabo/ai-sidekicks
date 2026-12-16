@@ -1,0 +1,195 @@
+//! Agent conversations on Codex. A thread has its own tools, settings and frame handling even
+//! on the same service as its lead.
+
+use futures::FutureExt as _;
+use futures::future::BoxFuture;
+use sidekicks_provider::driver::agent_run::AgentRunDriver;
+use std::sync::Arc;
+
+use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_provider::driver::agent_run::{
+    AgentConversationStart, OpenAgentRunParams, require_agent_goal, resumed_agent_handle,
+};
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
+use sidekicks_provider::driver::error_causes::session_process_unavailable;
+use sidekicks_provider::driver::session_control::{ProviderSessionHandle, SetSessionGoalParams};
+
+use super::{CodexDriver, CodexDriverLink, CodexDriverParts, CodexSessions, internal};
+use crate::run::turn_end_waiters::CodexRecordExit;
+use crate::session::lifecycle_call::let_go_codex_session_record;
+
+impl AgentRunDriver for CodexDriver {
+    fn open_agent_run(
+        &self,
+        params: OpenAgentRunParams,
+    ) -> BoxFuture<'_, Result<ProviderSessionHandle, DriverError>> {
+        self.open_agent_run(params).boxed()
+    }
+
+    fn settle_agent(&self, agent_id: AgentId) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.settle_agent(agent_id).boxed()
+    }
+
+    fn close_agent_run(&self, run_id: RunId) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.close_agent_run(run_id).boxed()
+    }
+
+    fn starts_agent_process(
+        &self,
+        agent_id: AgentId,
+        provider_account_id: ProviderAccountId,
+    ) -> BoxFuture<'_, bool> {
+        self.starts_agent_process(agent_id, provider_account_id)
+            .boxed()
+    }
+
+    fn agent_process_id(&self, agent_id: AgentId) -> Option<u32> {
+        self.agent_process_id(agent_id)
+    }
+}
+
+impl CodexDriver {
+    /// Opens an independent conversation on this account's service.
+    pub(crate) async fn open_agent_run(
+        &self,
+        params: OpenAgentRunParams,
+    ) -> Result<ProviderSessionHandle, DriverError> {
+        // The service reports connection and process changes through the shared driver link.
+        self.parts()?;
+        self.agents
+            .open(params, |agent, start| async move {
+                let ports = self.ports.for_agent();
+                if agent
+                    .agent_settings
+                    .as_ref()
+                    .is_some_and(|settings| settings.tool_allowlist.is_some())
+                {
+                    ports.tool_server_route.require_port().map_err(internal)?;
+                }
+                let sessions = CodexSessions::new(
+                    &ports,
+                    &self.registry,
+                    &self.shell_lines,
+                    &self.background_work,
+                    &self.line_shells,
+                    &self.tasks,
+                    Some(Arc::clone(&agent)),
+                );
+                let link = Arc::new(CodexDriverLink::default());
+                let parts = Arc::new(self.compose(&sessions, &ports, &link, Some(agent))?);
+                link.set(&parts);
+                let handle = match start {
+                    AgentConversationStart::Create(params) => {
+                        self.create_conversation(&parts, *params).await?
+                    }
+                    AgentConversationStart::Resume(resume) => {
+                        let (params, handle) = *resume;
+                        let answer = self.resume_conversation(&parts, params).await?;
+                        resumed_agent_handle(handle, answer)?
+                    }
+                };
+                Ok((parts, handle))
+            })
+            .await
+    }
+
+    /// A live agent reuses its service. A new conversation needs only the account's service.
+    pub(crate) async fn starts_agent_process(
+        &self,
+        agent_id: AgentId,
+        account: ProviderAccountId,
+    ) -> bool {
+        if let Some((session, parts)) = self.agents.live(agent_id)
+            && let Some(service) = parts.views.service(session)
+        {
+            return service.connection().is_err();
+        }
+        match self.registry.service_for(&account).await {
+            Ok(service) => service.connection().is_err(),
+            Err(_) => true,
+        }
+    }
+
+    /// The process shared by the threads on this account's service, where it is pinned.
+    pub(crate) fn agent_process_id(&self, agent_id: AgentId) -> Option<u32> {
+        let (session_id, parts) = self.agents.live(agent_id)?;
+        Some(
+            parts
+                .views
+                .service(session_id)?
+                .process_identity()?
+                .process_id,
+        )
+    }
+
+    /// Fails if this conversation is no longer attached to a running service.
+    pub(crate) async fn settle_agent(&self, agent_id: AgentId) -> Result<(), DriverError> {
+        let (session_id, parts) = self
+            .agents
+            .live(agent_id)
+            .ok_or_else(|| DriverError::Internal("The agent has no open conversation.".into()))?;
+        parts.slots.settle(session_id).await;
+        if let Some(service) = parts.views.service(session_id)
+            && service.is_serving()
+        {
+            return Ok(());
+        }
+        Err(session_process_unavailable(session_id).into())
+    }
+
+    /// The conversation running this turn, or the parent of a native helper.
+    pub(crate) fn run_parts(&self, run_id: RunId) -> Result<Arc<CodexDriverParts>, DriverError> {
+        match self.agents.running(run_id).or_else(|| {
+            self.agents.find(|parts| {
+                parts.run_routes.session_id_for(run_id).is_some()
+                    || parts.run_routes.has_helper_route(run_id)
+            })
+        }) {
+            Some(parts) => Ok(parts),
+            None => self.parts().cloned(),
+        }
+    }
+
+    /// Starts the bound run before setting a fresh goal so Codex steers this same turn.
+    pub(crate) async fn start_run(&self, params: StartRunParams) -> Result<(), DriverError> {
+        let session_id = params.opening.session_id;
+        let run_id = params.run_id;
+        let parts = self.run_parts(run_id)?;
+        parts.run_start.start_run(params).await?;
+        if let Some(goal) = self.agents.take_goal(run_id) {
+            require_agent_goal(
+                parts
+                    .goals
+                    .set(SetSessionGoalParams::new(session_id, goal))
+                    .await?,
+            )?;
+        }
+        Ok(())
+    }
+
+    /// Lets go of this agent's thread and any native helpers it started after the last run.
+    pub(crate) async fn close_agent_run(&self, run_id: RunId) -> Result<(), DriverError> {
+        self.agents
+            .close(run_id, |session_id, parts| async move {
+                self.close_conversation(&parts, session_id).await;
+            })
+            .await;
+        Ok(())
+    }
+
+    /// At shutdown the service has already closed. Leave a resumable conversation intact.
+    pub(super) async fn release_agent_on_stop(&self, run_id: RunId) {
+        self.agents
+            .close(run_id, |session_id, parts| async move {
+                let claim = parts.slots.claim_closing(session_id).await;
+                if let Some(inbound) = claim.live() {
+                    let_go_codex_session_record(&inbound, CodexRecordExit::SessionContinues).await;
+                    claim.vacate();
+                }
+            })
+            .await;
+    }
+}

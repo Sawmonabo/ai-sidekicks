@@ -28,6 +28,8 @@ pub(super) struct UnrunnableRun<'run> {
     pub(super) run_id: WorkflowRunId,
     /// Whether its row had left `new`.
     pub(super) is_admitted: bool,
+    /// Whether the run has a project checkout to capture and release.
+    pub(super) is_bound: bool,
     /// Its person-wait columns as its row stores them.
     pub(super) person_wait: RunPersonWait,
     /// Whether its mode posts its results at its end.
@@ -41,9 +43,8 @@ pub(super) struct UnrunnableRun<'run> {
 impl EngineTick {
     /// Ends `run`, which cannot be driven again, crashed with `error` in one write that cancels
     /// each unsettled step on a `workflow.step.canceled` of its own and settles the question a
-    /// form's or a reply's wait holds; then stops each agent run a running, held or account-parked
-    /// step made, which the queue's recovery would start again, and withdraws each approval's
-    /// card. A refused write leaves its rows for the next restart, off the clock.
+    /// form or reply wait holds. Stops stored agent runs before capturing the checkout, then
+    /// withdraws approval cards after the write. A refused write leaves the run off the clock.
     pub(super) async fn end_unrunnable(
         &mut self,
         run: UnrunnableRun<'_>,
@@ -53,6 +54,7 @@ impl EngineTick {
             keys,
             run_id,
             is_admitted,
+            is_bound,
             person_wait,
             posts_results,
             epoch,
@@ -70,6 +72,7 @@ impl EngineTick {
             counts.admitted();
         }
         let session_id = keys.session_id;
+        let definition_id = keys.definition_id;
         let mut commit = RunTurnCommit::new(
             keys,
             run_id,
@@ -91,27 +94,40 @@ impl EngineTick {
                     commit.settle_wait_question(&wait_id, QuestionWaitOutcome::Ended, &now);
                 }
                 Some(WorkflowWaitCause::Approval) => cards.push((row.step.clone(), wait_id)),
-                Some(WorkflowWaitCause::Account | WorkflowWaitCause::Chain) | None => {}
+                Some(
+                    WorkflowWaitCause::Account
+                    | WorkflowWaitCause::Timer
+                    | WorkflowWaitCause::Chain,
+                )
+                | None => {}
             }
         }
+        for row in unsettled.iter().filter(|row| has_agent_run(row)) {
+            self.dispatch.stop_stored_run(&record, &row.step).await;
+        }
         commit.end(RunEnding::Crashed { error: Some(error) }, posts_results);
+        if is_bound {
+            commit.capture_ending(&*self.snapshot_points).await;
+        }
         match commit
             .append(
                 &self.appender,
+                &self.pool,
                 &record,
                 std::iter::empty::<RunLiveStep<'_>>(),
             )
             .await
         {
             Ok(_) => {
-                self.binder.note_context_changed(session_id);
-                if let Err(error) = self.binder.sweep_released_run(session_id).await {
-                    let fault = EngineFault::RemovedTreeSweepFailed;
-                    record.fault(None, fault, &error).await;
-                }
-                for row in unsettled.iter().filter(|row| has_agent_run(row)) {
-                    self.dispatch.stop_stored_run(&record, &row.step).await;
-                }
+                self.release
+                    .sweep(
+                        Arc::clone(&self.pool),
+                        session_id,
+                        definition_id,
+                        is_bound,
+                        record.clone(),
+                    )
+                    .await;
                 withdraw_cards(self.person_waits.cards.as_ref(), &record, session_id, cards).await;
             }
             Err(failure) => {
@@ -119,7 +135,7 @@ impl EngineTick {
                 self.dropped_waits
                     .extend(unsettled.iter().filter_map(|row| row.wait_id));
                 record
-                    .fault(None, EngineFault::TurnWriteFailed, &failure.error)
+                    .fault(None, EngineFault::TurnWriteFailed, failure.error.as_ref())
                     .await;
             }
         }

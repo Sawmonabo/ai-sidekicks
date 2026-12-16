@@ -262,7 +262,7 @@ async fn a_close_drops_the_sessions_kept_paths() {
         mut scripted,
         ..
     } = LiveCodexSession::idle().await;
-    let was_kept = driver.views.thread_paths(session_id).is_some();
+    let was_kept = driver.sessions.views.thread_paths(session_id).is_some();
 
     let close = driver.close_session(CloseSessionParams {
         session_id,
@@ -283,7 +283,7 @@ async fn a_close_drops_the_sessions_kept_paths() {
     }
 
     assert!(was_kept, "the live session's paths were kept");
-    assert_eq!(driver.views.thread_paths(session_id), None);
+    assert_eq!(driver.sessions.views.thread_paths(session_id), None);
 }
 
 // That `turn_id` was interrupted once, before the conversation was unsubscribed.

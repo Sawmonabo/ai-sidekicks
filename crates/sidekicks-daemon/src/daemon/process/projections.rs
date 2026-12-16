@@ -36,6 +36,7 @@ pub(crate) fn rebuild_projections(
         Box::new(ApprovalsProjection),
         Box::new(QuestionsProjection),
         Box::new(PlansProjection),
+        Box::new(sidekicks_provider::cloud::projection::CloudTasksProjection),
         Box::new(WorkflowRunsProjection),
         Box::new(AttentionEntriesProjection),
         Box::new(UsageTurnsProjection),

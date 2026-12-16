@@ -9,9 +9,12 @@ use std::os::fd::OwnedFd;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::Path;
 
-use nix::fcntl::OFlag;
+use nix::errno::Errno;
+use nix::fcntl::{OFlag, openat, renameat};
+use nix::sys::stat::{Mode, mkdirat};
+use nix::unistd::{UnlinkatFlags, unlinkat};
 
-use crate::regular_file_open::{RegularFileOpen, check_stays_beneath};
+use crate::regular_file_open::{RegularFileOpen, ReplacementMode, check_stays_beneath};
 
 /// Whether a rename of a folder replaces an empty folder already at its destination: yes, as
 /// `rename(2)` does.
@@ -66,6 +69,83 @@ pub fn open_regular_file(root: &Path, relative: &Path) -> io::Result<RegularFile
         return Ok(RegularFileOpen::SpecialFile);
     }
     Ok(RegularFileOpen::Opened(file))
+}
+
+// Open each component relative to the last descriptor, creating missing parents on a write.
+// The final rename or removal uses this same descriptor even if a directory is exchanged.
+fn open_parent<'path>(
+    root: &Path,
+    relative: &'path Path,
+    create: bool,
+) -> io::Result<(File, &'path Path)> {
+    check_stays_beneath(relative)?;
+    let name = relative.file_name().ok_or(io::ErrorKind::InvalidInput)?;
+    let mut folder = OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_DIRECTORY | libc::O_NOFOLLOW)
+        .open(root)?;
+    let flags = OFlag::O_DIRECTORY | OFlag::O_RDONLY | OFlag::O_CLOEXEC | OFlag::O_NOFOLLOW;
+    for part in relative.parent().expect("a file has a parent").iter() {
+        let descriptor = match openat(&folder, part, flags, Mode::empty()) {
+            Err(Errno::ENOENT) if create => {
+                match mkdirat(&folder, part, Mode::from_bits_truncate(0o777)) {
+                    Ok(()) | Err(Errno::EEXIST) => {}
+                    Err(error) => return Err(error.into()),
+                }
+                openat(&folder, part, flags, Mode::empty())?
+            }
+            result => result?,
+        };
+        folder = File::from(descriptor);
+    }
+    Ok((folder, Path::new(name)))
+}
+
+/// Replaces a checked regular file beneath a real folder, creating absent parents through no
+/// links. The full write and its permissions reach disk before the name changes.
+pub fn replace_regular_file(
+    root: &Path,
+    relative: &Path,
+    mode: ReplacementMode,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+) -> io::Result<()> {
+    let (folder, name) = open_parent(root, relative, true)?;
+    let random = getrandom::u64().map_err(io::Error::other)?;
+    let temporary = format!(".{random:016x}.tmp");
+    let flags = OFlag::O_CREAT | OFlag::O_EXCL | OFlag::O_CLOEXEC | OFlag::O_WRONLY;
+    let mut file = File::from(openat(
+        &folder,
+        temporary.as_str(),
+        flags,
+        match mode {
+            ReplacementMode::Exact(_) => Mode::S_IRUSR | Mode::S_IWUSR,
+            ReplacementMode::Create(bits) => Mode::from_bits_truncate(bits),
+        },
+    )?);
+    let replaced = (|| -> io::Result<()> {
+        write(&mut file)?;
+        if let ReplacementMode::Exact(bits) = mode {
+            file.set_permissions(fs::Permissions::from_mode(bits))?;
+        }
+        crate::flush_open_file(&file)?;
+        renameat(&folder, temporary.as_str(), &folder, name)?;
+        Ok(())
+    })();
+    if let Err(failure) = &replaced
+        && let Err(removal) = unlinkat(&folder, temporary.as_str(), UnlinkatFlags::NoRemoveDir)
+    {
+        return Err(io::Error::other(format!(
+            "{failure}, temporary file removal failed ({removal})"
+        )));
+    }
+    replaced
+}
+
+/// Removes a checked regular file beneath a real folder, following no links in its parents.
+pub fn remove_regular_file(root: &Path, relative: &Path) -> io::Result<()> {
+    let (folder, name) = open_parent(root, relative, false)?;
+    unlinkat(&folder, name, UnlinkatFlags::NoRemoveDir)?;
+    Ok(())
 }
 
 /// Whether the entry at `path`, never followed through a link, has exactly the mode bits `mode`:

@@ -27,6 +27,7 @@ function agentsPaneBody(calls: AgentsPaneCalls): (context: PaneContext) => React
       sessionId: context.sessionStore?.sessionId,
       entity: context.entity,
       children: createElement(AgentsPane, {
+        context,
         bridge: context.bridge,
         sessionStore: context.sessionStore,
         calls,

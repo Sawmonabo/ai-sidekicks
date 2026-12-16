@@ -333,6 +333,8 @@ pub(crate) mod tests {
                 subagent_policy: None,
                 auto_compact_percent: None,
                 tool_servers: None,
+                agent_pack: Vec::new(),
+                agent_settings: None,
                 output_schema: None,
                 provider_account_id: test_provider_account_id(),
                 on_mcp_server_status: None,

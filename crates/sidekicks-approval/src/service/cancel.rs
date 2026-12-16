@@ -3,13 +3,15 @@
 //! canceled run's card hears it; a workflow wait's card is canceled only with its wait.
 
 use sidekicks_contracts::approval::events::ApprovalCanceledPayload;
-use sidekicks_contracts::approval::holder::ApprovalHolder;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
-use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
+use sidekicks_store::database::statement::WriteStatement;
+use sidekicks_store::events::session::appender::{
+    SessionEventDraft, SessionEventDraftError, SessionEventLinkage,
+};
 
 use super::{
     ApprovalService, ApprovalServiceError, PENDING_GUARD_INDEX, RaisedCardKey,
@@ -34,11 +36,16 @@ impl ApprovalService {
             Ok(pending) => self.cancel_all(&pending).await,
             Err(failure) => Err(SettleFailures::One(failure)),
         };
+        self.release_canceled_waits(run_id);
+        canceled
+    }
+
+    /// Wakes the provider after a run's approvals are canceled in a larger transaction.
+    pub fn release_canceled_waits(&self, run_id: RunId) {
         self.raised_cards.settle_where(
-            |key| key.run_id == run_id,
+            |key| key.run_id == Some(run_id),
             RaisedRequestSettlement::Canceled,
         );
-        canceled
     }
 
     /// Cancels every ask the session's runs still hold pending, as
@@ -88,36 +95,20 @@ impl ApprovalService {
         &self,
         request: &StoredApprovalRequest,
     ) -> Result<bool, ApprovalServiceError> {
-        let canceled_at = WireInstant::now();
-        let payload = ApprovalCanceledPayload {
-            session_id: request.session_id,
-            holder: request.holder.clone(),
-            approval_request_id: request.approval_request_id,
-            category: request.category,
-            scope: request.scope.clone(),
-        };
-        let draft = SessionEventDraft::new(payload, SessionEvent::ApprovalCanceled)?;
+        let (statement, draft) = cancellation(request)?;
         let linkage = SessionEventLinkage {
-            occurred_at: Some(canceled_at.clone()),
-            transactional_prelude: vec![settle_pending_statement(
-                &request.approval_request_id,
-                ApprovalSettlement::Canceled,
-                &canceled_at,
-            )],
+            transactional_prelude: vec![statement],
             ..SessionEventLinkage::default()
         };
         match self.events.append(draft, linkage).await {
             Ok(_receipt) => {
-                // Only a run's card is waited on in process; a wait's card closes with its wait.
-                if let ApprovalHolder::Run { run_id } = request.holder {
-                    self.raised_cards.settle_all(
-                        &RaisedCardKey {
-                            run_id,
-                            approval_request_id: request.approval_request_id,
-                        },
-                        RaisedRequestSettlement::Canceled,
-                    );
-                }
+                self.raised_cards.settle_all(
+                    &RaisedCardKey {
+                        run_id: request.holder.run_id(),
+                        approval_request_id: request.approval_request_id,
+                    },
+                    RaisedRequestSettlement::Canceled,
+                );
                 Ok(true)
             }
             Err(failure) if failure.refused_statement_index() == Some(PENDING_GUARD_INDEX) => {
@@ -126,4 +117,37 @@ impl ApprovalService {
             Err(failure) => Err(ApprovalServiceError::Cancel(failure)),
         }
     }
+}
+
+/// Prepares each pending run ask's guarded cancellation for the write replacing those waits.
+pub fn pending_run_cancellations(
+    reader: &rusqlite::Connection,
+    run_id: RunId,
+) -> Result<Vec<(WriteStatement, SessionEventDraft)>, ApprovalServiceError> {
+    crate::store::ApprovalRequestReader::new(reader)
+        .list_pending_for_run(&run_id)?
+        .iter()
+        .map(|request| cancellation(request).map_err(ApprovalServiceError::from))
+        .collect()
+}
+
+fn cancellation(
+    request: &StoredApprovalRequest,
+) -> Result<(WriteStatement, SessionEventDraft), SessionEventDraftError> {
+    let canceled_at = WireInstant::now();
+    let payload = ApprovalCanceledPayload {
+        session_id: request.session_id,
+        holder: request.holder.clone(),
+        approval_request_id: request.approval_request_id,
+        category: request.category,
+        scope: request.scope.clone(),
+    };
+    let draft = SessionEventDraft::new(payload, SessionEvent::ApprovalCanceled)?;
+
+    let statement = settle_pending_statement(
+        &request.approval_request_id,
+        ApprovalSettlement::Canceled,
+        &canceled_at,
+    );
+    Ok((statement, draft.with_occurred_at(canceled_at)))
 }

@@ -11,6 +11,9 @@ use sidekicks_contracts::workflow::definition::refusals::{
     WorkflowDefinitionFinding, WorkflowDefinitionRefusedDetails,
 };
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::HandlerError;
+
+use super::store::WorkflowDefinitionStoreError;
 
 /// Why a save was refused; nothing was saved for either. Each answers its own code.
 #[derive(Debug, thiserror::Error)]
@@ -71,6 +74,54 @@ impl From<DefinitionRefusal> for DomainError {
                 "expectedVersionNumber": expected_version_number,
                 "latestVersionNumber": latest_version_number,
             })),
+        }
+    }
+}
+
+/// The finding shared by the read check and the writer’s refused name check.
+pub(super) fn name_taken_finding() -> WorkflowDefinitionFinding {
+    WorkflowDefinitionFinding::NameTaken {
+        node_ids: Vec::new(),
+    }
+}
+
+/// Refuses the findings whole, so the author sees them all at once.
+pub(super) fn refuse_unless_empty(
+    findings: Vec<WorkflowDefinitionFinding>,
+) -> Result<(), super::store::WorkflowDefinitionStoreError> {
+    if findings.is_empty() {
+        Ok(())
+    } else {
+        Err(DefinitionRefusal::Refused { findings }.into())
+    }
+}
+
+/// The refusal returned when another workflow has already taken the name.
+pub(super) fn name_taken() -> DefinitionRefusal {
+    DefinitionRefusal::Refused {
+        findings: vec![name_taken_finding()],
+    }
+}
+
+impl From<WorkflowDefinitionStoreError> for HandlerError {
+    /// A refused document, a stale save and a workflow or version not in the library answer their
+    /// refusals; any other failure is a fault in the daemon.
+    fn from(error: WorkflowDefinitionStoreError) -> Self {
+        match error {
+            WorkflowDefinitionStoreError::Refused(refusal) => Self::Refused(refusal.into()),
+            WorkflowDefinitionStoreError::NotFound(not_found) => Self::Refused(not_found.into()),
+            fault @ (WorkflowDefinitionStoreError::Canonicalization(_)
+            | WorkflowDefinitionStoreError::Write(_)
+            | WorkflowDefinitionStoreError::Database(_)
+            | WorkflowDefinitionStoreError::Pool(_)
+            | WorkflowDefinitionStoreError::Layout(_)
+            | WorkflowDefinitionStoreError::LayoutInterrupted(_)
+            | WorkflowDefinitionStoreError::ShellLineReading(_)
+            | WorkflowDefinitionStoreError::BindingCheck(_)
+            | WorkflowDefinitionStoreError::CodeCleanup(_)
+            | WorkflowDefinitionStoreError::KeptArtifactsLeftBehind { .. }) => {
+                Self::Internal(Box::new(fault))
+            }
         }
     }
 }

@@ -22,7 +22,7 @@ use sidekicks_contracts::provider::driver::length_limits::{
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_contracts::wire::text::{ComposedText, FreeFormText};
 use sidekicks_provider::declared_output_speed::{DeclaredOutputSpeed, read_declared_output_speed};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::{
@@ -466,16 +466,22 @@ fn compose_provider_command_entries(
     let commands = declaration
         .slash_commands
         .iter()
-        .map(|name| (name, ClaudeCommandKind::Command, None));
+        .map(|name| match read_prompt_name(name) {
+            Some((server, prompt)) => (prompt, ClaudeCommandKind::Prompt { server }, None),
+            None => (name.as_str(), ClaudeCommandKind::Command, None),
+        });
     let skills = declaration
         .skills
         .iter()
-        .map(|name| (name, ClaudeCommandKind::Skill, None));
+        .map(|name| (name.as_str(), ClaudeCommandKind::Skill, None));
     // A command in kind; its scope records its terminal-only reach.
-    let terminal_commands = declaration
-        .terminal_slash_commands
-        .iter()
-        .map(|name| (name, ClaudeCommandKind::Command, Some(&terminal_scope)));
+    let terminal_commands = declaration.terminal_slash_commands.iter().map(|name| {
+        (
+            name.as_str(),
+            ClaudeCommandKind::Command,
+            Some(&terminal_scope),
+        )
+    });
     commands
         .chain(skills)
         .chain(terminal_commands)
@@ -591,6 +597,8 @@ fn compose_command_entry(
                 return None;
             };
             ProviderCommandEntry::Prompt {
+                call_form: ComposedText::new(format!("/{}:{name}", server.as_str())),
+                arguments: Vec::new(),
                 name: checked_name,
                 description,
                 argument_hint,

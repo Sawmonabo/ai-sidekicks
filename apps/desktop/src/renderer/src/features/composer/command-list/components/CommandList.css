@@ -36,7 +36,7 @@
   font-size: var(--meridian-text-xs);
 }
 
-.meridian-command-discovery__row--active {
+.meridian-command-discovery__row[aria-selected="true"] {
   color: var(--meridian-text);
   background: var(--meridian-hover);
 }
@@ -61,6 +61,9 @@
 
 .meridian-command-discovery__description {
   flex: 1 1 auto;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
 }
 
 .meridian-command-discovery__state {
@@ -70,12 +73,34 @@
 /* An entry the provider declared disabled. Dimmed rather than hidden, because the driver
    returns it so a disabled command is distinguishable from one that does not exist. The
    declared state keeps the secondary weight; dimming it would hide what this row adds. */
-.meridian-command-discovery__row--unavailable .meridian-command-discovery__name,
-.meridian-command-discovery__row--unavailable .meridian-command-discovery__description {
+.meridian-command-discovery__row[aria-disabled="true"] .meridian-command-discovery__name,
+.meridian-command-discovery__row[aria-disabled="true"] .meridian-command-discovery__description {
   color: var(--meridian-text-faint);
 }
 
 .meridian-command-discovery__unavailable {
   color: var(--meridian-text-muted);
   font-size: var(--meridian-text-xs);
+}
+
+.meridian-command-discovery__name::before {
+  content: attr(data-prefix);
+}
+
+.meridian-command-discovery__heading {
+  padding: var(--meridian-space-2) var(--meridian-space-2) var(--meridian-space-1);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+}
+
+.meridian-command-discovery__hint {
+  color: var(--meridian-text-faint);
+  font-size: var(--meridian-text-10);
+}
+
+.meridian-command-answer {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text-muted);
 }

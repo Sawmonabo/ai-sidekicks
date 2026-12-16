@@ -1,0 +1,190 @@
+import type { VoiceCallFrame } from "@ai-sidekicks/contracts/voice";
+import { VOICE_CALL_STREAM } from "#shared/daemon/streams.js";
+import type { Unsubscribe } from "#shared/preload-api.js";
+import { isWireRecord } from "#renderer/lib/wire/record.js";
+import type { ScheduledHandle } from "#renderer/lib/clock.js";
+import { callDaemon } from "../../daemon/reply.js";
+import { openObservedSubscription } from "../../transport/observed-subscription.js";
+import { startFailure, type RecordingTarget, type VoiceFailure } from "../recording.js";
+
+/** The audio track is always the worklet's destination. Only the daemon sees the account. */
+export class CallPeer {
+  readonly #target: RecordingTarget;
+  readonly #output: MediaStreamAudioDestinationNode;
+  readonly #events: PeerEvents;
+  readonly #speaker = new Audio();
+  #peer: RTCPeerConnection | undefined;
+  #timeout: ScheduledHandle | undefined;
+  #release: Unsubscribe | undefined;
+  #remoteStarted = false;
+  #connected = false;
+  #retried = false;
+  #disposed = false;
+  #interim = "";
+
+  constructor(
+    target: RecordingTarget,
+    output: MediaStreamAudioDestinationNode,
+    events: PeerEvents,
+  ) {
+    this.#target = target;
+    this.#output = output;
+    this.#events = events;
+  }
+
+  async connect(): Promise<void> {
+    if (this.#disposed) return;
+    const { bridge, sessionId, clock } = this.#target;
+    let peer: RTCPeerConnection | undefined;
+    try {
+      const current = new RTCPeerConnection();
+      peer = current;
+      this.#peer = current;
+      for (const track of this.#output.stream.getAudioTracks())
+        current.addTrack(track, this.#output.stream);
+      current.ontrack = (event) => {
+        if (this.#peer !== current) return;
+        this.#speaker.srcObject = new MediaStream([event.track]);
+        void this.#speaker.play().catch(() => {
+          if (this.#peer === current) this.#failed();
+        });
+      };
+      current.onconnectionstatechange = () => {
+        if (this.#peer !== current) return;
+        switch (current.connectionState) {
+          case "connected":
+            this.#clearTimeout();
+            if (!this.#connected) {
+              this.#connected = true;
+              this.#events.connected();
+            }
+            break;
+          case "closed":
+          case "failed":
+          case "disconnected":
+            this.#failed();
+            break;
+        }
+      };
+      const channel = current.createDataChannel("oai-events");
+      channel.onmessage = (event) => {
+        if (this.#peer === current && this.#speaker.muted && startsAnswer(event.data))
+          this.#speaker.muted = false;
+      };
+      const offer = await current.createOffer();
+      if (this.#peer !== current) return;
+      await current.setLocalDescription(offer);
+      if (this.#peer !== current) return;
+      const offerSdp = current.localDescription?.sdp ?? offer.sdp;
+      if (!offerSdp) {
+        this.#failed();
+        return;
+      }
+      const reply = await callDaemon(bridge, "voice.call.start", {
+        sessionId,
+        offerSdp,
+      });
+      if (this.#peer !== current) return;
+      if (reply.status === "refused") {
+        this.#failed(startFailure(reply.refusal.code));
+        return;
+      }
+      this.#remoteStarted = true;
+      this.#release = openObservedSubscription(bridge.transportReconnect, () =>
+        bridge.daemon.subscribe(
+          VOICE_CALL_STREAM,
+          {},
+          (payload) => {
+            if (this.#peer === current) this.#receive(payload as VoiceCallFrame);
+          },
+          () => {
+            if (this.#peer === current) this.#failed();
+          },
+        ),
+      );
+      if (this.#peer !== current) return;
+      this.#timeout = clock.scheduleTimeout(() => this.#failed(), 15_000);
+      await current.setRemoteDescription({ type: "answer", sdp: reply.value.answerSdp });
+    } catch {
+      if (this.#peer === peer) this.#failed();
+    }
+  }
+
+  silence(): void {
+    this.#speaker.muted = true;
+  }
+
+  dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    this.#closePeer();
+    if (this.#remoteStarted)
+      void callDaemon(this.#target.bridge, "voice.call.stop", {}).then((answer) => {
+        if (answer.status === "refused") this.#target.onFailure(startFailure(answer.refusal.code));
+      });
+  }
+
+  #receive(frame: VoiceCallFrame): void {
+    if (frame.sessionId !== this.#target.sessionId) return;
+    switch (frame.kind) {
+      case "userTranscriptDelta":
+        this.#interim += frame.delta;
+        this.#target.onWords("", this.#interim);
+        break;
+      case "userTranscriptDone":
+        this.#interim = "";
+        this.#target.onWords("", "");
+        break;
+      case "ended":
+        this.#remoteStarted = false;
+        if (frame.cause === "stopped") this.#events.ended();
+        else this.#failed();
+        break;
+    }
+  }
+
+  #failed(failure: VoiceFailure = { reason: "notSent" }): void {
+    if (this.#disposed) return;
+    // A fresh offer is needed even when the first start failed before returning an answer.
+    if (!this.#connected && !this.#retried && failure.reason === "notSent") {
+      this.#retried = true;
+      this.#closePeer();
+      void this.connect();
+    } else this.#events.ended(failure);
+  }
+
+  #clearTimeout(): void {
+    if (this.#timeout !== undefined) this.#target.clock.cancel(this.#timeout);
+    this.#timeout = undefined;
+  }
+
+  #closePeer(): void {
+    this.#clearTimeout();
+    const peer = this.#peer;
+    this.#peer = undefined;
+    this.#release?.();
+    this.#release = undefined;
+    this.#speaker.pause();
+    this.#speaker.srcObject = null;
+    peer?.close();
+  }
+}
+
+interface PeerEvents {
+  connected(): void;
+  ended(failure?: VoiceFailure): void;
+}
+
+function startsAnswer(data: unknown): boolean {
+  if (typeof data !== "string") return false;
+  let event: unknown;
+  try {
+    event = JSON.parse(data);
+  } catch {
+    // Unknown data channel messages cannot unmute a silenced answer.
+    return false;
+  }
+  if (!isWireRecord(event) || event["type"] !== "turn.created") return false;
+  const turn = event["turn"];
+  return (isWireRecord(turn) ? turn["role"] : event["role"]) === "assistant";
+}

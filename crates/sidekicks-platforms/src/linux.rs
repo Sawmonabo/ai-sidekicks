@@ -18,7 +18,7 @@ use std::os::unix::ffi::OsStringExt;
 use std::path::PathBuf;
 use std::sync::OnceLock;
 
-use sidekicks_contracts::workflow::run::failures::WorkflowStepValueMeasure;
+use sidekicks_contracts::machine::settings::EnvironmentValueMeasure;
 
 use crate::environment_value_limits::EnvironmentValueLimits;
 use crate::machine_name::{MachineNameError, require_machine_name};
@@ -148,7 +148,7 @@ pub fn read_environment_value_limits() -> io::Result<EnvironmentValueLimits> {
     Ok(EnvironmentValueLimits {
         per_value: read_command_argument_limit()?,
         total: Some(read_argument_space()?),
-        measure: WorkflowStepValueMeasure::Bytes,
+        measure: EnvironmentValueMeasure::Bytes,
     })
 }
 

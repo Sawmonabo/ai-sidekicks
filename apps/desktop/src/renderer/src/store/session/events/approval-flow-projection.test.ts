@@ -88,7 +88,7 @@ describe("one event, folded", () => {
     // A state written here would erase the approval in the store's merge.
     const [mutation] = fold("approval.rule.remembered", {
       sessionId: SESSION_ID,
-      runId: RUN_ID,
+      holder: { kind: "run", runId: RUN_ID },
       approvalRequestId: APPROVAL_ID,
       category: "toolExecution",
       scope: "session",

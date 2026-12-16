@@ -10,6 +10,9 @@ import type { ConsoleCommandPredicate } from "../../draft-line/send/resolutions.
 import { createConsoleCommandExecutor } from "../console/executor.js";
 import { recognizeConsoleCommand } from "../console/recognizer.js";
 import { LINE_READING_COMMAND_IDS, type ComposerCommandLineHandlers } from "../line-handlers.js";
+import type { ProviderCommandEnumeration } from "../provider/enumeration.js";
+import { consoleWord } from "../console/words.js";
+import { providerOwns } from "../entries.js";
 import { readComposerCommands } from "../registry-view.js";
 
 /**
@@ -24,20 +27,31 @@ export interface CommandHandling {
 /** Build the send bar's recognizer and executor. */
 export function useCommandHandling(options: {
   readonly route: AppRoute;
+  readonly commandEnumeration: ProviderCommandEnumeration;
   readonly commandLineHandlers: ComposerCommandLineHandlers;
 }): CommandHandling {
-  const { route, commandLineHandlers } = options;
-  const readCommands = useCallback(() => readComposerCommands(route), [route]);
-  const recognizeName = useCallback<ConsoleCommandPredicate>(
-    (commandName) =>
-      recognizeConsoleCommand(commandName, {
-        runnableCommandIds: readCommands().runnableCommandIds,
-      }),
-    [readCommands],
-  );
-  // The executor is memoized and outlives every render, so it reads the handlers through
-  // the latest-ref at call time rather than closing over the ones it was built with.
+  const { route, commandLineHandlers, commandEnumeration } = options;
   const handlersRef = useLatestRef(commandLineHandlers);
+  const readCommands = useCallback(
+    () => readComposerCommands(route, handlersRef.current),
+    [route, handlersRef],
+  );
+  const recognizeName = useCallback<ConsoleCommandPredicate>(
+    (commandName) => {
+      const normalized =
+        consoleWord(commandName) ??
+        (handlersRef.current.has(commandName) ? commandName : undefined);
+      const state = commandEnumeration.snapshot();
+      return (
+        normalized !== undefined &&
+        !providerOwns(state.phase === "served" ? state.list : undefined, commandName) &&
+        recognizeConsoleCommand(normalized, {
+          runnableCommandIds: readCommands().runnableCommandIds,
+        })
+      );
+    },
+    [readCommands, commandEnumeration, handlersRef],
+  );
   const commandExecutor = useMemo(
     () =>
       createConsoleCommandExecutor({

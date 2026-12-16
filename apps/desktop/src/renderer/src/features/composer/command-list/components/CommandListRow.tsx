@@ -1,116 +1,64 @@
-// One row of the discovery list: the name, the origin mark on a provider's or a skill's row, what
-// it does, and the state it is in. The row is its own control: a press on it does what Enter does
-// on the active row, and nothing pressable sits inside it, since an option may hold no control. An
-// entry that cannot act is drawn disabled and ignores a press: one the provider declared disabled
-// is never explained, since it has no reason member; a skill that failed to load reads the
-// daemon's reason.
-
-import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
-
+import { AgentIdentity } from "#renderer/components/AgentIdentity/AgentIdentity.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { useProviderName } from "#renderer/store/providers/hooks/useProviderName.js";
-import {
-  isDeclaredUnavailable,
-  type CommandListEntry,
-  type SkillCommandEntry,
-} from "../entries.js";
+import { catalogOrigin } from "#renderer/store/catalog-origin.js";
+import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { providerNameOf } from "#renderer/store/providers/name.js";
+import { isDeclaredUnavailable, type CommandListEntry } from "../entries.js";
 
-/** The entry one row shows, with the handlers for selecting it and acting on it. */
-export interface CommandListRowProps {
+/** A single option. Rows retain the input's caret even when picked with the mouse. */
+export function CommandListRow(props: {
   readonly entry: CommandListEntry;
   readonly rowElementId: string;
   readonly isActive: boolean;
   readonly onSelect: () => void;
-  /** A press on the row: what Enter does on the active row. */
   readonly onActivate: () => void;
-}
-
-/** Shown only on an entry the provider declared disabled. */
-const UNAVAILABLE_LABEL = "unavailable — the provider published this entry as disabled";
-
-/** One entry of the discovery list, pressed as a whole. */
-export function CommandListRow(props: CommandListRowProps): React.JSX.Element {
-  const { entry, rowElementId, isActive, onSelect, onActivate } = props;
-  const isUnavailable = isDeclaredUnavailable(entry);
+}): React.JSX.Element {
+  const { entry } = props;
+  const disabled = isDeclaredUnavailable(entry);
+  const sections = useProviderSections();
+  const origin =
+    entry.source === "skill"
+      ? catalogOrigin(entry.skill, sections)
+      : entry.source === "provider"
+        ? (entry.scope ?? providerNameOf(sections, entry.providerName))
+        : undefined;
+  const prefix = entry.source === "console" || entry.source === "provider" ? "/" : "";
   return (
     <li
-      className={rowClassName(isActive, isUnavailable)}
-      id={rowElementId}
+      className="meridian-command-discovery__row"
+      id={props.rowElementId}
       role="option"
-      aria-selected={isActive}
-      // Present only where declared: `false` on every other row would be a state the reply never
-      // reported.
-      aria-disabled={isUnavailable ? true : undefined}
-      onMouseDown={isUnavailable ? undefined : onSelect}
-      onClick={isUnavailable ? undefined : onActivate}
+      aria-selected={props.isActive}
+      aria-disabled={disabled || undefined}
+      onMouseDown={(event) => event.preventDefault()}
+      onMouseMove={disabled ? undefined : props.onSelect}
+      onClick={disabled ? undefined : props.onActivate}
     >
-      <span className="meridian-command-discovery__name">
-        <WireFigure value={entry.name} />
-      </span>
-      {entry.source === "provider" ? <ProviderOrigin providerName={entry.providerName} /> : null}
-      {entry.source === "skill" ? <SkillOrigin entry={entry} /> : null}
-      {isUnavailable ? (
-        <span className="meridian-command-discovery__unavailable">
-          {entry.source === "skill" ? entry.loadError : UNAVAILABLE_LABEL}
-        </span>
-      ) : null}
-      <EntryDescription entry={entry} />
-    </li>
-  );
-}
-
-function rowClassName(isActive: boolean, isUnavailable: boolean): string {
-  const classes = ["meridian-command-discovery__row"];
-  if (isActive) {
-    classes.push("meridian-command-discovery__row--active");
-  }
-  if (isUnavailable) {
-    classes.push("meridian-command-discovery__row--unavailable");
-  }
-  return classes.join(" ");
-}
-
-function ProviderOrigin(props: { readonly providerName: ProviderId }): React.JSX.Element {
-  return (
-    <span className="meridian-command-discovery__origin">
-      {useProviderName(props.providerName)}
-    </span>
-  );
-}
-
-/** A skill's origin mark: where its folder came from, then its scope, or the plugin it ships in. */
-function SkillOrigin(props: { readonly entry: SkillCommandEntry }): React.JSX.Element {
-  const { entry } = props;
-  return (
-    <span className="meridian-command-discovery__origin">
-      {entry.origin === "plugin" ? (
-        `plugin · ${entry.pluginName ?? ""}`
+      {entry.source === "agent" ? (
+        <AgentIdentity definition={entry.agent} origin={catalogOrigin(entry.agent, sections)} />
       ) : (
         <>
-          {entry.originProvider === undefined ? (
-            SIDEKICKS_ORIGIN
-          ) : (
-            <ProviderOriginWord providerName={entry.originProvider} />
+          <span className="meridian-command-discovery__name" data-prefix={prefix}>
+            <WireFigure value={entry.name} />
+          </span>
+          {origin === undefined ? null : (
+            <span className="meridian-command-discovery__origin">{origin}</span>
           )}
-          {` · ${entry.scope}`}
+          {entry.source === "skill" && entry.hint !== undefined ? (
+            <span title={entry.skill.folderPath} className="meridian-command-discovery__hint">
+              {entry.hint}
+            </span>
+          ) : null}
+          {!disabled && entry.description !== undefined ? (
+            <span className="meridian-command-discovery__description">{entry.description}</span>
+          ) : null}
         </>
       )}
-    </span>
-  );
-}
-
-/** The origin word of a skill made in this app. */
-const SIDEKICKS_ORIGIN = "sidekicks";
-
-/** A provider's name as an origin mark spells it, in lower case. */
-function ProviderOriginWord(props: { readonly providerName: ProviderId }): React.JSX.Element {
-  return <>{useProviderName(props.providerName).toLowerCase()}</>;
-}
-
-/** What an entry does, in its own words; an entry published with none leaves the cell blank. */
-function EntryDescription(props: { readonly entry: CommandListEntry }): React.JSX.Element | null {
-  const { description } = props.entry;
-  return description === undefined ? null : (
-    <span className="meridian-command-discovery__description">{description}</span>
+      {disabled ? (
+        <span className="meridian-command-discovery__unavailable">
+          {entry.loadError ?? "unavailable · the provider published this entry as disabled"}
+        </span>
+      ) : null}
+    </li>
   );
 }

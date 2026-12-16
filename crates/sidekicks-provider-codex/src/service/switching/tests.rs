@@ -221,8 +221,12 @@ async fn two_switches_mid_turn_share_one_login_between_model_requests() {
     let other_thread = "other-thread";
     service.register_thread(other_thread.to_owned(), other);
     let hooks = Arc::new(CodexHookTools::new(Vec::new()));
-    let lead = hooks.for_session(fixture.session.task.record.session_id, &service);
-    let neighbor = hooks.for_session(other, &service);
+    let lead = hooks.for_session(
+        fixture.session.task.record.session_id,
+        &service,
+        Arc::default(),
+    );
+    let neighbor = hooks.for_session(other, &service, Arc::default());
     let token = CancellationToken::new();
     let pass = HookToolAnswer::Answered(String::new());
     let pre = CodexHook::PreModelRequest;

@@ -112,7 +112,8 @@ impl RepoRootResolver {
                         .map(str::trim)
                         .rfind(|line| !line.is_empty())
                 {
-                    message = cut_to_code_points(line, ROOT_RESOLUTION_DETAIL_MAX_LEN).to_owned();
+                    cut_to_code_points(line, ROOT_RESOLUTION_DETAIL_MAX_LEN)
+                        .clone_into(&mut message);
                 }
                 RepoRefusal::GitInitializeFailed { message }
             })

@@ -97,6 +97,7 @@ impl RunEngine {
                 RunTurnStart {
                     run_id,
                     workspace_id,
+                    parent_run,
                     execution_posture,
                     start_driver,
                     interrupt_driver,
@@ -152,7 +153,7 @@ impl RunEngine {
                 session_id: starting.session_id,
                 opening_words,
                 workspace_id,
-                parent_run: None,
+                parent_run,
                 execution_posture,
             })
             .await;
@@ -311,6 +312,7 @@ impl RunEngine {
             turn: RunTurnStart {
                 run_id,
                 workspace_id: None,
+                parent_run: None,
                 execution_posture,
                 start_driver: Box::new(move |_resolved_posture: ExecutionPosture| {
                     start_turn(run_id)
@@ -345,6 +347,7 @@ impl RunEngine {
                 RunTurnStart {
                     run_id,
                     workspace_id,
+                    parent_run,
                     execution_posture,
                     start_driver,
                     interrupt_driver,
@@ -370,7 +373,7 @@ impl RunEngine {
                     session_id: run.session_id,
                     opening_words,
                     workspace_id,
-                    parent_run: None,
+                    parent_run,
                     execution_posture,
                 })
                 .await

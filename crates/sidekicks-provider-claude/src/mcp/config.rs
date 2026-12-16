@@ -1,6 +1,6 @@
 //! The read of the person's own Claude Code MCP config: the user and per-project servers in
 //! `.claude.json`, each attached root's `.mcp.json`, the servers of every plugin the daemon's
-//! plugin home lists as installed, whether or not Claude Code loads it, the per-project names kept
+//! terminal config folder lists as installed, whether or not Claude Code loads it, the per-project names kept
 //! out of a root or switched off there, and the allow and deny lists. Every credential-bearing
 //! value is dropped at the read: a declaration keeps names only, and a remote address is held
 //! whole only in memory, for the duplicate match. Whether Claude Code loads a plugin is its own
@@ -167,7 +167,7 @@ pub(crate) struct ClaudeMcpConfigSources<'sources> {
     pub(crate) person: &'sources ClaudePersonConfigFiles,
     /// The folder of the administrator's managed settings; `None` where the system has none.
     pub(crate) managed_settings_folder: Option<&'sources Path>,
-    /// Each plugin the daemon's plugin home lists as installed, as its roots reader read them.
+    /// Each plugin the terminal's config folder lists as installed, as its roots reader read them.
     pub(crate) installed_plugins: &'sources [InstalledPluginRoot],
     /// The attached project roots.
     pub(crate) roots: &'sources [ClaudeMcpRoot],
@@ -249,9 +249,9 @@ pub(crate) enum ClaudeRootRead {
 pub(crate) struct ClaudeMcpConfigReading {
     /// The `user` servers.
     pub(crate) user_servers: Vec<ClaudeMcpServer>,
-    /// The servers of the plugins installed in the daemon's plugin home.
+    /// The servers of the plugins installed in the terminal's config folder.
     pub(crate) plugin_servers: Vec<ClaudeMcpServer>,
-    /// Each plugin installed in the daemon's plugin home, as Claude Code loads it from its root.
+    /// Each plugin installed in the terminal's config folder, as Claude Code loads it from its root.
     pub(crate) plugin_roots: Vec<ClaudePluginRoot>,
     /// What the read found at each attached root, in the order the roots were given.
     pub(crate) roots: Vec<ClaudeMcpRootConfig>,
@@ -262,7 +262,7 @@ pub(crate) struct ClaudeMcpConfigReading {
     pub(crate) is_person_config_refused: bool,
 }
 
-/// One plugin installed in the daemon's plugin home and the name Claude Code loads it under from
+/// One plugin installed in the terminal's config folder and the name Claude Code loads it under from
 /// its install root with `--plugin-dir-no-mcp`, which its `system/init` frame names it by.
 #[derive(Clone, Debug)]
 pub(crate) struct ClaudePluginRoot {
@@ -351,7 +351,7 @@ struct ClaudeServerEntry {
     oauth: ClaudeOAuthMember,
 }
 
-// The plugin home's list of installed plugins, by plugin id (`<name>@<marketplace>`).
+// The terminal config folder's list of installed plugins, by plugin id (`<name>@<marketplace>`).
 #[derive(Default, Deserialize)]
 struct ClaudeInstalledPluginsFile {
     #[serde(default)]
@@ -365,7 +365,7 @@ struct ClaudeInstalledPlugin {
     install_path: PathBuf,
 }
 
-/// One plugin `installed_plugins.json` lists in the plugin home. It derives no `Debug`, since its
+/// One plugin `installed_plugins.json` lists in the terminal config folder. It derives no `Debug`, since its
 /// manifest carries values.
 pub(crate) struct InstalledPluginRoot {
     /// The name its servers' bindings take.

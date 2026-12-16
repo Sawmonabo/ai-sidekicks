@@ -64,7 +64,8 @@ struct ClaudeAccountProcessSources(HelperModeServices);
 pub(crate) struct ClaudeAccountLegs {
     sources: ClaudeAccountProcessSources,
     launcher: Arc<ClaudeProcessLauncher>,
-    own_setup: Arc<ClaudeOwnSetup>,
+    /// The hand-over held while a plugin and its options are installed together.
+    pub(crate) own_setup: Arc<ClaudeOwnSetup>,
     usage_probe_models: Arc<ClaudeUsageProbeModels>,
     sessions: OnceLock<Weak<ClaudeSessionEstablishment>>,
     bindings: Arc<dyn RuntimeBindingWriter>,

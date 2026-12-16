@@ -32,7 +32,8 @@ use sidekicks_provider::spawn_environment::remove_environment_names;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use crate::DESCRIPTOR;
-use crate::live_sessions::ClaudeRegistryHome;
+use crate::lifecycle::ClaudeDriver;
+use crate::live_sessions::{ClaudeRegistryHome, read_driver_registry_homes};
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::spawn::environment::compose_claude_scratch_folder;
 use crate::spawn::launch::ClaudeProcessLauncher;
@@ -40,6 +41,17 @@ use crate::spawn::launch::installed_build::resolve_claude_build;
 use crate::spawn::one_shot_command::{
     ClaudeOneShotError, ClaudeOneShotExit, run_claude_one_shot_reply,
 };
+
+impl ClaudeDriver {
+    /// Runs one listing at a time across the registered homes and the person's own home.
+    pub(crate) async fn list_standalone_terminal_sessions(
+        &self,
+    ) -> Result<Vec<StandaloneTerminalSession>, DriverError> {
+        let homes = read_driver_registry_homes(&self.sources).await?;
+        let _one_read = self.standalone_list.lock().await;
+        read_standalone_sessions(&self.sources, &homes, &self.launcher).await
+    }
+}
 
 // The arguments after the Claude Code command that list its running sessions as JSON.
 const CLAUDE_AGENTS_LIST_ARGUMENTS: [&str; 2] = ["agents", "--json"];

@@ -143,6 +143,23 @@ export interface SessionImportPreviewResponse {
    * The projects the import would attach.
    */
   projectsToAttach: number;
+  /**
+   * Identifies the exact set of folders the person is about to trust.
+   */
+  previewId: ProviderImportId;
+}
+/**
+ * Start only if the set of projects to attach still matches the preview.
+ */
+export interface SessionImportStartRequest {
+  /**
+   * The provider.
+   */
+  provider: ProviderId;
+  /**
+   * The preview the person accepted.
+   */
+  previewId: ProviderImportId;
 }
 /**
  * The import now running for that provider: a new one, or the one already running.
@@ -211,7 +228,7 @@ export interface SessionImportMethodTypes {
     readonly result: SessionImportPreviewResponse;
   };
   readonly "session.import.start": {
-    readonly params: SessionImportRequest;
+    readonly params: SessionImportStartRequest;
     readonly result: SessionImportStartResponse;
   };
   readonly "session.import.subscribe": {

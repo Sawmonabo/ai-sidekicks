@@ -19,6 +19,7 @@ import { GeneralPage } from "./general/GeneralPage.js";
 import { KEYBOARD_CONTROLS } from "./keyboard/controls.js";
 import { KeyboardPage } from "./keyboard/KeyboardPage.js";
 import { RegisteredBodyPage } from "./RegisteredBodyPage.js";
+import { VOICE_CONTROLS } from "./providers/controls.js";
 import { RUNTIME_CONTROLS } from "./runtime/controls.js";
 import { RuntimePage } from "./runtime/RuntimePage.js";
 import type { SettingsControl, SettingsPageContext, SettingsPageRender } from "../types.js";
@@ -196,6 +197,7 @@ export function settingsPagesOn(platform: SupportedPlatform): readonly SettingsP
     },
     {
       pageId: "providers",
+      controls: Object.values(VOICE_CONTROLS),
       keywords: [
         "provider",
         "credentials",

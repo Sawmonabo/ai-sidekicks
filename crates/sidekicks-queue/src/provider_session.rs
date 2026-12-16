@@ -16,6 +16,7 @@ use std::error::Error;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
+use self::agent::LeadOpening;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::{Map, Value};
@@ -27,7 +28,7 @@ use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -49,8 +50,7 @@ use sidekicks_provider::runtime_binding::store::{
 };
 use sidekicks_session::agent_tree::reattach::HELPER_REATTACH_STATEMENT_CAPACITY;
 use sidekicks_session::agent_tree::sweep::AgentTreeSweep;
-use sidekicks_session::console_state::read_session_mode;
-use sidekicks_session::directory::provider_port::{OpeningToolServers, SessionProviderOpening};
+use sidekicks_session::directory::provider_port::{OpeningSource, SessionProviderOpening};
 use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
 use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
@@ -72,6 +72,7 @@ use crate::provider_session::held_run_continue::{HandedContinue, OrphanedAnswerS
 use crate::provider_session::resumed_runs::ResumedRunsIngress;
 
 pub mod account_starts;
+mod agent;
 mod continue_refusal;
 pub mod controls;
 mod crash_loop_restart;
@@ -92,14 +93,14 @@ pub mod test_opening;
 pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 8 + HELPER_REATTACH_STATEMENT_CAPACITY;
 
 /// Composes a session's opening from its lead, on the account given, which its create carries,
-/// with the tool servers the [`OpeningToolServers`] names. Fails when the session has no lead or no
+/// with the tool servers the [`OpeningSource`] names. Fails when the session has no lead or no
 /// workspace, or its repository's git folder cannot be read.
 pub type ProviderSessionOpeningComposer = Arc<
     dyn Fn(
             SessionId,
             Option<SessionLead>,
             ProviderAccountId,
-            OpeningToolServers,
+            OpeningSource,
         )
             -> BoxFuture<'static, Result<SessionProviderOpening, Box<dyn Error + Send + Sync>>>
         + Send
@@ -129,6 +130,8 @@ pub enum GitFolderReadError {
 
 /// What the provider sessions read, write and call.
 pub struct ProviderSessionsDeps {
+    /// Home of the shared agent memory.
+    pub data_folder: PathBuf,
     /// The read pool every read of a session's bindings, mode and level goes through.
     pub pool: Arc<DatabaseReadPool>,
     /// The appender a level or mode move is stored through, with the notice that tells every
@@ -260,7 +263,7 @@ impl ProviderSessions {
                     session_id,
                     target.map(|target| target.lead.clone()),
                     provider_account_id,
-                    OpeningToolServers::Composed,
+                    OpeningSource::Composed,
                 )
                 .await?,
         )
@@ -296,17 +299,22 @@ impl ProviderSessions {
                 .lock_opened()
                 .get(&session_id)
                 .map(|opened| opened.provider.clone());
-            if opened_provider.as_ref() == Some(provider) {
+            let is_fresh = target.is_some_and(|target| target.is_fresh);
+            if !is_fresh && opened_provider.as_ref() == Some(provider) {
                 return Ok(());
             }
-            let leg = read_agent_leg(
-                &self.deps.pool,
-                &*self.deps.read_damaged_from_sequence,
-                session_id,
-                lead.agent_id,
-                provider.clone(),
-            )
-            .await?;
+            let leg = if is_fresh {
+                None
+            } else {
+                read_agent_leg(
+                    &self.deps.pool,
+                    &*self.deps.read_damaged_from_sequence,
+                    session_id,
+                    lead.agent_id,
+                    provider.clone(),
+                )
+                .await?
+            };
             let account = match &leg {
                 Some(leg) => leg.spawn_config.provider_account_id.clone(),
                 None => match target {
@@ -545,13 +553,22 @@ impl ProviderSessions {
         lead: SessionLead,
         provider_account_id: ProviderAccountId,
     ) -> Result<OpenedSession, ProviderSessionError> {
-        let opening = self
+        let agent_id = lead.agent_id;
+        let mut opening = self
             .compose(
                 session_id,
                 Some(lead),
                 provider_account_id,
-                OpeningToolServers::Composed,
+                OpeningSource::Composed,
             )
+            .await?;
+        self.deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                LeadOpening::read(reader, session_id, agent_id)
+            })
+            .await?
+            .apply(self, &mut opening)
             .await?;
         let execution_posture = posture_of(session_id, &opening)?;
         let SessionProviderOpening {
@@ -560,8 +577,6 @@ impl ProviderSessions {
             mut create_params,
             function_legs_for,
         } = opening;
-        // A mode moved before the first process is the one it opens in.
-        create_params.mode = self.read_mode(session_id).await?;
         let driver = match self.deps.providers.lookup(&provider) {
             Ok(driver) => driver,
             Err(refusal) => {
@@ -645,25 +660,17 @@ impl ProviderSessions {
             .await
     }
 
-    async fn compose(
+    /// Composes a process on the supplied binding and account, using the opening's project.
+    pub(crate) async fn compose(
         &self,
         session_id: SessionId,
         lead: Option<SessionLead>,
         provider_account_id: ProviderAccountId,
-        tool_servers: OpeningToolServers,
+        tool_servers: OpeningSource,
     ) -> Result<SessionProviderOpening, ProviderSessionError> {
         (self.deps.compose_opening)(session_id, lead, provider_account_id, tool_servers)
             .await
             .map_err(|cause| ProviderSessionError::Compose { session_id, cause })
-    }
-
-    async fn read_mode(&self, session_id: SessionId) -> Result<SessionMode, ProviderSessionError> {
-        self.deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, ProviderSessionError>(read_session_mode(reader, &session_id)?)
-            })
-            .await
     }
 
     // Where the session's process stands, as the driver of the provider it opened on answers;

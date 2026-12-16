@@ -32,6 +32,8 @@ export interface TextBoxProps
   readonly className: string;
   /** Classes for the text area itself, such as one that colors its placeholder. */
   readonly fieldClassName?: string;
+  /** A styled reading of the same words while part of a read-only field is tentative. */
+  readonly overlay?: React.ReactNode;
   /** The lines the box shows when it opens. */
   readonly rows: number;
   /**
@@ -50,6 +52,7 @@ export function TextBox(props: TextBoxProps): React.JSX.Element {
   const {
     className,
     fieldClassName,
+    overlay,
     rows,
     maxRows,
     fieldRef,
@@ -88,6 +91,11 @@ export function TextBox(props: TextBoxProps): React.JSX.Element {
       }}
     >
       <div ref={scrollbarRef} className="meridian-text-box__scroller">
+        {overlay === undefined ? null : (
+          <div aria-hidden="true" className="meridian-text-box__overlay">
+            {overlay}
+          </div>
+        )}
         <textarea
           ref={textAreaRef}
           className={

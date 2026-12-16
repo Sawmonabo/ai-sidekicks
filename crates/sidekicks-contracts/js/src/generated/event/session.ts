@@ -17,7 +17,7 @@ import type {
   ApprovalRuleRevokedPayload,
 } from "../approval.js";
 import type { ArtifactPublicationPayload } from "../artifacts/publication.js";
-import type { CloudTaskUpdatedPayload } from "../cloud.js";
+import type { CloudTaskCheckpointedPayload, CloudTaskUpdatedPayload } from "../cloud.js";
 import type { AgentCommandEndedPayload } from "../command.js";
 import type {
   DaemonBackupCompletedPayload,
@@ -49,8 +49,10 @@ import type {
 import type { RelayPinRefusedPayload } from "../relay.js";
 import type { RepoMountHealthChangedPayload, WorkspaceLifecyclePayload } from "../repo/mount.js";
 import type {
+  AgentRunRecoveryRequestedPayload,
   AgentRunRecoveryResolvedPayload,
   AgentRunRecoveryStepsAddedPayload,
+  AgentRunRecoveryStepsUnseenPayload,
   AgentRunRolledBackEvent,
 } from "../run/control.js";
 import type {
@@ -254,6 +256,7 @@ export const SESSION_EVENT_TYPES = [
   "agent.queueItem.notDelivered",
   "agent.queueItem.handedBack",
   "mcp.server.signIn.completed",
+  "cloud.task.checkpointed",
   "cloud.task.updated",
   "session.restore.completed",
   "session.goal.cleared",
@@ -294,6 +297,8 @@ export const SESSION_EVENT_TYPES = [
   "agent.run.parentCorrected",
   "agent.run.stepLimit.reached",
   "agent.run.tokenLimit.reached",
+  "agent.run.recovery.requested",
+  "agent.run.recoverySteps.unseen",
   "agent.run.recovery.resolved",
   "agent.run.recoverySteps.added",
   "session.advisor.changed",
@@ -616,6 +621,10 @@ export type SessionEvent =
       payload: McpServerSignInCompletedPayload;
     }
   | {
+      type: "cloud.task.checkpointed";
+      payload: CloudTaskCheckpointedPayload;
+    }
+  | {
       type: "cloud.task.updated";
       payload: CloudTaskUpdatedPayload;
     }
@@ -774,6 +783,14 @@ export type SessionEvent =
   | {
       type: "agent.run.tokenLimit.reached";
       payload: AgentRunTokenLimitReachedPayload;
+    }
+  | {
+      type: "agent.run.recovery.requested";
+      payload: AgentRunRecoveryRequestedPayload;
+    }
+  | {
+      type: "agent.run.recoverySteps.unseen";
+      payload: AgentRunRecoveryStepsUnseenPayload;
     }
   | {
       type: "agent.run.recovery.resolved";

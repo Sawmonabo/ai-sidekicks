@@ -1,6 +1,5 @@
-//! A child's own controls. A child here is a provider's own helper inside a run, named by
-//! `childHandle` from the daemon's parent-to-child index; a child the daemon bridges runs as its
-//! own run and takes that run's verbs. The steer names the helper by its session and handle; the
+//! A child's controls. The steer names the child by its session and handle. A child the daemon
+//! bridges takes its own run's pause and interrupt verbs. A provider's own helper takes the
 //! interrupt and the pause name it by the parent run, with that run's version comparand, and the
 //! handle. The steer and the interrupt carry an idempotency key; the pause is a set of the child's
 //! standing and carries none. The stop of every agent names the session.
@@ -39,8 +38,8 @@ pub struct AgentChildRunSteerRequest {
     pub content: MessageContent,
     /// A retry's key is the failed steer's queue item id, so a second press answers the first.
     pub client_idempotency_key: ClientUuid,
-    /// A retry of the child's steer that reads not delivered, with its own words: it goes again as
-    /// a new message at the end of the child's queue, and the failed one reads `superseded`.
+    /// An edit replaces a queued message in place. A retry with the failed message's own words
+    /// goes to the end of the queue, and the failed one reads `superseded`.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",

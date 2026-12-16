@@ -1,6 +1,7 @@
 //! The turn's write: each turn drafted with its run's status move, appended alone or beside other
 //! runs' turns across their sessions in one all-or-nothing write, and answered once it commits.
 
+use crate::engine::results::RunResults;
 use sidekicks_contracts::approval::ApprovalDecision;
 use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::session::id::SessionId;
@@ -8,6 +9,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
 use sidekicks_contracts::workflow::run::status::WorkflowRunStatus;
 use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::session::appender::{
     SessionEventAppender, SessionEventDraft, SessionEventEmitError, SessionEventLinkage,
@@ -49,7 +51,6 @@ struct TurnAnswer {
     person_wait: RunPersonWait,
 }
 
-#[cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 impl RunTurnCommit {
     /// Commits the turn through `appender` in one write: its events, then the run event its
     /// status move or its ending implies as the last, and every statement ahead of the rows, the
@@ -63,6 +64,7 @@ impl RunTurnCommit {
     pub(crate) async fn append<'tick>(
         self,
         appender: &SessionEventAppender,
+        pool: &DatabaseReadPool,
         record: &RunEngineRecord,
         live_steps: impl IntoIterator<Item = RunLiveStep<'tick>>,
     ) -> Result<RunTurnCommitted, RunTurnCommitFailure> {
@@ -74,7 +76,7 @@ impl RunTurnCommit {
             reserved_ids,
             kept_reads,
             answer,
-        } = self.drafted(live_steps)?;
+        } = self.drafted(pool, live_steps).await?;
         let event_count = drafts.len();
         let Some(last) = drafts.pop() else {
             return Ok(answer.unwritten());
@@ -94,7 +96,7 @@ impl RunTurnCommit {
                 )
                 .await),
             Err(error) => Err(RunTurnCommitFailure {
-                error: error.into(),
+                error: Box::new(SessionEventEmitError::from(error).into()),
                 artifact_ids,
                 reserved_ids,
             }),
@@ -116,13 +118,14 @@ impl RunTurnCommit {
             Option<&'tick RunEngineRecord>,
         )>,
         appender: &SessionEventAppender,
+        pool: &DatabaseReadPool,
     ) -> Result<Vec<RunTurnCommitted>, RunTurnCommitFailure> {
         let mut drafted = Vec::with_capacity(writes.len());
         let mut draft_error = None;
         let mut artifact_ids = Vec::new();
         let mut reserved_ids = Vec::new();
         for (commit, live_steps, record) in writes {
-            match commit.drafted(live_steps) {
+            match commit.drafted(pool, live_steps).await {
                 Ok(turn) => {
                     artifact_ids.extend(turn.artifact_ids.iter().copied());
                     reserved_ids.extend(turn.reserved_ids.iter().copied());
@@ -183,7 +186,7 @@ impl RunTurnCommit {
             Ok(receipts) => receipts,
             Err(error) => {
                 return Err(RunTurnCommitFailure {
-                    error: error.into(),
+                    error: Box::new(SessionEventEmitError::from(error).into()),
                     artifact_ids,
                     reserved_ids,
                 });
@@ -231,13 +234,28 @@ impl RunTurnCommit {
     /// The turn drafted for its write: the run's ending added where the turn ends it, else its
     /// status move, then each event drafted at its instant. Fails with [`RunTurnCommitFailure`]
     /// when an event does not draft.
-    fn drafted<'tick>(
+    async fn drafted<'tick>(
         mut self,
+        pool: &DatabaseReadPool,
         live_steps: impl IntoIterator<Item = RunLiveStep<'tick>>,
     ) -> Result<DraftedTurn, RunTurnCommitFailure> {
         let (run_status, ending_event) = match self.ending.take() {
             Some(ending) => {
-                let (status, ending_event) = self.add_run_ending(ending);
+                let results = if self.posts_results {
+                    match RunResults::read(pool, self.payloads.clone(), self.run_id).await {
+                        Ok(snapshot) => Some(snapshot),
+                        Err(error) => {
+                            return Err(RunTurnCommitFailure {
+                                error: Box::new(error.into()),
+                                artifact_ids: self.artifact_ids,
+                                reserved_ids: self.reserved_ids,
+                            });
+                        }
+                    }
+                } else {
+                    None
+                };
+                let (status, ending_event) = self.add_run_ending(ending, results);
                 (Some(status), Some(ending_event))
             }
             None => (self.add_run_status_move(live_steps), None),
@@ -297,7 +315,7 @@ impl RunTurnCommit {
                 },
             }),
             Err(error) => Err(RunTurnCommitFailure {
-                error,
+                error: Box::new(error.into()),
                 artifact_ids,
                 reserved_ids,
             }),

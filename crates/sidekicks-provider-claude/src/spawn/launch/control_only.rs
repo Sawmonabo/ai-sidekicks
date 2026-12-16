@@ -187,7 +187,7 @@ pub(crate) fn compose_claude_short_initialize_request(
         helper_depth: None,
         definitions: definitions.to_vec(),
     };
-    compose_claude_initialize_request(Some(&offered), Vec::new())
+    compose_claude_initialize_request(Some(&offered), &[], Vec::new())
 }
 
 impl ClaudeShortProcess {
@@ -198,15 +198,20 @@ impl ClaudeShortProcess {
     pub(crate) async fn start(
         launcher: &ClaudeProcessLauncher,
         executable: &ResolvedProviderExecutable,
-        arguments: Vec<String>,
+        mut arguments: Vec<String>,
         working_folder: PathBuf,
         provider_account_id: Option<ProviderAccountId>,
         token: Option<SecretString>,
+        pack: Option<&sidekicks_provider::driver::session_pack::SkillPack>,
     ) -> Result<Self, ClaudeLaunchError> {
+        let mut settings = ClaudeSpawnSettings::short_process();
+        if let Some(pack) = pack {
+            crate::session_pack::apply_pack(pack, &mut arguments, &mut settings);
+        }
         let launch = ClaudeProcessLaunch {
             start: executable.start.clone(),
             arguments,
-            settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::short_process())),
+            settings: ClaudeLaunchSettings::Daemon(Box::new(settings)),
             project_tool_servers: None,
             environment: executable.environment.clone(),
             working_folder,
@@ -294,6 +299,7 @@ impl ClaudeShortProcess {
             working_folder,
             provider_account_id,
             token,
+            None,
         )
         .await
     }
@@ -449,7 +455,7 @@ pub(crate) async fn read_claude_model_catalog(
         draft
             .as_ref()
             .and_then(|read| read.model.as_ref())
-            .map(|model| model.as_str()),
+            .map(sidekicks_contracts::wire::text::FreeFormText::as_str),
     );
     // The catalog reads Claude Code's own starting mode, so it sends no permission-mode flag.
     let short = ClaudeShortProcess::open(

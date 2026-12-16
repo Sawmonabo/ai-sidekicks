@@ -56,6 +56,19 @@ pub struct SessionImportPreviewResponse {
     pub provider: ProviderId,
     /// The projects the import would attach.
     pub projects_to_attach: SafeInt<0>,
+    /// Identifies the exact set of folders the person is about to trust.
+    pub preview_id: ProviderImportId,
+}
+
+/// Start only if the set of projects to attach still matches the preview.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct SessionImportStartRequest {
+    /// The provider.
+    pub provider: ProviderId,
+    /// The preview the person accepted.
+    pub preview_id: ProviderImportId,
 }
 
 /// The import now running for that provider: a new one, or the one already running.
@@ -180,7 +193,7 @@ methods! {
         /// Starts a provider's import, or answers the one running.
         SessionImportStart = mutation "session.import.start" {
             mutating: true,
-            params: SessionImportRequest,
+            params: SessionImportStartRequest,
             result: SessionImportStartResponse,
             refusals: [ProviderNotFound],
         },
@@ -210,6 +223,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProviderImportId>(),
         Definition::read::<SessionImportRequest>(),
         Definition::read::<SessionImportPreviewResponse>(),
+        Definition::read::<SessionImportStartRequest>(),
         Definition::read::<SessionImportStartResponse>(),
         Definition::read::<ProviderImportFailure>(),
         Definition::read::<ProviderImportOutcome>(),

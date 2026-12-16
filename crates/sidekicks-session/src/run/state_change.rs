@@ -11,6 +11,9 @@ use rusqlite::types::Value;
 use sidekicks_contracts::event::envelope::{EventCategory, SourcePosition};
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
+use sidekicks_contracts::provider::driver::usage_limit::{
+    ProviderUsageLimitCause, ProviderUsageLimitSignal,
+};
 use sidekicks_contracts::run::control::{AgentRunRolledBackEvent, RunFailureCategory};
 use sidekicks_contracts::run::events::{
     AgentRunCompletedNewState, AgentRunCompletedPayload, AgentRunFailedNewState,
@@ -21,14 +24,18 @@ use sidekicks_contracts::run::events::{
     AgentRunWaitingForApprovalNewState, AgentRunWaitingForApprovalPayload,
     AgentRunWaitingForInputNewState, AgentRunWaitingForInputPayload, RunStateChangeState,
 };
+use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::InterventionId;
+use sidekicks_contracts::run::queued::ChildRunProvenance;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_provider::account::usage_turns::sightings::release_ended_run_sightings_statement;
 use sidekicks_provider::run::state_entry::{ProviderProcessExit, RunStateEntry, RunStateReport};
-use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
+use sidekicks_store::database::connection::read_pool::{
+    DatabaseReadError, DatabaseReadPool, ReadLength,
+};
 use sidekicks_store::database::schema::RUN_TERMINAL_EVENT_TYPES_SQL;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::events::session::append_lock::SessionAppendHold;
@@ -43,7 +50,7 @@ use crate::run::projection::{
     RunStateSwap, rolled_back_run_version_statement, swap_run_state_statement,
 };
 use crate::run::provider_choice::ChoiceDialog;
-use crate::run::read::{RunRead, read_run_through, safe_run_version};
+use crate::run::read::{RunRead, RunStateReader, read_run_through, safe_run_version};
 use crate::run::refusals::RunRefusal;
 use crate::run::transitions::is_transition_allowed;
 
@@ -110,6 +117,8 @@ pub struct RunStateChange {
     pub failure_category: Option<RunFailureCategory>,
     /// Why the run needs recovery.
     pub recovery_condition: Option<RecoveryCondition>,
+    /// The structured limit that interrupted a workflow turn for a later resume.
+    pub usage_limit: Option<ProviderUsageLimitSignal>,
     /// The state it enters and that state's own members.
     pub entry: RunStateEntry,
 }
@@ -123,15 +132,63 @@ impl RunStateChange {
             expected_state: None,
             failure_category: None,
             recovery_condition: None,
+            usage_limit: None,
             entry,
         }
     }
 
-    // The change's stored event, from the swap it makes.
-    fn into_event(self, swap: &RunStateSwap) -> SessionEvent {
+    /// Makes a spent workflow account resumable on its next turn, retaining the reset boundary.
+    pub(crate) async fn park_spent_workflow(
+        &mut self,
+        pool: &DatabaseReadPool,
+    ) -> Result<(), RunWriteError> {
+        let RunStateEntry::Failed {
+            failure_cause:
+                Some(RunFailureCause::PlanAllowanceExhausted {
+                    provider_account_id,
+                    credential_generation,
+                    reset_boundary,
+                    ..
+                }),
+            intended_close,
+            ..
+        } = &self.entry
+        else {
+            return Ok(());
+        };
+        let run_id = self.run_id;
+        let is_workflow = pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, RunWriteError>(
+                    RunStateReader::new(reader)
+                        .read_run_parentage(&run_id)?
+                        .is_some_and(|run| {
+                            run.reached_by == Some(ChildRunProvenance::WorkflowStep)
+                        }),
+                )
+            })
+            .await?;
+        if is_workflow {
+            self.usage_limit = Some(ProviderUsageLimitSignal {
+                cause: ProviderUsageLimitCause::PlanAllowanceExhausted,
+                provider_account_id: provider_account_id.clone(),
+                credential_generation: *credential_generation,
+                reset_boundary: reset_boundary.clone(),
+            });
+            self.entry = RunStateEntry::Interrupted {
+                intended_close: *intended_close,
+                trigger: None,
+            };
+        }
+        Ok(())
+    }
+
+    /// The change's stored event, from the swap it makes.
+    pub(crate) fn into_event(self, swap: &RunStateSwap) -> SessionEvent {
         let Self {
             failure_category,
             recovery_condition,
+            usage_limit,
             entry,
             ..
         } = self;
@@ -194,6 +251,7 @@ impl RunStateChange {
                 transition,
                 AgentRunInterruptedPayload,
                 AgentRunInterruptedNewState {
+                    usage_limit,
                     intended_close,
                     trigger
                 }
@@ -253,6 +311,7 @@ impl From<RunStateReport> for RunStateChange {
             expected_state,
             failure_category,
             recovery_condition,
+            usage_limit: None,
             entry,
         }
     }

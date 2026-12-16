@@ -53,6 +53,7 @@ use crate::session::errors::CodexError;
 pub(crate) mod account_home_read;
 mod kept_joins;
 pub(crate) mod personal_folder;
+mod steps;
 pub(crate) mod terminal_sessions;
 mod transient;
 

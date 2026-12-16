@@ -115,7 +115,7 @@ pub(crate) enum CodexCommandError {
 }
 
 /// Runs a short Codex command to its end on `spawner`'s thread, leading a tree of its own, and
-/// answers its standard output; its input is closed and its error output discarded. Fails with
+/// answers its standard output; its input is optional and a failure carries its error tail. Fails with
 /// [`CodexCommandError`] when it cannot start, prints past 16 MiB, outlives `deadline` (either of
 /// which stops its whole tree, within [`CODEX_COMMAND_STOP_GRACE`] more), exits with a failure
 /// code or a signal, or prints anything but UTF-8 text.
@@ -123,23 +123,32 @@ pub(crate) async fn run_codex_command(
     spawner: &Spawner,
     launch: CodexProcessLaunch,
     deadline: Duration,
+    input: Option<Vec<u8>>,
 ) -> Result<String, CodexCommandError> {
     let mut command = launch.into_command();
     command
-        .stdin(Stdio::null())
+        .stdin(if input.is_some() {
+            Stdio::piped()
+        } else {
+            Stdio::null()
+        })
         .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stderr(Stdio::piped());
     let mut child = start_codex_child_tree(spawner, command)
         .await
         .map_err(CodexCommandError::Start)?;
     let ran = tokio::time::timeout(
         deadline,
-        child.wait_with_output(None, CODEX_COMMAND_MAX_OUTPUT_BYTES),
+        child.wait_with_output(input, CODEX_COMMAND_MAX_OUTPUT_BYTES),
     )
     .await;
     let failure = match ran {
         Ok(Ok(output)) => {
-            read_command_exit(output.status)?;
+            if let Err(exit) = read_command_exit(output.status) {
+                let mut tail = OutputTail::new();
+                tail.push(&output.stderr);
+                return Err(with_error_output(exit, tail));
+            }
             return String::from_utf8(output.stdout).map_err(CodexCommandError::NotText);
         }
         Ok(Err(ChildTreeOutputError::TooLarge { bound })) => {
@@ -195,17 +204,22 @@ pub(crate) async fn run_codex_command_to_exit(
         }
     }
     let status = child.wait().await.map_err(CodexCommandError::Wait)?;
-    read_command_exit(status).map_err(|exit| {
-        let words = tail.into_text();
-        if words == NO_OUTPUT {
-            exit
-        } else {
-            CodexCommandError::Refused {
-                words,
-                exit: Box::new(exit),
-            }
+    read_command_exit(status).map_err(|exit| with_error_output(exit, tail))
+}
+
+fn with_error_output(
+    exit: CodexCommandError,
+    tail: OutputTail<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+) -> CodexCommandError {
+    let words = tail.into_text();
+    if words == NO_OUTPUT {
+        exit
+    } else {
+        CodexCommandError::Refused {
+            words,
+            exit: Box::new(exit),
         }
-    })
+    }
 }
 
 /// The model catalog `service`'s account sees, as `codex debug models` prints it, run by the
@@ -232,12 +246,17 @@ pub(crate) async fn read_codex_model_catalog_dump(
     let launch = compose_codex_native_launch(&dependencies.data_folder, &executable, arguments)
         .await?
         .launch;
-    let text = run_codex_command(&dependencies.spawner, launch, CODEX_CATALOG_READ_DEADLINE)
-        .await
-        .map_err(|error| CodexError::Transport {
-            detail: "Codex's model catalog could not be read.".to_owned(),
-            cause: Some(Box::new(error)),
-        })?;
+    let text = run_codex_command(
+        &dependencies.spawner,
+        launch,
+        CODEX_CATALOG_READ_DEADLINE,
+        None,
+    )
+    .await
+    .map_err(|error| CodexError::Transport {
+        detail: "Codex's model catalog could not be read.".to_owned(),
+        cause: Some(Box::new(error)),
+    })?;
     Ok(CodexCatalogDump { owner, text })
 }
 

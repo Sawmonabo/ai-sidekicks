@@ -9,8 +9,11 @@
 // until the person's next key or edit in its line or its next act.
 
 import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
+import type { SessionRestoreResend } from "@ai-sidekicks/contracts/session/restore";
 import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 
+import type { UnansweredSend } from "./sent-messages.js";
+import type { HeldValues } from "./held-values.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 
@@ -26,6 +29,7 @@ export interface SentDraftExtras {
 
 /** What goes back into the draft: words, ahead of anything typed, and what a send took too. */
 export interface DraftHandBack {
+  readonly unanswered?: UnansweredSend;
   readonly words: string;
   readonly caret?: {
     readonly selectionStart: number;
@@ -36,33 +40,47 @@ export interface DraftHandBack {
   readonly sent?: SentDraftExtras;
 }
 
-/** A waiting message put into the draft to edit: its row, its item and the words it went with. */
-export interface WaitingMessageEdit {
-  /** The key the message's row is drawn under. */
+/** The message being edited, sent as a queue replacement or a restore with a resend. */
+export type MessageEdit = {
   readonly rowKey: string;
-  /** The waiting item an edit sent from the draft replaces. */
-  readonly queueItemId: string;
   readonly content: string;
-  /** The files the waiting message carries, which the edit sends again unless one is taken off. */
   readonly attachments: readonly MessageAttachmentSummary[];
-}
+} & (
+  | {
+      readonly queueItemId: string;
+      readonly resend?: never;
+      readonly original: Pick<SessionDraftExtras, "skills" | "outputSpeedForTurn" | "workspaceId">;
+      readonly leave?: never;
+    }
+  | {
+      readonly queueItemId?: never;
+      readonly original: SessionRestoreResend;
+      readonly resend: (message: SessionRestoreResend) => Promise<void>;
+      readonly leave: () => void;
+    }
+);
 
-/** A waiting message the draft is editing, and what the draft held before, which comes back. */
-export interface DraftEdit extends WaitingMessageEdit {
-  readonly draftBefore: string;
-  /** Restore the chips set aside with the draft, including any that were still copying. */
-  readonly restoreFiles: () => void;
-}
+/** An edit and the draft set aside until the edit is sent or discarded. */
+export type DraftEdit = MessageEdit & {
+  /** Temporary text, settings and copies shared only by views editing this row. */
+  readonly held: HeldValues;
+  readonly finish: (discard: boolean) => void;
+  readonly sent: (message: SessionRestoreResend) => void;
+  readonly hasChanges: () => boolean;
+  readonly discardRequested?: boolean;
+};
 
 /** The acts the composer performs when the transcript asks for them. */
 export interface ComposerRequestHandlers {
+  /** Whether the regular draft has unsent words or picks. */
+  readonly hasDraft: () => boolean;
   /**
    * Puts the words back into the draft, ahead of anything typed there, and what the send took back
    * beside them. Answers the refusal of the save that carries them, or `undefined` once it lands.
    */
   readonly returnToDraft: (handBack: DraftHandBack) => Promise<ExtendedRefusal | undefined>;
-  /** Puts a waiting message into the draft to edit, holding what the draft held aside. */
-  readonly beginEdit: (edit: WaitingMessageEdit) => void;
+  /** Puts a message into the draft to edit, holding what the draft held aside. */
+  readonly beginEdit: (edit: MessageEdit) => void;
   /** Delivers the waiting item first, ahead of the rest. Rejects with the service's refusal. */
   readonly sendNow: (queueItemId: string) => Promise<void>;
 }
@@ -73,7 +91,7 @@ export interface ComposerRequestHandlers {
  */
 export class ComposerRequests {
   readonly #changes = new Emitter<void>("composer requests");
-  #handlers: ComposerRequestHandlers | undefined = undefined;
+  readonly #handlers: ComposerRequestHandlers[] = [];
   #edit: DraftEdit | undefined = undefined;
   #lateRefusal: ExtendedRefusal | undefined = undefined;
   /** Hand-backs made while no composer was mounted, in the order made, each with its answer. */
@@ -96,15 +114,19 @@ export class ComposerRequests {
    * every hand-back that waited for it.
    */
   public serve(handlers: ComposerRequestHandlers): () => void {
-    this.#handlers = handlers;
+    this.#handlers.push(handlers);
     const waiting = this.#waitingHandBacks;
     this.#waitingHandBacks = [];
     for (const { handBack, answer } of waiting) {
       answer(handlers.returnToDraft(handBack));
     }
     return () => {
-      if (this.#handlers === handlers) {
-        this.#handlers = undefined;
+      const index = this.#handlers.indexOf(handlers);
+      if (index >= 0) {
+        this.#handlers.splice(index, 1);
+      }
+      if (this.#handlers.length === 0 && this.#edit?.resend !== undefined) {
+        this.publishEdit(undefined, !this.#edit.hasChanges());
       }
     };
   }
@@ -114,7 +136,7 @@ export class ComposerRequests {
    * mounts otherwise. Answers the refusal of the save that carries it, or `undefined`.
    */
   public async returnToDraft(handBack: DraftHandBack): Promise<ExtendedRefusal | undefined> {
-    const handlers = this.#handlers;
+    const handlers = this.#handlers.at(-1);
     if (handlers !== undefined) {
       return await handlers.returnToDraft(handBack);
     }
@@ -123,9 +145,16 @@ export class ComposerRequests {
     });
   }
 
-  /** Puts a waiting message into the draft to edit. Throws when no composer is mounted. */
-  public beginEdit(edit: WaitingMessageEdit): void {
-    this.#served().beginEdit(edit);
+  /** Whether a restore would affect a draft the person already started. */
+  public hasDraft(): boolean {
+    return this.#waitingHandBacks.length > 0 || this.#handlers.at(-1)?.hasDraft() === true;
+  }
+
+  /** Put a message in the editor if its composer is still mounted after a preview. */
+  public beginEdit(edit: MessageEdit): boolean {
+    const handlers = this.#handlers.at(-1);
+    handlers?.beginEdit(edit);
+    return handlers !== undefined;
   }
 
   /** Sends the waiting item now. Rejects with the refusal, or when no composer is mounted. */
@@ -134,8 +163,15 @@ export class ComposerRequests {
   }
 
   /** The composer's record of the edit it holds: `undefined` once it is sent or left. */
-  public publishEdit(edit: DraftEdit | undefined): void {
+  public publishEdit(edit: DraftEdit | undefined, discard = false): void {
+    const previous = this.#edit;
     this.#edit = edit;
+    if (previous !== undefined && previous.held !== edit?.held) {
+      const replaced =
+        edit !== undefined && (previous.resend === undefined || !previous.hasChanges());
+      previous.finish(discard || replaced);
+      previous.leave?.();
+    }
     this.#changes.emit();
   }
 
@@ -156,9 +192,10 @@ export class ComposerRequests {
   }
 
   #served(): ComposerRequestHandlers {
-    if (this.#handlers === undefined) {
+    const handlers = this.#handlers.at(-1);
+    if (handlers === undefined) {
       throw new Error("No composer is mounted on this session to take the request");
     }
-    return this.#handlers;
+    return handlers;
   }
 }

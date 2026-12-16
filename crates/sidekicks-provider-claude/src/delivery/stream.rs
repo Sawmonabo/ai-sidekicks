@@ -176,8 +176,12 @@ impl ClaudeDeliveryStream {
         let Some(kind) = ClaudeWireFrameKind::read(frame_kind) else {
             return after;
         };
-        // The session's name belongs to no turn.
-        if kind == ClaudeWireFrameKind::SystemSessionTitleChanged {
+        // The session task already took these. Neither opens a turn.
+        if matches!(
+            kind,
+            ClaudeWireFrameKind::SystemSessionTitleChanged
+                | ClaudeWireFrameKind::SystemCommandsChanged
+        ) {
             return after;
         }
         let is_helper_frame = matches!(routed.route, ThreadFrameRoute::ChildTranscript { .. });
@@ -531,6 +535,7 @@ impl ClaudeDeliveryStream {
             // Read above: the session's name, the tasks, a sent message's fate, the quota and the
             // turn's end.
             ClaudeWireFrameKind::SystemSessionTitleChanged
+            | ClaudeWireFrameKind::SystemCommandsChanged
             | ClaudeWireFrameKind::SystemTaskStarted
             | ClaudeWireFrameKind::SystemTaskUpdated
             | ClaudeWireFrameKind::SystemTaskProgress
@@ -544,8 +549,6 @@ impl ClaudeDeliveryStream {
             | ClaudeWireFrameKind::ResultErrorDuringExecution
             | ClaudeWireFrameKind::ResultErrorMaxStructuredOutputRetries
             | ClaudeWireFrameKind::ResultUnlisted { .. }
-            // Routing took the whole `/` list as it read the frame.
-            | ClaudeWireFrameKind::SystemCommandsChanged
             // Kinds that add no row; each variant says why.
             | ClaudeWireFrameKind::SystemHookStarted
             | ClaudeWireFrameKind::SystemHookProgress

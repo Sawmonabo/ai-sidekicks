@@ -15,12 +15,11 @@ const PLAN: &str = "018f0000-0000-7000-8000-000000000003";
 const ARTIFACT: &str = "018f0000-0000-7000-8000-000000000008";
 const SENTENCE: &str = "Move the billing tables onto the second cluster tonight";
 
-/// Mutation: the Notify step's notice left out of its text, or its run named as a session.
 #[test]
-fn a_notify_step_is_its_runs_name_and_its_notice() {
+fn a_notify_step_sends_the_name_and_title_without_the_body() {
     let notify = item(json!({
         "runId": WORKFLOW_RUN, "trigger": "workflowNotify", "severity": "informational",
-        "stepId": "tell", "stateWord": "Deployed to staging",
+        "stepId": "tell", "stateWord": format!("Deployed to staging\n{SENTENCE}"),
     }));
     let subject = AppLinkTarget::WorkflowRun {
         workflow_run_id: WorkflowRunId::new(WORKFLOW_RUN).expect("a test workflow run id"),
@@ -28,6 +27,8 @@ fn a_notify_step_is_its_runs_name_and_its_notice() {
     let body = body_of(&notify, &subject);
     assert_eq!(body["text"], "Nightly bump · Deployed to staging");
     assert_eq!(body["kind"], "notifyStep");
+    assert_eq!(body["state"], "Deployed to staging");
+    assert!(!body.to_string().contains(SENTENCE));
     assert_eq!(
         body["subject"],
         json!({"type": "run", "id": WORKFLOW_RUN, "name": "Nightly bump"})

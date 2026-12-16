@@ -4,7 +4,7 @@
 //! bound, a grown set of stops answered with nothing moved, and what each scope's cut and
 //! put-back report.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -102,6 +102,7 @@ enum Step {
 /// key holding what `recorded` says of a recorded cut.
 struct RecordingSteps {
     taken: Mutex<Vec<Step>>,
+    saved: Mutex<HashMap<(SessionId, ClientUuid), SessionRestoreOutcome>>,
     failing: Option<Step>,
     run_id: RunId,
     lead_states: Mutex<VecDeque<RunState>>,
@@ -128,9 +129,22 @@ async fn an_undo_takes_its_steps_in_the_one_order() {
     let steps = RecordingSteps::new(&[RunState::Running]);
     let files = RecordingFiles { steps: &steps };
 
-    run_undo(&steps, &KeyedLock::new(), request(&files))
+    let first = request(&files);
+    let retry = UndoRequest {
+        session_id: first.session_id,
+        target: first.target.clone(),
+        undo_key: first.undo_key.clone(),
+        ..request(&files)
+    };
+    let undos = KeyedLock::new();
+    let original = run_undo(&steps, &undos, first)
         .await
         .expect("every step succeeds");
+    let repeated = run_undo(&steps, &undos, retry)
+        .await
+        .expect("a saved result");
+    assert_eq!(original, repeated);
+    assert_eq!(lock(&steps.released_resends).len(), 1, "one edited send");
 
     assert_eq!(steps.taken(), WHOLE_UNDO);
 }
@@ -190,6 +204,7 @@ async fn a_retry_after_its_recorded_cut_answers_applied_and_cuts_nothing(
     let mut steps = RecordingSteps::new(&[RunState::Running]);
     steps.recorded = Some(RecordedCut {
         checkpoint: reach_at_point(steps.run_id).checkpoint,
+        draft: vec![edited()],
         resend: Some(edited()),
         files: recorded_files,
         is_lead_turn_started_since,
@@ -202,6 +217,8 @@ async fn a_retry_after_its_recorded_cut_answers_applied_and_cuts_nothing(
     assert_eq!(
         undone,
         SessionRestoreOutcome::RestoreFinished {
+            draft_files: Vec::new(),
+            draft: vec![edited()],
             requested: SessionRestoreScope::ConversationAndFiles,
             restored: SessionRestoredScope::ConversationAndFiles,
             files: Some(file_outcome()),
@@ -306,6 +323,7 @@ impl RecordingSteps {
     fn new(lead_states: &[RunState]) -> Self {
         Self {
             taken: Mutex::new(Vec::new()),
+            saved: Mutex::new(HashMap::new()),
             failing: None,
             run_id: new_run_id(),
             lead_states: Mutex::new(lead_states.iter().copied().collect()),
@@ -331,6 +349,41 @@ impl RecordingSteps {
 impl UndoSteps for RecordingSteps {
     type Hold = ();
     type Reach = ();
+
+    fn read_outcome(
+        &self,
+        session_id: SessionId,
+        undo_key: ClientUuid,
+    ) -> BoxFuture<'_, Result<Option<SessionRestoreOutcome>, QueueError>> {
+        async move { Ok(lock(&self.saved).get(&(session_id, undo_key)).cloned()) }.boxed()
+    }
+
+    fn finish<'a>(
+        &'a self,
+        session_id: SessionId,
+        undo_key: ClientUuid,
+        _target: SessionRestoreTarget,
+        _sequence: i64,
+        outcome: &'a mut SessionRestoreOutcome,
+    ) -> BoxFuture<'a, Result<(), QueueError>> {
+        async move {
+            assert!(
+                lock(&self.saved)
+                    .insert((session_id, undo_key), outcome.clone())
+                    .is_none()
+            );
+            Ok(())
+        }
+        .boxed()
+    }
+
+    fn may_restart(_reach: &()) -> bool {
+        false
+    }
+
+    fn agree_to_restart(_hold: &mut ()) {
+        panic!("the in-place test driver cannot restart");
+    }
 
     fn hold(&self, _session_id: SessionId, _undo_key: ClientUuid) -> BoxFuture<'_, ()> {
         self.take(Step::Hold);
@@ -359,6 +412,7 @@ impl UndoSteps for RecordingSteps {
         } else {
             Ok(UndoPoint {
                 checkpoint: reach_at_point(self.run_id).checkpoint,
+                draft: Vec::new(),
                 resend: edited.clone(),
                 edited,
                 reach: Some(()),
@@ -589,6 +643,7 @@ fn reach_at_point(run_id: RunId) -> UndoReach {
     let message_id = QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is an id");
     UndoReach {
         checkpoint: Checkpoint {
+            boundary: sidekicks_session::checkpoints::store::CheckpointBoundary::BeforeMessage,
             checkpoint_id: SnapshotId::new(mint_uuid_v7().to_string()).expect("a snapshot id"),
             session_id: test_session_id(),
             message_sequence: SafeInt::new(POINT.unsigned_abs()).expect("a small sequence"),
@@ -607,6 +662,7 @@ fn reach_at_point(run_id: RunId) -> UndoReach {
 
 fn failure(reason: &str) -> SessionRestoreFailure {
     SessionRestoreFailure {
+        code: sidekicks_contracts::jsonrpc::refusal::RefusalCode::SessionRestoreFailed,
         reason: NonEmptyText::new(reason.to_owned()).expect("a reason has words"),
     }
 }
@@ -640,6 +696,7 @@ fn request<'files>(files: &'files RecordingFiles<'files>) -> UndoRequest<'files>
         undo_key: ClientUuid::new(mint_uuid_v7().to_string()).expect("a client key"),
         device_id: DeviceId::new("device-1".to_owned()).expect("a test device id"),
         consented_stops: None,
+        restart_agreed: false,
         companions: RollbackCompanions::default(),
         resend: Some(edited()),
     }

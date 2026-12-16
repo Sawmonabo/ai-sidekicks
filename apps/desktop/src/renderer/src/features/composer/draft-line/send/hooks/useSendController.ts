@@ -32,7 +32,9 @@ import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { mountedTranscript } from "#renderer/registries/transcript/registry.js";
 import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
-import { CALL_REJECTED_FALLBACK } from "#renderer/services/daemon/reply.js";
+import { reportedMessages } from "#renderer/store/session/sent-messages.js";
+import { selectTranscript } from "#renderer/store/session/selectors.js";
+import { callDaemon, CALL_REJECTED_FALLBACK } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { composerDraftKey } from "../../draft-key.js";
 import type { DraftEdit } from "#renderer/store/session/composer-requests.js";
@@ -43,9 +45,9 @@ import { composerRefusal, DAEMON_REFUSAL_ORIGIN } from "../refusals.js";
 import { sentHistory } from "../../sent-message-history.js";
 import { useSentMessageRecall } from "../../hooks/useSentMessageRecall.js";
 import { visitOperationKey, type ComposerSettlementIdentity } from "../settlement.js";
-import { ComposerSendRouter, type ComposerSendExtras } from "../router.js";
+import { carriesNothing, ComposerSendRouter, type ComposerSendExtras } from "../router.js";
 import { deliverMessage, instantOf, sentFiles } from "../delivery.js";
-import { SEND_ORDER, SendOrder } from "../send-order.js";
+import { leadChangeFor } from "#renderer/features/composer/chips/lead-change.js";
 import type { SendController, SendControllerDependencies } from "../controller-contract.js";
 
 /** What a recognized command with nowhere to run says; the text is still in the line. */
@@ -131,29 +133,34 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       const identity = issueSettlementIdentity("send");
       const caret = lineCaret.read();
       const { sentMessages, composerRequests } = sessionStore;
-      const edit = composerRequests.editSnapshot();
+      const editing = composerRequests.editSnapshot();
+      const edit = editing?.queueItemId === undefined ? undefined : editing;
       const sentAt = instantOf(clock);
       const copies = staging?.takePending() ?? [];
-      const order = sessionStore.heldValues.valueOf(SEND_ORDER, () => new SendOrder());
-      const request = copies.length === 0 ? order.retryOf(resolved) : resolved;
-      const key = edit?.rowKey ?? request.clientIdempotencyKey;
+      const retry =
+        copies.length === 0 && edit === undefined ? heldDraft.unansweredRetry() : undefined;
+      const request = retry?.request ?? resolved;
+      const key = edit?.rowKey ?? retry?.rowKey ?? request.clientIdempotencyKey;
+      if (retry !== undefined) {
+        sentMessages.dismiss(request.clientIdempotencyKey);
+      }
       const undoEdit =
-        edit === undefined
+        request.replacesQueueItemId === undefined
           ? undefined
-          : sentMessages.edit(key, body, sentAt, edit.queueItemId, request.clientIdempotencyKey);
-      if (edit === undefined) {
-        if (request !== resolved) {
-          sentMessages.dismiss(key);
-        }
-        draftStore.clear(draftKey);
-      } else {
-        draftStore.write(draftKey, edit.draftBefore);
+          : sentMessages.edit(
+              key,
+              body,
+              sentAt,
+              request.replacesQueueItemId,
+              request.clientIdempotencyKey,
+            );
+      draftStore.clear(draftKey);
+      const taken = heldDraft.clearSent(draftExtras);
+      if (edit !== undefined) {
         composerRequests.publishEdit(undefined);
       }
-      const taken = heldDraft.clearSent(draftExtras);
-      edit?.restoreFiles();
       const files = sentFiles(taken.files, copies);
-      if (edit === undefined) {
+      if (undoEdit === undefined) {
         sentMessages.press({
           key,
           content: body,
@@ -225,6 +232,8 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
           settle(identity, composerRefusal("command-unexecutable", NO_EXECUTOR_DETAIL));
           return;
         }
+        const line = draftStore.read(draftKey);
+        const picks = heldDraft.snapshot().extras;
         const settled = await commandExecutor({ commandName, text: body.trim() });
         switch (settled.status) {
           case "refused":
@@ -238,7 +247,9 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
           case "applied":
             // A command never composes into a message: the line clears because the act
             // happened, on the same terms as a message's.
-            clearSentDraft(identity, draftKey);
+            if (draftStore.read(draftKey) === line) {
+              clearSentDraft(identity, draftKey);
+            }
             settle(identity, undefined);
             pinFollow(identity);
             // Drawn after the clear and the settlement above, which would otherwise wipe it.
@@ -251,6 +262,16 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
           case "send-as-typed": {
             // A line its command did not act on goes out untrimmed, as any other message does.
             settle(identity, undefined);
+            if (
+              !isCurrent(identity) ||
+              draftStore.read(draftKey) !== line ||
+              heldDraft.snapshot().extras !== picks ||
+              sessionStore.composerRequests.editSnapshot() !== undefined ||
+              leadChangeFor(sessionStore).snapshot().isWriting ||
+              staging?.picking !== undefined
+            ) {
+              return;
+            }
             const message = router.resolveAsTyped(body, target, extras);
             if (message.outcome === "refused") {
               settle(identity, message.refusal);
@@ -280,6 +301,11 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       router,
       draftKey,
       visit,
+      draftStore,
+      heldDraft,
+      sessionStore,
+      staging,
+      isCurrent,
       clearSentDraft,
       commandExecutor,
       issueSettlementIdentity,
@@ -293,15 +319,97 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
   );
 
   const send = useCallback(async () => {
+    if (leadChangeFor(sessionStore).snapshot().isWriting) {
+      return;
+    }
+    if (staging?.picking !== undefined) {
+      const before = draftStore.read(draftKey);
+      const editing = sessionStore.composerRequests.editSnapshot();
+      if (
+        !(await staging.picking) ||
+        draftStore.read(draftKey) !== before ||
+        sessionStore.composerRequests.editSnapshot() !== editing ||
+        leadChangeFor(sessionStore).snapshot().isWriting
+      ) {
+        return;
+      }
+    }
+    // The saved line may combine several unanswered presses and newer text. Reconcile the
+    // original keys before a retry can submit any of that line a second time.
+    if (heldDraft.hasUnanswered) {
+      const claim = operationLatch.claim(bridge, visitOperationKey(draftKey, visit, "send"));
+      if (claim === undefined) {
+        return;
+      }
+      const previous = draftStore.read(draftKey);
+      const picks = heldDraft.snapshot().extras;
+      const pending = staging?.snapshot().pending;
+      const editing = sessionStore.composerRequests.editSnapshot();
+      const identity = issueSettlementIdentity("send");
+      publishStatus("sending");
+      try {
+        const reply = await callDaemon(bridge, "agent.queueItem.list", {
+          sessionId: heldIdAsWireId(sessionStore.sessionId),
+        });
+        if (!claim.isCurrent || !isCurrent(identity)) {
+          return;
+        }
+        if (reply.status === "refused") {
+          settle(identity, reply.refusal);
+          return;
+        }
+        const unchanged =
+          draftStore.read(draftKey) === previous &&
+          heldDraft.snapshot().extras === picks &&
+          pending === staging?.snapshot().pending &&
+          sessionStore.composerRequests.editSnapshot() === editing;
+        sessionStore.sentMessages.confirm(
+          reportedMessages(selectTranscript(sessionStore.snapshot()), reply.value.items),
+        );
+        if (
+          !unchanged ||
+          leadChangeFor(sessionStore).snapshot().isWriting ||
+          staging?.picking !== undefined
+        ) {
+          return;
+        }
+      } finally {
+        claim.settle(() => publishStatus("idle"));
+        claim.release();
+      }
+    }
     // What the draft holds at the press is the message: its words, the files staged and still
     // copying, and the skill picks. A press on a draft that holds nothing sends nothing.
     const body = readDraftText();
     const copies = staging?.snapshot().pending ?? [];
+    const edit = sessionStore.composerRequests.editSnapshot();
+    if (edit?.resend !== undefined) {
+      if (copies.length > 0) {
+        const results = await Promise.all(copies.map((copy) => copy.copy));
+        if (
+          leadChangeFor(sessionStore).snapshot().isWriting ||
+          results.some((result) => result?.status !== "staged") ||
+          sessionStore.composerRequests.editSnapshot() !== edit ||
+          readDraftText() !== body ||
+          (staging?.snapshot().pending.length ?? 0) > 0
+        ) {
+          return;
+        }
+      }
+      const { workspaceId: _workspace, ...extras } = heldDraft.extrasFor(body);
+      if (!carriesNothing(body, extras)) {
+        await edit.resend({ content: body, ...extras });
+      }
+      return;
+    }
     const draftExtras = heldDraft.extrasFor(body);
-    const extras = extrasWithEdit(draftExtras, sessionStore.composerRequests.editSnapshot());
+    const extras = extrasWithEdit(draftExtras, edit);
     // Where the composer is addressed at the press is where this message goes.
     const target = readTarget();
-    const resolution = router.resolve(body, target, extras);
+    const resolution =
+      edit !== undefined && (!carriesNothing(body, extras) || copies.length > 0)
+        ? router.resolveAsTyped(body, target, extras)
+        : router.resolve(body, target, extras);
     switch (resolution.outcome) {
       case "console-command":
         await runCommand(body, resolution.commandName, draftExtras, target);
@@ -327,6 +435,13 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
         return;
     }
   }, [
+    bridge,
+    draftKey,
+    draftStore,
+    visit,
+    operationLatch,
+    publishStatus,
+    isCurrent,
     heldDraft,
     staging,
     sessionStore,
@@ -356,7 +471,7 @@ function extrasWithEdit(
   extras: SessionDraftExtras,
   edit: DraftEdit | undefined,
 ): ComposerSendExtras {
-  if (edit === undefined) {
+  if (edit?.queueItemId === undefined) {
     return extras;
   }
   return {

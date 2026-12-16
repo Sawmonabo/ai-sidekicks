@@ -192,8 +192,8 @@ async fn verify_checkout_root(
     Ok((supplied, git_common_folder))
 }
 
-// The top level of the working tree holding `execution_root`, symlinks resolved.
-async fn read_live_top_level(
+/// The top level holding `execution_root`, symlinks resolved. Fails if Git or resolution fails.
+pub(crate) async fn read_live_top_level(
     git: &GitRunner,
     place: Option<&Place>,
     execution_root: &Path,

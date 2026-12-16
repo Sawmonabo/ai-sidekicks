@@ -195,6 +195,11 @@ run_state_change_payloads! {
         )]
         #[schemars(with = "True")]
         pub intended_close: Option<True>,
+        /// The provider limit a workflow run waits on before it takes its turn again.
+        #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+        #[schemars(with = "crate::provider::driver::usage_limit::ProviderUsageLimitSignal")]
+        #[garde(dive)]
+        pub usage_limit: Option<crate::provider::driver::usage_limit::ProviderUsageLimitSignal>,
         /// Why the daemon itself interrupted the run.
         #[serde(
             default,

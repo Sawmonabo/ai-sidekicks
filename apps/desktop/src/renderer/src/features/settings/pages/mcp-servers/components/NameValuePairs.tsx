@@ -3,7 +3,7 @@ import { useEffect, useId, useRef, useState, type ReactNode } from "react";
 import type { McpRegistryInput } from "@ai-sidekicks/contracts/mcp/server";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { takeWriteOnlyValue } from "#renderer/features/settings/write-only-field.js";
+import { takeWriteOnlyValue } from "#renderer/lib/write-only-field.js";
 import type { HeldPairValues } from "../held-pair-values.js";
 
 /** The two kinds of name-and-value pair a server declaration carries. */

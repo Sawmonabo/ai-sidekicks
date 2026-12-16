@@ -1,45 +1,70 @@
-// Shared scaffolding for the enumeration suites: a fixture bridge that records every daemon call,
-// and a composer target addressed at one agent.
-
+import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
+import type { ProviderCommandBinding } from "@ai-sidekicks/contracts/provider/driver/commands";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
-import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { bridgeAnswering, type RecordedDaemonCall } from "#test/helpers/fixture/bridge.js";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+import type { SessionProviderCommandList } from "@ai-sidekicks/contracts/session/controls/methods";
+import { SESSION_PROVIDER_COMMAND_STREAM } from "#shared/daemon/streams.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import {
+  bridgeAnswering,
+  withDaemonSubscribe,
+  type RecordedDaemonCall,
+} from "#test/helpers/fixture/bridge.js";
 import { WAITING_FOR_INPUT_SCENARIO } from "#fixtures/scenarios/waiting-for-input.js";
-import type { ComposerTarget } from "../../target.js";
 
-/** The wire method the enumeration calls. */
-const ENUMERATION_METHOD = "provider.command.list";
+const LEAD_BINDING: ProviderCommandBinding = {
+  providerName: "claude" as ProviderId,
+  providerAccountId: "pa-0001" as ProviderAccountId,
+};
 
-/** The fixture bridge with a recorder in front of `daemon.call`. */
+/** Record calls alongside the subscription that delivers idle and live commands. */
 export function recordingBridge(recorded: RecordedDaemonCall[]): PlatformBridge {
-  return bridgeAnswering((call, forward) => {
+  const { bridge } = bridgeAnswering((call, forward) => {
     recorded.push({ method: call.method, params: call.params });
     return forward();
-  }, WAITING_FOR_INPUT_SCENARIO).bridge;
+  }, WAITING_FOR_INPUT_SCENARIO);
+  return withDaemonSubscribe(bridge, (pass, deliver, params, _end, event) => {
+    if (event !== SESSION_PROVIDER_COMMAND_STREAM) return pass();
+    recorded.push({ method: event, params });
+    const { sessionId } = params as { sessionId: SessionId };
+    let open = true;
+    queueMicrotask(() => {
+      if (open)
+        deliver({
+          sessionId,
+          serverPrompts: [],
+          commands: [
+            {
+              name: "compact",
+              kind: "command",
+              description: "Compact the conversation context.",
+              binding: LEAD_BINDING,
+            },
+            {
+              name: "init",
+              kind: "command",
+              description: "Write a memory file for this project.",
+              binding: LEAD_BINDING,
+            },
+            {
+              name: "review",
+              kind: "command",
+              scope: "project",
+              enabled: true,
+              binding: LEAD_BINDING,
+            },
+          ],
+        } satisfies SessionProviderCommandList);
+    });
+    return () => {
+      open = false;
+    };
+  });
 }
 
-/**
- * An agent address shaped as the wire requires: the request declares `agentId` a UUID and
- * `callDaemon` parses it before sending, so a label-shaped id refuses as `request-unsendable`.
- */
-export const FIRST_AGENT = "019b7a11-1100-7a6e-8110-ada11a5a3301";
-/** A second agent id, so a case can address a different agent. */
-export const SECOND_AGENT = "019b7a11-1100-7a6e-8110-ada11a5a3302";
-
-/** A composer target addressed at the given agent's run. */
-export function targetForAgent(agentId: string): ComposerTarget {
-  return {
-    kind: "run",
-    sessionId: WAITING_FOR_INPUT_SCENARIO.sessionId,
-    agentId,
-    providerName: "claude" as ProviderId,
-    targetRunId: "019b7a11-1100-740e-8110-d1a4c1150311",
-  };
-}
-
-/** The recorded calls that were enumeration requests. */
+/** The subscriptions among recorded calls. */
 export function enumerationCalls(
   recorded: readonly RecordedDaemonCall[],
 ): readonly RecordedDaemonCall[] {
-  return recorded.filter((entry) => entry.method === ENUMERATION_METHOD);
+  return recorded.filter((entry) => entry.method === SESSION_PROVIDER_COMMAND_STREAM);
 }

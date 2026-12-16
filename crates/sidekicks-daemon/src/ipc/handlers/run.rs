@@ -10,6 +10,7 @@ use sidekicks_ipc::registry::{HandlerContext, HandlerError};
 pub(crate) mod child;
 pub(crate) mod control;
 pub(crate) mod queue;
+pub(crate) mod recovery;
 pub(crate) mod safety_holds;
 pub(crate) mod state;
 

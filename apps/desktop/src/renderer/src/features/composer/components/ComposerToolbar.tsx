@@ -1,7 +1,10 @@
 // The composer's toolbar: the chips and Attach its host hands in, and the context ring, drawn from
 // the session's one context reading the composer follows, whether or not a run is addressed.
 
+import type { SessionCompactionBound } from "@ai-sidekicks/contracts/session/inspector";
 import { useSyncExternalStore } from "react";
+import { leadChangeFor } from "../chips/lead-change.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import type { FollowedSessionContext } from "../followed-session-context.js";
 import { ComposerMeterStrip } from "./ComposerMeterStrip.js";
@@ -10,7 +13,7 @@ import { ComposerMeterStrip } from "./ComposerMeterStrip.js";
 export type ComposerToolbarProps = ComposerProps & {
   /** The session's followed context reading, which the ring draws. */
   readonly sessionContext: FollowedSessionContext;
-  readonly boundPercent?: number | undefined;
+  readonly compaction?: SessionCompactionBound | undefined;
   readonly chips?: React.ReactNode;
   readonly attach?: React.ReactNode;
 };
@@ -18,6 +21,8 @@ export type ComposerToolbarProps = ComposerProps & {
 /** The composer's toolbar: its chips, Attach, and how full the conversation is. */
 export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element {
   const { sessionContext } = props;
+  const changes = leadChangeFor(props.sessionStore);
+  const { isWriting } = useSyncExternalStore(changes.subscribe, changes.snapshot);
   const contextReading = useSyncExternalStore(
     sessionContext.subscribe,
     sessionContext.readNewest,
@@ -26,8 +31,19 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
 
   return (
     <ComposerMeterStrip
-      boundPercent={props.boundPercent}
+      compaction={props.compaction}
       contextReading={contextReading}
+      onBoundChange={
+        contextReading === undefined || isWriting
+          ? undefined
+          : (percent) =>
+              changes.write("change compaction", () =>
+                callDaemon(props.bridge, "session.autoCompact.update", {
+                  sessionId: contextReading.sessionId,
+                  percent,
+                }),
+              )
+      }
       chips={props.chips}
       attach={props.attach}
     />

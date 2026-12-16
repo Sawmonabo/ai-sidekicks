@@ -1,0 +1,506 @@
+//! Cloud work belongs to the session that sent it and stays on its submitting account. Starting
+//! one records a person's message directly, bypassing the queue and the local agent.
+
+use std::error::Error;
+use std::sync::Arc;
+
+use futures::FutureExt as _;
+use serde_json::json;
+use sidekicks_contracts::cloud::{
+    CloudAccountNotEntitledDetails, CloudEnvironmentList, CloudEnvironmentListResponse,
+    CloudTaskApply, CloudTaskAttempt, CloudTaskAvailability, CloudTaskAvailabilityRead,
+    CloudTaskDiffRead, CloudTaskId, CloudTaskLink, CloudTaskRead, CloudTaskStart,
+    CloudTaskStartRequest, CloudTaskStartResponse, CloudTaskSubmission, CloudTaskSubscribe,
+    CloudTaskSubscribeFrame, CloudTaskUpdatedPayload, CloudWork,
+};
+use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::jsonrpc::streaming::SubscribeAcknowledgmentResponse;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::capabilities::ProviderLeg;
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::repo::mount::VcsType;
+use sidekicks_contracts::run::queue::{MessageText, UserMessageSentPayload};
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionShape;
+use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::text::{FreeFormText, is_blank};
+use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::registry::{
+    HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
+};
+use sidekicks_ipc::stream::feed::Feed;
+use sidekicks_ipc::stream::latest_value::LatestValueFeed;
+use sidekicks_provider::cloud::store::PollGroup;
+use sidekicks_provider::cloud::terminal::CloudTerminal;
+use sidekicks_provider::cloud::{CloudPrompt, ProviderCloudTasks};
+use sidekicks_provider::driver::ProviderAccountReader;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::error_causes::{
+    provider_failure_refusal, read_provider_failure_words,
+};
+use sidekicks_provider::driver::registry::provider_leg_unsupported;
+use sidekicks_session::auto_title::message_first_words;
+use sidekicks_session::driver_resolution::{read_session_driver, resolve_admitted_account};
+use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
+use sidekicks_store::events::session::followers::SessionEventFollowers;
+use sidekicks_store::events::session::read::DamagedFromSequenceReader;
+use sidekicks_workspace::git::repository::{has_github_remote, read_remote_source};
+use sidekicks_workspace::working_folder::{
+    SessionWorkingFolder, WorkingFolderReadError, read_working_folder,
+};
+use tokio::sync::Notify;
+
+use super::driver::DriverMethodReadError;
+use bring_back::BringBack;
+use poll::CloudPoller;
+
+pub(crate) mod bring_back;
+pub(crate) mod poll;
+
+/// Services the cloud methods read and act through.
+pub(crate) struct CloudMethods {
+    /// Reads and writes of the projection and the account's shared task lists.
+    pub(crate) poller: Arc<CloudPoller>,
+    /// The session log's readable prefix.
+    pub(crate) read_bound: Arc<DamagedFromSequenceReader>,
+    /// The current account and stored sign-in for the session's provider.
+    pub(crate) accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
+    /// The terminal needed to submit or pull a cloud conversation.
+    pub(crate) terminal: CloudTerminal,
+    /// The workspace and checkpoint services.
+    pub(crate) bring_back: BringBack,
+    /// The session's committed changes.
+    pub(crate) followers: Arc<SessionEventFollowers>,
+}
+
+struct Destination {
+    provider: ProviderId,
+    account: ProviderAccountId,
+    folder: SessionWorkingFolder,
+    cloud: ProviderCloudTasks,
+}
+
+enum Access {
+    Chat,
+    Unsupported(ProviderId),
+    Denied(CloudTaskAvailability),
+    Allowed(Destination),
+}
+
+/// Registers cloud submissions, reports, review and bring-back. Fails on a duplicate method.
+pub(crate) fn register_cloud(
+    registry: &mut MethodRegistryBuilder,
+    methods: Arc<CloudMethods>,
+) -> Result<(), RegistrationError> {
+    let availability = Arc::clone(&methods);
+    registry.register::<CloudTaskAvailabilityRead, _>(move |request, _: HandlerContext| {
+        let methods = Arc::clone(&availability);
+        async move {
+            Ok(match methods.access(request.session_id).await? {
+                Access::Chat | Access::Unsupported(_) => CloudTaskAvailability::Absent {},
+                Access::Denied(reason) => reason,
+                Access::Allowed(destination) => CloudTaskAvailability::Available {
+                    kind: destination.cloud.kind(),
+                },
+            })
+        }
+        .boxed()
+    })?;
+    let labels = Arc::clone(&methods);
+    registry.register::<CloudEnvironmentList, _>(move |request, _: HandlerContext| {
+        let methods = Arc::clone(&labels);
+        async move { methods.environments(request.session_id).await }.boxed()
+    })?;
+    let start = Arc::clone(&methods);
+    registry.register::<CloudTaskStart, _>(move |request, context: HandlerContext| {
+        let methods = Arc::clone(&start);
+        async move {
+            let device = context.calling_device("cloud.task.start")?;
+            // Keep the receipt even when the submitting window closes.
+            tokio::spawn(async move { methods.start(request, device).await })
+                .await
+                .map_err(internal)?
+        }
+        .boxed()
+    })?;
+    let reads = Arc::clone(&methods);
+    registry.register::<CloudTaskRead, _>(move |request, _: HandlerContext| {
+        let methods = Arc::clone(&reads);
+        async move { Ok(methods.work(request.task_id).await?.1) }.boxed()
+    })?;
+    let review = Arc::clone(&methods);
+    registry.register::<CloudTaskDiffRead, _>(move |request, _: HandlerContext| {
+        let methods = Arc::clone(&review);
+        async move { methods.diff(request).await }.boxed()
+    })?;
+    let apply = Arc::clone(&methods);
+    registry.register::<CloudTaskApply, _>(move |request, _: HandlerContext| {
+        let methods = Arc::clone(&apply);
+        async move {
+            tokio::spawn(async move { methods.apply(request).await })
+                .await
+                .map_err(internal)?
+        }
+        .boxed()
+    })?;
+    registry.register_subscription::<CloudTaskSubscribe, _>(
+        move |request, _: HandlerContext, subscription_id| {
+            let methods = Arc::clone(&methods);
+            async move {
+                let session = request.session_id;
+                methods.folder(session).await?;
+                let feed = LatestValueFeed::open(move |outlet| async move {
+                    let changed = Arc::new(Notify::new());
+                    let wake = Arc::clone(&changed);
+                    let attachment = methods.followers.follow_all(move |change| {
+                        if change.envelope.session_id() == session
+                            && matches!(
+                                change.envelope.event_type(),
+                                SessionEventType::CloudTaskUpdated
+                                    | SessionEventType::SessionRestoreCompleted
+                            )
+                        {
+                            wake.notify_one();
+                        }
+                        Ok(())
+                    });
+                    let store = methods.poller.store.clone();
+                    outlet.send(store.frame(session).await.map_err(internal)?);
+                    let updates = tokio::spawn(async move {
+                        loop {
+                            changed.notified().await;
+                            match store.frame(session).await {
+                                Ok(frame) => outlet.send(frame),
+                                Err(error) => {
+                                    outlet.fail(internal(error));
+                                    break;
+                                }
+                            }
+                        }
+                    });
+                    Ok(move || {
+                        drop(attachment);
+                        updates.abort();
+                    })
+                })
+                .await?;
+                let feed: Box<dyn Feed<Emission = CloudTaskSubscribeFrame>> = Box::new(feed);
+                Ok((SubscribeAcknowledgmentResponse { subscription_id }, feed))
+            }
+            .boxed()
+        },
+    )
+}
+
+impl CloudMethods {
+    async fn folder(&self, session: SessionId) -> Result<SessionWorkingFolder, HandlerError> {
+        Ok(self
+            .poller
+            .store
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                read_working_folder(reader, &session).map_err(|error| match error {
+                    WorkingFolderReadError::Refused(error) => DriverMethodReadError::Refused(error),
+                    WorkingFolderReadError::Database(error) => DriverMethodReadError::Read(error),
+                })
+            })
+            .await?)
+    }
+
+    async fn access(&self, session: SessionId) -> Result<Access, HandlerError> {
+        let folder = self.folder(session).await?;
+        if folder.shape != SessionShape::Project {
+            return Ok(Access::Chat);
+        }
+        let (provider, bound, driver) = read_session_driver::<DriverMethodReadError>(
+            &self.poller.store.reads,
+            &self.poller.providers,
+            self.read_bound.as_ref(),
+            session,
+        )
+        .await?;
+        let Some(cloud) = driver.cloud_tasks() else {
+            return Ok(Access::Unsupported(provider));
+        };
+        let account = resolve_admitted_account(&self.accounts, &provider, bound).await?;
+        let mode = self
+            .accounts
+            .require_port()
+            .map_err(internal)?
+            .read_observed_auth_mode(account.clone())
+            .await
+            .map_err(HandlerError::Internal)?;
+        if let Some((reason, message)) = cloud.refusal(mode) {
+            return Ok(Access::Denied(CloudTaskAvailability::AccountNotEntitled {
+                reason,
+                provider,
+                message: message.to_owned(),
+            }));
+        }
+        if let ProviderCloudTasks::Tasks(driver) = &cloud
+            && driver.requires_github_remote()
+        {
+            let found = match &folder.repository {
+                Some(repository) if repository.vcs_type == VcsType::Git => {
+                    has_github_remote(&repository.repository_root)
+                        .await
+                        .map_err(internal)?
+                }
+                _ => false,
+            };
+            if !found {
+                return Ok(Access::Denied(
+                    CloudTaskAvailability::GithubRemoteRequired {},
+                ));
+            }
+        }
+        Ok(Access::Allowed(Destination {
+            provider,
+            account,
+            folder,
+            cloud,
+        }))
+    }
+
+    async fn environments(
+        &self,
+        session: SessionId,
+    ) -> Result<CloudEnvironmentListResponse, HandlerError> {
+        let Access::Allowed(Destination {
+            provider,
+            account,
+            cloud: ProviderCloudTasks::Tasks(driver),
+            ..
+        }) = self.access(session).await?
+        else {
+            return Ok(CloudEnvironmentListResponse {
+                project_label: None,
+                labels: Vec::new(),
+            });
+        };
+        let mut response = self
+            .poller
+            .store
+            .labels(session, account.clone())
+            .await
+            .map_err(internal)?;
+        let page = driver
+            .list(account, None, None)
+            .await
+            .map_err(|error| unavailable(&provider, error))?;
+        for label in page.tasks.into_iter().filter_map(|task| task.environment) {
+            if !response.labels.contains(&label) {
+                response.labels.push(label);
+            }
+        }
+        Ok(response)
+    }
+
+    async fn work(&self, id: CloudTaskId) -> Result<(ProviderAccountId, CloudWork), HandlerError> {
+        let stored = self
+            .poller
+            .store
+            .task(id)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| {
+                DomainError::new(
+                    "This cloud task was not found.",
+                    RefusalCode::CloudTaskNotFound,
+                )
+            })?;
+        Ok((stored.account, stored.work.ok_or_else(not_ready)?))
+    }
+
+    async fn start(
+        &self,
+        request: CloudTaskStartRequest,
+        device: DeviceId,
+    ) -> Result<CloudTaskStartResponse, HandlerError> {
+        let session = request.session_id;
+        let Destination {
+            account,
+            provider,
+            folder,
+            cloud,
+        } = match self.access(session).await? {
+            Access::Chat => {
+                return Err(DomainError::new(
+                    "Only a project session can send to the cloud.",
+                    RefusalCode::CloudTaskSessionKindUnsupported,
+                )
+                .into());
+            }
+            Access::Unsupported(id) => {
+                return Err(provider_leg_unsupported(&id, ProviderLeg::CloudTasks).into());
+            }
+            Access::Denied(CloudTaskAvailability::GithubRemoteRequired {}) => {
+                return Err(DomainError::new(
+                    "Cloud tasks need a GitHub remote.",
+                    RefusalCode::CloudGithubRemoteRequired,
+                )
+                .into());
+            }
+            Access::Denied(CloudTaskAvailability::AccountNotEntitled {
+                reason,
+                provider,
+                message,
+            }) => {
+                return Err(
+                    DomainError::new(&message, RefusalCode::CloudAccountNotEntitled)
+                        .with_detail(json!(CloudAccountNotEntitledDetails { reason, provider }))
+                        .into(),
+                );
+            }
+            Access::Denied(_) => unreachable!("access denies only a sign-in or remote"),
+            Access::Allowed(destination) => destination,
+        };
+        let message = MessageText::new(request.prompt.as_str().to_owned()).map_err(internal)?;
+        let prompt = CloudPrompt {
+            session_id: session,
+            account: account.clone(),
+            prompt: request.prompt,
+            folder: folder.working_folder.ok_or_else(|| {
+                DomainError::new(
+                    "The session has no working folder.",
+                    RefusalCode::ProviderUnavailable,
+                )
+            })?,
+        };
+        let (task_id, submission, receipt) = match cloud {
+            ProviderCloudTasks::Tasks(driver) => {
+                let environment = match request
+                    .environment
+                    .filter(|label| !is_blank(label.as_str()))
+                {
+                    Some(label) => label,
+                    None => self
+                        .poller
+                        .store
+                        .labels(session, account.clone())
+                        .await
+                        .map_err(internal)?
+                        .project_label
+                        .ok_or_else(|| {
+                            DomainError::new(
+                                "Choose a cloud environment.",
+                                RefusalCode::CloudTaskEnvironmentRequired,
+                            )
+                        })?,
+                };
+                let attempts = request.attempts.unwrap_or_else(first_attempt);
+                let (git_folder, branch) =
+                    read_remote_source(&self.bring_back.git, folder.place.as_ref(), &prompt.folder)
+                        .await
+                        .map_err(internal)?;
+                let receipt = driver
+                    .submit(prompt, environment.clone(), attempts, git_folder, branch)
+                    .await
+                    .map_err(|error| unavailable(&provider, error))?;
+                (
+                    receipt.task_id,
+                    Some(CloudTaskSubmission {
+                        provider,
+                        environment,
+                        attempts,
+                        url: receipt.url,
+                    }),
+                    None,
+                )
+            }
+            ProviderCloudTasks::Sessions(driver) => {
+                let receipt = driver
+                    .submit(self.terminal.clone(), prompt)
+                    .await
+                    .map_err(|error| unavailable(&provider, error))?;
+                (
+                    receipt.task_id.clone(),
+                    None,
+                    Some(CloudWork::Session(receipt)),
+                )
+            }
+        };
+        let group = submission.as_ref().map(|details| PollGroup {
+            account: account.clone(),
+            environment: details.environment.clone(),
+        });
+        let sent = SessionEventDraft::new(
+            UserMessageSentPayload {
+                session_id: session,
+                queue_item_id: None,
+                client_idempotency_key: None,
+                run_id: None,
+                actor: FreeFormText::new(device.as_str().to_owned()).map_err(internal)?,
+                device_id: Some(device),
+                first_words: message_first_words(message.as_str(), &[]),
+                message,
+                origin: None,
+                answers_question_id: None,
+                plan_message: None,
+                cloud_task: Some(CloudTaskLink {
+                    task_id: task_id.clone(),
+                    provider_account_id: account,
+                    submission,
+                }),
+            },
+            SessionEvent::UserMessageSent,
+        )
+        .map_err(internal)?;
+        let mut linkage = SessionEventLinkage::default();
+        let draft = if let Some(report) = receipt {
+            linkage.preceding_events.push(sent);
+            update(session, report)?
+        } else {
+            sent
+        };
+        self.poller
+            .appender
+            .append(draft, linkage)
+            .await
+            .map_err(internal)?;
+        if let Some(group) = group {
+            self.poller.arm(group).await?;
+        }
+        Ok(CloudTaskStartResponse { task_id })
+    }
+}
+
+fn update(session: SessionId, task: CloudWork) -> Result<SessionEventDraft, HandlerError> {
+    SessionEventDraft::of_session(
+        session,
+        &SessionEvent::CloudTaskUpdated(CloudTaskUpdatedPayload { task }),
+    )
+    .map_err(internal)
+}
+
+fn first_attempt() -> CloudTaskAttempt {
+    CloudTaskAttempt::new(1).expect("attempts start at one")
+}
+
+fn not_ready() -> DomainError {
+    DomainError::new(
+        "This task has no ready attempt.",
+        RefusalCode::CloudTaskNotReady,
+    )
+}
+
+fn unavailable(provider: &ProviderId, error: DriverError) -> HandlerError {
+    let message = read_provider_failure_words(&error)
+        .map_or_else(|| error.to_string(), |words| words.as_str().to_owned());
+    provider_failure_refusal(
+        provider,
+        &message,
+        RefusalCode::ProviderUnavailable,
+        None,
+        error,
+    )
+    .into()
+}
+
+fn internal(error: impl Error + Send + Sync + 'static) -> HandlerError {
+    HandlerError::Internal(Box::new(error))
+}

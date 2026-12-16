@@ -240,6 +240,8 @@ CREATE TABLE session_console_state (
                       CHECK (advisor_set IN (0, 1)),  -- 1 once the session's advisor is set, by `session.create`, by `/advisor` or by the advisor Claude Code resolved at the session's first start where no one picked one, which fills the row only while this is 0; a row the mode or the step bound made first reads as no advisor of the session's own
   auto_memory         INTEGER
                       CHECK (auto_memory IS NULL OR auto_memory IN (0, 1)),  -- the session's own `Auto memory` switch, 1 on and 0 off, written by `session.autoMemory.update`; NULL until the person first sets it, when nothing is sent and the provider's own settings decide
+  auto_compact_percent REAL CHECK (auto_compact_percent > 0 AND auto_compact_percent <= 100),
+                      -- A session's compaction point in percent. NULL follows the provider setting.
   session_mode        TEXT NOT NULL DEFAULT 'build'
                       CHECK (session_mode IN ('build', 'plan')),  -- the composer's Build or Plan mode, set at activation from the draft or the provider default, then updated once the provider accepts a mode change
   updated_at          TEXT NOT NULL
@@ -295,27 +297,26 @@ CREATE TABLE session_tool_server_switch_offs (
 
 ## Session Context Reading (Plan-010)
 
-The latest context reading of each session, which `session.context.subscribe` answers first ([Spec-011 §Context Window and Compaction](../../specs/011-transcript-and-reasoning.md#context-window-and-compaction)), kept so that after a restart the ring and the inspector's context section read the session's real figure and bound before its provider's process publishes again. It is the provider's latest reading as its driver published it, never merged with an older one and never rebuilt from the event log: `usage.contextWindow.updated` records the used and window tokens but neither stop.
+The ring and inspector share the latest reading returned by `session.context.subscribe`, including after a restart ([Spec-011 §Context Window and Compaction](../../specs/011-transcript-and-reasoning.md#context-window-and-compaction)). The top and bottom stops use the full model window. Usage uses the window the provider reports as available. A change to the bound keeps the usage for the same window.
 
 ```sql
 -- Owner: Plan-010
--- One row per session, replaced by each published reading that changes it and never a history.
--- Whether a compaction runs (`isCompacting`) is live only and has no column: a kept reading is
--- served with the session's live state. The row is written only while the session has a row and is
--- not closed, so a reading published after the close or the purge leaves none.
+-- Position zero is the latest reading. A driver that cannot reread a cut also keeps the last
+-- report of each retained turn. The session's close deletes both. Compaction state is live only.
 CREATE TABLE session_context_readings (
-  session_id           TEXT PRIMARY KEY,
+  session_id           TEXT NOT NULL,
+  turn_position        INTEGER NOT NULL CHECK (turn_position >= 0),
   window_tokens        INTEGER NOT NULL CHECK (window_tokens >= 1),
+  model_window_tokens  INTEGER NOT NULL CHECK (model_window_tokens >= 1),
   bound_percent        REAL NOT NULL CHECK (bound_percent BETWEEN 0 AND 100),
   top_stop_percent     REAL NOT NULL CHECK (top_stop_percent BETWEEN 0 AND 100),
   -- NULL until the provider reports what the session loads.
   bottom_stop_percent  REAL
                        CHECK (bottom_stop_percent IS NULL OR bottom_stop_percent BETWEEN 0 AND 100),
   session_override     INTEGER NOT NULL CHECK (session_override IN (0, 1)),
-  usage                TEXT                       -- JSON of the usage: usedTokens, usedPercent and
-                                                  -- the breakdown, buckets with their parts or
-                                                  -- totals; NULL until the provider reports one
-) STRICT;
+  usage                TEXT,                    -- JSON: used tokens, share, breakdown
+  PRIMARY KEY (session_id, turn_position)
+) STRICT, WITHOUT ROWID;
 
 -- A session's close deletes its kept reading in the close's own write.
 CREATE TRIGGER trg_session_context_reading_close AFTER UPDATE OF state ON sessions
@@ -325,4 +326,4 @@ BEGIN
 END;
 ```
 
-A reading is written when its driver publishes one that differs from the one held, whether a compaction runs left out, or any reading while the session's last write failed, never on a timer; a follow of a session with none held reads the row once, and a row that does not read back as its type is logged, served as none and deleted. The session's purge deletes the row in the same write as its other rows.
+A changed report replaces the latest reading in one statement, which also keeps the report at its turn position when the driver needs that for undo. A cut restores the usage at the last retained turn that reported it and deletes the discarded positions in the same transaction. A follow reads the latest row once if the service holds no reading. A damaged row is logged and deleted. All readings go with their session on close or purge.

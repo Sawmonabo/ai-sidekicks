@@ -11,7 +11,15 @@
 // rebuilds after a set amount of such source.
 
 import { createHash } from "node:crypto";
-import { existsSync, mkdirSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import {
+  cpSync,
+  existsSync,
+  mkdirSync,
+  readdirSync,
+  readFileSync,
+  rmSync,
+  writeFileSync,
+} from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -118,13 +126,27 @@ mkdirSync(DIST_DIRECTORY, { recursive: true });
 for (const entryFile of readEntryFiles()) {
   const engine = path.basename(entryFile, path.extname(entryFile));
   const outfile = path.join(DIST_DIRECTORY, `${engine}.mjs`);
+  const sandbox = engine === "workflow-sandbox";
+  if (sandbox) {
+    const directory = findPackageDirectory(
+      fileURLToPath(import.meta.resolve("@anthropic-ai/sandbox-runtime")),
+    );
+    cpSync(path.join(directory, "vendor"), path.join(DIST_DIRECTORY, "sandbox"), {
+      recursive: true,
+    });
+  }
   const result = await build({
     absWorkingDir: PACKAGE_DIRECTORY,
     entryPoints: [path.join(SOURCE_DIRECTORY, entryFile)],
     outfile,
     bundle: true,
     format: "esm",
-    platform: "browser",
+    platform: sandbox ? "node" : "browser",
+    banner: sandbox
+      ? {
+          js: 'import {createRequire} from "node:module";const require=createRequire(import.meta.url);',
+        }
+      : undefined,
     minify: true,
     metafile: true,
     logLevel: "warning",

@@ -3,6 +3,7 @@
 // by the viewport's measurement table, so a stretch is counted in the same heights the window is
 // laid out in rather than in rows.
 
+import { foldUndoneMessages } from "../feed/undone-messages.js";
 import { DrawnRowFilter } from "../feed/drawn-rows.js";
 import { estimatedRowHeightPxOf, runWindowMeasureOf } from "../feed/row-height-inputs.js";
 import { RunGroupFold } from "../feed/run-group-fold.js";
@@ -50,7 +51,10 @@ export function estimateDrawnHeightPx(
     measureOf: (model) => runWindowMeasureOf(model, estimates),
     moveCount: 0,
   });
-  const drawn = new DrawnRowFilter().filter(folded, inputs.drawsBody);
+  const drawn = foldUndoneMessages(
+    new DrawnRowFilter().filter(folded, inputs.drawsBody),
+    inputs.openedSummaryRowIds,
+  );
   let heightPx = 0;
   for (const row of drawn.viewportRows) {
     heightPx += estimatedRowHeightPxOf(drawn, estimates, row.key);

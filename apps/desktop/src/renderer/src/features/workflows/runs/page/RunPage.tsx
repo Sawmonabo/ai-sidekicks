@@ -6,12 +6,14 @@ import "./RunPage.css";
 
 import { useContext, useLayoutEffect, useRef } from "react";
 
+import type { WorkflowVersionsHandoff } from "../../handoffs.js";
 import type { SessionPointerControl, SessionPointerOutcome } from "../../open-session.js";
 import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import type { WorkflowDocument } from "@ai-sidekicks/contracts/workflow/definition/document";
 import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/run/records";
 
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { isTextEntryTarget, isUnclaimedEscape } from "#renderer/lib/editable-target.js";
@@ -25,10 +27,11 @@ import type { ReviewOpener } from "./components/OpenInReview.js";
 import { StepPanel } from "./step/components/StepPanel.js";
 import { useRunPage } from "./hooks/useRunPage.js";
 import { findDocumentNode } from "./document-node.js";
+import { useKindList } from "../../hooks/useKindList.js";
 import { RunGraph } from "./graph/RunGraph.js";
 import { UnloadedRunGraph } from "./graph/UnloadedRunGraph.js";
 import { GoneSessionStepBackContext } from "../../gone-session-step-back.js";
-import type { PayerReading } from "../cost.js";
+import type { PayerReading } from "#renderer/lib/provider-accounts/listing.js";
 
 /** What one run's page is drawn from, and where its links lead. */
 export interface RunPageProps {
@@ -37,6 +40,8 @@ export interface RunPageProps {
   /** A saved workflow's current name, while the saved workflows are read and list it. */
   readonly definitionNameFor: (definitionId: string) => string | undefined;
   readonly payerOf: (providerAccountId: string) => PayerReading;
+  readonly onShowVersion: (handoff: WorkflowVersionsHandoff) => void;
+  readonly onCopyRun: (run: WorkflowRunReadResponse) => void;
   readonly onOpenRun: (workflowRunId: string) => void;
   /** Open a session, unless the background service answers it no longer exists. */
   readonly onOpenSession: (
@@ -49,15 +54,8 @@ export interface RunPageProps {
     messageAnchorCursor: EventCursor | undefined,
     pressedControl: SessionPointerControl,
   ) => Promise<SessionPointerOutcome>;
-  /**
-   * Open the builder over the workflow a run came from, in the run's session, unless the session
-   * no longer exists.
-   */
-  readonly onOpenWorkflow: (
-    sessionId: string,
-    definitionId: string,
-    pressedControl: SessionPointerControl,
-  ) => Promise<SessionPointerOutcome>;
+  /** Open this workflow in the builder. */
+  readonly onOpenWorkflow: (definitionId: string) => void;
   /**
    * Open Review on what a run changed between two of its snapshots, in the run's session, unless
    * the session no longer exists.
@@ -87,6 +85,7 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
     onAnswered: props.onAnswered,
   });
   const clock = useClock();
+  const catalog = useKindList(props.sources.bridge);
   const pageRef = useRef<HTMLDivElement>(null);
   const { runState } = page;
   // Once the page draws what its read answered, a step back's line takes its place: on the control
@@ -114,7 +113,7 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
       <Nothing
         kind="error"
         placement="block"
-        title="Couldn't load run"
+        title={refusedActWords("load run", runState.refusal)}
         action={<TryAgainButton onPress={page.readRunAgain} />}
         attempt={runState.refusal}
       />
@@ -124,8 +123,8 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
   const documentRead = page.document.read;
   const document = documentRead.kind === "read" ? documentRead.document : undefined;
   const nodeKind = (nodeId: string): string | undefined => findDocumentNode(document, nodeId)?.kind;
-  // Until the document is read a step goes by its node id.
-  const nodeName = (nodeId: string): string => findDocumentNode(document, nodeId)?.name ?? nodeId;
+  const nodeName = (nodeId: string): string =>
+    findDocumentNode(document, nodeId)?.name ?? "This step";
   const openReview: ReviewOpener = (from, to, pressedControl) =>
     props.onOpenReview(
       { sessionId: run.sessionId, workflowRunId: run.workflowRunId, from, to },
@@ -149,6 +148,7 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
       <RunHeader
         run={run}
         workflowName={workflowNameOf(run, props.definitionNameFor(run.definitionId), document)}
+        onShowVersion={props.onShowVersion}
         versionNumber={documentRead.kind === "read" ? documentRead.versionNumber : undefined}
         nodeKind={nodeKind}
         nodeName={nodeName}
@@ -157,12 +157,10 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
         onOpenRun={props.onOpenRun}
         onOpenSession={props.onOpenSession}
         onOpenMessage={props.onOpenMessage}
-        onOpenWorkflow={(definitionId, pressedControl) =>
-          props.onOpenWorkflow(run.sessionId, definitionId, pressedControl)
-        }
+        onOpenWorkflow={props.onOpenWorkflow}
         onOpenReview={openReview}
       />
-      {run.chainQuestion === undefined ? null : (
+      {run.chainQuestion === undefined || run.chainRoot === undefined ? null : (
         <ChainQuestion
           question={run.chainQuestion}
           chainRoot={run.chainRoot}
@@ -181,9 +179,18 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
               onRetry={page.document.readAgain}
               attempt={documentRead.refusal}
             />
+          ) : catalog.state.kind === "failed" ? (
+            <UnloadedRunGraph
+              state="failed"
+              onRetry={catalog.retry}
+              attempt={catalog.state.refusal}
+            />
+          ) : catalog.state.kind === "not-loaded" ? (
+            <UnloadedRunGraph state="loading" />
           ) : (
             <RunGraph
               document={documentRead.document}
+              kinds={catalog.state.value.kinds}
               steps={run.steps}
               edgeItemCounts={run.edgeItemCounts}
               selectedNodeId={page.selectedNodeId}
@@ -204,6 +211,7 @@ export function RunPage(props: RunPageProps): React.JSX.Element {
             nowMs={dayNowMs}
             answers={page.answers}
             onAnswered={page.holdAnswered}
+            onCopyRun={props.onCopyRun}
             onOpenRun={props.onOpenRun}
             onOpenReview={openReview}
             onOpenSession={props.onOpenSession}
@@ -233,5 +241,5 @@ function workflowNameOf(
   if (document !== undefined) {
     return document.name;
   }
-  return run.chainRoot.definitionId === run.definitionId ? run.chainRoot.workflowName : undefined;
+  return run.chainRoot?.definitionId === run.definitionId ? run.chainRoot.workflowName : undefined;
 }

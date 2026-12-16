@@ -28,6 +28,7 @@ use sidekicks_provider::driver::diagnostics::{
 use sidekicks_provider::driver::ports::resolve_run_folder;
 use sidekicks_provider::driver::run_control::PickedSkill;
 use sidekicks_provider::driver::session_control::ProviderCommandsListener;
+use sidekicks_provider::driver::session_pack::SkillPack;
 use sidekicks_provider::driver::{
     ProviderAccountReader, SessionSpawnContextResolver, read_current_account,
 };
@@ -60,6 +61,8 @@ pub(crate) struct CodexCommandSource {
     pub(crate) working_directory: Option<String>,
     /// The session's one live run, where one runs.
     pub(crate) run_id: Option<RunId>,
+    /// The live conversation’s model and access setting.
+    pub(crate) daybreak: Option<(String, bool)>,
 }
 
 impl CodexCommandSource {
@@ -78,6 +81,7 @@ impl CodexCommandSource {
             provider_account_id,
             working_directory: run_folder.map(|folder| folder.to_string_lossy().into_owned()),
             run_id: None,
+            daybreak: None,
         }
     }
 }
@@ -92,7 +96,7 @@ pub(crate) struct CodexSkillListing {
     /// The entries, in the reply's order.
     pub(crate) entries: Vec<ProviderCommandEntry>,
     /// Each skill with a file, by its name.
-    pub(crate) skill_files: Vec<PickedSkill>,
+    pub(crate) skill_files: Vec<(PickedSkill, Option<String>)>,
 }
 
 /// Holds each session's listing and composes the reply from it, for every session of one driver,
@@ -248,6 +252,7 @@ impl CodexProviderCommandCache {
             provider_account_id: source.provider_account_id.clone(),
         };
         let mut entries = self.listing_for(source).await?.entries;
+        entries.extend(crate::daybreak::command(source, &binding).await?);
         if let Some(port) = self.server_prompts.port() {
             entries.extend(port.read_prompts(source.session_id, binding.clone()).await);
         }
@@ -261,13 +266,25 @@ impl CodexProviderCommandCache {
         })
     }
 
-    /// Each skill Codex lists for the session, by its name and the file it loads it from: a live
-    /// session's held listing, or for a session with no live process a fresh read held nowhere.
-    pub(crate) async fn read_skill_files(
+    /// Reads the provider after installing `pack`. A pick can arrive before a live list refresh.
+    pub(crate) async fn read_listing(
         &self,
         source: &CodexCommandSource,
-    ) -> Result<Vec<PickedSkill>, CodexError> {
-        Ok(self.listing_for(source).await?.skill_files)
+        pack: &SkillPack,
+        force_reload: bool,
+    ) -> Result<CodexSkillListing, CodexError> {
+        let reply = request_skills(
+            &source.service,
+            source.working_directory.clone(),
+            force_reload,
+        )
+        .await?;
+        self.read_reply(
+            source.session_id,
+            &reply,
+            source.provider_account_id.clone(),
+            pack,
+        )
     }
 
     /// Follows a session's list, idle or busy: `listener` gets the current list once it is read
@@ -414,12 +431,8 @@ impl CodexProviderCommandCache {
         if let Some(live) = (self.source_for)(source.session_id) {
             return self.held_listing_for(&live).await;
         }
-        let reply = request_skills(&source.service, source.working_directory.clone()).await?;
-        self.read_reply(
-            source.session_id,
-            &reply,
-            source.provider_account_id.clone(),
-        )
+        let pack = source.service.load_skill_pack(source.session_id).await?;
+        self.read_listing(source, &pack, false).await
     }
 
     // The held listing, read from the provider if absent. The generation taken before the request
@@ -438,12 +451,8 @@ impl CodexProviderCommandCache {
                 .entry(source.session_id)
                 .or_insert_with(|| self.next_generation.fetch_add(1, Ordering::Relaxed))
         };
-        let reply = request_skills(&source.service, source.working_directory.clone()).await?;
-        let listing = self.read_reply(
-            source.session_id,
-            &reply,
-            source.provider_account_id.clone(),
-        )?;
+        let pack = source.service.load_skill_pack(source.session_id).await?;
+        let listing = self.read_listing(source, &pack, false).await?;
         let mut state = lock(&self.state);
         if state.generation_by_session.get(&source.session_id) == Some(&generation) {
             state.listings.insert(source.session_id, listing.clone());
@@ -456,8 +465,9 @@ impl CodexProviderCommandCache {
         session_id: SessionId,
         reply: &Value,
         provider_account_id: ProviderAccountId,
+        pack: &SkillPack,
     ) -> Result<CodexSkillListing, CodexError> {
-        let reading = read_codex_skill_listing(reply, provider_account_id)?;
+        let reading = read_codex_skill_listing(reply, provider_account_id, pack)?;
         let mut reported = lock(&self.rejections);
         for rejection in reading.rejections {
             reported.report(&rejection.record(session_id));
@@ -681,6 +691,7 @@ impl CodexProviderCommandCache {
 pub(crate) fn read_codex_skill_listing(
     reply: &Value,
     provider_account_id: ProviderAccountId,
+    pack: &SkillPack,
 ) -> Result<CodexSkillListReading, CodexError> {
     let Some(groups) = reply.get("data").and_then(Value::as_array) else {
         return Err(CodexError::Transport {
@@ -707,6 +718,9 @@ pub(crate) fn read_codex_skill_listing(
             reading.rejections.push(CodexSkillRejection::NotAnObject);
             continue;
         };
+        if !crate::session_pack::visible(skill, pack) {
+            continue;
+        }
         let Some(entry) = read_skill_entry(skill, &binding, &mut reading.rejections) else {
             continue;
         };
@@ -715,11 +729,20 @@ pub(crate) fn read_codex_skill_listing(
             .get("path")
             .and_then(Value::as_str)
             .and_then(|path| NonEmptyText::new(path.to_owned()));
-        if let (Some(path), ProviderCommandEntry::Skill { name, .. }) = (path, &entry) {
-            reading.listing.skill_files.push(PickedSkill {
-                name: NonEmptyText::new(name.as_str().to_owned()).expect("a checked name is text"),
-                path,
-            });
+        if let (Some(path), ProviderCommandEntry::Skill { name, .. }) = (path, &entry)
+            && skill.get("enabled").and_then(Value::as_bool) != Some(false)
+        {
+            reading.listing.skill_files.push((
+                PickedSkill {
+                    name: NonEmptyText::new(name.as_str().to_owned())
+                        .expect("a checked name is text"),
+                    path,
+                },
+                skill
+                    .get("pluginId")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned),
+            ));
         }
         reading.listing.entries.push(entry);
     }
@@ -783,15 +806,15 @@ impl CodexSkillRejection {
     }
 }
 
-// Asks the service for the skills of `working_directory`, Codex's own default folder where it is
-// `None`, with no forced re-scan: freshness comes from `skills/changed`.
-async fn request_skills(
+/// Reads the working folder's skills, forcing a rescan after a pack change.
+pub(crate) async fn request_skills(
     service: &CodexService,
     working_directory: Option<String>,
+    force_reload: bool,
 ) -> Result<Value, CodexError> {
     let params = SkillsListParams {
         cwds: working_directory.into_iter().collect(),
-        force_reload: None,
+        force_reload: force_reload.then_some(true),
     };
     let reply = service
         .connection()?

@@ -1,0 +1,318 @@
+import { refusedActWords } from "#renderer/lib/code-words.js";
+import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
+import { CatalogFailure } from "#renderer/components/CatalogFailure/CatalogFailure.js";
+import { LeaveQuestion } from "#renderer/components/LeaveQuestion/LeaveQuestion.js";
+import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
+import { quantity } from "#renderer/components/RestorePrompt/preview.js";
+import { useDestinationKeys } from "#renderer/store/window/hooks/useDestinationKeys.js";
+import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
+import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import type { AgentDefinitionReading } from "#renderer/store/agents/hooks/useAgentDefinitions.js";
+import { catalogOrigin } from "#renderer/store/catalog-origin.js";
+import type { ScreenContext } from "#renderer/registries/screens/context.js";
+import type { WindowStore } from "#renderer/store/window/store.js";
+import { DeleteQuestion } from "../components/DeleteQuestion.js";
+import { definitionPath } from "../library/view.js";
+import { DefinitionFields } from "./components/DefinitionFields.js";
+import { ProviderBindings } from "./components/ProviderBindings.js";
+import { TryIt } from "./components/TryIt.js";
+import {
+  copyDefinition,
+  definitionWrite,
+  editedFields,
+  openDefinition,
+  type DefinitionDraft,
+} from "./draft.js";
+import { useBindingCatalog } from "#renderer/services/provider-models/hooks/useBindingCatalog.js";
+import "./AgentEditor.css";
+
+/** Follow the live list until the first edit. Hold dirty text through a refresh or lost feed. */
+export function AgentEditor(props: EditorProps): React.JSX.Element {
+  const { frameStore, reading, definitionId, source } = props;
+  const { state } = reading;
+  const bridge = usePlatformBridge();
+  const clock = useClock();
+  const scrollbar = useDrawOverlayScrollbar<HTMLDivElement>();
+  const providers = useBindingCatalog();
+  const onlyProvider =
+    providers.sections.length === 1 ? providers.sections[0]?.provider : undefined;
+  const entries = state.status === "served" ? state.definitions : undefined;
+  const listed = entries?.find((entry) => entry.definitionId === definitionId && !entry.orphaned);
+  const [edit, setEdit] = useState<Edit | undefined>(() =>
+    source === undefined
+      ? undefined
+      : {
+          saved: undefined,
+          base: openDefinition(undefined, onlyProvider),
+          draft: copyDefinition(source, entries ?? [source]),
+        },
+  );
+  const saved = edit?.saved ?? listed;
+  const unavailable = definitionId !== undefined && listed === undefined;
+  const stale = saved !== undefined && listed !== undefined && saved.updatedAt !== listed.updatedAt;
+  const base = useMemo(
+    () => edit?.base ?? openDefinition(listed, onlyProvider),
+    [edit, listed, onlyProvider],
+  );
+  const draft = edit?.draft ?? base;
+  const changes = useMemo(() => editedFields(base, draft), [base, draft]);
+  const readOnly = saved?.origin === "plugin";
+  const [failure, setFailure] = useState<string>();
+  const [busy, setBusy] = useState(false);
+  const [deleting, setDeleting] = useState(false);
+  const [leave, setLeave] = useState<(allowed: boolean) => void>();
+  const leaving = leave !== undefined;
+  const dirty = changes.length !== 0;
+  const canSave = !busy && !unavailable && !readOnly && !stale && dirty && !deleting;
+  const status = useLatestRef({ busy, dirty });
+  const committed = useRef(false);
+  const interrupt = useRef<(() => void) | undefined>(undefined);
+  const conflict = entries?.some(
+    (entry) =>
+      entry.definitionId !== definitionId &&
+      entry.projectId === draft.projectId &&
+      entry.origin === (saved?.origin ?? "ours") &&
+      entry.originProvider === saved?.originProvider &&
+      entry.name.toLocaleLowerCase() === draft.name.trim().toLocaleLowerCase(),
+  );
+  useLayoutEffect(
+    () =>
+      frameStore.leaveGuard.register({
+        isStayingOn: (next) =>
+          committed.current ||
+          (!status.current.busy &&
+            (!status.current.dirty ||
+              (next.kind === "sidekicks" &&
+                (next.definition === "new"
+                  ? definitionId === undefined
+                  : next.definition === "saved" && next.definitionId === definitionId)))),
+        ask: () => {
+          if (status.current.busy) return Promise.resolve(false);
+          setDeleting(false);
+          return new Promise<boolean>((resolve) => setLeave(() => resolve));
+        },
+      }),
+    [frameStore, status, definitionId],
+  );
+
+  function answer(decision: boolean): void {
+    if (decision) props.onReturn(definitionId ?? source?.definitionId, false);
+    leave?.(decision);
+    setLeave(undefined);
+  }
+  function back(): void {
+    if (!dirty) props.onReturn(definitionId ?? source?.definitionId, false);
+    frameStore.navigate({ kind: "sidekicks" });
+  }
+  function change(patch: Partial<DefinitionDraft>): void {
+    const next = { ...draft, ...patch };
+    setEdit(editedFields(base, next).length === 0 ? undefined : { saved, base, draft: next });
+    setFailure(undefined);
+  }
+  function finish(id?: string): void {
+    committed.current = true;
+    props.onReturn(id, id !== undefined);
+    if (leaving) leave(true);
+    else frameStore.navigate({ kind: "sidekicks" });
+  }
+  async function save(): Promise<void> {
+    if (!canSave) return;
+    const request = definitionWrite(base, draft, saved?.definitionId);
+    if ("error" in request) {
+      answer(false);
+      setFailure(request.error);
+      return;
+    }
+    setBusy(true);
+    setFailure(undefined);
+    const result =
+      "create" in request
+        ? await callDaemon(bridge, "agent.definition.create", request.create)
+        : await callDaemon(bridge, "agent.definition.update", request.update);
+    setBusy(false);
+    if (result.status === "refused") {
+      answer(false);
+      setFailure(refusedActWords("save " + draft.name, result.refusal));
+      return;
+    }
+    const entry = result.value.definition;
+    frameStore.showToast({
+      title: `Saved ${entry.name}`,
+      ink: "settled",
+      leaving: { kind: "fade" },
+    });
+    finish(entry.definitionId);
+  }
+  useDestinationKeys(frameStore, (event) => {
+    if (event.shiftKey) return;
+    if (event.key.toLowerCase() === "s" && (event.ctrlKey || event.metaKey)) {
+      event.preventDefault();
+      void save();
+    }
+    if (event.key !== "Escape" || event.ctrlKey || event.metaKey) return;
+    event.preventDefault();
+    if (busy) return;
+    if (interrupt.current !== undefined) interrupt.current();
+    else if (leaving) answer(false);
+    else if (deleting) setDeleting(false);
+    else back();
+  });
+  return (
+    <>
+      <header className="meridian-agent-head" inert={leaving}>
+        <button type="button" className="meridian-link-button" disabled={busy} onClick={back}>
+          All sidekicks
+        </button>
+        <h1>{draft.name || (definitionId === undefined ? "New sidekick" : "Sidekicks")}</h1>
+        {saved !== undefined && (
+          <span className="meridian-agent-chip">{catalogOrigin(saved, providers.sections)}</span>
+        )}
+        {dirty && (
+          <span className="meridian-agent-note">{quantity(changes.length, "unsaved change")}</span>
+        )}
+        {!readOnly && (
+          <>
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              disabled={busy || saved === undefined || unavailable || stale || deleting}
+              onClick={() => setDeleting(true)}
+            >
+              Delete
+            </button>
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              disabled={busy}
+              onClick={back}
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              className="meridian-action-button meridian-action-button--raised meridian-action-button--compact"
+              disabled={!canSave}
+              onClick={() => {
+                void save();
+              }}
+            >
+              Save
+            </button>
+          </>
+        )}
+      </header>
+      {leaving && (
+        <LeaveQuestion
+          held={!canSave}
+          busy={busy}
+          changes={changes}
+          onAnswer={answer}
+          onSave={() => {
+            void save();
+          }}
+        />
+      )}
+      {deleting && saved !== undefined && (
+        <DeleteQuestion
+          entry={saved}
+          onCancel={() => setDeleting(false)}
+          onDeleted={() => finish()}
+          busy={busy}
+          onBusy={setBusy}
+        />
+      )}
+      {failure !== undefined && <CatalogFailure words={failure} />}
+      {state.status === "failed" && (
+        <CatalogFailure
+          words={refusedActWords("load sidekicks", state.refusal)}
+          retry={state.retryStanding === "spent" ? reading.readAgain : undefined}
+        />
+      )}
+      {unavailable && state.status === "served" && (
+        <CatalogFailure words="This sidekick is no longer in the library" />
+      )}
+      {unavailable && state.status === "reading" && (
+        <LoadingNotice clock={clock} title="Loading…" />
+      )}
+      {stale && (
+        <div className="meridian-agent-inline">
+          <CatalogFailure words="The saved sidekick changed while this edit was open" />
+          <button
+            type="button"
+            className="meridian-link-button"
+            onClick={() => {
+              setEdit(undefined);
+              setFailure(undefined);
+            }}
+          >
+            Discard edits and reload
+          </button>
+        </div>
+      )}
+      {(!unavailable || dirty) && (
+        <div className="meridian-agent-editor" inert={leaving || deleting || busy}>
+          <div className="meridian-agent-scroll" ref={scrollbar}>
+            <div className="meridian-agent-fields">
+              {readOnly && (
+                <span>
+                  Installed by a plugin · Update or remove it in{" "}
+                  <button
+                    type="button"
+                    className="meridian-link-button"
+                    onClick={() => frameStore.navigate({ kind: "sidekicks-plugins" })}
+                  >
+                    Browse plugins
+                  </button>
+                </span>
+              )}
+              {saved !== undefined && <code>{definitionPath(saved)}</code>}
+              {conflict && (
+                <span className="meridian-agent-warning">
+                  A sidekick here already has this name
+                </span>
+              )}
+              <DefinitionFields
+                draft={draft}
+                frameStore={frameStore}
+                isNew={definitionId === undefined}
+                fromProvider={saved?.origin === "provider"}
+                change={readOnly ? undefined : change}
+              />
+              <ProviderBindings
+                reading={providers}
+                bindings={draft.bindings}
+                onChange={readOnly ? undefined : (bindings) => change({ bindings })}
+              />
+            </div>
+          </div>
+          <TryIt
+            definition={unavailable ? undefined : listed}
+            dirty={dirty}
+            reading={providers}
+            context={props.context}
+            interrupt={interrupt}
+          />
+        </div>
+      )}
+    </>
+  );
+}
+
+interface EditorProps {
+  readonly reading: AgentDefinitionReading;
+  readonly frameStore: WindowStore;
+  readonly context: ScreenContext;
+  readonly definitionId: string | undefined;
+  readonly source: AgentDefinitionListEntry | undefined;
+  readonly onReturn: (id: string | undefined, saved: boolean) => void;
+}
+
+interface Edit {
+  readonly saved: AgentDefinitionListEntry | undefined;
+  readonly base: DefinitionDraft;
+  readonly draft: DefinitionDraft;
+}

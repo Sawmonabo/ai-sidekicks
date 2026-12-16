@@ -8,11 +8,10 @@
 import { useMemo, type ReactNode } from "react";
 
 import { callDaemon } from "#renderer/services/daemon/reply.js";
-import { MCP_NOTICE_STREAM } from "#shared/daemon/streams.js";
+import { inventoryCallsOver } from "#renderer/services/daemon/mcp/methods.js";
 import { unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js";
@@ -51,19 +50,7 @@ export function McpServersMount(): ReactNode {
  */
 function mcpServerOperationsOver(bridge: PlatformBridge): McpServerOperations {
   return {
-    listInventory: async (signal) =>
-      unwrapDaemonReply(await callDaemon(bridge, "mcp.server.list", {}, { signal })),
-    subscribeInventoryChanges: (onChange) =>
-      openReopeningSubscription({
-        signal: bridge.transportReconnect,
-        subject: MCP_NOTICE_STREAM,
-        open: (deliver, onEnded) =>
-          bridge.daemon.subscribe(MCP_NOTICE_STREAM, {}, deliver, onEnded),
-        onFrame: () => {
-          onChange();
-        },
-        onReopened: onChange,
-      }),
+    ...inventoryCallsOver(bridge),
     sendEnabled: async (request) =>
       unwrapDaemonReply(await callDaemon(bridge, "mcp.server.enabled.update", request)),
     sendToolOverride: async (request) =>

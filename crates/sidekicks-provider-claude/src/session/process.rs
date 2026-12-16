@@ -325,13 +325,20 @@ impl ClaudeCodeProcess {
             })
             .transpose()
             .map_err(ClaudeLaunchError::Spawn)?;
-        let RecordedChild { mut child, record } =
-            match spawn_recorded_child(spawner, child_records, command, secret).await {
-                Ok(spawned) => spawned,
-                Err(error) => {
-                    return Err(compose_spawn_failure(error, &launch.working_folder).await);
-                }
-            };
+        let RecordedChild { mut child, record } = match spawn_recorded_child(
+            spawner,
+            child_records,
+            command,
+            secret,
+            |_, _| Ok(()),
+        )
+        .await
+        {
+            Ok(spawned) => spawned,
+            Err(error) => {
+                return Err(compose_spawn_failure(error, &launch.working_folder).await);
+            }
+        };
         let identity = ProviderProcessIdentity {
             process_id: child.id().ok_or_else(|| {
                 ClaudeLaunchError::Spawn(io::Error::other(

@@ -25,6 +25,9 @@
 // all arms share, and `lib/wire/strings.ts` the string reader every wire reader uses.
 
 import {
+  validateAgentRunRecoveryRequestedPayload,
+  validateAgentRunRecoveryResolvedPayload,
+  type RunStateStreamEvent,
   validateAgentRunRolledBackEvent,
   validateRunStateChangeEvent,
   type AgentRunRolledBackEvent,
@@ -49,8 +52,8 @@ import {
   runStateStreamArmFor,
 } from "../daemon/session/event/stream-kinds.js";
 
-/** What the `agent.run.subscribe` stream delivers: a state change, or the forward rollback row. */
-export type RunStateStreamDelivery = RunStateChangeEvent | AgentRunRolledBackEvent;
+/** What the `agent.run.subscribe` stream delivers: a state change, rollback or recovery. */
+export type RunStateStreamDelivery = RunStateStreamEvent;
 
 /**
  * One change of a narrowed run stream's frame as the fixture composes it, carrying the beat's
@@ -154,7 +157,7 @@ export function projectRunStreamChange(
 /** Finds one queue row by its queue item id, or `undefined` where there is none. */
 type QueueRowLookup = (queueItemId: string) => Readonly<Record<string, unknown>> | undefined;
 
-/** The `agent.run.subscribe` arms: a state transition, or the forward rollback row. */
+/** The `agent.run.subscribe` arms: transitions, rollback and recovery changes. */
 function projectRunStateStreamBeat(
   event: ProjectedSessionEvent,
 ): RunStreamProjection<RunStateStreamDelivery> {
@@ -166,6 +169,16 @@ function projectRunStateStreamBeat(
       `"${event.kind}" is not a kind the run-state stream ` +
         `carries, so it has no registered arm to project into.`,
     );
+  }
+  if (arm === "recovery-requested" || arm === "recovery-resolved") {
+    const payload = event.payload ?? {};
+    const disagreement = refuseSessionDisagreement(event, payload);
+    if (disagreement !== undefined) {
+      return disagreement;
+    }
+    return arm === "recovery-requested"
+      ? projectThroughRegisteredShape(validateAgentRunRecoveryRequestedPayload, event, payload)
+      : projectThroughRegisteredShape(validateAgentRunRecoveryResolvedPayload, event, payload);
   }
   return arm === "rollback" ? projectRollback(event) : projectStateChange(event);
 }

@@ -1,5 +1,6 @@
 import { act, renderHook } from "@testing-library/react";
 import { describe, expect, it, onTestFinished, vi } from "vitest";
+import type { AgentId } from "@ai-sidekicks/contracts/agent/definition";
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type {
@@ -10,6 +11,7 @@ import type {
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
 import { PROJECT_CLONE_STREAM } from "#shared/daemon/streams.js";
+import type { FilePathRef } from "#shared/preload-api.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { DraftStore } from "#renderer/store/drafts.js";
 import { SessionStoreRegistry } from "#renderer/store/session/registry.js";
@@ -20,6 +22,7 @@ import {
   offScreenRowLimit,
   readsNothing,
 } from "#test/helpers/session/store/fixtures.js";
+import { UnsettledClone, type CloneSubmission } from "./clone/submit.js";
 import { sessionDestinationActs, sessionDraftAt } from "./destination-acts.js";
 import { useSessionStartFlight } from "./hooks/useSessionStartFlight.js";
 import type { NewSessionProject } from "./new-session/control-contract.js";
@@ -33,7 +36,7 @@ const LEAD: SessionLead = {
 };
 
 const CREATED: SessionCreateResponse = {
-  agentId: "019b793b-7b60-75e5-8510-ada11a5ac0df" as SessionCreateResponse["agentId"],
+  agentId: "019b793b-7b60-75e5-8510-ada11a5ac0df" as AgentId,
   executionMode: "boundRoot",
   isReplay: false,
   sessionId: "019b793b-7b60-75e5-8510-ada11a5ac0de" as SessionId,
@@ -56,11 +59,11 @@ function openDraft(bridge: PlatformBridge, project?: NewSessionProject) {
     sessionStoreRegistry.disposeAll();
   });
   const context = { frameStore, draftStore, sessionStoreRegistry, bridge };
-  const destinations = sessionDestinationActs(context);
+  const destinations = sessionDestinationActs(context, vi.fn());
   if (project === undefined) {
     destinations.openDraft(undefined);
   } else {
-    destinations.openClone(project);
+    destinations.openClone(project, true);
   }
   const { route } = frameStore.getState();
   if (route.kind !== "draft") {
@@ -136,7 +139,19 @@ describe("a draft's first send", () => {
   });
 
   it("changes the key with speed and permission, and holds a send if the level differs", async () => {
+    let recorded = false;
     const { bridge, calls } = bridgeAnswering(async (call, passThrough) => {
+      if (call.method === "session.create.read") {
+        return {
+          session: recorded ? { ...CREATED, isReplay: true, permissionLevel: "ask" } : null,
+        };
+      }
+      if (call.method === "agent.config.update") {
+        return {};
+      }
+      if (call.method === "session.permissionLevel.update") {
+        return { level: "readonly" };
+      }
       if (call.method !== "session.create") {
         return await passThrough();
       }
@@ -157,16 +172,63 @@ describe("a draft's first send", () => {
       });
       expect(outcome).toMatchObject({ status: "refused", refusal: { code: "permission-changed" } });
     });
-    const keys = calls.map((call) => (call.params as SessionCreateRequest).clientIdempotencyKey);
+    const keys = calls
+      .filter((call) => call.method === "session.create")
+      .map((call) => (call.params as SessionCreateRequest).clientIdempotencyKey);
     expect(new Set(keys).size).toBe(3);
+    expect(calls.filter((call) => call.method === "session.create.read")).toStrictEqual(
+      keys.slice(0, 2).map((clientIdempotencyKey) => ({
+        method: "session.create.read",
+        params: { clientIdempotencyKey },
+      })),
+    );
     expect(start.promote).toHaveBeenCalledTimes(1);
+
+    // A lost reply after commit leaves one session. Apply the edits to that session.
+    const retry = openDraft(bridge);
+    await act(async () => {
+      expect((await startSession({ ...retry, request: ask })).status).toBe("refused");
+      recorded = true;
+      const result = await startSession({
+        ...retry,
+        request: { ...fast, permissionLevel: "readonly" },
+      });
+      expect(result.status).toBe("served");
+    });
+    expect(calls.slice(-4)).toMatchObject([
+      { method: "session.create" },
+      { method: "session.create.read" },
+      { method: "agent.config.update", params: { agentId: CREATED.agentId, outputSpeed: "fast" } },
+      {
+        method: "session.permissionLevel.update",
+        params: { sessionId: CREATED.sessionId, level: "readonly" },
+      },
+    ]);
+    expect(retry.promote).toHaveBeenCalledTimes(1);
   });
 
   it("finishes a canceled clone without waiting for a directory change or taking focus", async () => {
     const projectId = "019b793b-7b60-75e5-8510-ada11a5ac0df" as ProjectId;
     const provisioning = { ...CREATED, shape: "project", state: "provisioning" };
     let attached = false;
+    const abandoned = new UnsettledClone();
+    let starts = 0;
     const { bridge, calls } = bridgeAnswering(async (call, passThrough) => {
+      if (call.method === "project.clone.start") {
+        starts += 1;
+        if (starts === 1) {
+          // Cancel closes the picker before the start reply, which never reaches it.
+          abandoned.cancel();
+          throw new Error("The clone start reply was lost.");
+        }
+        if (starts === 2) {
+          throw new Error("The next reply was lost after starting.");
+        }
+        return { projectId };
+      }
+      if (call.method === "project.clone.cancel") {
+        return {};
+      }
       if (call.method === "session.create") {
         return provisioning;
       }
@@ -181,33 +243,62 @@ describe("a draft's first send", () => {
         return passThrough();
       }
       expect(request).toStrictEqual({ projectId });
-      deliver({ state: "canceled", projectId });
+      deliver({ state: "canceled", projectId, step: attached ? "largeFiles" : "clone" });
       return release;
     });
-    const start = openDraft(canceled, { projectId, name: "Source" });
+    const onCloned = vi.fn<CloneSubmission["onCloned"]>();
+    const parentFolder = "clone-parent" as FilePathRef;
+    const url = "https://example.org/team/Source.git";
+    const submission: CloneSubmission = {
+      bridge: canceled,
+      frameStore: new WindowStore({ initialRoute: { kind: "sessions" } }),
+      preview: Promise.resolve({
+        status: "served",
+        value: { folder: "/code", destination: "/code/Source", source: "setting" },
+        fileRefs: { "/code": parentFolder },
+      }),
+      url,
+      isCurrent: () => false,
+      onCloned,
+    };
+    await abandoned.submit(submission);
+    const { clientIdempotencyKey } = calls[0]?.params as { clientIdempotencyKey: string };
+    expect(calls).toStrictEqual([
+      { method: "project.clone.start", params: { url, clientIdempotencyKey, parentFolder } },
+      { method: "project.clone.cancel", params: { kind: "start", clientIdempotencyKey } },
+    ]);
+    expect(onCloned).not.toHaveBeenCalled();
+
+    // A deliberate new press gets a fresh key. Recovery still works after navigating away.
+    await new UnsettledClone().submit(submission);
+    expect(calls).toHaveLength(4);
+    expect(calls[2]?.params).not.toEqual(calls[0]?.params);
+    expect(calls[3]).toStrictEqual(calls[2]);
+    expect(onCloned).toHaveBeenCalledExactlyOnceWith({ projectId, name: "Source" }, false);
+    const start = openDraft(canceled, onCloned.mock.calls[0]?.[0]);
     await act(async () => {
       const first = startSession(start);
-      sessionDestinationActs(start.context).openDraft(undefined);
+      sessionDestinationActs(start.context, vi.fn()).openDraft(undefined);
       const { route } = start.context.frameStore.getState();
       expect((await first).status).toBe("served");
       expect(start.context.frameStore.getState().route).toStrictEqual(route);
       const store =
         start.context.sessionStoreRegistry.peek(CREATED.sessionId) ??
         expect.fail("The submitted clone opened no session.");
-      const clone =
-        cloningSessionFor(start.context, store, undefined) ??
+      const waitForProject =
+        cloningSessionFor(start.context, store, undefined)?.waitForProject ??
         expect.fail("A cloning session lost its pending project.");
-      const waits = await Promise.all([clone.waitForProject(), clone.waitForProject()]);
+      const waits = await Promise.all([waitForProject(), waitForProject()]);
       for (const outcome of waits) {
         expect(outcome).toMatchObject({ status: "refused", refusal: { code: "clone-canceled" } });
       }
       expect(release).toHaveBeenCalledTimes(1);
 
-      // The same status after attachment belongs to a later canceled large-file pull.
+      // A canceled large-file pull leaves the attached session ready to use.
       attached = true;
-      expect((await clone.waitForProject()).status).toBe("served");
+      expect((await waitForProject()).status).toBe("served");
     });
-    expect(calls[0]?.params).toMatchObject({
+    expect(calls.find((call) => call.method === "session.create")?.params).toMatchObject({
       binding: { kind: "project", projectId, executionMode: "boundRoot" },
     });
     expect(release).toHaveBeenCalledTimes(2);

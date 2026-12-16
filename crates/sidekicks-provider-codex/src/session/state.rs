@@ -6,13 +6,13 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use std::sync::Arc;
 use std::time::Duration;
 
+use crate::agent_list::CodexCallbackTools;
 use futures::future::{BoxFuture, Shared};
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
@@ -129,6 +129,10 @@ pub(crate) struct CodexUnechoedSteers {
 /// Everything the driver keeps for one live Codex session. The session's task holds it and every
 /// change to it is made there, in the order the session's frames and calls arrive.
 pub(crate) struct CodexSessionRecord {
+    /// The access setting Codex persists on the conversation.
+    pub(crate) daybreak_enabled: bool,
+    /// The number of managed plugin IDs excluded by the last config or settings update.
+    pub(crate) excluded_plugin_count: usize,
     /// The session.
     pub(crate) session_id: SessionId,
     /// The session's lead agent, whose goal the conversation's own goal is.
@@ -147,6 +151,8 @@ pub(crate) struct CodexSessionRecord {
     /// The conversation's turn ids, oldest first; a fork position N is entry N - 1. Uncapped, since
     /// dropping the head would shift every later position.
     pub(crate) turn_boundaries: Vec<String>,
+    /// The number of retained turns at the most recent cut awaiting a context report.
+    pub(crate) pending_context_cut: Option<usize>,
     /// The turn each of the person's messages started, by the message's id, for an undo's cut.
     pub(crate) turn_id_by_client_message_id: HashMap<String, String>,
     /// The person's messages a cut of the conversation took, by id, so a retried undo reads them
@@ -307,6 +313,9 @@ pub(crate) struct InterruptedRouteMemoryFull;
 impl CodexSessionRecord {
     /// The record of a conversation just established, under the profile its settings ask for.
     pub(crate) fn new(established: CodexEstablishedConversation) -> Self {
+        if let Some(hooks) = &established.thread_settings.agent_hooks {
+            hooks.bind_lead(&established.thread_id);
+        }
         Self {
             session_id: established.session_id,
             lead_agent_id: established.lead_agent_id,
@@ -316,6 +325,7 @@ impl CodexSessionRecord {
             binding_id: established.binding_id,
             provider_account_id: established.provider_account_id,
             turn_boundaries: established.turn_boundaries,
+            pending_context_cut: None,
             turn_id_by_client_message_id: HashMap::new(),
             cut_client_message_ids: HashSet::new(),
             permission_profiles: CodexThreadPermissionProfiles::established(
@@ -323,6 +333,11 @@ impl CodexSessionRecord {
             ),
             fallback_level: None,
             is_fallback_level_owed: false,
+            excluded_plugin_count: established
+                .thread_settings
+                .skill_pack
+                .disabled_plugin_ids()
+                .len(),
             thread_settings: established.thread_settings,
             is_config_fork_owed: false,
             model_for_config_fork: None,
@@ -330,6 +345,7 @@ impl CodexSessionRecord {
             execution_posture: established.execution_posture,
             session_mode: established.session_mode,
             output_speed_request: established.output_speed_request,
+            daybreak_enabled: false,
             declared_output_speed: established.declared_output_speed,
             reasoning_effort: established.reasoning_effort,
             thread_paths: established.thread_paths,
@@ -367,10 +383,13 @@ impl CodexSessionRecord {
     }
 
     /// The callback tools the session asked for, which each new spawn of it installs again.
-    pub(crate) fn callback_tools(&self) -> Vec<SessionCallbackTool> {
+    pub(crate) fn callback_tools(&self) -> CodexCallbackTools {
         self.daemon_tool_servers
             .as_ref()
-            .map_or_default(|held| held.callback_tools().to_vec())
+            .map_or_default(|held| CodexCallbackTools {
+                agent_hooks: Arc::default(),
+                ..held.callback_tools.clone()
+            })
     }
 
     /// The run of the live turn `turn_id`, if it is live.

@@ -15,8 +15,8 @@ use futures::future::BoxFuture;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::run::control::{
-    AgentQueueItemCancel, AgentQueueItemCreate, AgentQueueItemList, AgentQueueItemReorder,
-    AgentQueueItemSubscribe,
+    AgentChildRunSteer, AgentQueueItemCancel, AgentQueueItemCreate, AgentQueueItemList,
+    AgentQueueItemReorder, AgentQueueItemSubscribe,
 };
 use sidekicks_contracts::run::queue::summary::{
     AgentQueueItemSubscribeRequest, RunQueueStreamFrame,
@@ -94,6 +94,15 @@ pub(crate) fn register_run_queue(
     registry: &mut MethodRegistryBuilder,
     methods: &RunQueueMethods,
 ) -> Result<(), RegistrationError> {
+    let queue = Arc::clone(&methods.queue);
+    registry.register::<AgentChildRunSteer, _>(move |request, context: HandlerContext| {
+        let queue = Arc::clone(&queue);
+        async move {
+            let device_id = context.calling_device(AgentChildRunSteer::DESCRIPTOR.method)?;
+            Ok(queue.steer_child(request, device_id).await?)
+        }
+        .boxed()
+    })?;
     let queue = Arc::clone(&methods.queue);
     registry.register::<AgentQueueItemCreate, _>(move |request, context: HandlerContext| {
         let queue = Arc::clone(&queue);

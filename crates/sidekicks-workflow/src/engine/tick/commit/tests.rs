@@ -1,3 +1,4 @@
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -51,6 +52,7 @@ const RUN_STARTED_AT: &str = "2026-10-02T00:00:00.000Z";
 /// the payload store its turns write through.
 pub(super) struct TurnHarness {
     pub(super) database: TestDatabase,
+    pub(super) pool: DatabaseReadPool,
     pub(super) appender: SessionEventAppender,
     pub(super) writer: Arc<DatabaseWriter>,
     pub(super) record: RunEngineRecord,
@@ -191,11 +193,14 @@ async fn a_turn_is_one_write_in_report_order() {
     let skip_event = refused.skipped(&again, &empty_payload(), &empty_payload(), instant(t4));
     refused.readied(&ready, artifact_payload(refused_artifact), skip_event);
     let failure = refused
-        .append(&harness.appender, &harness.record, [])
+        .append(&harness.appender, &harness.pool, &harness.record, [])
         .await
         .expect_err("a second row for one step refuses the write");
     assert!(
-        matches!(failure.error, SessionEventEmitError::Append(_)),
+        matches!(
+            *failure.error,
+            super::TurnWriteError::Event(SessionEventEmitError::Append(_))
+        ),
         "{:?}",
         failure.error
     );
@@ -278,7 +283,7 @@ async fn a_reused_skip_names_its_source_and_never_drops_its_payloads() {
     let mut refused = harness.commit();
     refused.skipped(&skip, &input_ref, &reused_output, at);
     let failure = refused
-        .append(&harness.appender, &harness.record, [])
+        .append(&harness.appender, &harness.pool, &harness.record, [])
         .await
         .expect_err("a second row for one step refuses the write");
     assert_eq!(failure.artifact_ids, Vec::<ArtifactId>::new());
@@ -322,6 +327,7 @@ async fn a_replaced_kept_artifact_is_answered_once_its_write_commits(#[case] wri
         )
         .expect("the test keeps a value");
     let completed = StepReportKind::Settled(StepSettlement::Completed {
+        publication: None,
         outputs: vec![Vec::new()],
         cost: None,
         log_lines: Vec::new(),
@@ -372,11 +378,13 @@ async fn a_replaced_kept_artifact_is_answered_once_its_write_commits(#[case] wri
             (before, Vec::new(), None),
             (commit, Vec::new(), Some(&harness.record)),
         ];
-        RunTurnCommit::append_together(writes, &harness.appender)
+        RunTurnCommit::append_together(writes, &harness.appender, &harness.pool)
             .await
             .map(|mut committed| committed.remove(1))
     } else {
-        commit.append(&harness.appender, &harness.record, []).await
+        commit
+            .append(&harness.appender, &harness.pool, &harness.record, [])
+            .await
     };
     match written {
         Ok(committed) => {
@@ -412,6 +420,7 @@ impl TurnHarness {
             None,
         );
         Self {
+            pool: DatabaseReadPool::new(database.path(), 0),
             database,
             appender,
             writer,
@@ -481,7 +490,7 @@ impl TurnHarness {
     /// Commits `commit` with no step left live beside what it readied.
     pub(super) async fn append(&self, commit: RunTurnCommit) -> RunTurnCommitted {
         commit
-            .append(&self.appender, &self.record, [])
+            .append(&self.appender, &self.pool, &self.record, [])
             .await
             .expect("the turn's write commits")
     }

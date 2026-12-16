@@ -81,7 +81,7 @@ impl WebAddressMessage {
                 (
                     kind,
                     &moment.display_name,
-                    &moment.state_word,
+                    moment.state_word.as_str(),
                     &moment.moment_id,
                     &moment.created_at,
                 )
@@ -89,7 +89,8 @@ impl WebAddressMessage {
             AttentionItem::Notify(notify) => (
                 MessageKind::NotifyStep,
                 &notify.display_name,
-                &notify.state_word,
+                // The web address gets the title alone. The optional body stays in the banner.
+                notify.state_word.as_str().lines().next()?,
                 &notify.moment_id,
                 &notify.created_at,
             ),
@@ -101,12 +102,12 @@ impl WebAddressMessage {
                 (SubjectType::Run, workflow_run_id.text())
             }
         };
-        let text = format!("{} · {}", name.as_str(), state.as_str());
+        let text = format!("{} · {state}", name.as_str());
         Some(Self {
             content: text.clone(),
             text,
             kind,
-            state: state.as_str().to_owned(),
+            state: state.to_owned(),
             subject: MessageSubject {
                 subject_type,
                 id: id.as_str().to_owned(),

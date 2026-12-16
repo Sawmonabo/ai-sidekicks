@@ -12,6 +12,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::plan::PlanHoldEndedReason;
 use sidekicks_contracts::question::QuestionCanceledReason;
+use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
@@ -23,21 +24,20 @@ use crate::run::engine::errors::RunEngineError;
 use crate::run::provider_choice::held::HeldChoiceAnswers;
 use crate::run::provider_choice::run_end::read_open_choice_settlements;
 use crate::run::read::RunStateReader;
-use crate::run::state_change::{RunStateChange, RunWriteCompanions};
+use crate::run::state_change::RunWriteCompanions;
 
-/// Adds to `companions`, the write of `change`, a run's end, the settle of every held question,
+/// Adds the settlements of the held questions left behind by this turn to the enclosing write,
 /// holding plan `plan_holds` reads and unsettled choice of the run but the choices the companions
 /// settle, a choice whose answer `held_answers` holds as taken settled by that answer, each guarded
 /// on the state it was read in. Fails as the read fails or an event cannot be drafted.
-pub(crate) async fn settle_held_requests_at_run_end(
+pub(crate) async fn settle_held_requests(
     pool: &DatabaseReadPool,
     plan_holds: &Arc<dyn PlanHolds>,
     held_answers: &HeldChoiceAnswers,
-    change: &RunStateChange,
+    run_id: RunId,
+    end: RunState,
     companions: &mut RunWriteCompanions,
 ) -> Result<(), RunEngineError> {
-    let run_id = change.run_id;
-    let end = RunState::from(change.entry.state());
     let is_interrupted = end == RunState::Interrupted;
     let settled_choices = companions.settled_choices.clone();
     let read_holds = Arc::clone(plan_holds);

@@ -1,7 +1,6 @@
 import type { WorkflowNewRunHoldState } from "@ai-sidekicks/contracts/workflow/run/new-run-hold";
 
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
+import { WorkflowRefusal } from "./WorkflowRefusal.js";
 import { Switch } from "#renderer/components/Switch/Switch.js";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 import type { WorkflowCallState } from "../hooks/useWorkflowCall.js";
@@ -43,11 +42,10 @@ export function RunsStrip(props: {
         {nextWaitingWords(nextWaiting)}
       </ActionButton>
       {nextWaiting.kind === "failed" && props.isRunPageOpen ? (
-        <InlineRefusal
-          code={nextWaiting.refusal.code}
-          detail={nextWaiting.refusal.detail}
-          action={<TryAgainButton onPress={props.readAttentionAgain} />}
-          attempt={nextWaiting.refusal}
+        <WorkflowRefusal
+          action="load pending runs"
+          refusal={nextWaiting.refusal}
+          onTryAgain={props.readAttentionAgain}
         />
       ) : null}
       {pause?.held === true ? (
@@ -56,7 +54,7 @@ export function RunsStrip(props: {
         </span>
       ) : null}
       {feedState.kind === "failed" ? (
-        <InlineRefusal {...feedState.refusal} />
+        <WorkflowRefusal action="follow runs" refusal={feedState.refusal} />
       ) : (
         <PauseSwitch pause={pause} act={pauseAct} onSetPaused={props.onSetPaused} />
       )}
@@ -94,7 +92,12 @@ function PauseSwitch(props: {
         disabled={pause === undefined || act.kind === "sending"}
         onCheckedChange={props.onSetPaused}
       />
-      {act.kind === "refused" ? <InlineRefusal {...act.refusal} /> : null}
+      {act.kind === "refused" ? (
+        <WorkflowRefusal
+          action={isPaused ? "resume new runs" : "pause new runs"}
+          refusal={act.refusal}
+        />
+      ) : null}
     </span>
   );
 }

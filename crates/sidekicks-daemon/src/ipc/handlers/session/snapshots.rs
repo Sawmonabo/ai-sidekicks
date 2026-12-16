@@ -16,13 +16,12 @@ use sidekicks_contracts::session::restore::{
     SessionSnapshotList, SessionSnapshotListRequest, SessionSnapshotListResponse,
     SessionSnapshotSummary,
 };
-use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
-use sidekicks_session::auto_title::first_words_after_before;
+use sidekicks_session::checkpoints::snapshot_name;
 use sidekicks_session::checkpoints::store::kept::list_checkpoints;
 use sidekicks_session::run::superseded::SupersededTurnsReadError;
 use sidekicks_store::database::connection::read_pool::{
@@ -146,7 +145,9 @@ fn read_snapshots(
         }
         SessionShape::Project => {}
     }
-    let checkpoints = list_checkpoints(&snapshot, read_damaged_from_sequence, session_id)?;
+    let mut checkpoints = list_checkpoints(&snapshot, read_damaged_from_sequence, session_id)?;
+    // Cloud applications have their own files-only undo on the task.
+    checkpoints.retain(|stored| !stored.checkpoint.is_bring_back());
     let sequences: Vec<i64> = checkpoints
         .iter()
         .map(|stored| i64::from(stored.checkpoint.message_sequence))
@@ -170,11 +171,7 @@ fn read_snapshots(
         let SessionEvent::UserMessageSent(prompt) = event else {
             return Err(SnapshotListError::NotAPrompt { sequence });
         };
-        let name = NonEmptyText::new(format!(
-            "Before {}",
-            first_words_after_before(prompt.message.as_str(), &prompt.first_words)
-        ))
-        .expect("a name that starts with `Before` is never empty");
+        let name = snapshot_name(&prompt);
         snapshots.push(SessionSnapshotSummary {
             snapshot_id: stored.checkpoint.checkpoint_id,
             name,

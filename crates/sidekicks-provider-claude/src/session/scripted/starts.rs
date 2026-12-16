@@ -435,6 +435,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
         _working_directory: PathBuf,
         _provider_account_id: ProviderAccountId,
         _definitions: Vec<SubagentDefinition>,
+        _pack: Arc<sidekicks_provider::driver::session_pack::SkillPack>,
     ) -> BoxFuture<'static, Result<ClaudeSessionListing, ClaudeLaunchError>> {
         async { Err(spawn_failure("no session listing scripted")) }.boxed()
     }

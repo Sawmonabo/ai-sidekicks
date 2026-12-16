@@ -1,4 +1,4 @@
-import { useLayoutEffect, useMemo, useRef, useState } from "react";
+import { useContext, useLayoutEffect, useMemo, useRef, useState } from "react";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 
@@ -17,7 +17,8 @@ import { useProjectList } from "#renderer/store/projects/hooks/useProjectList.js
 import { canUseProjectFolder, projectLists } from "#renderer/store/projects/list.js";
 import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
-import { sessionDestinationActs } from "../destination-acts.js";
+import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
+import { PendingClonesContext } from "../SessionDestinationsProvider.js";
 import { NewSessionControl } from "../new-session/components/NewSessionControl.js";
 import { sessionRowsChangeAt } from "../rows/list-row.js";
 import { sessionDirectoryRows } from "../rows/session-directory-rows.js";
@@ -30,9 +31,9 @@ const NO_SESSIONS: readonly SessionListEntry[] = [];
 
 /** One live directory for the picker, search and rows. Opening the picker probes no folders. */
 export function SessionList(
-  props: Pick<ScreenContext, "bridge" | "frameStore" | "draftStore">,
+  props: Pick<ScreenContext, "bridge" | "frameStore">,
 ): React.JSX.Element {
-  const { bridge, frameStore, draftStore } = props;
+  const { bridge, frameStore } = props;
   const current = useWindowStore(frameStore, (state) => routeSessionId(state.route));
   const isOpen = useWindowStore(frameStore, (state) => state.sessionsTrackList === "sessions");
   const { directory, recheckDirectory } = useAttention();
@@ -43,10 +44,8 @@ export function SessionList(
   const [query, setQuery] = useState("");
   const search = useRef<HTMLInputElement>(null);
   const scroll = useDrawOverlayScrollbar<HTMLDivElement>();
-  const destinations = useMemo(
-    () => sessionDestinationActs({ frameStore, draftStore }),
-    [frameStore, draftStore],
-  );
+  const destinations = useSessionDestinations();
+  const pending = useContext(PendingClonesContext);
   useLayoutEffect(() => {
     if (isOpen && frameStore.getState().newSessionPicker === undefined) {
       search.current?.focus({ preventScroll: true });
@@ -118,7 +117,20 @@ export function SessionList(
           destinations={destinations}
           recentProjects={recentProjects}
         />
-        {sessions.length === 0 ? (
+        {pending
+          .filter(({ project }) => project.name.toLowerCase().includes(query.toLowerCase()))
+          .map(({ project, draftId }) => (
+            <button
+              key={draftId}
+              className="meridian-session-list__fold"
+              type="button"
+              onClick={() => frameStore.navigate({ kind: "draft", draftId })}
+            >
+              <span className="meridian-session-list__name">{project.name}</span>
+              <span className="meridian-session-list__tally">New session</span>
+            </button>
+          ))}
+        {sessions.length === 0 && pending.length === 0 ? (
           <SessionListNothing directory={directory} onReadAgain={recheckDirectory} />
         ) : null}
         {directory.status === "served" && directory.chatCount > 0 ? (

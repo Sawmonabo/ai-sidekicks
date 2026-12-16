@@ -288,6 +288,7 @@ async fn a_run_naming_an_older_workspace_is_placed_there_not_in_the_newest(
             let parent = fixture.bind_parent_run(older, &second, &parent_folder, PARENT_ROWS_AT);
             fixture.bind_parent_run(older, &second, &sibling_folder, SIBLING_BOUND_AT);
             context.parent_run = Some(ParentRun {
+                workflow_run_id: None,
                 run_id: parent,
                 workspace_id: Some(older),
             });
@@ -333,6 +334,7 @@ async fn a_run_naming_a_workspace_the_session_does_not_hold_is_refused_not_found
     match naming {
         WorkspaceNaming::StartedIn => {
             context.parent_run = Some(ParentRun {
+                workflow_run_id: None,
                 run_id: test_run_id(),
                 workspace_id: Some(absent),
             });
@@ -370,6 +372,7 @@ async fn a_helper_binds_at_its_parents_root_leaving_the_held_move_for_the_parent
     let helper = test_run_id();
     let mut context = run_context(helper, None);
     context.parent_run = Some(ParentRun {
+        workflow_run_id: None,
         run_id: parent,
         workspace_id: Some(workspace_id),
     });

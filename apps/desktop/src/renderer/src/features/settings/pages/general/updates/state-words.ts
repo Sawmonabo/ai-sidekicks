@@ -1,5 +1,5 @@
 // The words the update block draws for the updater's state, its path and its reported failure.
-import type { UpdateFailedStep, UpdateState } from "#shared/preload-api.js";
+import type { UpdateFailedStep, UpdateSelfBlock, UpdateState } from "#shared/preload-api.js";
 
 import { figurePart, type FigureSentencePart } from "#renderer/lib/figure-sentence.js";
 import { formatDate, formatRelativeTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
@@ -47,6 +47,7 @@ export function updatePathStepOf(
   state: UpdateState,
 ): (typeof UPDATE_PATH_STEPS)[number] | undefined {
   switch (state.status) {
+    case "unavailable":
     case "idle":
     case "checking":
       return undefined;
@@ -74,6 +75,8 @@ export function updateStateLine(
   clockLocale: string,
 ): readonly FigureSentencePart[] {
   switch (state.status) {
+    case "unavailable":
+      return updateUnavailableLine(state.cannotUpdateItself);
     case "idle":
       return ["The newest version seen is ", figurePart("wire", runningVersion)];
     case "checking":
@@ -116,4 +119,19 @@ export function lastCheckedLine(
       formatZonedDateTime(lastCheckedAt, clockLocale),
     ),
   ];
+}
+
+function updateUnavailableLine(reason: UpdateSelfBlock): readonly FigureSentencePart[] {
+  switch (reason.kind) {
+    case "noUpdater":
+      return ["This install cannot update itself"];
+    case "packageManager":
+      return [
+        "This install cannot update itself. Run ",
+        figurePart("wire", reason.command),
+        " to get the newest version.",
+      ];
+    case "outsideApplications":
+      return ["This install cannot update itself. Move the app to Applications, then check again."];
+  }
 }

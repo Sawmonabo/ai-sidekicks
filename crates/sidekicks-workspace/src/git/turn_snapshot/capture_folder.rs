@@ -178,9 +178,7 @@ impl CaptureFolder {
     // carried first, from each old name oldest first, so no folder opens at the new name while an
     // old one holds the repository's captures, and a stored old common folder reads the newest
     // one's objects. A name on a carry whose move's write is out waits for it, so nothing is
-    // renamed for a move that is then refused. A folder or name on a carry that could not be made
-    // is refused with its cause unless this ask makes it, so no folder opens at a name the carry
-    // would rename onto.
+    // renamed for a move that is then refused.
     async fn locate(
         packing: &CapturePacking,
         owner: &Path,
@@ -197,11 +195,6 @@ impl CaptureFolder {
             });
         }
         let carries = packing.carries();
-        // Asked by its path before it resolves, since the path may resolve only once the carry can
-        // be made.
-        while let Some(unmade) = carries.unmade_at(repository, lineage_id) {
-            carries.ask(&unmade).await?;
-        }
         let name = capture_folder_name(lineage_id, repository).await?;
         let captures = owner.join(CAPTURES_SEGMENT);
         loop {
@@ -218,7 +211,6 @@ impl CaptureFolder {
                     });
                 }
                 Some(PendingCarry::Awaited(write)) => drop(write.lock().await),
-                Some(PendingCarry::Unmade(unmade)) => carries.ask(&unmade).await?,
                 Some(PendingCarry::Written(carry)) => {
                     let to = captures.join(carry.new_name());
                     for old_name in carry.old_names() {

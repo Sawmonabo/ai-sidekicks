@@ -179,6 +179,8 @@ refusal_codes! {
     /// Sending to the cloud refused because the provider needs a GitHub remote and the project has
     /// none.
     CloudGithubRemoteRequired = "cloud.githubRemoteRequired" (FailedPrecondition, 409);
+    /// Git could not apply any part of this attempt, or the worktree could not be imported.
+    CloudTaskApplyFailed = "cloud.task.applyFailed" (FailedPrecondition, 409);
     /// A diff read for an attempt the cloud task does not have.
     CloudTaskAttemptMissing = "cloud.task.attemptMissing" (NotFound, 404);
     /// A diff read for a cloud session, which has no diff.
@@ -592,8 +594,11 @@ refusal_codes! {
     /// A change the session's state does not take: a `provisioning` session is neither archived,
     /// closed nor converted, and a `purgeRequested` one, being deleted, takes no change.
     SessionChangeRefused = "session.changeRefused" (FailedPrecondition, 409);
-    /// An undo or its dry run named a checkpoint whose turn a later undo cut away, so the history
-    /// it stands in no longer exists.
+    /// An undo names a checkpoint in an unreadable part of the session's log.
+    SessionCheckpointDamaged = "session.checkpoint.damaged" (FailedPrecondition, 409);
+    /// The undo point names no checkpoint of the session.
+    SessionCheckpointNotFound = "session.checkpoint.notFound" (NotFound, 404);
+    /// A later undo cut away the checkpoint's turn.
     SessionCheckpointSuperseded = "session.checkpoint.superseded" (FailedPrecondition, 409);
     /// A conversion stopped after the repository was attached.
     SessionConversionIncomplete = "session.conversion.incomplete" (Internal, 500);
@@ -604,21 +609,15 @@ refusal_codes! {
     /// conversion's `repoMountId`), or a folder outside the chat's place, which never changes
     /// (`reason: folderInAnotherPlace`, with the chat's `place`).
     SessionConversionRefused = "session.conversion.refused" (FailedPrecondition, 409);
-    /// A `session.draft.update` whose `expectedRevision` is not the draft's current revision:
-    /// another save, or a message a Stop or an interrupt put back, changed the draft since.
+    /// A save, Stop or interrupt changed the draft since the client's expected revision.
     SessionDraftRevisionStale = "session.draft.revisionStale" (Aborted, 409);
-    /// An `EventCursor` a session event or transcript read names cannot be decoded to a log
-    /// position.
+    /// The event or transcript cursor names no position in the session log.
     SessionEventCursorUnresolvable = "session.event.cursorUnresolvable" (InvalidArgument, 400);
-    /// The session's provider did not take a `session.goal.update` or `session.goal.clear`, so the
-    /// goal stands as it was (`data.fields`: `fallbackAction`, the provider's words where it gave
-    /// any).
+    /// The provider refused a goal change. Its reason is in the fallbackAction field.
     SessionGoalNotApplied = "session.goal.notApplied" (FailedPrecondition, 409);
-    /// `session.group.create` or `session.group.rename` named a group another group of the
-    /// session's project already holds, ignoring case.
+    /// The project already has a group with this name, ignoring case.
     SessionGroupNameTaken = "session.group.nameTaken" (AlreadyExists, 409);
-    /// `session.group.create`, `session.group.move` or `session.create`'s `groupId` asked to put a
-    /// chat in a group, or a session in a group of another project.
+    /// A chat cannot join a group, and a project session requires a group in its project.
     SessionGroupRefused = "session.group.refused" (InvalidArgument, 422);
     /// A write to a session whose history is degraded or damaged, at the wire for a call naming the
     /// session and at the append for any of its events (`data.fields`: `sessionId`, `recovery`).
@@ -626,16 +625,14 @@ refusal_codes! {
     /// `session.link.remove` named a link the daemon wrote from an event (`started`, `copiedFrom`,
     /// `messaged`, `asked`, `mentioned`), which records what happened.
     SessionLinkNotRemovable = "session.link.notRemovable" (FailedPrecondition, 409);
-    /// A message, a steer or a queued message whose first token is `/clear`, `/reset` or `/new`,
-    /// refused before any of it reaches the provider, since a session is never reset in place.
+    /// A send or steer started with /clear, /reset or /new, which reset a session in place.
     SessionMessageResetRefused = "session.message.resetRefused" (InvalidArgument, 422);
     /// The session's provider refused a message at its turn's start or as a steer as longer than
     /// its own limit, so none of it reached the conversation (`data.fields`:
     /// `SessionMessageTooLargeDetails`): a driver raises it to the queue, which hands the message
     /// back to the person.
     SessionMessageTooLarge = "session.message.tooLarge" (ResourceExhausted, 413);
-    /// A mode the session's provider refused to move to, sent on `session.mode.update`: the mode
-    /// stays where it was.
+    /// The provider declined the requested mode, leaving the current mode in place.
     SessionModeNotOffered = "session.mode.notOffered" (InvalidArgument, 422);
     /// Session does not exist.
     SessionNotFound = "session.notFound" (NotFound, 404);
@@ -646,13 +643,17 @@ refusal_codes! {
     /// naming the session and at the append for any of its events but the pass's own; retry
     /// (`data.fields`: `sessionId`).
     SessionRebuilding = "session.rebuilding" (Unavailable, 503);
-    /// `session.recovery.continue` or `session.recovery.delete` named a session the refusal does
-    /// not fit.
+    /// The requested recovery action does not apply to the named session.
     SessionRecoveryRefused = "session.recovery.refused" (FailedPrecondition, 409);
+    /// An undo could not complete a step. Its reason identifies the failure.
+    SessionRestoreFailed = "session.restore.failed" (FailedPrecondition, 409);
+    /// The provider's conversation file is missing.
+    SessionRestoreFileGone = "session.restore.fileGone" (FailedPrecondition, 409);
+    /// The provider no longer holds the message the undo targets.
+    SessionRestoreMessageMissing = "session.restore.messageMissing" (FailedPrecondition, 409);
     /// Raised by `session.reviewNote.update` and `session.reviewNote.add`.
     SessionReviewNoteNotFound = "session.reviewNote.notFound" (NotFound, 404);
-    /// A `session.search` `afterCursor` the daemon did not write, one written for another query, or
-    /// one whose search the daemon no longer holds.
+    /// The cursor does not belong to the requested search or the search has expired.
     SessionSearchCursorUnresolvable = "session.search.cursorUnresolvable" (InvalidArgument, 400);
     /// The model refused a `session.sideQuestion.ask` question, so no answer lands (`data.fields`:
     /// `sessionId`, `sideQuestionId`, `cause`, the refusal as the provider gave it).
@@ -672,15 +673,19 @@ refusal_codes! {
     /// branch is gone too, so the tree cannot be rebuilt, nothing being written (`data.fields`:
     /// `SessionWorktreeBranchGoneDetails`).
     SessionWorktreeBranchGone = "session.worktree.branchGone" (FailedPrecondition, 409);
-    /// A save would rename a folder of ours onto a name another folder of ours already holds in the
-    /// same place.
+    /// The skill file cannot be opened.
+    SkillFileUnreadable = "skill.fileUnreadable" (FailedPrecondition, 409);
+    /// A create key already belongs to a different request.
+    SkillIdempotencyConflict = "skill.idempotencyConflict" (InvalidArgument, 422);
+    /// Another skill holds that folder name.
     SkillNameTaken = "skill.nameTaken" (AlreadyExists, 409);
-    /// A skill's name is longer than the name limit of a provider the skill is on
-    /// (`data.fields`: `SkillNameTooLongDetails`).
+    /// The skill name exceeds a selected provider's limit.
     SkillNameTooLong = "skill.nameTooLong" (InvalidArgument, 422);
-    /// `skill.update` refused a path in the folder it would save, or `agent.queueItem.create`
-    /// refused a picked skill whose name and folder match no row of `skill.list`, or, for an agent
-    /// whose provider keeps its own skill list, no skill that list names in that folder.
+    /// No skill holds the requested id.
+    SkillNotFound = "skill.notFound" (NotFound, 404);
+    /// The file is not UTF-8 text.
+    SkillNotUtf8 = "skill.notUtf8" (FailedPrecondition, 409);
+    /// A path is invalid or a picked skill is absent from the list.
     SkillPathRefused = "skill.pathRefused" (InvalidArgument, 422);
     /// A write to a skill was refused.
     SkillWriteRefused = "skill.writeRefused" (FailedPrecondition, 409);

@@ -140,11 +140,7 @@ impl RunQueue {
         items: &[QueueItemRecord],
     ) -> Result<(), QueueError> {
         let mut run_ids: Vec<RunId> = Vec::new();
-        for run_id in items
-            .iter()
-            .filter(|item| item.child_handle.is_none())
-            .filter_map(|item| item.target_run_id)
-        {
+        for run_id in items.iter().filter_map(|item| item.target_run_id) {
             if !run_ids.contains(&run_id) {
                 run_ids.push(run_id);
             }

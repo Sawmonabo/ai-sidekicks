@@ -132,7 +132,7 @@ async fn a_start_whose_hook_rows_codex_does_not_list_lets_its_conversation_go() 
         let method = sent["method"].as_str().unwrap_or_default().to_owned();
         match method.as_str() {
             "config/read" => {
-                script.answer(&sent, &json!({"config": {}, "origins": {}, "layers": []}))
+                script.answer(&sent, &json!({"config": {}, "origins": {}, "layers": []}));
             }
             "configRequirements/read" => script.answer(&sent, &json!({"requirements": null})),
             "thread/start" => script.answer(
@@ -315,14 +315,14 @@ async fn resume_on_second_service(
         }
     };
     let (mut task, _) = session.task.split();
-    let resume = establishment.resume_in_place(
+    let resume = Box::pin(establishment.resume_in_place(
         &mut task,
         Arc::clone(&second.service),
         mint_runtime_binding_id(),
         function_legs,
         false,
         || async { false },
-    );
+    ));
     // The registry holds the first service, so the reads of the person's denies reach its script.
     let first_script = &mut session.scripted.script;
     let resume = async {

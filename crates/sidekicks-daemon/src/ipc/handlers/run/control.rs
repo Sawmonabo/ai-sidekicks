@@ -10,8 +10,8 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::run::control::{
-    AgentRunIntervene, AgentRunPause, AgentRunRefusalChoiceResolve, AgentRunResume,
-    AgentRunUsageCreditsChoiceResolve,
+    AgentRunIntervene, AgentRunPause, AgentRunRecoveryResolve, AgentRunRefusalChoiceResolve,
+    AgentRunResume, AgentRunUsageCreditsChoiceResolve,
 };
 use sidekicks_contracts::run::events::InterventionActor;
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
@@ -24,6 +24,8 @@ use super::calling_person;
 
 /// What the run control methods act through.
 pub(crate) struct RunControlServices {
+    /// Resolves the question raised by a resumed conversation.
+    pub(crate) recovery: Arc<super::recovery::RunRecovery>,
     /// Records, accepts and dispatches interventions.
     pub(crate) interventions: Arc<InterventionService>,
     /// Pauses and resumes runs.
@@ -41,6 +43,15 @@ pub(crate) fn register_run_control(
     registry: &mut MethodRegistryBuilder,
     services: &RunControlServices,
 ) -> Result<(), RegistrationError> {
+    let recovery = Arc::clone(&services.recovery);
+    registry.register::<AgentRunRecoveryResolve, _>(move |request, context: HandlerContext| {
+        let recovery = Arc::clone(&recovery);
+        async move {
+            let device = context.calling_device(AgentRunRecoveryResolve::DESCRIPTOR.method)?;
+            Ok(recovery.resolve(request, device).await?)
+        }
+        .boxed()
+    })?;
     let interventions = Arc::clone(&services.interventions);
     registry.register::<AgentRunIntervene, _>(move |request, context: HandlerContext| {
         let interventions = Arc::clone(&interventions);

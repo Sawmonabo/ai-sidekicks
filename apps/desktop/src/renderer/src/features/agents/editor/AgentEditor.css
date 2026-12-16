@@ -1,0 +1,110 @@
+.meridian-agent-editor {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) minmax(19rem, 35%);
+  flex: 1;
+  min-block-size: 0;
+}
+.meridian-agent-fields,
+.meridian-agent-stack,
+.meridian-agent-binding,
+.meridian-agent-field,
+.meridian-agent-try {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--meridian-space-2);
+  min-inline-size: 0;
+}
+.meridian-agent-fields {
+  max-inline-size: 58rem;
+  margin-inline: auto;
+  gap: var(--meridian-space-5);
+}
+.meridian-agent-fields code {
+  font-family: var(--meridian-font-mono);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+}
+.meridian-agent-editor .meridian-agent-stack > button {
+  align-self: flex-start;
+}
+.meridian-agents .meridian-agent-head h1:not(:has(+ .meridian-agent-count)) {
+  flex: 1;
+}
+.meridian-agent-text {
+  --meridian-text-box-padding: var(--meridian-space-3);
+  border: 1px solid var(--meridian-edge-strong);
+  background: var(--meridian-surface);
+  border-radius: var(--meridian-radius-md);
+  font-size: var(--meridian-text-sm);
+}
+.meridian-agent-value {
+  white-space: pre-wrap;
+}
+.meridian-agent-output {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-block-size: 15rem;
+  min-inline-size: 0;
+  overflow: hidden;
+}
+.meridian-agent-try > * {
+  flex-shrink: 0;
+}
+.meridian-agent-choice {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  cursor: pointer;
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  color: var(--meridian-text);
+  font: inherit;
+  background: var(--meridian-surface);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+}
+.meridian-agent-choice:hover {
+  background: var(--meridian-hover);
+}
+.meridian-agent-choice[aria-pressed="true"] {
+  color: var(--meridian-accent-text);
+  border-color: var(--meridian-accent);
+}
+.meridian-agent-hue {
+  inline-size: var(--meridian-space-3);
+  block-size: var(--meridian-space-3);
+  border-radius: 50%;
+}
+.meridian-agent-binding {
+  padding-block: var(--meridian-space-3);
+  border-block-start: 1px solid var(--meridian-edge);
+}
+.meridian-agent-axes,
+.meridian-agent-tool-options {
+  display: grid;
+  gap: var(--meridian-space-3);
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 13rem), 1fr));
+}
+.meridian-agent-tool-options {
+  gap: var(--meridian-space-2);
+}
+.meridian-agent-try {
+  min-block-size: 0;
+  overflow: auto;
+  gap: var(--meridian-space-4);
+  padding: var(--meridian-space-5);
+  border-inline-start: 1px solid var(--meridian-edge);
+  background: var(--meridian-surface-sunken);
+}
+@container agents (max-width:48rem) {
+  .meridian-agent-editor {
+    grid-template-columns: 100%;
+    grid-template-rows: minmax(0, 1fr) minmax(0, 35%);
+  }
+  .meridian-agent-try {
+    border-inline-start: 0;
+    border-block-start: 1px solid var(--meridian-edge);
+    padding: var(--meridian-space-3);
+  }
+}

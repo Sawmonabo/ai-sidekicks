@@ -26,6 +26,21 @@ export interface ArtifactPayloadRead {
   /** The first reply, whose manifest and version every window was read against. */
   readonly reply: ArtifactReadResponse;
   readonly content: ArtifactPayloadText;
+  /** The original bytes, for a picture or a file whose contents are binary. */
+  readonly bytes: Uint8Array;
+}
+
+/** A picture, a PDF preview, or one window of a stored version for a viewer. */
+export interface ArtifactPage {
+  readonly reply: ArtifactReadResponse;
+  readonly body:
+    | { readonly kind: "picture"; readonly bytes: Uint8Array }
+    | {
+        readonly kind: "page";
+        readonly text: string;
+        readonly isBinary: boolean;
+        readonly hasNext: boolean;
+      };
 }
 
 /**
@@ -41,17 +56,25 @@ export async function readArtifactPayload(
   if (first.status === "refused") {
     return first;
   }
-  const reply = first.value;
-  if (reply.payload !== undefined) {
+  return completePayload(read, artifactId, first.value);
+}
+
+async function completePayload(
+  read: ArtifactReadCall,
+  artifactId: ArtifactId,
+  reply: ArtifactReadResponse,
+): Promise<DaemonReply<ArtifactPayloadRead>> {
+  if (reply.payload?.length === reply.manifest.size) {
     return {
       status: "served",
-      value: { reply, content: decodeArtifactPayloadText(reply.payload) },
+      value: { reply, bytes: reply.payload, content: decodeArtifactPayloadText(reply.payload) },
     };
   }
   // Too large for one message: read it window by window, the version the first reply named.
   const size = reply.manifest.size;
   const joined = new Uint8Array(size);
-  for (let offset = 0; offset < size; offset += ARTIFACT_CHUNK_MAX_BYTES) {
+  if (reply.payload !== undefined) joined.set(reply.payload);
+  for (let offset = reply.payload?.length ?? 0; offset < size; offset += ARTIFACT_CHUNK_MAX_BYTES) {
     const length = Math.min(ARTIFACT_CHUNK_MAX_BYTES, size - offset);
     const windowReply = await read({
       artifactId,
@@ -67,7 +90,72 @@ export async function readArtifactPayload(
     }
     joined.set(bytes, offset);
   }
-  return { status: "served", value: { reply, content: decodeArtifactPayloadText(joined) } };
+  return {
+    status: "served",
+    value: { reply, bytes: joined, content: decodeArtifactPayloadText(joined) },
+  };
+}
+
+// The next window starts three bytes before the requested end. A UTF-8 scalar crossing
+// that boundary belongs to the earlier window, including its last three bytes at most.
+const PAGE_BYTES = ARTIFACT_CHUNK_MAX_BYTES - 3;
+
+/** Read only the displayed page. Subsequent pages pin the first reply's version. */
+export async function readArtifactPage(
+  read: ArtifactReadCall,
+  artifactId: ArtifactId,
+  page: number,
+  version: number | undefined,
+): Promise<DaemonReply<ArtifactPage>> {
+  const offset = page * PAGE_BYTES;
+  const result = await read({
+    artifactId,
+    ...(version === undefined ? {} : { version }),
+    payloadSelection: { kind: "range", offset, length: ARTIFACT_CHUNK_MAX_BYTES },
+  });
+  if (result.status === "refused") return result;
+  const reply = result.value;
+  const bytes = reply.payload;
+  if (bytes?.length !== Math.min(reply.manifest.size - offset, ARTIFACT_CHUNK_MAX_BYTES)) {
+    return unreadablePayload();
+  }
+  const preview = reply.pdfPreview;
+  if (reply.naturalSize !== undefined || preview !== undefined) {
+    let picture = bytes;
+    if (preview !== undefined || bytes.length !== reply.manifest.size) {
+      const full =
+        preview === undefined
+          ? await completePayload(read, artifactId, reply)
+          : await readArtifactPayload(read, preview.firstPageArtifactId);
+      if (full.status === "refused") return full;
+      picture = full.value.bytes;
+    }
+    return { status: "served", value: { reply, body: { kind: "picture", bytes: picture } } };
+  }
+  const start = page === 0 ? 0 : boundary(bytes, 0);
+  const end = boundary(bytes, PAGE_BYTES);
+  const visible = bytes.subarray(start, end);
+  const content = decodeArtifactPayloadText(visible);
+  return {
+    status: "served",
+    value: {
+      reply,
+      body: {
+        kind: "page",
+        text: content.status === "text" ? content.text : visible.join(" "),
+        isBinary: content.status === "opaque",
+        hasNext: offset + end < reply.manifest.size,
+      },
+    },
+  };
+}
+
+function boundary(bytes: Uint8Array, index: number): number {
+  let position = index;
+  while (position < Math.min(bytes.length, index + 3) && ((bytes[position] ?? 0) & 0xc0) === 0x80) {
+    position++;
+  }
+  return Math.min(bytes.length, position);
 }
 
 function unreadablePayload(): DaemonReply<never> {

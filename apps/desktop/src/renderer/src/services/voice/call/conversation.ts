@@ -1,0 +1,172 @@
+import type { VoiceMode } from "@ai-sidekicks/contracts/machine/settings";
+import { CALL_RATE, type CaptureMessage } from "../capture/frames.js";
+import { Microphone } from "../capture/microphone.js";
+import { captureFailure, type RecordingTarget, type VoiceFailure } from "../recording.js";
+import { CallPeer } from "./peer.js";
+import { HeldSpeech, Playback } from "./playback.js";
+
+/** A live conversation outlives the composer. The microphone belongs to one press at a time. */
+export class Conversation {
+  readonly #target: RecordingTarget;
+  readonly #context = new AudioContext({ sampleRate: CALL_RATE });
+  readonly #output = this.#context.createMediaStreamDestination();
+  readonly #queue: Request[];
+  readonly #ended: (failure: VoiceFailure | undefined, held: HeldSpeech[]) => void;
+  #peer: CallPeer | undefined;
+  #connected = false;
+  #playing = false;
+  #microphone: Microphone | undefined;
+  #mode: VoiceMode | undefined;
+  #hold: Request | undefined;
+  #disposed = false;
+
+  constructor(
+    target: RecordingTarget,
+    held: HeldSpeech[],
+    ended: (failure: VoiceFailure | undefined, held: HeldSpeech[]) => void,
+  ) {
+    this.#target = target;
+    this.#queue = held.map((speech) => ({ speech }));
+    this.#ended = ended;
+  }
+
+  connect(): void {
+    if (this.#peer || this.#disposed) return;
+    this.#peer = new CallPeer(this.#target, this.#output, {
+      connected: () => {
+        this.#connected = true;
+        this.#playNext();
+      },
+      ended: (failure) => this.#finish(failure),
+    });
+    void this.#context
+      .resume()
+      .then(() => this.#peer?.connect())
+      .catch(() => this.#drop());
+  }
+
+  silence(): void {
+    this.#peer?.silence();
+  }
+
+  async begin(mode: VoiceMode): Promise<void> {
+    if (this.#microphone || this.#disposed) return;
+    this.#mode = mode;
+    if (mode === "hold") {
+      this.#hold = {
+        speech: new HeldSpeech(),
+        playback: new Playback(this.#context, () => this.#drop()),
+      };
+    }
+    const microphone = new Microphone(this.#context, (frame) => {
+      if (this.#microphone === microphone) this.#record(frame);
+    });
+    this.#microphone = microphone;
+    try {
+      await microphone.open(mode, this.#output);
+    } catch (error) {
+      if (this.#microphone === microphone) {
+        this.#clearCapture();
+        this.#target.onFailure(captureFailure(error));
+      }
+      return;
+    }
+    if (this.#microphone !== microphone) return;
+    this.#target.onListening(mode);
+    this.connect();
+    this.#playNext();
+  }
+
+  stop(): void {
+    this.#microphone?.stop();
+  }
+
+  cancel(): void {
+    if (this.#mode === "hold") this.#clearCapture();
+  }
+
+  dispose(): void {
+    if (this.#disposed) return;
+    this.#disposed = true;
+    this.#clearCapture();
+    this.#peer?.dispose();
+    for (const { playback } of this.#queue) playback?.dispose();
+    for (const track of this.#output.stream.getTracks()) track.stop();
+    void this.#context.close();
+  }
+
+  #record(frame: CaptureMessage): void {
+    switch (frame.kind) {
+      case "audio":
+        this.#target.onLevel(frame.level);
+        if (frame.samples) this.#hold?.speech.add(frame.samples, frame.level);
+        break;
+      case "limit":
+        this.stop();
+        break;
+      case "noSound":
+        this.#clearCapture();
+        this.#target.onFailure({ reason: "noSound" });
+        break;
+      case "overflow":
+        this.#drop();
+        break;
+      case "finished": {
+        const hold = this.#hold;
+        if (hold?.speech.heard) {
+          this.#queue.push(hold);
+          this.#hold = undefined;
+        } else if (hold) {
+          this.#target.onFailure({ reason: "noSpeech" });
+        }
+        this.#clearCapture();
+        this.#playNext();
+        break;
+      }
+    }
+  }
+
+  #playNext(): void {
+    if (!this.#connected || this.#disposed || this.#playing) return;
+    const next = this.#queue[0];
+    if (!next) {
+      if (this.#mode === "tap") this.#microphone?.ready();
+      return;
+    }
+    this.#playing = true;
+    const playback = (next.playback ??= new Playback(this.#context, () => this.#drop()));
+    void playback
+      .play(next.speech, this.#output, () => {
+        this.#queue.shift();
+        this.#playing = false;
+        this.#playNext();
+      })
+      .catch(() => this.#drop());
+  }
+
+  #clearCapture(): void {
+    this.#microphone?.dispose();
+    this.#microphone = undefined;
+    this.#mode = undefined;
+    this.#hold?.playback?.dispose();
+    this.#hold = undefined;
+    this.#target.onListening(undefined);
+  }
+
+  #drop(): void {
+    this.#finish({ reason: "notSent" });
+  }
+
+  #finish(failure?: VoiceFailure): void {
+    if (this.#disposed) return;
+    const held = this.#queue.map((request) => request.speech);
+    if (this.#hold?.speech.heard) held.push(this.#hold.speech);
+    this.dispose();
+    this.#ended(failure, held);
+  }
+}
+
+interface Request {
+  readonly speech: HeldSpeech;
+  playback?: Playback;
+}

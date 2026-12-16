@@ -92,6 +92,28 @@ impl EngineQueue {
 }
 
 impl InterruptQueue for EngineQueue {
+    fn stop_queued_child(&self, run_id: RunId) -> BoxFuture<'_, Result<bool, InterruptQueueError>> {
+        use crate::run::state_change::{RunStateChange, RunWriteCompanions};
+        use sidekicks_contracts::run::control::StopTrigger;
+        use sidekicks_contracts::run::state::RunState;
+        use sidekicks_provider::run::state_entry::RunStateEntry;
+        async move {
+            let mut change = RunStateChange::new(
+                run_id,
+                RunStateEntry::Stopped {
+                    intended_close: None,
+                    trigger: Some(StopTrigger::StopAll),
+                },
+            );
+            change.expected_state = Some(RunState::Queued);
+            self.engine
+                .transition(change, RunWriteCompanions::default())
+                .await?;
+            Ok(true)
+        }
+        .boxed()
+    }
+
     fn send_now(
         &self,
         send: SendNow,

@@ -168,6 +168,14 @@ macro_rules! workflow_run {
             /// When it started.
             #[garde(dive)]
             pub started_at: WireInstant,
+            /// The latest completed summary step's text, absent until one succeeds.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "NonEmptyText")]
+            pub summary: Option<NonEmptyText>,
             $($own)*
         }
     };
@@ -202,9 +210,15 @@ macro_rules! workflow_run_shapes {
             #[schemars(inline)]
             #[garde(allow_unvalidated)]
             pub struct $read {
-                /// The first run of the run's chain; its own id on a first run.
+                /// The first run of its chain, absent once that run has been deleted.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "WorkflowChainRoot")]
                 #[garde(dive)]
-                pub chain_root: WorkflowChainRoot,
+                pub chain_root: Option<WorkflowChainRoot>,
                 /// True for a run in a project's repository, which records its checkout and
                 /// snapshot points so `Open in Review` opens its changes; false for a chat's run in
                 /// the chat's own folder and a `None` run.
@@ -526,6 +540,7 @@ pub struct WorkflowRunReadRequest {
         },
         "then": {
             "type": "object",
+            "required": ["chainRoot"],
             "properties": { "chainRoot": {
                 "type": "object",
                 "properties": { "runId": { "const": { "$data": "2/workflowRunId" } } },
@@ -610,7 +625,11 @@ impl WorkflowRunReadResponse {
                 "only a finished run whose checkout was captured is reviewed",
             ));
         }
-        if has_chain_question && chain_root.run_id != *workflow_run_id {
+        if has_chain_question
+            && chain_root
+                .as_ref()
+                .is_none_or(|root| root.run_id != *workflow_run_id)
+        {
             return Err(garde::Error::new(
                 "the chain's question sits on the chain's first run",
             ));

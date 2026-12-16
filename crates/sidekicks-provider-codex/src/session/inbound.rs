@@ -194,6 +194,11 @@ pub(crate) enum CodexSessionCall {
         /// Where the wait's own answer channel goes.
         reply: oneshot::Sender<oneshot::Receiver<CodexTurnWaitAnswer>>,
     },
+    /// Updates the installed pack and schedules a fork for changes to native switches.
+    RefreshSkills {
+        /// Whether this conversation needs a new command listing.
+        reply: oneshot::Sender<Result<bool, CodexError>>,
+    },
     /// Runs the fork onto a changed config the session owes, once the caller claimed its slot.
     ConfigFork {
         /// Where `true` goes once the session moved onto the fork, `false` when it owed none or a
@@ -225,6 +230,20 @@ pub(crate) enum CodexSessionCall {
         /// Where the speed a turn that already ended settled at goes, or the start's failure.
         reply: oneshot::Sender<Result<Option<CodexSettledOutputSpeed>, CodexError>>,
     },
+    /// Releases notifications once the resumed record's missing steps are stored.
+    ReleaseResumed {
+        /// The steps whose starts the record already supplied.
+        written_item_ids: std::collections::BTreeSet<String>,
+        /// Whether the delivery hold stayed within its bounds.
+        reply: oneshot::Sender<
+            Result<(), super::resumed_delivery_hold::CodexResumedDeliveryHoldFailure>,
+        >,
+    },
+    /// Takes a closing conversation's handlers while all its helpers still have their roles.
+    ReadClosingHooks {
+        /// Each agent's own saved hooks, including those of resting helpers.
+        reply: oneshot::Sender<Vec<crate::hooks::agents::AgentHookTarget>>,
+    },
     /// Reads what a turn the daemon starts and `Allow once` act on.
     ReadSession {
         /// A conversation whose load the reading answers, the session's own when `None`.
@@ -252,6 +271,8 @@ pub(crate) enum CodexSessionCall {
         prior_emitted: UsageAxisCounts,
         /// The model its reopen named, else its node's, which its usage readings name.
         model: Option<String>,
+        /// The original role recorded on the thread.
+        role: Option<String>,
         /// The multi-agent tools its reopen reports it was started with.
         multi_agent_version: CodexMultiAgentVersion,
         /// Answered once it is restored.

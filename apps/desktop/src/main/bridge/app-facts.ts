@@ -16,11 +16,17 @@ import type { MainOperatingSystem } from "../operating-system/contract.js";
  * launch never hands a page an unchecked value.
  */
 export function readAppFacts(
-  operatingSystem: Pick<MainOperatingSystem, "platform" | "hasPrimarySelection" | "machineClock">,
+  operatingSystem: Pick<
+    MainOperatingSystem,
+    "platform" | "hasPrimarySelection" | "machineClock" | "microphoneSettings"
+  >,
 ): AppFacts {
   return {
     version: app.getVersion(),
     platform: operatingSystem.platform,
+    ...(operatingSystem.microphoneSettings === undefined
+      ? {}
+      : { microphoneSettings: operatingSystem.microphoneSettings }),
     arch: supportedArch(process.arch),
     hasPrimarySelection: operatingSystem.hasPrimarySelection,
     locale: app.getLocale(),

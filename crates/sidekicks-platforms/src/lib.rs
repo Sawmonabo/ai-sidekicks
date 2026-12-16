@@ -412,7 +412,9 @@ pub use posix::error_codes::{
     is_out_of_open_files, is_resource_busy,
 };
 #[cfg(unix)]
-pub use posix::file_facts::{entry_changed_at, file_facts, file_facts_of, file_mode_of};
+pub use posix::file_facts::{
+    allocated_file_bytes, entry_changed_at, file_facts, file_facts_of, file_mode_of,
+};
 #[cfg(all(unix, any(test, feature = "test-support")))]
 pub use posix::file_system::DOES_HELD_FILE_REFUSE_RENAME;
 #[cfg(all(unix, any(test, feature = "test-support")))]
@@ -423,7 +425,8 @@ pub use posix::file_system::{
 #[cfg(unix)]
 pub use posix::file_system::{
     CAN_RENAME_REPLACE_EMPTY_FOLDER, create_new_file, file_mode, has_file_mode, make_file_link,
-    make_folder_link, open_regular_file, remove_link, remove_tree, rename_replacing,
+    make_folder_link, open_regular_file, remove_link, remove_regular_file, remove_tree,
+    rename_replacing, replace_regular_file,
 };
 #[cfg(unix)]
 pub use posix::login_shell::{login_shell, name_as_login_shell};
@@ -542,7 +545,7 @@ pub use program_install_folders::{ProgramFolder, program_install_folders};
 pub use program_link::{ProgramLinkError, link_program};
 pub use program_start::{ProgramStart, program_start};
 pub use recreate_link::recreate_link;
-pub use regular_file_open::RegularFileOpen;
+pub use regular_file_open::{RegularFileOpen, ReplacementMode};
 pub use run_folder::{
     DaemonInstance, DaemonRunFolder, ISOLATED_HOME_OPTION, ISOLATED_SERVICE_MODE,
     IsolatedDaemonHome, RunFolderRefused, askpass_socket_path,
@@ -566,7 +569,7 @@ pub use shell_folder_start::ShellFolderProbe;
 pub use shell_folder_start::ShellFolderStart;
 pub use shell_line_command::{
     FALLBACK_LINE_SHELLS, LINE_SHELL_PROGRAMS, LineShellProgram, ULTIMATE_FALLBACK_LINE_SHELL,
-    command_shell, shell_line_command,
+    command_from_argv, command_shell, shell_line_argv, shell_line_command,
 };
 pub use shell_start::{DOES_SHELL_MODE_KEEP_ITS_FOLDER, SHELL_START_CONFIRMATION};
 pub use shell_start::{ShellLaunch, ShellStart, ShellStartError, describe_start_failure};
@@ -682,7 +685,9 @@ pub use windows::error_codes::{
     is_out_of_open_files, is_resource_busy,
 };
 #[cfg(target_os = "windows")]
-pub use windows::file_facts::{entry_changed_at, file_facts, file_facts_of, file_mode_of};
+pub use windows::file_facts::{
+    allocated_file_bytes, entry_changed_at, file_facts, file_facts_of, file_mode_of,
+};
 #[cfg(all(target_os = "windows", any(test, feature = "test-support")))]
 pub use windows::file_system::DOES_HELD_FILE_REFUSE_RENAME;
 #[cfg(all(target_os = "windows", any(test, feature = "test-support")))]
@@ -693,7 +698,8 @@ pub use windows::file_system::{
 #[cfg(target_os = "windows")]
 pub use windows::file_system::{
     CAN_RENAME_REPLACE_EMPTY_FOLDER, create_new_file, file_mode, has_file_mode, make_file_link,
-    make_folder_link, open_regular_file, remove_link, remove_tree, rename_replacing,
+    make_folder_link, open_regular_file, remove_link, remove_regular_file, remove_tree,
+    rename_replacing, replace_regular_file,
 };
 #[cfg(target_os = "windows")]
 pub use windows::input_wait::{may_wait_for_input, read_input_wait};

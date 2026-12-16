@@ -34,10 +34,12 @@ use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::SetOnce;
 
 use crate::DESCRIPTOR;
+use crate::compaction::bound::ClaudeCompaction;
 use crate::frame_routing::ClaudeThreadUsageTally;
 use crate::session::added_folders::ClaudeAddedFolderReports;
 use crate::session::answered_commands::{ClaudeAttachedAdvisor, ClaudeCommandChoices};
 use crate::session::mcp_server_readings::ClaudeMcpServerReadings;
+use crate::session::naming::ClaudeSessionTitles;
 use crate::session::permission_mode::ClaudePermissionModeRecord;
 use crate::session::process::ClaudeStreamFrame;
 use crate::session::process::account::ClaudeProcessAccount;
@@ -127,6 +129,8 @@ pub(crate) struct ClaudeSpawnBinding {
 pub(crate) struct ClaudeRequestedSpawn {
     /// The callback tools requested.
     pub(crate) callback_tools: Option<Vec<SessionCallbackTool>>,
+    /// The agents this process can call on another provider.
+    pub(crate) agent_pack: Vec<sidekicks_provider::driver::native_helpers::PackAgent>,
     /// The Settings values the app stored for the provider.
     pub(crate) row_values: ProviderRowValues,
 }
@@ -153,6 +157,8 @@ pub(crate) type ClaudeHeldCommandChoices = Shared<BoxFuture<'static, ClaudeComma
 /// await.
 #[derive(Clone, Debug)]
 pub(crate) struct ClaudeLiveSettings {
+    /// The process's compaction setting, including moves after launch.
+    pub(crate) compaction: ClaudeCompaction,
     /// The posture the session runs at; a relaunch starts at this one.
     pub(crate) execution_posture: Option<ExecutionPosture>,
     /// Whether the next turns build or plan; a fresh process builds.
@@ -181,6 +187,10 @@ pub(crate) struct ClaudeLiveSettings {
 
 /// A session whose Claude Code process is running, with the legs it was started with.
 pub(crate) struct LiveClaudeSession {
+    /// What this process itself fires on interruption.
+    pub(crate) interrupt_hooks: crate::hooks::interrupt::ClaudeInterruptHooks,
+    /// Names reported by this process, including echoes of the daemon's own requests.
+    pub(crate) titles: tokio::sync::Mutex<ClaudeSessionTitles>,
     /// The session.
     pub(crate) session_id: SessionId,
     /// The session's lead, which a relaunch resumes as.
@@ -211,8 +221,12 @@ pub(crate) struct LiveClaudeSession {
     /// came up, since the registry can move, until a switch the process acknowledged among its
     /// frames moves it; a rewind inherits it. Read and moved through its methods.
     pub(crate) account: ClaudeProcessAccount,
+    /// Keeps a change of model from racing a change to its compaction keys.
+    pub(crate) compaction_changes: tokio::sync::Mutex<()>,
     /// What the session runs with now.
     pub(crate) settings: Mutex<ClaudeLiveSettings>,
+    /// Whether this process starts a new conversation, before any reply.
+    pub(crate) is_new_conversation: bool,
     /// The process's permission mode, shared with the stream that takes its reports.
     pub(crate) permission_mode: Arc<ClaudePermissionModeRecord>,
     /// The build that runs the process, which a resume that found it already up answers.

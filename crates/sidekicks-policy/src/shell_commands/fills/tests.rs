@@ -256,7 +256,7 @@ fn save(line: &str, limit: usize) -> Vec<Result<(), FillRefusal>> {
 }
 
 fn launch(line: &str, shell: ShellGrammar) -> Result<String, RefusedFill> {
-    fills_of(line).fill_for_launch(&mut ShellLineReader::new(LIMIT), shell, &[])
+    fills_of(line).fill_for_launch(&mut ShellLineReader::new(LIMIT), shell, &[], &[])
 }
 
 fn grammar(program: &str) -> ShellGrammar {

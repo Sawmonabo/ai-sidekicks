@@ -43,6 +43,7 @@ import { clearThirdPartyNotices, thirdPartyNoticesPlugins } from "./build/third-
 import {
   DIAGRAM_WORKER_BUNDLE_NAME,
   MARKDOWN_WORKER_BUNDLE_NAME,
+  STRETCH_PROCESSOR_BUNDLE_NAME,
   RENDERER_DEV_CONTENT_SECURITY_POLICY,
   RENDERER_DEV_SERVER_PORT,
   WEBASSEMBLY_WORKER_DEV_CONTENT_SECURITY_POLICY,
@@ -120,6 +121,7 @@ const RENDERER_SOURCE_DIRECTORY = fileURLToPath(new URL("./src/renderer/src/", i
 
 /** The entries under the renderer's source root of the workers that run WebAssembly. */
 const DIAGRAM_WORKER_ENTRY = "components/Markdown/diagram/worker/entry.ts";
+const STRETCH_PROCESSOR_ENTRY = "services/voice/call/processor.ts";
 const MARKDOWN_WORKER_ENTRY = "components/Markdown/worker/entry.ts";
 
 /**
@@ -137,6 +139,8 @@ const PARSER_THREAD_WORKER_ENTRY = "@bruits/satteri-wasm32-wasi/wasi-worker-brow
  * run WebAssembly by their names.
  */
 const WORKER_BUNDLE_NAMES: Readonly<Record<string, string>> = {
+  [STRETCH_PROCESSOR_ENTRY]: STRETCH_PROCESSOR_BUNDLE_NAME,
+  "services/voice/capture/processor.ts": "capture-processor",
   [MARKDOWN_WORKER_ENTRY]: MARKDOWN_WORKER_BUNDLE_NAME,
   [DIAGRAM_WORKER_ENTRY]: DIAGRAM_WORKER_BUNDLE_NAME,
   "components/Markdown/diagram/png/entry.ts": "png-worker",
@@ -226,6 +230,7 @@ function parserThreadWorkerPlugin(): Plugin {
 const DEV_WEBASSEMBLY_WORKER_PATHS: readonly string[] = [
   `/src/${DIAGRAM_WORKER_ENTRY}`,
   `/src/${MARKDOWN_WORKER_ENTRY}`,
+  `/src/${STRETCH_PROCESSOR_ENTRY}`,
 ];
 
 /**

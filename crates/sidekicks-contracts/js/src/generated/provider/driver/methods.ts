@@ -8,6 +8,7 @@ import type { ProjectId } from "../../project.js";
 import type { SessionWaitingChange } from "../../session/controls/events.js";
 import type { PermissionLevel, SessionMode } from "../../session/controls/methods.js";
 import type { SessionId } from "../../session/id.js";
+import type { SessionCompactionBound } from "../../session/inspector.js";
 import type { ProviderId } from "../id.js";
 import type { ProviderMode, ProviderModel } from "./capabilities.js";
 import type { ProviderCommandListResponse } from "./commands.js";
@@ -171,9 +172,9 @@ export interface ProviderLeadReadResponse {
    */
   waitingChanges?: SessionWaitingChange[];
   /**
-   * The compaction threshold, in percent of the window, or `null` until the provider reports it.
+   * The model's window, threshold and known stops, or `null` until the provider reports them.
    */
-  boundPercent: number | null;
+  compaction: SessionCompactionBound | null;
   /**
    * The extra folders the person's own settings make writable in the sandbox.
    */

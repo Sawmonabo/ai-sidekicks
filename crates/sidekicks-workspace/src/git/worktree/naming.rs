@@ -314,7 +314,7 @@ pub(crate) fn read_taken_folder_line<'a>(stderr: &'a str, folder: &Path) -> Opti
 /// The tail a session's title words suggest, as the naming sources read them: shaped as typed,
 /// repeated `-` and `.` collapsed, a trailing `-`, `.` or `.lock` trimmed, and cut at a word break
 /// within [`DERIVED_NAME_MAX_CODE_POINTS`]. Empty when no usable words remain.
-pub(crate) fn suggest_tail_for(title_words: &str) -> String {
+pub fn suggest_tail_for(title_words: &str) -> String {
     let collapsed = collapse_repeats(&shape_typed_tail(title_words));
     trim_tail_end(cut_at_word_break(
         trim_tail_end(&collapsed),

@@ -87,7 +87,7 @@ export type WorkflowRunSummary =
        */
       waitCause?: never;
       /**
-       * Never present: only an account wait resumes itself.
+       * Never present: only account waits and timers resume themselves.
        */
       resumeAt?: never;
     }
@@ -155,7 +155,7 @@ export type WorkflowRunSummary =
        */
       waitCause?: never;
       /**
-       * Never present: only an account wait resumes itself.
+       * Never present: only account waits and timers resume themselves.
        */
       resumeAt?: never;
     }
@@ -220,7 +220,7 @@ export type WorkflowRunSummary =
            */
           liveStep?: WorkflowLiveStep;
           /**
-           * Never present: only an account wait resumes itself.
+           * Never present: only account waits and timers resume themselves.
            */
           resumeAt?: never;
         }
@@ -284,7 +284,7 @@ export type WorkflowRunSummary =
            */
           liveStep?: WorkflowLiveStep;
           /**
-           * Never present: only an account wait resumes itself.
+           * Never present: only account waits and timers resume themselves.
            */
           resumeAt?: never;
         }
@@ -348,7 +348,7 @@ export type WorkflowRunSummary =
            */
           liveStep?: WorkflowLiveStep;
           /**
-           * Never present: only an account wait resumes itself.
+           * Never present: only account waits and timers resume themselves.
            */
           resumeAt?: never;
         }
@@ -476,9 +476,73 @@ export type WorkflowRunSummary =
            */
           liveStep?: WorkflowLiveStep;
           /**
-           * Never present: only an account wait resumes itself.
+           * Never present: only account waits and timers resume themselves.
            */
           resumeAt?: never;
+        }
+      | {
+          waitCause: "timer";
+          /**
+           * The run.
+           */
+          workflowRunId: WorkflowRunId;
+          /**
+           * The session it lives in, which the row opens.
+           */
+          sessionId: SessionId;
+          /**
+           * The workflow it came from, since a list answers with runs nobody named.
+           */
+          definitionId: WorkflowDefinitionId;
+          /**
+           * That workflow's name.
+           */
+          definitionName: string;
+          /**
+           * How it was started.
+           */
+          mode: WorkflowRunMode;
+          /**
+           * The kind of trigger node that started it, which the trigger column reads.
+           */
+          triggerKind: WorkflowTriggerKind;
+          /**
+           * Who or what started it.
+           */
+          startedBy: WorkflowStartedBy;
+          /**
+           * When it started.
+           */
+          startedAt: WireInstant;
+          /**
+           * How many steps it has run.
+           */
+          stepCount: number;
+          /**
+           * What it cost, with the account that paid; absent where no provider was billed.
+           */
+          cost?: WorkflowCost;
+          /**
+           * The Keep mark the row shows.
+           */
+          keep: boolean;
+          /**
+           * The run's own summary line, which a `Write a summary` step writes; absent until one
+           * does.
+           */
+          summary?: string;
+          /**
+           * Never present: a waiting run has not ended.
+           */
+          durationMs?: never;
+          /**
+           * The step it is on.
+           */
+          liveStep?: WorkflowLiveStep;
+          /**
+           * When the timer fires.
+           */
+          resumeAt: WireInstant;
         }
     ) & {
       status: "waiting";
@@ -547,7 +611,7 @@ export type WorkflowRunSummary =
        */
       waitCause?: never;
       /**
-       * Never present: only an account wait resumes itself.
+       * Never present: only account waits and timers resume themselves.
        */
       resumeAt?: never;
     }
@@ -615,7 +679,7 @@ export type WorkflowRunSummary =
        */
       waitCause?: never;
       /**
-       * Never present: only an account wait resumes itself.
+       * Never present: only account waits and timers resume themselves.
        */
       resumeAt?: never;
     }
@@ -683,7 +747,7 @@ export type WorkflowRunSummary =
        */
       waitCause?: never;
       /**
-       * Never present: only an account wait resumes itself.
+       * Never present: only account waits and timers resume themselves.
        */
       resumeAt?: never;
     }
@@ -751,7 +815,7 @@ export type WorkflowRunSummary =
        */
       waitCause?: never;
       /**
-       * Never present: only an account wait resumes itself.
+       * Never present: only account waits and timers resume themselves.
        */
       resumeAt?: never;
     }
@@ -819,7 +883,7 @@ export type WorkflowRunSummary =
        */
       waitCause?: never;
       /**
-       * Never present: only an account wait resumes itself.
+       * Never present: only account waits and timers resume themselves.
        */
       resumeAt?: never;
     };
