@@ -279,6 +279,7 @@ fn insert_completed_session(
     let sent = SessionEvent::UserMessageSent(UserMessageSentPayload {
         session_id,
         queue_item_id: None,
+        client_idempotency_key: None,
         run_id: None,
         actor: FreeFormText::new("person".to_owned()).expect("a test actor"),
         device_id: None,

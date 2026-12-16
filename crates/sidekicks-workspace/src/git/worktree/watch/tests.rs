@@ -8,7 +8,7 @@ use notify::{Event, EventHandler, EventKind, NullWatcher};
 use rstest::rstest;
 use rusqlite::params;
 use sidekicks_contracts::repo::git_reads::{WorkingTreeChange, WorkingTreeChangeMode};
-use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceState};
+use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, VcsType, WorkspaceState};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_platforms::WallClockTimer;
@@ -149,6 +149,7 @@ impl Fixture {
 
     fn target(&self, folder: &Path) -> WatchTarget {
         WatchTarget {
+            vcs_type: VcsType::Git,
             folder: folder.to_path_buf(),
             repo_mount_id: self.mount,
             place: None,

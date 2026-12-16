@@ -179,21 +179,6 @@ export type AgentDefinitionResolutionRefusedDetails =
       modelId: string | null;
     }
   | {
-      reason: "effortUnsupported";
-      /**
-       * The definition.
-       */
-      definitionId: AgentDefinitionId;
-      /**
-       * The stored effort.
-       */
-      effort: string;
-      /**
-       * The model's efforts.
-       */
-      effortLevels: string[];
-    }
-  | {
       reason: "accountUnavailable";
       /**
        * The definition.
@@ -259,7 +244,7 @@ export interface AgentProviderBinding {
    */
   providerAccountId: ProviderAccountId | null;
   /**
-   * The effort, or `null` for the driver's default; checked when a run resolves.
+   * The requested effort, or `null` to leave the choice to the provider.
    */
   effort: string | null;
   /**

@@ -34,7 +34,6 @@ export type AgentBindingContinuity = "inPlace" | "brief";
 export type AgentBindingSwitchFailureReason =
   | "providerUnavailable"
   | "modelUnavailable"
-  | "effortUnavailable"
   | "accountUnavailable"
   | "outputSpeedUnavailable"
   | "interruptRefused"

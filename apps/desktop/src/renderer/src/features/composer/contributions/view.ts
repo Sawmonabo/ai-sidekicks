@@ -4,14 +4,23 @@
 
 import { createElement } from "react";
 
-import { registerComposer } from "#renderer/registries/composer/registry.js";
-import { MessageComposer } from "../Composer.js";
+import { draftConversation, registerComposer } from "#renderer/registries/composer/registry.js";
+import { firstComposition, promoteDraft } from "../draft-line/send/first.js";
+import { DraftComposer, MessageComposer } from "../Composer.js";
 import { ComposerRestingSpace } from "../components/ComposerRestingSpace.js";
 
 /** Fill the composer registry. The owner string appears in duplicate-claim errors. */
 export function registerComposerView(): void {
   registerComposer("composer", {
     open: (props) => createElement(MessageComposer, props),
+    promote: promoteDraft,
+    draft: (props) => createElement(DraftComposer, props),
+    draftMessages: (props) => {
+      const composition = firstComposition(props);
+      return composition === undefined
+        ? null
+        : draftConversation.renderer()?.(composition.messages);
+    },
     resting: () => createElement(ComposerRestingSpace),
   });
 }

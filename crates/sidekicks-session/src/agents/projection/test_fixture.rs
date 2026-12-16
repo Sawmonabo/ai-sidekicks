@@ -101,7 +101,7 @@ pub fn binding_changed(
     )
 }
 
-/// The switch `switch_id` of `agent_id`, which stays on `from`, failed for want of its effort.
+/// The switch `switch_id` of `agent_id`, which stays on `from`, failed for want of its model.
 pub fn binding_change_failed(
     session_id: SessionId,
     agent_id: &str,
@@ -112,12 +112,12 @@ pub fn binding_change_failed(
         "agent.providerBinding.changeFailed",
         &json!({
             "switchId": switch_id,
-            "reason": "effortUnavailable",
+            "reason": "modelUnavailable",
             "sessionId": session_id,
             "agentId": agent_id,
             "actor": "device-1",
             "from": from,
-            "attempted": { "effort": "max" },
+            "attempted": { "modelId": "missing", "largerWindow": null },
         }),
     )
 }

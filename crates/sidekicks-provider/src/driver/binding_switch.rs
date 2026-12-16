@@ -1,33 +1,44 @@
-//! The check an agent's provider switch passes before it is accepted: every axis the switch names
-//! is held against the target driver and its model catalog, and the answer is where the switch
-//! applies on that provider; and the options a switch lands, its own laid over the agent's.
+//! The boundary, effort and context window of a binding switch. The provider decides an explicit
+//! effort. Its model catalog guides the default when moving to another model.
 
 use sidekicks_contracts::agent::definition::AgentId;
-use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
+use sidekicks_contracts::agent::definition::binding::{
+    AUTO_EFFORT, AgentProviderBinding, ProviderToken,
+};
 use sidekicks_contracts::agent::provider_binding::{
     AgentBindingSwitchBoundary, AgentBindingSwitchTarget,
 };
 use sidekicks_contracts::provider::declaration::{ProviderOptionSetting, ProviderOptionSettings};
 use sidekicks_contracts::provider::driver::capabilities::find_provider_model_row;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::integer::SafeInt;
 
 use crate::driver::capabilities::DriverCapabilityFlag;
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::params_and_results::{LeadBindingCheckParams, ListModelsParams};
 use crate::driver::error_causes::ProviderAxisInvalid;
 use crate::driver::registry::ProviderRegistry;
-use crate::driver::session_control::RequestedEffort;
 
-/// Checks every axis `target` names against the provider it lands on before anything of the
-/// switch is spent, and answers where the switch applies: the end of the run in flight when the
-/// provider moves, else the widest boundary of the axes it names.
+/// The target facts resolved together from a switch and its provider's catalog.
+#[derive(Debug, PartialEq, Eq)]
+pub struct CheckedBindingSwitch {
+    /// The earliest boundary where every requested change can be made.
+    pub applies_at: AgentBindingSwitchBoundary,
+    /// The effort the switch commits, including the choice carried on a model move.
+    pub effort: Option<ProviderToken>,
+    /// The target model's window in tokens when the catalog reports it.
+    pub context_window: Option<SafeInt<1>>,
+}
+
+/// Checks the target provider, options, speed and window before a switch is accepted or applied.
+/// A move to another provider keeping the current model requires that provider to list it.
 pub async fn check_binding_switch(
     providers: &ProviderRegistry,
     agent_id: AgentId,
     session_id: SessionId,
     current: &AgentProviderBinding,
     target: &AgentBindingSwitchTarget,
-) -> Result<AgentBindingSwitchBoundary, DriverError> {
+) -> Result<CheckedBindingSwitch, DriverError> {
     let provider = target
         .provider_name
         .as_ref()
@@ -49,13 +60,19 @@ pub async fn check_binding_switch(
     if let Some(target_options) = &target.options {
         driver.check_lead_binding(LeadBindingCheckParams {
             agent_id,
-            model_id: model_id.clone(),
-            effort: target.effort.clone().or_else(|| current.effort.clone()),
-            options: moved_options(current.options.as_ref(), target_options),
+            options: moved_options(
+                if is_provider_moved {
+                    None
+                } else {
+                    current.options.as_ref()
+                },
+                target_options,
+            ),
         })?;
     }
+    let mut effort = target.effort.clone().or_else(|| current.effort.clone());
+    let mut context_window = None;
     let names_catalog_axis = target.model_id.is_some()
-        || target.effort.is_some()
         || target.output_speed.is_some()
         || target.larger_window.is_some();
     // A provider move that names no model keeps the current one, so the target must list it.
@@ -87,15 +104,18 @@ pub async fn check_binding_switch(
         }
         let is_larger_window = match target.larger_window {
             Some(window) => window.is_some(),
-            None => current.larger_window.is_some(),
+            None => !is_provider_moved && current.larger_window.is_some(),
         };
         if let Some(row) = find_provider_model_row(&rows, model_id.as_str(), is_larger_window) {
-            if let Some(effort) = &target.effort {
-                ProviderAxisInvalid::check_effort(
-                    agent_id,
-                    &RequestedEffort::from_token(effort.clone()),
-                    row.effort_levels.as_deref(),
-                )?;
+            context_window = row.context_window;
+            if target.effort.is_none() && (model_id != &current.model_id || is_provider_moved) {
+                effort = match row.effort_levels.as_deref() {
+                    None | Some([]) => None,
+                    Some(levels) if effort.as_ref().is_some_and(|level| levels.contains(level)) => {
+                        effort
+                    }
+                    Some(_) => Some(ProviderToken::new(AUTO_EFFORT.to_owned()).expect("auto fits")),
+                };
             }
             if let Some(speed) = &target.output_speed {
                 // The row's own levels where the catalog lists them, else the driver's fixed set.
@@ -126,10 +146,15 @@ pub async fn check_binding_switch(
         || named_boundaries.iter().any(|&(is_named, boundary)| {
             is_named && boundary == AgentBindingSwitchBoundary::RunBoundary
         });
-    Ok(if is_run_boundary {
+    let applies_at = if is_run_boundary {
         AgentBindingSwitchBoundary::RunBoundary
     } else {
         AgentBindingSwitchBoundary::TurnBoundary
+    };
+    Ok(CheckedBindingSwitch {
+        applies_at,
+        effort,
+        context_window,
     })
 }
 
@@ -232,13 +257,8 @@ mod tests {
         ProviderAccountId::new("account-1".to_owned()).expect("an account id")
     }
 
-    // Each row is killed by dropping its check: the unregistered provider, the speed flag (whose
-    // catalog read the mock refuses), the listed model's effort (a level, or `auto` where the model
-    // lists levels) and speed, the larger window; by admitting `auto` on a model with no levels; by
-    // refusing a model the catalog does not list, or its window; by taking the narrowest boundary
-    // across a provider move; by reading another provider's catalog against this session's
-    // account; and by not reading the target's catalog on a bare provider move, or not refusing
-    // a kept model it does not list, or taking the target's default model.
+    // An effort-only switch needs no catalog. A model move still checks the requested window
+    // and speed, and a provider move checks a model retained across providers.
     #[rstest]
     #[case::unregistered_provider(
         AgentBindingSwitchTarget {
@@ -257,20 +277,30 @@ mod tests {
         1, false, None,
         Err((RefusalCode::ProviderCapabilityUnsupported, None))
     )]
-    #[case::effort_the_model_does_not_list(
+    #[case::effort_alone_needs_no_catalog(
         AgentBindingSwitchTarget { effort: Some(test_token("turbo")), ..no_move() },
-        1, false, Some(vec![row("model-a", &["low", "high"])]),
-        Err((RefusalCode::AgentProviderAxisInvalid, Some(("effort", json!("turbo")))))
+        1, false, None,
+        Ok(AgentBindingSwitchBoundary::TurnBoundary)
     )]
-    #[case::auto_on_a_model_listing_levels(
-        AgentBindingSwitchTarget { effort: Some(test_token("auto")), ..no_move() },
-        1, false, Some(vec![row("model-a", &["low", "high"])]),
+    #[case::effort_the_model_does_not_list(
+        AgentBindingSwitchTarget {
+            model_id: Some(test_token("model-b")),
+            larger_window: Some(None),
+            effort: Some(test_token("turbo")),
+            ..no_move()
+        },
+        1, false, Some(vec![row("model-b", &["low", "high"])]),
         Ok(AgentBindingSwitchBoundary::TurnBoundary)
     )]
     #[case::auto_on_a_model_with_no_levels(
-        AgentBindingSwitchTarget { effort: Some(test_token("auto")), ..no_move() },
-        1, false, Some(vec![ProviderModel { effort_levels: None, ..row("model-a", &[]) }]),
-        Err((RefusalCode::AgentProviderAxisInvalid, Some(("effort", json!("auto")))))
+        AgentBindingSwitchTarget {
+            model_id: Some(test_token("model-b")),
+            larger_window: Some(None),
+            effort: Some(test_token("auto")),
+            ..no_move()
+        },
+        1, false, Some(vec![ProviderModel { effort_levels: None, ..row("model-b", &[]) }]),
+        Ok(AgentBindingSwitchBoundary::TurnBoundary)
     )]
     #[case::speed_neither_row_nor_driver_lists(
         AgentBindingSwitchTarget { output_speed: Some(test_token("warp")), ..no_move() },
@@ -382,6 +412,18 @@ mod tests {
         let agent_id = new_agent_id();
         let answered = check_binding_switch(&providers, agent_id, session_id, &current, &target)
             .await
+            .map(|checked| {
+                if target.effort.is_some() {
+                    assert_eq!(checked.effort, target.effort);
+                } else if target
+                    .provider_name
+                    .as_ref()
+                    .is_some_and(|id| *id != first_provider())
+                {
+                    assert_eq!(checked.effort, Some(test_token("auto")));
+                }
+                checked.applies_at
+            })
             .map_err(|error| {
                 let HandlerError::Refused(refusal) = HandlerError::from(error) else {
                     panic!("a switch check refuses, it never faults");

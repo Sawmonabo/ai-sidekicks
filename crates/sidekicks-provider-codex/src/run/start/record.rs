@@ -2,9 +2,9 @@
 //! that starts it, which goes off the task: the first checks the session can take the turn, points
 //! the session's binding at the run's, and puts the run first among the runs whose turn is
 //! starting, so a turn Codex starts before it answers is the run's; the second reads Codex's
-//! answer, routes the accepted turn to its run and takes the run off that list. A start Codex
-//! refused leaves the session as it was; one whose outcome is unknown stops the turn Codex may have
-//! accepted and lets the session's conversation go.
+//! answer, routes the accepted turn to its run and takes the run off that list. A refused turn
+//! leaves any settings Codex accepted in place. An unknown outcome stops the turn Codex may
+//! have accepted and lets the session's conversation go.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -16,6 +16,8 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
@@ -34,6 +36,7 @@ use crate::permission_level::compose_codex_approvals_reviewer;
 use crate::run::routes::CodexRunRoutes;
 use crate::run::turn_interrupt::interrupt_codex_turn;
 use crate::session::calls::CodexSessionTask;
+use crate::session::controls::update_codex_session_mode;
 use crate::session::errors::CodexError;
 use crate::session::fork::bind_codex_first_run;
 use crate::session::fork::config_change::CodexConfigForks;
@@ -56,6 +59,10 @@ pub(crate) struct CodexTurnRequest {
     pub(crate) client_message_ids: Vec<String>,
     /// The model the turn runs on from this turn on; `None` keeps the conversation's.
     pub(crate) model: Option<String>,
+    /// The settled model's larger window, or `None` for its default.
+    pub(crate) larger_window: Option<SafeInt<1>>,
+    /// The requested reasoning effort, or `None` to keep the conversation's.
+    pub(crate) effort: Option<RequestedEffort>,
     /// The output speed the run asks for; `None` keeps the session's.
     pub(crate) output_speed: Option<String>,
     /// A level for this turn alone, the conversation keeping its own for the turns after it.
@@ -66,14 +73,29 @@ pub(crate) struct CodexTurnRequest {
     pub(crate) level: Option<PermissionLevel>,
 }
 
-/// What a turn's start asks of the record: the run, its turn, or none for a turn the daemon starts
-/// with a request of its own, and the binding the session takes for it.
+/// The requests that can open a turn on the session's conversation.
+#[derive(Clone, Debug)]
+pub(crate) enum CodexTurnKind {
+    /// A message sent as `turn/start`.
+    Message(CodexTurnRequest),
+    /// A provider review, which takes its model and effort only from the conversation.
+    Review {
+        /// The model requested for the review and subsequent turns.
+        model: Option<String>,
+        /// The settled model's larger window, or `None` for its default.
+        larger_window: Option<SafeInt<1>>,
+        /// The requested effort, or `None` to keep the conversation's.
+        effort: Option<RequestedEffort>,
+    },
+}
+
+/// A turn's run, its opening and the binding the session takes for it.
 #[derive(Clone, Debug)]
 pub(crate) struct CodexTurnBegin {
     /// The run.
     pub(crate) run_id: RunId,
-    /// The run's turn; `None` for a turn the daemon starts itself.
-    pub(crate) turn: Option<CodexTurnRequest>,
+    /// The request that opens the turn.
+    pub(crate) turn: CodexTurnKind,
     /// The run's binding, which a fork during or after the start points at its conversation.
     pub(crate) binding_id: RuntimeBindingId,
     /// Set once the run no longer wants the turn, which then goes unsent; `None` for a start no
@@ -118,8 +140,6 @@ pub(crate) struct CodexAcceptedTurn {
 
 /// What a run's own turn changes on the record once Codex accepts it.
 pub(crate) struct CodexAcceptedRunTurn {
-    /// The model the conversation runs on from the turn on.
-    model: String,
     /// The output speed the conversation is asked to run at from the turn on.
     output_speed_request: Option<String>,
     /// The level the turn was sent at, which its speed report compares.
@@ -222,7 +242,7 @@ pub(crate) async fn begin_codex_turn_start(
         return CodexTurnBeginAnswer::WaitForStoppedTurns;
     }
     // Codex would fold a turn the daemon starts into one in flight, which the queue holds it for.
-    if begin.turn.is_none() && record.is_turn_in_flight(None) {
+    if matches!(begin.turn, CodexTurnKind::Review { .. }) && record.is_turn_in_flight(None) {
         return session_turn_in_flight();
     }
     if !record.ending_turn_ids().is_empty() || !record.delivery.unowned_turn_ids.is_empty() {
@@ -238,6 +258,15 @@ pub(crate) async fn begin_codex_turn_start(
     if is_self_started_turn_running {
         return session_turn_in_flight();
     }
+    let (model, larger_window, effort) = match &begin.turn {
+        CodexTurnKind::Message(turn) => (&turn.model, turn.larger_window, &turn.effort),
+        CodexTurnKind::Review {
+            model,
+            larger_window,
+            effort,
+        } => (model, *larger_window, effort),
+    };
+    record.stage_model_change(model.as_deref(), larger_window);
     if record.is_config_fork_owed {
         return CodexTurnBeginAnswer::ForkOwed;
     }
@@ -245,12 +274,17 @@ pub(crate) async fn begin_codex_turn_start(
         Ok(connection) => connection,
         Err(error) => return CodexTurnBeginAnswer::Refused(error),
     };
+    if let Err(error) =
+        apply_turn_settings(record, &connection, model.as_deref(), effort.as_ref()).await
+    {
+        return CodexTurnBeginAnswer::Refused(error);
+    }
     let run_turn = match begin.turn {
-        Some(turn) => match compose_run_turn(record, &connection, turn).await {
+        CodexTurnKind::Message(turn) => match compose_run_turn(record, &connection, turn).await {
             Ok(run_turn) => Some(run_turn),
             Err(error) => return CodexTurnBeginAnswer::Refused(error),
         },
-        None => None,
+        CodexTurnKind::Review { .. } => None,
     };
     let adoption = dependencies
         .adoptions
@@ -295,6 +329,42 @@ pub(crate) async fn begin_codex_turn_start(
     }))
 }
 
+// Codex keeps a successful settings change even if the following turn fails. Update the
+// requested values at that acknowledgment, leaving its reported effort to the settings notice.
+async fn apply_turn_settings(
+    record: &mut CodexSessionRecord,
+    connection: &CodexAppServerConnection,
+    model: Option<&str>,
+    effort: Option<&RequestedEffort>,
+) -> Result<(), CodexError> {
+    let settings = &mut record.thread_settings;
+    let effort =
+        RequestedEffort::change_for_turn(effort, settings.effort.as_ref(), model.is_some());
+    let model = model.filter(|model| *model != settings.model);
+    if model.is_none() && effort.is_none() {
+        return Ok(());
+    }
+    update_codex_session_mode(
+        connection,
+        &record.thread_id,
+        record.session_mode,
+        model.unwrap_or(&settings.model),
+        choose_codex_mode_effort(
+            effort.as_ref().or(settings.effort.as_ref()),
+            record.reasoning_effort.as_deref(),
+        ),
+    )
+    .await?;
+    if let Some(model) = model {
+        model.clone_into(&mut settings.model);
+        settings.compaction.reported_window = None;
+    }
+    if let Some(effort) = effort {
+        settings.effort = Some(effort);
+    }
+    Ok(())
+}
+
 /// A run's turn as `turn/start` carries it, and what the turn changes once Codex accepts it: the
 /// run's level wins and the conversation's request is the fallback, each resolved against the
 /// model's tier list afresh, since the catalog can change; its commands run on the session's own
@@ -305,10 +375,7 @@ pub(crate) async fn compose_run_turn(
     connection: &CodexAppServerConnection,
     turn: CodexTurnRequest,
 ) -> Result<(CodexTurnStartParams, CodexAcceptedRunTurn), CodexError> {
-    let model = turn
-        .model
-        .clone()
-        .unwrap_or_else(|| record.thread_settings.model.clone());
+    let model = record.thread_settings.model.clone();
     let output_speed_request = turn
         .output_speed
         .clone()
@@ -362,7 +429,6 @@ pub(crate) async fn compose_run_turn(
     Ok((
         params,
         CodexAcceptedRunTurn {
-            model: model.clone(),
             output_speed_request,
             sent_output_speed,
             input: CodexTurnInput {
@@ -452,7 +518,7 @@ pub(crate) async fn settle_codex_turn_start(
 }
 
 /// Applies run `run_id`'s own turn `turn_id`, which Codex accepted, to the record: the conversation
-/// takes the turn's model and speed request, the run is armed to report the speed it settles at,
+/// takes its speed request, the run is armed to report the speed it settles at,
 /// and each of its messages maps to the turn. Answers the speed report of a turn already over, and
 /// the turn's input, which a faster-model retry sends again.
 pub(crate) fn apply_run_turn_acceptance(
@@ -461,9 +527,6 @@ pub(crate) fn apply_run_turn_acceptance(
     turn_id: &str,
     run_turn: CodexAcceptedRunTurn,
 ) -> (Option<CodexSettledOutputSpeed>, CodexTurnInput) {
-    // The provider applies a turn's model and tier from that turn on, so the conversation now
-    // holds them, and a resume after a crash sends them again.
-    record.thread_settings.model = run_turn.model;
     record.output_speed_request = run_turn.output_speed_request;
     let settled = arm_codex_run_output_speed(
         record,

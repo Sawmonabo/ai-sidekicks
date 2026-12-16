@@ -1,20 +1,7 @@
 // The pane layouts mounted in every window, and the one a palette act reaches: the newest in the
 // window the act runs in.
 
-import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { PaneLayoutActName, PaneLayoutActs } from "./acts.js";
-
-/** What an act says when no pane layout is mounted in this window; one refusal for all acts. */
-export const PANE_LAYOUT_NOT_MOUNTED_REFUSAL: Refusal = refuse(
-  "pane-layout",
-  "pane-layout-not-mounted",
-  "No panes are open in this window. Open a session and try again.",
-);
-
-/** What asking the mounted pane layout to perform an act produced. */
-export type PaneLayoutActOutcome =
-  | { readonly status: "performed"; readonly act: PaneLayoutActName }
-  | { readonly status: "refused"; readonly refusal: Refusal };
 
 /**
  * The mounted pane layouts, in mount order; the newest is the one a command acts on.
@@ -40,20 +27,10 @@ export class MountedPaneLayouts {
     };
   }
 
-  /**
-   * Runs `act` on the newest layout mounted in the window `windowDocument` belongs to, or refuses
-   * when that window has none. A layout in another window never takes the act.
-   */
-  public perform(
-    act: PaneLayoutActName,
-    windowDocument: Document | undefined,
-  ): PaneLayoutActOutcome {
+  /** Resolve in this window only. An act whose layout just closed has nothing to do. */
+  public perform(act: PaneLayoutActName, windowDocument: Document | undefined): void {
     const newest = this.#mounted.findLast((each) => each.ownerDocument === windowDocument);
-    if (newest === undefined) {
-      return { status: "refused", refusal: PANE_LAYOUT_NOT_MOUNTED_REFUSAL };
-    }
-    newest.acts[act]();
-    return { status: "performed", act };
+    newest?.acts[act]();
   }
 }
 

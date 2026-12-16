@@ -7,7 +7,7 @@
 //! before every stopped turn and the person's compaction ended, and every wait and the request of
 //! one start share the start's own deadline. A conversation that owes a fork onto a changed config
 //! forks before the turn, once its turns settled, and no turn starts on the switching service
-//! while an account switch waits there for the running turns to end.
+//! while an account switch waits there for outstanding answers.
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -32,8 +32,8 @@ use crate::output_speed::CodexSettledOutputSpeed;
 use crate::run::control::interrupt_codex_run;
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::run::start::record::{
-    CodexAcceptedTurn, CodexTurnBegin, CodexTurnBeginAnswer, CodexTurnRequest, CodexTurnSend,
-    CodexTurnStartOutcome,
+    CodexAcceptedTurn, CodexTurnBegin, CodexTurnBeginAnswer, CodexTurnKind, CodexTurnRequest,
+    CodexTurnSend, CodexTurnStartOutcome,
 };
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::session::calls::{call_codex_session, wait_for_codex_turns};
@@ -157,7 +157,9 @@ impl CodexRunStart {
         let turn = CodexTurnRequest {
             messages: vec![message],
             client_message_ids: vec![opening.message_id.to_string()],
-            model: None,
+            model: params.model.map(|model| model.as_str().to_owned()),
+            larger_window: params.larger_window,
+            effort: params.effort,
             output_speed: params.output_speed.map(|level| level.as_str().to_owned()),
             output_speed_for_turn,
             output_schema: params.output_schema.map(serde_json::Value::Object),
@@ -205,7 +207,7 @@ impl CodexRunStart {
             let hold = self.turn_sends.acquire(inbound.session_id()).await;
             let begin = CodexTurnBegin {
                 run_id,
-                turn: Some(turn),
+                turn: CodexTurnKind::Message(turn),
                 binding_id,
                 withdrawn: Some(withdrawn),
             };

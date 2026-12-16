@@ -10,7 +10,9 @@ use std::sync::{Arc, Mutex, MutexGuard};
 
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, Shared};
+use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 use tokio_util::task::TaskTracker;
@@ -149,6 +151,50 @@ impl CodexConfigForks {
     }
 }
 
+impl CodexSessionRecord {
+    /// Stages a turn's window change or a model whose automatic compaction point must be
+    /// recalculated. The caller waits for the same fork as any other pending config change.
+    pub(crate) fn stage_model_change(
+        &mut self,
+        model: Option<&str>,
+        larger_window: Option<SafeInt<1>>,
+    ) {
+        let Some(model) = model else { return };
+        let window = larger_window.map(SafeInt::get);
+        let settings = &self.thread_settings;
+        if settings.model_context_window != window
+            || (model != settings.model && settings.compaction.percent.is_some())
+        {
+            self.model_for_config_fork = Some((model.to_owned(), window));
+            self.is_config_fork_owed = true;
+        }
+    }
+}
+
+/// Moves a conversation to a model and window, optionally rewinding to before a retried turn.
+/// A failed fork leaves the original model and window in force.
+pub(crate) async fn fork_codex_model(
+    task: &mut CodexSessionTask<'_>,
+    dependencies: &CodexForkDependencies,
+    before_turn_id: Option<&str>,
+    model: String,
+    window: Option<u64>,
+    binding_id: Option<RuntimeBindingId>,
+) -> Result<CodexRoutedFrames, CodexError> {
+    let settings = &mut task.record.thread_settings;
+    let previous_model = std::mem::replace(&mut settings.model, model);
+    let previous_window = std::mem::replace(&mut settings.model_context_window, window);
+    let reported_window = settings.compaction.reported_window.take();
+    let forked = establish_codex_fork(task, dependencies, before_turn_id, binding_id).await;
+    if forked.is_err() {
+        let settings = &mut task.record.thread_settings;
+        settings.model = previous_model;
+        settings.model_context_window = previous_window;
+        settings.compaction.reported_window = reported_window;
+    }
+    forked
+}
+
 /// Runs the config fork the session owes on its task, the caller holding the session's slot:
 /// answers `false` with nothing done when the session owes none or a turn runs, starts or still
 /// ends on it, since that turn's end runs it. A failed fork is reported and the session still
@@ -162,7 +208,13 @@ pub(crate) async fn run_codex_config_fork(
     }
     let binding_id = task.record.binding_id.clone();
     let thread_id = task.record.thread_id.clone();
-    match establish_codex_fork(task, dependencies, None, binding_id).await {
+    let forked = match task.record.model_for_config_fork.take() {
+        Some((model, window)) => {
+            fork_codex_model(task, dependencies, None, model, window, binding_id).await
+        }
+        None => establish_codex_fork(task, dependencies, None, binding_id).await,
+    };
+    match forked {
         Ok(routed) => Ok((true, routed)),
         Err(error) => {
             CodexTransportDiagnostic::ConversationForkFailed {

@@ -35,6 +35,7 @@ use crate::session::lifecycle_call::{
 };
 use crate::transport::connection::CodexAppServerConnection;
 
+pub(crate) mod bound;
 pub(crate) mod item;
 pub(crate) mod turn;
 

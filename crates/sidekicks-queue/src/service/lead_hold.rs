@@ -18,7 +18,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::ports::LeadFreeRunner;
 use sidekicks_session::queue_store::{QueueItemBody, QueueItemRecord};
 use sidekicks_session::run::read::read_run_through;
-use sidekicks_session::run::stored_leg::read_session_leg;
+use sidekicks_session::run::stored_leg::read_lead_leg;
 use sidekicks_std::keyed_lock::KeyHold;
 
 use crate::delivery::LeadHoldId;
@@ -57,10 +57,14 @@ impl RunQueue {
         session_id: SessionId,
         work: impl Future<Output = Output>,
     ) -> Result<Output, QueueError> {
-        let has_run = read_session_leg(&self.pool, session_id)
-            .await
-            .map_err(ProviderSessionError::from)?
-            .is_some();
+        let has_run = read_lead_leg(
+            &self.pool,
+            self.read_damaged_from_sequence.as_ref(),
+            session_id,
+        )
+        .await
+        .map_err(ProviderSessionError::from)?
+        .is_some();
         let _awake = if has_run {
             let awake = self.awake.hold_awake(session_id).await;
             Some(awake.map_err(QueueError::NotAwake)?)

@@ -3,6 +3,11 @@
 
 import "./DiffChangeSet.css";
 
+import { useMemo } from "react";
+
+import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
+import { paneRegionName } from "#renderer/components/PaneFrame/PaneFrame.js";
+import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import { DiffFileList } from "./DiffFileList.js";
 import { DiffRenderer } from "./DiffRenderer.js";
 import { DiffToolbar } from "./DiffToolbar.js";
@@ -23,6 +28,10 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
   // selected path cannot narrow the rows to nothing. The split toggle is the pane's and is not
   // reset with them.
   const modelViewState = useDiffModelViewState(diff);
+  const clock = useBridgeClock();
+  const { selectedFilePath } = modelViewState;
+  const subject = useMemo(() => ({ diff, selectedFilePath }), [diff, selectedFilePath]);
+  const isSingleFile = selectedFilePath !== undefined || diff.files.length === 1;
 
   return (
     // Its own column inside the chrome's body box: the toolbar, then the list-and-rows pair
@@ -32,17 +41,24 @@ export function DiffChangeSet(props: DiffChangeSetProps): React.JSX.Element {
       <div className="meridian-diff-pane__content">
         <DiffFileList
           diff={diff}
-          selectedFilePath={modelViewState.selectedFilePath}
+          selectedFilePath={selectedFilePath}
           onSelectFilePath={modelViewState.selectFilePath}
         />
-        <DiffRenderer
-          model={diff}
-          shownFilePath={modelViewState.selectedFilePath}
-          viewMode={viewControls.viewMode}
-          expansion={modelViewState.expansion}
-          onExpandGap={modelViewState.expandGapAt}
-          label={`Diff, ${diff.baseRef} to ${diff.headRef}`}
-        />
+        <ErrorBoundary
+          clock={clock}
+          subjectKey={subject}
+          regionName={isSingleFile ? "change" : paneRegionName("diff")}
+          itemFailure={isSingleFile ? "inline" : undefined}
+        >
+          <DiffRenderer
+            model={diff}
+            shownFilePath={selectedFilePath}
+            viewMode={viewControls.viewMode}
+            expansion={modelViewState.expansion}
+            onExpandGap={modelViewState.expandGapAt}
+            label={`Diff, ${diff.baseRef} to ${diff.headRef}`}
+          />
+        </ErrorBoundary>
       </div>
     </div>
   );

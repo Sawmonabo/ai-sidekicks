@@ -26,23 +26,20 @@ use sidekicks_provider::driver::contract::plan_verdict::{
 };
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
 use sidekicks_provider::driver::session_control::{DriverGoalResult, SubagentDefinition};
-use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
-use sidekicks_std::mutex_lock::lock;
+use sidekicks_provider::outbound_text::OutboundText;
 
 use super::ClaudeDriver;
 use crate::compaction::compact_claude_context;
 use crate::session::context_reading::read_claude_delivered_tool_names;
 use crate::session::state::LiveClaudeSession;
-use crate::session::ultracode::{apply_claude_ultracode, requested_claude_ultracode};
 use crate::spawn::launch::control_only::read_claude_context_usage;
 
 impl ClaudeDriver {
     /// Starts one run's turn on the session's live process: a message's words as typed with its
     /// files, or Claude Code's own review of the changes the item names. A process started with
     /// another step bound than the session's, or owing the relaunch its launch-held rules wait for,
-    /// is relaunched on its conversation, and an Ultracode value the process does not hold is
-    /// applied, both before the turn starts. Fails as the relaunch or the apply fails, and as the
-    /// turn's or the review's start fails.
+    /// is relaunched on its conversation first. Applies any changes to the live model, effort,
+    /// speed and options before sending the turn. Fails if the relaunch, apply or start fails.
     pub(crate) async fn start_run(&self, params: StartRunParams) -> Result<(), DriverError> {
         let parts = self.parts()?;
         let session_id = params.opening.session_id;
@@ -58,17 +55,6 @@ impl ClaudeDriver {
                 parts.restarts.relaunch_owed_before_turn(session_id).await?;
             }
         }
-        if let Some(is_on) = requested_claude_ultracode(&params.options)
-            && let Some(live) = parts.slots().live_session(session_id)
-            && lock(&live.settings).ultracode_requested != Some(is_on)
-        {
-            let reading = apply_claude_ultracode(&*live.channel, is_on).await?;
-            let mut settings = lock(&live.settings);
-            settings.ultracode_requested = Some(is_on);
-            if reading.is_some() {
-                settings.ultracode = reading;
-            }
-        }
         match &params.opening.item {
             RunOpeningItem::Message {
                 content,
@@ -77,7 +63,7 @@ impl ClaudeDriver {
             } => {
                 let text = OutboundText {
                     text: content.as_str().to_owned(),
-                    origin: OutboundTextOrigin::HumanText,
+                    origin: params.origin,
                 };
                 parts.run_start.start_run(&params, &text, attachments).await
             }

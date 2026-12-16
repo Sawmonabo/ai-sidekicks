@@ -59,8 +59,7 @@ pub struct CommandCapture {
     pub objects: CapturedCommit,
     /// The checkout's top level, its links resolved.
     pub checkout_real_path: PathBuf,
-    /// The repository's common git folder, which its capture folder is named for with the mount
-    /// lineage, as git names it.
+    /// The repository's common directory, or the capture store itself for a plain folder.
     pub common_folder: PathBuf,
 }
 
@@ -210,8 +209,14 @@ impl CommandCaptureService {
             }
         };
         let checkout = held.checkout(&self.git, place);
-        let captured =
-            capture_checkout(&checkout, held.is_sparse_root, input.captured_at, phase).await;
+        let captured = capture_checkout(
+            &checkout,
+            held.is_sparse_root,
+            input.captured_at,
+            phase == CommandCapturePhase::After,
+            COMMAND_CAPTURE_SUBJECT,
+        )
+        .await;
         drop(held.hold);
         let captured = captured.map_err(|(step, failure)| report_failure(phase, step, failure))?;
 
@@ -253,13 +258,13 @@ impl CommandCaptureService {
 type StepFailure = (CaptureStep, CaptureStepError);
 
 /// What one capture's steps produced, before its commit is handed over for packing.
-struct CheckoutCapture {
+pub(super) struct CheckoutCapture {
     /// The capture's tree.
-    tree: GitObjectId,
+    pub(super) tree: GitObjectId,
     /// The HEAD the kept index was opened at.
-    head: Option<GitObjectId>,
+    pub(super) head: Option<GitObjectId>,
     /// The capture's commit.
-    commit: GitObjectId,
+    pub(super) commit: GitObjectId,
     /// The listed files over the size bound.
     large_files: Vec<LargeFile>,
     /// The listed paths whose size could not be read.
@@ -267,7 +272,7 @@ struct CheckoutCapture {
     /// The ignored folders, as git listed them.
     ignored_folders: Vec<PathBuf>,
     /// The embedded repositories not recorded.
-    skipped_embedded_repositories: Vec<String>,
+    pub(super) skipped_embedded_repositories: Vec<String>,
 }
 
 /// The ignored listing read: the ignored files staged with the first listing, and the folders git
@@ -281,13 +286,14 @@ struct IgnoredListing<'listing> {
     folders: Vec<&'listing [u8]>,
 }
 
-// The capture's steps on the held `checkout`, from opening its kept index to committing its tree;
-// the large paths are removed from the kept index at the after-capture only.
-async fn capture_checkout(
+/// Records a command or plain-folder snapshot through its kept index. A before-capture
+/// keeps large paths in the index for the command's after-capture.
+pub(super) async fn capture_checkout(
     checkout: &SnapshotCheckout<'_>,
     is_sparse_root: bool,
     captured_at: Timestamp,
-    phase: CommandCapturePhase,
+    remove_large: bool,
+    subject: &str,
 ) -> Result<CheckoutCapture, StepFailure> {
     use CaptureStep as Step;
 
@@ -296,27 +302,34 @@ async fn capture_checkout(
         .map_err(at(Step::OpenKeptIndex))?;
     // `-c` lists the kept paths again so `--add --remove` re-stats each one; `-o` adds untracked
     // files under the tree's own `.gitignore` rules only, and the second listing the ignored ones.
-    let (listing, ignored_listing) = tokio::try_join!(
-        list_on_kept_index(
-            checkout,
-            &kept,
-            &["ls-files", "-co", EXCLUDE_PER_DIRECTORY_GITIGNORE, "-z"],
-            Step::ListPaths,
-        ),
-        list_on_kept_index(
-            checkout,
-            &kept,
-            &[
-                "ls-files",
-                "-o",
-                "-i",
-                "--directory",
-                EXCLUDE_PER_DIRECTORY_GITIGNORE,
-                "-z"
-            ],
-            Step::ListIgnoredPaths,
-        ),
-    )?;
+    let (listing, ignored_listing) = if checkout.capture_folder.is_plain() {
+        let listing =
+            list_on_kept_index(checkout, &kept, &["ls-files", "-co", "-z"], Step::ListPaths)
+                .await?;
+        (listing, Vec::new())
+    } else {
+        tokio::try_join!(
+            list_on_kept_index(
+                checkout,
+                &kept,
+                &["ls-files", "-co", EXCLUDE_PER_DIRECTORY_GITIGNORE, "-z"],
+                Step::ListPaths,
+            ),
+            list_on_kept_index(
+                checkout,
+                &kept,
+                &[
+                    "ls-files",
+                    "-o",
+                    "-i",
+                    "--directory",
+                    EXCLUDE_PER_DIRECTORY_GITIGNORE,
+                    "-z"
+                ],
+                Step::ListIgnoredPaths,
+            ),
+        )?
+    };
     let ignored = read_ignored_listing(&ignored_listing);
     let ignored_folders = ignored
         .folders
@@ -354,7 +367,7 @@ async fn capture_checkout(
         .normalize_embedded_repositories(kept.path(), &sizes.staged_listing)
         .await
         .map_err(at(Step::NormalizeEmbeddedRepositories))?;
-    if phase == CommandCapturePhase::After && !sizes.large_entries.is_empty() {
+    if remove_large && !sizes.large_entries.is_empty() {
         remove_large_paths(checkout, &kept, &sizes.large_entries)
             .await
             .map_err(at(Step::RemoveLargePaths))?;
@@ -377,7 +390,7 @@ async fn capture_checkout(
         .commit_snapshot_tree(
             &tree,
             kept.head(),
-            COMMAND_CAPTURE_SUBJECT,
+            subject,
             &skipped,
             sparse_boundary_paths.as_deref(),
             &sizes.left_out_entries,

@@ -467,6 +467,7 @@ impl TurnCapture {
         let input = TurnSnapshotCaptureInput {
             checkout: CheckoutCaptureInput {
                 owner_folder: session_storage_folder(&self.data_folder, &ending.session_id),
+                is_plain: checkout.checkout.is_plain,
                 execution_root: checkout.checkout.execution_root,
                 checkout_root: checkout.checkout.checkout_root,
                 lineage_id: checkout.checkout.lineage_id,

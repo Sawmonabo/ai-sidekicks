@@ -6,7 +6,20 @@
 use std::path::PathBuf;
 
 use serde_json::value::RawValue;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_contracts::wire::text::FreeFormText;
+
+use super::control::ClaudeSettingsReply;
+
+/// Where a draft reads the model and effort Claude Code would use on its first message.
+pub(crate) struct ClaudeDraftRead {
+    /// The project root, absent for a chat.
+    pub(crate) folder: Option<PathBuf>,
+    /// A picked model, absent for Claude Code's own choice.
+    pub(crate) model: Option<ProviderToken>,
+}
 
 /// Where a control-only process reading a session's figures starts: the session's own folder,
 /// environment and model, so the project's and the person's own styles are among those it lists
@@ -26,12 +39,15 @@ pub(crate) struct ClaudeSessionFolderReadRequest {
 /// What one control-only process reported about the models: its `initialize` reply, whose
 /// `models` is the catalog, and its `get_context_usage` reply for the model it ran on, where it
 /// answered one.
-#[derive(Debug)]
 pub(crate) struct ClaudeModelCatalogReading {
+    /// Claude Code's own reason from the process's scrubbed error output.
+    pub(crate) sandbox_unavailable_reason: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
     /// The `initialize` reply.
     pub(crate) initialize: Option<Box<RawValue>>,
     /// The `get_context_usage` reply.
     pub(crate) context_usage: Option<Box<RawValue>>,
+    /// What took effect in the draft's folder. The settings can hold secrets and stay private.
+    pub(crate) settings: Option<ClaudeSettingsReply>,
 }
 
 /// One `get_context_usage` reply a control-only process gave with no window key set; `usage` is
@@ -75,12 +91,13 @@ pub(crate) enum ClaudeReplyReserveReads {
     },
 }
 
-/// What the control-only process a session's creation runs reported: what `/output-style` and
-/// `/advisor` printed typed with no argument, with the style names its `initialize` reply gave,
-/// the two context reads the reply reserve comes from, and the context reads of its own model and
-/// of each catalog model it was not told to skip.
+/// What the control-only process reported about the two local commands Settings offers.
 #[derive(Debug)]
-pub(crate) struct ClaudeCreationFiguresReading {
+pub(crate) struct ClaudeCommandChoicesReading {
+    /// Claude Code's merged output style, where configured.
+    pub(crate) effective_output_style: Option<String>,
+    /// Claude Code's merged advisor, where configured.
+    pub(crate) effective_advisor_model: Option<String>,
     /// The build the reading process ran, as its `get_binary_version` reply reports it.
     pub(crate) build_version: String,
     /// The style names the `initialize` reply gave.
@@ -89,6 +106,13 @@ pub(crate) struct ClaudeCreationFiguresReading {
     pub(crate) output_style: ClaudeLocalCommandReply,
     /// What `/advisor` printed.
     pub(crate) advisor: ClaudeLocalCommandReply,
+}
+
+/// Local command replies and the context reads a session takes at creation.
+#[derive(Debug)]
+pub(crate) struct ClaudeCreationFiguresReading {
+    /// What the local commands printed.
+    pub(crate) commands: ClaudeCommandChoicesReading,
     /// The reply reserve's two reads.
     pub(crate) reply_reserve_reads: ClaudeReplyReserveReads,
     /// The context reads.

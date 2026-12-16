@@ -15,7 +15,9 @@ use serde_json::Value;
 use sidekicks_platforms::PathRules;
 use url::Url;
 
-use crate::app_server_protocol::{CONFIG_READ_METHOD, ConfigReadParams};
+use crate::app_server_protocol::{
+    CONFIG_READ_METHOD, CONFIG_REQUIREMENTS_READ_METHOD, ConfigReadParams,
+};
 use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object, unreadable_reply};
 
@@ -183,6 +185,28 @@ pub(crate) async fn read_codex_config<Config: DeserializeOwned>(
         )
         .await?;
     read_codex_object(reply.get()).ok_or_else(unreadable_config_reply)
+}
+
+/// The managed requirements Codex reports for this home, or `None` on an unrestricted home.
+/// Fails as the request fails or with `CodexError::Transport` for an unreadable reply.
+pub(crate) async fn read_codex_requirements<Requirements: DeserializeOwned>(
+    connection: &CodexAppServerConnection,
+) -> Result<Option<Requirements>, CodexError> {
+    #[derive(Deserialize)]
+    struct Reply<Requirements> {
+        #[serde(
+            deserialize_with = "Deserialize::deserialize",
+            bound(deserialize = "Requirements: Deserialize<'de>")
+        )]
+        requirements: Option<Requirements>,
+    }
+
+    let reply = connection
+        .request(CONFIG_REQUIREMENTS_READ_METHOD, &())
+        .await?;
+    read_codex_object::<Reply<Requirements>>(reply.get())
+        .map(|reply| reply.requirements)
+        .ok_or_else(|| unreadable_reply(CONFIG_REQUIREMENTS_READ_METHOD))
 }
 
 /// The failure of a `config/read` reply the driver cannot read or that holds what Codex never

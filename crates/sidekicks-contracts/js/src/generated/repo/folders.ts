@@ -258,9 +258,8 @@ export interface MachineFolderListEntry {
  * without a place, the path's own form says where it is (a drive path on Windows, a
  * `\\wsl.localhost\<distro>\` path in that distribution). The folder's own disk sets the mount's
  * place, so a Windows drive reached from a distribution is on Windows. The path is kept as
- * entered; absoluteness, traversal and existence are the resolver's to refuse, a path that is not
- * a git repository is refused, and so is a distribution that runs on WSL 1 or is not on this
- * computer.
+ * entered. A folder outside Git attaches as a plain project. The resolver refuses a relative
+ * path, traversal, a missing folder, or a distribution running on WSL 1 or absent here.
  */
 export interface RepoMountAttachRequest {
   /**
@@ -300,7 +299,7 @@ export interface RepoMountAttachResponse {
   place?: Place;
 }
 /**
- * `repoMount.read`, `repoMount.detach` and `repoMount.reattach`: the mount to act on.
+ * The mount to read, detach, reattach or initialize Git in.
  */
 export interface RepoMountRequest {
   /**
@@ -318,7 +317,7 @@ export interface RepoMountUser {
   sessionId: SessionId;
 }
 /**
- * One mount as `repoMount.read` reports it, with a freshly probed health verdict.
+ * One mount as `repoMount.read` or `repoMount.git.initialize` reports it, with fresh health.
  */
 export interface RepoMountReadResponse {
   /**

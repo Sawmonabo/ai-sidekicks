@@ -16,6 +16,9 @@
 
 import { useState } from "react";
 
+import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
+import { paneRegionName } from "#renderer/components/PaneFrame/PaneFrame.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { PaneHarnessFrame } from "./PaneHarnessFrame.js";
 import { paneHarnessInstances } from "./instances.js";
@@ -38,6 +41,7 @@ export interface PaneHarnessScreenProps {
  */
 export function PaneHarnessScreen(props: PaneHarnessScreenProps): React.JSX.Element {
   const { context, route, paneRegistry } = props;
+  const clock = useClock();
   const [openInstanceCount, setOpenInstanceCount] = useState(0);
 
   // The app's one admission point for an untyped address, the same predicate a layout
@@ -96,7 +100,9 @@ export function PaneHarnessScreen(props: PaneHarnessScreenProps): React.JSX.Elem
       }}
     >
       {instances.map(({ key, PaneBody, context: paneContext }) => (
-        <PaneBody key={key} {...paneContext} />
+        <ErrorBoundary key={key} regionName={paneRegionName(address.kind)} clock={clock}>
+          <PaneBody {...paneContext} />
+        </ErrorBoundary>
       ))}
     </PaneHarnessFrame>
   );

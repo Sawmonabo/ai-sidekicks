@@ -3,6 +3,7 @@
 
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { AgentQueueItemCreateResponse } from "@ai-sidekicks/contracts/run/queue";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { Mock } from "vitest";
 import type { RecordedDaemonCall } from "#test/helpers/fixture/bridge.js";
 import type { ComposerSessionTarget, ComposerRunTarget } from "../../target.js";
@@ -12,7 +13,7 @@ import type { ComposerMessageOutcome } from "./resolutions.js";
 import { ComposerSendRouter, type ComposerSendExtras } from "./router.js";
 
 /** Session id every case is addressed to. */
-export const SESSION_ID = "8f1c2c3e-5c6a-4a19-9f5f-1d2b3c4d5e6f";
+export const SESSION_ID = "8f1c2c3e-5c6a-4a19-9f5f-1d2b3c4d5e6f" as SessionId;
 /** The idempotency key the router mints in tests. */
 export const PINNED_REQUEST_UUID = "3c4d5e6f-7a8b-4c1d-8e2f-5a6b7c8d9e0f";
 

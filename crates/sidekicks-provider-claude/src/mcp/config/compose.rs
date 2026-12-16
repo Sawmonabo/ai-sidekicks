@@ -6,8 +6,8 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::config::{McpDeclaredConfigMember, McpServerConfigInput};
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::mcp_server::write::{
-    McpServerEntry, McpServerObservedEntry, McpServerWriteRefusal, SubmittedMember,
-    apply_submitted_member, provider_words_without_values, set_member,
+    McpServerEntry, McpServerObservedEntry, McpServerWriteRefusal, McpWriteFailureWords,
+    SubmittedMember, apply_submitted_member, set_member,
 };
 
 use super::{HTTP_TYPE, OAUTH_MEMBER, SSE_TYPE, STDIO_TYPE, URL_MEMBER, normalize_transport_type};
@@ -98,7 +98,7 @@ pub(crate) fn compose_claude_mcp_entry(
         .collect(),
         McpServerObservedEntry::Switch(_) => {
             return Err(McpServerWriteRefusal::Provider {
-                words: provider_words_without_values(SWITCH_NOT_IN_ENTRY_WORDS),
+                words: McpWriteFailureWords::service(SWITCH_NOT_IN_ENTRY_WORDS),
             });
         }
     };
@@ -270,7 +270,7 @@ fn refuse_unread_members(
 ) -> Result<(), McpServerWriteRefusal> {
     match members.iter().find(|(_member, is_submitted)| *is_submitted) {
         Some((member, _is_submitted)) => Err(McpServerWriteRefusal::EntryInvalid {
-            words: provider_words_without_values(&format!(
+            words: McpWriteFailureWords::service(&format!(
                 "Claude Code does not read a server's {} setting.",
                 <&str>::from(*member)
             )),

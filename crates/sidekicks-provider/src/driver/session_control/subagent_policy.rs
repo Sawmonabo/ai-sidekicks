@@ -1,14 +1,10 @@
-//! The helper policy a session opens with, and the one mapping from the person's `Helpers at once`
-//! onto it.
+//! The native helper limits and definitions a session opens with.
 
 use serde::{Deserialize, Serialize};
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::wire::integer::SafeInt;
 
-/// The provider-native subagent policy (gated on `subagents`). Provider subagents run inside the
-/// session only, so their usage counts against the run and their tool calls go through the same
-/// approval pipeline. A `Helpers at once` setting of 0 is `Disabled`, which withholds the
-/// provider's helper tool; nothing bounds how deep helpers nest.
+/// Which helpers a provider can run inside the session. The provider enforces its own limits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "policy",
@@ -21,13 +17,20 @@ pub enum SubagentPolicy {
     Disabled {},
     /// Helpers run.
     Enabled {
-        /// How many run at once, or `None` for no limit.
+        /// How many run at once, or `None` for the provider's own limit.
         #[serde(
             default,
             skip_serializing_if = "Option::is_none",
             deserialize_with = "sidekicks_contracts::wire::present"
         )]
         helpers_at_once: Option<SafeInt<1>>,
+        /// Layers below the lead where supported. One permits helpers without nesting.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "sidekicks_contracts::wire::present"
+        )]
+        helper_depth: Option<SafeInt<1>>,
         /// The helpers the lead can hand work to.
         definitions: Vec<SubagentDefinition>,
     },
@@ -75,25 +78,25 @@ pub struct SubagentDefinition {
 }
 
 impl SubagentPolicy {
-    /// The policy for the person's `Helpers at once`: `0` is `Disabled`, a count is that limit and
-    /// unset is no limit, so helpers run unbounded rather than being switched off.
+    /// Zero withholds the helper tool. An unset limit leaves the provider's own value in effect.
     pub fn from_helper_limit(
         helpers_at_once: Option<SafeInt<0>>,
+        helper_depth: Option<SafeInt<1>>,
         definitions: Vec<SubagentDefinition>,
     ) -> Self {
-        let Some(count) = helpers_at_once else {
-            return Self::Enabled {
-                helpers_at_once: None,
-                definitions,
-            };
+        let helpers_at_once = match helpers_at_once {
+            Some(count) => {
+                let Some(limit) = SafeInt::<1>::new(count.get()) else {
+                    return Self::Disabled {};
+                };
+                Some(limit)
+            }
+            None => None,
         };
-        // Only zero falls below one, and zero switches helpers off.
-        match SafeInt::<1>::new(count.get()) {
-            Some(limit) => Self::Enabled {
-                helpers_at_once: Some(limit),
-                definitions,
-            },
-            None => Self::Disabled {},
+        Self::Enabled {
+            helpers_at_once,
+            helper_depth,
+            definitions,
         }
     }
 }

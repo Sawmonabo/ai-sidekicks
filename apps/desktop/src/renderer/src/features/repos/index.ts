@@ -3,5 +3,6 @@
 
 export { AlignmentWorkerProvider } from "./diff/components/AlignmentWorkerProvider.js";
 
+export { plainSessionFolder, registerReposCommands } from "./contributions/commands.js";
 export { registerReposInlineCards } from "./contributions/inline-cards.js";
 export { registerReposPanes } from "./contributions/panes.js";

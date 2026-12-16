@@ -14,10 +14,15 @@ import { RefusalBanner } from "#renderer/components/Refusal/RefusalBanner.js";
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
 import { type WindowBanner } from "#renderer/store/window/store.js";
 import { useRefusalBannerAnnouncements } from "./hooks/useRefusalBannerAnnouncements.js";
-import { NavigationRail, type NavigationRailProps } from "../NavigationRail/NavigationRail.js";
+import {
+  NavigationRail,
+  type NavigationRailProps,
+  RAIL_ENTRY_TEMPLATES,
+} from "../NavigationRail/NavigationRail.js";
+import { railDestinationFor } from "#renderer/routing/readers.js";
 import { formatRoute, type AppRoute } from "#renderer/routing/routes.js";
 import type { WindowSize } from "#shared/window/size.js";
-import { WindowFloorBox } from "./WindowFloorBox.js";
+import { useReportWindowFloor } from "./hooks/useReportWindowFloor.js";
 import { useAnimateSessionsTrack } from "./hooks/useAnimateSessionsTrack.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
@@ -49,14 +54,16 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
   // overflows there and draws no bar: a bar watches every change beneath it and lays out the page
   // to measure it, after each row the conversation draws.
   const screenScrollbarRef = useDrawOverlayScrollbar<HTMLElement>(undefined, {
-    isEnabled: props.route.kind !== "session",
+    isEnabled: props.route.kind !== "session" && props.route.kind !== "draft",
   });
   const sessionsTrack = useAnimateSessionsTrack(props.sessionsTrack);
+  const { floorRef, isBelowFloor } = useReportWindowFloor(props.onWindowFloorChange);
   const clock = useClock();
   return (
     <div
       ref={sessionsTrack.frameRef}
       className="meridian-frame"
+      data-single-column={isBelowFloor || undefined}
       data-sessions-track={sessionsTrack.state}
       onTransitionEnd={sessionsTrack.onTransitionEnd}
     >
@@ -65,7 +72,9 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
         {sessionsTrack.content === undefined ? null : (
           // Inert while closing: content on its way out takes no focus and no press.
           <div className="meridian-frame__sessions-track" inert={sessionsTrack.state === "closing"}>
-            {sessionsTrack.content}
+            <ErrorBoundary regionName="sessions" clock={clock}>
+              {sessionsTrack.content}
+            </ErrorBoundary>
           </div>
         )}
         <div className="meridian-frame__column">
@@ -105,7 +114,7 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
           </main>
         </div>
       </div>
-      <WindowFloorBox onWindowFloorChange={props.onWindowFloorChange} />
+      <div ref={floorRef} className="meridian-frame__window-floor" aria-hidden="true" />
       {props.toasts}
       {props.overlays}
     </div>
@@ -114,24 +123,14 @@ export function FrameChrome(props: FrameChromeProps): React.JSX.Element {
 
 /** A name a person would use, for the boundary's copy. Never a route id. */
 function screenNameFor(route: AppRoute): string {
-  switch (route.kind) {
-    case "sessions":
-      return "The sessions list";
-    case "session":
-      return "The session screen";
-    case "sidekicks":
-    case "sidekicks-plugins":
-      return "Sidekicks";
-    case "skills":
-      return "Skills";
-    case "workflows":
-      return "Workflows";
-    case "settings":
-      return "Settings";
-    case "pane-harness":
-      // Fixture-only.
-      return "The pane harness";
-    case "not-found":
-      return "This window";
+  if (route.kind === "session" || route.kind === "draft") {
+    return "session";
   }
+  if (route.kind === "pane-harness") {
+    return "pane harness";
+  }
+  const destination = railDestinationFor(route);
+  return destination === undefined
+    ? "window"
+    : RAIL_ENTRY_TEMPLATES[destination].label.toLowerCase();
 }

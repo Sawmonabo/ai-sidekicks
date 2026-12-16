@@ -9,6 +9,9 @@ import type { SessionDirectoryFeed, SessionDirectoryState } from "./state.js";
  * Read the service's session list from `feed` for as long as the caller is mounted: `reading`
  * until the list arrives, then the list as each change leaves it. A replaced feed reads afresh.
  */
-export function useSessionDirectory(feed: SessionDirectoryFeed): SessionDirectoryState {
-  return useSharedFeedsState(sessionDirectoryFeeds, feed);
+export function useSessionDirectory(
+  feed: SessionDirectoryFeed,
+  canRead = true,
+): SessionDirectoryState {
+  return useSharedFeedsState(sessionDirectoryFeeds, feed, canRead);
 }

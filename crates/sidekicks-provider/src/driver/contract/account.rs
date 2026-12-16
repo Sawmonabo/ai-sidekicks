@@ -110,8 +110,8 @@ pub trait ProviderAccountLegs: Send + Sync {
     /// token registrations the custody refuses.
     fn token_status_legs(self: Arc<Self>) -> Option<Arc<dyn ProviderTokenStatusLegs>>;
 
-    /// These legs as the provider's setup of each registered account's home, which the daemon's
-    /// start runs once in the background; `None` for a provider whose homes need nothing there.
+    /// The setup of each registered account's home at startup and on project changes, or `None`
+    /// for a provider whose homes need no setup.
     fn home_setup_legs(self: Arc<Self>) -> Option<Arc<dyn ProviderHomeSetupLegs>> {
         None
     }
@@ -123,6 +123,13 @@ pub trait ProviderHomeSetupLegs: Send + Sync {
     /// Sets up `home`, a registered account's, and no other folder. Fails with the driver's error
     /// when the home cannot be set up.
     fn set_up_home<'call>(
+        &'call self,
+        home: &'call CredentialHome,
+    ) -> BoxFuture<'call, Result<(), DriverError>>;
+
+    /// Applies changes to the attached projects in this account's folder. Fails if the
+    /// provider cannot read or update its project trust.
+    fn sync_project_trust<'call>(
         &'call self,
         home: &'call CredentialHome,
     ) -> BoxFuture<'call, Result<(), DriverError>>;

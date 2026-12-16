@@ -138,6 +138,15 @@ pub(crate) async fn answer_as_codex_service(
                 "resources": [],
                 "resourceTemplates": [],
             }], "nextCursor": null}}),
+            Some("permissionProfile/list") => json!({"id": id, "result": {
+                "data": [
+                    {"id": ":read-only", "allowed": true},
+                    {"id": ":workspace", "allowed": true},
+                    {"id": ":danger-full-access", "allowed": true},
+                ],
+                "nextCursor": null,
+            }}),
+            Some("configRequirements/read") => json!({"id": id, "result": {"requirements": null}}),
             Some("config/read") if replies.config_read.is_some() => {
                 json!({"id": id, "result": replies.config_read})
             }

@@ -57,7 +57,7 @@ use sidekicks_store::events::session::appender::{
 use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 
 use crate::changes::{QueueChangeSignals, QueueKey};
-use crate::delivery::run_end::handed_back_event;
+use crate::delivery::run_end::{handed_back_event, stop_message_ends};
 
 /// Index of a send's session guard (the session takes messages), after its insert at 0.
 pub(crate) const SEND_SESSION_GUARD_STATEMENT_INDEX: usize = 1;
@@ -314,7 +314,9 @@ impl QueueRecorder {
                 )?
             }
             // A plan message is recorded as the message it opens its run with, carrying its plan.
-            QueueItemBody::PlanMessage { plan_message, text } => {
+            QueueItemBody::PlanMessage {
+                plan_message, text, ..
+            } => {
                 preceding_events.extend(item_events);
                 sent_message_draft(
                     &item,
@@ -379,6 +381,18 @@ impl QueueRecorder {
         let (draft, statement) = outcome_draft_of(item, &outcome, now)?;
         self.append_all(vec![draft], vec![statement]).await?;
         self.raise_committed(std::slice::from_ref(item), false);
+        Ok(())
+    }
+
+    /// Returns the undelivered lead messages in queue order. The draft and the outcomes
+    /// commit together or this fails without removing anything.
+    pub(crate) async fn return_to_draft(
+        &self,
+        items: &[QueueItemRecord],
+    ) -> Result<(), QueueRecordError> {
+        self.record_ends(stop_message_ends(items, &WireInstant::now())?)
+            .await?;
+        self.raise_committed(items, false);
         Ok(())
     }
 
@@ -690,6 +704,9 @@ fn sent_message_draft(
     let sent = UserMessageSentPayload {
         session_id: item.session_id,
         queue_item_id: Some(item.id),
+        client_idempotency_key: item
+            .body
+            .client_send_key(item.client_idempotency_key.clone()),
         run_id: Some(item.target_run_id),
         actor: FreeFormText::new(device_id.as_str().to_owned())
             .expect("a device id is non-blank, NUL-free text within an event field's cap"),

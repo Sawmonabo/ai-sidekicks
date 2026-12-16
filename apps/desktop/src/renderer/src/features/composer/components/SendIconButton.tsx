@@ -20,6 +20,7 @@ export interface SendIconButtonProps {
   readonly isEmpty: boolean;
   /** Latches the press while a send is already going; absent where a press never waits. */
   readonly isSending?: boolean | undefined;
+  readonly isDisabled?: boolean;
   readonly onPress?: () => void;
 }
 
@@ -34,7 +35,7 @@ export function SendIconButton(props: SendIconButtonProps): React.JSX.Element {
           "meridian-accent-fill"
         }
         aria-busy={props.isSending === true}
-        disabled={props.isSending === true}
+        disabled={props.isSending === true || props.isDisabled === true}
         data-empty={props.isEmpty ? "" : undefined}
         onClick={props.onPress}
       >

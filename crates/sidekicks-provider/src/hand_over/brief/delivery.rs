@@ -1,6 +1,5 @@
 //! The hand-over brief's one send into each target: a coordinator keeps a target to one brief and
 //! settles what happened, held in memory only, since nothing records a send.
-#![expect(dead_code, reason = "the provider switch's hand-over brief")]
 
 use std::collections::HashMap;
 use std::error::Error;
@@ -19,7 +18,7 @@ use crate::outbound_text::{OutboundText, OutboundTextOrigin};
 /// made it may deliver to it, compared by identity, since that coordinator's record of the one
 /// send is the only duplicate guard.
 #[derive(Clone, Debug)]
-pub(crate) struct EstablishedBriefTarget(Arc<str>);
+pub struct EstablishedBriefTarget(Arc<str>);
 
 /// A delivery addressed to a target this coordinator did not establish, refused before anything
 /// is sent.
@@ -28,32 +27,32 @@ pub(crate) struct EstablishedBriefTarget(Arc<str>);
     "refusing to deliver a brief into provider session `{provider_session_id}`: this coordinator \
      did not establish that target, so it holds no record of what may already have been sent"
 )]
-pub(crate) struct UnownedBriefTargetError {
+pub struct UnownedBriefTargetError {
     /// The target's provider session id.
-    pub(crate) provider_session_id: String,
+    pub provider_session_id: String,
 }
 
 /// The brief turn handed to the gateway: the daemon's own narration, which the driver sends marked
 /// as such and encodes its own way, under the daemon's own message id so the provider's record of
 /// the conversation can be searched for it.
 #[derive(Clone, Debug)]
-pub(crate) struct BriefTurn {
+pub struct BriefTurn {
     /// The target's provider session id.
-    pub(crate) target_provider_session_id: String,
+    pub target_provider_session_id: String,
     /// The run the brief is sent into.
-    pub(crate) run_id: RunId,
+    pub run_id: RunId,
     /// The id the brief is sent under.
-    pub(crate) message_id: QueueItemId,
+    pub message_id: QueueItemId,
     /// The brief's text.
-    pub(crate) brief: OutboundText,
+    pub brief: OutboundText,
 }
 
 /// A send or lookup failure, kept whole for the settlement.
-pub(crate) type BriefSendError = Arc<dyn Error + Send + Sync>;
+pub type BriefSendError = Arc<dyn Error + Send + Sync>;
 
 /// What one send of a brief turn did.
 #[derive(Debug)]
-pub(crate) enum BriefSendOutcome {
+pub enum BriefSendOutcome {
     /// The provider took the turn.
     Sent,
     /// Nothing reached the provider.
@@ -64,7 +63,7 @@ pub(crate) enum BriefSendOutcome {
 }
 
 /// The target as this coordinator sees it: the send, and the lookup that settles an uncertain one.
-pub(crate) trait BriefTargetGateway: Send + Sync {
+pub trait BriefTargetGateway: Send + Sync {
     /// Sends `turn` under its message id.
     fn send_brief_turn(&self, turn: BriefTurn) -> BoxFuture<'_, BriefSendOutcome>;
 
@@ -75,7 +74,7 @@ pub(crate) trait BriefTargetGateway: Send + Sync {
 
 /// Whether the brief landed. A failed brief fails the switch.
 #[derive(Clone, Debug)]
-pub(crate) enum BriefDeliveryDisposition {
+pub enum BriefDeliveryDisposition {
     /// The provider took the brief.
     Delivered,
     /// Nothing reached the provider, or its record of the conversation could not be read.
@@ -100,7 +99,7 @@ struct DeliveryRecords {
 /// Sends at most one brief into each target it established and settles it: every later delivery
 /// into that target, overlapping or not, gets the first one's settlement and sends nothing. The
 /// record is per coordinator and released with the target.
-pub(crate) struct BriefDeliveryCoordinator {
+pub struct BriefDeliveryCoordinator {
     /// Where the brief is sent.
     gateway: Arc<dyn BriefTargetGateway>,
     /// Never held across an await.
@@ -109,7 +108,7 @@ pub(crate) struct BriefDeliveryCoordinator {
 
 impl BriefDeliveryCoordinator {
     /// A coordinator sending through `gateway`.
-    pub(crate) fn new(gateway: Arc<dyn BriefTargetGateway>) -> Self {
+    pub fn new(gateway: Arc<dyn BriefTargetGateway>) -> Self {
         Self {
             gateway,
             records: Mutex::new(DeliveryRecords::default()),
@@ -119,7 +118,7 @@ impl BriefDeliveryCoordinator {
     /// The handle a delivery into provider session `provider_session_id` is addressed to, the same
     /// one on every call for that session. The caller asserts the session is fresh, which this
     /// coordinator cannot check.
-    pub(crate) fn establish_target(&self, provider_session_id: &str) -> EstablishedBriefTarget {
+    pub fn establish_target(&self, provider_session_id: &str) -> EstablishedBriefTarget {
         let mut records = lock(&self.records);
         records
             .targets
@@ -130,7 +129,7 @@ impl BriefDeliveryCoordinator {
 
     /// Forgets a target whose provider session ended: its handle stops delivering and its record is
     /// dropped. A delivery in flight still settles for its callers.
-    pub(crate) fn release_target(&self, provider_session_id: &str) {
+    pub fn release_target(&self, provider_session_id: &str) {
         let mut records = lock(&self.records);
         records.targets.remove(provider_session_id);
         records.deliveries.remove(provider_session_id);
@@ -139,7 +138,7 @@ impl BriefDeliveryCoordinator {
     /// Delivers the composed `brief` into `target`'s run `run_id` under `message_id`, at most once
     /// per target, and settles what happened. An error, before anything is sent, when `target` is
     /// not a handle this coordinator holds.
-    pub(crate) async fn deliver(
+    pub async fn deliver(
         &self,
         target: &EstablishedBriefTarget,
         run_id: RunId,
@@ -184,7 +183,7 @@ impl BriefDeliveryCoordinator {
 
 impl EstablishedBriefTarget {
     /// The target's provider session id.
-    pub(crate) fn provider_session_id(&self) -> &str {
+    pub fn provider_session_id(&self) -> &str {
         &self.0
     }
 }

@@ -20,12 +20,13 @@ use futures::{StreamExt as _, stream};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::project::{PROJECT_NAME_MAX_LEN, ProjectId, ProjectName};
 use sidekicks_contracts::repo::clone::{
-    AskpassAnswer, CloneLine, CloneQuestionId, ProjectCloneFolderReadResponse,
-    ProjectCloneFolderSource, ProjectCloneRefusedDetails, ProjectCloneStartRequest,
-    ProjectCloneStartResponse, ProjectCloneStatus,
+    AskpassAnswer, CloneLine, CloneQuestionId, ProjectCloneFolderReadRequest,
+    ProjectCloneFolderReadResponse, ProjectCloneFolderSource, ProjectCloneRefusedDetails,
+    ProjectCloneStartRequest, ProjectCloneStartResponse, ProjectCloneStatus,
 };
+use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::wire::id::ClientUuid;
-use sidekicks_contracts::wire::text::TextError;
+use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_ipc::stream::latest_value::LatestValueOutlet;
 use sidekicks_std::file::real_location::resolve_real_location;
@@ -42,7 +43,7 @@ use crate::clone::askpass::broker::{AskpassBroker, AskpassBrokerError};
 use crate::clone::card::{CloneCards, status_of_outcome};
 use crate::clone::destination::{
     DestinationState, StagedClone, StagedFolder, read_destination_state, repository_key_of,
-    repository_name_of,
+    repository_label, repository_name_of, retry_address,
 };
 use crate::clone::large_files::{LargeFilesReadError, is_large_files_installed, keeps_large_files};
 use crate::clone::requests::{CloneRequestFields, KeyRecord, read_key_record};
@@ -203,15 +204,37 @@ impl CloneService {
         }))
     }
 
-    /// Where a clone goes when the person names no folder: the folder set for clones, else the
-    /// folder holding the most recently attached project, else the home folder. Refuses
-    /// `repoMount.distributionNotFound` for a folder set in a WSL distribution; fails when the
-    /// settings or the projects cannot be read.
+    /// Preview the clone's parent and destination. Fails as a start would if the parent cannot
+    /// be resolved or the project being retried no longer exists.
     pub async fn read_clone_folder(
         &self,
+        request: &ProjectCloneFolderReadRequest,
     ) -> Result<ProjectCloneFolderReadResponse, CloneServiceError> {
-        let (folder, source) = self.resolve_clone_folder().await?;
+        let (folder, source, saved) = self
+            .clone_parent(request.parent_folder.as_ref(), request.project_id)
+            .await?;
+        let retry_url = saved
+            .as_deref()
+            .map(|url| FreeFormText::new(retry_address(url).to_owned()))
+            .transpose()?;
+        let url = request.url.as_ref().or(retry_url.as_ref());
+        let mut destination = None;
+        let mut repository = None;
+        if let Some(url) = url.map(FreeFormText::as_str)
+            && let Some(name) = repository_name_of(url)
+        {
+            let path = folder.join(&name);
+            let display = match path.strip_prefix(&self.home_folder) {
+                Ok(relative) => Path::new("~").join(relative),
+                Err(_) => path,
+            };
+            destination = Some(FilesystemPath::new(display.to_string_lossy().into_owned())?);
+            repository = Some(FreeFormText::new(repository_label(url, &name))?);
+        }
         Ok(ProjectCloneFolderReadResponse {
+            destination,
+            repository,
+            retry_url,
             folder: FilesystemPath::new(folder.to_string_lossy().into_owned())?,
             // No folder is in a WSL distribution on this system.
             place: None,
@@ -249,13 +272,9 @@ impl CloneService {
             KeyRecord::New => {}
         }
         refuse_distribution(request.place.as_ref())?;
-        if let Some(parent_folder) = &request.parent_folder {
-            refuse_relative_clone_folder(parent_folder.as_str())?;
-        }
-        let parent_folder = match &request.parent_folder {
-            Some(parent_folder) => PathBuf::from(parent_folder.as_str()),
-            None => self.resolve_clone_folder().await?.0,
-        };
+        let (parent_folder, _, _) = self
+            .clone_parent(request.parent_folder.as_ref(), request.project_id)
+            .await?;
         refuse_parent_folder_not_unicode(&parent_folder).await?;
         let url = request.url.as_str();
         if let Some(project_id) = self.find_attached_project_of(url).await? {
@@ -370,16 +389,14 @@ impl CloneService {
         }
     }
 
-    /// Fetches an attached project's large files, `git lfs install --local` then `git lfs pull` in
-    /// each of its repositories, the card following it; without Git LFS the card reads that large
-    /// files are missing, and while a clone or pull runs nothing starts. Refuses
-    /// `project.notFound` unless the project is attached; fails when git cannot say whether Git
-    /// LFS is installed.
+    /// Starts an attached repository's Git LFS pull. Refuses `project.notFound` without an
+    /// attached Git repository. The card reports a missing Git LFS installation.
     pub async fn pull_large_files(&self, project_id: ProjectId) -> Result<(), CloneServiceError> {
         let root = self
             .records
             .read_project_root(project_id)
             .await?
+            .filter(|root| root.vcs_type == VcsType::Git)
             .ok_or(RepoRefusal::ProjectNotFound { project_id })?;
         let is_installed = is_large_files_installed(&self.git, root.place.as_ref()).await?;
         if !is_installed {
@@ -401,6 +418,41 @@ impl CloneService {
     /// panicked.
     pub async fn close(&self, bound: Duration) -> Result<(), AskpassBrokerError> {
         self.runs.close(bound).await
+    }
+
+    async fn clone_parent(
+        &self,
+        chosen: Option<&FilesystemPath>,
+        project_id: Option<ProjectId>,
+    ) -> Result<(PathBuf, ProjectCloneFolderSource, Option<String>), CloneServiceError> {
+        if let Some(folder) = chosen {
+            refuse_relative_clone_folder(folder.as_str())?;
+            return Ok((
+                PathBuf::from(folder.as_str()),
+                ProjectCloneFolderSource::Chosen,
+                None,
+            ));
+        }
+        if let Some(project_id) = project_id {
+            let row = self
+                .records
+                .read_row(project_id)
+                .await?
+                .ok_or(RepoRefusal::ProjectNotFound { project_id })?;
+            if let Some(clone) = row.clone {
+                let parent = row
+                    .folder_path
+                    .parent()
+                    .expect("a clone's destination joins a name to its parent");
+                return Ok((
+                    parent.to_owned(),
+                    ProjectCloneFolderSource::Previous,
+                    Some(clone.url),
+                ));
+            }
+        }
+        let (parent, source) = self.resolve_clone_folder().await?;
+        Ok((parent, source, None))
     }
 
     // The folder set for clones, else the parent of the most recently attached project's folder,
@@ -449,6 +501,9 @@ impl CloneService {
                 clone.failure.as_deref(),
             ));
         }
+        if row.vcs_type != Some(VcsType::Git) {
+            return Ok(ProjectCloneStatus::Done { project_id });
+        }
         let place = row.place.as_ref();
         let keeps = match keeps_large_files(&self.git, place, &row.folder_path).await {
             Ok(keeps) => keeps,
@@ -494,7 +549,10 @@ impl CloneService {
     ) -> Result<Option<ProjectId>, CloneServiceError> {
         let key = repository_key_of(url)?;
         let roots = self.records.read_attached_roots().await?;
-        let mut origins = stream::iter(roots)
+        let repositories = roots
+            .into_iter()
+            .filter(|root| root.vcs_type == VcsType::Git);
+        let mut origins = stream::iter(repositories)
             .map(|root| async move {
                 let origin = self.read_origin_key(&root).await;
                 (root.project_id, origin)

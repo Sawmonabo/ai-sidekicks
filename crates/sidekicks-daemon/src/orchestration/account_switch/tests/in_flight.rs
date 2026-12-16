@@ -51,19 +51,19 @@ async fn a_switch_holds_its_account_in_flight_until_every_move_has_landed() {
         .make_current(to.clone(), actor())
         .await
         .expect("the switch is made");
-    let holder_handles = fixture.switch.locks.queue_handle_count(first_provider());
+    let holder_handles = fixture.switch.locks.handle_count(&first_provider());
     let second_switch = Arc::clone(&fixture.switch);
     let second_to = to.clone();
     let second = tokio::spawn(async move { second_switch.make_current(second_to, actor()).await });
     fixture
         .switch
         .locks
-        .wait_for_queue_past(first_provider(), holder_handles)
+        .wait_for_handles_past(&first_provider(), holder_handles)
         .await;
     open_gate.send(()).expect("the first switch's move waits");
     let second = second.await.expect("the second switch's caller ends");
     // Held once both switches have let it go, each letting the account go first.
-    drop(fixture.switch.locks.acquire(first_provider()).await);
+    drop(fixture.switch.locks.write(first_provider()).await);
     let is_to_in_flight = fixture.accounts_in_flight.is_in_flight(&to);
 
     assert!(second.is_ok(), "a second switch onto the account is made");
@@ -113,7 +113,7 @@ async fn a_switch_onto_an_account_signing_in_moves_the_mark_at_once() {
     assert_eq!(fixture.current().await, std::slice::from_ref(&to));
     assert_eq!(made.moving_sessions, [session]);
     drop(
-        tokio::time::timeout(SWITCH_WAIT, fixture.switch.locks.acquire(first_provider()))
+        tokio::time::timeout(SWITCH_WAIT, fixture.switch.locks.write(first_provider()))
             .await
             .expect("the provider's lock is free while the sign-in holds the account"),
     );

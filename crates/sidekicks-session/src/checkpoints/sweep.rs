@@ -39,6 +39,7 @@ use sidekicks_store::database::stored_column::{
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_workspace::folder::canonical_path::canonical_folder_path;
+use sidekicks_workspace::git::turn_snapshot::capture_folder::plain_capture_folder;
 use sidekicks_workspace::git::turn_snapshot::repack::{
     CaptureFolderPass, CaptureFolderSweep, CapturePacking, SnapshotPoint,
 };
@@ -216,7 +217,7 @@ struct PairRow {
     source: i64,
     session_id: SessionId,
     workflow_run: Option<(WorkflowDefinitionId, WorkflowRunId)>,
-    common_folder: String,
+    common_folder: Option<String>,
     place: Option<Place>,
     lineage_id: RepoMountId,
 }
@@ -561,30 +562,6 @@ impl CheckpointSweep {
         let mut positions: HashMap<PairKey, usize> = HashMap::new();
         let mut unplaced: HashMap<SessionId, HashSet<String>> = HashMap::new();
         for row in rows {
-            if !canonical.contains_key(&row.common_folder) {
-                let resolved = match canonical_folder_path(Path::new(&row.common_folder)).await {
-                    Ok(resolved) => Some(resolved),
-                    Err(error) => {
-                        tracing::warn!(
-                            common_folder = row.common_folder.as_str(),
-                            error = &error as &(dyn Error + 'static),
-                            "a recorded repository's git folder does not resolve"
-                        );
-                        None
-                    }
-                };
-                canonical.insert(row.common_folder.clone(), resolved);
-            }
-            let common_folder = canonical.get(&row.common_folder).cloned().flatten();
-            let Some(common_folder) = common_folder else {
-                if row.source == FROM_WINDOW {
-                    unplaced
-                        .entry(row.session_id)
-                        .or_default()
-                        .insert(row.common_folder);
-                }
-                continue;
-            };
             let (owner_folder, session_id) = match &row.workflow_run {
                 Some((definition_id, workflow_run_id)) => (
                     workflow_run_folder(&self.deps.data_folder, definition_id, workflow_run_id),
@@ -595,6 +572,32 @@ impl CheckpointSweep {
                     Some(row.session_id),
                 ),
             };
+            let spelling = row.common_folder.unwrap_or_else(|| {
+                plain_capture_folder(&owner_folder, row.lineage_id)
+                    .to_string_lossy()
+                    .into_owned()
+            });
+            if !canonical.contains_key(&spelling) {
+                let resolved = match canonical_folder_path(Path::new(&spelling)).await {
+                    Ok(resolved) => Some(resolved),
+                    Err(error) => {
+                        tracing::warn!(
+                            common_folder = spelling.as_str(),
+                            error = &error as &(dyn Error + 'static),
+                            "a recorded repository's git folder does not resolve"
+                        );
+                        None
+                    }
+                };
+                canonical.insert(spelling.clone(), resolved);
+            }
+            let common_folder = canonical.get(&spelling).cloned().flatten();
+            let Some(common_folder) = common_folder else {
+                if row.source == FROM_WINDOW {
+                    unplaced.entry(row.session_id).or_default().insert(spelling);
+                }
+                continue;
+            };
             let key = PairKey {
                 owner_folder,
                 lineage_id: row.lineage_id,
@@ -603,7 +606,7 @@ impl CheckpointSweep {
             let position = *positions.entry(key.clone()).or_insert_with(|| {
                 pairs.push(Pair {
                     key,
-                    common_folder: PathBuf::from(&row.common_folder),
+                    common_folder: PathBuf::from(&spelling),
                     place: row.place.clone(),
                     session_id,
                     window_spellings: HashSet::new(),
@@ -613,7 +616,7 @@ impl CheckpointSweep {
             });
             let pair = &mut pairs[position];
             if row.source == FROM_WINDOW {
-                pair.window_spellings.insert(row.common_folder);
+                pair.window_spellings.insert(spelling);
             }
         }
         for pair in &mut pairs {

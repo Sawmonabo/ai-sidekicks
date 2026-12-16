@@ -43,6 +43,7 @@ use sidekicks_store::database::stored_column::{
 use sidekicks_store::events::session::read::readable_event_sql;
 
 use crate::queue_store::QueueItemReader;
+use crate::run::agent::queued_run_agent_sql;
 use crate::run::engine::turns::guards::{open_turns_sql, turn_holds_no_end_sql};
 use crate::run::restart::read_is_run_stopping;
 use crate::run::transitions::RUN_TERMINAL_STATES_SQL;
@@ -310,11 +311,11 @@ static SELECT_SESSION_LIVE_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
     );
     let terminal_states = &*RUN_TERMINAL_STATES_SQL;
     let readable_queued = readable_event_sql("queued");
+    let agent = queued_run_agent_sql("queued");
     let readable_lifecycle = readable_event_sql("lifecycle");
     format!(
         "SELECT run_id, parent_run_id, state, run_version,
-    (SELECT COALESCE(json_extract(queued.payload, '$.agentId'),
-                     json_extract(queued.payload, '$.resolvedAgent.agentId'))
+    (SELECT {agent}
        FROM session_events AS queued
       WHERE queued.session_id = runs.session_id
         AND queued.type = '{run_queued}'
@@ -632,6 +633,21 @@ pub(crate) fn read_session_live_runs(
             },
         )?
         .collect()
+}
+
+/// The newest turn of this agent available to interrupt, with its current version. A queued
+/// run has no turn yet. Fails when the readable run rows or their events cannot be read.
+pub fn read_interrupt_target(
+    reader: &Connection,
+    session_id: &SessionId,
+    agent_id: AgentId,
+    read_bound: i64,
+) -> rusqlite::Result<Option<(RunId, SafeInt<0>)>> {
+    Ok(read_session_live_runs(reader, session_id, read_bound)?
+        .into_iter()
+        .rev()
+        .find(|run| run.agent_id == Some(agent_id) && run.state != RunState::Queued)
+        .map(|run| (run.run_id, run.run_version)))
 }
 
 /// A stored run version as the wire carries it.

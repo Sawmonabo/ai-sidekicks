@@ -1,5 +1,5 @@
 /*
- * Four button treatments several features share, each a class a control wears beside its own.
+ * Button treatments several features share, each a class a control wears beside its own.
  *
  * `meridian-action-button` is a button that does something. The base holds only what every such
  * button shares: the inherited font, a one-pixel solid edge, the small corner and the pointer,
@@ -148,4 +148,47 @@
 
 .meridian-link-button:hover {
   text-decoration: underline;
+}
+
+/* A value chip reads its value as a word and never carries a pressed tint. */
+.meridian-composer-chip {
+  display: inline-flex;
+  gap: var(--meridian-space-1);
+  align-items: center;
+  padding: 0 var(--meridian-space-2);
+  font: inherit;
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text-muted);
+  cursor: pointer;
+  background: none;
+  border: none;
+  border-radius: var(--meridian-radius-sm);
+}
+
+button.meridian-composer-chip:hover:not(:disabled, [aria-disabled="true"]) {
+  background: var(--meridian-surface-raised);
+}
+
+.meridian-composer-chip:is(:disabled, [aria-disabled="true"]) {
+  cursor: default;
+  color: var(--meridian-text-faint);
+}
+
+.meridian-composer-chip:has(.meridian-composer-chip__name) {
+  display: flex;
+  inline-size: 100%;
+  justify-content: space-between;
+  gap: var(--meridian-space-3);
+  padding-block: var(--meridian-space-2);
+}
+
+.meridian-composer-chip__name {
+  color: var(--meridian-text-muted);
+}
+
+.meridian-composer-chip__value {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--meridian-space-1);
+  overflow-wrap: anywhere;
 }

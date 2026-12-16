@@ -12,7 +12,6 @@
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Map, Value};
@@ -26,7 +25,7 @@ use sidekicks_provider::driver::mcp_server::status::{
 };
 use sidekicks_provider::driver::mcp_server::write::McpServerWriteOutcome;
 
-use super::edit::edit_claude_project_switch_offs;
+use super::edit::{ACCOUNT_CONFIG_WAIT, edit_claude_project_switch_offs};
 use super::project_key::resolve_claude_config_project_key;
 use super::{
     ClaudePersonConfigFile, ClaudePersonConfigFiles, MCP_SERVERS_MEMBER, PROJECTS_MEMBER,
@@ -35,10 +34,6 @@ use super::{
 use crate::DESCRIPTOR;
 use crate::mcp::precedence::claude_reported_server_name;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
-
-/// The longest the mirror of the person's switch-offs waits for Claude Code's lock on the account
-/// home's config.
-const SWITCH_OFF_MIRROR_WAIT: Duration = Duration::from_secs(5);
 
 /// The config a session process's start reads beside what Claude Code reads itself: the person's
 /// own files and the account home's the process runs on.
@@ -226,7 +221,7 @@ pub(crate) async fn mirror_claude_switch_offs(
         own_config,
         project_key,
         &server_names,
-        tokio::time::Instant::now() + SWITCH_OFF_MIRROR_WAIT,
+        tokio::time::Instant::now() + ACCOUNT_CONFIG_WAIT,
     )
     .await;
     if let McpServerWriteOutcome::Applied { .. } = outcome {

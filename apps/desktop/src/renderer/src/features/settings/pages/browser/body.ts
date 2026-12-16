@@ -6,7 +6,7 @@
 import { createElement } from "react";
 
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
-import { useMachineSettings } from "../../machine/hooks/useMachineSettings.js";
+import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import type { SettingsPageContext } from "../../types.js";
 import { BrowserPage } from "./BrowserPage.js";
 

@@ -5,6 +5,7 @@
 
 import { randomUUID } from "node:crypto";
 
+import { REPO_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/repo/methods";
 import { SESSION_DRAFT_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/session/draft";
 import { SESSION_INSPECTOR_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/session/inspector";
 import { WORKFLOW_STEP_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/workflow/run/step/methods";
@@ -52,33 +53,42 @@ describe("a window's file tokens", () => {
     const services = { filePathRefs, pastedImages: { removeCopied: vi.fn() } };
     const folder = "/Users/person/projects/app";
     const folderRef = filePathRefs.mint(WINDOW, "folder", folder);
-
-    expect(
-      answerFilePathAsk(services, WINDOW, {
-        kind: "filePaths.swap",
-        askId: 4,
-        windowId: WINDOW.id,
-        method: SUBMIT,
-        params: submitWith(folderRef, folderRef),
-      }),
-    ).toStrictEqual({
-      kind: "filePaths.swapped",
-      askId: 4,
-      params: submitWith(folder, folderRef),
-      readsReply: false,
-    });
-
     const attachRef = filePathRefs.mint(WINDOW, "attach", folder);
-    for (const unminted of [folder, attachRef]) {
-      expect(() =>
+    const repoMountId = randomUUID();
+    const clone = { url: "https://example.org/app.git", clientIdempotencyKey: randomUUID() };
+
+    for (const [method, paramsWith] of [
+      [SUBMIT, (path: string) => submitWith(path, folderRef)],
+      [
+        REPO_METHOD_DESCRIPTORS["repoMount.move"].method,
+        (localPath: string) => ({ repoMountId, localPath }),
+      ],
+      [REPO_METHOD_DESCRIPTORS["repoMount.attach"].method, (localPath: string) => ({ localPath })],
+      [
+        REPO_METHOD_DESCRIPTORS["project.clone.folder.read"].method,
+        (parentFolder: string) => ({ parentFolder }),
+      ],
+      [
+        REPO_METHOD_DESCRIPTORS["project.clone.start"].method,
+        (parentFolder: string) => ({ ...clone, parentFolder }),
+      ],
+    ] as const) {
+      const swap = (path: string) =>
         answerFilePathAsk(services, WINDOW, {
           kind: "filePaths.swap",
-          askId: 5,
+          askId: 4,
           windowId: WINDOW.id,
-          method: SUBMIT,
-          params: submitWith(unminted, ""),
-        }),
-      ).toThrow(TypeError);
+          method,
+          params: paramsWith(path),
+        });
+      expect(swap(folderRef)).toStrictEqual({
+        kind: "filePaths.swapped",
+        askId: 4,
+        params: paramsWith(folder),
+        readsReply: false,
+      });
+      expect(() => swap(folder)).toThrow(TypeError);
+      expect(() => swap(attachRef)).toThrow(TypeError);
     }
   });
 
@@ -114,7 +124,9 @@ describe("a window's file tokens", () => {
     expect(answerFilePathAsk(services, WINDOW, readReply)).toStrictEqual(minted);
 
     removeCopied.mockClear();
+    const stagedId = randomUUID();
     const refusedStagingId = randomUUID();
+    const resourceId = randomUUID();
     answerFilePathAsk(services, WINDOW, {
       kind: "filePaths.mint",
       askId: 7,
@@ -122,11 +134,20 @@ describe("a window's file tokens", () => {
       method: ATTACH,
       params: {
         items: [
-          { kind: "file", clientStagingId: randomUUID(), path: "/pasted/one.png" },
+          { kind: "file", clientStagingId: stagedId, path: "/pasted/one.png" },
           { kind: "file", clientStagingId: refusedStagingId, path: "/pasted/two.png" },
+          { kind: "file", clientStagingId: stagedId, path: "/pasted/duplicate.png" },
+          { kind: "mcpResource", clientStagingId: resourceId, serverName: "docs", uri: "docs:a" },
+          { kind: "file", clientStagingId: resourceId, path: "/pasted/uncopied.png" },
         ],
       },
-      value: { refused: [{ clientStagingId: refusedStagingId }] },
+      value: {
+        staged: [
+          { clientStagingId: stagedId, artifactId: randomUUID() },
+          { clientStagingId: resourceId, artifactId: randomUUID() },
+        ],
+        refused: [{ clientStagingId: refusedStagingId }],
+      },
     });
     expect(removeCopied).toHaveBeenCalledExactlyOnceWith(WINDOW, ["/pasted/one.png"]);
   });

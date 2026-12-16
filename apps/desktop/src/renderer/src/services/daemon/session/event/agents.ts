@@ -52,6 +52,16 @@ export function readLeadAgentId(events: readonly ProjectedSessionEvent[]): strin
   return undefined;
 }
 
+/** The lead's current provider as the session's standing events say, `undefined` until they do. */
+export function readLeadProviderId(
+  standingEvents: readonly ProjectedSessionEvent[],
+): ProviderId | undefined {
+  const leadAgentId = readLeadAgentId(standingEvents);
+  return leadAgentId === undefined
+    ? undefined
+    : readAgentDriverNames(standingEvents).get(leadAgentId);
+}
+
 /** An agent a row brings in: its id and the binding it comes in with. */
 interface BroughtInAgent {
   readonly agentId: string;

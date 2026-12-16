@@ -40,7 +40,7 @@ import { useMountedPaneLayout } from "../hooks/useMountedPaneLayout.js";
 import { rowPanes, terminalPane, type SessionPane } from "../state.js";
 import { commitPaneDrop } from "../drag.js";
 import { PANE_WIDTH_RULE_BY_KIND } from "../widths.js";
-import { readSessionWorkspace } from "../../services/session-workspace.js";
+import { readSessionWorkspace } from "#renderer/services/daemon/session/workspace.js";
 import { SessionPaneSlot, paneSlotSelector, type PaneSlotPlacement } from "./SessionPaneSlot.js";
 
 /** What the pane layout needs: its store, its registry, each pane's context, the conversation. */

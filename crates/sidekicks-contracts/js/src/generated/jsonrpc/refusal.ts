@@ -181,13 +181,14 @@ export const REFUSAL_CODE_CATEGORIES = {
   "repoMount.detachConflict": "failedPrecondition",
   "repoMount.distributionNeedsWsl2": "failedPrecondition",
   "repoMount.distributionNotFound": "invalidArgument",
+  "repoMount.git.alreadyInitialized": "failedPrecondition",
+  "repoMount.git.initializeFailed": "failedPrecondition",
   "repoMount.managed": "failedPrecondition",
   "repoMount.notFound": "notFound",
   "repoMount.outsideTrustEnvelope": "invalidArgument",
   "repoMount.reattachConflict": "failedPrecondition",
   "repoMount.reattachRefused": "failedPrecondition",
   "repoMount.repositoryDiffers": "failedPrecondition",
-  "repoMount.repositoryUnknown": "failedPrecondition",
   "repoMount.rootResolutionFailed": "invalidArgument",
   "request.canceled": "canceled",
   "request.envelopeInvalid": "invalidArgument",
@@ -475,13 +476,14 @@ export type RefusalCode =
   | "repoMount.detachConflict"
   | "repoMount.distributionNeedsWsl2"
   | "repoMount.distributionNotFound"
+  | "repoMount.git.alreadyInitialized"
+  | "repoMount.git.initializeFailed"
   | "repoMount.managed"
   | "repoMount.notFound"
   | "repoMount.outsideTrustEnvelope"
   | "repoMount.reattachConflict"
   | "repoMount.reattachRefused"
   | "repoMount.repositoryDiffers"
-  | "repoMount.repositoryUnknown"
   | "repoMount.rootResolutionFailed"
   | "request.canceled"
   | "request.envelopeInvalid"

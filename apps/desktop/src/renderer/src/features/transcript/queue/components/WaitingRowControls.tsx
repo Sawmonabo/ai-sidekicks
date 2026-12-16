@@ -9,6 +9,8 @@
 
 import type { QueueItemState } from "@ai-sidekicks/contracts/run/queue";
 
+import { handBackOf } from "../item-words.js";
+import { MessageFiles } from "./MessageFiles.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
@@ -45,69 +47,16 @@ export interface WaitingRowControlsProps {
  * failed, with its reason on one line under it where it has one, and a refused act's line.
  */
 export function WaitingRowNotice(props: WaitingRowControlsProps): React.JSX.Element | null {
-  const { rowKey } = props;
-  const { item } = props.waitingRow;
-  const { queue, composerRequests, refusal, runAct } = props.waitingRows;
-  if (props.waitingRows.isServiceUnreachable) {
-    return <p className="meridian-waiting-row__notice">Queued</p>;
-  }
-  const refusalLine =
-    refusal?.rowKey === rowKey ? (
-      // A refused act sent nothing: the row stays as it was and says so under itself, quietly.
-      <span className="meridian-waiting-row__refusal">
-        <InlineRefusal
-          code={refusal.refusal.code}
-          detail={refusedActLine(refusal)}
-          attempt={refusal}
-          isQuiet
-        />
-      </span>
-    ) : null;
-  if (item?.state !== RETRYABLE_STATE) {
-    return refusalLine;
-  }
-  const queueItemId = item.id;
-  const words = item.kind === "message" ? item.content : undefined;
-  const reasonLine = notDeliveredReasonLine(item.notDeliveredReason);
+  const { item, sent } = props.waitingRow;
   return (
     <>
-      <p className="meridian-waiting-row__notice">
-        <span className="meridian-waiting-row__not-delivered">{NOT_DELIVERED_WORDS}</span> ·{" "}
-        <TryAgainButton
-          word="Retry"
-          onPress={() => {
-            runAct(rowKey, "Retry", "queue-retry", () => queue.retryItem(queueItemId));
-          }}
+      {props.waitingRows.editingRowKey === props.rowKey ? null : (
+        <MessageFiles
+          files={sent?.files}
+          attachments={item?.kind === "message" ? item.attachments : undefined}
         />
-        {words === undefined ? null : (
-          <>
-            {" · "}
-            <button
-              type="button"
-              className="meridian-clickable-word"
-              onClick={() => {
-                // The row goes first, so its words are never in the draft and the flow at once.
-                runAct(rowKey, "Edit", "queue-cancel", async () => {
-                  await queue.cancelItem(queueItemId);
-                  void composerRequests.returnToDraft({ words });
-                });
-              }}
-            >
-              Edit
-            </button>
-          </>
-        )}
-      </p>
-      {reasonLine === undefined ? null : (
-        // Cut to one line; the app's hover label holds the whole reason, and a tab stop lets a
-        // keyboard open it too.
-        <HoverLabel text={reasonLine} textRole="visible-text">
-          <p className="meridian-waiting-row__notice meridian-waiting-row__reason" tabIndex={0}>
-            {reasonLine}
-          </p>
-        </HoverLabel>
       )}
-      {refusalLine}
+      <DeliveryNotice {...props} />
     </>
   );
 }
@@ -166,7 +115,7 @@ export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.El
                 rowKey,
                 queueItemId,
                 content: item.content,
-                attachments: item.attachments?.map((file) => file.artifactId) ?? [],
+                attachments: item.attachments ?? [],
               });
             });
           }}
@@ -191,6 +140,76 @@ export function WaitingRowControls(props: WaitingRowControlsProps): React.JSX.El
         />
       ) : null}
     </span>
+  );
+}
+
+function DeliveryNotice(props: WaitingRowControlsProps): React.JSX.Element | null {
+  const { rowKey } = props;
+  const { item } = props.waitingRow;
+  const { queue, composerRequests, refusal, runAct } = props.waitingRows;
+  const failed = props.waitingRow.sent?.failedCopy;
+  if (failed === undefined && props.waitingRows.isServiceUnreachable) {
+    return <p className="meridian-waiting-row__notice">Queued</p>;
+  }
+  const refusalLine =
+    refusal?.rowKey === rowKey ? (
+      // A refused act sent nothing: the row stays as it was and says so under itself, quietly.
+      <span className="meridian-waiting-row__refusal">
+        <InlineRefusal
+          code={refusal.refusal.code}
+          detail={refusedActLine(refusal)}
+          attempt={refusal}
+          isQuiet
+        />
+      </span>
+    ) : null;
+  if (failed === undefined && item?.state !== RETRYABLE_STATE) {
+    return refusalLine;
+  }
+  const queued = item?.state === RETRYABLE_STATE ? item : undefined;
+  const reason =
+    queued === undefined ? undefined : notDeliveredReasonLine(queued.notDeliveredReason);
+  const reasons = failed?.reasons ?? (reason === undefined ? [] : [reason]);
+  const retry =
+    failed?.retry ??
+    (() => {
+      if (queued !== undefined) {
+        runAct(rowKey, "Retry", "queue-retry", () => queue.retryItem(queued.id));
+      }
+    });
+  const edit =
+    failed?.edit ??
+    (queued?.kind !== "message"
+      ? undefined
+      : () => {
+          runAct(rowKey, "Edit", "queue-cancel", async () => {
+            await queue.cancelItem(queued.id);
+            void composerRequests.returnToDraft(handBackOf(queued));
+          });
+        });
+  return (
+    <>
+      <p className="meridian-waiting-row__notice">
+        <span className="meridian-waiting-row__not-delivered">{NOT_DELIVERED_WORDS}</span> ·{" "}
+        <TryAgainButton word="Retry" onPress={retry} />
+        {edit === undefined ? null : (
+          <>
+            {" · "}
+            <button type="button" className="meridian-clickable-word" onClick={edit}>
+              Edit
+            </button>
+          </>
+        )}
+      </p>
+      {reasons.map((line, index) => (
+        <HoverLabel key={index} text={line} textRole="visible-text">
+          <p className="meridian-waiting-row__notice meridian-waiting-row__reason" tabIndex={0}>
+            {line}
+          </p>
+        </HoverLabel>
+      ))}
+      {refusalLine}
+    </>
   );
 }
 

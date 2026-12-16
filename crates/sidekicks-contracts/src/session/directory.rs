@@ -9,7 +9,6 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::IntoStaticStr;
 
-use crate::agent::definition::binding::{AgentProviderBinding, provider_binding};
 use crate::free_form_string::FilesystemPath;
 use crate::git::shared::GitRefName;
 use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
@@ -17,18 +16,16 @@ use crate::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId}
 use crate::method::KeyedRequest;
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
-use crate::place::Place;
 use crate::project::ProjectId;
 use crate::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
 use crate::provider::id::ProviderId;
-use crate::repo::mount::{ExecutionMode, RepoMountId};
+use crate::repo::mount::RepoMountId;
 use crate::session::convert::{SessionConvertRequest, SessionConvertResponse};
 use crate::session::event_cursor::EventCursor;
 use crate::session::groups::SessionGroupId;
 use crate::session::id::SessionId;
 use crate::session::methods::{
-    SessionEventSubscribeRequest, SessionPendingWorkingFolder, SessionShape, SessionState,
-    SessionStreamFrame,
+    SessionEventSubscribeRequest, SessionPendingWorkingFolder, SessionState, SessionStreamFrame,
 };
 use crate::session::name::SESSION_NAME_MAX_LEN;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
@@ -37,8 +34,16 @@ use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::list::BoundedVec;
 use crate::wire::text::FreeFormText;
-use crate::wire::{Never, literal};
 use crate::worktree::lifecycle::WorktreeId;
+
+mod creation;
+
+pub use creation::{
+    ChatBindingKind, ProjectBindingKind, SessionBinding, SessionChatBinding,
+    SessionCreateChatRequest, SessionCreateProjectRequest, SessionCreateReadRequest,
+    SessionCreateReadResponse, SessionCreateRequest, SessionCreateResponse, SessionLead,
+    SessionProjectBinding,
+};
 
 /// What a session is doing, as the daemon derives it: exactly one of five, and no client invents a
 /// sixth. `waiting` is waiting on the person; `failed` is a session that died, kept apart from one
@@ -299,133 +304,6 @@ pub enum SessionListChange {
         /// The chats in the live list.
         chat_count: SafeInt<0>,
     },
-}
-
-literal! {
-    /// The `chat` word of a binding.
-    pub enum ChatBindingKind = "chat";
-    /// The `project` word of a binding.
-    pub enum ProjectBindingKind = "project";
-}
-
-/// A chat works in a managed workspace the daemon makes for it in the same step.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SessionChatBinding {
-    /// `chat`.
-    pub kind: ChatBindingKind,
-}
-
-/// A project session binds to the project's mount in the same step, working in a worktree of its
-/// own (`provisionedWorktree`) or in the project's checkout (`boundRoot`).
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-pub struct SessionProjectBinding {
-    /// `project`.
-    pub kind: ProjectBindingKind,
-    /// The project.
-    pub project_id: ProjectId,
-    /// Where in it the session works.
-    pub execution_mode: ExecutionMode,
-}
-
-/// Where a new session works, split on `kind`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(untagged)]
-pub enum SessionBinding {
-    /// A managed workspace.
-    Chat(SessionChatBinding),
-    /// A project's mount.
-    Project(SessionProjectBinding),
-}
-
-provider_binding! {
-    /// The lead as the app chose it: its provider, model and effort, and its output speed where one
-    /// was picked. It names no account: the daemon resolves that.
-    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-    #[serde(rename_all = "camelCase", deny_unknown_fields)]
-    pub struct SessionLead {}
-}
-
-/// `session.create` for a project session, which may be filed in a group of its project.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(inline)]
-pub struct SessionCreateProjectRequest {
-    /// The key that makes a repeated create one session.
-    pub client_idempotency_key: ClientUuid,
-    /// The project's mount.
-    pub binding: SessionProjectBinding,
-    /// The lead, as the app chose it; a session is born with its lead.
-    pub lead: SessionLead,
-    /// The group of its project to file the session in.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "SessionGroupId")]
-    pub group_id: Option<SessionGroupId>,
-}
-
-/// `session.create` for a chat, which sits in no group.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[schemars(inline)]
-pub struct SessionCreateChatRequest {
-    /// The key that makes a repeated create one session.
-    pub client_idempotency_key: ClientUuid,
-    /// The managed workspace.
-    pub binding: SessionChatBinding,
-    /// The lead, as the app chose it; a session is born with its lead.
-    pub lead: SessionLead,
-    /// Never present: a chat sits in no group.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "Never")]
-    pub group_id: Option<Never>,
-}
-
-/// What `session.create` takes: where the session works and who leads it. Only a project session
-/// is filed in a group.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(untagged)]
-#[garde(allow_unvalidated)]
-pub enum SessionCreateRequest {
-    /// A project session.
-    Project(SessionCreateProjectRequest),
-    /// A chat.
-    Chat(SessionCreateChatRequest),
-}
-
-impl KeyedRequest for SessionCreateRequest {}
-
-/// What `session.create` answers. `lead` is the binding the daemon resolved for the lead, the
-/// account among it; `place` is where the session runs, its project's place, or for a chat the
-/// place its provider is installed in.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
-#[serde(rename_all = "camelCase", deny_unknown_fields)]
-#[garde(allow_unvalidated)]
-pub struct SessionCreateResponse {
-    /// The session.
-    pub session_id: SessionId,
-    /// Its shape.
-    pub shape: SessionShape,
-    /// Its state.
-    pub state: SessionState,
-    /// Where it runs, written at its creation and never changed; absent on macOS and Linux.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "crate::wire::present"
-    )]
-    #[schemars(with = "Place")]
-    pub place: Option<Place>,
-    /// The lead's resolved binding.
-    pub lead: AgentProviderBinding,
 }
 
 /// Forks a session from a message: a new session of the same shape carrying every row up to and
@@ -717,6 +595,13 @@ methods! {
                 RepoMountOutsideTrustEnvelope,
             ],
         },
+        /// Checks an earlier create without creating or activating a session.
+        SessionCreateRead = query "session.create.read" {
+            mutating: false,
+            params: SessionCreateReadRequest,
+            result: SessionCreateReadResponse,
+            refusals: [SessionNotFound],
+        },
         /// Follows the sessions list.
         SessionSubscribe = subscription "session.subscribe" {
             mutating: false,
@@ -801,6 +686,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionLead>(),
         Definition::read::<SessionCreateRequest>(),
         Definition::read::<SessionCreateResponse>(),
+        Definition::read::<SessionCreateReadRequest>(),
+        Definition::read::<SessionCreateReadResponse>(),
         Definition::read::<SessionForkRequest>(),
         Definition::read::<SessionForkResponse>(),
         Definition::read::<SessionWorkingFolderUpdateRequest>(),

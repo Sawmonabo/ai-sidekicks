@@ -7,3 +7,5 @@ pub mod service;
 pub mod store;
 pub(crate) mod undo_interrupt;
 pub mod unresolved;
+
+pub use self::limit_stop::mint_client_key;

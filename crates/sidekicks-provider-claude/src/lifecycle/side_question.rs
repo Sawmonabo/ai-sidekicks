@@ -138,7 +138,7 @@ async fn compose_resting_side_question_copy(
         ClaudeSpawnLegsRequest {
             session_id: resume.session_id,
             model: resume.model.as_str().to_owned(),
-            effort: None,
+            effort: resume.effort,
             execution_posture: resume.execution_posture,
             subagent_policy: resume.subagent_policy,
             auto_compact_percent: resume.auto_compact_percent,
@@ -157,6 +157,7 @@ async fn compose_resting_side_question_copy(
         .read_model_catalog(
             legs.spawn_environment.clone(),
             resume.provider_account_id.clone(),
+            None,
         )
         .await?;
     let declaration = read_claude_initialize_declaration(catalog.initialize.as_deref());

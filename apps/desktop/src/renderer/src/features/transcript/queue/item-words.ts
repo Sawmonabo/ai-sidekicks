@@ -6,6 +6,7 @@
 
 import type { QueueItemSummary } from "@ai-sidekicks/contracts/run/queue";
 
+import type { DraftHandBack } from "#renderer/store/session/composer-requests.js";
 import { COMPACT_COMMAND_NAME } from "#renderer/lib/compaction.js";
 
 /** Whether `item` waits as one of the person's rows, rather than drawing no row of its own. */
@@ -24,6 +25,23 @@ export function waitingRowWordsOf(item: WaitingRowItem): string {
 /** The noun a sentence names a waiting row by, such as the one a move announces. */
 export function waitingRowNounOf(item: WaitingRowItem): string {
   return WAITING_ROW_NOUNS[item.kind];
+}
+
+/** A failed delivery returns every attachment by id and every available chip by name. */
+export function handBackOf(item: Extract<QueueItemSummary, { kind: "message" }>): DraftHandBack {
+  const attachments = item.attachments ?? [];
+  return {
+    words: item.content,
+    ...(attachments.length === 0
+      ? {}
+      : {
+          sent: {
+            extras: { attachments: attachments.map((file) => file.artifactId) },
+            files: attachments,
+            callFormByPick: new Map(),
+          },
+        }),
+  };
 }
 
 /** The compaction's command as the person typed it in the message box. */

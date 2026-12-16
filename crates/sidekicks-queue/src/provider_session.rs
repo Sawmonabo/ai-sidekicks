@@ -44,16 +44,15 @@ use sidekicks_provider::run::posture::{
     ExecutionPostureRejection, ExecutionPostureService, StoredSessionPosture,
     compose_execution_posture, compose_folderless_posture,
 };
-use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::{
     CreateRuntimeBindingInput, RuntimeBindingSpawnConfig, mint_runtime_binding_id,
 };
 use sidekicks_session::agent_tree::reattach::HELPER_REATTACH_STATEMENT_CAPACITY;
 use sidekicks_session::agent_tree::sweep::AgentTreeSweep;
 use sidekicks_session::console_state::read_session_mode;
-use sidekicks_session::directory::provider_port::OpeningToolServers;
+use sidekicks_session::directory::provider_port::{OpeningToolServers, SessionProviderOpening};
 use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
-use sidekicks_session::run::agent::RunAgentReader;
+use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
 use sidekicks_session::run::session_posture::SessionPostureSource;
 use sidekicks_session::run::stored_leg::{read_agent_leg, read_session_leg};
@@ -66,7 +65,8 @@ use sidekicks_store::events::session::appender::SessionEventAppender;
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use tokio_util::sync::CancellationToken;
 
-use crate::provider_session::account_starts::SessionAccountStarts;
+use crate::agent_switch::RunTarget;
+use crate::provider_session::account_starts::{SessionAccountStarts, StartAccountHold};
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::held_run_continue::{HandedContinue, OrphanedAnswerSource};
 use crate::provider_session::resumed_runs::ResumedRunsIngress;
@@ -91,39 +91,26 @@ pub mod test_opening;
 /// of the helpers a relaunch re-attaches.
 pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 8 + HELPER_REATTACH_STATEMENT_CAPACITY;
 
-/// What a session's provider session opens with, composed from the session's lead as its log
-/// stands now.
-pub struct ProviderSessionOpening {
-    /// The provider the lead runs on.
-    pub provider: ProviderId,
-    /// The git folder of the session's repository, which the posture of each level is built on.
-    pub git_folder: FilesystemPath,
-    /// The create's data legs, its posture the one of the level the session stands at; its
-    /// function legs are left out and bound to the binding once it is minted.
-    pub create_params: CreateSessionParams,
-    /// The callbacks a process of the leg a binding id names is handed, bound to that leg.
-    pub function_legs_for: Arc<dyn Fn(&RuntimeBindingId) -> ResumeFunctionLegs + Send + Sync>,
-}
-
 /// Composes a session's opening from its lead, on the account given, which its create carries,
 /// with the tool servers the [`OpeningToolServers`] names. Fails when the session has no lead or no
 /// workspace, or its repository's git folder cannot be read.
 pub type ProviderSessionOpeningComposer = Arc<
     dyn Fn(
             SessionId,
+            Option<SessionLead>,
             ProviderAccountId,
             OpeningToolServers,
         )
-            -> BoxFuture<'static, Result<ProviderSessionOpening, Box<dyn Error + Send + Sync>>>
+            -> BoxFuture<'static, Result<SessionProviderOpening, Box<dyn Error + Send + Sync>>>
         + Send
         + Sync,
 >;
 
-/// Reads the git folder of a session's repository, which the posture of Sandboxed is built on.
+/// Reads the common git folder for Sandboxed, or `None` for a plain project.
 /// Fails with [`GitFolderReadError::Unavailable`] when the session names no folder or git refuses
 /// the one it names, and with [`GitFolderReadError::Failed`] when the reads fail.
 pub type ProviderSessionGitFolderReader = Arc<
-    dyn Fn(SessionId) -> BoxFuture<'static, Result<FilesystemPath, GitFolderReadError>>
+    dyn Fn(SessionId) -> BoxFuture<'static, Result<Option<FilesystemPath>, GitFolderReadError>>
         + Send
         + Sync,
 >;
@@ -192,12 +179,12 @@ struct OpenedProcess {
 }
 
 // One opened session: the provider it runs on, the posture its process runs at, which each of its
-// runs is requested at, and the git folder each level's posture is built on.
+// runs is requested at, and its common git folder when the project has one.
 #[derive(Clone)]
 struct OpenedSession {
     provider: ProviderId,
     execution_posture: ExecutionPosture,
-    git_folder: FilesystemPath,
+    git_folder: Option<FilesystemPath>,
 }
 
 // A resting session's stored conversation, as its leg recorded it, and the driver of the leg's
@@ -259,8 +246,11 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
+        target: Option<&RunTarget>,
     ) -> Result<ExecutionPosture, ProviderSessionError> {
-        if let Some(opened) = self.lock_opened().get(&session_id) {
+        if let Some(opened) = self.lock_opened().get(&session_id)
+            && target.is_none_or(|target| opened.provider == target.lead.binding.provider_name)
+        {
             return Ok(opened.execution_posture.clone());
         }
         posture_of(
@@ -268,6 +258,7 @@ impl ProviderSessions {
             &self
                 .compose(
                     session_id,
+                    target.map(|target| target.lead.clone()),
                     provider_account_id,
                     OpeningToolServers::Composed,
                 )
@@ -275,31 +266,15 @@ impl ProviderSessions {
         )
     }
 
-    /// Opens the session's provider session for `run_id` on the provider the run's agent is bound
-    /// to now, or on `target_provider` where the caller hands one, as a hand-over brief's opening
-    /// does before the move commits. A process this daemon opened there answers at once; one open
-    /// on another provider is moved off first: the session's live helpers are stopped, then the
-    /// process is closed with its conversation kept for a switch back. Then the agent's own newest
-    /// conversation on that provider is resumed where it has one, the resume settling the runs
-    /// from before it but none a start is opening with no binding, so `run_id`'s own start
-    /// follows, else one is created, with the binding `run_id` runs on, once an unrecorded fork of
-    /// the session left running is closed, and once no sign-in or reset holds the account it starts
-    /// on, as a switch's move waits. Fails with [`ProviderSessionError::Closed`] or
-    /// [`ProviderSessionError::BeingDeleted`] for a closed session, with nothing spawned, with
-    /// [`ProviderSessionError::UnclosedFork`] while that fork's close fails, with
-    /// [`ProviderSessionError::Sweep`] or the driver's failure, nothing opened, when a move's
-    /// helpers cannot be read or its close fails, with [`ProviderSessionError::ResumeRefused`] for
-    /// a resume the provider refused, and as the composition, the driver or a binding's write
-    /// fails, with no binding left for a create that failed. A start whose provider no driver
-    /// answers, or is not installed where the session runs, posts the session's `providerMissing`
-    /// notice before it fails, where the session takes the notice.
+    /// Opens on the requested binding before a hand-over commits, or the run's current binding.
+    /// Fails if the previous process cannot close or the new process cannot start and be recorded.
     pub(crate) async fn open(
         &self,
         session_id: SessionId,
         run_id: RunId,
-        target_provider: Option<ProviderId>,
+        target: Option<&RunTarget>,
     ) -> Result<(), ProviderSessionError> {
-        let mut account_hold = None;
+        let mut account_hold: Option<StartAccountHold<'_>> = None;
         loop {
             let hold = self.deps.transition_lock.acquire(session_id).await;
             // A close that ran first has written `session.closed` even if its listener has yet to
@@ -307,35 +282,50 @@ impl ProviderSessions {
             self.refuse_ended(session_id).await?;
             self.refuse_stopping(session_id)?;
             self.close_held_fork(session_id).await?;
-            let run_agent = self.read_run_agent(session_id, run_id).await?;
-            let provider = target_provider
-                .clone()
-                .unwrap_or(run_agent.binding.provider_name);
+            let lead = if let Some(target) = target {
+                target.lead.clone()
+            } else {
+                let agent = self.read_run_agent(session_id, run_id).await?;
+                SessionLead {
+                    agent_id: agent.agent_id,
+                    binding: agent.binding,
+                }
+            };
+            let provider = &lead.binding.provider_name;
             let opened_provider = self
                 .lock_opened()
                 .get(&session_id)
                 .map(|opened| opened.provider.clone());
-            if opened_provider.as_ref() == Some(&provider) {
+            if opened_provider.as_ref() == Some(provider) {
                 return Ok(());
             }
             let leg = read_agent_leg(
                 &self.deps.pool,
+                &*self.deps.read_damaged_from_sequence,
                 session_id,
-                run_agent.agent_id,
+                lead.agent_id,
                 provider.clone(),
             )
             .await?;
             let account = match &leg {
                 Some(leg) => leg.spawn_config.provider_account_id.clone(),
-                None => self.read_admitted_account(session_id, run_id).await?,
+                None => match target {
+                    Some(target) => target.account.clone(),
+                    None => self.read_admitted_account(session_id, run_id).await?,
+                },
             };
             // Wait without blocking a close or holding the previous account. A move can change
             // the target while we wait, so check it again before stopping the old process.
-            if account_hold.as_ref().is_none_or(|(id, _)| id != &account) {
+            if account_hold
+                .as_ref()
+                .is_none_or(|held| !held.covers(provider, &account))
+            {
                 drop(hold);
                 drop(account_hold.take());
-                let guard = self.hold_start_account_free(session_id, &account).await?;
-                account_hold = Some((account, guard));
+                account_hold = Some(
+                    self.hold_start_account_free(session_id, provider.clone(), account)
+                        .await?,
+                );
                 continue;
             }
             if let Some(opened_provider) = opened_provider {
@@ -345,10 +335,10 @@ impl ProviderSessions {
             if let Some(leg) = leg {
                 // A failed binding fails this run alone. The resumed process stays open, so the
                 // next admission binds to it without resuming it again.
-                self.resume_leg(session_id, leg).await?;
-                self.bind_run(&hold, run_id).await?;
+                self.resume_leg(session_id, leg, Some(lead)).await?;
+                self.bind_run(&hold, run_id, target).await?;
             } else {
-                let opened = self.create(session_id, run_id, provider, account).await?;
+                let opened = self.create(session_id, run_id, lead, account).await?;
                 self.record_opened(session_id, opened);
             }
             return Ok(());
@@ -365,7 +355,7 @@ impl ProviderSessions {
     ) -> Result<RuntimeBindingId, ProviderSessionError> {
         let hold = self.deps.transition_lock.acquire(session_id).await;
         self.refuse_ended(session_id).await?;
-        self.bind_run(&hold, run_id).await
+        self.bind_run(&hold, run_id, None).await
     }
 
     // A start can be waiting for the session lock or a binding when shutdown begins.
@@ -497,6 +487,7 @@ impl ProviderSessions {
         &self,
         hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
+        target: Option<&RunTarget>,
     ) -> Result<RuntimeBindingId, ProviderSessionError> {
         let session_id = *hold.key();
         if !self.is_opened(session_id) {
@@ -504,11 +495,19 @@ impl ProviderSessions {
         }
         // Read afresh: a fork moves the leg onto another conversation and a relaunch records a new
         // leg, so the newest one is the session's.
-        let current = read_session_leg(&self.deps.pool, session_id)
+        let mut current = read_session_leg(&self.deps.pool, session_id)
             .await?
             .ok_or(ProviderSessionError::NoConversation { session_id })?;
         if current.run_id == run_id {
             return Ok(current.id);
+        }
+        if let Some(target) = target {
+            current
+                .spawn_config
+                .output_speed
+                .clone_from(&target.lead.binding.output_speed);
+            current.spawn_config.is_account_pinned =
+                target.lead.binding.provider_account_id.is_some();
         }
         let binding = self
             .deps
@@ -543,21 +542,20 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
         run_id: RunId,
-        provider: ProviderId,
+        lead: SessionLead,
         provider_account_id: ProviderAccountId,
     ) -> Result<OpenedSession, ProviderSessionError> {
         let opening = self
             .compose(
                 session_id,
+                Some(lead),
                 provider_account_id,
                 OpeningToolServers::Composed,
             )
             .await?;
         let execution_posture = posture_of(session_id, &opening)?;
-        // The opening names the provider the stored binding holds, which a hand-over's target
-        // runs ahead of.
-        let ProviderSessionOpening {
-            provider: _,
+        let SessionProviderOpening {
+            provider,
             git_folder,
             mut create_params,
             function_legs_for,
@@ -650,10 +648,11 @@ impl ProviderSessions {
     async fn compose(
         &self,
         session_id: SessionId,
+        lead: Option<SessionLead>,
         provider_account_id: ProviderAccountId,
         tool_servers: OpeningToolServers,
-    ) -> Result<ProviderSessionOpening, ProviderSessionError> {
-        (self.deps.compose_opening)(session_id, provider_account_id, tool_servers)
+    ) -> Result<SessionProviderOpening, ProviderSessionError> {
+        (self.deps.compose_opening)(session_id, lead, provider_account_id, tool_servers)
             .await
             .map_err(|cause| ProviderSessionError::Compose { session_id, cause })
     }
@@ -839,7 +838,7 @@ impl SessionPostureSource for ProviderSessions {
 // The posture a session's process opens or resumes at, the one its opening names.
 fn posture_of(
     session_id: SessionId,
-    opening: &ProviderSessionOpening,
+    opening: &SessionProviderOpening,
 ) -> Result<ExecutionPosture, ProviderSessionError> {
     opening
         .create_params

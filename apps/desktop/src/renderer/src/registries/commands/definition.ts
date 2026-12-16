@@ -2,6 +2,17 @@
 // `registry.ts`, `ranking.ts` and `../keybindings/conflicts.ts` form no import cycle (type-only
 // cycles count in the layering check).
 
+import type { RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+
+/** The folder a palette opened over. A focus change cannot redirect an action to another one. */
+export interface CommandFolder {
+  readonly bridge: PlatformBridge;
+  readonly sessionId: string;
+  readonly repoMountId: RepoMountId;
+  readonly folderPath: string;
+}
+
 /** One act the app offers. */
 export interface CommandDefinition {
   /** Stable, unique, namespaced by owning feature — `session.rename`, not `rename`. */
@@ -32,7 +43,7 @@ export interface CommandDefinition {
    * rejection on the window (see `stateCommandFailure`), so a command that can fail may throw its
    * refusal, whose words become the failure's cause.
    */
-  readonly run: () => void | Promise<void>;
+  readonly run: (folder?: CommandFolder) => void | Promise<void>;
   /**
    * Warms whatever `run` will open (a loader-backed destination or pane body); the palette
    * calls it when the row is highlighted. It runs on every arrow key, so it must be
@@ -40,21 +51,13 @@ export interface CommandDefinition {
    */
   readonly preload?: () => void;
   /**
-   * Why this row cannot run now, in the owning feature's words; `undefined` where it can, and a
-   * getter where the reason moves with what is on screen. The palette still lists it and shows the
-   * reason beside it and in the refusal a press earns; a chord pressed on it does nothing; the
-   * composer's command list leaves it out, and typed there the word is sent to the provider as
-   * typed. Use `when` for an act that does not exist in this scope.
+   * A getter can follow a live target. Commands with no target are omitted at open and
+   * cannot run if their target disappears before the press.
    */
-  readonly unavailable?: string | undefined;
+  readonly isUnavailable?: boolean;
   /**
    * `false` for a palette-only act no chord may claim: Settings › Keyboard lists no row for it.
    * Absent for every other command.
    */
   readonly takesChord?: false;
-  /**
-   * `false` for a title that is no verb phrase, whose failure reads `<Title> failed` rather than
-   * `Couldn't <title>`. Absent for every command whose title starts with its verb.
-   */
-  readonly isTitleVerbPhrase?: false;
 }

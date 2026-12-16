@@ -111,8 +111,8 @@ pub(crate) enum CaptureDiagnostic {
     },
     /// A run's snapshot or checkout read was not captured; the run goes on anyway.
     CaptureFailed {
-        /// The run, of either kind, whose snapshot was taken.
-        run_key: RunContextKey,
+        /// The run, absent for the session's starting files.
+        run_key: Option<RunContextKey>,
         /// The ref the snapshot would have been written to; `None` for a read of a workflow run's
         /// checkout, which writes none.
         snapshot_ref: Option<String>,
@@ -174,8 +174,8 @@ pub(crate) enum CaptureDiagnostic {
     /// Untracked embedded repositories were not recorded as gitlinks: an unborn `HEAD` has no
     /// object id, or the object format differs from the superproject's (git 2.50.1).
     EmbeddedRepositoriesSkipped {
-        /// The run, of either kind, whose snapshot was taken.
-        run_key: RunContextKey,
+        /// The run, absent for the session's starting files.
+        run_key: Option<RunContextKey>,
         /// The ref the snapshot was written to; `None` for a read of a workflow run's checkout,
         /// which writes none.
         snapshot_ref: Option<String>,
@@ -185,8 +185,8 @@ pub(crate) enum CaptureDiagnostic {
     /// The scratch index, in the capture folder, could not be removed after a capture, so a
     /// surviving file is noticed.
     ScratchIndexCleanupFailed {
-        /// The run, of either kind, whose snapshot was taken.
-        run_key: RunContextKey,
+        /// The run, absent for the session's starting files.
+        run_key: Option<RunContextKey>,
         /// The scratch index, or the lock file beside it, left behind.
         scratch_index_path: PathBuf,
         /// The removal's failure.
@@ -222,11 +222,11 @@ impl CaptureDiagnostic {
                 failed_step,
                 detail,
             } => tracing::warn!(
-                run_id = %run_key,
+                run_id = run_key.as_ref().map(tracing::field::display),
                 snapshot_ref = snapshot_ref.as_deref(),
                 failed_step = <&str>::from(*failed_step),
                 error = &**detail as &(dyn Error + 'static),
-                "A run's checkout was not captured"
+                "The checkout was not captured"
             ),
             Self::CommandCaptureFailed {
                 phase,
@@ -286,17 +286,17 @@ impl CaptureDiagnostic {
                 snapshot_ref,
                 skipped_paths,
             } => tracing::warn!(
-                run_id = %run_key,
+                run_id = run_key.as_ref().map(tracing::field::display),
                 snapshot_ref = snapshot_ref.as_deref(),
                 skipped_paths = ?skipped_paths,
-                "A run's snapshot left embedded repositories unrecorded"
+                "The snapshot left embedded repositories unrecorded"
             ),
             Self::ScratchIndexCleanupFailed {
                 run_key,
                 scratch_index_path,
                 detail,
             } => tracing::warn!(
-                run_id = %run_key,
+                run_id = run_key.as_ref().map(tracing::field::display),
                 scratch_index_path = %scratch_index_path.display(),
                 error = detail as &(dyn Error + 'static),
                 "A run's snapshot's scratch index could not be removed"

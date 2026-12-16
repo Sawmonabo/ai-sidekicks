@@ -11,32 +11,12 @@ import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
 import type { ProjectListFeed } from "#renderer/store/projects/list.js";
 import type { PlatformBridge } from "../platform/bridge.js";
 import { openReopeningSubscription } from "../transport/reopening-subscription.js";
+import { BridgeFeeds } from "./bridge-feeds.js";
 
-/**
- * The window's project feed over `bridge`, the same function for every caller with that bridge,
- * so every view reading the list shares one stream.
- */
-export function projectListFeedFor(bridge: PlatformBridge): ProjectListFeed {
-  return projectListFeeds.feedFor(bridge);
-}
-
-/** One feed per bridge, made on first ask. */
-class ProjectListFeedsByBridge {
-  readonly #feedByBridge = new WeakMap<PlatformBridge, ProjectListFeed>();
-
-  public feedFor(bridge: PlatformBridge): ProjectListFeed {
-    const known = this.#feedByBridge.get(bridge);
-    if (known !== undefined) {
-      return known;
-    }
-    const feed = projectListFeedOver(bridge);
-    this.#feedByBridge.set(bridge, feed);
-    return feed;
-  }
-}
-
-/** The feeds this window's bridges have handed out. */
-const projectListFeeds = new ProjectListFeedsByBridge();
+/** The project list shared by readers of this bridge. */
+export const projectListFeedFor: (bridge: PlatformBridge) => ProjectListFeed = new BridgeFeeds(
+  projectListFeedOver,
+).feedFor;
 
 function projectListFeedOver(bridge: PlatformBridge): ProjectListFeed {
   const clock = new RealClock();

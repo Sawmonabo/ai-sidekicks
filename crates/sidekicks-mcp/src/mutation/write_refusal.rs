@@ -1,7 +1,9 @@
 //! The `mcp.*` refusal answering a provider's refusal of a write to its own config.
 
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
-use sidekicks_provider::driver::mcp_server::write::{McpServerObserved, McpServerWriteRefusal};
+use sidekicks_provider::driver::mcp_server::write::{
+    McpServerObserved, McpServerWriteRefusal, McpWriteFailureWords,
+};
 
 use crate::errors::{McpConfigFileInvalid, McpConfigWriteConflict, McpRefusal};
 
@@ -26,7 +28,7 @@ pub(crate) fn mcp_refusal_of_write(
         },
         McpServerWriteRefusal::ConfigFileBusy => McpRefusal::ProviderRefusedWrite {
             binding: Box::new(binding.clone()),
-            words: CONFIG_FILE_BUSY_WORDS.to_owned(),
+            words: McpWriteFailureWords::service(CONFIG_FILE_BUSY_WORDS),
         },
         McpServerWriteRefusal::EntryInvalid { words } => {
             McpRefusal::ServerConfigInvalid { reason: words }

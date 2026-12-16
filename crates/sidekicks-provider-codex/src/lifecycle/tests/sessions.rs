@@ -334,6 +334,8 @@ pub(super) fn turn_request() -> CodexTurnRequest {
         }],
         client_message_ids: vec!["message-1".to_owned()],
         model: None,
+        larger_window: None,
+        effort: None,
         output_speed: None,
         output_speed_for_turn: None,
         output_schema: None,

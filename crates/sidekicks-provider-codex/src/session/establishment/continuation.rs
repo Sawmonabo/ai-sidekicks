@@ -39,7 +39,6 @@ use tokio::sync::oneshot;
 use tokio_util::task::AbortOnDropHandle;
 
 use super::CodexSessionEstablishment;
-use super::adoption::request_bare_thread_resume;
 use super::answer_steer::CodexAnswerSteer;
 use super::resumed_thread::CodexResumedThread;
 use crate::app_server_protocol::{TURN_START_METHOD, TurnItemsView};
@@ -48,6 +47,8 @@ use crate::run::start::record::{
     CodexAcceptedRunTurn, CodexTurnRequest, apply_run_turn_acceptance, compose_run_turn,
     route_accepted_turn,
 };
+use crate::service::registry::CodexServiceRegistry;
+use crate::session::calls::CodexSessionCallDependencies;
 use crate::session::errors::CodexError;
 use crate::session::history::{CodexListedTurn, read_codex_resumed_newest_turn};
 use crate::session::inbound::CodexSessionInbound;
@@ -452,7 +453,7 @@ impl CodexSessionEstablishment {
     // carrying no message id, so it never reads as the person's; then holds the turn as the
     // run's, its deliveries on `binding`. Its `turn/started`, waiting in the session's queue,
     // opens the run's next turn. A start that failed once it went out, other than by Codex's
-    // refusal, may still have started the turn, so the conversation is resumed again, bare, and a
+    // refusal, may still have started the turn, so the conversation is resumed again and a
     // newest turn on its page that none of `listed_turns`, the turns listed before the start,
     // names is held as the one it started; `turn/start` is never sent again, since Codex would
     // start a second turn. Where the second resume shows no new turn, the run is owed the turn
@@ -475,6 +476,8 @@ impl CodexSessionEstablishment {
             }],
             client_message_ids: Vec::new(),
             model: None,
+            larger_window: None,
+            effort: None,
             output_speed: None,
             output_speed_for_turn: None,
             output_schema: None,
@@ -496,8 +499,13 @@ impl CodexSessionEstablishment {
                     .iter()
                     .map(|listed| listed.id.clone())
                     .collect();
-                let started =
-                    find_started_continuation(record, connection, &listed_turn_ids).await?;
+                let started = find_started_continuation(
+                    record,
+                    &self.dependencies.services,
+                    connection,
+                    &listed_turn_ids,
+                )
+                .await?;
                 let Some(started) = started else {
                     tracing::warn!(
                         session_id = %record.session_id,
@@ -555,7 +563,7 @@ pub(crate) fn take_owed_codex_continuation(
 /// resume that found its turn gone ends it, through `engine`, and leaves its routes. A run no
 /// longer owed is left as it is.
 pub(crate) async fn settle_owed_codex_continuation(
-    run_routes: &CodexRunRoutes,
+    dependencies: &CodexSessionCallDependencies,
     engine: &dyn RunHost,
     record: &mut CodexSessionRecord,
     run_id: RunId,
@@ -566,9 +574,16 @@ pub(crate) async fn settle_owed_codex_continuation(
     else {
         return;
     };
+    let run_routes = &dependencies.runs.run_routes;
     let newest = match record.service.connection() {
         Ok(connection) => {
-            find_started_continuation(record, &connection, &owed.listed_turn_ids).await
+            find_started_continuation(
+                record,
+                &dependencies.forks.services,
+                &connection,
+                &owed.listed_turn_ids,
+            )
+            .await
         }
         Err(error) => Err(error),
     };
@@ -726,9 +741,8 @@ fn read_answer_steer_key(held: &HeldRunContinue) -> QueueItemId {
         })
 }
 
-// `run`'s cut turns as `read_cut_turns` reads them, where it is a running lead with no stop
-// pending and not held on the person through a helper at any depth beneath it.
-fn find_cut_turns(
+/// Cut turns eligible for a new continuation, excluding a stopped or held lead.
+pub(super) fn find_cut_turns(
     run: &LiveRunResume,
     live_runs: &[LiveRunResume],
     listed_turns: &[CodexListedTurn],
@@ -766,22 +780,24 @@ fn find_continuation_turn<'resumed>(
         .then_some(newest)
 }
 
-// The turn an unanswered `turn/start` started on the record's conversation, as a bare resume's
+// The turn an unanswered `turn/start` started on the record's conversation, as a resume's
 // page shows it: its newest turn, where none of `listed_turn_ids` names it. Fails as the resume
 // does.
 async fn find_started_continuation(
     record: &CodexSessionRecord,
+    services: &CodexServiceRegistry,
     connection: &CodexAppServerConnection,
     listed_turn_ids: &[String],
 ) -> Result<Option<CodexListedTurn>, CodexError> {
-    // Codex applies no setting to a loaded conversation, so none is sent.
-    let reply = request_bare_thread_resume(
-        connection,
-        &record.thread_id,
-        None,
-        TurnItemsView::NotLoaded,
-    )
-    .await?;
+    let reply = record
+        .reopen_thread(
+            services,
+            connection,
+            &record.thread_id,
+            TurnItemsView::NotLoaded,
+            false,
+        )
+        .await?;
     Ok(read_codex_resumed_newest_turn(&reply)
         .filter(|newest| !listed_turn_ids.contains(&newest.id)))
 }

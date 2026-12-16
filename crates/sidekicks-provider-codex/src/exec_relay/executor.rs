@@ -329,6 +329,8 @@ impl CodexExecutor {
     /// answered for the relay to end, a process still starting ended at its start's answer. Its
     /// other requests in flight are forgotten, their answers and messages then reaching no one.
     pub(super) fn detach_client(&self, connection: RelayConnectionId) -> DetachedClient {
+        // Stop unsent file requests before collecting any handles to close.
+        lock(&self.clients).remove(&connection);
         let hold = lock(&self.sessions).hold(connection);
         let detached = match hold {
             Some(hold) => DetachedClient::Held(hold),
@@ -339,7 +341,6 @@ impl CodexExecutor {
         // A streamed body runs on to its last delta, since no method cancels it, and reaches no
         // one.
         lock(&self.http_requests).forget_connection(connection);
-        lock(&self.clients).remove(&connection);
         // After the connection's queue goes, so a join answered meanwhile finds it gone or is
         // forgotten here.
         self.missing_watches.forget_connection(connection);

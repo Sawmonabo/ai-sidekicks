@@ -1,9 +1,5 @@
-//! The operations every provider driver carries out for the daemon, so the session engine never
-//! sees a provider's own types: the `ProviderDriver` trait, the params and results only the daemon
-//! reads, and the driver's error. Params are built by the daemon and trusted; results are built
-//! by the driver from provider output, and a text member bounded by its type was checked where the
-//! driver built it. Nothing here hands a driver remote authority: a driver may call a remote
-//! provider service behind these operations while the authority to run stays local.
+//! Drivers accept trusted daemon parameters and check provider output at the boundary. Authority
+//! to run stays local even when the provider uses a remote service.
 
 use std::error::Error;
 use std::io;
@@ -18,13 +14,10 @@ use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::declaration::{
-    ObservedProviderOptions, ProviderRow, ProviderSessionOption,
-};
+use sidekicks_contracts::provider::declaration::{ProviderRow, ProviderSessionOption};
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
-use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::controls::methods::TerminalProviderSession;
 use sidekicks_contracts::session::id::SessionId;
@@ -40,9 +33,9 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
 use crate::driver::contract::params_and_results::{
     ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, LeadBindingCheckParams,
-    ListModelsParams, ListModesParams, ListProviderCommandsParams, ProviderCommandsSubscription,
-    ProviderReportedLevel, RespondToRequestParams, SessionProcessState, StandaloneTerminalSession,
-    StartRunParams,
+    LeadReadParams, LeadReading, ListModelsParams, ListModesParams, ListProviderCommandsParams,
+    ObservedBinding, ProviderCommandsSubscription, ProviderReportedLevel, RespondToRequestParams,
+    SessionProcessState, StandaloneTerminalSession, StartRunParams,
 };
 use crate::driver::contract::plan_verdict::{AnswerPlanParams, PlanVerdictAnswer};
 use crate::driver::contract::sign_in::{
@@ -422,6 +415,9 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
         name: String,
     ) -> BoxFuture<'_, Result<(), DriverError>>;
 
+    /// Resolves the lead for a draft without a turn. Fails when the provider cannot be read.
+    fn read_lead(&self, params: LeadReadParams) -> BoxFuture<'_, Result<LeadReading, DriverError>>;
+
     /// The provider's models for a session's model control, read against the account the params
     /// name, or the provider's current account where they name none.
     fn list_models(
@@ -429,10 +425,8 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
         params: ListModelsParams,
     ) -> BoxFuture<'_, Result<Vec<ProviderModel>, DriverError>>;
 
-    /// Checks a new session's lead binding from what the driver holds, before the session is
-    /// made: refuses `agent.providerAxisInvalid` only for a model, effort or session option the
-    /// driver's own start would refuse, and leaves what only a running provider can answer to
-    /// that start, which refuses it with the same code. Starts no process and reads nothing.
+    /// Checks the lead's session options against the driver's declarations without starting a
+    /// process. A refused option answers `agent.providerAxisInvalid`.
     fn check_lead_binding(&self, params: LeadBindingCheckParams) -> Result<(), DriverError>;
 
     /// The levels the provider runs for a session's level control, as modes: read against the
@@ -663,11 +657,9 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
         Box::pin(async { Ok(()) })
     }
 
-    /// The output-speed state the provider last declared for the session's live binding, as sent;
-    /// `None` with no live binding or no declaration yet, which means unread, never off. A read of
-    /// state the driver holds, never a request, and never the requested level.
-    fn observed_output_speed_for(&self, session_id: &SessionId)
-    -> Option<ProviderOutputSpeedState>;
+    /// Reads the live session's applied effort, speed and options without a provider request.
+    /// No live process means no observations.
+    fn observed_binding_for(&self, session_id: &SessionId) -> ObservedBinding;
 
     /// The level and session mode the provider itself moved the session's live process to, read
     /// from its newest report; `None` with no live process, no report, or a report the daemon's
@@ -698,11 +690,6 @@ pub trait ProviderDriver: hook_command::HookCommandAnswering + Send + Sync {
     /// The session options the driver declares for its installed build, each drawn where its
     /// placement says; the composer and `agent.config.update` check a value against them.
     fn session_options(&self) -> BoxFuture<'_, Result<Vec<ProviderSessionOption>, DriverError>>;
-
-    /// The session options the provider last reported for the session's live binding, each with
-    /// whether the session can run it; `None` with no live binding or no report yet, which means
-    /// unread, never off. A read of state the driver holds, never a request.
-    fn observed_options_for(&self, session_id: &SessionId) -> Option<ObservedProviderOptions>;
 
     /// Whether a provider process serves the session now, the driver brings one back itself, or
     /// none runs until the daemon opens or resumes it: a read of state the driver holds, never a

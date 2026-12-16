@@ -81,26 +81,27 @@ describe("a rejected body load — the error boundary's retry reaches it", () =>
     windowTripwires.reset();
   });
 
-  it("mounts the body the retry's own load lands", async () => {
+  it("redraws once on its own and starts that allowance over on Try again", async () => {
     // A `LoaderBackedBody` lives as long as the window, so a kept rejected promise would answer
-    // every later ask and "Retry" would remount onto the same dead promise.
+    // every later ask and "Try again" would remount onto the same dead promise.
     const registry = new PaneRegistry();
-    const loader = loaderFailingBefore(1, diffBody);
+    const loader = loaderFailingBefore(3, diffBody);
     registry.register({ kind: "diff", owner: "repos", body: loader.load });
 
     const { container } = render(
-      <ErrorBoundary regionName="The diff pane" clock={new RealClock()}>
+      <ErrorBoundary regionName="review" clock={new RealClock()}>
         <MountedDiffPane registry={registry} context={diffPaneContext()} />
       </ErrorBoundary>,
       { wrapper: LiveAnnouncerProvider },
     );
     await settle();
-    expect(drawnText(container)).toContain("The diff pane stopped rendering.");
+    expect(loader.callCount()).toBe(2);
+    expect(drawnText(container)).toContain("Couldn't load review");
 
-    fireEvent.click(within(container).getByRole("button", { name: "Retry" }));
+    fireEvent.click(within(container).getByRole("button", { name: "Try again" }));
     await settle();
 
     expect(container.textContent).toContain("the diff body");
-    expect(loader.callCount()).toBe(2);
+    expect(loader.callCount()).toBe(4);
   });
 });

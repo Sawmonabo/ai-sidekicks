@@ -6,7 +6,9 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use ignore::WalkBuilder;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_std::missing_entry::is_gone;
 
 use crate::git::process::{GitError, GitRunner};
@@ -33,10 +35,39 @@ pub(super) enum StatusDigestError {
 /// What a tick compares: every path `git status` lists in `folder` at `place` with its entry, in
 /// path order. Fails with [`StatusDigestError`].
 pub(super) async fn read_status_digest(
+    vcs_type: VcsType,
     git: &GitRunner,
     place: Option<&Place>,
     folder: &Path,
 ) -> Result<Vec<StatusEntry>, StatusDigestError> {
+    if vcs_type == VcsType::None {
+        let folder = folder.to_path_buf();
+        return tokio::task::spawn_blocking(move || {
+            let mut digest = Vec::new();
+            let coverage = super::ignored_paths::TreeCoverage::plain();
+            let root = folder.clone();
+            let walk = WalkBuilder::new(&folder)
+                .standard_filters(false)
+                .follow_links(false)
+                .filter_entry(move |entry| {
+                    entry
+                        .path()
+                        .strip_prefix(&root)
+                        .is_ok_and(|path| coverage.keeps(path))
+                })
+                .build();
+            for entry in walk {
+                let entry = entry.map_err(io::Error::other)?;
+                let facts = entry.metadata().map_err(io::Error::other)?;
+                digest.push((entry.into_path(), Some((facts.len(), facts.modified()?))));
+            }
+            digest.sort_unstable();
+            Ok(digest)
+        })
+        .await
+        .map_err(StatusDigestError::Interrupted)?
+        .map_err(StatusDigestError::Entry);
+    }
     let mut paths = read_uncommitted_paths(git, place, folder, IgnoredFiles::LeftOut)
         .await
         .map_err(StatusDigestError::Status)?;

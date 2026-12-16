@@ -1,27 +1,27 @@
 import { TryAgainButton } from "../TryAgainButton/TryAgainButton.js";
 import { AnnouncedLine } from "../AnnouncedLine/AnnouncedLine.js";
 
-/** What {@link RenderFailureCard} needs: the failed region's name and a retry. */
+/** A failed part can be retried, while one item in a larger view simply names what failed. */
 export interface RenderFailureCardProps {
-  /** What failed, in the person's words: "The transcript", "The inspector". */
   readonly regionName: string;
-  readonly onRetry: () => void;
+  readonly onRetry: (() => void) | undefined;
 }
 
-/**
- * The error boundary's default fallback: one line naming the region and a faint `Retry` word
- * beside it. The error itself goes to the tripwire report, not the screen.
- */
+/** Names the part that failed in its own place. Only the failure is announced. */
 export function RenderFailureCard(props: RenderFailureCardProps): React.JSX.Element {
+  const words =
+    props.onRetry === undefined
+      ? `Couldn't show this ${props.regionName}`
+      : `Couldn't load ${props.regionName}`;
   return (
-    // `Retry` is not read out.
     <AnnouncedLine
       element="p"
       className="meridian-render-failure"
-      words={`${props.regionName} stopped rendering.`}
+      words={words}
       politeness="assertive"
     >
-      {props.regionName} stopped rendering. <TryAgainButton word="Retry" onPress={props.onRetry} />
+      {words}
+      {props.onRetry === undefined ? null : <TryAgainButton onPress={props.onRetry} />}
     </AnnouncedLine>
   );
 }

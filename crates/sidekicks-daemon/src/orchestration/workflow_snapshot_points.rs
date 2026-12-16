@@ -129,6 +129,7 @@ async fn take_point(
     let input = TurnSnapshotCaptureInput {
         checkout: CheckoutCaptureInput {
             owner_folder: workflow_run_folder(data_folder, &definition_id, &workflow_run_id),
+            is_plain: checkout.is_plain,
             execution_root: checkout.execution_root,
             checkout_root: checkout.checkout_root,
             lineage_id: checkout.lineage_id,

@@ -79,6 +79,8 @@ mod start_rewrite;
 mod terminate_hold;
 mod write_hold;
 
+pub(crate) use self::write_hold::RelayedFileChange;
+
 /// The id of the service's own environment on the relay, which each session's environment's id
 /// begins with.
 pub(crate) const CODEX_RELAY_ENVIRONMENT_ID: &str = "sidekicks-relay";
@@ -170,8 +172,8 @@ pub(crate) struct CodexExecRelay {
     session_environments: Mutex<HashMap<SessionEnvironment, Arc<OnceCell<()>>>>,
     // The starts held until their before-capture, by the relay's id for their process.
     held_starts: Mutex<HashMap<String, HeldStart>>,
-    // The file writes held until their copies are kept, by canonical path.
-    write_holds: Arc<WriteHolds>,
+    // Conversations' active file changes and file requests waiting on their copies.
+    write_holds: WriteHolds,
     // The process starts Codex sent through the relay, which a test reads.
     #[cfg(test)]
     process_starts: AtomicU64,
@@ -217,7 +219,7 @@ impl CodexExecRelay {
             channels: Mutex::new(HashMap::new()),
             session_environments: Mutex::new(HashMap::new()),
             held_starts: Mutex::new(HashMap::new()),
-            write_holds: Arc::default(),
+            write_holds: WriteHolds::default(),
             #[cfg(test)]
             process_starts: AtomicU64::new(0),
         })
@@ -260,9 +262,8 @@ impl CodexExecRelay {
         }
         let has_endpoint = lock(&self.endpoint).is_some();
         if !has_endpoint {
-            let endpoint = RelayEndpoint::listen(self.me.clone())
-                .await
-                .map_err(|error| CodexError::Transport {
+            let endpoint =
+                RelayEndpoint::listen(self.me.clone()).map_err(|error| CodexError::Transport {
                     detail: "The Codex relay could not listen.".to_owned(),
                     cause: Some(Box::new(error)),
                 })?;
@@ -480,11 +481,12 @@ impl CodexExecRelay {
                 return;
             }
         };
-        if let Some(name) = message.method.as_deref()
-            && self.take_file_touch(executor, connection, name, &line)
-        {
+        let Some(line) = self
+            .take_file_touch(executor, connection, &message, line)
+            .await
+        else {
             return;
-        }
+        };
         match method {
             ClientMethod::ProcessStart => {
                 #[cfg(test)]

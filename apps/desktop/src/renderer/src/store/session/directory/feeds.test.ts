@@ -126,7 +126,7 @@ describe("the window's session list", () => {
       kind: "change",
       change: { kind: "remove", sessionId: "session-api" as SessionId, chatCount: 1 },
     });
-    expect(namesIn(feeds.stateOf(scripted.feed))).toStrictEqual(["site", "docs"]);
+    expect(namesIn(feeds.stateOf(scripted.feed))).toStrictEqual(["docs", "site"]);
 
     scripted.deliver({
       kind: "lost",

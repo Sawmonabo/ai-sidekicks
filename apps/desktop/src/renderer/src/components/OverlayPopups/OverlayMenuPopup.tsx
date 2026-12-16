@@ -12,6 +12,8 @@ import { overlayClassName } from "./overlay-class-name.js";
 export interface OverlayMenuPopupProps {
   /** Where the popup portals. The frame's overlay root; `undefined` is its own window's body. */
   readonly container?: HTMLElement | null | undefined;
+  /** Preferred side of the anchor, subject to the room in the window. */
+  readonly side?: Menu.Positioner.Props["side"];
   /** Distance from the anchor, in pixels, as the positioner takes it. */
   readonly sideOffset?: number | undefined;
   /** What the popup is placed against; absent, the menu's own trigger. */
@@ -28,6 +30,7 @@ export function OverlayMenuPopup(props: OverlayMenuPopupProps): React.JSX.Elemen
     <Menu.Portal container={props.container ?? ownerWindow.document.body}>
       <Menu.Positioner
         className={overlayClassName(undefined)}
+        side={props.side}
         sideOffset={props.sideOffset}
         anchor={props.anchor}
       >

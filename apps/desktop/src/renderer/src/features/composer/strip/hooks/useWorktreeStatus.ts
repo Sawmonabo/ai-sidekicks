@@ -1,16 +1,19 @@
 // The worktree popover's read of the project's checkout and trees, `worktree.status.read`, made
-// each time the popover opens and again on `Try again` or after a removal. While the session's
+// at each opening, on a change to the project's live runs and after removal or retry. While the
 // pending move goes to a folder no landed read names, the trees are read with the popover closed
 // too, since the chip names that folder; otherwise a read still out when the popover closes is
 // abandoned, so nothing is read while the popover is closed and nothing pends. The newest read
 // that landed is kept while a later one is out, so the chip's names hold across a re-read.
 
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { WorktreeStatusReadResponse } from "@ai-sidekicks/contracts/worktree/lifecycle";
 
+import type { Clock } from "#renderer/lib/clock.js";
+import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
+import { RefreshScheduler } from "#renderer/lib/reads/refresh/scheduler.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { folderNameIn } from "../worktrees.js";
@@ -19,7 +22,7 @@ import { folderNameIn } from "../worktrees.js";
 export type WorktreeStatusReading =
   | { readonly kind: "loading" }
   | { readonly kind: "loaded"; readonly status: WorktreeStatusReadResponse }
-  | { readonly kind: "failed" };
+  | { readonly kind: "failed"; readonly canRetry: boolean };
 
 /** When the trees are read: at each opening, and while no read names a pending move's folder. */
 export interface WorktreeStatusAsk {
@@ -41,44 +44,67 @@ export interface WorktreeStatusBinding {
 /** Read `project`'s trees for `sessionId` as `ask` says. */
 export function useWorktreeStatus(
   bridge: PlatformBridge,
-  project: Pick<ProjectListEntry, "projectId" | "folderPath">,
+  project: Pick<ProjectListEntry, "projectId" | "folderPath" | "activeRunsDigest">,
   sessionId: SessionId,
+  clock: Clock,
   ask: WorktreeStatusAsk,
 ): WorktreeStatusBinding {
   const [{ reading, lastStatus }, setReadState] = useState<WorktreeStatusReadState>(UNREAD);
   const [attempt, setAttempt] = useState(0);
-  const { projectId } = project;
-  const { openingCount, pendingPath } = ask;
+  const scheduler = useRef<RefreshScheduler | undefined>(undefined);
+  const { projectId, activeRunsDigest } = project;
+  const { isOpen, openingCount, pendingPath } = ask;
   // A folder the newest landed read does not name waits on a read; one still out names nothing.
   const isPendingFolderUnnamed =
     pendingPath !== undefined &&
     (lastStatus === undefined || folderNameIn(lastStatus, project, pendingPath) === undefined);
-  const isReadWanted = ask.isOpen || isPendingFolderUnnamed;
+  const isReadWanted = isOpen || isPendingFolderUnnamed;
   useEffect(() => {
     if (!isReadWanted) {
       return undefined;
     }
-    const read = new AbortController();
-    setReadState((current) => ({ ...current, reading: LOADING }));
-    void callDaemon(
-      bridge,
-      "worktree.status.read",
-      { projectId, sessionId },
-      { signal: read.signal },
-    ).then((reply) => {
-      if (read.signal.aborted) {
-        return;
-      }
-      setReadState((current) =>
-        reply.status === "refused"
-          ? { ...current, reading: FAILED }
-          : { reading: { kind: "loaded", status: reply.value }, lastStatus: reply.value },
-      );
+    const retries = new ReadRetries(clock);
+    const reads = new RefreshScheduler({
+      clock,
+      perform: async (_reasons, { signal }) => {
+        const reply = await callDaemon(
+          bridge,
+          "worktree.status.read",
+          { projectId, sessionId },
+          { signal },
+        );
+        if (signal.aborted) {
+          return;
+        }
+        if (reply.status === "refused") {
+          const standing = retries.noteFailed(() => {
+            reads.request("timed-retry");
+          });
+          setReadState((current) => ({
+            ...current,
+            reading: { kind: "failed", canRetry: standing === "spent" },
+          }));
+          return;
+        }
+        retries.noteRead();
+        setReadState({ reading: { kind: "loaded", status: reply.value }, lastStatus: reply.value });
+      },
     });
+    scheduler.current = reads;
+    setReadState((current) => ({ ...current, reading: LOADING }));
+    reads.request("subscribe");
     return () => {
-      read.abort();
+      scheduler.current = undefined;
+      retries.cancel();
+      reads.dispose();
     };
-  }, [bridge, projectId, sessionId, isReadWanted, openingCount, attempt]);
+  }, [bridge, projectId, sessionId, clock, isReadWanted, openingCount, attempt]);
+  // The project feed already follows every run in every checkout. A burst needs one read.
+  useEffect(() => {
+    if (isOpen) {
+      scheduler.current?.request("terminal-event");
+    }
+  }, [isOpen, activeRunsDigest]);
   const readAgain = useCallback(() => {
     setAttempt((count) => count + 1);
   }, []);
@@ -92,5 +118,4 @@ interface WorktreeStatusReadState {
 }
 
 const LOADING: WorktreeStatusReading = { kind: "loading" };
-const FAILED: WorktreeStatusReading = { kind: "failed" };
 const UNREAD: WorktreeStatusReadState = { reading: LOADING, lastStatus: undefined };

@@ -741,7 +741,7 @@ while [ ! -e "$RECORD/release" ]; do sleep 0.05; done
             session_id: new_session_id(),
             model: "opus".to_owned(),
             effort: None,
-            execution_posture: Some(compose_execution_posture(level, git_folder.clone())),
+            execution_posture: Some(compose_execution_posture(level, Some(git_folder.clone()))),
             working_directory: fixture.work.clone(),
             git_common_folder: Some(fixture.work.join(".git")),
             callback_tools: None,

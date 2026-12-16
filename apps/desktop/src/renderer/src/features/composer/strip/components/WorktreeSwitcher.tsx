@@ -14,18 +14,22 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type {
   RemovedWorktreeId,
   WorktreeId,
+  WorktreeRemovalRisks,
   WorktreeStatusReadResponse,
 } from "@ai-sidekicks/contracts/worktree/lifecycle";
+import type { WorktreeRestoreRefusal } from "@ai-sidekicks/contracts/worktree/removed";
 
+import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { ChordHint } from "#renderer/components/ChordHint/ChordHint.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { OverlayPopoverPopup } from "#renderer/components/OverlayPopups/OverlayPopoverPopup.js";
-import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import { lastPathSegment } from "#renderer/lib/path-segment.js";
-import { formatZonedDateTime } from "#renderer/lib/wire/figures.js";
+import { formatCount, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
@@ -39,12 +43,7 @@ import { useMoveRefusal, type RemovedTreeMove } from "../hooks/useMoveRefusal.js
 import { useWorktreeStatus } from "../hooks/useWorktreeStatus.js";
 import { moveRefusalLine, type MovedTree } from "../move-refusal.js";
 import { NewWorktreeForm } from "./NewWorktreeForm.js";
-import {
-  folderNameIn,
-  isProjectCheckout,
-  readWorktreeRow,
-  type WorktreeRow,
-} from "../worktrees.js";
+import { folderNameIn, isProjectCheckout, readWorktreeRow } from "../worktrees.js";
 
 /** What the switcher reads and moves: the session, its project, and where the session works now. */
 export interface WorktreeSwitcherProps {
@@ -57,7 +56,7 @@ export interface WorktreeSwitcherProps {
   /** The name the chip reads: the tree the session works in now. */
   readonly currentName: string;
   /** The session name a busy tree's reason names, by session id. */
-  readonly sessionNameOf: (sessionId: string) => string;
+  readonly sessionNameOf: (sessionId: string) => string | undefined;
   /** Open the inspector on the session's tree. */
   readonly openDetails: () => void;
 }
@@ -69,15 +68,19 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
   const [isOpen, setIsOpen] = useState(false);
   // Counted at the press that opens the popover, so each opening reads the trees afresh.
   const [openingCount, setOpeningCount] = useState(0);
-  const [standIn, setStandIn] = useState<RowStandIn | undefined>(undefined);
+  const [confirming, setConfirming] = useState<WorktreeId | undefined>(undefined);
+  const [removed, setRemoved] = useState<readonly RemovedTree[]>([]);
+  const [restoredBranch, setRestoredBranch] = useState<string | undefined>(undefined);
+  const [isChanging, setChanging] = useState(false);
   const [isMakingNew, setIsMakingNew] = useState(false);
-  const [refusal, setRefusal] = useState<ExtendedRefusal | undefined>(undefined);
+  const [refusal, setRefusal] = useState<Pick<Refusal, "code" | "detail"> | undefined>(undefined);
   const pendingMove = useSessionStore(props.sessionStore, selectPendingWorkingFolder);
   // The trees are read to name the pending move's folder too, with the popover open or closed.
   const { reading, lastStatus, readAgain } = useWorktreeStatus(
     props.bridge,
     props.project,
     props.sessionId,
+    clock,
     { isOpen, openingCount, pendingPath: pendingMove?.path },
   );
   // A dropped move's tree is named as the strip last read it, else by its folder's own name.
@@ -113,28 +116,65 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
       );
     });
   };
-  const remove = (worktreeId: WorktreeId, path: string, discard: boolean): void => {
+  const busyWords = (sessionId: string | undefined): string => {
+    const name = sessionId === undefined ? undefined : props.sessionNameOf(sessionId);
+    return `Busy: ${name ?? "A session"} is running in it`;
+  };
+  const remove = (worktreeId: WorktreeId, name: string, branch: string, discard: boolean): void => {
+    setRefusal(undefined);
+    setRestoredBranch(undefined);
+    setChanging(true);
     void callDaemon(props.bridge, "worktree.retire", { worktreeId, discard }).then((reply) => {
+      setChanging(false);
       if (reply.status === "served") {
-        setStandIn({ kind: "removed", path, kept: reply.value.kept?.removedWorktreeId });
+        setConfirming(undefined);
+        const kept = reply.value.kept?.removedWorktreeId;
+        setRemoved((trees) => [...trees, { worktreeId, name, branch, kept }]);
         return;
       }
       if (reply.refusal.reason === "hasChanges") {
-        // The tree changed since its figures were read: read them again and confirm again.
-        setStandIn({ kind: "confirming", path, hasChanges: true });
+        // A stale plain removal never grants consent to discard. Show the fresh figures first.
         readAgain();
         return;
       }
-      setRefusal(reply.refusal);
-    });
-  };
-  const putBack = (removedWorktreeId: RemovedWorktreeId): void => {
-    void callDaemon(props.bridge, "worktree.restore", { removedWorktreeId }).then((reply) => {
-      if (reply.status === "refused") {
-        setRefusal(reply.refusal);
+      if (reply.refusal.reason === "rootBusy") {
+        setConfirming(undefined);
+        setRefusal({
+          code: "worktree-busy",
+          detail: busyWords(reply.refusal.holder?.sessionId),
+        });
+        readAgain();
         return;
       }
-      setStandIn(undefined);
+      setRefusal({
+        code: "worktree-remove-refused",
+        detail: refusedActWords(`remove ${name}`, reply.refusal),
+      });
+    });
+  };
+  const putBack = (removedWorktreeId: RemovedWorktreeId, branch: string): void => {
+    setRefusal(undefined);
+    setRestoredBranch(undefined);
+    setChanging(true);
+    const failed = (failure: string): void => {
+      setRemoved((trees) =>
+        trees.map((tree) => (tree.kept === removedWorktreeId ? { ...tree, failure } : tree)),
+      );
+    };
+    void callDaemon(props.bridge, "worktree.restore", { removedWorktreeId }).then((reply) => {
+      setChanging(false);
+      if (reply.status === "refused") {
+        failed(refusedActWords("put back", reply.refusal));
+        return;
+      }
+      if (reply.value.outcome === "refused") {
+        failed(putBackRefusal(reply.value.refusal));
+        return;
+      }
+      if (reply.value.onNewBranch) {
+        setRestoredBranch(`Put back on ${reply.value.branch} · ${branch} has moved since`);
+      }
+      setRemoved((trees) => trees.filter((tree) => tree.kept !== removedWorktreeId));
       readAgain();
     });
   };
@@ -180,6 +220,32 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
     moveRefusal !== undefined && reading.kind === "loaded"
       ? unlistedRow(moveRefusal.row, reading.status)
       : undefined;
+  const removedRow = (tree: RemovedTree): React.JSX.Element => {
+    const { worktreeId, name, kept, branch, failure } = tree;
+    return (
+      <li key={worktreeId} className="meridian-composer-worktrees__row">
+        {`${name} removed`}
+        {kept === undefined ? null : (
+          <>
+            {" · "}
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              disabled={isChanging}
+              onClick={() => {
+                putBack(kept, branch);
+              }}
+            >
+              Put back
+            </button>
+            {failure === undefined ? null : (
+              <InlineRefusal code="worktree-restore-refused" detail={failure} attempt={tree} />
+            )}
+          </>
+        )}
+      </li>
+    );
+  };
   return (
     <Popover.Root
       open={isOpen}
@@ -188,16 +254,18 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
         if (open) {
           setOpeningCount((count) => count + 1);
         } else {
-          setStandIn(undefined);
+          setConfirming(undefined);
+          setRemoved([]);
+          setRestoredBranch(undefined);
           setIsMakingNew(false);
           setRefusal(undefined);
           setMoveRefusal(undefined);
         }
       }}
     >
-      <Popover.Trigger className="meridian-composer-chip">
+      <Popover.Trigger className="meridian-composer-chip meridian-composer-strip__worktree">
         <Glyph name="worktree" />
-        {chipWords}
+        <WireFigure value={chipWords} hoverLabel={chipWords} truncate />
       </Popover.Trigger>
       <OverlayPopoverPopup className="meridian-composer-worktrees" sideOffset={4}>
         {/* Drawn at once from the project; the read names the checkout's branch once it lands. */}
@@ -209,16 +277,17 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
               moveTo(ROOT_ROW, { path: rootPath, name: rootName });
             }}
           >
-            {rootName}
+            <WireFigure value={rootName} />
           </button>
           {pickLines(ROOT_ROW)}
         </div>
-        {isMakingNew && reading.kind === "loaded" && reading.status.newWorktree !== undefined ? (
+        {reading.kind !== "loaded" ||
+        reading.status.newWorktree === undefined ? null : isMakingNew ? (
           <NewWorktreeForm
             bridge={props.bridge}
             sessionId={props.sessionId}
             suggestion={reading.status.newWorktree}
-            isSourceDirty={isSourceDirty(reading.status, props.sessionId)}
+            isSourceDirty={currentTreeIn(reading.status, props.sessionId).isDirty}
             onCancel={() => {
               setIsMakingNew(false);
             }}
@@ -243,56 +312,42 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
           <LoadingNotice title="Loading…" placement="block" clock={clock} />
         ) : null}
         {reading.kind === "failed" ? (
-          <p className="meridian-composer-worktrees__failed">
-            Couldn't load worktrees <TryAgainButton onPress={readAgain} />
-          </p>
+          <InlineRefusal
+            isQuiet
+            code="worktrees-unavailable"
+            detail="Couldn't load worktrees"
+            onTryAgain={reading.canRetry ? readAgain : undefined}
+          />
         ) : null}
         {reading.kind === "loaded" ? (
           <ul className="meridian-composer-worktrees__list">
             {reading.status.worktrees.map((record) => {
               const row = readWorktreeRow(record);
-              if (standIn?.path === row.path && standIn.kind === "removed") {
-                return (
-                  <li key={row.path} className="meridian-composer-worktrees__row">
-                    {`${row.name} removed`}
-                    {standIn.kept === undefined ? null : (
-                      <>
-                        {" · "}
-                        <button
-                          type="button"
-                          className="meridian-clickable-word"
-                          onClick={() => {
-                            if (standIn.kept !== undefined) {
-                              putBack(standIn.kept);
-                            }
-                          }}
-                        >
-                          Put back
-                        </button>
-                      </>
-                    )}
-                  </li>
-                );
+              const worktreeId = row.removableWorktreeId;
+              const receipt = removed.find((tree) => tree.worktreeId === worktreeId);
+              if (receipt !== undefined) {
+                return removedRow(receipt);
               }
               if (
-                standIn?.kind === "confirming" &&
-                standIn.path === row.path &&
-                row.removableWorktreeId !== undefined
+                worktreeId !== undefined &&
+                worktreeId === confirming &&
+                row.runningSessionId === undefined
               ) {
-                const worktreeId = row.removableWorktreeId;
-                const discards = standIn.hasChanges || removalRisks(row) !== undefined;
+                const risks = removalRisks(row.risks);
+                const discards = risks !== undefined;
                 return (
                   <li key={row.path} className="meridian-composer-worktrees__confirm">
                     <span>
                       {discards
-                        ? `${removalRisks(row) ?? ""} A copy is kept until you delete it.`.trim()
+                        ? `${risks} · A copy is kept until you delete it`
                         : "Clean and unused"}
                     </span>
                     <button
                       type="button"
                       className="meridian-clickable-word"
+                      disabled={isChanging}
                       onClick={() => {
-                        setStandIn(undefined);
+                        setConfirming(undefined);
                       }}
                     >
                       Cancel
@@ -300,8 +355,9 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
                     <button
                       type="button"
                       className="meridian-clickable-word"
+                      disabled={isChanging}
                       onClick={() => {
-                        remove(worktreeId, row.path, discards);
+                        remove(worktreeId, row.name, record.branchName, discards);
                       }}
                     >
                       {discards ? "Discard and remove" : "Remove"}
@@ -318,7 +374,7 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
                       moveTo({ kind: "worktree", path: row.path }, row);
                     }}
                   >
-                    <span>{row.name}</span>
+                    <WireFigure value={row.name} />
                     {row.offBase === undefined ? null : (
                       <span className="meridian-composer-worktrees__faint">{row.offBase}</span>
                     )}
@@ -335,31 +391,33 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
                           {row.uncommitted}
                         </span>
                       )}
-                      {row.occupyingSessionIds.length === 0 ? null : (
+                      {row.risks.occupyingSessionIds.length === 0 ? null : (
                         <span className="meridian-composer-worktrees__faint">
-                          {occupancyCount(row)}
+                          {occupancyCount(row.risks)}
                         </span>
                       )}
                     </span>
                   </button>
                   {pickLines({ kind: "worktree", path: row.path })}
-                  {row.removableWorktreeId === undefined ? null : (
+                  {worktreeId === undefined ? null : (
                     <HoverLabel
                       text={
                         row.runningSessionId === undefined
                           ? "Remove"
-                          : `Busy: ${props.sessionNameOf(row.runningSessionId)} is running in it`
+                          : busyWords(row.runningSessionId)
                       }
                       textRole="description"
                     >
                       <button
                         type="button"
                         className="meridian-composer-worktrees__trash"
+                        disabled={isChanging}
                         aria-label={`Remove ${row.name}`}
                         aria-disabled={row.runningSessionId === undefined ? undefined : "true"}
                         onClick={() => {
                           if (row.runningSessionId === undefined) {
-                            setStandIn({ kind: "confirming", path: row.path, hasChanges: false });
+                            setRefusal(undefined);
+                            setConfirming(worktreeId);
                           }
                         }}
                       >
@@ -370,13 +428,22 @@ export function WorktreeSwitcher(props: WorktreeSwitcherProps): React.JSX.Elemen
                 </li>
               );
             })}
+            {removed
+              .filter(
+                (tree) =>
+                  !reading.status.worktrees.some(
+                    (record) => record.madeBy === "app" && record.worktreeId === tree.worktreeId,
+                  ),
+              )
+              .map(removedRow)}
             {unlistedRefusalRow === undefined ? null : (
               <li className="meridian-composer-worktrees__row">{pickLines(unlistedRefusalRow)}</li>
             )}
           </ul>
         ) : null}
-        {refusal === undefined ? null : (
-          <InlineRefusal code={refusal.code} reason={refusal.reason} detail={refusal.detail} />
+        {refusal === undefined ? null : <InlineRefusal {...refusal} attempt={refusal} />}
+        {restoredBranch === undefined ? null : (
+          <AnnouncedLine element="span" words={restoredBranch} politeness="polite" />
         )}
         <div role="separator" className="meridian-composer-worktrees__rule" />
         <button
@@ -451,47 +518,64 @@ function isSameRow(picked: PickedRow, row: PickedRow): boolean {
     : picked.path === row.path;
 }
 
-/** A row standing in for its tree while its removal is confirmed, or after it went. */
-type RowStandIn =
-  | { readonly kind: "confirming"; readonly path: string; readonly hasChanges: boolean }
-  | {
-      readonly kind: "removed";
-      readonly path: string;
-      readonly kept: RemovedWorktreeId | undefined;
-    };
+/** A removal stays available to undo through a refresh until the popover closes. */
+interface RemovedTree {
+  readonly worktreeId: WorktreeId;
+  readonly name: string;
+  readonly branch: string;
+  readonly kept: RemovedWorktreeId | undefined;
+  readonly failure?: string;
+}
+
+function putBackRefusal(refusal: WorktreeRestoreRefusal): string {
+  switch (refusal.reason) {
+    case "projectNotAttached":
+      return "Couldn't put back · The project is no longer attached";
+    case "repositoryMissing":
+      return `Couldn't put back · The repository is no longer at ${refusal.path}`;
+    case "keptTreeMissing":
+      return "Couldn't put back · The kept copy's files are gone";
+  }
+}
 
 /** The confirm's risk line from what the row shows, or `undefined` for a clean, unused tree. */
-function removalRisks(row: WorktreeRow): string | undefined {
+function removalRisks(row: WorktreeRemovalRisks): string | undefined {
   const risks = [
     countWords(row.uncommittedFileCount, "uncommitted file", "uncommitted files"),
+    countWords(row.ignoredFileCount, "ignored file", "ignored files"),
     countWords(row.unpushedCommitCount, "unpushed commit", "unpushed commits"),
     occupancyCount(row),
   ].filter((risk) => risk !== undefined);
-  return risks.length === 0 ? undefined : `${risks.join(" · ")}.`;
+  return risks.length === 0 ? undefined : risks.join(" · ");
 }
 
 /** The occupancy phrase, `1 session attached` or `2 sessions attached`, absent with none. */
-function occupancyCount(row: WorktreeRow): string | undefined {
+function occupancyCount(row: WorktreeRemovalRisks): string | undefined {
   return countWords(row.occupyingSessionIds.length, "session attached", "sessions attached");
 }
 
 /** `<count> <noun>` in the noun's number, absent at zero. */
 function countWords(count: number, singular: string, plural: string): string | undefined {
-  return count === 0 ? undefined : `${String(count)} ${count === 1 ? singular : plural}`;
+  return count === 0 ? undefined : `${formatCount(count)} ${count === 1 ? singular : plural}`;
 }
 
 /** The tree `sessionId` works in now: the one it occupies, else the project's own checkout. */
-function currentTreeIn(status: WorktreeStatusReadResponse, sessionId: SessionId): MovedTree {
+function currentTreeIn(
+  status: WorktreeStatusReadResponse,
+  sessionId: SessionId,
+): MovedTree & { readonly isDirty: boolean } {
   const occupied = status.worktrees.find((record) =>
-    record.occupyingSessionIds.includes(sessionId),
+    record.risks.occupyingSessionIds.includes(sessionId),
   );
   return occupied === undefined
-    ? { path: status.repoRoot.path, name: status.repoRoot.branchName }
-    : { path: occupied.path, name: occupied.name };
-}
-
-/** Whether the tree `sessionId` works in holds uncommitted changes a new tree could carry. */
-function isSourceDirty(status: WorktreeStatusReadResponse, sessionId: SessionId): boolean {
-  const current = status.worktrees.find((record) => record.occupyingSessionIds.includes(sessionId));
-  return current !== undefined && current.uncommittedFileCount > 0;
+    ? {
+        path: status.repoRoot.path,
+        name: status.repoRoot.branchName,
+        isDirty: status.repoRoot.hasUncommittedWork,
+      }
+    : {
+        path: occupied.path,
+        name: occupied.name,
+        isDirty: occupied.risks.uncommittedFileCount > 0,
+      };
 }

@@ -290,7 +290,7 @@ impl CodexServiceRecovery {
                 listener.process_gone(session_id);
             }
         }
-        self.dependencies.release.forget_service(service.id());
+        self.dependencies.release.forget_service(service.id()).await;
         if let Some(turn_ends) = self.lock().turn_ends.get(&service.id()) {
             turn_ends.send_replace(true);
         }
@@ -311,7 +311,10 @@ impl CodexServiceRecovery {
         ended: Option<ProcessExit>,
     ) {
         if cause == CodexServiceRecoveryCause::Reconnect {
-            self.dependencies.release.resubscribe_service(service).await;
+            self.dependencies
+                .release
+                .resubscribe_service(service, &self.dependencies.services)
+                .await;
         }
         let resumed = self.resume_all(service, generation).await;
         if cause == CodexServiceRecoveryCause::Reconnect {

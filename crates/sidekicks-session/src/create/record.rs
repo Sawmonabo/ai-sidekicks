@@ -1,0 +1,159 @@
+//! A retry uses the original draft choices to finish provisioning and reads back the live controls.
+
+use std::sync::LazyLock;
+
+use rusqlite::{Connection, OptionalExtension, named_params};
+use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
+use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::session::directory::SessionCreateResponse;
+use sidekicks_contracts::session::groups::SessionGroupId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionState;
+use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+
+use crate::create::provisioning::SessionToFinish;
+use crate::create::{SessionCreateError, SessionCreation};
+use crate::run::agent::read_session_lead;
+use crate::service::read_session_record;
+use sidekicks_store::events::session::read::session_read_bound;
+
+/// Stores the request in the same transaction as the session's first event.
+pub(super) const RECORD_CREATE_REQUEST_SQL: &str = "INSERT INTO session_create_requests
+  (client_idempotency_key, session_id, project_id, execution_mode, group_id, provider_account_id,
+   directory, permission_level, session_mode)
+  VALUES (@key, @sessionId, @projectId, @executionMode, @groupId, @providerAccountId,
+          @directory, @permissionLevel, @sessionMode)";
+
+// A create's record joined with the session it made as it reads now, the lead it was born on, the
+// account the record keeps it was born on and where in the mount it works.
+static SELECT_RECORDED_CREATE_SQL: LazyLock<String> = LazyLock::new(|| {
+    let session_created = SessionEventType::SessionCreated.as_str();
+    format!(
+        "SELECT request.session_id, request.project_id, request.execution_mode, request.group_id,
+        session.state, request.permission_level, request.session_mode,
+        json_extract(created.payload, '$.mainAgent.binding'),
+        json_extract(created.payload, '$.mainAgent.agentId'),
+        request.provider_account_id, request.directory
+   FROM session_create_requests AS request
+   JOIN sessions AS session ON session.id = request.session_id
+   JOIN session_events AS created
+     ON created.session_id = request.session_id AND created.type = '{session_created}'
+  WHERE request.client_idempotency_key = @key"
+    )
+});
+
+/// The original create and the session's state at the time of the read.
+pub(crate) struct RecordedCreate {
+    /// The lead, location and draft choices needed to finish provisioning.
+    pub(crate) session: SessionToFinish,
+    /// Only a provisioning session may still need to be bound.
+    pub(super) state: SessionState,
+}
+
+impl SessionCreation {
+    /// The create `key` recorded, joined with the session it made; `None` before one landed.
+    pub(crate) async fn read_recorded(
+        &self,
+        key: ClientUuid,
+    ) -> Result<Option<RecordedCreate>, SessionCreateError> {
+        self.reads
+            .read(ReadLength::Short, move |connection| {
+                read_recorded_create(connection, &key)
+            })
+            .await
+    }
+
+    /// Waits for the original press to settle and reads its result without issuing another create.
+    /// Returns no session when the original key has no record. Fails if the stored data is unreadable.
+    pub async fn read_creation(
+        &self,
+        key: ClientUuid,
+    ) -> Result<Option<SessionCreateResponse>, SessionCreateError> {
+        let _held = self.key_lock.acquire(key.clone()).await;
+        let Some(recorded) = self.read_recorded(key).await? else {
+            return Ok(None);
+        };
+        self.read_create_response(recorded.session, true)
+            .await
+            .map(Some)
+    }
+
+    /// Completes an interrupted create, then reports the controls the first send will use.
+    pub(super) async fn answer_recorded(
+        &self,
+        recorded: RecordedCreate,
+    ) -> Result<SessionCreateResponse, SessionCreateError> {
+        let session = recorded.session;
+        if recorded.state == SessionState::Provisioning {
+            self.finish(&session).await?;
+        }
+        self.read_create_response(session, true).await
+    }
+
+    /// Reads the lead and the controls from the same session snapshot.
+    pub(super) async fn read_create_response(
+        &self,
+        session: SessionToFinish,
+        is_replay: bool,
+    ) -> Result<SessionCreateResponse, SessionCreateError> {
+        self.reads
+            .read(ReadLength::Short, move |reader| {
+                let session_id = session.session_id;
+                let snapshot = reader.unchecked_transaction()?;
+                let current = read_session_record(&snapshot, &session_id)?
+                    .ok_or_else(|| session_not_found(&session_id))?;
+                let bound = session_read_bound(|_| None, &session_id, None);
+                let lead = read_session_lead(&snapshot, &session_id, bound)?
+                    .ok_or_else(|| session_not_found(&session_id))?;
+                snapshot.commit()?;
+                Ok::<_, SessionCreateError>(SessionCreateResponse {
+                    session_id,
+                    shape: current.shape,
+                    state: current.state,
+                    place: current.place,
+                    agent_id: lead.agent_id,
+                    execution_mode: session.execution_mode,
+                    is_replay,
+                    lead: lead.binding,
+                    permission_level: current.permission_level,
+                    session_mode: current.session_mode,
+                })
+            })
+            .await
+    }
+}
+
+fn read_recorded_create(
+    connection: &Connection,
+    key: &ClientUuid,
+) -> Result<Option<RecordedCreate>, SessionCreateError> {
+    Ok(connection
+        .prepare_cached(&SELECT_RECORDED_CREATE_SQL)?
+        .query_row(named_params! { "@key": key.as_str() }, |row| {
+            Ok(RecordedCreate {
+                session: SessionToFinish {
+                    session_id: text_column(row, 0, |text| SessionId::new(&text))?,
+                    project_id: optional_text_column(row, 1, |text| ProjectId::new(&text))?,
+                    execution_mode: text_column(row, 2, closed_word)?,
+                    group_id: optional_text_column(row, 3, |text| SessionGroupId::new(&text))?,
+                    permission_level: optional_text_column(row, 5, closed_word)?,
+                    session_mode: optional_text_column(row, 6, closed_word)?,
+                    agent_id: text_column(row, 8, |text| AgentId::new(&text))?,
+                    lead: text_column(row, 7, |text| {
+                        serde_json::from_str::<AgentProviderBinding>(&text)
+                    })?,
+                    provider_account_id: text_column(row, 9, closed_word::<ProviderAccountId>)?,
+                    directory: optional_text_column(row, 10, FilesystemPath::new)?,
+                },
+                state: text_column(row, 4, closed_word)?,
+            })
+        })
+        .optional()?)
+}

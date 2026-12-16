@@ -21,7 +21,7 @@ import {
 } from "#renderer/features/settings/components/PreferenceChoiceRow.js";
 import { MachineSettingRow } from "#renderer/features/settings/components/MachineSettingRow.js";
 import { PreferenceRow } from "#renderer/features/settings/components/PreferenceRow.js";
-import type { MachineSettingsBinding } from "#renderer/features/settings/machine/hooks/useMachineSettings.js";
+import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { GENERAL_CONTROLS } from "../controls.js";
 import { useEditorList } from "./hooks/useEditorList.js";
 

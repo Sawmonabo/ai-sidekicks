@@ -6,9 +6,11 @@
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type {
   WorktreeId,
+  WorktreeRemovalRisks,
   WorktreeStatusReadResponse,
   WorktreeStatusRecord,
 } from "@ai-sidekicks/contracts/worktree/lifecycle";
+import { formatCount } from "#renderer/lib/wire/figures.js";
 
 /** One worktree row's words and figures. */
 export interface WorktreeRow {
@@ -22,12 +24,8 @@ export interface WorktreeRow {
   readonly behind: string | undefined;
   /** `<dirty> uncommitted`, absent with nothing uncommitted. */
   readonly uncommitted: string | undefined;
-  /** The files changed and not committed, which a removal would discard. */
-  readonly uncommittedFileCount: number;
-  /** The commits not pushed, which a removal would discard. */
-  readonly unpushedCommitCount: number;
-  /** The sessions attached to it. */
-  readonly occupyingSessionIds: readonly string[];
+  /** The same figures the daemon checks on removal. */
+  readonly risks: WorktreeRemovalRisks;
   /** The session whose agent runs in it, which holds its removal, or `undefined`. */
   readonly runningSessionId: string | undefined;
   /** The tree's id where the app made it, the only kind a person may remove here. */
@@ -43,12 +41,10 @@ export function readWorktreeRow(record: WorktreeStatusRecord): WorktreeRow {
     ahead: figureOrAbsent("↑", record.ahead),
     behind: figureOrAbsent("↓", record.behind),
     uncommitted:
-      record.uncommittedFileCount === 0
+      record.risks.uncommittedFileCount === 0
         ? undefined
-        : `${String(record.uncommittedFileCount)} uncommitted`,
-    uncommittedFileCount: record.uncommittedFileCount,
-    unpushedCommitCount: record.unpushedCommitCount,
-    occupyingSessionIds: record.occupyingSessionIds,
+        : `${formatCount(record.risks.uncommittedFileCount)} uncommitted`,
+    risks: record.risks,
     runningSessionId: record.runningSessionId ?? undefined,
     removableWorktreeId: record.madeBy === "app" ? record.worktreeId : undefined,
   };
@@ -81,5 +77,5 @@ export function folderNameIn(
 }
 
 function figureOrAbsent(mark: string, figure: number | undefined): string | undefined {
-  return figure === undefined || figure === 0 ? undefined : `${mark}${String(figure)}`;
+  return figure === undefined || figure === 0 ? undefined : `${mark}${formatCount(figure)}`;
 }

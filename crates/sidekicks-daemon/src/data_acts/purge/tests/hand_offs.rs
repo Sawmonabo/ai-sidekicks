@@ -181,6 +181,7 @@ fn seed_item(plan_id: PlanId, planning: SessionId, fresh: SessionId) -> NewQueue
         fresh,
         RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id"),
         QueueItemBody::PlanMessage {
+            is_retry: false,
             plan_message: PlanMessage {
                 plan_id,
                 kind: PlanMessageKind::Seed,

@@ -32,7 +32,11 @@ import {
   registerInspectorPane,
 } from "#renderer/features/inspector/index.js";
 import { registerPreviewPanes } from "#renderer/features/preview/index.js";
-import { registerReposInlineCards, registerReposPanes } from "#renderer/features/repos/index.js";
+import {
+  registerReposCommands,
+  registerReposInlineCards,
+  registerReposPanes,
+} from "#renderer/features/repos/index.js";
 import {
   registerPaneLayoutCommands,
   registerSessionsScreen,
@@ -76,6 +80,7 @@ export function registerFeatureContributions(registries: ContributionRegistries)
   // earlier could take `$mod+b` from the rail.
   registerNavigationKeybindings(commands);
   registerComposerCommands(commands);
+  registerReposCommands(commands);
   registerComposerKeybindings(commands);
   registerTranscriptCommands(commands);
   registerWorkflowCommands(commands, workflowCommandTargets);

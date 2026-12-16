@@ -1,0 +1,17 @@
+.meridian-attachment-chip {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--meridian-space-1);
+  align-items: baseline;
+  font-size: var(--meridian-text-xs);
+}
+
+.meridian-attachment-chip__remove {
+  padding: 0;
+  font: inherit;
+  color: var(--meridian-text);
+  text-decoration: underline;
+  cursor: pointer;
+  background: none;
+  border: none;
+}

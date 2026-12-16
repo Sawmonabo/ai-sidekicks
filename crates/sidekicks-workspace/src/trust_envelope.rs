@@ -15,6 +15,7 @@ use std::io;
 use std::path::{Component, Path, PathBuf};
 
 use sidekicks_contracts::repo::folders::RepoMountOutsideTrustEnvelopeReason;
+use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_platforms::PathRules;
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::file::real_location::resolve_real_path;
@@ -28,6 +29,8 @@ use crate::repo::root_resolver::{RepoRootResolver, refusal_of_filesystem_failure
 pub(crate) struct WorkspaceExecutionRootCandidate<'a> {
     /// The canonical root of the bind's repository mount, resolved, used as given.
     pub(crate) mount_canonical_root: &'a Path,
+    /// A plain mount admits only its own root.
+    pub(crate) vcs_type: VcsType,
     /// A folder relative to the mount's root, or an absolute one naming a listed working tree or
     /// a folder inside one; `None` or empty picks the root. A rooted path naming no volume is
     /// refused, and a `..` is left to the file system.
@@ -78,16 +81,23 @@ pub(crate) async fn validate_execution_root(
         .await
         .map_err(|error| unread_folder_refusal(&error, "a picked folder could not be resolved"))?;
 
-    let working_tree = resolver.read_working_tree_root(&resolved).await?;
-    let provenance_checkout = admit_by_provenance(
-        &resolved,
-        working_tree.as_deref(),
-        candidate.provenance_roots,
-    )
-    .await?;
-    let checkout_root = match provenance_checkout {
-        Some(checkout_root) => checkout_root,
-        None => admit_by_working_tree(resolver, &resolved, working_tree, anchor).await?,
+    let checkout_root = if candidate.vcs_type == VcsType::None {
+        if !components_equal(&resolved, anchor) {
+            return Err(outside_project());
+        }
+        resolved.clone()
+    } else {
+        let working_tree = resolver.read_working_tree_root(&resolved).await?;
+        let provenance_checkout = admit_by_provenance(
+            &resolved,
+            working_tree.as_deref(),
+            candidate.provenance_roots,
+        )
+        .await?;
+        match provenance_checkout {
+            Some(checkout_root) => checkout_root,
+            None => admit_by_working_tree(resolver, &resolved, working_tree, anchor).await?,
+        }
     };
 
     // The folder becomes a workspace's bound root and nothing after re-asks, so a file or a
@@ -304,6 +314,7 @@ mod tests {
             &resolver,
             WorkspaceExecutionRootCandidate {
                 mount_canonical_root: &root,
+                vcs_type: super::VcsType::Git,
                 directory: None,
                 attached_mount_roots: &attached,
                 provenance_roots: &provenance,
@@ -317,6 +328,7 @@ mod tests {
             &resolver,
             WorkspaceExecutionRootCandidate {
                 mount_canonical_root: &root,
+                vcs_type: super::VcsType::Git,
                 directory: Some(directory.as_path()),
                 attached_mount_roots: &attached,
                 provenance_roots: &provenance,

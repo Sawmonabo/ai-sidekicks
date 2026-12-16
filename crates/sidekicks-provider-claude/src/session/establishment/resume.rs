@@ -37,6 +37,7 @@ use super::{
 use crate::output_speed::resolve_claude_output_speed;
 use crate::run::routes::{ClaudeBoundRun, ClaudeRunRoute, ClaudeRunRoutes, ClaudeTurnOpener};
 use crate::run::start::claude_session_unavailable;
+use crate::session::controls::claude_full_model_id;
 use crate::session::conversation_file::read_turn_count;
 use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::errors::{
@@ -170,14 +171,6 @@ impl ClaudeSessionEstablishment {
                 }),
         });
         let runs = answer_fresh_process(&params.live_runs, continued_run_id);
-        if params.larger_window.is_some() {
-            return Err(claude_session_unavailable(
-                ClaudeSessionUnavailableReason::LargerWindowFigureUnsupported,
-                session_id,
-                None,
-            )
-            .into());
-        }
         let claim = loop {
             match self.slots.claim_resume(session_id).await? {
                 ClaudeResumeSlot::Claimed(claim) => break claim,
@@ -238,7 +231,6 @@ impl ClaudeSessionEstablishment {
             ultracode: requested_claude_ultracode(&params.options),
             row_values: params.row_values,
             effort: params.effort,
-            is_effort_checked: false,
             continued_turn,
             conversation_home: read_claude_conversation_home(&params.runtime_metadata),
             began_at,
@@ -332,8 +324,8 @@ impl ClaudeSessionEstablishment {
 }
 
 // Whether `live` runs with everything `params` would start a process with: the lead, account, tool
-// servers, callback tools, helper policy, output schema, model, level, mode, output speed,
-// Ultracode value and Settings rows. The callback tools and rows are compared as `live`'s process
+// servers, callback tools, helper policy, output schema, model, effort, compaction, level, mode,
+// speed, Ultracode and Settings rows. The callback tools and rows are compared as `live`'s process
 // was asked for them, before the host trimmed the tools and the session's own advisor and style
 // overrode the rows, since a fresh process would be trimmed and overridden the same way. The output
 // speed is compared as the level it resolves to, which is the one a process takes; none and an
@@ -351,7 +343,10 @@ fn runs_as_asked(live: &LiveClaudeSession, params: &ResumeSessionParams) -> bool
         && requested.row_values == params.row_values
         && legs.subagent_policy == params.subagent_policy
         && legs.output_schema == params.output_schema
-        && settings.running_model == params.model.as_str()
+        && claude_full_model_id(&live.initialize, &settings.running_model)
+            == claude_full_model_id(&live.initialize, params.model.as_str())
+        && settings.effort == params.effort
+        && legs.auto_compact_percent == params.auto_compact_percent
         && settings.execution_posture == params.execution_posture
         && settings.session_mode == params.mode
         && settings.applied_output_speed.as_deref()

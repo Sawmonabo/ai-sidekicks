@@ -1,17 +1,11 @@
-// The list of every command the app offers, with recents and search, and this window's instance.
-// Module scope is window scope: every window is its own renderer process, so a feature registers
-// its commands where it declares them instead of threading a registry through props. A window's
-// own commands close over its store, so they are registered from an effect and removed on unmount.
-//
-// A duplicate id is an error, not an overwrite: the survivor would depend on module
-// evaluation order. `commandsFor` decides only what the palette offers from `when` clauses;
-// a command the daemon may refuse is still offered, and the refusal is rendered when it returns.
+// One command list for all windows. The palette keeps the offers it opened on while the registry
+// rechecks availability at the press, so a withdrawn action cannot run or shift a neighbor.
 
 import { lossyStringify } from "#renderer/lib/wire/errors.js";
 
 import { appFuzzyMatcher } from "#renderer/lib/fuzzy-matcher.js";
 import { KeyedRegistry } from "#renderer/lib/keyed-registry.js";
-import type { CommandDefinition } from "./definition.js";
+import type { CommandDefinition, CommandFolder } from "./definition.js";
 import {
   compareCommandsForDisplay,
   rankCommandsForEmptyQuery,
@@ -32,14 +26,9 @@ export type CommandInvocationOutcome =
     }
   | { readonly status: "unknown-command"; readonly commandId: string }
   | { readonly status: "hidden-in-context"; readonly commandId: string }
-  | {
-      readonly status: "unavailable";
-      readonly commandId: string;
-      /** The contributor's own sentence, carried through and never paraphrased. */
-      readonly reason: string;
-    };
+  | { readonly status: "unavailable"; readonly commandId: string };
 
-/** The window's command list; one instance per window. */
+/** Commands shared by the windows, filtered against each window's own context. */
 export class CommandRegistry {
   readonly #commandsById = new KeyedRegistry<string, CommandDefinition>({
     duplicatePolicy: "throw",
@@ -88,7 +77,7 @@ export class CommandRegistry {
   public commandsFor(context: WhenClauseContext): readonly CommandDefinition[] {
     const visible: CommandDefinition[] = [];
     for (const command of this.#commandsById.all()) {
-      if (this.#whenClauses.evaluate(command.when, context)) {
+      if (this.#whenClauses.evaluate(command.when, context) && command.isUnavailable !== true) {
         visible.push(command);
       }
     }
@@ -116,7 +105,11 @@ export class CommandRegistry {
    * without awaiting it, so a key handler never blocks on a long-lived dialog; a synchronous
    * throw from `run` becomes a rejected `completion` instead of aborting the key dispatch.
    */
-  public invoke(commandId: string, context: WhenClauseContext): CommandInvocationOutcome {
+  public invoke(
+    commandId: string,
+    context: WhenClauseContext,
+    folder?: CommandFolder,
+  ): CommandInvocationOutcome {
     const command = this.#commandsById.get(commandId);
     if (command === undefined) {
       return { status: "unknown-command", commandId };
@@ -124,14 +117,14 @@ export class CommandRegistry {
     if (!this.#whenClauses.evaluate(command.when, context)) {
       return { status: "hidden-in-context", commandId };
     }
-    if (command.unavailable !== undefined) {
+    if (command.isUnavailable === true) {
       // Before `recordInvocation`: a row that did not run must not move to the top of recents.
-      return { status: "unavailable", commandId, reason: command.unavailable };
+      return { status: "unavailable", commandId };
     }
     this.recordInvocation(commandId);
     let completion: Promise<void>;
     try {
-      completion = Promise.resolve(command.run());
+      completion = Promise.resolve(command.run(folder));
     } catch (error) {
       // `String(...)` throws on a null-prototype value, which would escape `invoke`.
       completion = Promise.reject(
@@ -141,32 +134,23 @@ export class CommandRegistry {
     return { status: "ran", commandId, command, completion };
   }
 
-  /**
-   * Ranks the visible commands against a query. An empty query, or any query before the matcher
-   * holds its module, returns recents first and then the rest in category order, unranked.
-   * Eligibility is settled by `commandsFor`, order by the ranking.
-   */
-  public search(query: string, context: WhenClauseContext): readonly CommandSearchResult[] {
-    const trimmedQuery = query.trim();
+  /** Search only the commands offered at open, preserving their order and recency until close. */
+  public paletteSearch(
+    context: WhenClauseContext,
+  ): (query: string) => readonly CommandSearchResult[] {
     const visibleCommands = this.commandsFor(context);
-    const recentRankById = new Map<string, number>();
-    this.#recentCommandIds.forEach((commandId, rank) => {
-      recentRankById.set(commandId, rank);
-    });
-
-    return trimmedQuery.length === 0 || !appFuzzyMatcher.isReady
-      ? rankCommandsForEmptyQuery(visibleCommands, recentRankById)
-      : rankCommandsForQuery(visibleCommands, trimmedQuery, recentRankById);
+    const recentRankById = new Map(this.#recentCommandIds.map((id, rank) => [id, rank]));
+    return (query) => {
+      const trimmedQuery = query.trim();
+      return trimmedQuery.length === 0 || !appFuzzyMatcher.isReady
+        ? rankCommandsForEmptyQuery(visibleCommands, recentRankById)
+        : rankCommandsForQuery(visibleCommands, trimmedQuery, recentRankById);
+    };
   }
 }
 
 /** How many recently run commands the palette remembers. */
 const COMMAND_PALETTE_RECENTS_CAP = 8;
 
-/** This window's command registry. */
+/** The app's command registry. */
 export const commandRegistry: CommandRegistry = new CommandRegistry();
-
-/** Registers several commands atomically: every id is validated before any is added. */
-export function registerCommands(commands: readonly CommandDefinition[]): void {
-  commandRegistry.registerAll(commands);
-}

@@ -646,14 +646,16 @@ impl CapturePacking {
         hold: &KeyHold<'_, PathBuf>,
     ) -> Result<ObjectCounts, PackingError> {
         let folder = capture_folder.folder();
-        // `--revs` on standard input, never a `rev-list` pipe, whose line buffer a long path
-        // passes; `--non-empty` writes no pack when nothing is new; never `--local`,
-        // `--incremental` or `--thin`, which leave borrowed objects out.
+        // Only a plain capture can skip packed objects. A repository's alternate may hold
+        // packed objects we still need to copy into the capture store.
         let mut arguments = in_git_folder(
             folder,
             &[&CORE_FSYNC_PIN, &PACK_SIZE_LIMIT_PIN, &PATH_WALK_PIN],
             &["pack-objects", "-q", "--revs", "--non-empty"],
         );
+        if capture_folder.is_plain() {
+            arguments.push("--incremental".into());
+        }
         arguments.push(pack_name_base(folder));
         let mut call = GitCall::read(arguments).with_input(revisions.clone());
         for (name, value) in capture_folder.write_environment() {

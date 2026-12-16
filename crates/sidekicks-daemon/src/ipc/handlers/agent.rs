@@ -3,5 +3,7 @@
 
 pub(crate) mod callback_tool;
 pub(crate) mod command;
+pub(crate) mod config;
+pub(crate) mod subscribe;
 pub(crate) mod tool_call_status;
 pub(crate) mod turn;

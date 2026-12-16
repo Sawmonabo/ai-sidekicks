@@ -67,10 +67,14 @@ use crate::daemon::retention_methods::{RetentionMethodsDeps, register_retention_
 use crate::daemon::status_methods::{StatusMethodsDeps, register_status_methods};
 use crate::highlight::colorer::CodeHighlighter;
 use crate::ipc::handlers::agent::command::{CommandMethodSources, register_command_methods};
+use crate::ipc::handlers::agent::config::register_agent_config_update;
+use crate::ipc::handlers::agent::subscribe::register_agent_subscribe;
 use crate::ipc::handlers::agent::tool_call_status::register_tool_call_status_subscribe;
 use crate::ipc::handlers::agent::turn::register_turn_methods;
 use crate::ipc::handlers::approval::{ApprovalMethodSources, register_approval_methods};
 use crate::ipc::handlers::attention::register_attention_methods;
+use crate::ipc::handlers::driver::lead::register_lead_read;
+use crate::ipc::handlers::driver::settings::register_provider_settings;
 use crate::ipc::handlers::driver::{DriverMethodSources, register_driver_methods};
 use crate::ipc::handlers::highlight::register_highlight_read;
 use crate::ipc::handlers::machine::folder::register_machine_folders;
@@ -120,6 +124,7 @@ use crate::ipc::handlers::transcript::register_transcript_reads;
 use crate::ipc::handlers::workspace::register_workspaces;
 use crate::ipc::handlers::worktree::register_worktrees;
 use crate::orchestration::goal_service::SessionGoals;
+use crate::orchestration::provider_switch::ProviderSwitches;
 
 /// Every service the method tables take, each table's own inputs where its owner bundles them.
 pub(crate) struct MethodTableServices {
@@ -143,6 +148,8 @@ pub(crate) struct MethodTableServices {
     pub(crate) driver_methods: Arc<DriverMethodSources>,
     /// The approval methods' sources.
     pub(crate) approval_methods: Arc<ApprovalMethodSources>,
+    /// The agent switches shared by live updates and run admission.
+    pub(crate) switches: Arc<ProviderSwitches>,
     /// The run control methods' services.
     pub(crate) run_control: RunControlServices,
     /// A person's controls on one helper of a run.
@@ -284,8 +291,28 @@ pub(crate) fn register_method_tables(
     register_retention_methods(builder, services.retention)?;
     register_data_methods(builder, services.data)?;
     register_driver_methods(builder, &services.driver_methods)?;
+    register_lead_read(
+        builder,
+        &services.driver_methods,
+        &services.machine_settings_file,
+        &services.context_readings,
+    )?;
+    register_provider_settings(
+        builder,
+        &services.driver_methods,
+        &services.machine_settings_file,
+        &services.provider_accounts.publisher,
+        &services.context_readings,
+    )?;
     register_provider_account_methods(builder, services.provider_accounts)?;
     register_approval_methods(builder, &services.approval_methods)?;
+    register_agent_subscribe(builder, &services.switches, &services.event_log)?;
+    register_agent_config_update(
+        builder,
+        services.switches,
+        Arc::clone(&services.run_control.interventions),
+        services.run_queue.queue.admission(),
+    )?;
     register_run_control(builder, &services.run_control)?;
     register_child_run_controls(builder, services.child_run_controls)?;
     register_run_queue(builder, &services.run_queue)?;

@@ -13,6 +13,7 @@ import {
   type SessionPointerOutcome,
 } from "../open-session.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { createProviderAccountRead } from "#renderer/services/provider-accounts/reading.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
@@ -25,7 +26,6 @@ import type { WorkflowRunComparison } from "../runs/comparison.js";
 import {
   createAttentionRead,
   createDefinitionListRead,
-  createProviderAccountRead,
   createRunCountRead,
   createRunListRead,
   type WorkflowReadSources,

@@ -26,9 +26,8 @@ use crate::session::background_terminals::end_codex_running_commands;
 use crate::session::calls::call_codex_session;
 use crate::session::detached_conversation::CODEX_DETACHED_INTERRUPT_DEADLINE;
 use crate::session::errors::{CodexError, CodexUnansweredCause};
-use crate::session::establishment::helpers::reopen_registered_codex_helper;
+use crate::session::establishment::helpers::CodexReopenedHelper;
 use crate::session::inbound::CodexSessionCall;
-use crate::thread::settings::memories::CodexMemorySwitch;
 use crate::transport::connection::CodexAppServerConnection;
 use crate::turn_evidence::CodexTurnStatus;
 
@@ -115,23 +114,21 @@ impl CodexRunControl {
             reply,
         })
         .await?;
-        let connection = reading.connection?;
+        reading.connection?;
         for helper in &params.helpers {
             if self.dependencies.run_routes.has_helper_route(helper.run_id) {
                 continue;
             }
             // A Codex helper's id is its own conversation's.
             let thread_id = helper.subagent_id.as_str();
-            let reopened = match reopen_registered_codex_helper(
-                &reading.service,
-                &connection,
-                params.session_id,
-                thread_id,
-                CodexMemorySwitch::of(reading.auto_memory, &reading.working_directory),
-            )
-            .await
-            {
-                Ok(reopened) => reopened,
+            let reopened = call_codex_session(&inbound, |reply| CodexSessionCall::ReopenThread {
+                thread_id: thread_id.to_owned(),
+                register_helper: true,
+                reply,
+            })
+            .await?;
+            let reopened = match reopened {
+                Ok(reply) => CodexReopenedHelper::of_reply(&reply),
                 Err(error) => {
                     tracing::warn!(
                         session_id = %params.session_id,

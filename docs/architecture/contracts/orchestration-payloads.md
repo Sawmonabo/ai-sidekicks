@@ -231,6 +231,7 @@ interface AgentConfigUpdateRequest {
   // current model when the target provider lists it and is otherwise refused
   // `agent.providerAxisInvalid` on `modelId`; no default model is ever taken.
   providerName?: string;
+  // The provider decides how to apply this level, even when its catalog omits it.
   effort?: string;
   // The output-speed axis ([Spec-014 §The mutation surface](../../specs/014-multi-agent-orchestration.md#the-mutation-surface)). Gated on the
   // target driver's `outputSpeed` capability flag, which Claude Code and Codex both declare;
@@ -241,7 +242,7 @@ interface AgentConfigUpdateRequest {
   // service tier on each `turn/start`; either way it settles in place like the model and the effort.
   // VALIDATED against the target model's `ProviderModel.outputSpeedLevels` where its provider
   // publishes one per model, else the target driver's declared `outputSpeedLevels`, never against a
-  // list hardcoded here — the rule `effort?` above already follows. An absent or empty
+  // list hardcoded here. An absent or empty
   // vocabulary makes the axis unsettable and the mutation refuses `agent.providerAxisInvalid`
   // (400) fail-closed, so no unvalidated value is ever forwarded to a provider.
   outputSpeed?: string;
@@ -374,7 +375,6 @@ interface AgentBindingSwitchFailed {
 type AgentBindingSwitchFailureReason =
   | "providerUnavailable"
   | "modelUnavailable"
-  | "effortUnavailable"
   // The deferred application reached a target whose driver no longer declares
   // `outputSpeed`, or whose declared vocabulary no longer carries the pended value. A member of
   // its own because the axis settles at a later boundary (the next turn on either driver) the
@@ -422,7 +422,8 @@ interface AgentBindingSwitchTarget {
   options?: ProviderOptionSetting[];
 }
 
-type AgentProviderAxis = keyof AgentBindingSwitchTarget;
+// The axes a provider-axis refusal can name.
+type AgentProviderAxis = "providerName" | "modelId" | "largerWindow" | "outputSpeed" | "options";
 
 // The settlement of a switch, carried by the `agent.providerBinding.changed` payload below.
 interface AgentBindingSwitchOutcome {
@@ -530,6 +531,9 @@ interface AgentListEntry {
   // commits into, so every member a switch can move is read back here once it applies; a run-bound
   // member readable only as a PENDING intent would go dark then.
   binding: AgentProviderBinding;
+  // The provider's latest applied level, absent until it reports one. The request stays
+  // in `binding.effort` even when the provider applies a different level.
+  observedEffort?: string;
   // What the PROVIDER declared, as against `binding.outputSpeed`, which is what was REQUESTED
   // (Spec-004 §The output-speed axis). Projected at response-build time from the
   // binding-held `ProviderOutputSpeedState` — the observation the driver recorded when the

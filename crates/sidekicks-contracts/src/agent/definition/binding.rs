@@ -35,7 +35,7 @@ macro_rules! provider_binding {
             /// The model.
             pub model_id: $crate::agent::definition::binding::ProviderToken,
             $($own)*
-            /// The effort, or `null` for the driver's default; checked when a run resolves.
+            /// The requested effort, or `null` to leave the choice to the provider.
             #[serde(deserialize_with = "crate::wire::nullable")]
             #[schemars(with = "crate::agent::definition::binding::NullableProviderToken")]
             pub effort: Option<$crate::agent::definition::binding::ProviderToken>,

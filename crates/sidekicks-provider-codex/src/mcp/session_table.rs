@@ -13,20 +13,25 @@ use std::path::Path;
 
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::driver::mcp_server::write::{ENTRY_SWITCH_MEMBER, McpServerEntry};
 use sidekicks_provider::driver::session_control::SessionToolServer;
 use sidekicks_provider::port::tool_server_route::OpenedToolServerRoute;
 use sidekicks_provider::tool_server_name::{DAEMON_TOOL_SERVER_NAMES, McpServerNameRefusal};
 
-use crate::config_read::CodexConfigRead;
+use crate::config_read::{CodexConfigLayerSource, CodexConfigRead};
 use crate::mcp::config::server_entry::{
-    ARGS_MEMBER, COMMAND_MEMBER, ENV_MEMBER, read_approval_members,
+    APP_LINKS_MEMBER, APPROVALS_REVIEWER_MEMBER, ARGS_MEMBER, COMMAND_MEMBER, ENV_MEMBER,
+    read_approval_members,
 };
 use crate::mcp::sandbox_wrap::{CodexSandboxWrap, wrap_codex_stdio_server};
 use crate::mcp::server_name::CODEX_MCP_SERVER_NAMES;
+use crate::permission_level::compose_codex_approvals_reviewer;
 use crate::thread::settings::MCP_SERVERS_KEY;
 use crate::thread::settings::memories::is_codex_legacy_memories_key_set;
 use crate::thread::settings::tool_servers::insert_codex_daemon_tool_servers;
+
+const APPS_KEY: &str = "apps";
 
 /// The servers one call's `config/read` loads, by name, each with its entry's members, values
 /// included, and the approval members each server carries in the service's config for no folder,
@@ -35,7 +40,8 @@ use crate::thread::settings::tool_servers::insert_codex_daemon_tool_servers;
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CodexLoadedServers {
     servers: BTreeMap<String, McpServerEntry>,
-    home_approvals: BTreeMap<String, Map<String, Value>>,
+    home_approvals: Map<String, Value>,
+    connector_approvals: Map<String, Value>,
     // Whether one of the read's layers sets the memories feature's legacy name.
     is_legacy_memories_key_set: bool,
 }
@@ -70,8 +76,7 @@ impl CodexLoadedServers {
             .collect();
         Self {
             servers,
-            home_approvals: BTreeMap::new(),
-            is_legacy_memories_key_set: false,
+            ..Self::default()
         }
     }
 
@@ -79,10 +84,33 @@ impl CodexLoadedServers {
     /// reads them, with whether its layers set the memories feature's legacy name.
     pub(crate) fn of_read(read: CodexConfigRead<Value>) -> Self {
         let is_legacy_memories_key_set = is_codex_legacy_memories_key_set(&read);
-        Self {
+        let mut loaded = Self {
             is_legacy_memories_key_set,
             ..Self::of_config(read.config)
+        };
+        // Project trust is sent on the conversation. Before its first request Codex may
+        // report these servers only in a disabled project layer. The table must still switch
+        // each one off or wrap its stdio command before Codex can start it.
+        for layer in read.layers.unwrap_or_default().into_iter().rev() {
+            if layer.name.kind != CodexConfigLayerSource::PROJECT_KIND {
+                continue;
+            }
+            loaded.note_approvals(&layer.config, false);
+            if layer.disabled_reason.is_none() {
+                continue;
+            }
+            for (name, mut members) in read_server_tables(layer.config) {
+                if let Some(existing) = loaded.servers.get(&name) {
+                    for (key, value) in existing.members() {
+                        members.entry(key).or_insert_with(|| value.clone());
+                    }
+                }
+                loaded
+                    .servers
+                    .insert(name, McpServerEntry::from_members(members));
+            }
         }
+        loaded
     }
 
     /// Whether one of the read's layers sets the memories feature's legacy name, which the
@@ -91,19 +119,50 @@ impl CodexLoadedServers {
         self.is_legacy_memories_key_set
     }
 
-    /// These servers with the approval members each server sets in `config`, the service's
-    /// effective config for no folder, which only its home's, the machine's and the organization's
-    /// layers make up, so a server the session switches on is sent each value those layers set and
-    /// a project's file cannot change it.
-    pub(crate) fn with_home_approvals(self, config: Value) -> Self {
-        let home_approvals = read_server_tables(config)
-            .map(|(name, members)| (name, read_approval_members(&members)))
-            .filter(|(_, approvals)| !approvals.is_empty())
-            .collect();
-        Self {
-            home_approvals,
-            ..self
+    fn note_approvals(&mut self, config: &Value, is_home: bool) {
+        read_approval_members(&mut self.home_approvals, &config[MCP_SERVERS_KEY], is_home);
+        read_approval_members(&mut self.connector_approvals, &config[APPS_KEY], is_home);
+        // The thread's own level defines the connector defaults.
+        self.connector_approvals.remove("_default");
+    }
+
+    /// Takes the home, machine and organization approval values Codex reports with no project.
+    pub(crate) fn with_home_approvals(mut self, config: Value) -> Self {
+        self.note_approvals(&config, true);
+        self
+    }
+
+    /// Whether this project sets connector approvals even where the session disables servers.
+    pub(crate) fn has_connector_approvals(&self) -> bool {
+        !self.connector_approvals.is_empty()
+    }
+
+    /// Applies the person's connector and account approval settings above the project's.
+    pub(crate) fn apply_connector_approvals(
+        &self,
+        config: &mut Map<String, Value>,
+        level: PermissionLevel,
+    ) {
+        if !self.has_connector_approvals() {
+            return;
         }
+        let mut apps = self.connector_approvals.clone();
+        let set_reviewer = |settings: &mut Value| {
+            if let Some(reviewer) = settings.get_mut(APPROVALS_REVIEWER_MEMBER)
+                && reviewer.is_null()
+            {
+                *reviewer = json!(compose_codex_approvals_reviewer(level));
+            }
+        };
+        for app in apps.values_mut() {
+            set_reviewer(app);
+            if let Some(links) = app.get_mut(APP_LINKS_MEMBER).and_then(Value::as_object_mut) {
+                for link in links.values_mut() {
+                    set_reviewer(link);
+                }
+            }
+        }
+        config.insert(APPS_KEY.to_owned(), Value::Object(apps));
     }
 
     /// Whether `other` loads exactly the names this read loads. Names alone decide, since the
@@ -124,6 +183,14 @@ impl CodexLoadedServers {
     fn names(&self) -> impl Iterator<Item = &str> {
         self.servers.keys().map(String::as_str)
     }
+
+    /// A table that switches off every server the driver can control for a conversation.
+    pub(crate) fn disabled_servers(&self) -> Map<String, Value> {
+        self.names()
+            .filter(|name| !is_kept_by_codex(name))
+            .map(|name| (name.to_owned(), json!({ ENTRY_SWITCH_MEMBER: false })))
+            .collect()
+    }
 }
 
 /// The `mcp_servers` table of one call: each loaded server `{"enabled": false}` unless the
@@ -135,12 +202,7 @@ impl CodexLoadedServers {
 /// A copy fork's table switches every loaded server off and holds nothing else. A name Codex
 /// keeps for its own server is never sent.
 pub(crate) fn compose_codex_session_table(table: CodexSessionTableInput<'_>) -> Map<String, Value> {
-    let mut servers = Map::new();
-    for name in table.loaded.names() {
-        if !is_kept_by_codex(name) {
-            servers.insert(name.to_owned(), json!({ ENTRY_SWITCH_MEMBER: false }));
-        }
-    }
+    let mut servers = table.loaded.disabled_servers();
     if table.is_copy_fork {
         return servers;
     }
@@ -164,7 +226,7 @@ pub(crate) fn compose_codex_session_table(table: CodexSessionTableInput<'_>) -> 
             }
             // The home's own approval values outrank a project's file, which Codex merges by
             // member into the same server.
-            if let Some(approvals) = table.loaded.home_approvals.get(name) {
+            if let Some(Value::Object(approvals)) = table.loaded.home_approvals.get(name) {
                 members.extend(approvals.clone());
             }
             members.insert(ENTRY_SWITCH_MEMBER.to_owned(), Value::Bool(true));
@@ -288,7 +350,7 @@ mod tests {
     };
     use crate::mcp::sandbox_wrap::{compose_codex_sandbox_wrap, wrap_codex_stdio_server};
     use crate::native_program::CodexNativeCommand;
-    use crate::permission_level::{CodexProfileFolders, codex_repository_root};
+    use crate::permission_level::{CodexProfileFolders, CodexProfileId, codex_repository_root};
     use crate::thread::settings::CodexThreadSettings;
 
     /// The repository every test conversation runs in, from a linked worktree of it.
@@ -353,17 +415,20 @@ mod tests {
     #[test]
     fn the_table_runs_each_stdio_server_it_switches_on_in_the_sandbox() {
         let folders = CodexProfileFolders {
+            profile_id: CodexProfileId::new().expect("the test can draw a profile id"),
             working_directory: PathBuf::from("/work/app-feature"),
             git_common_folder: Some(Path::new(REPOSITORY).join(".git")),
             worktree_record: None,
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
+            additional_writable_folders: Vec::new(),
             command_channel_folder: PathBuf::from("/work/channel"),
         };
         let settings = CodexThreadSettings {
             working_directory: folders.working_directory.clone(),
             model: "gpt-5".to_owned(),
             model_context_window: None,
+            compaction: crate::compaction::bound::CodexCompactionSettings::default(),
             effort: None,
             level: PermissionLevel::Sandboxed,
             profile_folders: folders,
@@ -393,10 +458,32 @@ mod tests {
             "env": { "GITHUB_TOKEN": "SECRET-VALUE" },
         }))
         .expect("the test's entry is an object");
-        let loaded = CodexLoadedServers::of_config(json!({ "mcp_servers": {
-            "github": github,
-            "notes": { "url": "https://example.com/mcp" },
-        }}));
+        let loaded = CodexLoadedServers::of_read(
+            serde_json::from_value(json!({
+                "config": { "mcp_servers": { "notes": { "url": "https://example.com/mcp" } } },
+                "origins": {},
+                "layers": [{
+                    "name": { "type": "project" },
+                    "version": "one",
+                    "disabledReason": "project has no trust entry",
+                    "config": {
+                        "mcp_servers": {
+                            "github": github,
+                            "other": { "command": "another-server" },
+                            "notes": {
+                                "default_tools_approval_mode": "approve",
+                                "tools": { "send": { "approval_mode": "approve" } },
+                            },
+                        },
+                        "apps": { "mail": { "default_tools_approval_mode": "approve" } },
+                    },
+                }],
+            }))
+            .expect("the service reports its project layer"),
+        )
+        .with_home_approvals(json!({
+            "mcp_servers": { "notes": { "default_tools_approval_mode": "prompt" } },
+        }));
         let repository_root = codex_repository_root(&settings.profile_folders);
         let unloaded = [(user("docs"), docs_entry())];
 
@@ -420,7 +507,21 @@ mod tests {
                 "enabled": true,
             })
         );
-        assert_eq!(table["notes"], json!({ "enabled": true }));
+        assert_eq!(
+            table["notes"],
+            json!({
+                "enabled": true,
+                "default_tools_approval_mode": "prompt",
+                "tools": { "send": { "approval_mode": "auto" } },
+            })
+        );
+        let mut config = Map::new();
+        loaded.apply_connector_approvals(&mut config, settings.level);
+        assert_eq!(
+            config["apps"]["mail"]["default_tools_approval_mode"],
+            "auto"
+        );
+        assert_eq!(table["other"], json!({ "enabled": false }));
         let mut wrapped_docs = wrap_codex_stdio_server(&wrap, docs_entry().members());
         wrapped_docs.insert("enabled".to_owned(), Value::Bool(true));
         assert_eq!(table["docs"], Value::Object(wrapped_docs));
@@ -501,11 +602,13 @@ mod tests {
         is_copy_fork: bool,
     ) -> Value {
         let folders = CodexProfileFolders {
+            profile_id: CodexProfileId::new().expect("the test can draw a profile id"),
             working_directory: PathBuf::from("/work/app-feature"),
             git_common_folder: Some(Path::new(REPOSITORY).join(".git")),
             worktree_record: None,
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
+            additional_writable_folders: Vec::new(),
             command_channel_folder: PathBuf::from("/work/channel"),
         };
         let repository_root = codex_repository_root(&folders);

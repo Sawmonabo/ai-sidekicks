@@ -12,11 +12,7 @@ import { type SessionDirectoryFeed } from "../session/directory/state.js";
 import { sessionDirectoryFeeds } from "../session/directory/feeds.js";
 import { useSessionDirectory } from "../session/directory/useSessionDirectory.js";
 import { useRereadFailedDirectoryOnWindowFocus } from "../session/directory/useRereadFailedDirectoryOnWindowFocus.js";
-import { type SessionStoreRegistry } from "../session/registry.js";
-import {
-  useAttentionProjection,
-  type AttentionProjectionReadCall,
-} from "./hooks/useAttentionProjection.js";
+import { useAttentionProjection, type AttentionFeed } from "./hooks/useAttentionProjection.js";
 import { WindowAttentionContext, type WindowAttention } from "./hooks/useAttention.js";
 
 /** The subtree it provides for, and the calls and window handles it keeps answers from. */
@@ -24,9 +20,9 @@ export interface AttentionProviderProps {
   readonly children: ReactNode;
   /** The window's feed of the service's sessions. */
   readonly sessionDirectoryFeed: SessionDirectoryFeed;
-  /** The call that reads the attention projection. */
-  readonly readAttention: AttentionProjectionReadCall;
-  readonly sessionStoreRegistry: SessionStoreRegistry;
+  readonly attentionFeed: AttentionFeed;
+  /** Neither feed opens under the boot cover. */
+  readonly canRead: boolean;
   /** The window's clock, which the attention read's scheduling runs on. */
   readonly clock: Clock;
 }
@@ -36,13 +32,9 @@ export interface AttentionProviderProps {
  * composition mounts it, never a route.
  */
 export function AttentionProvider(props: AttentionProviderProps): React.JSX.Element {
-  const directory = useSessionDirectory(props.sessionDirectoryFeed);
+  const directory = useSessionDirectory(props.sessionDirectoryFeed, props.canRead);
   useRereadFailedDirectoryOnWindowFocus(props.sessionDirectoryFeed, props.clock);
-  const reading = useAttentionProjection(
-    props.readAttention,
-    props.sessionStoreRegistry,
-    props.clock,
-  );
+  const reading = useAttentionProjection(props.attentionFeed, props.canRead);
   const { sessionDirectoryFeed } = props;
   const recheckDirectory = useCallback(() => {
     sessionDirectoryFeeds.reread(sessionDirectoryFeed);

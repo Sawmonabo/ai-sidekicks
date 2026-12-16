@@ -131,7 +131,7 @@ impl TurnSnapshotService {
             place,
             run_key,
             owner_folder,
-            &row.git_common_dir,
+            &row.common_folder(owner_folder),
             row.lineage_id,
         )
         .await
@@ -252,7 +252,7 @@ pub(super) fn read_run_context(
         .prepare_cached(SELECT_RUN_CONTEXT_SQL)?
         .query_row(named_params! { "@run_id": run_key.to_string() }, |row| {
             Ok(RunContextRow {
-                git_common_dir: PathBuf::from(row.get::<_, String>(0)?),
+                git_common_dir: row.get::<_, Option<String>>(0)?.map(PathBuf::from),
                 released_at: optional_text_column(row, 1, WireInstant::try_from)?,
                 lineage_id: text_column(row, 2, |text| RepoMountId::new(&text))?,
             })

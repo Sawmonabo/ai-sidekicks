@@ -6,14 +6,17 @@
 use std::borrow::Cow;
 use std::path::PathBuf;
 
+use futures::future::BoxFuture;
 use notify::Watcher;
 use rusqlite::types::Value;
 use sidekicks_contracts::git::shared::GitRefName;
-use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceId};
+use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, VcsType, WorkspaceId};
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::{BranchContextId, WorktreeId};
+use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
@@ -22,6 +25,7 @@ use sidekicks_store::database::stored_column::parse_stored_json_object;
 use super::rebuild::RebuiltWorktree;
 use super::{ExecutionRootError, ExecutionRootService};
 use crate::errors::{WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind};
+use crate::git::turn_snapshot::capture::CheckoutCaptureInput;
 use crate::git::worktree::carry::CarriedStash;
 use crate::git::worktree::creation::{CreateWorktreeInput, NameCollision, WorktreeNameRequest};
 use crate::git::worktree::reads::read_current_branch;
@@ -142,9 +146,9 @@ pub(super) struct MaterializedRoot {
     /// The top level of the working tree it sits in.
     pub(super) checkout_root: PathBuf,
     /// The branch the context records as its head.
-    pub(super) head_branch: String,
+    pub(super) head_branch: Option<String>,
     /// The branch the context records as its base.
-    pub(super) base_branch: String,
+    pub(super) base_branch: Option<String>,
     /// The tree, for a worktree root.
     pub(super) worktree_id: Option<WorktreeId>,
     /// Whether this preparation made it.
@@ -153,6 +157,43 @@ pub(super) struct MaterializedRoot {
     pub(super) bound_root: Option<PathBuf>,
     /// The stash holding work carried onto a new tree, dropped once the tree is adopted.
     pub(super) carried_stash: Option<CarriedStash>,
+}
+
+/// The starting files of a session on a plain project, shared by conversion and run setup.
+pub trait PlainFolderCapture: Send + Sync {
+    /// Saves the folder once per session and lineage. Fails if the mount moved or capture failed.
+    fn capture_plain_start(
+        &self,
+        session_id: SessionId,
+        repo_mount_id: RepoMountId,
+    ) -> BoxFuture<'_, std::io::Result<()>>;
+}
+
+impl<W: Watcher + Send + 'static> PlainFolderCapture for ExecutionRootService<W> {
+    fn capture_plain_start(
+        &self,
+        session_id: SessionId,
+        repo_mount_id: RepoMountId,
+    ) -> BoxFuture<'_, std::io::Result<()>> {
+        Box::pin(async move {
+            let mount = self
+                .workspaces
+                .require_attached_mount(repo_mount_id)
+                .await
+                .map_err(std::io::Error::other)?;
+            let checkout = CheckoutCaptureInput {
+                owner_folder: session_storage_folder(&self.data_folder, &session_id),
+                execution_root: mount.canonical_root.clone(),
+                checkout_root: mount.canonical_root,
+                lineage_id: mount.lineage_id,
+                captured_at: jiff::Timestamp::now(),
+                is_plain: true,
+            };
+            self.snapshots
+                .capture_plain_start(mount.place.as_ref(), &checkout)
+                .await
+        })
+    }
 }
 
 impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
@@ -169,10 +210,11 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         match materialization {
             RootMaterialization::StoredBoundRoot => {
                 let folder = stored_root(workspace, BOUND_ROOT_METADATA_KEY, "bound folder")?;
-                self.read_bound_root(workspace, folder, None).await
+                self.read_bound_root(workspace, mount.vcs_type, folder, None)
+                    .await
             }
             RootMaterialization::MovedBoundRoot(folder) => {
-                self.read_bound_root(workspace, folder.clone(), Some(folder))
+                self.read_bound_root(workspace, mount.vcs_type, folder.clone(), Some(folder))
                     .await
             }
             RootMaterialization::NewWorktree(new) => {
@@ -182,8 +224,8 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                 execution_mode: ExecutionMode::ProvisionedWorktree,
                 execution_root: tree.fs_root.clone(),
                 checkout_root: tree.fs_root,
-                head_branch: tree.head_branch,
-                base_branch: tree.base_branch,
+                head_branch: Some(tree.head_branch),
+                base_branch: Some(tree.base_branch),
                 worktree_id: Some(tree.worktree_id),
                 provenance: RootProvenance::Bound,
                 bound_root: None,
@@ -201,27 +243,35 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
     async fn read_bound_root(
         &self,
         workspace: &WorkspaceRow,
+        vcs_type: VcsType,
         folder: PathBuf,
         bound_root: Option<PathBuf>,
     ) -> Result<MaterializedRoot, ExecutionRootError> {
-        let unreadable = |source: Box<dyn std::error::Error + Send + Sync>| {
-            invariant(
-                workspace.id,
-                WorkspaceServiceInvariantKind::BoundRootUnreadable,
-                "gave git no branch or working tree",
-                Some(source),
+        let (checkout_root, head_branch) = if vcs_type == VcsType::None {
+            (folder.clone(), None)
+        } else {
+            let unreadable = |source: Box<dyn std::error::Error + Send + Sync>| {
+                invariant(
+                    workspace.id,
+                    WorkspaceServiceInvariantKind::BoundRootUnreadable,
+                    "gave git no branch or working tree",
+                    Some(source),
+                )
+            };
+            let branch = read_current_branch(&self.git, workspace.place.as_ref(), &folder)
+                .await
+                .map_err(|failure| unreadable(Box::new(failure)))?;
+            let checkout_root = self
+                .resolver
+                .read_working_tree_root(&folder)
+                .await
+                .map_err(|failure| unreadable(Box::new(failure)))?
+                .ok_or_else(|| unreadable("git names no working tree around the folder".into()))?;
+            (
+                checkout_root,
+                Some(branch.unwrap_or_else(|| DETACHED_HEAD_NAME.to_owned())),
             )
         };
-        let branch = read_current_branch(&self.git, workspace.place.as_ref(), &folder)
-            .await
-            .map_err(|failure| unreadable(Box::new(failure)))?;
-        let checkout_root = self
-            .resolver
-            .read_working_tree_root(&folder)
-            .await
-            .map_err(|failure| unreadable(Box::new(failure)))?
-            .ok_or_else(|| unreadable("git names no working tree around the folder".into()))?;
-        let head_branch = branch.unwrap_or_else(|| DETACHED_HEAD_NAME.to_owned());
         Ok(MaterializedRoot {
             execution_mode: ExecutionMode::BoundRoot,
             execution_root: folder,
@@ -279,8 +329,8 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             execution_root: created.fs_root.clone(),
             checkout_root: created.fs_root,
             // The name made, not the one asked: a derived name may have taken an ordinal.
-            head_branch: created.branch_name.as_str().to_owned(),
-            base_branch: created.base_ref.as_str().to_owned(),
+            head_branch: Some(created.branch_name.as_str().to_owned()),
+            base_branch: Some(created.base_ref.as_str().to_owned()),
             worktree_id: Some(created.worktree_id),
             provenance: RootProvenance::Created,
             bound_root: None,
@@ -300,8 +350,8 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         let mut bindings = vec![
             text_binding("@id", branch_context_id.text().as_str()),
             text_binding("@workspace_id", workspace_id.text().as_str()),
-            text_binding("@base_branch", &materialized.base_branch),
-            text_binding("@head_branch", &materialized.head_branch),
+            nullable_text_binding("@base_branch", materialized.base_branch.as_deref()),
+            nullable_text_binding("@head_branch", materialized.head_branch.as_deref()),
             text_binding("@now", WireInstant::now().as_str()),
         ];
         let Some(worktree_id) = materialized.worktree_id else {

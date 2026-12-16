@@ -46,7 +46,6 @@ async fn a_reconnect_reopens_bound_helpers_and_ends_the_finished_one() {
         answer_steers: session.answer_steers(),
         released: None,
     };
-    let settings = session.task.record.thread_settings.clone();
     let mut helper_resumes: Vec<Value> = Vec::new();
     let script = &mut session.scripted.script;
     let service_side = async {
@@ -55,9 +54,8 @@ async fn a_reconnect_reopens_bound_helpers_and_ends_the_finished_one() {
             let thread_id = sent["params"]["threadId"].clone();
             let answer = match sent["method"].as_str() {
                 Some("config/read") => json!({"config": {}, "origins": {}, "layers": []}),
-                Some("thread/resume") if thread_id == TEST_THREAD => {
-                    fork_reply(TEST_THREAD, &settings)
-                }
+                Some("configRequirements/read") => json!({"requirements": null}),
+                Some("thread/resume") if thread_id == TEST_THREAD => fork_reply(TEST_THREAD, &sent),
                 Some("thread/resume") => {
                     helper_resumes.push(thread_id.clone());
                     let mut turn = json!({"id": HELPER_TURN, "items": [], "status": "inProgress"});

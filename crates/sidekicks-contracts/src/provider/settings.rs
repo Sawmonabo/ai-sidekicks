@@ -37,6 +37,7 @@ use crate::wire::True;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::{BoundedInt, SafeInt};
 use crate::wire::list::{ListKey, UniqueList};
+use crate::wire::number::Percent;
 use crate::wire::text::FreeFormText;
 
 pub mod rules;
@@ -166,6 +167,8 @@ impl ListKey for ProviderPlaceReading {
 pub struct CompactPercent(u8);
 
 impl CompactPercent {
+    const STEP: u8 = 5;
+
     /// The percent.
     pub const fn get(self) -> u8 {
         self.0
@@ -177,7 +180,7 @@ impl<'de> Deserialize<'de> for CompactPercent {
         let percent = WholePercent::deserialize(deserializer)?.get();
         u8::try_from(percent)
             .ok()
-            .filter(|percent| percent % 5 == 0)
+            .filter(|percent| percent % Self::STEP == 0)
             .map(Self)
             .ok_or_else(|| D::Error::custom("the percent is not on a step of five"))
     }
@@ -193,7 +196,7 @@ impl JsonSchema for CompactPercent {
     }
 
     fn json_schema(_generator: &mut SchemaGenerator) -> Schema {
-        json_schema!({ "type": "integer", "minimum": 0, "maximum": 100, "multipleOf": 5 })
+        json_schema!({ "type": "integer", "minimum": 0, "maximum": 100, "multipleOf": Self::STEP })
     }
 }
 
@@ -217,6 +220,39 @@ pub struct ProviderAutoCompactBound {
     pub lowest: WholePercent,
     /// The highest top stop.
     pub highest: WholePercent,
+}
+
+impl ProviderAutoCompactBound {
+    /// The provider's reported range and the selected step, defaulting to the highest step that
+    /// fits. A range too narrow to include a whole step offers no choice.
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the stops are percentages between zero and one hundred, rounded inward"
+    )]
+    pub fn from_stops(
+        bottom: Percent,
+        top: Percent,
+        selected: Option<CompactPercent>,
+    ) -> Option<Self> {
+        let lowest = bottom.get().ceil() as u8;
+        let highest = top.get().floor() as u8;
+        let step = CompactPercent::STEP;
+        let first = lowest.div_ceil(step) * step;
+        let last = highest / step * step;
+        if first > last {
+            return None;
+        }
+        Some(Self {
+            value: CompactPercent(
+                selected
+                    .map_or(last, CompactPercent::get)
+                    .clamp(first, last),
+            ),
+            lowest: WholePercent::new(i64::from(lowest))?,
+            highest: WholePercent::new(i64::from(highest))?,
+        })
+    }
 }
 
 /// Whether `value` sits between the bound's stops.
@@ -280,8 +316,7 @@ impl ListKey for ProviderBuiltInTool {
 /// One provider's section as `provider.list` reads it, one per registered driver: the fixed facts
 /// its driver declares, the moves to the background it can make, whether it can compact on the
 /// person's ask, the rows every provider offers, and the rows and session options its driver
-/// declares with their live values. `helpersAtOnce` is `null` for no limit and `0` for none; the
-/// compaction bound is `null` until the provider has been read.
+/// declares with their live values. A `null` helper limit follows the provider's own setting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -336,10 +371,18 @@ pub struct ProviderSection {
     pub places: UniqueList<ProviderPlaceReading, 1, { usize::MAX }>,
     /// Whether a new session may use the provider.
     pub available_for_new_sessions: bool,
-    /// How many helpers run at once: `null` for no limit, `0` for none.
+    /// How many helpers run at once. A `0` runs none.
     #[serde(deserialize_with = "crate::wire::nullable")]
     #[schemars(with = "crate::wire::NullableSchema<SafeInt<0>>")]
     pub helpers_at_once: Option<SafeInt<0>>,
+    /// Layers below the lead, absent where the provider offers no depth setting.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    #[schemars(with = "crate::wire::NullableSchema<SafeInt<1>>")]
+    pub helper_depth: Option<Option<SafeInt<1>>>,
     /// Whether it can move a running command the agent waits on to the background, as its
     /// recorded capabilities declare; `false` until the provider has been read.
     pub can_move_command_to_background: bool,
@@ -468,14 +511,23 @@ pub enum ProviderUpdateRequest {
         /// Whether it may.
         available_for_new_sessions: bool,
     },
-    /// How many helpers run at once: `null` lifts the limit, `0` withholds the helper tool.
+    /// How many helpers run at once. A `0` withholds the helper tool.
     HelpersAtOnce {
         /// The provider.
         provider: ProviderId,
-        /// The limit, or `null` for none.
+        /// The limit, or `null` for the provider's own.
         #[serde(deserialize_with = "crate::wire::nullable")]
         #[schemars(with = "crate::wire::NullableSchema<SafeInt<0>>")]
         helpers_at_once: Option<SafeInt<0>>,
+    },
+    /// How many layers of helpers run below the lead.
+    HelperDepth {
+        /// The provider.
+        provider: ProviderId,
+        /// The limit, or `null` for the provider's own. One layer allows no nesting.
+        #[serde(deserialize_with = "crate::wire::nullable")]
+        #[schemars(with = "crate::wire::NullableSchema<SafeInt<1>>")]
+        helper_depth: Option<SafeInt<1>>,
     },
     /// The compaction threshold.
     AutoCompactPercent {
@@ -709,6 +761,9 @@ mod tests {
     #[case::declared_row_to_none(r#"{"provider":"claude","rowId":"advisor","value":null}"#, true)]
     #[case::declared_row_without_value(r#"{"provider":"claude","rowId":"advisor"}"#, false)]
     #[case::no_knob(r#"{"provider":"claude"}"#, false)]
+    #[case::own_depth(r#"{"provider":"claude","helperDepth":null}"#, true)]
+    #[case::no_nesting(r#"{"provider":"claude","helperDepth":1}"#, true)]
+    #[case::zero_depth(r#"{"provider":"claude","helperDepth":0}"#, false)]
     #[case::two_knobs(
         r#"{"provider":"claude","commandPath":null,"availableForNewSessions":true}"#,
         false

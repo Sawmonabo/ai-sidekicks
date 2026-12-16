@@ -4,12 +4,13 @@
 //! `session.attachment.remove` unstages one, leaving its artifact as it is. Both answer the whole
 //! staged set, so every device draws what the daemon holds.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use sidekicks_approval::service::ApprovalService;
-use sidekicks_artifact::staging::{EarlierStaging, StagedAttachmentStore, StagingSource};
+use sidekicks_artifact::staging::{StagedAttachmentStore, StagingSource};
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::session::draft::{
     CopyFailedReason, CountLimitReason, SessionAttachmentAdd, SessionAttachmentAddRequest,
@@ -17,6 +18,7 @@ use sidekicks_contracts::session::draft::{
     SessionAttachmentItem, SessionAttachmentLimitReason, SessionAttachmentLimitRefusal,
     SessionAttachmentRefusal, SessionAttachmentRefusalCause, SessionAttachmentRefusedCode,
     SessionAttachmentRemove, SessionAttachmentRemoveRequest, SessionAttachmentRemoveResponse,
+    StagedSessionAttachment,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -78,9 +80,10 @@ struct SessionRules {
     picture_limit: Option<PictureRefusal>,
 }
 
-/// One add's progress: the staged set's size so far and every item it did not take.
+/// The session's total file count and the outcomes of this request alone.
 struct AddProgress {
     staged_count: u64,
+    staged: Vec<StagedSessionAttachment>,
     refused: Vec<SessionAttachmentRefusal>,
 }
 
@@ -131,9 +134,8 @@ pub(crate) fn register_session_attachments(
     )
 }
 
-// Stages each item in the order sent: an item answered before is answered the same, the session's
-// rules refuse the rest while they hold, and every other item is copied in. The reply holds the
-// whole staged set and one refusal per item not taken.
+// Stage each distinct item in request order. A retry keeps the original outcome, even if the
+// session's rules have changed since the copy.
 async fn add_attachments(
     methods: &SessionAttachmentMethods,
     request: SessionAttachmentAddRequest,
@@ -146,30 +148,33 @@ async fn add_attachments(
     let rules = read_session_rules(methods, &*driver, session_id).await?;
     let mut progress = AddProgress {
         staged_count: count_of(methods.store.staged_set(session_id).await?.len()),
+        staged: Vec::new(),
         refused: Vec::new(),
     };
-    for item in items.into_vec() {
-        let client_staging_id = match &item {
+    let mut seen = HashSet::new();
+    for item in items.as_slice() {
+        let client_staging_id = match item {
             SessionAttachmentItem::File {
                 client_staging_id, ..
             }
             | SessionAttachmentItem::McpResource {
                 client_staging_id, ..
-            } => client_staging_id.clone(),
+            } => client_staging_id,
         };
-        match methods
+        if !seen.insert(client_staging_id) {
+            continue;
+        }
+        if let Some(earlier) = methods
             .store
-            .earlier_answer(session_id, &client_staging_id)
+            .earlier_answer(session_id, client_staging_id)
             .await?
         {
-            Some(EarlierStaging::Staged) => continue,
-            Some(EarlierStaging::Refused(refusal)) => {
-                progress.refused.push(refusal);
-                continue;
-            }
-            None => {}
+            progress.staged.extend(earlier.staged);
+            progress.refused.extend(earlier.refused);
+            continue;
         }
-        let name = item_name(&item);
+        let client_staging_id = client_staging_id.clone();
+        let name = item_name(item);
         if let Some(cause) = rule_refusal(&rules, progress.staged_count) {
             refuse(
                 methods,
@@ -206,8 +211,7 @@ async fn add_attachments(
             SessionAttachmentItem::McpResource {
                 server_name, uri, ..
             } => {
-                let read =
-                    read_resource(&methods.servers, &*driver, session_id, &server_name, &uri);
+                let read = read_resource(&methods.servers, &*driver, session_id, server_name, uri);
                 let contents = match read.await {
                     Ok(contents) => contents,
                     Err(cause) => {
@@ -226,7 +230,7 @@ async fn add_attachments(
                 // order; one refused, by the count or its copy, is named by its own name and the
                 // rest are still taken in turn.
                 for content in contents {
-                    let (file_name, bytes) = content_file(content, &server_name);
+                    let (file_name, bytes) = content_file(content, server_name);
                     let item = StagedItem {
                         client_staging_id: client_staging_id.clone(),
                         name: resource_refusal_name(file_name.clone()),
@@ -255,6 +259,7 @@ async fn add_attachments(
     Ok(SessionAttachmentAddResponse {
         session_id,
         attachments: methods.store.staged_set(session_id).await?,
+        staged: progress.staged,
         refused: progress.refused,
     })
 }
@@ -358,7 +363,13 @@ async fn stage(
         )
         .await?;
     match staged {
-        Ok(_) => progress.staged_count += 1,
+        Ok(summary) => {
+            progress.staged_count += 1;
+            progress.staged.push(StagedSessionAttachment {
+                client_staging_id,
+                artifact_id: summary.artifact_id,
+            });
+        }
         Err(cause) => refuse(
             methods,
             session_id,

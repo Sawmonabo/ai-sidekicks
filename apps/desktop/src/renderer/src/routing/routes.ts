@@ -6,6 +6,8 @@
 /** Where the app currently is. A closed union: every arm renders something. */
 export type AppRoute =
   | { readonly kind: "sessions" }
+  // An opaque address in this window. The destination and unsent contents stay in memory.
+  | { readonly kind: "draft"; readonly draftId: string }
   // A session, opened at one message where the address names one. The message is its event
   // cursor, a bare string because the daemon issued it and only the transcript reads it; the
   // transcript decides what an unknown one shows.
@@ -86,6 +88,11 @@ export function parseRoute(hash: string): AppRoute {
     return rest.length === 0 ? { kind: "sessions" } : notFound(hash);
   }
 
+  if (head === "draft") {
+    const draftId = rest.length === 1 && rest[0] !== undefined ? decodeSegment(rest[0]) : undefined;
+    return draftId === undefined ? notFound(hash) : { kind: "draft", draftId };
+  }
+
   if (head === "session") {
     return parseSessionRoute(rest, hash);
   }
@@ -144,6 +151,8 @@ export function formatRoute(route: AppRoute): string {
   switch (route.kind) {
     case "sessions":
       return "#/sessions";
+    case "draft":
+      return `#/draft/${encodeURIComponent(route.draftId)}`;
     case "session": {
       const sessionAddress = `#/session/${encodeURIComponent(route.sessionId)}`;
       return route.messageAnchorCursor === undefined

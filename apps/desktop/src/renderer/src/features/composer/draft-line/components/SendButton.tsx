@@ -24,12 +24,14 @@ import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
 import { SendIconButton } from "../../components/SendIconButton.js";
 import type { SendController } from "../send/controller-contract.js";
 import { useSendControllerReading } from "../hooks/useSendControllerReading.js";
+import { useSendOnEnter } from "../hooks/useSendOnEnter.js";
 import { draftLineIn } from "../caret.js";
 
 /** What Send is handed beyond the composer's own props. */
 export type SendButtonProps = ComposerProps & {
   /** The composer's send controller, which the command list sends a picked row through too. */
   readonly controller: SendController;
+  readonly hasPendingFiles?: boolean;
   /** What rides with the words, which the dimmed circle reads. */
   readonly heldDraft: ComposerHeldDraft;
   /** The composer region whose line sends on Enter. */
@@ -59,7 +61,7 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
       <SendIconButton
         type="button"
         size="regular"
-        isEmpty={carriesNothing(draft.text, held.extras)}
+        isEmpty={props.hasPendingFiles !== true && carriesNothing(draft.text, held.extras)}
         isSending={isSending}
         onPress={() => {
           void controller.send();
@@ -85,39 +87,6 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
       )}
     </>
   );
-}
-
-/**
- * Send on Enter in the region's line; Shift+Enter, a key an input method composes and an Enter a
- * listener before this one already handled (the command list picking its row) do not.
- */
-function useSendOnEnter(
-  region: React.RefObject<HTMLElement | null>,
-  send: () => Promise<void>,
-): void {
-  useEffect(() => {
-    const element = region.current;
-    if (element === null) {
-      return undefined;
-    }
-    const onKeyDown = (event: KeyboardEvent): void => {
-      if (
-        event.key !== "Enter" ||
-        event.defaultPrevented ||
-        event.shiftKey ||
-        event.isComposing ||
-        event.target !== draftLineIn(element)
-      ) {
-        return;
-      }
-      event.preventDefault();
-      void send();
-    };
-    element.addEventListener("keydown", onKeyDown);
-    return () => {
-      element.removeEventListener("keydown", onKeyDown);
-    };
-  }, [region, send]);
 }
 
 /**

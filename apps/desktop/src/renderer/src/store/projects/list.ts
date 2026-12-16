@@ -2,7 +2,9 @@
 // view reading the list shares, open while any of them reads it.
 
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
+import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 
+import { lastPathSegment } from "#renderer/lib/path-segment.js";
 import type { RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import { SharedFeeds, type Feed, type FeedFold } from "../shared-feed.js";
 
@@ -29,6 +31,34 @@ export type ProjectListFrame =
  * composition holds it stable per window.
  */
 export type ProjectListFeed = Feed<ProjectListFrame>;
+
+/** The listed project a session runs in, absent for a chat or until both listings have arrived. */
+export function projectOfSession(
+  projects: ProjectListState,
+  session: SessionListEntry | undefined,
+): ProjectListEntry | undefined {
+  return session?.shape === "project" && projects.status === "served"
+    ? projects.projects.find((listed) => listed.projectId === session.projectId)
+    : undefined;
+}
+
+/** A project can be chosen unless a read has already ruled out its folder. */
+export function canUseProjectFolder(project: ProjectListEntry): boolean {
+  return (
+    project.state === "active" &&
+    project.isFolderGone !== true &&
+    project.isDistributionRemoved !== true
+  );
+}
+
+/** A plain folder is identified by the folder itself, even if the project has a custom name. */
+export function projectFolderLabel(
+  project: Pick<ProjectListEntry, "name" | "folderPath" | "vcsType">,
+): string {
+  return project.vcsType === "none"
+    ? lastPathSegment(project.folderPath) || project.name
+    : project.name;
+}
 
 /** Reading until the list arrives, then each list, or failed once the feed is lost. */
 const PROJECT_LIST_FOLD: FeedFold<ProjectListFrame, ProjectListState> = {

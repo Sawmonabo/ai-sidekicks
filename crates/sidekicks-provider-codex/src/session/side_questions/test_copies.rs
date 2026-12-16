@@ -25,7 +25,6 @@ use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use tokio_tungstenite::WebSocketStream;
 use tokio_tungstenite::tungstenite::Message;
 
-use crate::permission_level::{CodexProfileFolders, compose_codex_profile_name};
 use crate::service::supervisor::test_service::{next_socket_request, send_on_socket};
 
 /// The resting session's stored conversation.
@@ -57,7 +56,7 @@ pub(crate) fn resting_session(session_id: SessionId, folder: &Path) -> ResumeSes
         mode: SessionMode::Build,
         execution_posture: Some(compose_execution_posture(
             PermissionLevel::Ask,
-            FilesystemPath::new(folder.display().to_string()).expect("the folder is a path"),
+            Some(FilesystemPath::new(folder.display().to_string()).expect("the folder is a path")),
         )),
         output_speed: None,
         effort: Some(RequestedEffort::Level(
@@ -99,21 +98,6 @@ pub(crate) fn resting_session_ask(session_id: SessionId, folder: &Path) -> AskSi
     }
 }
 
-/// The read-only profile a copy whose working folder is `folder`'s `work` runs under.
-pub(crate) fn read_only_profile(folder: &Path) -> String {
-    compose_codex_profile_name(
-        PermissionLevel::Readonly,
-        &CodexProfileFolders {
-            working_directory: folder.join("work"),
-            git_common_folder: None,
-            worktree_record: None,
-            deny_paths: Vec::new(),
-            personal_denies: Vec::new(),
-            command_channel_folder: folder.join("command-channel"),
-        },
-    )
-}
-
 /// Serves the next connection the daemon dials, a copy's or any other detached one, as Codex
 /// through the connection's start; answers the connection.
 pub(crate) async fn accept_copy(listener: &Listener) -> CopySocket {
@@ -135,13 +119,10 @@ pub(crate) async fn accept_copy(listener: &Listener) -> CopySocket {
 }
 
 /// Serves the copy's connection as Codex up to its turn's start: the connection's start and a fork
-/// of the stored conversation under `profile` at the `priority` tier; answers the connection, the
+/// of the stored conversation under its requested profile at the `priority` tier; answers the connection, the
 /// fork's params and the turn's.
-pub(crate) async fn open_copy(
-    listener: &Listener,
-    profile: &str,
-) -> (CopySocket, Map<String, Value>, Value) {
-    let (mut socket, fork) = fork_copy(listener, Some(profile)).await;
+async fn open_copy(listener: &Listener) -> (CopySocket, Map<String, Value>, Value) {
+    let (mut socket, fork) = fork_copy(listener, true).await;
     let turn = next_socket_request(&mut socket).await;
     assert_eq!(turn["method"], "turn/start");
     assert_eq!(turn["params"]["threadId"], COPY_THREAD);
@@ -157,7 +138,7 @@ pub(crate) async fn open_copy(
 /// Serves the copy's connection as Codex through a fork whose reply names no permission profile;
 /// answers the text messages the daemon sent after the fork, once it let the connection go.
 pub(crate) async fn serve_unprofiled_copy(listener: Listener) -> Vec<Message> {
-    let (mut socket, _fork) = fork_copy(&listener, None).await;
+    let (mut socket, _fork) = fork_copy(&listener, false).await;
     let mut later = Vec::new();
     while let Some(Ok(message)) = socket.next().await {
         if let Message::Text(_) = message {
@@ -167,10 +148,10 @@ pub(crate) async fn serve_unprofiled_copy(listener: Listener) -> Vec<Message> {
     later
 }
 
-/// Serves a fork of the stored conversation under `profile` and completes its turn with
+/// Serves a fork of the stored conversation under its requested profile and completes its turn with
 /// [`ANSWER`]. Returns the fork's params once the daemon lets the connection go.
-pub(crate) async fn serve_copy(listener: Listener, profile: String) -> Map<String, Value> {
-    let (mut socket, fork, _turn) = open_copy(&listener, &profile).await;
+pub(crate) async fn serve_copy(listener: Listener) -> Map<String, Value> {
+    let (mut socket, fork, _turn) = open_copy(&listener).await;
     send_on_socket(
         &mut socket,
         json!({"jsonrpc": "2.0", "method": "item/completed", "params": {
@@ -194,9 +175,9 @@ pub(crate) async fn serve_copy(listener: Listener, profile: String) -> Map<Strin
 }
 
 // Serves the copy's connection as Codex through its fork: the connection's start and a fork of the
-// stored conversation at the `priority` tier whose reply names `profile`, or no profile; answers
+// stored conversation at the `priority` tier whose reply names the requested profile, or no profile; answers
 // the connection and the fork's params.
-async fn fork_copy(listener: &Listener, profile: Option<&str>) -> (CopySocket, Map<String, Value>) {
+async fn fork_copy(listener: &Listener, has_profile: bool) -> (CopySocket, Map<String, Value>) {
     let mut socket = accept_copy(listener).await;
     let read = next_socket_request(&mut socket).await;
     assert_eq!(read["method"], "config/read");
@@ -211,8 +192,8 @@ async fn fork_copy(listener: &Listener, profile: Option<&str>) -> (CopySocket, M
         "thread": {"id": COPY_THREAD, "sessionId": "codex-session"},
         "serviceTier": "priority",
     });
-    if let Some(profile) = profile {
-        reply["activePermissionProfile"] = json!({"id": profile});
+    if has_profile {
+        reply["activePermissionProfile"] = json!({"id": fork["params"]["permissions"]});
     }
     send_on_socket(&mut socket, json!({"id": fork["id"], "result": reply})).await;
     let fork = fork["params"]

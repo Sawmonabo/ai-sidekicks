@@ -12,7 +12,7 @@ import {
   type MachineSettingSwitchRowProps,
   type MachineSettingsSwitchMember,
 } from "../../components/MachineSettingSwitchRow.js";
-import { useSettingsFileLoadingDelay } from "../../machine/hooks/useSettingsFileLoadingDelay.js";
+import { useSettingsFileLoadingDelay } from "../../hooks/useSettingsFileLoadingDelay.js";
 import type { SettingsControl } from "../../types.js";
 import { BROWSER_CONTROLS } from "./controls.js";
 

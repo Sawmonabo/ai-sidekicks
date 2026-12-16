@@ -52,7 +52,7 @@ use crate::projector::{HealthProjectionError, RepoMountHealthRow};
 use crate::repo::errors::{RepoRefusal, refuse_distribution};
 use crate::repo::mount::attach_notice::ProjectAttachNotice;
 use crate::repo::mount::health::{MountHealthProbeError, probe_repo_mount_health};
-use crate::repo::root_resolver::RepoRootResolver;
+use crate::repo::root_resolver::{RepoRootResolver, vcs_type_of};
 use crate::row_guards::{COMMON_DIR_METADATA_PATH, ROOT_COMMIT_METADATA_PATH};
 use crate::schema::MountOrigin;
 use crate::service::root_mismatch;
@@ -245,7 +245,7 @@ pub(crate) struct RepoAttachTarget {
     /// The resolved root, as the wire carries it and the row keeps it.
     pub(crate) canonical_root: FilesystemPath,
     /// The repository's resolved git common folder, the mount's identity anchor.
-    pub(crate) common_folder: PathBuf,
+    pub(crate) common_folder: Option<PathBuf>,
     /// The first commit of the repository's history, which knows it after its folder moves;
     /// `None` while it has no commit.
     pub(crate) root_commit: Option<String>,
@@ -264,7 +264,7 @@ pub struct ResolvedFolder {
     /// The path as entered.
     local_path: FilesystemPath,
     /// The repository's resolved git common folder.
-    common_folder: PathBuf,
+    common_folder: Option<PathBuf>,
 }
 
 /// One mount's stored facts, in any state; the `repoMount.read` reply adds a fresh health
@@ -323,8 +323,7 @@ pub struct RepoMountService {
     resolver: RepoRootResolver,
     machine_id: MachineId,
     occupancy: MountOccupancyReader,
-    // Raised once a project's mount is attached, and shared with the re-attach, which raises it
-    // too.
+    // Raised once a project's mount is attached, detached or replaced.
     attach_notice: Arc<ProjectAttachNotice>,
     /// Where a test holds a detach between its row read and its write.
     #[cfg(test)]
@@ -414,17 +413,20 @@ impl RepoMountService {
         if let Some(holder) = self
             .find_active_mount_of_repository(
                 &resolved.canonical_root,
-                Some(&resolved.common_folder),
+                resolved.common_folder.as_deref(),
                 place.clone(),
             )
             .await?
         {
             return Err(already_attached(&holder).into());
         }
-        let root_commit = self
-            .resolver
-            .read_root_commit(place.as_ref(), &resolved.canonical_root)
-            .await?;
+        let root_commit = if resolved.common_folder.is_some() {
+            self.resolver
+                .read_root_commit(place.as_ref(), &resolved.canonical_root)
+                .await?
+        } else {
+            None
+        };
         Ok(RepoAttachTarget {
             local_path: resolved.local_path.clone(),
             canonical_root,
@@ -434,8 +436,7 @@ impl RepoMountService {
         })
     }
 
-    /// The notice raised each time a project's mount is attached, which a re-attach or a move of
-    /// a project's mount raises too.
+    /// The notice raised each time a project's mount is attached, detached or replaced.
     pub fn attach_notice(&self) -> &Arc<ProjectAttachNotice> {
         &self.attach_notice
     }
@@ -464,7 +465,7 @@ impl RepoMountService {
         if written.has_waited {
             let resolution = self
                 .resolver
-                .resolve_canonical_root(Path::new(target.local_path.as_str()))
+                .resolve_project_root(Path::new(target.local_path.as_str()))
                 .await?;
             if resolution.canonical_root != Path::new(target.canonical_root.as_str())
                 || resolution.common_folder != target.common_folder
@@ -473,6 +474,7 @@ impl RepoMountService {
             }
         }
         let repo_mount_id = new_repo_mount_id();
+        let vcs_type = vcs_type_of(target.common_folder.as_deref());
         let insert_index = project_statements.len();
         let mut statements = project_statements;
         statements.push(WriteStatement {
@@ -483,9 +485,12 @@ impl RepoMountService {
                 text_binding("@local_path", target.local_path.as_str()),
                 text_binding("@canonical_root", target.canonical_root.as_str()),
                 (Cow::Borrowed("@place"), place_value(target.place.as_ref())),
-                text_binding("@vcs_type", <&'static str>::from(VcsType::Git)),
+                text_binding("@vcs_type", <&'static str>::from(vcs_type)),
                 text_binding("@project_id", project_id.text().as_str()),
-                text_binding("@common_dir", &stored_path(&target.common_folder)),
+                nullable_text_binding(
+                    "@common_dir",
+                    target.common_folder.as_deref().map(stored_path).as_deref(),
+                ),
                 nullable_text_binding("@root_commit", target.root_commit.as_deref()),
                 text_binding("@now", WireInstant::now().as_str()),
             ]),
@@ -496,7 +501,7 @@ impl RepoMountService {
                 .refusal_of_insert(
                     error,
                     Path::new(target.canonical_root.as_str()),
-                    Some(&target.common_folder),
+                    target.common_folder.as_deref(),
                     target.place.as_ref(),
                     insert_index,
                 )
@@ -506,7 +511,7 @@ impl RepoMountService {
         Ok(RepoMountAttachResponse {
             repo_mount_id,
             state: RepoMountState::Attached,
-            vcs_type: VcsType::Git,
+            vcs_type,
             canonical_root: target.canonical_root.clone(),
             place: target.place.clone(),
         })
@@ -523,7 +528,7 @@ impl RepoMountService {
         refuse_distribution(request.place.as_ref())?;
         let resolution = self
             .resolver
-            .resolve_canonical_root(Path::new(request.local_path.as_str()))
+            .resolve_project_root(Path::new(request.local_path.as_str()))
             .await?;
         Ok(ResolvedFolder {
             canonical_root: resolution.canonical_root,

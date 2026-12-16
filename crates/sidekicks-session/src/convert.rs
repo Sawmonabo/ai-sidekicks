@@ -24,8 +24,8 @@ use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::folders::RepoMountAttachRequest;
-use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId};
+use sidekicks_contracts::repo::folders::{RepoMountAttachRequest, RepoMountAttachResponse};
+use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, VcsType};
 use sidekicks_contracts::repo::workspace::WorkspaceBindRequest;
 use sidekicks_contracts::session::convert::{
     SessionConversionIncompleteDetails, SessionConversionRefusedDetails,
@@ -55,6 +55,7 @@ use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
 };
+use sidekicks_workspace::execution_root::PlainFolderCapture;
 use sidekicks_workspace::project::service::{ProjectService, ProjectServiceError};
 use sidekicks_workspace::repo::mount::service::{RepoMountService, RepoMountServiceError};
 use sidekicks_workspace::service::{WorkspaceService, WorkspaceServiceError};
@@ -165,6 +166,8 @@ pub struct SessionConversionDeps {
     pub projects: Arc<ProjectService>,
     /// Binds the session to the working tree its files were copied into.
     pub workspaces: Arc<WorkspaceService>,
+    /// Records a plain project's starting files before copying anything into it.
+    pub captures: Arc<dyn PlainFolderCapture>,
 }
 
 /// Turns chats into projects in place and reads back the files a conversion did not copy. See the
@@ -177,6 +180,7 @@ pub struct SessionConversion {
     mounts: Arc<RepoMountService>,
     projects: Arc<ProjectService>,
     workspaces: Arc<WorkspaceService>,
+    captures: Arc<dyn PlainFolderCapture>,
     // Serializes converts that carry one key across sessions; always taken before the session's
     // transition lock.
     key_lock: KeyedLock<ClientUuid>,
@@ -233,6 +237,9 @@ pub enum SessionConversionError {
         /// The session.
         session_id: SessionId,
     },
+    /// The plain project's files could not be saved before the copy.
+    #[error("the project folder could not be captured")]
+    Capture(#[source] io::Error),
     /// A file or folder of the copy could not be read or written.
     #[error("a file of the chat's workspace could not be copied")]
     File(#[source] io::Error),
@@ -277,6 +284,7 @@ impl From<SessionConversionError> for HandlerError {
             | SessionConversionError::Draft(_)
             | SessionConversionError::Append(_)
             | SessionConversionError::NoLongerOpenChat { .. }
+            | SessionConversionError::Capture(_)
             | SessionConversionError::File(_)
             | SessionConversionError::Copy(_)
             | SessionConversionError::StoppedCopies(_)) => Self::Internal(Box::new(fault)),
@@ -314,6 +322,7 @@ impl SessionConversion {
             mounts: deps.mounts,
             projects: deps.projects,
             workspaces: deps.workspaces,
+            captures: deps.captures,
             key_lock: KeyedLock::new(),
         }
     }
@@ -385,10 +394,7 @@ impl SessionConversion {
             local_path,
             place: None,
         };
-        // Resolved once, before anything is attached, so a path that is no repository attaches
-        // nothing. The files go into the working tree of the path attached (on a chat on Windows a
-        // `/mnt/<drive>` path's drive path), and the session binds there, never into another
-        // checkout of the repository.
+        // Copy and bind to the same resolved folder, including a linked checkout or plain folder.
         let resolved = self.mounts.resolve_folder(&attach).await?;
         let working_tree = resolved.working_tree_root.clone();
         let stopped = self.read_conversion(session_id).await?;
@@ -404,12 +410,12 @@ impl SessionConversion {
             )
             .into());
         }
-        let repo_mount_id = self
+        let mount = self
             .projects
             .attach_or_find_resolved(&resolved)
             .await?
-            .mount
-            .repo_mount_id;
+            .mount;
+        let repo_mount_id = mount.repo_mount_id;
         let mut is_bound = false;
         let converted = self
             .convert_attached(
@@ -419,7 +425,7 @@ impl SessionConversion {
                     workspace_root,
                     working_tree,
                 },
-                repo_mount_id,
+                &mount,
                 stopped.is_some(),
                 &mut is_bound,
             )
@@ -437,11 +443,12 @@ impl SessionConversion {
         &self,
         request: &SessionConvertRequest,
         folders: ConversionFolders,
-        repo_mount_id: RepoMountId,
+        mount: &RepoMountAttachResponse,
         is_resumed: bool,
         is_bound: &mut bool,
     ) -> Result<SessionConvertResponse, SessionConversionError> {
         let session_id = folders.session_id;
+        let repo_mount_id = mount.repo_mount_id;
         let record = conversion_record_statement(
             &request.client_idempotency_key,
             session_id,
@@ -451,6 +458,12 @@ impl SessionConversion {
         );
         self.writer.write(vec![record]).await?;
         let dealt_with = self.read_files_dealt_with(session_id).await?;
+        if mount.vcs_type == VcsType::None {
+            self.captures
+                .capture_plain_start(session_id, repo_mount_id)
+                .await
+                .map_err(SessionConversionError::Capture)?;
+        }
         copy_workspace_files(&folders, &dealt_with, &self.writer).await?;
         self.workspaces
             .bind(&WorkspaceBindRequest {

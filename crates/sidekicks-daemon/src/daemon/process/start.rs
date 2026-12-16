@@ -803,6 +803,11 @@ impl DaemonProcess {
             ),
             self.work_stop.clone(),
         ));
+        // Recovery has settled the interrupted runs and the catalogs can now recheck each move.
+        inputs
+            .switches
+            .rearm(&session.interventions, &queue.admission())
+            .await;
         // Once the drivers are read, the runs a stop left waiting are delivered again.
         for (session_id, error) in queue
             .recover()

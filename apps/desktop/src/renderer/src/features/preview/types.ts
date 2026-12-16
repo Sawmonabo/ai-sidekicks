@@ -3,20 +3,15 @@
 import type { PreviewPage } from "@ai-sidekicks/contracts/preview/methods";
 
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import type { ReadingState } from "#renderer/lib/partial-read.js";
 
-/**
- * What the pane knows about the page right now. `ended` is a fact, not an absence: a pane
- * holding the last state would present a stale address, title and history depths as current.
- */
-export type NavigationReading =
-  /** No answer has come back yet, which is not the same as "no page". */
-  | Extract<ReadingState, { readonly kind: "reading" }>
-  | (Extract<ReadingState, { readonly kind: "served" }> & {
-      readonly state: PreviewPage;
-    })
-  /** The producer finished. The pane was being told, and is not being told now. */
+/** A live subscription drops stale controls and page data as soon as it ends. */
+export type PreviewReading<Contents> =
+  | { readonly kind: "reading" }
+  | ({ readonly kind: "served" } & Contents)
   | { readonly kind: "ended" };
+
+/** The current page's navigation state while the pane is subscribed. */
+export type NavigationReading = PreviewReading<{ readonly state: PreviewPage }>;
 
 /**
  * The pair a pane-scoped resource belongs to. Every pane-keyed call is made on one bridge with

@@ -51,7 +51,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         let workspace_id = workspace.id;
         let execution_mode = materialization.execution_mode();
         // Before the bracket, open or not: an open bracket skips the begin's own check.
-        assert_mode_offered(execution_mode, mount.managed_session_id.is_some())?;
+        assert_mode_offered(execution_mode, mount)?;
         // A bind's workspace is born `preparing`, and a failed recording of a failure leaves one
         // there; the write gate refuses `preparing`, so an open bracket checks the mount alone.
         match (workspace.state, gate) {

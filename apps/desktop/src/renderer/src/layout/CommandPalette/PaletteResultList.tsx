@@ -22,7 +22,6 @@ import { BODY_LINE_HEIGHT, TYPE_SCALE_REM } from "#renderer/styles/typography.js
 import { useBridgeClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { CommandSearchResult } from "#renderer/registries/commands/ranking.js";
 import type { KeybindingTable } from "#renderer/registries/keybindings/table.js";
-import type { PaletteRowPressOutcome } from "./latch.js";
 import type { PaletteListRow } from "./group-results.js";
 import type { WhenClauseContext } from "#renderer/registries/commands/when-clause/semantics.js";
 
@@ -32,7 +31,7 @@ export interface PaletteResultListProps {
   readonly rows: readonly PaletteListRow[];
   /** Receives the list's window, so a highlighted row off screen can be scrolled into view. */
   readonly rowWindowRef: React.Ref<RowWindow | null>;
-  /** The live context keys. Decides which chord is printed beside a row. */
+  /** The keys captured at open. Decides which chord is printed beside a row. */
   readonly context: WhenClauseContext;
   /** Which system's keyboard to print chords in. Passed in so a fixture can pin it. */
   readonly convention: KeyboardConvention;
@@ -42,12 +41,8 @@ export interface PaletteResultListProps {
    * forwards a value that may be undefined.
    */
   readonly bindings: KeybindingTable | undefined;
-  /**
-   * Runs the row's command and says whether it ran. A row that did not run must never be
-   * selected, because selecting closes the combobox and a refusal must leave the palette as it
-   * was.
-   */
-  readonly onRunResult: (result: CommandSearchResult) => PaletteRowPressOutcome;
+  /** Close the palette, then act if this row still applies. */
+  readonly onRunResult: (result: CommandSearchResult) => void;
 }
 
 /** The listbox: every match listed, only the rows in view drawn, each category a group. */
@@ -127,26 +122,14 @@ export function PaletteResultList(props: PaletteResultListProps): React.JSX.Elem
                   // Only a window is in the DOM, so each row says where it sits in its category.
                   aria-setsize={row.groupSize}
                   aria-posinset={row.positionInGroup + 1}
-                  // `aria-disabled`, not `disabled`: the row stays listed and reachable by arrow
-                  // key so its reason can be read; the press below still refuses it.
-                  aria-disabled={result.command.unavailable !== undefined}
-                  onClick={(event) => {
-                    // A refused row is never selected: skipping Base UI's selection keeps the
-                    // palette open, and it also covers Enter on the highlighted row.
-                    if (onRunResult(result) === "refused") {
-                      event.preventBaseUIHandler();
-                    }
+                  onClick={() => {
+                    onRunResult(result);
                   }}
                   {...placement}
                 >
                   <span className="command-palette__item-title">
                     {renderTitle(result.command.title, result.titleMatch?.matchedIndices)}
                   </span>
-                  {result.command.unavailable === undefined ? null : (
-                    <span className="command-palette__item-unavailable">
-                      {result.command.unavailable}
-                    </span>
-                  )}
                   {result.recentRank === undefined ? null : (
                     <span className="command-palette__recent-mark">Recent</span>
                   )}

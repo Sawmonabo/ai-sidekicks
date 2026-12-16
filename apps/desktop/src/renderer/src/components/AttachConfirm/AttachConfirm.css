@@ -1,0 +1,19 @@
+.meridian-attach-confirm {
+  display: grid;
+  gap: var(--meridian-space-1);
+  min-width: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--meridian-text-sm);
+  color: var(--meridian-text);
+}
+
+.meridian-attach-confirm__warning {
+  color: var(--meridian-text-muted);
+}
+
+.meridian-attach-confirm__actions {
+  display: flex;
+  align-items: center;
+  justify-content: flex-end;
+  gap: var(--meridian-space-3);
+}

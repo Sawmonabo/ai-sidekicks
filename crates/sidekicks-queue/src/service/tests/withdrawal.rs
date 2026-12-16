@@ -73,8 +73,10 @@ async fn a_seed_sent_again_by_its_retry_is_found_by_its_plan() {
         .send_plan_message(plan_id, PlanMessageKind::Seed, client_key())
         .await;
     fixture.queue.stop().await;
+    let retry_key = client_key();
     let retried = fixture
         .replace_item_carrying(first_id, |request| {
+            request.client_idempotency_key = retry_key.clone();
             request.content =
                 MessageText::new(PLAN_MESSAGE_TEXT.to_owned()).expect("a test message");
         })
@@ -83,6 +85,12 @@ async fn a_seed_sent_again_by_its_retry_is_found_by_its_plan() {
     fixture.queue.stop().await;
     let retried_id = queue_item_id_of(&retried);
     assert_eq!(fixture.stored_state(retried_id), start_failed());
+    let first = fixture.sent_message_payload(first_id);
+    assert!(first.get("clientIdempotencyKey").is_none(), "{first}");
+    assert_eq!(
+        fixture.sent_message_payload(retried_id)["clientIdempotencyKey"].as_str(),
+        Some(retry_key.as_str())
+    );
 
     let withdrawn = fixture.withdraw_seed(plan_id).await;
     let run_id = fixture

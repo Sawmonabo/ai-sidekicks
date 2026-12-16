@@ -49,6 +49,24 @@ pub(super) struct ClientParams<'line> {
     /// The open file the message names by its handle, as raw JSON.
     #[serde(borrow)]
     pub(super) handle_id: Option<&'line RawValue>,
+    /// The path a file operation names.
+    #[serde(borrow)]
+    pub(super) path: Option<&'line RawValue>,
+    /// The paths a batch of file metadata reads names.
+    #[serde(borrow)]
+    pub(super) paths: Option<&'line RawValue>,
+    /// The source of a file copy.
+    #[serde(borrow)]
+    pub(super) source_path: Option<&'line RawValue>,
+    /// The destination of a file copy.
+    #[serde(borrow)]
+    pub(super) destination_path: Option<&'line RawValue>,
+    /// Whether a file operation follows symbolic links.
+    #[serde(borrow)]
+    pub(super) follow_symlinks: Option<&'line RawValue>,
+    /// Whether an open replaces the file or reads it.
+    #[serde(borrow)]
+    pub(super) mode: Option<&'line RawValue>,
     /// The http request the message names, as raw JSON.
     #[serde(borrow)]
     pub(super) request_id: Option<&'line RawValue>,

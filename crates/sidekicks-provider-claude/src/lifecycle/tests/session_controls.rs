@@ -8,7 +8,10 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::wire::BoolLiteral;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::session_control::{CloseSessionParams, SessionCloseCause};
+use sidekicks_provider::driver::registry::test_token;
+use sidekicks_provider::driver::session_control::{
+    CloseSessionParams, RequestedEffort, SessionCloseCause,
+};
 use sidekicks_provider::driver::test_registry::{new_run_id, new_session_id};
 use sidekicks_provider::port::run_host::test_host::EngineCall;
 use sidekicks_provider::run::delivery::LateAppendableRow;
@@ -16,7 +19,7 @@ use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 
 use super::start_params;
-use crate::session::scripted::channel::ScriptedChannel;
+use crate::session::scripted::channel::{ScriptedAnswer, ScriptedChannel};
 use crate::session::scripted::driver::{ScriptedDriver, create_params};
 use crate::session::scripted::{SCRIPTED_PROVIDER_SESSION_ID, hand_scripted_frame, settle};
 use crate::session::transport::declarations::{
@@ -117,18 +120,27 @@ async fn a_close_ends_the_run_in_flight_through_the_engines_close() {
     let session_id = new_session_id();
     let run_id = new_run_id();
     let driver: Arc<dyn ProviderDriver> = fixture.driver.clone();
-    fixture
-        .starts
-        .script_session(Arc::new(ScriptedChannel::default()));
+    let channel = Arc::new(ScriptedChannel::default());
+    fixture.starts.script_session(Arc::clone(&channel));
     driver
         .create_session(create_params(session_id))
         .await
         .expect("the session opens");
     fixture.next_start().await;
-    driver
-        .start_run(start_params(session_id, run_id))
-        .await
-        .expect("the run starts");
+    let mut params = start_params(session_id, run_id);
+    params.effort = Some(RequestedEffort::Level(test_token("xhigh")));
+    channel.answer(
+        "get_settings",
+        ScriptedAnswer::Reply(json!({"applied": {"effort": "high"}})),
+    );
+    driver.start_run(params).await.expect("the run starts");
+    assert!(channel.control_requests().iter().any(|request| {
+        request["subtype"] == "apply_flag_settings" && request["settings"]["effortLevel"] == "xhigh"
+    }));
+    assert_eq!(
+        driver.observed_binding_for(&session_id).effort,
+        Some(test_token("high"))
+    );
 
     driver
         .close_session(CloseSessionParams {
@@ -144,6 +156,7 @@ async fn a_close_ends_the_run_in_flight_through_the_engines_close() {
         [EngineCall::EndTurnOnClose(run_id)]
     );
     assert_eq!(run_ends(&fixture, run_id), []);
+    assert!(driver.observed_binding_for(&session_id).effort.is_none());
 }
 
 // Killed by a close that stops taking its process's frames once the channel closes (the wait on

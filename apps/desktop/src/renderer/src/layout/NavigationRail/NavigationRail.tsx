@@ -33,6 +33,8 @@ export interface RailListControl {
   readonly isExpanded: boolean;
   /** The id of the element the list mounts in. */
   readonly controlsId: string;
+  /** Focus returns here when the list closes. */
+  readonly buttonRef?: React.Ref<HTMLButtonElement>;
   readonly onToggle: () => void;
 }
 
@@ -91,6 +93,7 @@ export function NavigationRail(props: NavigationRailProps): React.JSX.Element {
             <button
               type="button"
               className="meridian-rail__button"
+              ref={attention.buttonRef}
               aria-expanded={attention.isExpanded}
               aria-controls={attention.controlsId}
               onClick={attention.onToggle}
@@ -171,6 +174,7 @@ function RailDestinationButton(props: RailDestinationButtonProps): React.JSX.Ele
             : "meridian-rail__button"
         }
         aria-current={props.isCurrent ? "page" : undefined}
+        ref={listControl?.buttonRef}
         aria-expanded={listControl?.isExpanded}
         aria-controls={listControl?.controlsId}
         onClick={() => {

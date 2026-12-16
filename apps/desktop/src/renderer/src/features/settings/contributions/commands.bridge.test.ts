@@ -5,7 +5,6 @@ import { describe, expect, it } from "vitest";
 import type { ClipboardContent } from "#shared/preload-api.js";
 import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { buildBridgeCommands } from "./commands.js";
 import { FIRST_RUN_SCENARIO } from "#fixtures/scenarios/first-run.js";
@@ -23,10 +22,7 @@ function commandById(commands: readonly CommandDefinition[], commandId: string):
 }
 
 describe("palette bridge commands — a refused act is rendered, never dropped", () => {
-  it("routes a bridge rejection to the refusal sink, in its own words", async () => {
-    // Main has no handler for `update.requestCheck`, and Electron rejects the call. The palette
-    // drops the promise `run` returns, so a `run` that let this reject would show the person
-    // nothing; the refusal says its own sentence, never the message that crossed IPC.
+  it("reports only the command name when the bridge rejects", async () => {
     const bridge = fixtureBridge();
     const unanswered: PlatformBridge = {
       ...bridge,
@@ -41,19 +37,13 @@ describe("palette bridge commands — a refused act is rendered, never dropped",
           ),
       },
     };
-    const refusals: Refusal[] = [];
-    const commands = buildBridgeCommands(unanswered, (refusal) => refusals.push(refusal));
-
-    await commandById(commands, "bridge.checkForUpdates").run();
-
-    expect(refusals).toHaveLength(1);
-    expect(refusals[0]?.code).toBe("update-check-unavailable");
-    expect(refusals[0]?.origin).toBe("palette-bridge-command");
-    expect(refusals[0]?.detail).toBe("Couldn't check for updates");
-    expect(refusals[0]?.detail).not.toContain("No handler");
+    const commands = buildBridgeCommands(unanswered);
+    await expect(commandById(commands, "bridge.checkForUpdates").run()).rejects.toMatchObject({
+      refusal: { code: "command-failed", detail: "Couldn't check for updates" },
+    });
   });
 
-  it("routes a bridge that THROWS to the same sink as one that rejects", async () => {
+  it("handles a bridge that throws before returning a promise", async () => {
     // A member that throws before it returns a promise must land on the same sink as one that
     // rejects. Negative control for a boundary attached to the returned promise, which the
     // throw would escape.
@@ -67,24 +57,10 @@ describe("palette bridge commands — a refused act is rendered, never dropped",
         },
       },
     };
-    const refusals: Refusal[] = [];
-    const commands = buildBridgeCommands(throwing, (refusal) => refusals.push(refusal));
-
-    await expect(commandById(commands, "bridge.checkForUpdates").run()).resolves.toBeUndefined();
-
-    expect(refusals).toHaveLength(1);
-    expect(refusals[0]?.code).toBe("update-check-unavailable");
-  });
-
-  it("negative control: an act the bridge serves reports no refusal", async () => {
-    // Guards against a sink called on every path, or an assertion that never checked emptiness.
-    // The fixture's clipboard write resolves, so this arm must stay silent.
-    const refusals: Refusal[] = [];
-    const commands = buildBridgeCommands(fixtureBridge(), (refusal) => refusals.push(refusal));
-
-    await commandById(commands, "bridge.copyBuildDetails").run();
-
-    expect(refusals).toStrictEqual([]);
+    const commands = buildBridgeCommands(throwing);
+    await expect(commandById(commands, "bridge.checkForUpdates").run()).rejects.toMatchObject({
+      refusal: { code: "command-failed", detail: "Couldn't check for updates" },
+    });
   });
 
   it("copies the meta the bridge reports rather than the host's own", async () => {
@@ -101,7 +77,7 @@ describe("palette bridge commands — a refused act is rendered, never dropped",
         },
       },
     };
-    const commands = buildBridgeCommands(instrumented, () => undefined);
+    const commands = buildBridgeCommands(instrumented);
 
     await commandById(commands, "bridge.copyBuildDetails").run();
 

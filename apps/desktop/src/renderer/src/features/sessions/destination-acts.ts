@@ -1,48 +1,67 @@
-// What the destination's acts do, bound to one screen context. Kept apart from
-// `SessionsScreen.tsx`, which says what is drawn: nothing here renders, so a suite can drive an
-// act without mounting a screen.
-//
-// Opening a session from a row, from an attention item, and after a start are the same
-// navigation, declared once so views cannot drift on where a press goes. Opening an attention
-// item resolves nothing: resolution lives in the daemon, and a client-side dismiss would be a
-// heuristic standing in for it.
-
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
-import type { SessionAttentionItem } from "#renderer/store/attention/summary.js";
-import { settleSessionStart } from "./start.js";
+import type { SessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
+import { HeldValueKey, type HeldValues } from "#renderer/store/session/held-values.js";
+import type { WindowStore } from "#renderer/store/window/store.js";
+import type { NewSessionProject } from "./new-session/control-contract.js";
 
-/** Every act the sessions destination performs, already bound to its context. */
-export interface SessionDestinationActs {
-  readonly openSession: (sessionId: string) => void;
-  readonly openAttentionItem: (item: SessionAttentionItem) => void;
-  /** What a session started here settles into, for both ways of starting one. */
-  readonly settleStartedSession: (sessionId: string) => void;
-}
+/** A pick held by its originating window, including the state of the draft at that address. */
+export type SessionDraft = {
+  readonly draftId: string;
+  readonly held: HeldValues;
+} & DraftDestination;
 
-/**
- * Binds the destination's acts to one screen context. A plain function, not a hook: the acts
- * capture the context and take the session as an argument, so none holds a session id.
- */
-export function sessionDestinationActs(
-  context: ScreenContext,
-  recheckDirectory: () => void,
-): SessionDestinationActs {
-  const openSession = (sessionId: string): void => {
-    context.frameStore.navigate({ kind: "session", sessionId });
-  };
+/** Open a session or a fresh draft. No project or draft content goes into the address. */
+export function sessionDestinationActs(context: DestinationContext): SessionDestinations {
+  const { frameStore, draftStore } = context;
+  function open(destination: DraftDestination): void {
+    const draftId = crypto.randomUUID();
+    frameStore.navigate(
+      { kind: "draft", draftId },
+      {
+        afterCommit: () => {
+          // A leave guard can still decline the move. Reserve space only once it commits.
+          const held = draftStore.newSession(draftId);
+          held.valueOf(DRAFT_DESTINATION, () => ({
+            owner: new WeakRef(frameStore),
+            draftId,
+            held,
+            ...destination,
+          }));
+        },
+      },
+    );
+  }
   return {
-    openSession,
-    openAttentionItem: (item) => {
-      openSession(item.sessionId);
+    openSession: (sessionId) => {
+      frameStore.navigate({ kind: "session", sessionId });
     },
-    // `start.ts` holds the three steps that follow a session this window started.
-    settleStartedSession: (sessionId) => {
-      settleSessionStart({
-        sessionStoreRegistry: context.sessionStoreRegistry,
-        openSession,
-        recheckDirectory,
-        sessionId,
-      });
+    openDraft: (project) => {
+      open({ isClone: false, project });
+    },
+    openClone: (project) => {
+      open({ isClone: true, project });
     },
   };
 }
+
+/** Resolve a draft address only in its own window, never minting one on a stale link. */
+export function sessionDraftAt(
+  context: DestinationContext,
+  draftId: string,
+): SessionDraft | undefined {
+  const held = context.draftStore.peekNewSession(draftId);
+  const draft = held?.valueOf(DRAFT_DESTINATION, () => undefined);
+  return draft?.owner.deref() === context.frameStore ? draft : undefined;
+}
+
+/** The stores that identify a view and hold the contents of its unsent drafts. */
+type DestinationContext = Pick<ScreenContext, "frameStore" | "draftStore">;
+
+type DraftDestination =
+  | { readonly isClone: false; readonly project: NewSessionProject | undefined }
+  | { readonly isClone: true; readonly project: NewSessionProject };
+
+// The app shares a draft store across windows, so a copied address must not grant access.
+const DRAFT_DESTINATION = new HeldValueKey<
+  (SessionDraft & { readonly owner: WeakRef<WindowStore> }) | undefined
+>();

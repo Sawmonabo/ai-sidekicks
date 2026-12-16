@@ -236,7 +236,7 @@ mod tests {
     use sidekicks_contracts::project::ProjectId;
     use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
     use sidekicks_contracts::provider::id::ProviderId;
-    use sidekicks_contracts::repo::mount::RepoMountId;
+    use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
     use sidekicks_contracts::session::id::SessionId;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
     use sidekicks_provider::driver::mcp_server::read::{
@@ -312,6 +312,7 @@ mod tests {
                 project_id: ProjectId::new(&mint_uuid_v7().to_string()).expect("a project id"),
                 repo_mount_id: RepoMountId::new(&mint_uuid_v7().to_string()).expect("a mount id"),
                 canonical_root: ROOT.into(),
+                vcs_type: VcsType::Git,
                 place: None,
             }),
             tool_servers,

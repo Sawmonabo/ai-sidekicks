@@ -16,7 +16,6 @@ use sidekicks_contracts::artifacts::attachment_reference::{
     UnresolvedAttachmentCause, UnresolvedAttachmentMarker,
 };
 use sidekicks_contracts::artifacts::id::ArtifactId;
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
@@ -69,7 +68,7 @@ use crate::lifecycle::account_move::CodexBindingMove;
 use crate::lifecycle::intake::observe_codex_session_frame;
 use crate::lifecycle::intake::routed_frames::{CodexRoutedFramesIntake, apply_codex_routed_frames};
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
-use crate::permission_level::CodexProfileFolders;
+use crate::permission_level::{CodexProfileFolders, CodexProfileId};
 use crate::pricing::compose_codex_live_pricing;
 use crate::rate_limits::CodexRateLimitFiling;
 use crate::run::control::{CodexRunControl, CodexRunControlDependencies};
@@ -204,6 +203,8 @@ impl TestCodexSession {
 
     /// A session as [`Self::start`] makes it, on `scripted`'s service.
     pub(crate) async fn start_on(scripted: ScriptedCodexService) -> Self {
+        // The registry points both the account and the person's folder at this service.
+        std::fs::create_dir_all(&scripted.service.home().codex_home).expect("the test home exists");
         let database = TestDatabase::new(schema_parts());
         let engine = Arc::new(RecordingRunEngine::default());
         let bindings = Arc::new(open_store(&database).await);
@@ -610,6 +611,7 @@ pub(crate) async fn open_test_record(
     inbound: CodexSessionInboundSender,
     delivery: &Arc<CodexFrameDelivery>,
 ) -> (CodexSessionRecord, CodexSessionRouting) {
+    scripted.add_session_environments(session_id);
     scripted.service.attach_session(inbound.clone());
     scripted
         .service
@@ -661,14 +663,17 @@ pub(crate) fn test_thread_settings() -> CodexThreadSettings {
         working_directory: PathBuf::from("/work/repository"),
         model: "gpt-5".to_owned(),
         model_context_window: None,
+        compaction: crate::compaction::bound::CodexCompactionSettings::default(),
         effort: None,
         level: PermissionLevel::Ask,
         profile_folders: CodexProfileFolders {
+            profile_id: CodexProfileId::new().expect("the test can draw a profile id"),
             working_directory: PathBuf::from("/work/repository"),
             git_common_folder: None,
             worktree_record: None,
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
+            additional_writable_folders: Vec::new(),
             command_channel_folder: PathBuf::from("/data/command-channels/session"),
         },
         command_environment: Vec::new(),
@@ -690,10 +695,7 @@ pub(crate) fn create_session_params(session_id: SessionId) -> CreateSessionParam
         model: ProviderToken::new("gpt-5".to_owned()).expect("the model fits"),
         effort: None,
         larger_window: None,
-        execution_posture: Some(compose_execution_posture(
-            PermissionLevel::Ask,
-            FilesystemPath::new("/".to_owned()).expect("the root is a path"),
-        )),
+        execution_posture: Some(compose_execution_posture(PermissionLevel::Ask, None)),
         mode: SessionMode::Build,
         output_speed: None,
         options: Vec::new(),
@@ -822,8 +824,5 @@ impl CodexFrameEffects for NoEffects {
 
 /// The posture a test session's record runs at: read-only over the whole disk.
 fn test_record_posture() -> ExecutionPosture {
-    compose_execution_posture(
-        PermissionLevel::Readonly,
-        FilesystemPath::new("/".to_owned()).expect("the root is a path"),
-    )
+    compose_execution_posture(PermissionLevel::Readonly, None)
 }

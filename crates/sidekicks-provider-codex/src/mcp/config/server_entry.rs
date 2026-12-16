@@ -9,7 +9,7 @@ use std::collections::BTreeMap;
 use secrecy::SecretString;
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use sidekicks_contracts::mcp::server::config::McpServerConfigView;
 use sidekicks_contracts::mcp::server::{McpApprovalMode, McpToolName};
 use sidekicks_contracts::wire::number::PositiveNumber;
@@ -70,6 +70,10 @@ pub(crate) const DEFAULT_TOOLS_APPROVAL_MODE_MEMBER: &str = "default_tools_appro
 const TOOLS_MEMBER: &str = "tools";
 /// The member of a tool's settings that sets how that tool is approved.
 const TOOL_APPROVAL_MODE_MEMBER: &str = "approval_mode";
+/// Approval overrides for individual accounts connected to an app.
+pub(crate) const APP_LINKS_MEMBER: &str = "links";
+/// Who reviews an app or account's tool calls.
+pub(crate) const APPROVALS_REVIEWER_MEMBER: &str = "approvals_reviewer";
 /// The member of a server entry that names the model-facing surfaces its tools are kept off.
 pub(crate) const OMIT_TOOLS_FROM_MEMBER: &str = "omit_tools_from";
 /// The member of a server entry past which Codex compacts a tool's input schema, in bytes.
@@ -360,29 +364,47 @@ pub(crate) fn read_owner_client_secret(entry: &Map<String, Value>) -> Option<Sec
         .map(SecretString::from)
 }
 
-/// The members of `entry` that set how its tools are approved, as Codex wrote them: the server's
-/// default and each tool's own mode, nothing else of either; empty where the entry sets neither.
-pub(crate) fn read_approval_members(entry: &Map<String, Value>) -> Map<String, Value> {
-    let mut members = Map::new();
-    if let Some(mode) = entry.get(DEFAULT_TOOLS_APPROVAL_MODE_MEMBER) {
-        members.insert(DEFAULT_TOOLS_APPROVAL_MODE_MEMBER.to_owned(), mode.clone());
+/// Protects every approval key a project names, even if the home has no value for it.
+/// A home read supplies Codex's own values over those defaults. A reviewer left unset here
+/// takes the conversation's reviewer when the request is composed.
+pub(crate) fn read_approval_members(
+    approvals: &mut Map<String, Value>,
+    entries: &Value,
+    is_home: bool,
+) {
+    let mode = |value: &Value| {
+        if is_home {
+            value.clone()
+        } else {
+            json!(CODEX_TOOL_APPROVAL_MODE)
+        }
+    };
+    let reviewer = |value: &Value| if is_home { value.clone() } else { Value::Null };
+    for (name, entry) in entries.as_object().into_iter().flatten() {
+        let mut overrides = approvals.remove(name).unwrap_or_default();
+        if let Some(value) = entry.get(DEFAULT_TOOLS_APPROVAL_MODE_MEMBER) {
+            overrides[DEFAULT_TOOLS_APPROVAL_MODE_MEMBER] = mode(value);
+        }
+        if let Some(value) = entry.get(APPROVALS_REVIEWER_MEMBER) {
+            overrides[APPROVALS_REVIEWER_MEMBER] = reviewer(value);
+        }
+        for (tool, settings) in entry[TOOLS_MEMBER].as_object().into_iter().flatten() {
+            if let Some(value) = settings.get(TOOL_APPROVAL_MODE_MEMBER) {
+                overrides[TOOLS_MEMBER][tool][TOOL_APPROVAL_MODE_MEMBER] = mode(value);
+            }
+        }
+        for (link, settings) in entry[APP_LINKS_MEMBER].as_object().into_iter().flatten() {
+            if let Some(value) = settings.get(DEFAULT_TOOLS_APPROVAL_MODE_MEMBER) {
+                overrides[APP_LINKS_MEMBER][link][DEFAULT_TOOLS_APPROVAL_MODE_MEMBER] = mode(value);
+            }
+            if let Some(value) = settings.get(APPROVALS_REVIEWER_MEMBER) {
+                overrides[APP_LINKS_MEMBER][link][APPROVALS_REVIEWER_MEMBER] = reviewer(value);
+            }
+        }
+        if !overrides.is_null() {
+            approvals.insert(name.clone(), overrides);
+        }
     }
-    let tools: Map<String, Value> = entry
-        .get(TOOLS_MEMBER)
-        .and_then(Value::as_object)
-        .into_iter()
-        .flatten()
-        .filter_map(|(tool, settings)| {
-            let mode = settings.get(TOOL_APPROVAL_MODE_MEMBER)?;
-            let mut approval = Map::new();
-            approval.insert(TOOL_APPROVAL_MODE_MEMBER.to_owned(), mode.clone());
-            Some((tool.clone(), Value::Object(approval)))
-        })
-        .collect();
-    if !tools.is_empty() {
-        members.insert(TOOLS_MEMBER.to_owned(), Value::Object(tools));
-    }
-    members
 }
 
 /// The names of the variables a stdio server reads, once each: each name its entry's `env` sets,

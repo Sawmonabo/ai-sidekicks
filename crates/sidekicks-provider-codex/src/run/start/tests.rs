@@ -5,6 +5,8 @@ use serde_json::json;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
+use sidekicks_provider::driver::registry::test_token;
+use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::driver::test_registry::new_run_id;
 use sidekicks_provider::port::run_host::test_host::EngineCall;
 
@@ -54,6 +56,7 @@ async fn a_turn_codex_starts_while_a_run_starts_is_that_runs_in_either_order() {
             binding_id,
             CodexTurnRequest {
                 client_message_ids: vec![opening.to_string()],
+                effort: Some(RequestedEffort::Level(test_token("unlisted"))),
                 ..turn_request()
             },
             None,
@@ -62,9 +65,22 @@ async fn a_turn_codex_starts_while_a_run_starts_is_that_runs_in_either_order() {
         let task = &mut session.task;
         let script = &mut session.scripted.script;
         let flow = async {
-            task.handle_next().await;
+            let update = async {
+                let settings = script.next_sent().await;
+                assert_eq!(settings["method"], "thread/settings/update");
+                assert_eq!(
+                    settings["params"]["collaborationMode"]["settings"]["reasoning_effort"],
+                    "unlisted"
+                );
+                script.answer(&settings, &json!({}));
+            };
+            tokio::join!(task.handle_next(), update);
             let sent = script.next_sent().await;
             assert_eq!(sent["method"], "turn/start");
+            assert_eq!(
+                sent["params"]["collaborationMode"]["settings"]["reasoning_effort"],
+                "unlisted"
+            );
             if is_frame_first {
                 script.send(&turn_started("turn-9"));
                 task.handle_next().await;
@@ -247,6 +263,8 @@ fn turn_request() -> CodexTurnRequest {
         }],
         client_message_ids: vec!["message-1".to_owned()],
         model: None,
+        larger_window: None,
+        effort: None,
         output_speed: None,
         output_speed_for_turn: None,
         output_schema: None,

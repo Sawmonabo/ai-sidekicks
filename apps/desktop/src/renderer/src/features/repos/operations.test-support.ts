@@ -8,7 +8,6 @@ export function scriptedRepoOperations(script: Partial<RepoOperations> = {}): Re
     readMount: unscriptedCall("readMount"),
     listWorkspaces: unscriptedCall("listWorkspaces"),
     readWorktreeStatus: unscriptedCall("readWorktreeStatus"),
-    attachRepository: unscriptedCall("attachRepository"),
     bindWorkspace: unscriptedCall("bindWorkspace"),
     prepareExecutionRoot: unscriptedCall("prepareExecutionRoot"),
     retireWorktree: unscriptedCall("retireWorktree"),

@@ -13,6 +13,7 @@ use sidekicks_provider::runtime_binding::store::{
     read_newest_resumable_binding_of_runs, read_newest_resumable_binding_on_provider,
 };
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 
 use crate::run::agent::read_session_lead;
 use crate::run::ids::{read_agent_run_ids, read_session_run_ids};
@@ -56,14 +57,16 @@ pub async fn read_session_reported_tool_servers(
 /// does not read.
 pub async fn read_agent_leg(
     pool: &DatabaseReadPool,
+    read_damaged_from_sequence: &DamagedFromSequenceReader,
     session_id: SessionId,
     agent_id: AgentId,
     provider: ProviderId,
 ) -> Result<Option<RuntimeBinding>, RuntimeBindingStoreError> {
+    let bound = session_read_bound(read_damaged_from_sequence, &session_id, None);
     pool.read(ReadLength::Short, move |reader| {
         Ok(read_newest_resumable_binding_on_provider(
             reader,
-            &read_agent_run_ids(reader, &session_id, &agent_id)?,
+            &read_agent_run_ids(reader, &session_id, &agent_id, bound)?,
             &provider,
         )?)
     })
@@ -77,16 +80,17 @@ pub async fn read_agent_leg(
 /// not read.
 pub async fn read_lead_leg(
     pool: &DatabaseReadPool,
+    read_damaged_from_sequence: &DamagedFromSequenceReader,
     session_id: SessionId,
 ) -> Result<Option<RuntimeBinding>, RuntimeBindingStoreError> {
+    let bound = session_read_bound(read_damaged_from_sequence, &session_id, None);
     pool.read(ReadLength::Short, move |reader| {
-        // Past every event: the lead's binding as its whole log leaves it.
-        let Some(lead) = read_session_lead(reader, &session_id, i64::MAX)? else {
+        let Some(lead) = read_session_lead(reader, &session_id, bound)? else {
             return Ok(None);
         };
         Ok(read_newest_resumable_binding_on_provider(
             reader,
-            &read_agent_run_ids(reader, &session_id, &lead.agent_id)?,
+            &read_agent_run_ids(reader, &session_id, &lead.agent_id, bound)?,
             &lead.binding.provider_name,
         )?)
     })

@@ -22,8 +22,7 @@ use sidekicks_provider::driver::{
 };
 use sidekicks_provider::git_folder::sweep::GitFolderSweep;
 use sidekicks_queue::provider_session::{
-    GitFolderReadError, ProviderSessionGitFolderReader, ProviderSessionOpening,
-    ProviderSessionOpeningComposer,
+    GitFolderReadError, ProviderSessionGitFolderReader, ProviderSessionOpeningComposer,
 };
 use sidekicks_session::directory::provider_port::{
     SessionDirectoryProviderPort, SessionDirectoryProviderPortDeps, SessionGitFolder,
@@ -206,30 +205,25 @@ impl SessionSpawnContextResolver for SweptSpawnContexts {
 
 // A session's opening as `port` composes it, each binding's function legs among it.
 fn compose_opening(port: Arc<SessionDirectoryProviderPort>) -> ProviderSessionOpeningComposer {
-    Arc::new(move |session_id, provider_account_id, tool_servers| {
+    Arc::new(move |session_id, lead, provider_account_id, tool_servers| {
         let port = Arc::clone(&port);
         async move {
-            let opening = port
-                .compose_opening(session_id, provider_account_id, tool_servers)
-                .await?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(ProviderSessionOpening {
-                provider: opening.provider,
-                git_folder: opening.git_folder,
-                create_params: opening.create_params,
-                function_legs_for: opening.function_legs_for,
-            })
+            port.compose_opening(session_id, lead, provider_account_id, tool_servers)
+                .await
+                .map_err(Into::into)
         }
         .boxed()
     })
 }
 
-// A session's git folder as `port` reads it, unavailable where the port says the session has none.
+// A plain mount has no extra writable root. An unavailable folder still refuses the move.
 fn read_git_folder(port: Arc<SessionDirectoryProviderPort>) -> ProviderSessionGitFolderReader {
     Arc::new(move |session_id| {
         let port = Arc::clone(&port);
         async move {
             match port.read_git_folder(session_id).await {
-                Ok(SessionGitFolder::Available(git_folder)) => Ok(git_folder),
+                Ok(SessionGitFolder::Available(git_folder)) => Ok(Some(git_folder)),
+                Ok(SessionGitFolder::Plain) => Ok(None),
                 Ok(SessionGitFolder::Unavailable(why)) => {
                     Err(GitFolderReadError::Unavailable(Box::new(why)))
                 }

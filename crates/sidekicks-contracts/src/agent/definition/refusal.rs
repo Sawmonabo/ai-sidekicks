@@ -69,16 +69,6 @@ macro_rules! agent_definition_resolution_refused_details {
                 #[schemars(with = "crate::agent::definition::refusal::NullableProviderToken")]
                 model_id: Option<$crate::agent::definition::binding::ProviderToken>,
             },
-            /// The stored effort and the efforts the model publishes.
-            EffortUnsupported {
-                /// The definition.
-                $(#[$id_meta])*
-                definition_id: $definition_id,
-                /// The stored effort.
-                effort: $crate::agent::definition::binding::ProviderToken,
-                /// The model's efforts.
-                effort_levels: Vec<$crate::agent::definition::binding::ProviderToken>,
-            },
             /// The pinned account this machine no longer holds.
             AccountUnavailable {
                 /// The definition.

@@ -359,7 +359,7 @@ pub(crate) fn build_claude_spawn_binding(
 }
 
 /// Refuses a run admitted against another realization than its session's process runs: the
-/// posture's credential list and writable roots as the session runs at now, which a live level
+/// level, credential list and writable roots the session runs at now, which a live level
 /// move sends the running process, and the output schema, which Claude Code binds when it starts.
 /// Each axis the run declares nothing on is free. Fails with `ExecutionPostureMismatch`,
 /// `OutputSchemaUnbound` or `OutputSchemaMismatch`.

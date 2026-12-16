@@ -2,10 +2,11 @@
 // path the daemon checks, and `Cancel` beside `Convert to project`. A refusal stands under the
 // field; a conversion closes the form, and the session's own listing then reads as a project.
 
-import { useState } from "react";
+import { useId, useLayoutEffect, useRef, useState } from "react";
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
+import { AttachWarning } from "#renderer/components/AttachConfirm/AttachWarning.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
@@ -23,14 +24,34 @@ export function ConvertToProjectForm(props: ConvertToProjectFormProps): React.JS
   const [path, setPath] = useState("");
   const [refusal, setRefusal] = useState<ExtendedRefusal | undefined>(undefined);
   const [isConverting, setIsConverting] = useState(false);
-  // One key per opened form, so a repeated press is one conversion.
-  const [idempotencyKey] = useState(() => crypto.randomUUID());
+  // Retry the same request with its original key until the person changes the destination.
+  const [idempotencyKey, setIdempotencyKey] = useState(() => crypto.randomUUID());
+  const warningId = useId();
+  const field = useRef<HTMLInputElement>(null);
+  const canConvert = !isConverting && path.trim().length > 0;
+  useLayoutEffect(() => {
+    field.current?.focus();
+  }, []);
   return (
     <form
       className="meridian-composer-convert"
+      aria-label="Convert to project"
+      onKeyDown={(event) => {
+        if (event.key === "Escape" && !event.defaultPrevented) {
+          event.preventDefault();
+          event.stopPropagation();
+          if (!isConverting) {
+            props.onClose();
+          }
+        }
+      }}
       onSubmit={(event) => {
         event.preventDefault();
+        if (!canConvert) {
+          return;
+        }
         setIsConverting(true);
+        setRefusal(undefined);
         void callDaemon(props.bridge, "session.convert", {
           sessionId: props.sessionId,
           path,
@@ -48,20 +69,37 @@ export function ConvertToProjectForm(props: ConvertToProjectFormProps): React.JS
       <p className="meridian-composer-convert__line">Copies chat files to the repo</p>
       <input
         className="meridian-composer-convert__path"
-        aria-label="Repository folder"
+        ref={field}
+        aria-label="Project folder"
+        autoComplete="off"
+        spellCheck={false}
+        readOnly={isConverting}
         value={path}
         onChange={(event) => {
+          if (refusal !== undefined) {
+            setRefusal(undefined);
+            setIdempotencyKey(crypto.randomUUID());
+          }
           setPath(event.target.value);
         }}
       />
+      <div className="meridian-composer-convert__line">
+        <AttachWarning id={warningId} count={1} />
+      </div>
       {refusal === undefined ? null : <InlineRefusal {...refusal} />}
-      <button type="button" className="meridian-clickable-word" onClick={props.onClose}>
+      <button
+        type="button"
+        className="meridian-clickable-word"
+        disabled={isConverting}
+        onClick={props.onClose}
+      >
         Cancel
       </button>
       <button
         type="submit"
         className="meridian-clickable-word"
-        disabled={isConverting || path.trim().length === 0}
+        aria-describedby={warningId}
+        disabled={!canConvert}
       >
         Convert to project
       </button>

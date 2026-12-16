@@ -1,12 +1,7 @@
-// Drafts: user-authored text, held in this window's memory and nowhere else.
-//
-// This class is deliberately not built on `UiStateStore`, whose write chokepoint refuses prose,
-// so no caller can reach a durable byte with a draft in hand. It imports nothing and must stay
-// that way: acquiring an adapter here is the first move of persisting a draft. A durable copy
-// would need encrypted storage the renderer does not have, and an IndexedDB copy would put a
-// person's prose in an unencrypted origin-scoped database outside every erasure selector.
-//
-// The live ceiling drops the least-recently-typed draft, and its subscribers hear `undefined`.
+// An unsent draft lives only in its window. A new session's picks and unanswered start survive
+// an empty line and leave with the view's draft at promotion or eviction.
+
+import { HeldValues } from "./session/held-values.js";
 
 /** One composer's unsent text, keyed by the view that owns the composer. */
 export interface DraftEntry {
@@ -18,9 +13,7 @@ export interface DraftEntry {
 /** How a draft store reads time and how many drafts it holds. */
 export interface DraftStoreOptions {
   /**
-   * The reading the eviction order uses. A bare callback rather than the console's `Clock`
-   * seam, because this module must import nothing; no timer is armed here, so a frozen clock
-   * has nothing to count.
+   * The reading used to stamp edits and order eviction.
    */
   readonly now?: () => number;
   /**
@@ -35,7 +28,14 @@ export interface DraftStoreOptions {
 
 /** This window's unsent composer text, held in memory and never written anywhere. */
 export class DraftStore {
-  readonly #draftsByKey = new Map<string, DraftEntry>();
+  readonly #draftsByKey = new Map<
+    string,
+    {
+      readonly entry?: DraftEntry;
+      readonly values?: HeldValues;
+      readonly updatedAt: number;
+    }
+  >();
   readonly #subscribersByKey = new Map<string, Set<(draft: DraftEntry | undefined) => void>>();
   readonly #now: () => number;
   readonly #maximumDraftCount: number;
@@ -52,24 +52,60 @@ export class DraftStore {
   }
 
   public read(draftKey: string): DraftEntry | undefined {
-    return this.#draftsByKey.get(draftKey);
+    return this.#draftsByKey.get(draftKey)?.entry;
   }
 
-  /** Set or clear one composer's text. Empty text removes the entry entirely. */
+  /** Allocate the picked view's in-memory state, shared by its controls and its composer. */
+  public newSession(draftId: string): HeldValues {
+    const existing = this.peekNewSession(draftId);
+    if (existing !== undefined) {
+      return existing;
+    }
+    const values = new HeldValues();
+    this.#draftsByKey.set(draftId, { values, updatedAt: this.#now() });
+    this.#evictOldestBeyondCeiling();
+    return values;
+  }
+
+  /** A stale address cannot open another draft. */
+  public peekNewSession(draftId: string): HeldValues | undefined {
+    return this.#draftsByKey.get(draftId)?.values;
+  }
+
+  /** Drop the picked view once its message belongs to the new session. */
+  public discardNewSession(draftId: string): void {
+    if (this.#draftsByKey.delete(draftId)) {
+      this.#notify(draftId);
+    }
+  }
+
+  /** Set or clear the line while keeping the view's other picks. */
   public write(draftKey: string, text: string): void {
     if (text.length === 0) {
       this.clear(draftKey);
       return;
     }
-    this.#draftsByKey.set(draftKey, { draftKey, text, updatedAt: this.#now() });
+    const updatedAt = this.#now();
+    this.#draftsByKey.set(draftKey, {
+      ...this.#draftsByKey.get(draftKey),
+      entry: { draftKey, text, updatedAt },
+      updatedAt,
+    });
     this.#evictOldestBeyondCeiling();
     this.#notify(draftKey);
   }
 
   public clear(draftKey: string): void {
-    if (this.#draftsByKey.delete(draftKey)) {
-      this.#notify(draftKey);
+    const held = this.#draftsByKey.get(draftKey);
+    if (held?.entry === undefined) {
+      return;
     }
+    if (held.values === undefined) {
+      this.#draftsByKey.delete(draftKey);
+    } else {
+      this.#draftsByKey.set(draftKey, { values: held.values, updatedAt: this.#now() });
+    }
+    this.#notify(draftKey);
   }
 
   /** Per-composer subscription, so typing in one composer re-renders only that one. */
@@ -101,17 +137,16 @@ export class DraftStore {
     while (this.#draftsByKey.size > this.#maximumDraftCount) {
       let oldestKey: string | undefined;
       let oldestUpdatedAt = Number.POSITIVE_INFINITY;
-      for (const entry of this.#draftsByKey.values()) {
+      for (const [key, entry] of this.#draftsByKey) {
         if (entry.updatedAt < oldestUpdatedAt) {
           oldestUpdatedAt = entry.updatedAt;
-          oldestKey = entry.draftKey;
+          oldestKey = key;
         }
       }
       if (oldestKey === undefined) {
         return;
       }
-      this.#draftsByKey.delete(oldestKey);
-      this.#notify(oldestKey);
+      this.discardNewSession(oldestKey);
     }
   }
 
@@ -120,7 +155,7 @@ export class DraftStore {
     if (listeners === undefined) {
       return;
     }
-    const draft = this.#draftsByKey.get(draftKey);
+    const draft = this.read(draftKey);
     for (const listener of listeners) {
       listener(draft);
     }

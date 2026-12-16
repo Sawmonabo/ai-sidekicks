@@ -8,7 +8,7 @@ use std::path::Path;
 
 use serde_json::Value;
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceId};
+use sidekicks_contracts::repo::mount::{ExecutionMode, VcsType, WorkspaceId};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::PathRules;
 use sidekicks_std::file::bounded_read::read_within_ceiling;
@@ -19,7 +19,7 @@ use crate::errors::{
     WorkspaceRefusal, WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind,
 };
 use crate::projector::FilesystemPathProbe;
-use crate::service::WorkspaceServiceError;
+use crate::service::{AttachedMount, WorkspaceServiceError};
 
 /// The JSON path in `repo_mounts.metadata` of the mount's identity anchor: the git common folder,
 /// each link resolved, that its attach recorded.
@@ -101,14 +101,15 @@ pub(crate) fn assert_absolute_execution_root(
     })
 }
 
-/// Refuses a worktree on a chat's managed mount, the one mode rule: a chat works only in its own
-/// folder. Fails with [`WorkspaceRefusal::ModeUnsupported`].
+/// Refuses a worktree on a chat's managed folder or a project without Git.
 pub(crate) fn assert_mode_offered(
     execution_mode: ExecutionMode,
-    is_managed_mount: bool,
+    mount: &AttachedMount,
 ) -> Result<(), WorkspaceRefusal> {
     match execution_mode {
-        ExecutionMode::ProvisionedWorktree if is_managed_mount => {
+        ExecutionMode::ProvisionedWorktree
+            if mount.managed_session_id.is_some() || mount.vcs_type == VcsType::None =>
+        {
             Err(WorkspaceRefusal::ModeUnsupported { execution_mode })
         }
         ExecutionMode::ProvisionedWorktree | ExecutionMode::BoundRoot => Ok(()),

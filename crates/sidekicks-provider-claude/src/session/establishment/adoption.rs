@@ -13,7 +13,6 @@ use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::port::tool_server_route::ToolServerConversation;
 use sidekicks_provider::tool_call_arguments::ToolCallArgumentStore;
-use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{SetOnce, watch};
 
 use super::callback_binding::ClaudeCallbackBinding;
@@ -24,7 +23,6 @@ use crate::delivery::file_tool_writes::ClaudeFileToolWrites;
 use crate::delivery::mcp_tasks::restore::ClaudeKeptCallsSource;
 use crate::delivery::stream::ClaudeSessionStream;
 use crate::goals::file::{ClaudeGoalFile, ClaudeGoalFork, ClaudeProcessGoal};
-use crate::hooks::helper_limit::{ClaudeHelperLimit, ClaudeHelperProcess, answer_admitted_starts};
 use crate::inbox::listener::ClaudeSessionInboxes;
 use crate::session::arrivals::task::ClaudeSessionTask;
 use crate::session::arrivals::{
@@ -345,8 +343,7 @@ impl ClaudeSessionEstablishment {
         self.task_services
             .idle_sleep
             .note_awake(session_id, &live.channel, began_at);
-        self.adopt(&live, stream, band, receiver, level_reports, &started)
-            .await;
+        self.adopt(&live, stream, band, receiver, level_reports, &started);
         self.task_services.ignored_settings.follow(
             ClaudeSettingsWatch::new(
                 session_id,
@@ -370,10 +367,8 @@ impl ClaudeSessionEstablishment {
         Ok(started.spawned_version)
     }
 
-    // The adopted process's stream and task; the helper limit counts the helpers its routing
-    // `band` holds beside any copy's, and an interrupt reads there the helpers the session waits
-    // on. The follow of Claude Code's own mode moves reads `level_reports`, made with the record.
-    async fn adopt(
+    // Register the routing band before the process's task starts handling frames.
+    fn adopt(
         &self,
         live: &Arc<LiveClaudeSession>,
         stream: Arc<ClaudeSessionStream>,
@@ -395,7 +390,7 @@ impl ClaudeSessionEstablishment {
         self.handshakes.forget_handshake(session_id);
         self.task_services
             .interventions
-            .register_routing_band(session_id, Arc::clone(&band));
+            .register_routing_band(session_id, band);
         self.handshakes.hold_fast_mode(
             session_id,
             &live.provider_session_id,
@@ -406,17 +401,6 @@ impl ClaudeSessionEstablishment {
             &live.provider_session_id,
             &started.initialize.commands,
         );
-        if let Some(limit) =
-            ClaudeHelperLimit::limit_of(live.spawn_bound_legs.subagent_policy.as_ref())
-        {
-            let process = ClaudeHelperProcess {
-                band,
-                channel: Arc::clone(&live.channel),
-                account: live.account.clone(),
-            };
-            let admitted = lock(&self.helpers).limit_session(&session_id, limit, process);
-            answer_admitted_starts(&session_id, admitted).await;
-        }
         let account = stream.account();
         let mut task =
             ClaudeSessionTask::new(Arc::clone(&self.task_services), Arc::clone(live), stream);

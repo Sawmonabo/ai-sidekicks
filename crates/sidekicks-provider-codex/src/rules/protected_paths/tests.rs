@@ -5,7 +5,7 @@ use sidekicks_contracts::provider::settings::rules::ProviderProtectedPath;
 use sidekicks_platforms::PathRules;
 
 use super::{HomeReplies, list_home_rows};
-use crate::config_read::permission_profiles::CodexFolderPermissions;
+use crate::config_read::permission_profiles::CodexPermissionRequirements;
 use crate::rules::RULE_EVALUATION_TIME_LIMIT;
 use crate::rules::listing::test_machine::{TRUSTED_MOUNT, file_path, mount, pattern};
 use crate::rules::listing::{CodexRuleListingSources, CodexRuleProject};
@@ -14,12 +14,11 @@ const USER_FILE: &str = "/home/person/.codex/config.toml";
 const PROJECT_FOLDER: &str = "/work/app";
 const PROJECT_DOT_CODEX: &str = "/work/app/.codex";
 
-// Codex reports `team` active, which extends `base`, which extends Codex's own `:workspace`: the
+// Managed requirements select `team` over a project sandbox and a disallowed profile. The
 // list holds `base`'s scoped deny under `team`'s own scoped table and `team`'s `~/.ssh`, each
 // named by the user file, no `~/.aws`, which `team` reads again, and the project layer's deny
 // under the project, named by its own file. Killed by a built-in parent refused, by a child not
-// laid over its parent, by a row named by another layer than its origin, and by the profile Codex
-// reports active ignored.
+// laid over its parent, by the wrong origin or by ignoring the managed selection.
 #[test]
 fn lists_the_active_profiles_denies_over_its_parents_each_named_by_its_layer() {
     let projects = [CodexRuleProject {
@@ -35,17 +34,18 @@ fn lists_the_active_profiles_denies_over_its_parents_each_named_by_its_layer() {
     };
     let home_reply = home_reply();
     let project_reply = project_reply(&home_reply);
-    let folder = |reply: Value| CodexFolderPermissions {
-        reply: serde_json::from_value(reply).expect("the reply reads"),
-        active_profile: Some("team".to_owned()),
-    };
     let replies = HomeReplies {
-        home: folder(home_reply),
-        projects: vec![folder(project_reply)],
+        home: serde_json::from_value(home_reply).expect("the home reply reads"),
+        projects: vec![serde_json::from_value(project_reply).expect("the project reply reads")],
     };
+    let requirements: CodexPermissionRequirements = serde_json::from_value(json!({
+        "allowedPermissionProfiles": {"base": false, "team": true},
+        "defaultPermissions": "team",
+    }))
+    .expect("the requirements read");
 
     let mut rows = Vec::new();
-    list_home_rows(&mut rows, &sources, &replies).expect("the protected paths list");
+    list_home_rows(&mut rows, &sources, &replies, &requirements).expect("the protected paths list");
 
     let global = |text: &str| ProviderProtectedPath::Global {
         pattern: pattern(text),
@@ -67,7 +67,7 @@ fn lists_the_active_profiles_denies_over_its_parents_each_named_by_its_layer() {
     }
 }
 
-// The reply for no folder: the user layer selects `team` and defines both profiles, each member
+// The reply for no folder: the user layer selects `base` and defines both profiles, each member
 // Codex does not set `null`, and every leaf named by the user layer.
 fn home_reply() -> Value {
     let user = json!({"type": "user", "file": USER_FILE, "profile": null});
@@ -92,7 +92,7 @@ fn home_reply() -> Value {
     .collect();
     json!({
         "config": {
-            "default_permissions": "team",
+            "default_permissions": "base",
             "permissions": {
                 "base": profile(":workspace", &json!({
                     "glob_scan_max_depth": 4,
@@ -108,6 +108,7 @@ fn home_reply() -> Value {
             },
         },
         "origins": origins,
+        "layers": [{"name": user, "version": "sha256:user", "config": {"default_permissions": "base"}}],
     })
 }
 
@@ -115,6 +116,11 @@ fn home_reply() -> Value {
 fn project_reply(home_reply: &Value) -> Value {
     let mut reply = home_reply.clone();
     let project = json!({"type": "project", "dotCodexFolder": PROJECT_DOT_CODEX});
+    reply["config"]["sandbox_mode"] = json!("read-only");
+    reply["origins"]["sandbox_mode"] = json!({"name": project, "version": "sha256:project"});
+    reply["layers"].as_array_mut().expect("the layers are listed").insert(0, json!({
+        "name": project, "version": "sha256:project", "config": {"sandbox_mode": "read-only"},
+    }));
     reply["config"]["permissions"]["team"]["filesystem"]["/srv/app-secrets"] = json!("deny");
     reply["origins"]["permissions.team.filesystem./srv/app-secrets"] =
         json!({"name": project, "version": "sha256:project"});

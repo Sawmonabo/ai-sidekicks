@@ -38,6 +38,7 @@ impl ClaudeSessionControls {
         let live = self.run_start.live_session(session_id)?;
         require_review_skill(&self.run_start, &live)?;
         if target == SessionReviewTarget::Staged {
+            self.run_start.apply_turn_settings(&live, params).await?;
             let run = ClaudeBoundRun {
                 run_id: params.run_id,
                 binding_id: opening.binding_id.clone(),

@@ -4,16 +4,13 @@
 
 import type { PreviewPage, PreviewPageListFrame } from "@ai-sidekicks/contracts/preview/methods";
 
-import type { ReadingState } from "#renderer/lib/partial-read.js";
+import type { PreviewReading } from "./types.js";
 
 /**
  * What the pane knows about the session's pages right now. Like `NavigationReading`, an ended
  * subscription carries no last frame, so the strip never offers close controls over gone pages.
  */
-export type PageListReading =
-  | Extract<ReadingState, { readonly kind: "reading" }>
-  | (Extract<ReadingState, { readonly kind: "served" }> & { readonly frame: PreviewPageListFrame })
-  | { readonly kind: "ended" };
+export type PageListReading = PreviewReading<{ readonly frame: PreviewPageListFrame }>;
 
 /**
  * The pages a served reading carries, else none. An empty array means both "owns no pages" and

@@ -281,7 +281,7 @@ async fn only_a_relaunch_opens_status_legs_and_a_composed_resume_opens_none() {
 
     let stored = opening
         .sessions
-        .compose_resume(opening.session_id, &leg, mint_runtime_binding_id())
+        .compose_resume(opening.session_id, &leg, mint_runtime_binding_id(), None)
         .await
         .expect("the stored resume composes");
     assert_eq!(
@@ -291,7 +291,7 @@ async fn only_a_relaunch_opens_status_legs_and_a_composed_resume_opens_none() {
     );
     let side_question = opening
         .sessions
-        .side_question_source(opening.session_id)
+        .read_stored_resume(opening.session_id)
         .await
         .expect("the side question's source composes")
         .expect("the session ran");

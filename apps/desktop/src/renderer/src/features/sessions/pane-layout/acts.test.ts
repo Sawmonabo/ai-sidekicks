@@ -7,7 +7,7 @@ import type { Announce } from "#renderer/components/LiveAnnouncer/announcer.js";
 import { PaneLayoutStore } from "./store.js";
 import { paneLayoutActsOn, type PaneLayoutActs } from "./acts.js";
 import { type DaemonReply } from "#renderer/services/daemon/reply.js";
-import { type InspectedCheckout } from "../services/session-workspace.js";
+import { type InspectedCheckout } from "#renderer/services/daemon/session/workspace.js";
 
 const WORKTREE = { kind: "worktree", id: "worktree-01" } as const;
 

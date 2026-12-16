@@ -35,7 +35,8 @@ use super::{
     CLAUDE_SHARED_SETTINGS_FILE, ClaudeRulesError, local_settings_path, refused,
     remove_list_entries, settings_path,
 };
-use crate::mcp::config::ClaudePersonConfigFiles;
+use crate::mcp::config::trust::TRUST_MEMBER;
+use crate::mcp::config::{ClaudePersonConfigFiles, PROJECTS_MEMBER};
 use crate::session::settings_file::{
     ClaudeSettingsFileError, hold_settings_file, list_managed_settings_files,
     read_claude_settings_json, refuse_unread_settings,
@@ -69,6 +70,8 @@ pub(crate) struct ClaudeRuleListingSources<'a> {
     pub(crate) managed_settings_folder: Option<&'a Path>,
     /// The person's own home, whose settings file holds their user-level rules.
     pub(crate) person: ClaudeRuleHome<'a>,
+    /// The process's account config, where Claude Code records project trust.
+    pub(crate) account_config: &'a Path,
     /// The attached projects.
     pub(crate) projects: &'a [ClaudeRuleProject<'a>],
     /// The place the files are in; absent on a computer without a WSL 2 distribution.
@@ -86,13 +89,14 @@ struct ListedRule {
 struct RuleFile {
     scope: Option<ProviderStandingRuleScope>,
     file: PathBuf,
+    accepts_allow: bool,
 }
 
 /// Every entry of `permissions.allow`, `deny` and `ask` in the managed settings, under no scope,
 /// the person's own settings file, read once for every account, and each project's shared and
-/// local ones, one row per entry, its decision the list's name. Fails as a file or the managed
-/// drop-in folder cannot be read, a file is not a strict JSON object of Claude Code's shape, or an
-/// entry does not fit the list.
+/// local ones, with repository grants only where Claude Code records trust. Fails if a file or
+/// the managed drop-in folder cannot be read, a file is not a strict JSON object of Claude Code's
+/// shape, or an entry does not fit the list.
 pub(crate) async fn list_claude_standing_rules(
     sources: &ClaudeRuleListingSources<'_>,
 ) -> Result<Vec<ProviderStandingRule>, ClaudeRulesError> {
@@ -142,6 +146,9 @@ async fn list_rules(
         };
         let source_path = filesystem_path(&rule_file.file)?;
         for list in STANDING_RULE_LISTS {
+            if list == "allow" && !rule_file.accepts_allow {
+                continue;
+            }
             for text in read_string_list(&settings, &["permissions"], list, &rule_file.file)? {
                 let rule_id = mint_standing_rule_id(
                     sources.place,
@@ -182,18 +189,36 @@ async fn rule_files(
     let mut files: Vec<RuleFile> = read_managed_settings_files(sources)
         .await?
         .into_iter()
-        .map(|file| RuleFile { scope: None, file })
+        .map(|file| RuleFile {
+            scope: None,
+            file,
+            accepts_allow: true,
+        })
         .collect();
     files.push(RuleFile {
         scope: Some(ProviderStandingRuleScope::PersonHome {}),
         file: resolve_home_settings(&sources.person).await,
+        accepts_allow: true,
     });
+    let account = read_strict_settings(sources.account_config).await?;
     for project in sources.projects {
-        for file in project_settings_files(project.folder) {
+        let key = filesystem_path(project.folder)?;
+        let record = account
+            .as_ref()
+            .and_then(|config| config.get(PROJECTS_MEMBER))
+            .and_then(|projects| projects.get(key.as_str()));
+        let is_trusted =
+            record.and_then(|project| project.get(TRUST_MEMBER)) == Some(&Value::Bool(true));
+        // Claude Code also gates local grants once it reports that file tracked by Git.
+        let is_tracked = record.and_then(|project| project.get("localSettingsSeenGitTracked"))
+            == Some(&Value::Bool(true));
+        let [shared, local] = project_settings_files(project.folder);
+        for (file, accepts_allow) in [(shared, is_trusted), (local, is_trusted || !is_tracked)] {
             files.push(RuleFile {
                 scope: Some(ProviderStandingRuleScope::Project {
                     repo_mount_id: project.repo_mount_id,
                 }),
+                accepts_allow,
                 file,
             });
         }

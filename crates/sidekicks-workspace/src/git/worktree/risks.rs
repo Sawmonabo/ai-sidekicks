@@ -97,11 +97,12 @@ pub(crate) async fn read_removal_risk_reading(
     })
 }
 
-/// Whether a plain removal would lose anything: uncommitted, ignored or unpushed work.
+/// Whether a plain removal would discard work or move a session.
 pub(crate) fn has_something_to_lose(risks: &WorktreeRemovalRisks) -> bool {
     risks.uncommitted_file_count.get() > 0
         || risks.ignored_file_count.get() > 0
         || risks.unpushed_commit_count.get() > 0
+        || !risks.occupying_session_ids.is_empty()
 }
 
 // Each porcelain entry with its status code, a rename's or copy's source path joined to it after

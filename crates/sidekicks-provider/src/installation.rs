@@ -23,7 +23,9 @@ use sidekicks_store::database::sql_list::sql_list_of_every;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
-use sidekicks_store::database::stored_column::{StoredJsonFault, place_column, text_column};
+use sidekicks_store::database::stored_column::{
+    StoredJsonFault, optional_text_column, place_column, text_column,
+};
 
 use crate::driver::schema::printed_version_bound;
 
@@ -274,6 +276,34 @@ pub fn read_place_reading(
         .prepare_cached(SELECT_READING_SQL)?
         .query_row(params![provider.as_str(), place_value(place)], |row| {
             reading_of_row(provider, row)
+        })
+        .optional()
+}
+
+/// The native command's last check. Until a dedicated check has run, the driver's own report
+/// provides its installed version and the time that version was recorded.
+pub fn read_native_installation(
+    connection: &Connection,
+    provider: &ProviderId,
+) -> rusqlite::Result<Option<(ProviderInstallation, WireInstant)>> {
+    if let Some(reading) = read_place_reading(connection, provider, None)? {
+        return Ok(Some((reading.installation, reading.checked_at)));
+    }
+    connection
+        .prepare_cached(
+            "SELECT cli_version_raw, cli_version_semver, refreshed_at
+               FROM driver_contract_meta
+              WHERE provider_name = ?1 AND cli_version_raw IS NOT NULL",
+        )?
+        .query_row([provider.as_str()], |row| {
+            Ok((
+                ProviderInstallation::Installed {
+                    raw_version: text_column(row, 0, ProviderVersion::new)?,
+                    parsed_version: optional_text_column(row, 1, ProviderVersion::new)?,
+                    latest_version: None,
+                },
+                text_column(row, 2, WireInstant::try_from)?,
+            ))
         })
         .optional()
 }

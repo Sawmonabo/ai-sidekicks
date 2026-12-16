@@ -1,0 +1,416 @@
+import { Menu } from "@base-ui/react/menu";
+import type { ReactNode } from "react";
+
+import type { ProviderModel } from "@ai-sidekicks/contracts/provider/driver/capabilities";
+import type {
+  ProviderLeadReadResponse,
+  ProviderModelReport,
+} from "@ai-sidekicks/contracts/provider/driver/methods";
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
+import type {
+  PermissionLevel,
+  SessionMode,
+} from "@ai-sidekicks/contracts/session/controls/methods";
+import type {
+  ObservedProviderOption,
+  ProviderOptionSetting,
+  ProviderSessionOption,
+} from "@ai-sidekicks/contracts/provider/declaration";
+
+import { ComposerChip } from "../ComposerChip/ComposerChip.js";
+import { Glyph } from "../Glyph/Glyph.js";
+import { HoverLabel } from "../HoverLabel/HoverLabel.js";
+import { Nothing } from "../Nothing/Nothing.js";
+import { OverlayMenuPopup } from "../OverlayPopups/OverlayMenuPopup.js";
+import { SpeedChip } from "../SpeedChip/SpeedChip.js";
+import { useModelLabel } from "#renderer/hooks/useModelLabel.js";
+import { refusalWords } from "#renderer/lib/code-words.js";
+import {
+  modelKeyOf,
+  modelLabel,
+  type DriverCatalogReading,
+} from "#renderer/lib/provider-binding/driver-catalog.js";
+import { formatCount } from "#renderer/lib/wire/figures.js";
+import { GLYPH_SIZE_CHROME } from "#renderer/styles/glyphs.js";
+import { Switch } from "../Switch/Switch.js";
+
+import "./LeadControls.css";
+
+/** A draft or session's model, effort, speed, mode and permissions as its reads arrive. */
+export function LeadControls(props: LeadControlsProps): React.JSX.Element {
+  const { onEffort, disabled, permissionLevel, sessionMode, resolved, model } = props;
+  const effort = props.effort ?? "auto";
+  const isPlan = sessionMode === "plan";
+  const options = props.options;
+  const available =
+    props.provider === undefined
+      ? []
+      : props.sectionOf(props.provider).sessionOptions.flatMap((option) => {
+          const observed = options?.observed.find((entry) => entry.id === option.id);
+          return observed?.isAvailable ? [{ option, observed }] : [];
+        });
+  const effortLabel = [
+    effortWord(effort),
+    ...available.flatMap(({ option, observed }) => {
+      if (option.control.control === "switch") {
+        return observed.value ? [option.label] : [];
+      }
+      return option.control.options
+        .filter((row) => row.value === observed.value)
+        .map((row) => row.label);
+    }),
+  ].join(" · ");
+  return (
+    <>
+      <ModelControl {...props} />
+      {onEffort !== undefined && (model?.effortLevels?.length || available.length > 0) ? (
+        <ChoiceMenu
+          name="Effort"
+          word={effortLabel}
+          disabled={disabled}
+          value={effort}
+          after={
+            options === undefined || !available.length ? null : (
+              <>
+                <Menu.Separator className="meridian-lead-controls__rule" />
+                {available.map(({ option, observed }) => (
+                  <EffortOption
+                    key={option.id}
+                    option={option}
+                    observed={observed}
+                    choose={options.choose}
+                  />
+                ))}
+              </>
+            )
+          }
+        >
+          {model?.effortLevels?.map((level) => (
+            <Choice
+              key={level}
+              value={level}
+              word={effortWord(level)}
+              choose={() => onEffort(level)}
+            />
+          ))}
+        </ChoiceMenu>
+      ) : null}
+      <SpeedChip
+        model={model}
+        levels={props.speedLevels}
+        chosenLevel={props.outputSpeed}
+        disabled={disabled || onEffort === undefined}
+        onChange={props.onSpeed}
+      />
+      {sessionMode === undefined ? null : (
+        <ComposerChip
+          name="Mode"
+          value={
+            <>
+              <Glyph name={isPlan ? "checklist" : "hammer"} size={GLYPH_SIZE_CHROME} />
+              {isPlan ? "Plan" : "Build"}
+            </>
+          }
+        >
+          {(content) => (
+            <button
+              type="button"
+              className="meridian-composer-chip"
+              disabled={disabled}
+              onClick={() => props.onMode(isPlan ? "build" : "plan")}
+            >
+              {content}
+            </button>
+          )}
+        </ComposerChip>
+      )}
+      {resolved === undefined ? null : (
+        <ChoiceMenu
+          name="Permission level"
+          word={permissionLevel === undefined ? "Choose level" : LEVEL_WORDS[permissionLevel]}
+          value={permissionLevel}
+          disabled={disabled}
+        >
+          {PERMISSION_ORDER.map((level) => {
+            const sandbox = level === "sandboxed";
+            const reason = sandbox ? resolved.sandboxUnavailableReason : undefined;
+            if (reason === undefined && !resolved.modes.includes(level)) {
+              return null;
+            }
+            const isWaiting =
+              level === permissionLevel &&
+              resolved.waitingChanges?.some((change) => change.kind === "levelMoved");
+            return (
+              <Choice
+                key={level}
+                value={level}
+                word={LEVEL_WORDS[level]}
+                disabled={reason !== undefined}
+                note={reason ?? permissionNote(level, resolved.additionalWritableFolders.length)}
+                hover={
+                  reason ?? (sandbox ? resolved.additionalWritableFolders.join("\n") : undefined)
+                }
+                hasWaitingChange={isWaiting}
+                choose={() => props.onPermission(level)}
+              />
+            );
+          })}
+        </ChoiceMenu>
+      )}
+    </>
+  );
+}
+
+interface LeadControlsProps {
+  readonly onModel: (provider: ProviderId, model: ProviderModel) => void;
+  readonly onEffort: ((level: string) => void) | undefined;
+  readonly onSpeed: (speed: string) => void;
+  readonly onMode: (mode: SessionMode) => void;
+  readonly onPermission: (level: PermissionLevel) => void;
+  readonly outputSpeed: string | undefined;
+  readonly options?: {
+    readonly observed: readonly ObservedProviderOption[];
+    readonly choose: (setting: ProviderOptionSetting) => void;
+  };
+  readonly isDraft: boolean;
+  readonly provider: ProviderId | undefined;
+  readonly model: ProviderModel | undefined;
+  readonly modelId: string | undefined;
+  readonly largerWindow: number | undefined;
+  readonly effort: string | null;
+  readonly speedLevels: readonly string[] | undefined;
+  readonly permissionLevel: PermissionLevel | undefined;
+  readonly sessionMode: SessionMode | undefined;
+  readonly resolved: ProviderLeadReadResponse | undefined;
+  readonly catalog: DriverCatalogReading | undefined;
+  readonly sectionOf: (provider: ProviderId) => ProviderSection;
+  readonly hasFailed: boolean;
+  readonly disabled: boolean;
+  readonly retryCatalog: (() => void) | undefined;
+  readonly manageProviders: () => void;
+}
+
+function EffortOption(props: {
+  readonly option: ProviderSessionOption;
+  readonly observed: ObservedProviderOption;
+  readonly choose: (setting: ProviderOptionSetting) => void;
+}): React.JSX.Element {
+  const { option, observed, choose } = props;
+  if (option.control.control === "switch") {
+    return (
+      <Menu.CheckboxItem
+        className="meridian-lead-controls__choice"
+        checked={observed.value === true}
+        onCheckedChange={(value) => choose({ id: option.id, value })}
+        closeOnClick
+      >
+        {option.label}
+        <span inert>
+          <Switch
+            checked={observed.value === true}
+            onCheckedChange={(value) => choose({ id: option.id, value })}
+          />
+        </span>
+      </Menu.CheckboxItem>
+    );
+  }
+  return (
+    <Menu.RadioGroup value={observed.value} aria-label={option.label}>
+      <Menu.GroupLabel className="meridian-lead-controls__heading">{option.label}</Menu.GroupLabel>
+      {option.control.options.map((row) => (
+        <Choice
+          key={row.value}
+          word={row.label}
+          value={row.value}
+          note={row.line}
+          disabled={row.unavailableReason !== undefined}
+          hover={row.unavailableReason}
+          choose={() => choose({ id: option.id, value: row.value })}
+        />
+      ))}
+    </Menu.RadioGroup>
+  );
+}
+
+function ModelControl(props: LeadControlsProps): React.JSX.Element {
+  const { model, modelId, provider, catalog } = props;
+  const groups = catalog?.models.providers
+    .map((report) => ({ report, section: props.sectionOf(report.providerName) }))
+    .filter(({ section }) => !props.isDraft || section.availableForNewSessions)
+    .sort(
+      (a, b) =>
+        Number(b.report.providerName === provider) - Number(a.report.providerName === provider),
+    );
+  const current = groups?.find(({ report }) => report.providerName === provider)?.report;
+  const label =
+    useModelLabel(
+      provider === undefined || modelId === undefined
+        ? undefined
+        : modelKeyOf(provider, modelId, props.largerWindow !== undefined),
+      model?.largerWindow ? modelLabel(model) : model?.name,
+    ) ?? modelId;
+  const word =
+    model === undefined && label !== undefined && current?.models !== undefined
+      ? `${label} · no longer offered`
+      : (label ?? "Choose model");
+  return (
+    <ChoiceMenu
+      name="Model"
+      word={word}
+      disabled={props.disabled || (props.hasFailed && groups === undefined)}
+      value={model}
+    >
+      {groups === undefined && !props.hasFailed ? (
+        <Nothing kind="not-loaded" title="Models" placement="block" />
+      ) : null}
+      {groups?.map(({ section, report }) => (
+        <Menu.Group key={report.providerName}>
+          <Menu.GroupLabel className="meridian-lead-controls__heading">
+            {section.name}
+          </Menu.GroupLabel>
+          {report.failure !== undefined ? (
+            <ModelReadFailure failure={report.failure} retry={props.retryCatalog} />
+          ) : report.models.length === 0 ? (
+            <div className="meridian-lead-controls__note">No models</div>
+          ) : (
+            report.models.map((row) => (
+              <Choice
+                key={modelKeyOf(report.providerName, row.id, row.largerWindow)}
+                value={row}
+                word={modelLabel(row)}
+                choose={() => props.onModel(report.providerName, row)}
+              />
+            ))
+          )}
+        </Menu.Group>
+      ))}
+      {groups?.length === 0 ? <div className="meridian-lead-controls__note">No models</div> : null}
+      {groups?.length === 0 || groups?.some(({ report }) => !report.models?.length) ? (
+        <Menu.Item className="meridian-lead-controls__choice" onClick={props.manageProviders}>
+          Manage in Settings
+        </Menu.Item>
+      ) : null}
+    </ChoiceMenu>
+  );
+}
+
+function ModelReadFailure(props: {
+  readonly failure: NonNullable<ProviderModelReport["failure"]>;
+  readonly retry: (() => void) | undefined;
+}): React.JSX.Element {
+  const { failure, retry } = props;
+  const cause =
+    failure.providerFailureDetail
+      ?.trim()
+      .replace(/\.$/, "")
+      .replace(/\.\s+|[\r\n]+/g, " · ") ?? refusalWords(failure.code);
+  return (
+    <div className="meridian-lead-controls__note">
+      {cause ? `Couldn't load models · ${cause}` : "Couldn't load models"}
+      {retry === undefined ? null : (
+        <Menu.Item className="meridian-clickable-word" onClick={retry} closeOnClick={false}>
+          Try again
+        </Menu.Item>
+      )}
+    </div>
+  );
+}
+
+function ChoiceMenu(props: {
+  readonly name: string;
+  readonly word: string;
+  readonly value: string | ProviderModel | undefined;
+  readonly disabled: boolean;
+  readonly children: ReactNode;
+  readonly after?: ReactNode;
+}): React.JSX.Element {
+  return (
+    <Menu.Root>
+      <ComposerChip name={props.name} value={props.word}>
+        {(content) => (
+          <Menu.Trigger
+            className="meridian-composer-chip"
+            aria-label={`${props.name} · ${props.word}`}
+            disabled={props.disabled}
+          >
+            {content}
+          </Menu.Trigger>
+        )}
+      </ComposerChip>
+      <OverlayMenuPopup className="meridian-lead-controls__menu" side="top">
+        <Menu.RadioGroup value={props.value ?? null} aria-label={props.name}>
+          {props.children}
+        </Menu.RadioGroup>
+        {props.after}
+      </OverlayMenuPopup>
+    </Menu.Root>
+  );
+}
+
+function Choice(props: {
+  readonly value: string | ProviderModel;
+  readonly word: string;
+  readonly note?: string | undefined;
+  readonly disabled?: boolean;
+  readonly hover?: string | undefined;
+  readonly hasWaitingChange?: boolean | undefined;
+  readonly choose: () => void;
+}): React.JSX.Element {
+  return (
+    <HoverLabel text={props.hover} textRole="description">
+      <Menu.RadioItem
+        className="meridian-lead-controls__choice"
+        label={props.word}
+        value={props.value}
+        onClick={props.disabled ? undefined : props.choose}
+        disabled={props.disabled}
+        closeOnClick
+      >
+        <span>
+          {props.word}
+          {props.note === undefined ? null : (
+            <span className="meridian-lead-controls__note">{props.note}</span>
+          )}
+          {props.hasWaitingChange ? (
+            <span className="meridian-lead-controls__note">Applies when background work ends</span>
+          ) : null}
+        </span>
+        <Menu.RadioItemIndicator>
+          <Glyph name="check" size={GLYPH_SIZE_CHROME} />
+        </Menu.RadioItemIndicator>
+      </Menu.RadioItem>
+    </HoverLabel>
+  );
+}
+
+function effortWord(level: string): string {
+  return level === "xhigh" ? "extra high" : level;
+}
+
+const LEVEL_WORDS: Readonly<Record<PermissionLevel, string>> = {
+  readonly: "Read-only",
+  ask: "Ask",
+  reviewed: "Reviewed",
+  sandboxed: "Sandboxed",
+  yolo: "YOLO",
+};
+
+const PERMISSION_ORDER = Object.keys(LEVEL_WORDS) as readonly PermissionLevel[];
+
+function permissionNote(level: PermissionLevel, count: number): string {
+  switch (level) {
+    case "readonly":
+      return "reads on its own, asks before any change";
+    case "ask":
+      return "edits files on its own, asks before running commands";
+    case "reviewed":
+      return "the provider's reviewer approves routine work and blocks the rest";
+    case "sandboxed":
+      return count === 0
+        ? "never asks, writes only inside the worktree and its git folder, no network except allowed hosts"
+        : `never asks, writes only inside the worktree, its git folder and ${formatCount(count)} added ${count === 1 ? "folder" : "folders"}, no network except allowed hosts`;
+    case "yolo":
+      return "no limits, asks only before a dangerous delete";
+  }
+}

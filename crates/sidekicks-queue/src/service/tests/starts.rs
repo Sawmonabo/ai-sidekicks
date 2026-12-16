@@ -225,7 +225,7 @@ async fn a_daemon_turn_is_admitted_on_the_sessions_bound_account() {
     let posture = fixture
         .queue
         .provider_sessions
-        .read_execution_posture(fixture.session_id, bound.clone())
+        .read_execution_posture(fixture.session_id, bound.clone(), None)
         .await
         .expect("the posture reads");
     assert_eq!(admission.admitted_provider_account_id, bound);
@@ -356,7 +356,7 @@ impl Fixture {
         let execution_posture = self
             .queue
             .provider_sessions
-            .read_execution_posture(self.session_id, test_provider_account_id())
+            .read_execution_posture(self.session_id, test_provider_account_id(), None)
             .await
             .expect("the posture reads");
         let request = DaemonTurnStartRequest {

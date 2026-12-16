@@ -163,6 +163,7 @@ pub(crate) fn service_reading(
 pub(crate) fn checkout_of(repository: &Path, owner: &Path) -> CheckoutCaptureInput {
     CheckoutCaptureInput {
         owner_folder: owner.to_path_buf(),
+        is_plain: false,
         execution_root: repository.to_path_buf(),
         checkout_root: repository.to_path_buf(),
         lineage_id: workspace_mount_id(),

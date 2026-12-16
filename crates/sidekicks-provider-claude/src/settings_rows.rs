@@ -32,20 +32,12 @@ const ADVISOR_LINE: &str = concat!(
 /// The words of the advisor choice's none.
 const NO_ADVISOR_LABEL: &str = "No advisor";
 
-/// The two rows from what the installed build offers, `offers`, or each as a status naming
-/// `unread` where the build could not be read. Each value is the app's pick in `app_values`, else
-/// the person's own Claude Code setting (`person_output_style`, `person_advisor_model`); an advisor
-/// neither sets reads `No advisor`.
+/// The installed build's choices with the app's picks in `app_values`, else Claude Code's
+/// merged values. An unreadable build leaves a status on each row.
 pub(crate) fn compose_claude_rows(
     offers: Result<ClaudeCommandChoices, String>,
     app_values: &ProviderRowValues,
-    person_output_style: Option<String>,
-    person_advisor_model: Option<String>,
 ) -> Vec<ProviderRow> {
-    let output_style =
-        read_claude_row_text(app_values, CLAUDE_OUTPUT_STYLE_ROW_ID).or(person_output_style);
-    let advisor =
-        read_claude_row_choice(app_values, CLAUDE_ADVISOR_ROW_ID).unwrap_or(person_advisor_model);
     let offers = match offers {
         Ok(offers) => offers,
         Err(unread) => {
@@ -56,6 +48,10 @@ pub(crate) fn compose_claude_rows(
             ];
         }
     };
+    let output_style = read_claude_row_text(app_values, CLAUDE_OUTPUT_STYLE_ROW_ID)
+        .or(offers.effective_output_style);
+    let advisor = read_claude_row_choice(app_values, CLAUDE_ADVISOR_ROW_ID)
+        .unwrap_or(offers.effective_advisor_model);
     let style_options = offers.output_style_names.iter().filter_map(|style| {
         let line = match &offers.output_styles {
             ClaudeOutputStyleDescriptions::Listed(described) => described.get(style),

@@ -1,11 +1,6 @@
-//! One Codex service: its process for one credential home, or the service already there that the
-//! daemon only joins, the daemon's connection on it, and what happens when either ends on its
-//! own. One task, the service's runner, moves its state through the pure transition table one
-//! event at a time and carries out each answer whole; what it starts, dials and waits on reports
-//! back as events, each under its own ticket. A process that exits is a crash, restarted on the
-//! crash window's waits; a connection that drops is redialed on a wait that grows and never gives
-//! up; a service the daemon started that answers nothing for two minutes is ended as a crash; a
-//! service draining toward its exit refuses new work while its turns run on.
+//! One task supervises the process and connection for each credential home. A dropped connection
+//! is redialed, a crashed process is restarted and a service draining toward exit refuses new
+//! work while its turns finish. A joined service owns its own process.
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -107,19 +102,19 @@ pub(crate) trait CodexProgramResolver: Send + Sync {
 
 /// What every service of one driver starts, connects and reports through.
 pub(crate) struct CodexServiceDependencies {
+    /// The driver's shared model windows and measured compaction points.
+    pub(crate) model_windows: Arc<crate::model_windows::CodexModelWindowCache>,
     /// The daemon's spawner thread.
     pub(crate) spawner: Spawner,
     /// The serving processes of the connections the daemon holds, for the caller check.
     pub(crate) provider_services: Arc<ProviderServiceProcesses>,
     /// The daemon's provider processes, whose one spawn count each process pinned draws from.
     pub(crate) processes: Arc<ProviderProcessRegistry>,
-    /// The daemon's record of its own children, which each service of the daemon's own that no
-    /// session runs on is recorded in; a lasting service keeps its own record and never enters it.
+    /// Records short-lived children. Lasting services keep their own records.
     pub(crate) child_records: Arc<dyn DaemonChildRecords>,
     /// Resolves the Codex command at each start.
     pub(crate) program: Arc<dyn CodexProgramResolver>,
-    /// The daemon's data folder, where the lasting services' records and the services' working
-    /// folder live.
+    /// The daemon's data folder, holding service records and the working folder.
     pub(crate) data_folder: PathBuf,
     /// The daemon's logs folder, where each lasting service writes its log.
     pub(crate) logs_folder: PathBuf,

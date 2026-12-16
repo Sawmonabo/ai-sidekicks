@@ -122,8 +122,7 @@ pub(super) async fn reread_turn_end(
     let claim = service.terminal_conversations().claim_seat(thread_id);
     let mut seat = TerminalSeat::open(service, thread_id, claim).await?;
     let resumed =
-        request_bare_thread_resume(&seat.connection, thread_id, None, TurnItemsView::NotLoaded)
-            .await?;
+        request_bare_thread_resume(&seat.connection, thread_id, TurnItemsView::NotLoaded).await?;
     match read_codex_resumed_newest_turn(&resumed).filter(|newest| newest.id == turn_id) {
         Some(newest) if is_codex_turn_in_progress(&newest.turn) => {
             Ok(read_turn_end(&mut seat, turn_id).await)
@@ -210,13 +209,9 @@ async fn deliver_on_seat(
     message: &CodexTerminalMessage,
     tasks: &TaskTracker,
 ) -> Result<CodexTerminalDelivery, CodexError> {
-    let resumed = request_bare_thread_resume(
-        &seat.connection,
-        &seat.thread_id,
-        None,
-        TurnItemsView::NotLoaded,
-    )
-    .await?;
+    let resumed =
+        request_bare_thread_resume(&seat.connection, &seat.thread_id, TurnItemsView::NotLoaded)
+            .await?;
     let running_turn = read_codex_resumed_newest_turn(&resumed)
         .filter(|newest| is_codex_turn_in_progress(&newest.turn));
     let (turn_id, delivery, ended) = match running_turn {

@@ -9,7 +9,7 @@ use sha2::{Digest as _, Sha256};
 use sidekicks_provider::port::tool_server_route::OpenedToolServerRoute;
 use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
 
-use crate::hooks::server::CodexHookEvent;
+use crate::hooks::server::{CodexHook, CodexHookEvent};
 use crate::service::command_line::CODEX_HOOK_TIMEOUT;
 
 /// The config key of a conversation's hook rows and their trust records.
@@ -34,6 +34,16 @@ const TOOL_EVENT_MEMBERS: [&str; 7] = [
     "cwd",
 ];
 
+/// Only the attempt's identity crosses the hook, never the request or its answer.
+const REQUEST_EVENT_MEMBERS: [&str; 6] = [
+    "kind",
+    "hook_event_name",
+    "thread_id",
+    "turn_id",
+    "request_id",
+    "attempt_number",
+];
+
 /// The member only the post-tool event carries.
 const TOOL_RESPONSE_MEMBER: &str = "tool_response";
 
@@ -42,7 +52,7 @@ const TOOL_RESPONSE_MEMBER: &str = "tool_response";
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct CodexHookRow {
     /// The event the row runs on.
-    pub(crate) event: CodexHookEvent,
+    pub(crate) event: CodexHook,
     /// The pattern of the tool names it runs on; `None` runs it on every tool.
     pub(crate) matcher: Option<String>,
     /// The row's one handler, `type` among its members.
@@ -53,14 +63,20 @@ pub(crate) struct CodexHookRow {
 /// the hooks entry, its template naming only text placeholders, so the row's hash holds no number
 /// but its timeout, which Codex writes as the daemon does.
 pub(crate) fn codex_daemon_hook_rows() -> Vec<CodexHookRow> {
-    CodexHookEvent::ALL
+    CodexHook::ALL
         .into_iter()
         .map(|event| {
-            let mut input: Map<String, Value> = TOOL_EVENT_MEMBERS
+            let members = match event {
+                CodexHook::Tool(_) => TOOL_EVENT_MEMBERS.as_slice(),
+                CodexHook::PreModelRequest | CodexHook::PostModelRequest => {
+                    REQUEST_EVENT_MEMBERS.as_slice()
+                }
+            };
+            let mut input: Map<String, Value> = members
                 .iter()
                 .map(|member| ((*member).to_owned(), Value::from(format!("${{{member}}}"))))
                 .collect();
-            if event == CodexHookEvent::PostToolUse {
+            if event == CodexHook::Tool(CodexHookEvent::PostToolUse) {
                 input.insert(
                     TOOL_RESPONSE_MEMBER.to_owned(),
                     Value::from(format!("${{{TOOL_RESPONSE_MEMBER}}}")),
@@ -125,7 +141,7 @@ pub(crate) fn codex_hook_row_keys(rows: &[CodexHookRow]) -> Vec<String> {
                 .count();
             format!(
                 "{SESSION_FLAGS_KEY_SOURCE}:{}:{group}:0",
-                row.event.key_label()
+                row.event.hook_tool().name
             )
         })
         .collect()
@@ -144,7 +160,7 @@ fn compose_group(row: &CodexHookRow) -> Value {
 // event's label beside its group, every object's members sorted.
 fn codex_hook_row_hash(row: &CodexHookRow) -> String {
     let mut identity = compose_group(row);
-    identity["event_name"] = Value::from(row.event.key_label());
+    identity["event_name"] = Value::from(row.event.hook_tool().name);
     identity.sort_all_objects();
     let canonical = serde_json::to_vec(&identity).expect("a JSON value always serializes");
     format!(

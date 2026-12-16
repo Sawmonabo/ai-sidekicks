@@ -23,34 +23,15 @@ CREATE TABLE agents (
                                                         -- the binding itself names an account. The account a run landed on is carried on the
                                                         -- settling agent.providerBinding.changed event, beside the binding, and is never
                                                         -- written here, so a following agent is never silently pinned. The Spec-025 spawn gate reads it
-  effort          TEXT,                                 -- D-013-17: reasoning effort, validated against the target
-                                                        -- model's driver-reported `effortLevels` rather than a schema CHECK --
-                                                        -- the valid set is per-model and provider-owned, so a CHECK here would
-                                                        -- go stale against the provider rather than protect anything
+  effort          TEXT,                                 -- Requested effort. The provider's applied level is live.
   options         TEXT,                                 -- D-013-17, the session options the binding's driver declares, as last
                                                         -- set: a JSON list of `{id, value}`, at most one per id. NULL = none set,
                                                         -- and an option absent from the list keeps the provider's own value.
-  output_speed    TEXT,                                 -- D-013-17, the output-speed axis: the EFFECTIVE speed mode this
-                                                        -- agent spawns under. NULL = never set, so the provider's own default stands --
-                                                        -- an agent is not born with a speed mode and no surface sets one at birth.
-                                                        -- Uncheckable here for the same reason as `effort`: the valid set is the
-                                                        -- driver-published `outputSpeedLevels`, so a CHECK would go stale behind a vendor.
-                                                        -- A durable column because the applying coordinator commits
-                                                        -- the effective binding into these columns inside the transaction that clears
-                                                        -- `pending_switch` below: a spawn-bound axis with a durable pending column and no
-                                                        -- durable effective column would apply once and silently revert at the next
-                                                        -- restart
-  tool_allowlist  TEXT,                                 -- CP-024-3: JSON array, THREE-state like its wire axis —
-                                                        -- SQL NULL = driver defaults, '[]' = no tools, populated = exactly these.
-                                                        -- The daemon composes the callback registry from it (I-024-10)
-  instructions    TEXT,                                 -- CP-024-3: the system-prompt content AS APPLIED when the run started
-                                                        -- Read by prompt construction: after the source definition is
-                                                        -- deleted the row itself must still answer what the agent was given
-                                                        -- (I-024-12)
-  resolved_from_definition_id TEXT,                     -- the saved agent definition this agent was resolved from, written from
-                                                        -- the resolved configuration's resolvedFromDefinitionId; NULL for an agent no definition produced.
-                                                        -- No foreign key: the row keeps naming its source after that definition is deleted,
-                                                        -- as `instructions` keeps what it was given
+  output_speed    TEXT,                                 -- Requested level, checked against published speed levels
+  larger_window   INTEGER,                              -- Chosen context window in tokens, NULL for the model's default
+  resolved_configuration TEXT,                          -- JSON from the original definition resolution, including its id,
+                                                        -- tool allowlist, instructions, goal, accent and original binding
+  ancestry        TEXT NOT NULL DEFAULT '[]',           -- JSON chain from the lead to the agent's parent
   pending_switch  TEXT,                                 -- D-013-17: the JSON AgentBindingSwitchPending shape, status literal
                                                         -- included so the stored blob is self-identifying rather than a wire artifact
                                                         -- reproduced in a column: a row read in isolation names what it is -- {status:

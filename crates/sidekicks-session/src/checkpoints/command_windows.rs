@@ -380,6 +380,7 @@ impl WindowRecorder {
         let opening = bare_opening(window_id, checkpoint_id.clone(), start);
         let input = CheckoutCaptureInput {
             owner_folder: session_storage_folder(&self.data_folder, &session_id),
+            is_plain: checkout.is_plain,
             execution_root: checkout.execution_root.clone(),
             checkout_root: checkout.checkout_root.clone(),
             lineage_id: checkout.lineage_id,
@@ -717,6 +718,7 @@ fn read_window_place(
             (SessionShape::Chat, Some(working_folder), Some(repository)) => WindowPlace::Found {
                 checkpoint_id: checkpoint.checkpoint_id,
                 checkout: RunCheckout {
+                    is_plain: false,
                     execution_root: working_folder.clone(),
                     checkout_root: working_folder,
                     place: folder.place,

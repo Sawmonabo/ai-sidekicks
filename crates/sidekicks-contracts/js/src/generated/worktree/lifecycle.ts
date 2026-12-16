@@ -143,17 +143,9 @@ export type WorktreeStatusRecord =
        */
       behind?: number;
       /**
-       * Uncommitted files.
+       * The figures for the row and its removal confirmation.
        */
-      uncommittedFileCount: number;
-      /**
-       * Commits no remote-tracking branch reaches.
-       */
-      unpushedCommitCount: number;
-      /**
-       * The sessions standing in it.
-       */
-      occupyingSessionIds: SessionId[];
+      risks: WorktreeRemovalRisks;
       /**
        * The session whose agent runs in it, which locks its removal, or `null`.
        */
@@ -182,17 +174,9 @@ export type WorktreeStatusRecord =
        */
       behind?: number;
       /**
-       * Uncommitted files.
+       * The figures for the row and its removal confirmation.
        */
-      uncommittedFileCount: number;
-      /**
-       * Commits no remote-tracking branch reaches.
-       */
-      unpushedCommitCount: number;
-      /**
-       * The sessions standing in it.
-       */
-      occupyingSessionIds: SessionId[];
+      risks: WorktreeRemovalRisks;
       /**
        * The session whose agent runs in it, which locks its removal, or `null`.
        */
@@ -420,6 +404,10 @@ export interface RepoRootStatus {
    * Its branch.
    */
   branchName: string;
+  /**
+   * Whether a session here can bring changes to a new tree.
+   */
+  hasUncommittedWork: boolean;
 }
 /**
  * The `worktree.status.read` result: the project's own checkout and its standing trees from one

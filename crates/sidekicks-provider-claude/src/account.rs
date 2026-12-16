@@ -169,6 +169,19 @@ impl ProviderHomeSetupLegs for ClaudeAccountLegs {
         }
         .boxed()
     }
+
+    fn sync_project_trust<'call>(
+        &'call self,
+        home: &'call CredentialHome,
+    ) -> BoxFuture<'call, Result<(), DriverError>> {
+        async move {
+            self.own_setup
+                .sync_project_trust(home.path(), &self.sources.0.base_environment)
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))
+        }
+        .boxed()
+    }
 }
 
 impl ProviderMemoryImportLegs for ClaudeAccountLegs {
@@ -283,7 +296,7 @@ pub(crate) fn test_account_legs(
     services: &DriverServices,
     sessions: Weak<ClaudeSessionEstablishment>,
 ) -> ClaudeAccountLegs {
-    let own_setup = Arc::new(ClaudeOwnSetup::new(None));
+    let own_setup = Arc::new(ClaudeOwnSetup::new(None, services));
     let legs = ClaudeAccountLegs::new(
         services,
         crate::lifecycle::compose_claude_launcher(services, &own_setup),

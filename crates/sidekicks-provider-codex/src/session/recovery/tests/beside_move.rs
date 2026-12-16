@@ -4,7 +4,6 @@
 //! service and its retire exclude each other.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -265,8 +264,6 @@ async fn run_a_busy_session(
                     is_thread_loaded: true,
                     execution_posture: reading.posture.clone(),
                     provider_account_id: test_provider_account_id(),
-                    auto_memory: None,
-                    working_directory: PathBuf::new(),
                 });
             }
             CodexSessionInbound::Call(CodexSessionCall::WaitForTurns { reply, .. }) => {

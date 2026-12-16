@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::{ProjectId, ProjectName, ProjectState};
-use sidekicks_contracts::repo::folders::RepoMountAttachRequest;
+use sidekicks_contracts::repo::folders::{RepoMountAttachRequest, RepoMountRootResolutionReason};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::EntryIdentity;
 use sidekicks_store::database::statement::{
@@ -318,6 +318,13 @@ impl ProjectService {
         };
         let resolved = self.mounts.resolve_folder(&request).await?;
         let target = self.mounts.attach_target_of(&resolved).await?;
+        if target.common_folder.is_none() {
+            return Err(RepoRefusal::RootResolutionFailed {
+                reason: RepoMountRootResolutionReason::NotARepository,
+                detail: None,
+            }
+            .into());
+        }
         let activate = WriteStatement {
             sql: Cow::Borrowed(ACTIVATE_CLONED_PROJECT_SQL.as_str()),
             bindings: StatementBindings::Named(vec![

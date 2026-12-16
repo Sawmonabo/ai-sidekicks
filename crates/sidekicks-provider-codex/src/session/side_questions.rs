@@ -15,8 +15,8 @@ use std::error::Error;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use serde_json::Value;
 use serde_json::value::RawValue;
-use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
@@ -37,7 +37,6 @@ use sidekicks_provider::driver::session_control::{AskSideQuestionParams, SideQue
 use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_provider::port::usage_sink::{MeteredUsage, MeteredUsageOwner};
 use sidekicks_provider::run::delivery::{InboundDelivery, SessionScopedRow};
-use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::text_cut::cut_to_code_points;
 use tokio::sync::oneshot;
@@ -59,12 +58,13 @@ use crate::mcp::session_table::{
 use crate::output_speed::read_codex_declared_tier;
 use crate::permission_level::{codex_repository_root, compose_codex_profile_name};
 use crate::service::command_line::compose_own_thread_unload;
+use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::routing::read_codex_frame_thread_id;
 use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::session::detached_conversation::stop_detached_turn;
 use crate::session::errors::CodexError;
-use crate::session::establishment::mcp_read::send_with_stale_name_resend;
+use crate::session::establishment::mcp_read::{CodexServerRead, send_with_stale_name_resend};
 use crate::session::side_questions::copy_turn::{
     CopyFrameReading, CopyTurn, CopyTurnFailure, CopyTurnMeter,
 };
@@ -72,7 +72,7 @@ use crate::session::slots::let_go_codex_thread;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::{
     CodexThreadSettings, CodexTurnStartParams, compose_codex_relay_environments,
-    compose_codex_thread_fork_params,
+    compose_codex_thread_fork_params, set_codex_project_config,
 };
 use crate::thread::view::{assert_active_permission_profile, read_thread, read_turn_id};
 use crate::transport::connection::CodexAppServerConnection;
@@ -184,6 +184,7 @@ impl CodexSideQuestions {
     pub(crate) async fn ask(
         &self,
         record: &CodexSessionRecord,
+        services: &CodexServiceRegistry,
         params: &AskSideQuestionParams,
     ) -> Result<CodexSideQuestionAnswer, CodexError> {
         let (answered, answer) = oneshot::channel();
@@ -192,26 +193,26 @@ impl CodexSideQuestions {
             return Ok(answer);
         }
         let service = Arc::clone(&record.service);
-        let read_only_profile = compose_codex_profile_name(
-            PermissionLevel::Readonly,
-            &record.thread_settings.profile_folders,
-        );
         // Frames of the copy that arrive before it is registered are held for it.
         let claim = service.begin_thread_claim();
         let forked = async {
+            let mut settings = record.fresh_thread_settings(services).await?;
+            settings.level = PermissionLevel::Readonly;
+            let read_only_profile =
+                compose_codex_profile_name(settings.level, &settings.profile_folders);
             let connection = service.connection()?;
             let reply = request_copy_fork(
                 &connection,
-                &record.thread_settings,
+                &settings,
                 &record.thread_id,
                 is_project_untrusted_for(params.purpose),
             )
             .await?;
             let copy_thread_id = read_thread(&reply, THREAD_FORK_METHOD)?.id;
-            Ok::<_, CodexError>((connection, reply, copy_thread_id))
+            Ok::<_, CodexError>((connection, reply, copy_thread_id, read_only_profile))
         }
         .await;
-        let (connection, reply, copy_thread_id) = match forked {
+        let (connection, reply, copy_thread_id, read_only_profile) = match forked {
             Ok(forked) => forked,
             Err(error) => {
                 self.remove_copy_stop(params.side_question_id);
@@ -547,25 +548,26 @@ async fn request_copy_fork(
     thread_id: &str,
     is_project_untrusted: bool,
 ) -> Result<Box<RawValue>, CodexError> {
-    // Codex falls back to the folder as written where it cannot resolve, and so does its mark.
-    let canonical_folder = if is_project_untrusted {
-        let folder = &settings.working_directory;
-        Some(
-            resolve_real_location(folder)
-                .await
-                .unwrap_or_else(|_unresolved| folder.clone()),
-        )
+    let purpose = if is_project_untrusted {
+        CodexServerRead::UntrustedCopy
     } else {
-        None
+        CodexServerRead::Disabled
     };
-    let canonical_folder = canonical_folder.as_deref();
     send_with_stale_name_resend(
         connection,
         &settings.working_directory,
-        true,
-        move |loaded| {
-            let fork = compose_copy_fork(settings, thread_id.to_owned(), &loaded, canonical_folder);
-            async move { connection.request(THREAD_FORK_METHOD, &fork).await }
+        purpose,
+        move |loaded| async move {
+            let mut fork = compose_copy_fork(settings, thread_id.to_owned(), &loaded);
+            set_codex_project_config(
+                &mut fork.config,
+                &settings.working_directory,
+                !is_project_untrusted,
+                &loaded,
+                settings.level,
+            )
+            .await;
+            connection.request(THREAD_FORK_METHOD, &fork).await
         },
     )
     .await
@@ -575,13 +577,11 @@ async fn request_copy_fork(
 // nothing, under the read-only profile, unloaded as soon as its last client leaves. A fork keeps
 // none of the thread's inline profiles, so the copy carries the settings again; every server
 // `loaded`, the fork's own read, names is switched off and no other is sent, so it reaches no tool
-// server. Where `canonical_folder` names the copy's folder's canonical spelling, that folder is
-// marked untrusted, so Codex loads none of its project rules, hooks or config.
+// server.
 fn compose_copy_fork(
     settings: &CodexThreadSettings,
     thread_id: String,
     loaded: &CodexLoadedServers,
-    canonical_folder: Option<&Path>,
 ) -> ThreadForkParams {
     let mcp_servers = compose_codex_session_table(CodexSessionTableInput {
         tool_servers: &settings.tool_servers,
@@ -605,23 +605,7 @@ fn compose_copy_fork(
     fork.config
         .get_or_insert_default()
         .insert(unload_key, unload_delay);
-    fork.permissions = Some(compose_codex_profile_name(
-        PermissionLevel::Readonly,
-        &settings.profile_folders,
-    ));
     fork.approval_policy = Some(AskForApproval::Never);
-    if let Some(canonical_folder) = canonical_folder {
-        // Codex looks a folder's trust up under its canonical path first and then as written, so
-        // a folder reached through a link is marked under both, the person's mark on either never
-        // winning.
-        let written = settings.working_directory.to_string_lossy().into_owned();
-        let canonical = canonical_folder.to_string_lossy().into_owned();
-        let untrusted = json!({ "trust_level": "untrusted" });
-        fork.config.get_or_insert_default().insert(
-            "projects".to_owned(),
-            json!({ (canonical): untrusted, (written): untrusted }),
-        );
-    }
     fork
 }
 

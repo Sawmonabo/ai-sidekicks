@@ -125,7 +125,7 @@ export type AskpassAnswer = string;
 /**
  * Why a clone goes where it does.
  */
-export type ProjectCloneFolderSource = "setting" | "lastProject" | "home";
+export type ProjectCloneFolderSource = "chosen" | "previous" | "setting" | "lastProject" | "home";
 
 /**
  * `project.clone.start`: the repository's URL, the folder the clone goes into when it is not the
@@ -226,6 +226,24 @@ export interface ProjectCloneAnswerRequest {
   answer: AskpassAnswer;
 }
 /**
+ * Preview the destination without starting git or writing anything. A retry without a new
+ * location keeps its original parent, even if the machine's default has since changed.
+ */
+export interface ProjectCloneFolderReadRequest {
+  /**
+   * The address as typed, once the field has a value.
+   */
+  url?: string;
+  /**
+   * The clone being retried.
+   */
+  projectId?: ProjectId;
+  /**
+   * A folder chosen for this clone alone.
+   */
+  parentFolder?: string;
+}
+/**
  * Where a clone goes, and why: the folder the person set, else the folder holding the most
  * recently attached project, else the home folder. The session picker and Settings › Projects
  * both read this one answer.
@@ -243,4 +261,16 @@ export interface ProjectCloneFolderReadResponse {
    * Why.
    */
   source: ProjectCloneFolderSource;
+  /**
+   * The proposed destination to display, once git can name it.
+   */
+  destination?: string;
+  /**
+   * The saved address of the clone being retried, without credentials.
+   */
+  retryUrl?: string;
+  /**
+   * The repository to show beside progress, without the address or credentials.
+   */
+  repository?: string;
 }

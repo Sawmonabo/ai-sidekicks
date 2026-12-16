@@ -28,6 +28,7 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::background_work::{BackgroundWorkForms, plain_background_work_forms};
+use sidekicks_provider::driver::session_control::SubagentPolicy;
 use sidekicks_provider::pricing::receiver::TelemetryTarget;
 use sidekicks_provider::pricing::receiver::bearers::TelemetryBearer;
 use sidekicks_provider::run::posture::{CredentialDenyPath, CredentialDenyPathKind};
@@ -123,14 +124,21 @@ pub(crate) struct ClaudeSpawnSettings {
     /// The deny rules a process that continues an interrupted turn holds from its launch.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) permissions: Option<ClaudePermissionsDocument>,
-    /// The command sandbox such a process holds from its launch, at Sandboxed, writable only in the
-    /// repository's git folder and the command channel's folder.
+    /// The sandbox a continuing turn holds from launch, or the model catalog's availability check.
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub(crate) sandbox: Option<ClaudeSandboxSettings>,
+    sandbox: Option<ClaudeLaunchSandbox>,
     /// On an account's home, what keeps the process on that account over the person's settings
     /// copy there.
     #[serde(flatten)]
     pub(crate) account_pins: Option<ClaudeAccountPins>,
+}
+
+// The catalog only asks whether Claude Code can start its sandbox. A session always fails closed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(untagged)]
+enum ClaudeLaunchSandbox {
+    Check { enabled: ClaudeFixedSwitch<true> },
+    Session(ClaudeSandboxSettings),
 }
 
 /// The `--settings` document a process starts with: the daemon's own, or the config switch's.
@@ -163,6 +171,16 @@ impl ClaudeConfigSwitchSettings {
 }
 
 impl ClaudeSpawnSettings {
+    /// A short process asking Claude Code whether the command sandbox runs on this account.
+    pub(crate) fn model_catalog() -> Self {
+        Self {
+            sandbox: Some(ClaudeLaunchSandbox::Check {
+                enabled: ClaudeFixedSwitch,
+            }),
+            ..Self::short_process()
+        }
+    }
+
     /// The document of a process no one watches: the cleanup period, the agent view off, messages
     /// from other sessions let in, the app's variables and every hook of the person's off, with no
     /// advisor or style.
@@ -278,7 +296,7 @@ impl ClaudeSpawnSettings {
             block_writes_outside_working_directories: held_document
                 .and_then(|permissions| permissions.block_writes_outside_working_directories),
         });
-        self.sandbox.clone_from(&sandbox);
+        self.sandbox = sandbox.clone().map(ClaudeLaunchSandbox::Session);
         ClaudeLaunchHeldRules {
             keeps_out_stdio_servers,
             blocks_writes_outside,
@@ -398,6 +416,21 @@ impl ClaudeSessionAdvisor {
 /// one opened, asking no one for a credential unless the legs may, and every variable the app sets.
 pub(crate) fn compose_claude_spawn_settings(legs: &ClaudeSpawnBoundLegs) -> ClaudeSpawnSettings {
     let mut env = compose_app_variables();
+    if let Some(SubagentPolicy::Enabled {
+        helpers_at_once,
+        helper_depth,
+        ..
+    }) = &legs.subagent_policy
+    {
+        for (name, limit) in [
+            ("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS", helpers_at_once),
+            ("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH", helper_depth),
+        ] {
+            if let Some(limit) = limit {
+                env.insert(Cow::Borrowed(name), limit.get().to_string());
+            }
+        }
+    }
     env.extend(
         compose_command_variables(
             legs.command_channel.as_deref(),
@@ -653,8 +686,10 @@ mod tests {
     use rstest::rstest;
     use serde_json::Value;
     use sidekicks_contracts::session::controls::methods::PermissionLevel;
+    use sidekicks_contracts::wire::integer::SafeInt;
     use sidekicks_platforms::PathRules;
     use sidekicks_provider::background_work::BackgroundWorkForms;
+    use sidekicks_provider::driver::session_control::SubagentPolicy;
     use sidekicks_provider::driver::test_registry::new_session_id;
     use sidekicks_provider::pricing::receiver::TelemetryTarget;
     use sidekicks_provider::pricing::receiver::bearers::{TelemetryBearers, TelemetryHolderId};
@@ -695,6 +730,31 @@ mod tests {
             document.get(CLAUDE_AUTO_MEMORY_SETTING),
             auto_memory.map(Value::Bool).as_ref()
         );
+    }
+
+    // The process inherits the person's own limits unless the session overrides them.
+    #[tokio::test]
+    async fn only_configured_helper_limits_reach_the_settings_document() {
+        let live = scripted_live_session(new_session_id(), Arc::new(ScriptedChannel::default()));
+        let mut legs = live.spawn_bound_legs.clone();
+        for (count, depth) in [(Some(4), Some(1)), (None, None)] {
+            legs.subagent_policy = Some(SubagentPolicy::from_helper_limit(
+                count.and_then(SafeInt::new),
+                depth.and_then(SafeInt::new),
+                Vec::new(),
+            ));
+            let document = serde_json::to_value(compose_claude_spawn_settings(&legs))
+                .expect("the document serializes");
+            let env = &document["env"];
+            assert_eq!(
+                env.get("CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS"),
+                count.map(|value| Value::String(value.to_string())).as_ref()
+            );
+            assert_eq!(
+                env.get("CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH"),
+                depth.map(|value| Value::String(value.to_string())).as_ref()
+            );
+        }
     }
 
     // Killed by the derived `Debug`, which writes the export's `Authorization` value into any log

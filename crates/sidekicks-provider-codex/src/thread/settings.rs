@@ -3,8 +3,8 @@
 //! effort level, the features it runs with, its tool servers, the daemon's hook rows beside its
 //! hooks entry, its connectors' defaults, its commands' environment, its helper limit, its helpers'
 //! role files and the session's memory switch. A resume and a fork send them all again, so a
-//! conversation never falls back to what Codex persisted; a resume that joins a conversation the
-//! service holds loaded sends none, since Codex applies none there. A start and every turn select
+//! conversation never falls back to what Codex persisted if it unloaded before the call.
+//! A start and every turn select
 //! the session's own environment on the daemon's executor relay as the conversation's. Also the
 //! `turn/start` and `thread/settings/update` params, whose members carry absent, `null` and a value
 //! as three meanings, and the Build or Plan collaboration mode they carry.
@@ -18,12 +18,14 @@ use sidekicks_provider::driver::session_control::{
     RequestedEffort, SessionToolServer, SubagentPolicy,
 };
 use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
+use sidekicks_std::file::real_location::resolve_real_location;
 
 use crate::app_server_protocol::{
     ApprovalsReviewer, AskForApproval, CollaborationMode, ModeKind, ReasoningEffort, Settings,
     ThreadForkParams, ThreadResumeParams, ThreadStartParams, TurnEnvironmentParams, UserInput,
 };
 use crate::lifecycle::naming::REASONING_EFFORT_KEY;
+use crate::mcp::session_table::CodexLoadedServers;
 use crate::permission_level::{
     CodexApprovalPolicy, CodexApprovalsReviewer, CodexProfileFolders,
     compose_codex_connector_defaults, compose_codex_level_settings,
@@ -38,8 +40,28 @@ pub(crate) mod tool_servers;
 /// The config table of the MCP servers, by name.
 pub(crate) const MCP_SERVERS_KEY: &str = "mcp_servers";
 
-/// The largest helper count Codex accepts, sent where the person set no limit.
-const CODEX_UNLIMITED_HELPERS: i64 = i64::MAX;
+/// Marks only this request's folder under both spellings Codex looks up. A question from
+/// another session runs without the project's config, hooks or rules.
+pub(crate) async fn set_codex_project_config(
+    config: &mut Option<Map<String, Value>>,
+    working_directory: &Path,
+    is_trusted: bool,
+    loaded: &CodexLoadedServers,
+    level: PermissionLevel,
+) {
+    let config = config.get_or_insert_default();
+    loaded.apply_connector_approvals(config, level);
+    let canonical = resolve_real_location(working_directory)
+        .await
+        .unwrap_or_else(|_unresolved| working_directory.to_owned());
+    let written = working_directory.to_string_lossy().into_owned();
+    let canonical = canonical.to_string_lossy().into_owned();
+    let trust = json!({ "trust_level": if is_trusted { "trusted" } else { "untrusted" } });
+    config.insert(
+        "projects".to_owned(),
+        json!({ (canonical): trust, (written): trust }),
+    );
+}
 
 /// Everything one conversation's thread settings are composed from.
 #[derive(Clone, Debug)]
@@ -51,6 +73,8 @@ pub(crate) struct CodexThreadSettings {
     /// The larger window the session chose for its model, in tokens, sent as
     /// `model_context_window`; `None` runs the model's default window and sends none.
     pub(crate) model_context_window: Option<u64>,
+    /// The effective window settings and the provider's per-conversation limit.
+    pub(crate) compaction: crate::compaction::bound::CodexCompactionSettings,
     /// The effort the model reasons at, which every collaboration mode carries. A level is sent as
     /// `model_reasoning_effort`, since a request naming the model restores no saved effort; the
     /// model's default and `None` send none.
@@ -405,6 +429,9 @@ fn compose_thread_config(
     is_legacy_memories_key_set: bool,
 ) -> Map<String, Value> {
     let mut config = Map::new();
+    if let Some(limit) = settings.compaction.token_limit {
+        config.insert("model_auto_compact_token_limit".to_owned(), json!(limit));
+    }
     if let Some(window) = settings.model_context_window {
         config.insert("model_context_window".to_owned(), json!(window));
     }
@@ -456,14 +483,11 @@ fn compose_helper_limit(policy: Option<&SubagentPolicy>) -> Map<String, Value> {
         Some(SubagentPolicy::Enabled {
             helpers_at_once, ..
         }) => {
-            let threads_at_once = helpers_at_once
-                .map_or(json!(CODEX_UNLIMITED_HELPERS), |helpers| {
-                    json!(helpers.get() + 1)
-                });
-            members.insert(
-                "features.multi_agent_v2".to_owned(),
-                json!({ "enabled": true, "max_concurrent_threads_per_session": threads_at_once }),
-            );
+            let mut feature = json!({"enabled": true});
+            if let Some(helpers) = helpers_at_once {
+                feature["max_concurrent_threads_per_session"] = json!(helpers.get() + 1);
+            }
+            members.insert("features.multi_agent_v2".to_owned(), feature);
         }
     }
     members
@@ -526,21 +550,38 @@ mod tests {
     };
     use crate::exec_relay::CODEX_RELAY_ENVIRONMENT_ID;
     use crate::lifecycle::naming::REASONING_EFFORT_KEY;
+    use crate::model_windows::CodexModelWindow;
     use crate::session::test_fixture::test_thread_settings;
 
-    // Killed by the key sent on the start alone, and by the model's default written as a level.
+    // All three requests carry the chosen effort and the same limit on the whole window.
     #[rstest]
-    #[case::a_level(Some("high"), Some("high"))]
-    #[case::the_models_default(Some("auto"), None)]
-    #[case::no_effort(None, None)]
+    #[case::a_level(Some("high"), Some("high"), Some(55), Some(55_000))]
+    #[case::the_models_default(Some("auto"), None, Some(95), Some(86_000))]
+    #[case::no_effort(None, None, None, None)]
     fn a_level_rides_every_start_resume_and_fork(
         #[case] stored: Option<&str>,
         #[case] sent: Option<&str>,
+        #[case] percent: Option<u8>,
+        #[case] expected_limit: Option<u64>,
     ) {
-        let settings = CodexThreadSettings {
+        let mut settings = CodexThreadSettings {
             effort: stored.map(read_stored_effort),
             ..test_thread_settings()
         };
+        let window = CodexModelWindow {
+            context_window: Some(100_000),
+            max_context_window: None,
+            usable_percent: 95,
+            auto_compact_token_limit: None,
+        };
+        settings.compaction.percent = percent.map(|percent| {
+            serde_json::from_value(json!(percent)).expect("the percent is on a step of five")
+        });
+        settings.compaction.token_limit = settings
+            .compaction
+            .bound(Some(&window), None, Some(86_000))
+            .expect("the window is known")
+            .token_limit;
         let thread_id = "thread".to_owned();
 
         let configs = [
@@ -558,6 +599,10 @@ mod tests {
 
         for config in configs {
             let config = config.expect("every start, resume and fork carries its config");
+            assert_eq!(
+                config.get("model_auto_compact_token_limit"),
+                expected_limit.map(Value::from).as_ref()
+            );
             assert_eq!(
                 config.get(REASONING_EFFORT_KEY).and_then(Value::as_str),
                 sent

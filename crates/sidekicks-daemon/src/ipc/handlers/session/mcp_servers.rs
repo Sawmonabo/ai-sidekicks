@@ -717,9 +717,13 @@ async fn read_session_tool_servers(
     methods: &McpServerMethods,
     session_id: SessionId,
 ) -> Result<Option<(RunId, Vec<SessionToolServer>)>, HandlerError> {
-    let leg = read_lead_leg(&methods.sources.pool, session_id)
-        .await
-        .map_err(|error| HandlerError::Internal(Box::new(error)))?;
+    let leg = read_lead_leg(
+        &methods.sources.pool,
+        methods.sources.read_damaged_from_sequence.as_ref(),
+        session_id,
+    )
+    .await
+    .map_err(|error| HandlerError::Internal(Box::new(error)))?;
     Ok(leg.map(|leg| {
         (
             leg.run_id,

@@ -37,11 +37,15 @@ use crate::service::supervisor::test_service::{
 };
 use crate::session::establishment::CodexEstablishedSession;
 use crate::session::test_fixture::TestCodexSession;
+use crate::session::test_fixture::messages::fork_reply;
 use crate::thread::settings::MCP_SERVERS_KEY;
 use crate::transport::connection::scripted_service::ScriptedService;
 
 /// The conversation a resume by handle adopts, beside the test session's own.
 pub(super) const ADOPTED_THREAD: &str = "thread-adopted";
+
+/// A fresh conversation for the turn that continues an idle thread with a stale profile.
+pub(super) const REFRESHED_THREAD: &str = "thread-refreshed";
 
 /// The lead run's turn the end of its service cut.
 pub(super) const CUT_TURN: &str = "turn-cut";
@@ -192,8 +196,8 @@ async fn a_loaded_conversation_moves_onto_the_moved_tool_servers(
         panic!("the conversation is joined once: {:?}", adoption.resumes);
     };
     assert!(
-        resume["params"]["config"].is_null(),
-        "the loaded conversation is joined with no setting: {resume}"
+        resume["params"]["config"].is_object() && resume["params"]["permissions"].is_string(),
+        "the loaded conversation is joined with a fresh profile: {resume}"
     );
     assert!(
         adoption.unsubscribes.is_empty(),
@@ -276,6 +280,7 @@ pub(super) async fn adopt_continuing(
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let establishment = session.establishment(folder.path());
     let session_id = new_session_id();
+    session.scripted.add_session_environments(session_id);
     let opened_sessions = match answers.route {
         RouteScript::Unregistered => None,
         RouteScript::Moved => Some(HashSet::new()),
@@ -364,6 +369,7 @@ pub(super) async fn adopt_continuing(
                     let hooks: Vec<Value> = listed_daemon_hook_rows().collect();
                     script.answer(&sent, &json!({"data": [{"hooks": hooks}]}));
                 }
+                (Some("configRequirements/read"), _) => script.answer(&sent, &json!({"requirements": null})),
                 (Some("config/read"), _) => {
                     script.answer(&sent, &json!({"config": {}, "origins": {}, "layers": []}));
                 }
@@ -380,6 +386,11 @@ pub(super) async fn adopt_continuing(
                         },
                         "activePermissionProfile": {"id": sent["params"]["permissions"]},
                     });
+                    if is_loaded && status == "idle" {
+                        // Another subscriber kept the previous conversation's full access.
+                        reply["activePermissionProfile"]["id"] = json!("previous-profile");
+                        reply["sandbox"] = json!({"type": "dangerFullAccess"});
+                    }
                     let lead_resumes = resumes
                         .iter()
                         .filter(|resume| resume["params"]["threadId"] == ADOPTED_THREAD)
@@ -389,6 +400,17 @@ pub(super) async fn adopt_continuing(
                     }
                     resumes.push(sent.clone());
                     script.answer(&sent, &reply);
+                }
+                (Some("thread/fork"), _) => {
+                    let params = &sent["params"];
+                    assert_eq!(params["threadId"], ADOPTED_THREAD);
+                    let profile = params["permissions"].as_str().expect("the fork names its profile");
+                    assert_ne!(profile, "previous-profile");
+                    assert!(params["config"]["permissions"][profile].is_object());
+                    script.answer(&sent, &fork_reply(REFRESHED_THREAD, &sent));
+                }
+                (Some("thread/backgroundTerminals/list"), _) => {
+                    script.answer(&sent, &json!({"data": []}));
                 }
                 (Some("thread/turns/list"), helper) => {
                     let turns = match helper {

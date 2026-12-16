@@ -7,7 +7,6 @@
 // its transcript holds a run group, which the palette's `when` context reads so the fold rows are
 // offered only where there is something to fold.
 
-import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 
 /**
@@ -26,11 +25,6 @@ export interface TranscriptActs {
 /** One act, by name. Every member is a niladic call, so the name is the whole request. */
 export type TranscriptActName = keyof TranscriptActs;
 
-/** What asking the mounted transcript to perform an act produced. */
-export type TranscriptActOutcome =
-  | { readonly status: "performed"; readonly act: TranscriptActName }
-  | { readonly status: "refused"; readonly refusal: Refusal };
-
 /** One feed's place in the holder: what releases it and what keeps its run group flag current. */
 export interface TranscriptAdoption {
   /** Stop being a target; releases exactly this adoption. */
@@ -38,43 +32,6 @@ export interface TranscriptAdoption {
   /** Say whether this feed's transcript holds a run group; listeners hear only a change. */
   readonly publishHoldsRunGroup: (holdsRunGroup: boolean) => void;
 }
-
-/**
- * An act set whose every act hands its name to `perform`. Written out rather than derived from
- * a name list, so an act added to `TranscriptActs` fails to compile here.
- */
-export function forwardActs(perform: (act: TranscriptActName) => void): TranscriptActs {
-  return {
-    openFind: () => {
-      perform("openFind");
-    },
-    stepFindNext: () => {
-      perform("stepFindNext");
-    },
-    stepFindPrevious: () => {
-      perform("stepFindPrevious");
-    },
-    jumpToLatest: () => {
-      perform("jumpToLatest");
-    },
-    foldEveryRun: () => {
-      perform("foldEveryRun");
-    },
-    unfoldEveryRun: () => {
-      perform("unfoldEveryRun");
-    },
-  };
-}
-
-/**
- * What an act says when no transcript is mounted. One value, since the person needs to know
- * the transcript is not here, not which act they reached for.
- */
-export const TRANSCRIPT_NOT_MOUNTED_REFUSAL: Refusal = refuse(
-  "transcript",
-  "no-mounted-transcript",
-  "No transcript is open in this window. Open a session and try again.",
-);
 
 /** The mounted feeds of every window, in mount order. */
 export class MountedTranscript {
@@ -129,20 +86,10 @@ export class MountedTranscript {
     );
   }
 
-  /**
-   * Perform one act on the newest transcript mounted in the window `windowDocument` belongs to, or
-   * answer why it could not be. A transcript in another window never takes the act.
-   */
-  public perform(
-    act: TranscriptActName,
-    windowDocument: Document | undefined,
-  ): TranscriptActOutcome {
+  /** A transcript in another window never takes this window's press. */
+  public perform(act: TranscriptActName, windowDocument: Document | undefined): void {
     const adopted = this.#adopted.findLast((each) => each.ownerDocument === windowDocument);
-    if (adopted === undefined) {
-      return { status: "refused", refusal: TRANSCRIPT_NOT_MOUNTED_REFUSAL };
-    }
-    adopted.acts[act]();
-    return { status: "performed", act };
+    adopted?.acts[act]();
   }
 
   #notify(): void {
@@ -150,6 +97,33 @@ export class MountedTranscript {
       listener();
     }
   }
+}
+
+/**
+ * An act set whose every act hands its name to `perform`. Written out rather than derived from
+ * a name list, so an act added to `TranscriptActs` fails to compile here.
+ */
+export function forwardActs(perform: (act: TranscriptActName) => void): TranscriptActs {
+  return {
+    openFind: () => {
+      perform("openFind");
+    },
+    stepFindNext: () => {
+      perform("stepFindNext");
+    },
+    stepFindPrevious: () => {
+      perform("stepFindPrevious");
+    },
+    jumpToLatest: () => {
+      perform("jumpToLatest");
+    },
+    foldEveryRun: () => {
+      perform("foldEveryRun");
+    },
+    unfoldEveryRun: () => {
+      perform("unfoldEveryRun");
+    },
+  };
 }
 
 /** One mounted feed's acts, the document of the window it is drawn in, and its run group flag. */

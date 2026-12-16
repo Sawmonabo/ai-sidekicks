@@ -42,7 +42,7 @@ use std::time::Duration;
 use notify::{RecommendedWatcher, Watcher};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::{WorkingTreeChange, WorkingTreeChangeMode};
-use sidekicks_contracts::repo::mount::RepoMountId;
+use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::registry::HandlerError;
@@ -155,6 +155,8 @@ pub type OpenFolderChangeFeed = Arc<dyn Fn() -> Option<FolderChangeFeed> + Send 
 /// git call on it runs.
 #[derive(Clone, Debug)]
 pub struct WatchTarget {
+    /// A plain folder has only a file watch until Git is added.
+    pub vcs_type: VcsType,
     /// The folder, as stored.
     pub folder: PathBuf,
     /// The mount whose sessions the branch write-back reads.
@@ -275,6 +277,7 @@ struct FolderEntry {
 
 // What the watcher tells a folder's task.
 struct FolderSignals {
+    git_added: Notify,
     raise: Notify,
     rearm: Notify,
     close: CancellationToken,
@@ -533,6 +536,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
             .map(|(folder, repository)| WatchTarget {
                 folder,
                 repo_mount_id: repository.repo_mount_id,
+                vcs_type: repository.vcs_type,
                 place: working.place,
             }))
     }
@@ -548,12 +552,16 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
             return Err(WorkingFolderError::Stopped);
         }
         if let Some(entry) = state.folders.get_mut(&key) {
+            if target.vcs_type == VcsType::Git {
+                entry.signals.git_added.notify_one();
+            }
             entry.hold_count += 1;
             return Ok((FolderKey { key, id: entry.id }, entry.started.clone()));
         }
         let id = state.take_id();
         let (started_sender, started) = watch::channel(None);
         let signals = Arc::new(FolderSignals {
+            git_added: Notify::new(),
             raise: Notify::new(),
             rearm: Notify::new(),
             close: CancellationToken::new(),

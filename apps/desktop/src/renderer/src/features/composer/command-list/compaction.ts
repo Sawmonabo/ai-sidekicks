@@ -13,12 +13,9 @@ import {
   readCompactionNotApplied,
   type CompactionNotAppliedReading,
 } from "#renderer/lib/compaction.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
+import { RefusalError, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
-import {
-  commandFailedRefusal,
-  raiseCommandRefusal,
-} from "#renderer/registries/commands/refusal.js";
+import { commandFailedRefusal } from "#renderer/registries/commands/refusal.js";
 import { WHEN_SESSION_ACTIVE } from "#renderer/registries/commands/when-clause/vocabulary.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
@@ -38,7 +35,7 @@ export interface CompactionInput {
 
 /**
  * The palette entry and `/` row for compacting `sessionId`. Its act compacts as the line does and,
- * where the compaction did not compact, states the same line on the window's banner,
+ * where the compaction did not compact, states the same line on the window's toast,
  * `Couldn't compact` with its cause where one is known; with no line to send, a provider with no
  * compaction to ask reads the same way.
  */
@@ -55,7 +52,7 @@ export function compactCommandDefinition(
     run: async () => {
       const refusal = lineRefusalFor(await compactSession(bridge, sessionId));
       if (refusal !== undefined) {
-        raiseCommandRefusal(refusal);
+        throw new RefusalError(refusal);
       }
     },
   };
@@ -122,7 +119,7 @@ async function compactSession(
 
 /**
  * The line an answer leaves, beside the message box once the line has cleared or on the window's
- * banner from the palette: none for a compaction taken, and `Couldn't compact`, with its cause
+ * toast from the palette: none for a compaction taken, and `Couldn't compact`, with its cause
  * where one is known, for one that was not, a provider with no compaction to ask included, since
  * no sent word is left to go as typed.
  */

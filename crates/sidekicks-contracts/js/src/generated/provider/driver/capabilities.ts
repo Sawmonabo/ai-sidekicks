@@ -103,7 +103,7 @@ export interface ProviderModel {
    */
   outputSpeedLevels?: string[];
   /**
-   * Whether the model has a fast output mode, as its provider reports it.
+   * Whether the model supports fast output. When true, the driver lists fast last.
    */
   fast: boolean;
   /**

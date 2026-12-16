@@ -62,17 +62,14 @@ async fn pass_gate(service: &ExecutionPostureService, context: &RunSetupContext)
 }
 
 fn readonly() -> ExecutionPosture {
-    compose_execution_posture(
-        PermissionLevel::Readonly,
-        FilesystemPath::new("/unused".to_owned()).expect("a valid path"),
-    )
+    compose_execution_posture(PermissionLevel::Readonly, None)
 }
 
 // A session's level move, resolved as the move resolves it, onto a real Sandboxed root.
 async fn moved_sandboxed(git_folder: &Path) -> ExecutionPosture {
     resolve_posture(&compose_execution_posture(
         PermissionLevel::Sandboxed,
-        filesystem_path(git_folder),
+        Some(filesystem_path(git_folder)),
     ))
     .await
     .expect("the Sandboxed root resolves")
@@ -212,7 +209,7 @@ async fn a_run_read_before_its_session_moved_runs_at_the_moved_posture() {
     let service = ExecutionPostureService::new(home.path(), home.path().join("daemon.token"));
     let session = new_session_id();
     let sandboxed = moved_sandboxed(&git_folder).await;
-    let yolo = compose_execution_posture(PermissionLevel::Yolo, filesystem_path(&git_folder));
+    let yolo = compose_execution_posture(PermissionLevel::Yolo, None);
 
     let live = run_context(session, readonly());
     pass_gate(&service, &live).await;
@@ -281,7 +278,7 @@ async fn a_run_of_another_session_keeps_its_own_posture() {
     let service =
         ExecutionPostureService::new(Path::new("/home"), PathBuf::from("/home/daemon.token"));
     let (moved, other) = (new_session_id(), new_session_id());
-    let yolo = compose_execution_posture(PermissionLevel::Yolo, filesystem_path(Path::new("/")));
+    let yolo = compose_execution_posture(PermissionLevel::Yolo, None);
 
     let live = run_context(other, readonly());
     pass_gate(&service, &live).await;
@@ -308,9 +305,11 @@ async fn a_gate_reads_a_level_stored_while_it_resolved() {
         .set_stored_postures(Arc::downgrade(&stored) as Weak<_>)
         .expect("a new service reads no stored level yet");
     let session = new_session_id();
-    let sandboxed =
-        compose_execution_posture(PermissionLevel::Sandboxed, filesystem_path(&git_folder));
-    let yolo = compose_execution_posture(PermissionLevel::Yolo, filesystem_path(&git_folder));
+    let sandboxed = compose_execution_posture(
+        PermissionLevel::Sandboxed,
+        Some(filesystem_path(&git_folder)),
+    );
+    let yolo = compose_execution_posture(PermissionLevel::Yolo, None);
 
     let run = run_context(session, sandboxed.clone());
     let held = hold_reads_of(&git_folder);

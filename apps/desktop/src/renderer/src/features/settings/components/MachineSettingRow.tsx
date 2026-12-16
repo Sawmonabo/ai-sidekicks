@@ -10,8 +10,8 @@ import { useState, type ReactNode } from "react";
 
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import type { MachineSettingsBinding } from "../machine/hooks/useMachineSettings.js";
-import type { MachineSettingsMember } from "../machine/snapshot.js";
+import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
+import type { MachineSettingsMember } from "#renderer/services/machine-settings/snapshot.js";
 import type { SettingsControl } from "../types.js";
 import { PreferenceRow } from "./PreferenceRow.js";
 

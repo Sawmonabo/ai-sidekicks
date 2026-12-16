@@ -12,12 +12,11 @@ use sidekicks_contracts::agent::provider_binding::AgentBindingSwitchBoundary;
 use sidekicks_contracts::mcp::server::config::McpTransport;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::children::ChildStoppedState;
-use sidekicks_platforms::{KeychainSignIn, PerSystem, SystemFolders};
+use sidekicks_platforms::{KeychainSignIn, SystemFolders};
 
 use crate::driver::agent_tools::{
     AgentToolInstructions, AgentToolLoading, AgentToolLongCall, AgentToolWait,
 };
-use crate::driver::command_sandbox::CommandSandboxNeeds;
 use crate::driver::contract::ProviderDriver;
 use crate::driver::contract::account::HelperModeAccountLegs;
 use crate::driver::contract::error::DriverError;
@@ -78,8 +77,6 @@ const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
         }),
     },
     managed_settings_folders: NO_SYSTEM_FOLDERS,
-    command_sandbox: NO_COMMAND_SANDBOX,
-    command_sandbox_needs: NO_COMMAND_SANDBOX_NEEDS,
     memory: ProviderMemoryEstimates {
         process_bytes: 100_000_000,
         conversation_bytes: None,
@@ -101,6 +98,7 @@ const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
     is_mcp_local_scope_emulated: false,
     takes_session_tool_servers: false,
     skill_name_max_length: None,
+    offers_helper_depth: true,
     written_name_forms: &[],
     permission_identifiers: &[],
     background_work: Some(BackgroundWork {
@@ -160,8 +158,6 @@ const SECOND_STAND_IN: ProviderDescriptor = ProviderDescriptor {
         }),
     },
     managed_settings_folders: NO_SYSTEM_FOLDERS,
-    command_sandbox: NO_COMMAND_SANDBOX,
-    command_sandbox_needs: NO_COMMAND_SANDBOX_NEEDS,
     memory: ProviderMemoryEstimates {
         process_bytes: 50_000_000,
         conversation_bytes: Some(2_000_000),
@@ -183,6 +179,7 @@ const SECOND_STAND_IN: ProviderDescriptor = ProviderDescriptor {
     is_mcp_local_scope_emulated: true,
     takes_session_tool_servers: true,
     skill_name_max_length: Some(64),
+    offers_helper_depth: false,
     written_name_forms: &[],
     permission_identifiers: &[],
     background_work: None,
@@ -207,20 +204,6 @@ const NO_SYSTEM_FOLDERS: SystemFolders = SystemFolders {
     macos: None,
     linux: None,
     windows: None,
-};
-
-// Both stand-ins run their commands in no kernel sandbox.
-const NO_COMMAND_SANDBOX: PerSystem<bool> = PerSystem {
-    macos: false,
-    linux: false,
-    windows: false,
-};
-
-// On every system, neither stand-in's sandbox needs anything the computer can lack.
-const NO_COMMAND_SANDBOX_NEEDS: PerSystem<CommandSandboxNeeds> = PerSystem {
-    macos: CommandSandboxNeeds::NOTHING,
-    linux: CommandSandboxNeeds::NOTHING,
-    windows: CommandSandboxNeeds::NOTHING,
 };
 
 // Every in-place switch of either stand-in applies at the next turn.

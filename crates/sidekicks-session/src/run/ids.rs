@@ -11,6 +11,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::events::session::read::readable_event_sql;
 
 use crate::run::agent::queued_run_agent_sql;
 
@@ -46,19 +47,22 @@ static SELECT_AGENT_RUN_IDS_SQL: LazyLock<String> = LazyLock::new(|| {
   WHERE queued.session_id = @sessionId
     AND queued.type = '{run_queued}'
     AND queued.run_id IS NOT NULL
+    AND {readable}
     AND {agent} = @agentId",
         run_queued = SessionEventType::AgentRunQueued.as_str(),
+        readable = readable_event_sql("queued"),
         agent = queued_run_agent_sql("queued"),
     )
 });
 
-/// The ids of `session_id`'s runs queued for `agent_id`, as a run's agent is read, on `reader`,
+/// Runs queued for `agent_id` in `session_id` before `read_bound`, outside skipped ranges,
 /// inside the caller's snapshot where it holds one. Fails as SQLite fails or a stored id does not
 /// read.
 pub(crate) fn read_agent_run_ids(
     reader: &Connection,
     session_id: &SessionId,
     agent_id: &AgentId,
+    read_bound: i64,
 ) -> rusqlite::Result<Vec<RunId>> {
     reader
         .prepare_cached(&SELECT_AGENT_RUN_IDS_SQL)?
@@ -66,6 +70,7 @@ pub(crate) fn read_agent_run_ids(
             named_params! {
                 "@sessionId": session_id.text().as_str(),
                 "@agentId": agent_id.text().as_str(),
+                "@read_bound": read_bound,
             },
             |row| text_column(row, 0, |text| RunId::new(&text)),
         )?

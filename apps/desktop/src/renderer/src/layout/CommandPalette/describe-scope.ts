@@ -23,6 +23,7 @@ export function describePaletteScope(route: AppRoute): string | undefined {
     case "pane-harness":
       // Fixture-only: a command run from the harness acts on the session its panes are bound to.
       return `${route.paneKind} panes — session ${route.sessionId}`;
+    case "draft":
     case "session":
     case "not-found":
       return undefined;

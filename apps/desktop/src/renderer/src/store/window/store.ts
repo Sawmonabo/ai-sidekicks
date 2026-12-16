@@ -10,7 +10,7 @@
 // record of which sessions are open.
 
 import { createStore, type StoreApi } from "zustand/vanilla";
-import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
+import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import type { ExtendedRefusal, RefusalExtensions } from "#renderer/lib/refusal/extensions.js";
 import { ModalDialogClaims } from "./modal-dialog-claims.js";
@@ -139,6 +139,8 @@ export interface WindowStoreState {
    * track never holds two lists at once.
    */
   readonly sessionsTrackList: SessionsTrackList | undefined;
+  /** The list Escape restores while the New session picker is open. */
+  readonly newSessionPicker: { readonly previousList: SessionsTrackList | undefined } | undefined;
   /**
    * True while the window has focus; the refresh scheduler's `window-focus` reason. Seeded from
    * the document ({@link documentReportsWindowFocus}) and moved by the frame's focus and blur
@@ -186,9 +188,12 @@ export class WindowStore {
   /** The keys of every toast this window has raised, so none is raised twice. */
   readonly #raisedToastKeys = new Set<string>();
   readonly #leaveGuard = new LeaveGuard((failure) => {
-    // The person waits on the question, so the banner says it failed; the cause, a screen's
-    // defect with no words the person can act on, goes to the diagnostic capture.
-    this.raiseRefusalBanner(LEAVE_NOT_ASKED);
+    this.showToast({
+      title: "Couldn't check for unsaved changes",
+      detail: "Screen unchanged",
+      ink: "settled",
+      leaving: { kind: "fade" },
+    });
     recordRejectedRequest("store/window", "leave-ask-failed", failure);
   });
 
@@ -205,7 +210,8 @@ export class WindowStore {
       isModalDialogOpen: false,
       banners: [],
       toasts: [],
-      sessionsTrackList: undefined,
+      sessionsTrackList: initialRoute.kind === "sessions" ? "sessions" : undefined,
+      newSessionPicker: undefined,
       isWindowFocused: documentReportsWindowFocus(options.ownerDocument ?? document),
       mainProcessState: UNREPORTED_MAIN_PROCESS_STATE,
     }));
@@ -428,7 +434,25 @@ export class WindowStore {
    */
   public toggleSessionsTrackList(list: SessionsTrackList): void {
     const { sessionsTrackList } = this.#store.getState();
-    this.#store.setState({ sessionsTrackList: sessionsTrackList === list ? undefined : list });
+    this.#store.setState({
+      sessionsTrackList: sessionsTrackList === list ? undefined : list,
+      newSessionPicker: undefined,
+    });
+  }
+
+  /** Open New session or put back the list the window held when it opened. */
+  public toggleNewSessionPicker(): void {
+    const { sessionsTrackList, newSessionPicker } = this.#store.getState();
+    this.#store.setState(
+      newSessionPicker === undefined
+        ? { sessionsTrackList: "sessions", newSessionPicker: { previousList: sessionsTrackList } }
+        : { sessionsTrackList: newSessionPicker.previousList, newSessionPicker: undefined },
+    );
+  }
+
+  /** A press outside the picker keeps the sessions list in view. */
+  public dismissNewSessionPicker(): void {
+    this.#store.setState({ newSessionPicker: undefined });
   }
 
   /**
@@ -477,6 +501,7 @@ export class WindowStore {
       route,
       routeHistoryWrite,
       routeWriteCount: nextWriteCount,
+      newSessionPicker: undefined,
       lastOpenedSessionId: routeSessionId(route) ?? lastOpenedSessionId,
       ...(isRaiseCarried
         ? { goneSessionRaise: { ...goneSessionRaise, standsAt: nextWriteCount } }
@@ -493,13 +518,6 @@ export function goneSessionRaiseOfThisMove(state: WindowStoreState): GoneSession
   const raise = state.goneSessionRaise;
   return raise?.standsAt === state.routeWriteCount ? raise : undefined;
 }
-
-/** What the window's banner says when a screen's question about its unsaved edits failed. */
-const LEAVE_NOT_ASKED = refuse(
-  "navigation",
-  "leave-not-asked",
-  "Couldn't check for unsaved changes, so you're still here.",
-);
 
 /**
  * Whether somebody is looking at this window right now, asked of its own document.

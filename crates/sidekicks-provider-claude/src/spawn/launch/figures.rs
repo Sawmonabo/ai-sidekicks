@@ -23,21 +23,20 @@ use crate::session::reply_reserve::{
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
-    ClaudeContextUsageDetail, ClaudeControlRequest, ClaudeFlagSettings,
+    ClaudeContextUsageDetail, ClaudeControlRequest, ClaudeFlagSettings, ClaudeSettingsReply,
 };
 use crate::session::transport::declarations::ClaudeOfferedModel;
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::session::transport::readings::{
-    ClaudeCreationFiguresReading, ClaudeLocalCommandReply, ClaudeModelContextRead,
-    ClaudeReplyReserveReads, ClaudeSessionFolderReadRequest,
+    ClaudeCommandChoicesReading, ClaudeCreationFiguresReading, ClaudeLocalCommandReply,
+    ClaudeModelContextRead, ClaudeReplyReserveReads, ClaudeSessionFolderReadRequest,
 };
 use crate::session::transport::user_message::{ClaudeWriteAttempt, compose_claude_user_frame};
 use crate::spawn::launch::control_only::{
-    ClaudeShortProcess, ClaudeShortProcessArrival, read_claude_context_usage,
+    ClaudeShortProcess, ClaudeShortProcessArrival, compose_claude_catalog_arguments,
+    read_claude_context_usage,
 };
-use crate::spawn::launch::initialize_reply::{
-    read_claude_initialize_declaration, read_claude_listed_commands,
-};
+use crate::spawn::launch::initialize_reply::read_claude_initialize_declaration;
 use crate::spawn::launch::installed_build::read_version_text;
 use crate::spawn::launch::one_turn::compose_unwatched_answer;
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
@@ -57,6 +56,61 @@ struct CommandReplyFrame {
     local_command_outcome: Option<Value>,
 }
 
+/// Reads the choices Settings offers without changing models or running the model checks that
+/// a session uses to learn their windows. Fails as a start, control read or local command does.
+pub(crate) async fn read_claude_settings_choices(
+    launcher: &ClaudeProcessLauncher,
+    executable: &ResolvedProviderExecutable,
+    place: &ClaudeSessionFolderReadRequest,
+) -> Result<ClaudeCommandChoicesReading, ClaudeLaunchError> {
+    let short = start_figure_read(launcher, executable, place).await?;
+    let read = async {
+        let initialize = short.initialize().await?;
+        let declaration = read_claude_initialize_declaration(initialize.as_deref());
+        read_commands(&short, &declaration.commands, declaration.output_styles).await
+    }
+    .await;
+    short.close().await;
+    read
+}
+
+async fn read_commands(
+    short: &ClaudeShortProcess,
+    listed: &[String],
+    output_style_names: Vec<String>,
+) -> Result<ClaudeCommandChoicesReading, ClaudeLaunchError> {
+    let answer = short
+        .process
+        .send_control_request(ClaudeControlRequest::GetSettings {})
+        .await?;
+    let settings = ClaudeSettingsReply::read(answer.response.as_deref());
+    // One at a time, since each command is answered by its own `result`.
+    Ok(ClaudeCommandChoicesReading {
+        build_version: read_version_text(&*short.process).await?,
+        effective_output_style: settings.effective_text("outputStyle").map(str::to_owned),
+        effective_advisor_model: settings.effective_text("advisorModel").map(str::to_owned),
+        output_style_names,
+        output_style: print_local_command(short, "output-style", listed).await?,
+        advisor: print_local_command(short, "advisor", listed).await?,
+    })
+}
+
+async fn start_figure_read(
+    launcher: &ClaudeProcessLauncher,
+    executable: &ResolvedProviderExecutable,
+    place: &ClaudeSessionFolderReadRequest,
+) -> Result<ClaudeShortProcess, ClaudeLaunchError> {
+    ClaudeShortProcess::start(
+        launcher,
+        executable,
+        compose_claude_catalog_arguments(Some(&place.model)),
+        place.working_directory.clone(),
+        Some(place.provider_account_id.clone()),
+        None,
+    )
+    .await
+}
+
 /// Reads a session's creation figures from one process that keeps nothing, in `place`'s folder on
 /// its model, skipping the context reads of `read_models`. Fails as the start or a request does,
 /// or when a command runs a model turn or goes unanswered.
@@ -66,29 +120,15 @@ pub(crate) async fn read_claude_creation_figures(
     place: &ClaudeSessionFolderReadRequest,
     read_models: HashSet<String>,
 ) -> Result<ClaudeCreationFiguresReading, ClaudeLaunchError> {
-    let short = ClaudeShortProcess::start_control_only(
-        launcher,
-        executable,
-        Some(place.working_directory.clone()),
-        Some(&place.model),
-        Some(place.provider_account_id.clone()),
-        None,
-    )
-    .await?;
+    let short = start_figure_read(launcher, executable, place).await?;
     let read = async {
         let initialize = short.initialize().await?;
-        let build_version = read_version_text(&*short.process).await?;
-        let listed = read_claude_listed_commands(initialize.as_deref());
-        // One at a time: each command is answered by its own `result`.
-        let output_style = print_local_command(&short, "output-style", &listed).await?;
-        let advisor = print_local_command(&short, "advisor", &listed).await?;
         let declaration = read_claude_initialize_declaration(initialize.as_deref());
+        let commands =
+            read_commands(&short, &declaration.commands, declaration.output_styles).await?;
         let reply_reserve_reads = read_reply_reserve(&short).await?;
         Ok::<_, ClaudeLaunchError>(ClaudeCreationFiguresReading {
-            build_version,
-            output_style_names: declaration.output_styles,
-            output_style,
-            advisor,
+            commands,
             reply_reserve_reads,
             // Last, once both reserve keys are removed, so each read reports the model's own
             // window.
@@ -113,15 +153,7 @@ pub(crate) async fn read_claude_reply_reserve(
     executable: &ResolvedProviderExecutable,
     place: &ClaudeSessionFolderReadRequest,
 ) -> Result<ClaudeReplyReserveReads, ClaudeLaunchError> {
-    let short = ClaudeShortProcess::start_control_only(
-        launcher,
-        executable,
-        Some(place.working_directory.clone()),
-        Some(&place.model),
-        Some(place.provider_account_id.clone()),
-        None,
-    )
-    .await?;
+    let short = start_figure_read(launcher, executable, place).await?;
     let read = async {
         short.initialize().await?;
         read_reply_reserve(&short).await
@@ -268,7 +300,7 @@ async fn read_context_windows(
 async fn print_local_command(
     short: &ClaudeShortProcess,
     command: &'static str,
-    listed: &HashSet<String>,
+    listed: &[String],
 ) -> Result<ClaudeLocalCommandReply, ClaudeLaunchError> {
     let frame = compose_claude_user_frame(
         &OutboundText {
@@ -295,7 +327,7 @@ async fn print_local_command(
         return Err(ClaudeLaunchError::CommandRanTurn { command });
     }
     Ok(ClaudeLocalCommandReply {
-        is_listed: listed.contains(command),
+        is_listed: listed.iter().any(|name| name == command),
         text: result
             .get("result")
             .and_then(Value::as_str)

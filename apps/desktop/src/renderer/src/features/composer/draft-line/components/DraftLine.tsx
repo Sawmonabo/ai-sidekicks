@@ -7,6 +7,7 @@ import { useCallback, useEffect, useRef } from "react";
 import { wakeMarkdownWorker } from "#renderer/components/Markdown/worker/wake.js";
 import { TextBox } from "#renderer/components/TextBox/TextBox.js";
 import { subscribeToComposerFocus } from "../../focus-requests.js";
+import { type SessionShape } from "@ai-sidekicks/contracts/session/methods";
 import { type ComposerProps } from "#renderer/registries/composer/registry.js";
 import { COMPOSER_DRAFT_MAX_ROWS } from "../../bounds.js";
 import { useComposerDraftText } from "../../hooks/useComposerDraftText.js";
@@ -26,13 +27,26 @@ export interface DraftLineProps extends ComposerProps {
 
 /** The message line over the session's draft, with Send at its right end. */
 export function DraftLine(props: DraftLineProps): React.JSX.Element {
-  const { draftStore } = props;
-  const draftKey = composerDraftKey(props.sessionStore.sessionId);
-  const { text } = useComposerDraftText(draftStore, draftKey);
-  // The empty line's words follow the session's shape; until the session's read says it, the line
-  // says nothing rather than guess.
   const shape = useSessionStore(props.sessionStore, selectSessionShape);
+  return (
+    <MessageLine
+      {...props}
+      draftKey={composerDraftKey(props.sessionStore.sessionId)}
+      shape={shape}
+    />
+  );
+}
 
+/** The same input follows the picked draft and the session's line, with focus at entry. */
+export function MessageLine(
+  props: Pick<DraftLineProps, "draftStore" | "scrollerRef" | "send"> & {
+    readonly sessionStore?: ComposerProps["sessionStore"];
+    readonly draftKey: string;
+    readonly shape: SessionShape | undefined;
+  },
+): React.JSX.Element {
+  const { draftStore, draftKey, shape } = props;
+  const { text } = useComposerDraftText(draftStore, draftKey);
   const onChange = useCallback(
     (event: React.ChangeEvent<HTMLTextAreaElement>) => {
       draftStore.write(draftKey, event.currentTarget.value);
@@ -48,7 +62,11 @@ export function DraftLine(props: DraftLineProps): React.JSX.Element {
         event.preventDefault();
       }
       // Escape leaves an edit of a waiting message before anything below it on the ladder.
-      if (event.key === "Escape" && leaveWaitingMessageEdit(sessionStore, draftStore, draftKey)) {
+      if (
+        event.key === "Escape" &&
+        sessionStore !== undefined &&
+        leaveWaitingMessageEdit(sessionStore, draftStore, draftKey)
+      ) {
         event.preventDefault();
         event.stopPropagation();
       }
@@ -70,11 +88,11 @@ export function DraftLine(props: DraftLineProps): React.JSX.Element {
   // Claimed at mount only, so a store handed to a line already drawn never pulls the caret
   // mid-session, and taken only while no field outside the composer takes typing, so a line
   // mounted again after its first mount failed leaves the caret with the shell that has it.
-  const entryCaretAtMount = useRef(props.sessionStore.entryCaret);
+  const entryCaretAtMount = useRef(props.sessionStore?.entryCaret);
   const rowRef = useRef<HTMLDivElement | null>(null);
   useEffect(() => {
     const row = rowRef.current;
-    if (entryCaretAtMount.current.claim() && row !== null && isCaretFreeFor(row)) {
+    if (entryCaretAtMount.current?.claim() !== false && row !== null && isCaretFreeFor(row)) {
       lineRef.current?.focus();
     }
   }, []);

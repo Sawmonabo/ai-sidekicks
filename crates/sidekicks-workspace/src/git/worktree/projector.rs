@@ -16,8 +16,8 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::worktree::lifecycle::{
-    ListedWorktreeState, NewWorktreeSuggestion, RepoRootStatus, WorktreeId, WorktreeState,
-    WorktreeStatusReadResponse, WorktreeStatusRecord,
+    ListedWorktreeState, NewWorktreeSuggestion, RepoRootStatus, WorktreeId, WorktreeRemovalRisks,
+    WorktreeState, WorktreeStatusReadResponse, WorktreeStatusRecord,
 };
 
 /// The `worktrees` columns of a tree the daemon made, and the base its branch context recorded,
@@ -56,12 +56,8 @@ pub(crate) struct WorktreeStatusRow {
     pub(crate) ahead: Option<SafeInt<0>>,
     /// Commits behind the branch's upstream; `None` when it has none.
     pub(crate) behind: Option<SafeInt<0>>,
-    /// Uncommitted files.
-    pub(crate) uncommitted_file_count: SafeInt<0>,
-    /// Commits no remote-tracking branch reaches.
-    pub(crate) unpushed_commit_count: SafeInt<0>,
-    /// The sessions standing in it.
-    pub(crate) occupying_session_ids: Vec<SessionId>,
+    /// The figures the removal confirmation shows.
+    pub(crate) risks: WorktreeRemovalRisks,
     /// The session whose agent runs in the tree, if one does.
     pub(crate) running_session_id: Option<SessionId>,
     /// The daemon's record of a tree it made; `None` for one the person made.
@@ -124,9 +120,7 @@ pub(crate) fn project_worktree_status_read(
                 branch_name: row.branch_name,
                 ahead: row.ahead,
                 behind: row.behind,
-                uncommitted_file_count: row.uncommitted_file_count,
-                unpushed_commit_count: row.unpushed_commit_count,
-                occupying_session_ids: row.occupying_session_ids,
+                risks: row.risks,
                 running_session_id: row.running_session_id,
             });
             continue;
@@ -159,9 +153,7 @@ pub(crate) fn project_worktree_status_read(
             branch_name: row.branch_name,
             ahead: row.ahead,
             behind: row.behind,
-            uncommitted_file_count: row.uncommitted_file_count,
-            unpushed_commit_count: row.unpushed_commit_count,
-            occupying_session_ids: row.occupying_session_ids,
+            risks: row.risks,
             running_session_id: row.running_session_id,
         });
     }

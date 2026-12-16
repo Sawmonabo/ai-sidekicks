@@ -1,13 +1,16 @@
 // Review's diff renderer: one virtualized scroller of file headers and rows, the pane's one
-// vertical scroller. It owns rows (scroller, window, spacers); the pane owns its chrome. It holds
-// no diff state, mounts diff text only as text, wraps long lines, and computes intraline segments
+// vertical scroller. It owns rows (scroller, window, spacers); the pane owns its chrome. It mounts
+// diff text only as text, wraps long lines, and computes intraline segments
 // per drawn row from a cache, so virtualization bounds the cost as well as the DOM. The flow draws
 // the same rows without a scroller (`InlineDiffBlock.tsx`).
 
 import "./DiffRenderer.css";
 
-import { useId, useMemo, useRef } from "react";
+import { Fragment, useId, useMemo, useRef } from "react";
 
+import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
+import { RenderFailureCard } from "#renderer/components/ErrorBoundary/RenderFailureCard.js";
+import { useSubjectScopedState } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useRowWindow } from "#renderer/hooks/useRowWindow.js";
@@ -46,12 +49,22 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
   const scrollerScrollbarRef = useDrawOverlayScrollbar(scrollerRef);
   const scrollerId = useId();
   const clock = useBridgeClock();
+  const { value: failedFiles, publish: setFailedFiles } = useSubjectScopedState<
+    ReadonlySet<number>
+  >(props.model, undefined, () => new Set<number>());
 
   // Re-flattened only when the diff, expansion, shown file or view mode changes, not per scroll.
   // Split view pairs a deletion with its insertion, so the two modes differ in row count.
   const index = useMemo(
-    () => new DiffRowIndex(props.model, props.expansion, props.shownFilePath, props.viewMode),
-    [props.model, props.expansion, props.shownFilePath, props.viewMode],
+    () =>
+      new DiffRowIndex(
+        props.model,
+        props.expansion,
+        props.shownFilePath,
+        props.viewMode,
+        failedFiles,
+      ),
+    [props.model, props.expansion, props.shownFilePath, props.viewMode, failedFiles],
   );
 
   const intraline = useIntralineSegmentCache(props.model);
@@ -83,10 +96,31 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
   }
 
   const virtualRows = virtualizer.getVirtualItems();
-  const rows: React.JSX.Element[] = [];
+  // Gather only the rows in view. A single boundary per file protects its neighbors even
+  // when the visible window starts partway through that file.
+  const files = new Map<number, React.JSX.Element[]>();
   for (const virtualRow of virtualRows) {
     const row = index.rowAt(virtualRow.index);
     if (row === undefined) {
+      continue;
+    }
+    const { fileIndex } = row;
+    const rows = files.get(fileIndex) ?? [];
+    files.set(fileIndex, rows);
+    if (failedFiles.has(fileIndex)) {
+      rows.push(
+        <div
+          key={virtualRow.index}
+          role="row"
+          aria-rowindex={virtualRow.index + 1}
+          data-index={virtualRow.index}
+          ref={virtualizer.measureElement}
+        >
+          <div role="cell">
+            <RenderFailureCard regionName="change" onRetry={undefined} />
+          </div>
+        </div>,
+      );
       continue;
     }
     rows.push(
@@ -139,7 +173,23 @@ export function DiffRenderer(props: DiffRendererProps): React.JSX.Element {
           className="meridian-diff__window"
           style={{ transform: `translateY(${String(virtualRows[0]?.start ?? 0)}px)` }}
         >
-          {rows}
+          {Array.from(files, ([fileIndex, rows]) =>
+            failedFiles.has(fileIndex) ? (
+              <Fragment key={fileIndex}>{rows}</Fragment>
+            ) : (
+              <ErrorBoundary
+                key={fileIndex}
+                subjectKey={props.model}
+                regionName="change"
+                clock={clock}
+                itemFailure={() => {
+                  setFailedFiles((previous) => new Set(previous).add(fileIndex));
+                }}
+              >
+                {rows}
+              </ErrorBoundary>
+            ),
+          )}
         </div>
       </div>
     </div>

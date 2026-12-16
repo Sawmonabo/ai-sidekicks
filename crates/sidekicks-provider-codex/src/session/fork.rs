@@ -10,7 +10,7 @@ use std::sync::Arc;
 use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::session::controls::methods::SessionMode;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
@@ -48,20 +48,21 @@ use crate::session::controls::update_codex_session_mode;
 use crate::session::conversation_release::CodexConversationRelease;
 use crate::session::errors::{CodexError, classify_rewind_fork_failure};
 use crate::session::establishment::mcp_read::{
-    compose_codex_call_table, send_with_stale_name_resend,
+    CodexServerRead, compose_codex_call_table, send_with_stale_name_resend,
 };
 use crate::session::history::read_codex_turns;
 use crate::session::level_fallback::{CodexProfileFallback, read_codex_profile_fallback};
 use crate::session::slots::let_go_codex_thread;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::hook_rows::sends_codex_daemon_hook_rows;
-use crate::thread::settings::memories::CodexMemorySwitch;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use crate::thread::settings::{
     CodexServiceTierChange, CodexThreadSettings, choose_codex_mode_effort,
-    compose_codex_thread_fork_params,
+    compose_codex_thread_fork_params, set_codex_project_config,
 };
-use crate::thread::view::{read_thread, read_thread_paths, read_thread_reasoning_effort};
+use crate::thread::view::{
+    assert_active_permission_profile, read_thread, read_thread_paths, read_thread_reasoning_effort,
+};
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
@@ -112,23 +113,101 @@ pub(crate) enum CodexForkBoundary<'turn> {
     AfterTurn(&'turn str),
 }
 
-/// A fork Codex answered: its reply and the new conversation's id.
-pub(crate) struct CodexForkReply {
-    /// The reply as sent.
-    pub(crate) reply: Box<RawValue>,
-    /// The new conversation.
-    pub(crate) thread_id: String,
+// A fork carries the same settings through the request, its checks and the binding move.
+struct CodexForkReply {
+    reply: Box<RawValue>,
+    thread_id: String,
+    settings: CodexThreadSettings,
+    has_hook_rows: bool,
 }
 
-/// What a fork carries: the settings and output speed of the session it is for, and the
-/// conversation it forks.
-pub(crate) struct CodexForkSource<'source> {
-    /// Every setting the session holds.
-    pub(crate) settings: &'source CodexThreadSettings,
-    /// The output-speed level the session asks for.
-    pub(crate) output_speed_request: Option<String>,
-    /// The conversation forked.
-    pub(crate) thread_id: String,
+impl CodexForkReply {
+    fn install(
+        self,
+        record: &mut CodexSessionRecord,
+        fallback: Option<CodexProfileFallback>,
+    ) -> CodexThreadSettings {
+        record.thread_id = self.thread_id;
+        let previous = std::mem::replace(&mut record.thread_settings, self.settings);
+        record.note_running_profile(fallback);
+        record.declared_output_speed = read_codex_declared_tier(record.session_id, &self.reply);
+        record.reasoning_effort = read_thread_reasoning_effort(&self.reply);
+        record.thread_paths = read_thread_paths(&self.reply);
+        record.turn_id_by_client_message_id.clear();
+        record.cut_client_message_ids.clear();
+        previous
+    }
+}
+
+/// A loaded conversation kept its old profile. A recovery turn can start on this checked fork
+/// once its resume returns the new handle for the binding the session directory is opening.
+pub(super) struct CodexRecoveryFork {
+    forked: CodexForkReply,
+    turn_ids: Vec<String>,
+}
+
+impl CodexRecoveryFork {
+    /// Checks the settings already staged for this resume, leaving the old thread alone on error.
+    pub(super) async fn prepare(
+        record: &CodexSessionRecord,
+        settings: &CodexThreadSettings,
+        services: &CodexServiceRegistry,
+        tool_servers: Option<&CodexDaemonToolServers>,
+        service: &CodexService,
+        connection: &CodexAppServerConnection,
+    ) -> Result<Self, CodexError> {
+        let _claim = service.begin_thread_claim();
+        let forked = request_codex_fork(
+            record,
+            settings.clone(),
+            services,
+            tool_servers,
+            service,
+            connection,
+            CodexForkBoundary::Whole,
+        )
+        .await?;
+        if forked.thread_id == record.thread_id
+            || service
+                .threads_of(&record.session_id)
+                .contains(&forked.thread_id)
+        {
+            return Err(CodexError::Transport {
+                detail: "The Codex fork did not start a new conversation.".to_owned(),
+                cause: None,
+            });
+        }
+        let (turn_ids, _) =
+            read_codex_fork_or_let_go(record, service, connection, &forked, true).await?;
+        service.register_thread(forked.thread_id.clone(), record.session_id);
+        Ok(Self { forked, turn_ids })
+    }
+
+    /// The new conversation and its position, for the directory's relaunch write.
+    pub(super) fn binding(&self) -> (&str, usize) {
+        (&self.forked.thread_id, self.turn_ids.len())
+    }
+
+    /// Moves onto the prepared fork and retains the original while its commands still run.
+    pub(super) async fn install(self, record: &mut CodexSessionRecord) -> String {
+        let previous = record.thread_id.clone();
+        let settings = self.forked.install(record, None);
+        record.turn_boundaries = self.turn_ids;
+        record.is_config_fork_owed = false;
+        record
+            .service
+            .dependencies()
+            .release
+            .let_go(
+                &record.service,
+                previous.clone(),
+                record.session_id,
+                record.provider_account_id.clone(),
+                settings,
+            )
+            .await;
+        previous
+    }
 }
 
 /// Forks the session's conversation, whole or to just before `before_turn_id`, on the settings
@@ -145,7 +224,8 @@ pub(crate) async fn establish_codex_fork(
 ) -> Result<CodexRoutedFrames, CodexError> {
     let was_config_fork_owed = task.record.is_config_fork_owed;
     task.record.is_config_fork_owed = false;
-    let forked = fork_onto_settings(task, dependencies, before_turn_id, binding_id).await;
+    let level = task.record.thread_settings.level;
+    let forked = fork_onto_settings(task, dependencies, before_turn_id, binding_id, level).await;
     if forked.is_err() {
         task.record.is_config_fork_owed |= was_config_fork_owed;
     }
@@ -183,8 +263,11 @@ pub(crate) async fn move_codex_session_to_fork(
     let mut tool_servers = open_fork_tool_servers(task.record, dependencies)?;
     let moved = async {
         let forked = request_codex_fork(
-            record_fork_source(task.record),
-            dependencies,
+            task.record,
+            task.record
+                .fresh_thread_settings(&dependencies.services)
+                .await?,
+            &dependencies.services,
             tool_servers.as_ref(),
             &service,
             &connection,
@@ -199,17 +282,17 @@ pub(crate) async fn move_codex_session_to_fork(
             return Ok(Err(degraded(REWIND_TARGET_ALREADY_REGISTERED)));
         }
         let (turn_ids, profile_fallback) = read_codex_fork_or_let_go(
-            &task.record.thread_settings,
-            task.record.session_mode,
+            task.record,
             &service,
             &connection,
             &forked,
+            task.record.leaves_full_access(forked.settings.level),
         )
         .await?;
         let routed = move_record_to_fork(
             task,
             dependencies,
-            &forked,
+            forked,
             profile_fallback,
             Some(params.binding_id.clone()),
             &mut tool_servers,
@@ -286,39 +369,32 @@ pub(crate) async fn bind_codex_first_run(
     Ok(())
 }
 
-/// Sends `thread/fork` of `source`'s conversation up to `boundary` with every setting it carries,
-/// its output speed resolved afresh against the model's tier list, which can change, and its tool
-/// servers against the fork's own read, read through `dependencies`' services, with the daemon's
-/// on the entries `tool_servers` opened for the fork and each stdio server in `service`'s sandbox
-/// where the session runs sandboxed, then confirms the fork lists the daemon's hook rows trusted.
-/// Fails as the catalog read, the tool servers' reads, the sandbox's wrap, the request or the hook
-/// check does, letting a fork that fails the check go, and with `CodexError::Transport` for a reply
-/// that names no conversation.
-pub(crate) async fn request_codex_fork(
-    source: CodexForkSource<'_>,
-    dependencies: &CodexForkDependencies,
+// Read the permissions once per fork, including a retry after a tool server changes.
+async fn request_codex_fork(
+    record: &CodexSessionRecord,
+    next: CodexThreadSettings,
+    services: &CodexServiceRegistry,
     tool_servers: Option<&CodexDaemonToolServers>,
     service: &CodexService,
     connection: &CodexAppServerConnection,
     boundary: CodexForkBoundary<'_>,
 ) -> Result<CodexForkReply, CodexError> {
-    let settings = source.settings;
+    let settings = &next;
     let output_speed = resolve_codex_output_speed_level(
         || read_codex_service_model_catalog(connection),
         &settings.model,
-        source.output_speed_request,
+        record.output_speed_request.clone(),
     )
     .await
     .map_err(CodexError::Driver)?;
     let service_tier =
         compose_codex_service_tier(output_speed.as_deref()).map(CodexServiceTierChange);
-    let services = &*dependencies.services;
     let route = tool_servers.map(CodexDaemonToolServers::route);
-    let thread_id = source.thread_id.as_str();
+    let thread_id = record.thread_id.as_str();
     let reply = send_with_stale_name_resend(
         connection,
         &settings.working_directory,
-        false,
+        CodexServerRead::Session,
         move |loaded| {
             let service_tier = service_tier.clone();
             async move {
@@ -331,6 +407,14 @@ pub(crate) async fn request_codex_fork(
                     thread_id.to_owned(),
                 );
                 fork.exclude_turns = Some(true);
+                set_codex_project_config(
+                    &mut fork.config,
+                    &settings.working_directory,
+                    true,
+                    &loaded,
+                    settings.level,
+                )
+                .await;
                 fork.service_tier = service_tier;
                 match boundary {
                     CodexForkBoundary::Whole => {}
@@ -347,34 +431,41 @@ pub(crate) async fn request_codex_fork(
     )
     .await?;
     let thread_id = read_thread(&reply, THREAD_FORK_METHOD)?.id;
-    // A fork whose hook rows would not run is let go before the session moves onto it.
-    if sends_codex_daemon_hook_rows(route)
-        && let Err(error) = confirm_codex_daemon_hook_rows(connection, &thread_id).await
-    {
-        let_go_codex_thread(service, &thread_id).await;
-        return Err(error);
-    }
-    Ok(CodexForkReply { reply, thread_id })
+    Ok(CodexForkReply {
+        reply,
+        thread_id,
+        settings: next,
+        has_hook_rows: sends_codex_daemon_hook_rows(route),
+    })
 }
 
-/// Reads the profile a new fork runs under against the one `settings` asks for, starts it in
-/// `session_mode` and reads its turn ids, oldest first, with the profile Codex fell back to, if it
-/// did; a fork that fails any of these is let go on `service` before the failure is returned.
-pub(crate) async fn read_codex_fork_or_let_go(
-    settings: &CodexThreadSettings,
-    session_mode: SessionMode,
+async fn read_codex_fork_or_let_go(
+    record: &CodexSessionRecord,
     service: &CodexService,
     connection: &CodexAppServerConnection,
     forked: &CodexForkReply,
+    require_profile: bool,
 ) -> Result<(Vec<String>, Option<CodexProfileFallback>), CodexError> {
+    let settings = &forked.settings;
     let read = async {
+        // A malformed reply could name the source. Only release a verified new conversation.
+        if forked.has_hook_rows {
+            confirm_codex_daemon_hook_rows(connection, &forked.thread_id).await?;
+        }
+        if require_profile {
+            let asked = crate::permission_level::compose_codex_profile_name(
+                settings.level,
+                &settings.profile_folders,
+            );
+            assert_active_permission_profile(&forked.reply, &asked, THREAD_FORK_METHOD)?;
+        }
         let profile_fallback =
             read_codex_profile_fallback(connection, &forked.reply, settings).await?;
         // A fork starts in the session's mode before the session moves onto it.
         update_codex_session_mode(
             connection,
             &forked.thread_id,
-            session_mode,
+            record.session_mode,
             &settings.model,
             choose_codex_mode_effort(
                 settings.effort.as_ref(),
@@ -395,11 +486,13 @@ pub(crate) async fn read_codex_fork_or_let_go(
     read
 }
 
-async fn fork_onto_settings(
+/// Moves the session onto fresh settings. A failed fork keeps the current binding and level.
+pub(super) async fn fork_onto_settings(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexForkDependencies,
     before_turn_id: Option<&str>,
     binding_id: Option<RuntimeBindingId>,
+    level: PermissionLevel,
 ) -> Result<CodexRoutedFrames, CodexError> {
     let service = Arc::clone(&task.record.service);
     let connection = service.connection()?;
@@ -408,9 +501,15 @@ async fn fork_onto_settings(
     let boundary = before_turn_id.map_or(CodexForkBoundary::Whole, CodexForkBoundary::BeforeTurn);
     let mut tool_servers = open_fork_tool_servers(task.record, dependencies)?;
     let moved = async {
+        let mut settings = task
+            .record
+            .fresh_thread_settings(&dependencies.services)
+            .await?;
+        settings.level = level;
         let forked = request_codex_fork(
-            record_fork_source(task.record),
-            dependencies,
+            task.record,
+            settings,
+            &dependencies.services,
             tool_servers.as_ref(),
             &service,
             &connection,
@@ -426,17 +525,17 @@ async fn fork_onto_settings(
             });
         }
         let (turn_ids, profile_fallback) = read_codex_fork_or_let_go(
-            &task.record.thread_settings,
-            task.record.session_mode,
+            task.record,
             &service,
             &connection,
             &forked,
+            task.record.leaves_full_access(forked.settings.level),
         )
         .await?;
         let routed = move_record_to_fork(
             task,
             dependencies,
-            &forked,
+            forked,
             profile_fallback,
             binding_id,
             &mut tool_servers,
@@ -448,15 +547,6 @@ async fn fork_onto_settings(
     .await;
     roll_back_unused_tool_servers(tool_servers);
     moved
-}
-
-// What a fork of the record's own conversation carries.
-fn record_fork_source(record: &CodexSessionRecord) -> CodexForkSource<'_> {
-    CodexForkSource {
-        settings: &record.thread_settings,
-        output_speed_request: record.output_speed_request.clone(),
-        thread_id: record.thread_id.clone(),
-    }
 }
 
 // Moves the record onto its fork: the binding first, durable before anything lets go of the
@@ -472,7 +562,7 @@ fn record_fork_source(record: &CodexSessionRecord) -> CodexForkSource<'_> {
 async fn move_record_to_fork(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexForkDependencies,
-    forked: &CodexForkReply,
+    forked: CodexForkReply,
     profile_fallback: Option<CodexProfileFallback>,
     binding_id: Option<RuntimeBindingId>,
     tool_servers: &mut Option<CodexDaemonToolServers>,
@@ -510,14 +600,9 @@ async fn move_record_to_fork(
     {
         denials.release_held_presses(&retired);
     }
-    record.thread_id.clone_from(&forked.thread_id);
+    let forked_thread_id = forked.thread_id.clone();
+    let previous_settings = forked.install(record, profile_fallback);
     record.daemon_tool_servers = tool_servers.take();
-    record.note_running_profile(profile_fallback);
-    record.declared_output_speed = read_codex_declared_tier(session_id, &forked.reply);
-    record.reasoning_effort = read_thread_reasoning_effort(&forked.reply);
-    record.thread_paths = read_thread_paths(&forked.reply);
-    record.turn_id_by_client_message_id.clear();
-    record.cut_client_message_ids.clear();
     if is_rebound {
         record.end_mcp_server_status_leg();
         record.on_mcp_server_status = legs.and_then(|legs| legs.on_mcp_server_status);
@@ -531,7 +616,7 @@ async fn move_record_to_fork(
         .move_session_thread(
             &dependencies.delivery,
             task.record,
-            forked.thread_id.clone(),
+            forked_thread_id.clone(),
             &pre_fork_thread_id,
         )
         .await;
@@ -563,15 +648,15 @@ async fn move_record_to_fork(
             &helper_thread_id,
         );
     }
-    service.register_thread(forked.thread_id.clone(), session_id);
-    let settings = &task.record.thread_settings;
+    service.register_thread(forked_thread_id, session_id);
     dependencies
         .release
         .let_go(
             &service,
             pre_fork_thread_id,
             session_id,
-            CodexMemorySwitch::of(settings.auto_memory, &settings.working_directory),
+            task.record.provider_account_id.clone(),
+            previous_settings,
         )
         .await;
     Ok(routed)

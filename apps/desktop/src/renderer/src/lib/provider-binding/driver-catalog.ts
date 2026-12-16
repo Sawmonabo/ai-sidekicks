@@ -8,6 +8,9 @@ import type { ProviderModel } from "@ai-sidekicks/contracts/provider/driver/capa
 import type { ProviderModelListResponse } from "@ai-sidekicks/contracts/provider/driver/methods";
 import { findProviderModelRow } from "@ai-sidekicks/contracts/provider/driver/model-row";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+
+import { formatCompactCount } from "../wire/figures.js";
 
 /** The catalog read's answer: each installed provider's models, or why they could not be read. */
 export interface DriverCatalogReading {
@@ -38,18 +41,33 @@ export function modelsFor(
   );
 }
 
-/**
- * A model's name as its driver lists it, from the first row with its id, or `undefined` where the
- * catalog is unread or does not list it.
- */
-export function modelNameFor(
+/** The selected row, including a larger window named by its own id without a token figure. */
+export function modelForBinding(
   catalog: DriverCatalogReading | undefined,
-  driverName: string,
-  modelId: string,
-): string | undefined {
-  return catalog === undefined
-    ? undefined
-    : modelsFor(catalog, driverName).find((model) => model.id === modelId)?.name;
+  driverName: ProviderId | undefined,
+  modelId: string | undefined,
+  largerWindow: number | undefined,
+): ProviderModel | undefined {
+  if (catalog === undefined || modelId === undefined) {
+    return undefined;
+  }
+  const rows = modelsFor(catalog, driverName);
+  return (
+    findProviderModelRow(rows, modelId, largerWindow !== undefined) ??
+    rows.find((row) => row.id === modelId && row.largerWindow && row.contextWindow === undefined)
+  );
+}
+
+/** A key stable across reordered reports and distinct for both windows of the same model. */
+export function modelKeyOf(provider: ProviderId, modelId: string, largerWindow: boolean): string {
+  return JSON.stringify([provider, modelId, largerWindow]);
+}
+
+/** Name a catalog row with its reported context window, if known. */
+export function modelLabel(model: ProviderModel): string {
+  return model.contextWindow === undefined
+    ? model.name
+    : `${model.name} · ${formatCompactCount(model.contextWindow)}`;
 }
 
 /**

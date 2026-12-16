@@ -28,6 +28,7 @@ export type RailDestination = (typeof RAIL_DESTINATIONS)[number];
 export function railDestinationFor(route: AppRoute): RailDestination | undefined {
   switch (route.kind) {
     case "sessions":
+    case "draft":
     case "session":
       return "sessions";
     case "sidekicks":
@@ -140,6 +141,7 @@ export function routeSessionId(route: AppRoute): string | undefined {
     case "pane-harness":
       return route.sessionId;
     case "sessions":
+    case "draft":
     case "sidekicks":
     case "sidekicks-plugins":
     case "skills":
@@ -178,6 +180,8 @@ export function routesAreEqual(left: AppRoute, right: AppRoute): boolean {
         left.tab === right.tab &&
         workflowsRunId(left) === workflowsRunId(right)
       );
+    case "draft":
+      return right.kind === "draft" && left.draftId === right.draftId;
     case "session":
       return (
         right.kind === "session" &&

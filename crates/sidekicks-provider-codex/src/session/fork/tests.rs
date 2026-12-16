@@ -1,7 +1,9 @@
 use serde_json::json;
 
 use crate::session::fork::establish_codex_fork;
-use crate::session::test_fixture::messages::{answer_loaded_servers_reads, fork_reply, no_turns};
+use crate::session::test_fixture::messages::{
+    answer_loaded_servers_reads, answer_personal_permissions_reads, fork_reply, no_turns,
+};
 use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 use crate::thread::view::CodexThreadPaths;
 
@@ -18,7 +20,6 @@ async fn a_fork_rebinds_before_it_lets_go_of_the_conversation_left() {
         instruction_sources: vec!["/work/repository/AGENTS.md".to_owned()],
         cwd: Some("/work/repository".to_owned()),
     };
-    let settings = session.task.record.thread_settings.clone();
     let (mut task, dependencies) = session.task.split();
     let fork = establish_codex_fork(
         &mut task,
@@ -29,11 +30,12 @@ async fn a_fork_rebinds_before_it_lets_go_of_the_conversation_left() {
     let script = &mut session.scripted.script;
     let database = &session.database;
     let answer = async {
+        answer_personal_permissions_reads(script).await;
         answer_loaded_servers_reads(script).await;
         let forked = script.next_sent().await;
         assert_eq!(forked["method"], "thread/fork");
         assert_eq!(forked["params"]["threadId"], TEST_THREAD);
-        let mut reply = fork_reply("thread-2", &settings);
+        let mut reply = fork_reply("thread-2", &forked);
         reply["instructionSources"] = json!(["/work/repository/fork/AGENTS.md"]);
         reply["cwd"] = json!("/work/repository/fork");
         script.answer(&forked, &reply);

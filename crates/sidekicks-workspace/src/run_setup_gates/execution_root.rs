@@ -48,7 +48,7 @@ use std::sync::{Arc, LazyLock};
 use futures::future::BoxFuture;
 use notify::{RecommendedWatcher, Watcher};
 use rusqlite::{OptionalExtension, named_params};
-use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceId, WorkspaceState};
+use sidekicks_contracts::repo::mount::{ExecutionMode, VcsType, WorkspaceId, WorkspaceState};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -73,7 +73,9 @@ use super::{RunSetupContext, RunSetupGate, RunSetupGateError, RunTerminalContext
 use crate::errors::{
     WorkspaceRefusal, WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind,
 };
-use crate::execution_root::{ExecutionRootError, ExecutionRootService, WorkspacePreparationHold};
+use crate::execution_root::{
+    ExecutionRootError, ExecutionRootService, PlainFolderCapture, WorkspacePreparationHold,
+};
 use crate::folder::absence::is_folder_gone;
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::process::{GitRunner, read_git_common_folder};
@@ -238,7 +240,7 @@ struct RootFacts {
     execution_mode: ExecutionMode,
     execution_root: PathBuf,
     checkout_root: PathBuf,
-    common_folder: PathBuf,
+    common_folder: Option<PathBuf>,
     worktree_id: Option<WorktreeId>,
     branch_context_id: BranchContextId,
 }
@@ -344,7 +346,14 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         if workspace.is_managed {
             return Ok(None);
         }
-        Ok(Some(self.resolve_run_context(run, &workspace).await?))
+        let binding = self.resolve_run_context(run, &workspace).await?;
+        if workspace.vcs_type == VcsType::None && run.agent_run_id.is_some() {
+            self.execution_roots
+                .capture_plain_start(run.session_id, workspace.repo_mount_id)
+                .await
+                .map_err(failed)?;
+        }
+        Ok(Some(binding))
     }
 
     // Follows `workspace`'s tree to where it stands now when its root is gone and its mount reads
@@ -461,16 +470,31 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                 source: None,
             }));
         };
-        let common_folder =
-            read_git_common_folder(&self.git, workspace.place.as_ref(), execution_root, None)
-                .await
-                .map_err(failed)?;
-        let common_folder = resolve_real_path(&common_folder).await.map_err(failed)?;
-        if let Some(anchor) = &workspace.mount_common_folder
-            && !components_equal(&common_folder, anchor)
-        {
-            return Err(RunSetupGateError::Refused(root_mismatch().into()));
-        }
+        let common_folder = if workspace.vcs_type == VcsType::None {
+            if workspace.execution_mode != ExecutionMode::BoundRoot
+                || !components_equal(execution_root, &workspace.canonical_root)
+                || !components_equal(checkout_root, &workspace.canonical_root)
+                || !components_equal(
+                    &resolve_real_path(execution_root).await.map_err(failed)?,
+                    execution_root,
+                )
+            {
+                return Err(RunSetupGateError::Refused(root_mismatch().into()));
+            }
+            None
+        } else {
+            let common_folder =
+                read_git_common_folder(&self.git, workspace.place.as_ref(), execution_root, None)
+                    .await
+                    .map_err(failed)?;
+            let common_folder = resolve_real_path(&common_folder).await.map_err(failed)?;
+            if let Some(anchor) = &workspace.mount_common_folder
+                && !components_equal(&common_folder, anchor)
+            {
+                return Err(RunSetupGateError::Refused(root_mismatch().into()));
+            }
+            Some(common_folder)
+        };
         let (worktree_id, branch_context_id) =
             self.read_root_ids(workspace, execution_root).await?;
         let is_tree_gone =
@@ -574,7 +598,9 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                                     execution_mode: text_column(row, 0, closed_word)?,
                                     execution_root: PathBuf::from(row.get::<_, String>(1)?),
                                     checkout_root: PathBuf::from(row.get::<_, String>(2)?),
-                                    common_folder: PathBuf::from(row.get::<_, String>(3)?),
+                                    common_folder: row
+                                        .get::<_, Option<String>>(3)?
+                                        .map(PathBuf::from),
                                     worktree_id: optional_text_column(row, 4, |text| {
                                         WorktreeId::new(&text)
                                     })?,

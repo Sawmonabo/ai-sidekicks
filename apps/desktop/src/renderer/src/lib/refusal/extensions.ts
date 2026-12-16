@@ -9,6 +9,7 @@
 // an absent member and a hostile value contributes nothing. `code`, `detail` and `origin` are not
 // here: they are the refusal itself, and `wire/rejection.ts` classifies on them.
 
+import { PROJECT_CLONE_REFUSED_CODE } from "@ai-sidekicks/contracts/repo/clone";
 import { readGuardedProperty } from "../wire/errors.js";
 
 import { parseInstant } from "../instant.js";
@@ -43,10 +44,16 @@ export interface WireRefusalRemedy {
  */
 export interface RefusalHolder {
   readonly repoMountId?: string;
-  readonly projectId?: string;
   readonly sessionId?: string;
   readonly agentId?: string;
   readonly workflowRunId?: string;
+}
+
+/** A failed send's folder remedies. A chat without a movable project offers none. */
+export interface RefusalFolder {
+  readonly repoMountId?: string;
+  readonly isRepository?: boolean;
+  readonly path?: string;
 }
 
 /** Every member a producer may carry on a refusal beyond the core three; each is optional. */
@@ -60,6 +67,8 @@ export interface RefusalExtensions {
    * keychain's state, or a provider's own words where it gave any.
    */
   readonly cause?: string;
+  /** The provider's own refusal, without the service's message or a submitted value. */
+  readonly providerFailureDetail?: string;
   /**
    * Registered by `wire/rejection.ts`: which of the code's listed reasons applies, such as
    * `accountUnavailable`; a refusal shape reads it as words after the code's.
@@ -67,6 +76,10 @@ export interface RefusalExtensions {
   readonly reason?: string;
   /** Registered by `wire/rejection.ts`: who stands in the way, from the ids the refusal named. */
   readonly holder?: RefusalHolder;
+  /** The actions available on this failed send's line. */
+  readonly folder?: RefusalFolder;
+  /** The provider that ended, even when the start is outside the loaded page. */
+  readonly provider?: string;
 }
 
 /** A refusal plus whatever registered members its producer carried on it. */
@@ -74,19 +87,26 @@ export type ExtendedRefusal = Refusal & RefusalExtensions;
 
 /**
  * The named members a wire envelope's structured part carries (`data.fields` on JSON-RPC,
- * `details` on a flat envelope), as extensions. Only `remedy`, `cause`, `reason` and the ids of
- * who stands in the way are read; every other member there can be a request value, a path
- * or a token, and is left behind.
+ * `details` on a flat envelope). Only the specific refusals naming a recovery folder may
+ * forward a path. Keep an attach failure's plain cause separate from a provider's words.
  */
-export function wireDetailsExtension(source: unknown): RefusalExtensions {
+export function wireDetailsExtension(code: string, source: unknown): RefusalExtensions {
   const remedy = readRemedy(readGuardedProperty(source, "remedy"));
-  const cause = readCause(readGuardedProperty(source, "cause"));
+  const causeKey =
+    code === "repoMount.rootResolutionFailed"
+      ? "detail"
+      : code === PROJECT_CLONE_REFUSED_CODE
+        ? "line"
+        : "cause";
+  const cause = readCause(readGuardedProperty(source, causeKey));
+  const folder = readFolder(code, source);
+  const provider = readProvider(code, source);
+  const providerFailureDetail = readCause(readGuardedProperty(source, "providerFailureDetail"));
   const reason = readListedReason(readGuardedProperty(source, "reason"));
   // One read of `runningHolder`, so a getter answering differently cannot mix two runs.
   const runningHolder = readGuardedProperty(source, "runningHolder");
   const holder = readHolder({
     repoMountId: readGuardedProperty(source, "conflictingRepoMountId"),
-    projectId: readGuardedProperty(source, "conflictingProjectId"),
     sessionId: readGuardedProperty(source, "runningSessionId"),
     agentId: readGuardedProperty(runningHolder, "agentId"),
     workflowRunId: readGuardedProperty(runningHolder, "runId"),
@@ -94,8 +114,11 @@ export function wireDetailsExtension(source: unknown): RefusalExtensions {
   return {
     ...(remedy === undefined ? {} : { remedy }),
     ...(cause === undefined ? {} : { cause }),
+    ...(providerFailureDetail === undefined ? {} : { providerFailureDetail }),
     ...(reason === undefined ? {} : { reason }),
     ...(holder === undefined ? {} : { holder }),
+    ...(folder === undefined ? {} : { folder }),
+    ...(provider === undefined ? {} : { provider }),
   };
 }
 
@@ -152,18 +175,17 @@ function readCause(cause: unknown): string | undefined {
 function readHolder(
   ids: Readonly<Record<keyof RefusalHolder, unknown>>,
 ): RefusalHolder | undefined {
-  const { repoMountId, projectId, sessionId, agentId, workflowRunId } = ids;
+  const { repoMountId, sessionId, agentId, workflowRunId } = ids;
   const holder = {
-    ...(isId(repoMountId) ? { repoMountId } : {}),
-    ...(isId(projectId) ? { projectId } : {}),
-    ...(isId(sessionId) ? { sessionId } : {}),
-    ...(isId(agentId) ? { agentId } : {}),
-    ...(isId(workflowRunId) ? { workflowRunId } : {}),
+    ...(isNonEmptyString(repoMountId) ? { repoMountId } : {}),
+    ...(isNonEmptyString(sessionId) ? { sessionId } : {}),
+    ...(isNonEmptyString(agentId) ? { agentId } : {}),
+    ...(isNonEmptyString(workflowRunId) ? { workflowRunId } : {}),
   };
   return Object.keys(holder).length === 0 ? undefined : holder;
 }
 
-function isId(value: unknown): value is string {
+function isNonEmptyString(value: unknown): value is string {
   return typeof value === "string" && value.length > 0;
 }
 
@@ -173,11 +195,47 @@ function carriedHolder(candidate: unknown): RefusalHolder | undefined {
   const carried = readGuardedProperty(candidate, "holder");
   return readHolder({
     repoMountId: readGuardedProperty(carried, "repoMountId"),
-    projectId: readGuardedProperty(carried, "projectId"),
     sessionId: readGuardedProperty(carried, "sessionId"),
     agentId: readGuardedProperty(carried, "agentId"),
     workflowRunId: readGuardedProperty(carried, "workflowRunId"),
   });
+}
+
+function readFolder(code: unknown, source: unknown): RefusalFolder | undefined {
+  switch (code) {
+    case "session.workingFolder.missing": {
+      const repoMountId = readGuardedProperty(source, "repoMountId");
+      const path = readGuardedProperty(source, "path");
+      if (!isNonEmptyString(repoMountId) && !isNonEmptyString(path)) {
+        return undefined;
+      }
+      return {
+        ...(isNonEmptyString(repoMountId) ? { repoMountId } : {}),
+        ...(isNonEmptyString(path) ? { path } : {}),
+      };
+    }
+    case "session.workingFolder.identityMismatch": {
+      const repoMountId = readGuardedProperty(source, "repoMountId");
+      const isRepository = readGuardedProperty(source, "isRepository");
+      return isNonEmptyString(repoMountId) && typeof isRepository === "boolean"
+        ? { repoMountId, isRepository }
+        : undefined;
+    }
+    case "session.worktree.branchGone": {
+      const path = readGuardedProperty(source, "path");
+      return isNonEmptyString(path) ? { path } : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+function readProvider(code: unknown, source: unknown): string | undefined {
+  if (code !== "provider.process.ended") {
+    return undefined;
+  }
+  const provider = readGuardedProperty(source, "provider");
+  return isNonEmptyString(provider) ? provider : undefined;
 }
 
 /** A listed reason is one lowerCamelCase word, as the wire names it; nothing else is one. */
@@ -205,13 +263,18 @@ function carriedRetryHint(candidate: unknown): WireRetryHint | undefined {
 const REFUSAL_EXTENSION_READERS: {
   readonly [Member in keyof Required<RefusalExtensions>]: (
     candidate: unknown,
+    code: unknown,
   ) => Required<RefusalExtensions>[Member] | undefined;
 } = {
   retry: carriedRetryHint,
   remedy: (candidate) => readRemedy(readGuardedProperty(candidate, "remedy")),
   cause: (candidate) => readCause(readGuardedProperty(candidate, "cause")),
+  providerFailureDetail: (candidate) =>
+    readCause(readGuardedProperty(candidate, "providerFailureDetail")),
   reason: (candidate) => readListedReason(readGuardedProperty(candidate, "reason")),
   holder: carriedHolder,
+  folder: (candidate, code) => readFolder(code, readGuardedProperty(candidate, "folder")),
+  provider: (candidate, code) => readProvider(code, candidate),
 };
 
 /**
@@ -219,10 +282,10 @@ const REFUSAL_EXTENSION_READERS: {
  * `isRefusal`: an absent, unreadable or mistyped member is left off the answer. The cast is on the
  * accumulator because `Object.entries` erases the key-to-reader pairing the table above checks.
  */
-export function readRefusalExtensions(candidate: unknown): RefusalExtensions {
+export function readRefusalExtensions(candidate: unknown, code: unknown): RefusalExtensions {
   const extensions: Record<string, unknown> = {};
   for (const [memberName, readMember] of Object.entries(REFUSAL_EXTENSION_READERS)) {
-    const value = readMember(candidate);
+    const value = readMember(candidate, code);
     if (value !== undefined) {
       extensions[memberName] = value;
     }

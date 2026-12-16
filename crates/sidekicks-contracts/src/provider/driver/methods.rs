@@ -1,22 +1,26 @@
-//! The driver methods a client calls (`provider.model.list`, `provider.mode.list` and
-//! `provider.command.list`), their requests and replies. Every list answers for every provider as
-//! a list grouped by `providerName`, never a merged array: model and mode ids collide across
-//! providers, so grouping keeps one provider's value from being sent through an agent bound to
-//! another.
+//! A draft's lead settings and the provider catalogs. Lists group models and modes by provider
+//! because the same id can mean different things on different providers.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 
 use crate::agent::definition::AgentId;
+use crate::agent::definition::binding::ProviderToken;
+use crate::free_form_string::FilesystemPath;
 use crate::jsonrpc::refusal::RefusalCode;
 use crate::method::methods;
+use crate::project::ProjectId;
 use crate::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use crate::provider::driver::commands::ProviderCommandListResponse;
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::id::ProviderId;
+use crate::session::controls::events::SessionWaitingChange;
+use crate::session::controls::methods::{PermissionLevel, SessionMode};
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::Never;
+use crate::wire::integer::SafeInt;
+use crate::wire::number::Percent;
 use crate::wire::text::FreeFormText;
 
 ts_constants! {
@@ -34,8 +38,108 @@ ts_constants! {
     PROVIDER_TIMEOUT_CODE = RefusalCode::ProviderTimeout;
 }
 
+/// The lead's destination and optional model pick. An existing session supplies the folder and
+/// bound account. For a draft the provider resolves the person's settings on its current account.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ProviderLeadReadRequest {
+    /// The provider the picker is reading.
+    pub provider: ProviderId,
+    /// The session whose current lead is being read, absent for a draft.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionId")]
+    pub session_id: Option<SessionId>,
+    /// The attached project, absent for a chat.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProjectId")]
+    pub project_id: Option<ProjectId>,
+    /// The selected or remembered model.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderToken")]
+    pub model_id: Option<ProviderToken>,
+    /// The selected larger window, in tokens.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub larger_window: Option<SafeInt<1>>,
+}
+
+/// The lead's settings, resolved by its provider without sending a turn.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ProviderLeadReadResponse {
+    /// The model the draft opens on.
+    pub model_id: ProviderToken,
+    /// The larger window in tokens, absent for the model's default window.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub larger_window: Option<SafeInt<1>>,
+    /// The person's effort, or `null` where the provider chooses.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<ProviderToken>")]
+    pub effort: Option<ProviderToken>,
+    /// The permission level the project starts at.
+    pub permission_level: PermissionLevel,
+    /// Whether the provider starts in Build or Plan.
+    pub session_mode: SessionMode,
+    /// The levels on this account, model and system, including a temporarily unavailable sandbox.
+    pub modes: Vec<PermissionLevel>,
+    /// The provider's own warning when it could not read settings and chose Read-only.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+    pub provider_warning: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+    /// The provider's reason where Sandboxed is temporarily unavailable.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+    pub sandbox_unavailable_reason: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
+    /// Changes the process has yet to apply. Absent for a draft.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Vec<SessionWaitingChange>")]
+    #[garde(dive)]
+    pub waiting_changes: Option<Vec<SessionWaitingChange>>,
+    /// The compaction threshold, in percent of the window, or `null` until the provider reports it.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<Percent>")]
+    pub bound_percent: Option<Percent>,
+    /// The extra folders the person's own settings make writable in the sandbox.
+    pub additional_writable_folders: Vec<FilesystemPath>,
+}
+
 /// The request of `provider.model.list`: the session whose model control reads the catalog, or
-/// none for each installed provider's models read once on its default account, as a page with no
+/// none for each installed provider's models read once on its current account, as a page with no
 /// session reads them; no account is named.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -94,7 +198,7 @@ macro_rules! provider_report_arm {
 }
 
 provider_report_arm! {
-    /// A provider whose catalog was read: its models, with no session named those its default
+    /// A provider whose catalog was read: its models, with no session named those its current
     /// account's read listed.
     ProviderModelsListed {
         /// Its models in the provider's own order, each named by its id and display name; a model
@@ -129,7 +233,7 @@ provider_report_arm! {
 
 /// One installed provider's outcome in the `provider.model.list` reply: its models, or the failure
 /// its catalog's read answered, so one provider's outage never hides another's models. With no
-/// session named, the provider is read once, on its default account, and the outcome is that
+/// session named, the provider is read once, on its current account, and the outcome is that
 /// read's: its models with that account's own mark, or its failure, a provider with no account
 /// registered among them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
@@ -219,6 +323,23 @@ pub struct ProviderCommandListRequest {
 methods! {
     /// The driver methods a client calls: their names, how each answers, and their shapes.
     pub const PROVIDER_DRIVER_METHOD_DESCRIPTORS = [
+        /// Resolves the current lead's controls for a draft or an existing session.
+        ProviderLeadRead = query "provider.lead.read" {
+            mutating: false,
+            params: ProviderLeadReadRequest,
+            result: ProviderLeadReadResponse,
+            refusals: [
+                SessionNotFound,
+                ProjectNotFound,
+                ProviderNotFound,
+                ProviderAccountNotRegistered,
+                ProviderAccountNotFound,
+                ProviderAccountCredentialHomeUnavailable,
+                ProviderCapabilityUnsupported,
+                ProviderUnavailable,
+                ProviderTimeout,
+            ],
+        },
         /// Lists each installed provider's models, for a session's model control or, with no
         /// session named, for a page that has none.
         ProviderModelList = query "provider.model.list" {
@@ -254,9 +375,10 @@ methods! {
 /// The TypeScript module of the driver methods.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "provider/driver/methods",
-    doc: "The driver methods a client calls (`provider.model.list`, `provider.mode.list`, \
-          `provider.command.list`), their requests and replies, grouped by provider.",
+    doc: "The draft lead read and the model, mode and command lists grouped by provider.",
     definitions: &[
+        Definition::read::<ProviderLeadReadRequest>(),
+        Definition::read::<ProviderLeadReadResponse>(),
         Definition::read::<ProviderModelListRequest>(),
         Definition::read::<ProviderModeListRequest>(),
         Definition::read::<ProviderReadFailure>(),

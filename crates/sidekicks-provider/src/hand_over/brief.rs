@@ -2,7 +2,7 @@
 //! cannot continue, its frame and word-for-word tail, its one send into each target, and the fixed
 //! template its summary answers.
 
-pub(crate) mod delivery;
+pub mod delivery;
 pub mod frame;
 pub(crate) mod projection;
 

@@ -14,7 +14,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome,
-    McpServerWriteRefusal, provider_words_without_values,
+    McpServerWriteRefusal, McpWriteFailureWords,
 };
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_store::data_folder::plugin_home;
@@ -136,7 +136,7 @@ impl ClaudeDriver {
             // and one for every project stays the daemon's, so this refusal carries no words.
             McpServerWrite::SetEnabled { .. } => {
                 return McpServerWriteOutcome::Refused(McpServerWriteRefusal::Provider {
-                    words: String::new(),
+                    words: McpWriteFailureWords::service(""),
                 });
             }
         };
@@ -301,10 +301,7 @@ impl ClaudeMcpCommand<'_> {
         let error_output = ended.error_output.unwrap_or_default();
         Err(McpServerWriteOutcome::Refused(
             McpServerWriteRefusal::Provider {
-                words: provider_words_without_values(&format!(
-                    "Claude Code exited with code {}: {error_output}",
-                    ended.exit.exit_code
-                )),
+                words: McpWriteFailureWords::provider(&error_output),
             },
         ))
     }
@@ -512,7 +509,10 @@ mod tests {
         else {
             panic!("a failed command refuses the write: {outcome:?}");
         };
-        assert!(words.contains("invalid value"));
-        assert!(!words.contains("SECRET-STRING"));
+        let detail = words
+            .provider_failure_detail()
+            .expect("the command refused");
+        assert_eq!(detail.as_str(), "Error: invalid value …");
+        assert!(!words.to_string().contains("SECRET-STRING"));
     }
 }

@@ -17,16 +17,14 @@ use sidekicks_provider::port::inbound_dispatch::InboundDispatch;
 use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
 
-use crate::notification_routing::CodexRoutedFrames;
 use crate::run::control::fail_codex_run;
 use crate::run::routes::{CodexRunBinding, CodexRunRoutes};
 use crate::run::start::record::{CodexRunCallDependencies, CodexTurnRequest};
 use crate::run::start::{CODEX_TURN_START_TIMEOUT, CodexRunStart};
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::run::turn_interrupt::interrupt_codex_turn;
-use crate::session::calls::{CodexSessionTask, call_codex_session, wait_for_codex_turns};
+use crate::session::calls::{call_codex_session, wait_for_codex_turns};
 use crate::session::errors::CodexError;
-use crate::session::fork::{CodexForkDependencies, establish_codex_fork};
 use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::slots::CodexSessionSlots;
 use crate::session::state::{CodexSessionRecord, CodexTurnInput};
@@ -268,7 +266,7 @@ impl CodexFasterModelRetries {
                 .await?;
             call_codex_session(inbound, |reply| CodexSessionCall::ForkForRetry {
                 turn_id: turn_id.clone(),
-                model: model.clone(),
+                model,
                 binding_id: binding_id.clone(),
                 reply,
             })
@@ -286,7 +284,10 @@ impl CodexFasterModelRetries {
                 CodexTurnRequest {
                     messages: input.messages,
                     client_message_ids: input.client_message_ids,
-                    model: Some(model),
+                    // The fork already selected the faster model and kept the session's effort.
+                    model: None,
+                    larger_window: None,
+                    effort: None,
                     output_speed: None,
                     output_speed_for_turn: input.output_speed_for_turn,
                     output_schema: None,
@@ -363,26 +364,6 @@ pub(crate) fn restore_codex_retried_turn(
         .add_active_turn(record, turn_id.to_owned(), run_id);
     dependencies.run_routes.bind_run(run_id, record.session_id);
     true
-}
-
-/// Forks the session's conversation to just before the retried turn on `model` at its default
-/// window and moves the session and `binding_id` onto the fork, on the session's task, the caller
-/// holding the slot. A fork that fails leaves the session on its conversation and its model.
-pub(crate) async fn fork_codex_session_for_retry(
-    task: &mut CodexSessionTask<'_>,
-    forks: &CodexForkDependencies,
-    turn_id: &str,
-    model: String,
-    binding_id: RuntimeBindingId,
-) -> Result<CodexRoutedFrames, CodexError> {
-    let held_settings = task.record.thread_settings.clone();
-    task.record.thread_settings.model = model;
-    task.record.thread_settings.model_context_window = None;
-    let forked = establish_codex_fork(task, forks, Some(turn_id), Some(binding_id)).await;
-    if forked.is_err() {
-        task.record.thread_settings = held_settings;
-    }
-    forked
 }
 
 fn rejected(reason: &str) -> FasterModelRetryOutcome {
@@ -481,7 +462,6 @@ mod tests {
                 run_start: Arc::clone(&session.run_start),
                 dispatch: Arc::clone(&session.engine) as _,
             });
-            let settings = session.task.record.thread_settings.clone();
             let retry = retries.retry(FasterModelRetryParams {
                 session_id,
                 run_id,
@@ -497,7 +477,7 @@ mod tests {
                 assert_eq!(interrupt["method"], "turn/interrupt");
                 script.answer(&interrupt, &json!({}));
                 script.send(&turn_completed(TEST_THREAD, "turn-1", "interrupted"));
-                let fork_model = answer_fork(script, "thread-2", &settings).await;
+                let fork_model = answer_fork(script, "thread-2").await;
                 assert_eq!(
                     fork_model, "gpt-5-fast",
                     "the fork runs on the faster model"

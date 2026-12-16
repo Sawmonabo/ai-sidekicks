@@ -30,9 +30,7 @@ export interface ComposerCommands {
  */
 export function readComposerCommands(route: AppRoute): ComposerCommands {
   const whenContext = composerWhenContext(route);
-  const runnableCommands = commandRegistry
-    .commandsFor(whenContext)
-    .filter((command) => command.unavailable === undefined);
+  const runnableCommands = commandRegistry.commandsFor(whenContext);
   return {
     runnableCommands,
     runnableCommandIds: runnableCommands.map((command) => command.id),
@@ -58,5 +56,6 @@ function composerWhenContext(route: AppRoute): WindowWhenClauseContext {
     transcriptHoldsRunGroup: false,
     paneFocused: false,
     commandCanMoveToBackground: readCanMoveToBackground(),
+    canInitializeGit: false,
   };
 }

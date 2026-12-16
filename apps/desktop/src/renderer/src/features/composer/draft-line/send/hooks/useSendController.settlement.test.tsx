@@ -67,7 +67,6 @@ function AddressableProbe(props: {
     sessionStore,
     clock,
     lineCaret: NO_LINE_CARET,
-    raiseRefusalBanner: () => undefined,
   });
   useServeComposerRequests(sessionStore, props.draftStore, heldDraft, async () => undefined);
   const reading = useSendControllerReading(controller.readings);

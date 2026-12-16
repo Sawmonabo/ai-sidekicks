@@ -2,7 +2,6 @@ import type { RepoMountReadResponse } from "@ai-sidekicks/contracts/repo/folders
 import type { ReactNode } from "react";
 import { Chip } from "#renderer/components/Chip/Chip.js";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { codeWords } from "#renderer/lib/code-words.js";
 import { mountHealthReading, mountLifecycleReading } from "#renderer/store/mount-axis-readings.js";
 import { formatDateTime, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
@@ -24,7 +23,7 @@ export function MountedFolderRow(props: { readonly mount: RepoMountReadResponse 
       <span className="meridian-mount-list__axes">
         <Chip tone={lifecycle.tone} label={`Attachment: ${lifecycle.label}`} glyph="dot" />
         <Chip tone={health.tone} label={`Health: ${health.label}`} glyph="clock" />
-        <Chip tone="neutral" label={codeWords(mount.vcsType)} />
+        <Chip tone="neutral" label={mount.vcsType === "none" ? "Plain folder" : "Git"} />
       </span>
       <span className="meridian-mount-list__probe">
         Last probed at{" "}

@@ -3,7 +3,7 @@
 // session. A dropped file's token is main's; a pasted picture is written to a file first. A
 // dropped folder is never offered, since an agent reads a folder where it is.
 
-import { useCallback, useMemo, useSyncExternalStore } from "react";
+import { useCallback, useSyncExternalStore } from "react";
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
@@ -11,14 +11,11 @@ import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { FilePathRef } from "#shared/preload-api.js";
-import type { ComposerHeldDraft } from "../../held-draft/holder.js";
 import {
-  ComposerStaging,
+  type ComposerStaging,
   NOTHING_STAGING,
   type ComposerStagingSnapshot,
-  type OfferedFile,
   type StagingCalls,
-  type UnofferedFile,
 } from "../staging.js";
 import {
   useAttachmentDropTarget,
@@ -35,23 +32,12 @@ export interface ComposerStagingBinding {
   readonly pickFiles: () => void;
 }
 
-/**
- * Stage files offered over `region`, or picked, for `sessionId`, into `heldDraft`; `undefined`
- * for a session id the wire does not admit, which nothing can be staged for.
- */
+/** Route drop, paste and Attach to the same view's staging, including before its first send. */
 export function useComposerStaging(
   bridge: PlatformBridge,
-  sessionId: SessionId | undefined,
+  staging: ComposerStaging | undefined,
   region: React.RefObject<HTMLElement | null>,
-  heldDraft: ComposerHeldDraft,
 ): ComposerStagingBinding | undefined {
-  const staging = useMemo(
-    () =>
-      sessionId === undefined
-        ? undefined
-        : new ComposerStaging(stagingCallsOver(bridge, sessionId), heldDraft, newStagingId),
-    [bridge, sessionId, heldDraft],
-  );
   const snapshot = useSyncExternalStore(
     staging?.subscribe ?? subscribeToNothing,
     staging?.snapshot ?? readNothingStaging,
@@ -61,35 +47,20 @@ export function useComposerStaging(
       if (staging === undefined) {
         return;
       }
-      const folders = chosen.filter((each) => each.isFolder);
-      const files = chosen.filter((each) => !each.isFolder);
-      void Promise.allSettled(files.map((each) => tokenFor(bridge, each.file, source))).then(
-        (tokens) => {
-          const offered: OfferedFile[] = [];
-          const unoffered: UnofferedFile[] = folders.map((each) => ({
-            name: each.file.name,
+      staging.stage(
+        chosen
+          .filter((each) => !each.isFolder)
+          .map(({ file }) => ({
+            name: file.name,
+            sizeBytes: file.size,
+            ref: () => tokenFor(bridge, file, source),
+          })),
+        chosen
+          .filter((each) => each.isFolder)
+          .map(({ file }) => ({
+            name: file.name,
             cause: { kind: "folder" },
-          }));
-          tokens.forEach((token, index) => {
-            const file = files[index]?.file;
-            if (file === undefined) {
-              return;
-            }
-            if (token.status === "fulfilled") {
-              offered.push({ ref: token.value, name: file.name, sizeBytes: file.size });
-            } else {
-              // Main's own words for why it would not mint the token.
-              unoffered.push({
-                name: file.name,
-                cause: {
-                  kind: "ownWords",
-                  words: coerceToRefusal(token.reason, STAGING_ORIGIN, FILE_NOT_OFFERED).detail,
-                },
-              });
-            }
-          });
-          staging.stage(offered, unoffered);
-        },
+          })),
       );
     },
     [bridge, staging],
@@ -111,11 +82,24 @@ export function useComposerStaging(
   return staging === undefined ? undefined : { staging, snapshot, isDraggingFiles, pickFiles };
 }
 
+/** The two staging calls over the daemon for one session. */
+export function stagingCallsOver(bridge: PlatformBridge, sessionId: SessionId): StagingCalls {
+  return {
+    add: async ([first, ...rest]) =>
+      await callDaemon(bridge, "session.attachment.add", {
+        sessionId,
+        items: [
+          { kind: "file", ...first },
+          ...rest.map((item) => ({ kind: "file" as const, ...item })),
+        ],
+      }),
+    remove: async (artifactId) =>
+      await callDaemon(bridge, "session.attachment.remove", { sessionId, artifactId }),
+  };
+}
+
 /** Names the composer's staging in a refusal. */
 const STAGING_ORIGIN = "composer-staging";
-
-/** The code for a file main would not mint a token for. */
-const FILE_NOT_OFFERED = "file-not-offered";
 
 /** The code for a file picker that could not open or answer. */
 const FILES_NOT_PICKED = "files-not-picked";
@@ -131,30 +115,10 @@ async function tokenFor(
     : await bridge.native.getDroppedFileRef(file);
 }
 
-/** The two staging calls over the daemon for one session. */
-function stagingCallsOver(bridge: PlatformBridge, sessionId: SessionId): StagingCalls {
-  return {
-    add: async ([first, ...rest]) =>
-      await callDaemon(bridge, "session.attachment.add", {
-        sessionId,
-        items: [
-          { kind: "file", ...first },
-          ...rest.map((item) => ({ kind: "file" as const, ...item })),
-        ],
-      }),
-    remove: async (artifactId) =>
-      await callDaemon(bridge, "session.attachment.remove", { sessionId, artifactId }),
-  };
-}
-
 function subscribeToNothing(): () => void {
   return () => undefined;
 }
 
 function readNothingStaging(): ComposerStagingSnapshot {
   return NOTHING_STAGING;
-}
-
-function newStagingId(): string {
-  return crypto.randomUUID();
 }

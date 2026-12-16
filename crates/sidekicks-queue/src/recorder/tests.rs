@@ -179,9 +179,21 @@ async fn a_read_behind_the_order_mark_pages_every_waiting_message_once_in_order(
             Vec::new(),
         ]
     );
+    let key = sent[0]
+        .client_idempotency_key
+        .as_ref()
+        .expect("the send has a key");
     assert!(matches!(
-        pages[1][0].stream_change.item,
-        QueueItemSummary::Message(QueueMessageSummary::Admitted { .. })
+        &pages[0][0].stream_change.item,
+        QueueItemSummary::Message(QueueMessageSummary::Queued {
+            client_idempotency_key: Some(saved), ..
+        }) if saved == key
+    ));
+    assert!(matches!(
+        &pages[1][0].stream_change.item,
+        QueueItemSummary::Message(QueueMessageSummary::Admitted {
+            client_idempotency_key: Some(saved), ..
+        }) if saved == key
     ));
 }
 

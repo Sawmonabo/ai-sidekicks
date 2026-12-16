@@ -7,12 +7,19 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 
 /// Names the first axis on which a run differs from the posture its session runs at, with both
-/// values, or `None` when none does: the credential policy strictly, then the writable roots in
-/// any order but each as often. The level is no such axis apart from its roots.
+/// values, or `None` when none does. Two levels can have identical writable roots, as when
+/// a plain folder has no git folder to add at Sandboxed.
 pub(crate) fn find_posture_divergence(
     run_posture: &ExecutionPosture,
     session_posture: &ExecutionPosture,
 ) -> Option<String> {
+    if run_posture.permission_level() != session_posture.permission_level() {
+        return Some(format!(
+            "permissionLevel (run {}, session {})",
+            <&'static str>::from(run_posture.permission_level()),
+            <&'static str>::from(session_posture.permission_level())
+        ));
+    }
     let run_policy = run_posture.credential_policy_ref();
     let session_policy = session_posture.credential_policy_ref();
     if run_policy != session_policy {

@@ -284,8 +284,20 @@ export interface SessionAttachmentRefusal {
   cause: SessionAttachmentRefusalCause;
 }
 /**
- * The whole staged set after the add, so a client draws what the daemon holds rather than merging
- * its own add, and each item it did not stage with the cause.
+ * One file staged for a requested item. A resource can yield several files under the same id.
+ */
+export interface StagedSessionAttachment {
+  /**
+   * The client's id for the item.
+   */
+  clientStagingId: string;
+  /**
+   * The artifact holding this file.
+   */
+  artifactId: ArtifactId;
+}
+/**
+ * The session's staged set after the add and the outcome of this request alone.
  */
 export interface SessionAttachmentAddResponse {
   /**
@@ -293,11 +305,15 @@ export interface SessionAttachmentAddResponse {
    */
   sessionId: SessionId;
   /**
-   * The staged set.
+   * All files currently staged in the session.
    */
   attachments: SessionAttachmentSummary[];
   /**
-   * The items not staged.
+   * This request's files, including earlier copies on retry, in item and resource content order.
+   */
+  staged: StagedSessionAttachment[];
+  /**
+   * This request's refused items or resource contents.
    */
   refused: SessionAttachmentRefusal[];
 }

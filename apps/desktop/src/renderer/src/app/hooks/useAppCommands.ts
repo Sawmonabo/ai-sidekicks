@@ -1,20 +1,18 @@
 // The commands every window offers, registered once for the app. A chord or a palette row runs in
 // the window a person is using, so each command acts on the window used last: the one holding
 // focus whenever a key is pressed or a row picked. A command with no view of its own states its
-// refusal on that window's banner.
+// refusal in a toast in that window.
 
-import { useCallback, useEffect, useState } from "react";
+import { useEffect } from "react";
 
-import { RefusalError, type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { AppearanceClient } from "#renderer/services/window/appearance-client.js";
 import type { LastSettingsPage } from "#renderer/store/last-settings-page.js";
 import type { WindowStore } from "#renderer/store/window/store.js";
-import { subscribeToCommandContributions } from "#renderer/registries/commands/contributions.js";
+import { commandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import { publishCommandRefusalSink } from "#renderer/registries/commands/refusal.js";
 import { publishCommandWindow } from "#renderer/registries/commands/command-window.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
-import { commandRegistry, registerCommands } from "#renderer/registries/commands/registry.js";
 import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/store.js";
 import type { ScreenRegistry } from "#renderer/registries/screens/registry.js";
 import {
@@ -41,11 +39,8 @@ export interface AppCommandsInput {
   readonly lastSettingsPage: LastSettingsPage;
 }
 
-/**
- * Register the app's own commands and hydrate the keyboard map, and return the revision that tells
- * every window's palette the command set changed.
- */
-export function useAppCommands(input: AppCommandsInput): number {
+/** Register the app's commands and hydrate the keyboard map. */
+export function useAppCommands(input: AppCommandsInput): void {
   const {
     windowStoreUsedLast,
     documentUsedLast,
@@ -55,27 +50,8 @@ export function useAppCommands(input: AppCommandsInput): number {
     lastSettingsPage,
   } = input;
 
-  // The palette reads the registry once per revision, so a late registration bumps it.
-  const [commandRevision, setCommandRevision] = useState(0);
+  const bridgeCommands = useBridgeCommands();
 
-  // A command runs only from a window, so a refusal with none open has nobody to read it.
-  const raiseRefusalBanner = useCallback(
-    (refusal: Refusal) => {
-      const windowStore = windowStoreUsedLast();
-      if (windowStore === undefined) {
-        throw new RefusalError(refusal);
-      }
-      windowStore.raiseRefusalBanner(refusal);
-    },
-    [windowStoreUsedLast],
-  );
-
-  // Memoized on the stable sink, so the registration effect runs once.
-  const bridgeCommands = useBridgeCommands(raiseRefusalBanner);
-
-  // Removed on unmount so a second mount in one process (a test) does not collide with the
-  // first. `registerAll` is atomic, so a duplicate adds none and cleanup cannot remove another
-  // mount's command.
   useEffect(() => {
     const appCommands: readonly CommandDefinition[] = [
       ...buildNavigationCommands(
@@ -89,6 +65,9 @@ export function useAppCommands(input: AppCommandsInput): number {
         toggleSessionsList: () => {
           windowStoreUsedLast()?.toggleSessionsTrackList("sessions");
         },
+        toggleNewSessionPicker: () => {
+          windowStoreUsedLast()?.toggleNewSessionPicker();
+        },
         toggleNotificationsList: () => {
           windowStoreUsedLast()?.toggleSessionsTrackList("notifications");
         },
@@ -98,29 +77,35 @@ export function useAppCommands(input: AppCommandsInput): number {
       }),
       ...bridgeCommands,
     ];
-    registerCommands(appCommands);
-    // A later contribution adds commands the palettes must list; its chords reach the tables
-    // through the override store, which republishes on the same signal.
-    const stopWatchingContributions = subscribeToCommandContributions(() => {
-      setCommandRevision((revision) => revision + 1);
+    const withdrawCommands = commandContributionRegistry.contribute({
+      owner: "app",
+      commands: appCommands,
+      keyBindings: [],
     });
     // Published for as long as the commands are registered.
-    const withdrawRefusalSink = publishCommandRefusalSink(raiseRefusalBanner);
+    const withdrawRefusalSink = publishCommandRefusalSink(() => {
+      const windowStore = windowStoreUsedLast();
+      if (windowStore === undefined) {
+        return undefined;
+      }
+      return (refusal) => {
+        windowStore.showToast({
+          title: refusal.detail,
+          ink: "refused",
+          leaving: { kind: "close" },
+        });
+      };
+    });
     const withdrawCommandWindow = publishCommandWindow(documentUsedLast);
-    setCommandRevision((revision) => revision + 1);
     return () => {
       withdrawCommandWindow();
       withdrawRefusalSink();
-      stopWatchingContributions();
-      for (const command of appCommands) {
-        commandRegistry.unregister(command.id);
-      }
+      withdrawCommands();
     };
   }, [
     bridgeCommands,
     windowStoreUsedLast,
     documentUsedLast,
-    raiseRefusalBanner,
     screenRegistry,
     appearance,
     lastSettingsPage,
@@ -131,6 +116,4 @@ export function useAppCommands(input: AppCommandsInput): number {
   useEffect(() => {
     void keybindingOverrides.hydrateFrom(keyboardMap);
   }, [keyboardMap]);
-
-  return commandRevision;
 }

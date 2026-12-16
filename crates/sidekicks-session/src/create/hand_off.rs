@@ -437,6 +437,8 @@ impl SessionCreation {
         let target = CreateTarget {
             key,
             lead: &hand_off.lead,
+            permission_level: None,
+            session_mode: None,
             shape: planning_folder.shape,
             project_id,
             execution_mode: ExecutionMode::BoundRoot,

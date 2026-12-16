@@ -18,11 +18,12 @@ use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
 use tokio_util::sync::CancellationToken;
 
 use crate::hooks::server::{
-    CODEX_HOOK_TOOLS, CodexHookAnswer, CodexHookAnswerer, CodexHookCall, CodexHookDispatch,
-    CodexHookEvent, CodexHookInput, HOOK_INPUT_UNREADABLE_REASON, failure_answer,
-    read_hook_thread_id,
+    CODEX_HOOK_TOOLS, CodexHook, CodexHookAnswer, CodexHookAnswerer, CodexHookCall,
+    CodexHookDispatch, CodexHookEvent, CodexHookInput, HOOK_INPUT_UNREADABLE_REASON,
+    failure_answer, read_hook_thread_id,
 };
 use crate::service::supervisor::CodexService;
+use crate::service::supervisor::running_turns::CodexRequestAttempt;
 use crate::session::errors::CodexError;
 
 /// The name Codex's pre-tool hook gives a model's call to one of the hooks entry's tools, less the
@@ -134,14 +135,14 @@ impl HookToolServer for CodexSessionHookTools {
         call: HookToolCall,
         token: &'a CancellationToken,
     ) -> BoxFuture<'a, HookToolAnswer> {
-        let Some(event) = CodexHookEvent::of_hook_tool(&call.tool_name) else {
+        let Some(hook) = CodexHook::of_hook_tool(&call.tool_name) else {
             return std::future::ready(HookToolAnswer::NoSuchTool).boxed();
         };
         async move {
-            // A `_meta` naming no conversation is left to the dispatch point, which refuses it.
-            if let Ok(thread_id) = read_hook_thread_id(call.meta.clone()) {
+            let conversation = read_hook_thread_id(call.meta.clone());
+            if let Ok(thread_id) = &conversation {
                 let services = [Arc::clone(&self.service)];
-                let owner = match read_call_owner(&services, &thread_id, token).await {
+                let owner = match read_call_owner(&services, thread_id, token).await {
                     CodexCallOwner::Session(owner) => Some(owner),
                     CodexCallOwner::Released => None,
                     CodexCallOwner::Canceled => return HookToolAnswer::Canceled,
@@ -152,10 +153,38 @@ impl HookToolServer for CodexSessionHookTools {
                         thread_id,
                         "a Codex hook call named another session's or a released conversation"
                     );
+                    let CodexHook::Tool(event) = hook else {
+                        return HookToolAnswer::NoSuchTool;
+                    };
                     let answer = failure_answer(event, HOOK_INPUT_UNREADABLE_REASON.to_owned());
                     return HookToolAnswer::Answered(answer.to_hook_output(event));
                 }
             }
+            let CodexHook::Tool(event) = hook else {
+                let event_name = call
+                    .arguments
+                    .get("hook_event_name")
+                    .and_then(Value::as_str);
+                if event_name != Some(hook.config_name()) {
+                    return HookToolAnswer::NoSuchTool;
+                }
+                let Ok(attempt) =
+                    serde_json::from_value::<CodexRequestAttempt>(Value::Object(call.arguments))
+                else {
+                    return HookToolAnswer::NoSuchTool;
+                };
+                if conversation.as_ref().ok() != Some(&attempt.thread_id) {
+                    return HookToolAnswer::NoSuchTool;
+                }
+                if hook == CodexHook::PreModelRequest {
+                    if !self.service.begin_model_request(attempt, token).await {
+                        return HookToolAnswer::Canceled;
+                    }
+                } else {
+                    self.service.end_model_request(&attempt);
+                }
+                return HookToolAnswer::Answered(String::new());
+            };
             let call = CodexHookCall {
                 arguments: call.arguments,
                 meta: call.meta,

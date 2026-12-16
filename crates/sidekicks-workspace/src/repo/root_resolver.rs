@@ -21,11 +21,13 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::folders::{
     ROOT_RESOLUTION_DETAIL_MAX_LEN, RepoMountRootResolutionReason,
 };
+use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::{PathRules, path_from_program_output};
 use sidekicks_std::file::bounded_read::read_within_ceiling;
 use sidekicks_std::file::real_location::resolve_real_path;
 use sidekicks_std::missing_entry::is_missing_entry;
+use sidekicks_std::terminal_text::strip_terminal_controls;
 use sidekicks_std::text_cut::cut_to_code_points;
 
 use crate::git::GIT_ENTRY_NAME;
@@ -52,13 +54,22 @@ const NOT_A_REPOSITORY_MARKER: &str = "fatal: not a git repository";
 /// What an attach may keep about a path: every member absolute with each link resolved, and both
 /// roots readable when resolved.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RepoRootResolution {
+pub struct RepoRootResolution<CommonFolder = PathBuf> {
     /// The main checkout's working tree root, or the path's own working tree where it is its own.
     pub canonical_root: PathBuf,
     /// The top level of the working tree the path sits in, which a bind naming no folder uses.
     pub(crate) working_tree_root: PathBuf,
     /// The repository's git common folder: its identity, shared by every working tree it has.
-    pub common_folder: PathBuf,
+    pub common_folder: CommonFolder,
+}
+
+/// Only a Git mount has a common directory to anchor its identity.
+pub(crate) fn vcs_type_of(common_folder: Option<&Path>) -> VcsType {
+    if common_folder.is_some() {
+        VcsType::Git
+    } else {
+        VcsType::None
+    }
 }
 
 // What git answered when asked for the top level of the working tree a folder sits in.
@@ -81,6 +92,32 @@ pub struct RepoRootResolver {
 }
 
 impl RepoRootResolver {
+    /// Runs only the requested initialization, returning Git's last line on failure.
+    pub(crate) async fn initialize_git(
+        &self,
+        place: Option<&Place>,
+        root: &Path,
+    ) -> Result<(), RepoRefusal> {
+        let call = GitCall::write(in_folder(root, &["init"]))
+            .with_timeout(Some(ROOT_RESOLUTION_GIT_TIMEOUT));
+        self.git
+            .run(place, call)
+            .await
+            .map(drop)
+            .map_err(|failure| {
+                let mut message = failure.to_string();
+                if let GitError::Exited { stderr, .. } = &failure
+                    && let Some(line) = strip_terminal_controls(stderr.as_bytes())
+                        .lines()
+                        .map(str::trim)
+                        .rfind(|line| !line.is_empty())
+                {
+                    message = cut_to_code_points(line, ROOT_RESOLUTION_DETAIL_MAX_LEN).to_owned();
+                }
+                RepoRefusal::GitInitializeFailed { message }
+            })
+    }
+
     /// The resolver asking `git`, each call held to `ROOT_RESOLUTION_GIT_TIMEOUT`.
     pub fn new(git: GitRunner) -> Self {
         Self {
@@ -112,9 +149,28 @@ impl RepoRootResolver {
         &self,
         local_path: &Path,
     ) -> Result<RepoRootResolution, RepoRefusal> {
+        let resolution = self.resolve_project_root(local_path).await?;
+        Ok(RepoRootResolution {
+            canonical_root: resolution.canonical_root,
+            working_tree_root: resolution.working_tree_root,
+            common_folder: resolution.common_folder.ok_or_else(|| {
+                root_resolution_refusal(RepoMountRootResolutionReason::NotARepository, None)
+            })?,
+        })
+    }
+
+    /// Outside Git a project is rooted in the selected folder itself, without a common directory.
+    pub(crate) async fn resolve_project_root(
+        &self,
+        local_path: &Path,
+    ) -> Result<RepoRootResolution<Option<PathBuf>>, RepoRefusal> {
         #[cfg(test)]
         if let Some(resolution) = &self.canned_resolution {
-            return Ok(resolution.clone());
+            return Ok(RepoRootResolution {
+                canonical_root: resolution.canonical_root.clone(),
+                working_tree_root: resolution.working_tree_root.clone(),
+                common_folder: Some(resolution.common_folder.clone()),
+            });
         }
         // A relative path, `~` or a Windows root with no drive would be completed from the
         // daemon's own state into a plausible wrong root; `~` is the client's to expand.
@@ -145,10 +201,12 @@ impl RepoRootResolver {
                 }
                 // Only the path given is looked at: a walk up its parents would be unbounded and
                 // race their changes.
-                return Err(root_resolution_refusal(
-                    RepoMountRootResolutionReason::NotARepository,
-                    None,
-                ));
+                require_readable_root(&input).await?;
+                return Ok(RepoRootResolution {
+                    working_tree_root: input.clone(),
+                    canonical_root: input,
+                    common_folder: None,
+                });
             }
         };
         let common_folder = self.query_common_folder(&input).await?;
@@ -195,7 +253,7 @@ impl RepoRootResolver {
         Ok(RepoRootResolution {
             canonical_root,
             working_tree_root,
-            common_folder,
+            common_folder: Some(common_folder),
         })
     }
 
@@ -451,7 +509,7 @@ fn root_resolution_refusal(
     failed_read: Option<&io::Error>,
 ) -> RepoRefusal {
     let detail = failed_read.and_then(|error| {
-        let text = error.to_string();
+        let text = sidekicks_platforms::system_error_text(error);
         // A blank or NUL-holding text says nothing a person can read, so none is sent.
         FreeFormText::new(cut_to_code_points(&text, ROOT_RESOLUTION_DETAIL_MAX_LEN).to_owned()).ok()
     });
@@ -557,12 +615,11 @@ async fn resolve_listed_tree(record: &ListedWorktree) -> Result<Option<PathBuf>,
     }
 }
 
-// Whether `<folder>/.git` is visibly there, following a link: true on a read and on every failure
-// but `NotFound`, so a `.git` git cannot read still counts, and a dangling `.git` link counts as
-// none, as it does for git. A look the file system does not answer in time is `notReadable`.
-async fn has_visible_git_entry(folder: &Path) -> Result<bool, RepoRefusal> {
+/// A dangling or unreadable entry also counts, so broken metadata cannot become a plain folder.
+/// A lookup that passes the file system's time bound refuses as `notReadable`.
+pub(crate) async fn has_visible_git_entry(folder: &Path) -> Result<bool, RepoRefusal> {
     let looked = read_within_ceiling(&folder.join(GIT_ENTRY_NAME), |entry| {
-        Ok(std::fs::metadata(entry).map(drop))
+        Ok(std::fs::symlink_metadata(entry).map(drop))
     })
     .await
     .map_err(|error| refusal_of_filesystem_failure(&error))?;

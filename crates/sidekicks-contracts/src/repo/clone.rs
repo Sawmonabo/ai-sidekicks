@@ -242,10 +242,48 @@ pub struct ProjectCloneAnswerRequest {
     pub answer: AskpassAnswer,
 }
 
+/// Preview the destination without starting git or writing anything. A retry without a new
+/// location keeps its original parent, even if the machine's default has since changed.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ProjectCloneFolderReadRequest {
+    /// The address as typed, once the field has a value.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROJECT_CLONE_URL_MAX_LEN>")]
+    pub url: Option<FreeFormText<PROJECT_CLONE_URL_MAX_LEN>>,
+    /// The clone being retried.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProjectId")]
+    pub project_id: Option<ProjectId>,
+    /// A folder chosen for this clone alone.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FilesystemPath")]
+    pub parent_folder: Option<FilesystemPath>,
+}
+
 /// Why a clone goes where it does.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum ProjectCloneFolderSource {
+    /// A folder chosen for this clone alone.
+    Chosen,
+    /// A retry that keeps the previous folder.
+    Previous,
     /// The folder the person set.
     Setting,
     /// The folder holding the most recently attached project.
@@ -273,6 +311,30 @@ pub struct ProjectCloneFolderReadResponse {
     pub place: Option<WslPlace>,
     /// Why.
     pub source: ProjectCloneFolderSource,
+    /// The proposed destination to display, once git can name it.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FilesystemPath")]
+    pub destination: Option<FilesystemPath>,
+    /// The saved address of the clone being retried, without credentials.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROJECT_CLONE_URL_MAX_LEN>")]
+    pub retry_url: Option<FreeFormText<PROJECT_CLONE_URL_MAX_LEN>>,
+    /// The repository to show beside progress, without the address or credentials.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROJECT_CLONE_URL_MAX_LEN>")]
+    pub repository: Option<FreeFormText<PROJECT_CLONE_URL_MAX_LEN>>,
 }
 
 /// The TypeScript module of cloning.
@@ -292,6 +354,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProjectCloneStatus>(),
         Definition::read::<AskpassAnswer>(),
         Definition::read::<ProjectCloneAnswerRequest>(),
+        Definition::read::<ProjectCloneFolderReadRequest>(),
         Definition::read::<ProjectCloneFolderSource>(),
         Definition::read::<ProjectCloneFolderReadResponse>(),
     ],

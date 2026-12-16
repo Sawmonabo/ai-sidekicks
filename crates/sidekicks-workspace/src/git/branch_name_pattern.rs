@@ -12,7 +12,8 @@ use sidekicks_contracts::machine::settings::{
     BRANCH_NAME_TITLE_PLACEHOLDER, BranchNamePattern, ProjectBranchPatternRefusedDetails,
 };
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::project::{ProjectId, ProjectState};
+use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::wire::text::NonEmptyText;
 
 use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
@@ -81,8 +82,8 @@ pub(crate) struct BranchPatternProject {
     pub(crate) folder: PathBuf,
     /// Where the folder is: `None` on macOS and Linux.
     pub(crate) place: Option<Place>,
-    /// Its life; a project still cloning has no repository to check.
-    pub(crate) state: ProjectState,
+    /// Its mount's version control, absent while cloning.
+    pub(crate) vcs_type: Option<VcsType>,
     /// Whether it keeps a pattern of its own, which the machine's pattern does not reach.
     pub(crate) has_own_pattern: bool,
 }
@@ -216,9 +217,8 @@ async fn find_branch_clash(
     project: &BranchPatternProject,
     branch_name: &str,
 ) -> Result<Option<NonEmptyText>, GitError> {
-    match project.state {
-        ProjectState::Cloning => return Ok(None),
-        ProjectState::Active | ProjectState::Archived => {}
+    if project.vcs_type != Some(VcsType::Git) {
+        return Ok(None);
     }
     let place = project.place.as_ref();
     // With no commit there is no branch to clash with, and the transaction would fail on `HEAD`.

@@ -8,6 +8,7 @@ use std::error::Error;
 
 use serde_json::{Value, json};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 use sidekicks_contracts::mcp::server::inventory::{
     McpAnsweredInventoryEntry, McpOverrideOrigin, McpServerInventoryEntry,
 };
@@ -20,9 +21,12 @@ use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::project_servers::ProjectMcpServers;
-use sidekicks_provider::driver::mcp_server::write::McpServerWrite;
+use sidekicks_provider::driver::mcp_server::write::{
+    McpServerObserved, McpServerObservedEntry, McpServerWrite,
+};
 
 use super::{
     McpMutationParts, McpMutationService, McpMutationStart, McpOperation, McpReceiptOperation,
@@ -38,6 +42,24 @@ use crate::mutation::preflight::{McpMutationCheck, check_mutation};
 use crate::mutation::receipts::McpIntentReceipt;
 use crate::mutation::saved_answer::McpSavedAnswer;
 use crate::mutation::settle::{saved_value, store_unavailable};
+
+/// The daemon's switch for a local binding stored as a disabled user entry. A new binding
+/// defaults to enabled, an existing one keeps its switch unless the upsert sets it.
+pub(super) fn emulated_local_switch(
+    binding: &McpServerBindingRef,
+    descriptor: Option<&ProviderDescriptor>,
+    config: &McpServerConfigInput,
+    before: &McpServerObserved,
+) -> Option<bool> {
+    let is_emulated = matches!(binding, McpServerBindingRef::Local { .. })
+        && descriptor.is_some_and(|descriptor| descriptor.is_mcp_local_scope_emulated);
+    if !is_emulated {
+        return None;
+    }
+    config
+        .enabled()
+        .or_else(|| matches!(before.entry, McpServerObservedEntry::Absent).then_some(true))
+}
 
 /// Where a switch the daemon keeps lives: its own switch over the binding, or its switch of a
 /// provider's own server in one project.

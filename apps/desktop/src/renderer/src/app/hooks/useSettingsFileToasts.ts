@@ -7,7 +7,7 @@ import type { AppearanceClient } from "#renderer/services/window/appearance-clie
 import { useLatestRef } from "#renderer/hooks/useLatestRef.js";
 import type { PaintedAppearance } from "#shared/appearance.js";
 import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/store.js";
-import { machineSettingsHolder } from "#renderer/features/settings/index.js";
+import { machineSettingsHolder } from "#renderer/services/machine-settings/holder.js";
 import type { OpenWindowStore } from "../window/stores.js";
 
 /** What a settings file's toast says, by file. */

@@ -3,7 +3,6 @@
 //! A call that waits on Codex waits only for a reply, which the service's reader answers, never
 //! for a frame of its own session, which sits behind it in the same queue.
 
-use std::path::PathBuf;
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -11,11 +10,10 @@ use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::id::RunId;
 use tokio::sync::oneshot;
 
+use crate::app_server_protocol::TurnItemsView;
 use crate::notification_routing::{CodexRoutedFrames, CodexSessionRouting};
 use crate::run::control::record::run_codex_run_control_call;
-use crate::run::faster_model_retry::{
-    fork_codex_session_for_retry, restore_codex_retried_turn, stop_codex_turn_for_retry,
-};
+use crate::run::faster_model_retry::{restore_codex_retried_turn, stop_codex_turn_for_retry};
 use crate::run::helper_move::{begin_codex_helper_move, settle_codex_helper_move};
 use crate::run::start::record::{
     CodexRunCallDependencies, begin_codex_turn_start, settle_codex_turn_start,
@@ -26,7 +24,7 @@ use crate::service::supervisor::CodexService;
 use crate::session::context_reading::CodexSessionContextReadings;
 use crate::session::errors::CodexError;
 use crate::session::establishment::helpers::restore_reattached_codex_helper;
-use crate::session::fork::config_change::run_codex_config_fork;
+use crate::session::fork::config_change::{fork_codex_model, run_codex_config_fork};
 use crate::session::fork::{CodexForkDependencies, move_codex_session_to_fork};
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound, CodexSessionInboundSender};
 use crate::session::recovery::dropped_turns::drop_codex_turns;
@@ -63,8 +61,7 @@ pub(crate) struct CodexSessionCallDependencies {
 
 /// What a goal's turn, a rewind, `Allow once`, a helper's reopen and a message's delivery read of
 /// a session: the service and connection its conversation is on, the conversation, the state of
-/// its turns, the posture and account a turn the daemon starts on it runs at, and its memory
-/// switch.
+/// its turns, and the posture and account a turn the daemon starts on it runs at.
 pub(crate) struct CodexSessionReading {
     /// The service, which a reopened helper is registered on.
     pub(crate) service: Arc<CodexService>,
@@ -83,11 +80,6 @@ pub(crate) struct CodexSessionReading {
     pub(crate) execution_posture: ExecutionPosture,
     /// The account the session's process was admitted against.
     pub(crate) provider_account_id: ProviderAccountId,
-    /// The session's `Auto memory` switch, which a conversation the service loads again starts
-    /// under.
-    pub(crate) auto_memory: Option<bool>,
-    /// The session's working folder, where Codex reads the person's layers for that switch.
-    pub(crate) working_directory: PathBuf,
 }
 
 /// Runs `call` on the session's task, answering on the call's own reply, and settles the waits
@@ -197,6 +189,27 @@ pub(crate) async fn run_codex_session_call(
         CodexSessionCall::ReadSession { thread_id, reply } => {
             let _unheard = reply.send(read_codex_session(task, thread_id.as_deref()));
         }
+        CodexSessionCall::ReopenThread {
+            thread_id,
+            register_helper,
+            reply,
+        } => {
+            let resumed = match task.record.service.connection() {
+                Ok(connection) => {
+                    task.record
+                        .reopen_thread(
+                            &dependencies.forks.services,
+                            &connection,
+                            &thread_id,
+                            TurnItemsView::NotLoaded,
+                            register_helper,
+                        )
+                        .await
+                }
+                Err(error) => Err(error),
+            };
+            let _unheard = reply.send(resumed);
+        }
         CodexSessionCall::RunControl(call) => {
             run_codex_run_control_call(call, task.record, &dependencies.runs);
         }
@@ -305,12 +318,13 @@ pub(crate) async fn run_codex_session_call(
             binding_id,
             reply,
         } => {
-            let forked = match fork_codex_session_for_retry(
+            let forked = match fork_codex_model(
                 task,
                 &dependencies.forks,
-                &turn_id,
+                Some(&turn_id),
                 model,
-                binding_id,
+                None,
+                Some(binding_id),
             )
             .await
             {
@@ -400,7 +414,5 @@ fn read_codex_session(task: &CodexSessionTask<'_>, thread_id: Option<&str>) -> C
         }),
         execution_posture: record.execution_posture.clone(),
         provider_account_id: record.provider_account_id.clone(),
-        auto_memory: record.thread_settings.auto_memory,
-        working_directory: record.thread_settings.working_directory.clone(),
     }
 }

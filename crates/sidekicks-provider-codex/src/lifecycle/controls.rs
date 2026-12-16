@@ -50,9 +50,8 @@ use crate::mcp::requirements::CodexRequirementsSources;
 use crate::model_windows::join_codex_model_windows;
 use crate::pricing::CODEX_REVIEWER_MODELS;
 use crate::rules::read_codex_rule_folders;
-use crate::run::turn_end_waiters::CodexTurnWait;
+use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
 use crate::service::home::CodexServiceKind;
-use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
 use crate::session::calls::wait_for_codex_turns;
 use crate::session::errors::CodexError;
@@ -80,14 +79,22 @@ impl CodexDriver {
         &self,
         params: UpdatePermissionLevelParams,
     ) -> Result<(), DriverError> {
-        self.config_forks.join(params.session_id).await;
-        let (inbound, _turn) = self.slots.require_live_settled(params.session_id).await?;
-        call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::MoveLevel {
-            params,
-            reply,
-        })
-        .await??;
-        Ok(())
+        let deadline = CodexTurnEndDeadline::for_request();
+        loop {
+            self.config_forks.join(params.session_id).await;
+            let (inbound, turn) = self.slots.require_live_settled(params.session_id).await?;
+            let moved = call_codex_lifecycle(&inbound, |reply| CodexLifecycleCall::MoveLevel {
+                params: params.clone(),
+                reply,
+            })
+            .await?;
+            drop(turn);
+            if !matches!(moved, Err(CodexError::SessionTurnInFlight { .. }))
+                || !wait_for_codex_turns(&inbound, CodexTurnWait::Idle, Some(&deadline)).await?
+            {
+                return moved.map_err(DriverError::from);
+            }
+        }
     }
 
     /// Moves the live conversation between Build and Plan from its next turn. Fails as the level's
@@ -324,23 +331,13 @@ impl CodexDriver {
         .await?)
     }
 
-    /// The level and mode a new session starts at, as the person's own Codex settings for the
-    /// folder set them, read on the person's own Codex folder since no account's home carries their
-    /// config, on a service whose throwaway conversation unloads as its connection drops;
-    /// Read-only with Codex's words as the warning where Codex refuses the read. Fails as
-    /// `read_on_personal_folder` fails, a service that cannot be started or reached among them,
-    /// and as `read_codex_starting_level` fails.
+    /// The person's requested level, limited by the account's permissions. Fails if either
+    /// home cannot be reached or its replies cannot be read.
     pub(crate) async fn read_starting_level(
         &self,
         params: StartingLevelParams,
     ) -> Result<StartingLevel, DriverError> {
-        let working_folder = params.working_folder;
-        Ok(self
-            .registry
-            .read_on_personal_folder(PersonalFolderRead::Probe, |service| async move {
-                read_codex_starting_level(&service, &working_folder).await
-            })
-            .await?)
+        Ok(read_codex_starting_level(&self.registry, params).await?)
     }
 
     /// The session's command list, as one group carrying the params' run and binding: the live

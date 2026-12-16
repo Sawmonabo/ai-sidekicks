@@ -12,7 +12,7 @@ use serde_json::Value;
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 
 use crate::session::transport::control::ClaudeSettingsReply;
-use crate::session::transport::readings::{ClaudeCreationFiguresReading, ClaudeLocalCommandReply};
+use crate::session::transport::readings::{ClaudeCommandChoicesReading, ClaudeLocalCommandReply};
 
 /// The `/config` keys a console control owns, as Claude Code's parser names them, matched as it
 /// matches them, ignoring case.
@@ -70,6 +70,10 @@ pub(crate) enum ClaudeAdvisorChoices {
 /// What a session holds for the commands the daemon answers itself with no argument.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ClaudeCommandChoices {
+    /// Claude Code's merged output style, where configured.
+    pub(crate) effective_output_style: Option<String>,
+    /// Claude Code's merged advisor, where configured.
+    pub(crate) effective_advisor_model: Option<String>,
     /// The style names the build offers, in its order.
     pub(crate) output_style_names: Vec<String>,
     /// The style descriptions.
@@ -141,7 +145,7 @@ pub(crate) fn read_claude_attached_advisor(reply: &ClaudeSettingsReply) -> Claud
 /// What a session holds from the command replies of its creation-time process: the style
 /// descriptions, unlisted when the build no longer lists `/output-style`, and the advisors.
 pub(crate) fn read_claude_command_choices(
-    reading: &ClaudeCreationFiguresReading,
+    reading: &ClaudeCommandChoicesReading,
 ) -> ClaudeCommandChoices {
     let output_style = &reading.output_style;
     let output_styles = match (output_style.is_listed, &output_style.text) {
@@ -156,6 +160,8 @@ pub(crate) fn read_claude_command_choices(
         ),
     };
     ClaudeCommandChoices {
+        effective_output_style: reading.effective_output_style.clone(),
+        effective_advisor_model: reading.effective_advisor_model.clone(),
         output_style_names: reading.output_style_names.clone(),
         output_styles,
         advisor: read_advisor_choices(&reading.advisor),
@@ -165,6 +171,8 @@ pub(crate) fn read_claude_command_choices(
 /// What a session holds when its command choices could not be read, with the reason given.
 pub(crate) fn unreadable_claude_command_choices(detail: &str) -> ClaudeCommandChoices {
     ClaudeCommandChoices {
+        effective_output_style: None,
+        effective_advisor_model: None,
         output_style_names: Vec::new(),
         output_styles: ClaudeOutputStyleDescriptions::Unlisted {
             line: format!("Claude Code's style descriptions could not be read: {detail}"),

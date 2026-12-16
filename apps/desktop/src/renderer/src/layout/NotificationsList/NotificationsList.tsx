@@ -3,16 +3,20 @@
 // re-filters nothing. It performs no read: it is handed the reading, so it and the sessions list
 // use one projection.
 
+import { useLayoutEffect, useRef } from "react";
+import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
 import { useAgesNow } from "#renderer/hooks/useAgesNow.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type AttentionReading } from "#renderer/store/attention/summary.js";
+import { useAttentionSettlementAnnouncement } from "./hooks/useAttentionSettlementAnnouncement.js";
 import { NotificationsListBody } from "./NotificationsListBody.js";
 
 import "./NotificationsList.css";
 
 /** What the notifications list draws from: the attention reading and how to open an entry. */
 export interface NotificationsListProps {
+  readonly id?: string;
   /** The projection read's result; the destination performs it and the session list shares it. */
   readonly reading: AttentionReading;
   /**
@@ -29,12 +33,25 @@ export interface NotificationsListProps {
 export function NotificationsList(props: NotificationsListProps): React.JSX.Element {
   const { reading } = props;
   const clock = useClock();
+  const list = useRef<HTMLElement>(null);
+  const scroll = useDrawOverlayScrollbar(list);
+  useAttentionSettlementAnnouncement(reading);
+  useLayoutEffect(() => {
+    const element = list.current;
+    (element?.querySelector("button") ?? element)?.focus({ preventScroll: true });
+  }, []);
   const nowMilliseconds = useAgesNow(
     clock,
     reading.phase === "read" ? reading.summary.liveItems.map((item) => item.createdAt) : [],
   );
   return (
-    <section className="meridian-attention" aria-label="Notifications">
+    <section
+      id={props.id}
+      ref={scroll}
+      className="meridian-attention"
+      aria-label="Notifications"
+      tabIndex={-1}
+    >
       <header className="meridian-attention__head">
         <h2 className="meridian-attention__title">Notifications</h2>
       </header>

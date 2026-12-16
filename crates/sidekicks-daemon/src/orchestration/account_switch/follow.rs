@@ -26,6 +26,7 @@ use sidekicks_provider::account::errors::ProviderAccountRegistryError;
 use sidekicks_provider::account::sign_in::InFlightGuard;
 use sidekicks_provider::driver::CurrentProviderAccount;
 use sidekicks_queue::provider_session::account_starts::SessionAccountStarts;
+use sidekicks_std::keyed_lock::read_write::KeyedReadWriteLock;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
@@ -37,6 +38,7 @@ use super::AccountSwitch;
 /// it holds the switch weakly, since the switch holds the provider sessions that hold it.
 pub(crate) struct SwitchAccountStarts {
     switch: Weak<AccountSwitch>,
+    locks: Arc<KeyedReadWriteLock<ProviderId>>,
     machine_device_id: DeviceId,
 }
 
@@ -45,6 +47,7 @@ impl SwitchAccountStarts {
     pub(crate) fn new(switch: &Arc<AccountSwitch>, machine_device_id: DeviceId) -> Self {
         Self {
             switch: Arc::downgrade(switch),
+            locks: Arc::clone(&switch.locks),
             machine_device_id,
         }
     }
@@ -172,6 +175,10 @@ impl AccountSwitch {
 }
 
 impl SessionAccountStarts for SwitchAccountStarts {
+    fn provider_locks(&self) -> &KeyedReadWriteLock<ProviderId> {
+        &self.locks
+    }
+
     fn hold_account_free(
         &self,
         provider_account_id: ProviderAccountId,

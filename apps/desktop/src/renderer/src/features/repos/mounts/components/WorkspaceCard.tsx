@@ -81,17 +81,17 @@ export function WorkspaceCard(props: WorkspaceCardProps): React.JSX.Element {
         />
       ) : null}
 
-      {/* It prepares the root of the mode the row is bound in now, held while the mount refuses
-          binds. */}
-      <PrepareExecutionRoot
-        bridge={props.bridge}
-        workspaceId={workspace.id}
-        executionMode={workspace.executionMode}
-        availability={props.bindControls}
-        heldReasonLineId={props.heldReasonLineId}
-        operations={props.operations}
-        onPrepared={props.onRequestRead}
-      />
+      {workspace.executionMode === "provisionedWorktree" ? (
+        <PrepareExecutionRoot
+          bridge={props.bridge}
+          workspaceId={workspace.id}
+          executionMode={workspace.executionMode}
+          availability={props.bindControls}
+          heldReasonLineId={props.heldReasonLineId}
+          operations={props.operations}
+          onPrepared={props.onRequestRead}
+        />
+      ) : null}
     </article>
   );
 }

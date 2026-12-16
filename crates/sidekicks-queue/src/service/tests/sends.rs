@@ -71,9 +71,11 @@ async fn a_send_resumes_a_paused_run_with_the_message() {
 
     assert_eq!(calls.resumes(), [(run_id, vec![item_id])]);
     assert_eq!(fixture.run_state(run_id), "running");
+    let item = fixture.stored_item(item_id);
+    assert_eq!(item.state, RecordedQueueItemState::Admitted);
     assert_eq!(
-        fixture.stored_state(item_id),
-        RecordedQueueItemState::Admitted
+        fixture.sent_message_payload(item_id)["clientIdempotencyKey"],
+        json!(item.client_idempotency_key.expect("the send has a key"))
     );
 }
 
@@ -755,7 +757,7 @@ impl Fixture {
     }
 
     /// The `user.message.sent` payload recorded for `item_id`.
-    fn sent_message_payload(&self, item_id: QueueItemId) -> serde_json::Value {
+    pub(super) fn sent_message_payload(&self, item_id: QueueItemId) -> serde_json::Value {
         let payload: String = self
             .database
             .reader()

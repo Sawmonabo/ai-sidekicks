@@ -12,13 +12,10 @@ use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::declaration::{
-    ObservedProviderOptions, ProviderRow, ProviderSessionOption,
-};
+use sidekicks_contracts::provider::declaration::{ProviderRow, ProviderSessionOption};
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
-use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::id::SessionId;
@@ -34,9 +31,9 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
 use sidekicks_provider::driver::contract::params_and_results::{
     ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, LeadBindingCheckParams,
-    ListModelsParams, ListModesParams, ListProviderCommandsParams, ProviderCommandsSubscription,
-    ProviderReportedLevel, RespondToRequestParams, SessionProcessState, StandaloneTerminalSession,
-    StartRunParams,
+    LeadReadParams, LeadReading, ListModelsParams, ListModesParams, ListProviderCommandsParams,
+    ObservedBinding, ProviderCommandsSubscription, ProviderReportedLevel, RespondToRequestParams,
+    SessionProcessState, StandaloneTerminalSession, StartRunParams,
 };
 use sidekicks_provider::driver::contract::plan_verdict::{AnswerPlanParams, PlanVerdictAnswer};
 use sidekicks_provider::driver::contract::sign_in::{
@@ -382,6 +379,10 @@ impl ProviderDriver for ClaudeDriver {
         .boxed()
     }
 
+    fn read_lead(&self, params: LeadReadParams) -> BoxFuture<'_, Result<LeadReading, DriverError>> {
+        self.read_lead(params).boxed()
+    }
+
     fn read_starting_level(
         &self,
         params: StartingLevelParams,
@@ -473,9 +474,6 @@ impl ProviderDriver for ClaudeDriver {
         self.list_models(params).boxed()
     }
 
-    // Claude Code's start decides a model its catalog does not list, and the effort levels sit in
-    // a catalog only a running process reads, so the start checks both; the session options are
-    // the driver's own.
     fn check_lead_binding(&self, params: LeadBindingCheckParams) -> Result<(), DriverError> {
         ProviderAxisInvalid::check_options(
             params.agent_id,
@@ -664,11 +662,8 @@ impl ProviderDriver for ClaudeDriver {
         async move { self.stop_child_run(&params).await }.boxed()
     }
 
-    fn observed_output_speed_for(
-        &self,
-        session_id: &SessionId,
-    ) -> Option<ProviderOutputSpeedState> {
-        self.observed_output_speed_for(*session_id)
+    fn observed_binding_for(&self, session_id: &SessionId) -> ObservedBinding {
+        self.observed_binding_for(*session_id).unwrap_or_default()
     }
 
     fn reported_level(&self, session_id: &SessionId) -> Option<ProviderReportedLevel> {
@@ -697,10 +692,6 @@ impl ProviderDriver for ClaudeDriver {
 
     fn session_options(&self) -> BoxFuture<'_, Result<Vec<ProviderSessionOption>, DriverError>> {
         ready(Ok(claude_session_options())).boxed()
-    }
-
-    fn observed_options_for(&self, session_id: &SessionId) -> Option<ObservedProviderOptions> {
-        self.observed_options_for(*session_id)
     }
 
     fn session_process_state(&self, session_id: &SessionId) -> SessionProcessState {

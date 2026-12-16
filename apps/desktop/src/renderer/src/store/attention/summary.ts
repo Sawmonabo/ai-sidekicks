@@ -5,7 +5,7 @@
 import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
-import { unreadableDeliveryReading, type ReadingState } from "#renderer/lib/partial-read.js";
+import type { RetryStanding } from "#renderer/lib/reads/refresh/retries.js";
 import type { AttentionItem } from "@ai-sidekicks/contracts/attention";
 
 /** An entry about a session or a run in one: every entry but a provider's new build. */
@@ -24,40 +24,25 @@ export interface AttentionSessionGroup {
   readonly informational: readonly SessionAttentionItem[];
 }
 
-/**
- * What one projection read produced, as a value a view narrows on.
- *
- * Three phases: a read in flight, a read that failed, which can be asked again, and a read that
- * answered. The `read` arm carries its coverage, because a read that answered is not the same as
- * one that answered for everything it asked about.
- */
+/** The service delivers all notifications together. A failed stream retries before a press. */
 export type AttentionReading =
   | { readonly phase: "reading" }
   | {
       readonly phase: "failed";
       readonly refusal: ExtendedRefusal;
-      /** Asks for the projection again, on the person's press. */
-      readonly readAgain: () => void;
+      readonly retryStanding: RetryStanding;
+      readonly readAgain?: () => void;
     }
-  | {
-      readonly phase: "read";
-      readonly summary: AttentionSummary;
-      /** Members the boundary refused. A fact about the reader, not about attention. */
-      readonly droppedCount: number;
-      /** Sessions that never answered. Non-empty means the coverage is incomplete. */
-      readonly refusedSessions: readonly RefusedAttentionSession[];
-      /**
-       * Every session this read asked about, carried through from the fan-out.
-       *
-       * The denominator the refusals are over, and the only member that says which sessions a
-       * settled read speaks for. The notifier needs it, because an item from a session this
-       * read has only just begun addressing is the state of the world, not something new.
-       */
-      readonly addressedSessionIds: readonly string[];
-    };
+  | { readonly phase: "read"; readonly summary: AttentionSummary };
 
-/** The arm that answered. */
-export type AnsweredAttentionReading = Extract<AttentionReading, { readonly phase: "read" }>;
+/** A notification baseline for a set of addressed sessions. */
+export interface AnsweredAttentionReading {
+  readonly phase: "read";
+  readonly summary: AttentionSummary;
+  readonly droppedCount: number;
+  readonly refusedSessions: readonly RefusedAttentionSession[];
+  readonly addressedSessionIds: readonly string[];
+}
 
 /**
  * The fold over one projection read.
@@ -71,12 +56,19 @@ export type AnsweredAttentionReading = Extract<AttentionReading, { readonly phas
 export class AttentionSummary {
   readonly #liveItems: readonly AttentionItem[];
   readonly #groups: readonly AttentionSessionGroup[];
+  /** The entries counted on the bell, newest first. */
+  public readonly waiting: readonly AttentionItem[];
+  /** The other live entries, newest first. */
+  public readonly earlier: readonly AttentionItem[];
 
   public constructor(items: readonly AttentionItem[]) {
     this.#liveItems = oldestFirst(
       items.filter((item) => item.trigger === "providerBuild" || item.resolvedAt === undefined),
     );
     this.#groups = groupBySession(this.#liveItems);
+    const newestFirst = [...this.#liveItems].reverse();
+    this.waiting = newestFirst.filter((item) => item.severity === "actionable");
+    this.earlier = newestFirst.filter((item) => item.severity !== "actionable");
   }
 
   /**
@@ -144,18 +136,3 @@ function groupBySession(items: readonly AttentionItem[]): readonly AttentionSess
 
 /** What every view and every announcement calls what this read was of. */
 export const ATTENTION_SUBJECT = "notifications";
-
-/**
- * How complete a read that answered was, as reading states.
- *
- * The only fact is `droppedCount`, which maps to `partial`; its sentence comes from
- * `lib/partial-read.ts` alone, so the panel and the spoken settlement say the same thing.
- * `refusedSessions` is not folded in, because how many sessions never answered is the whole of
- * what it tells a person and a `beside-an-answer` refusal carries no figure; it stays the
- * attention read's own sentence. The still-reading and failed phases map to nothing.
- *
- * @consumedBy the Notifications list's settlement announcement
- */
-export function answeredReadingStates(reading: AnsweredAttentionReading): readonly ReadingState[] {
-  return [unreadableDeliveryReading(reading.droppedCount)];
-}

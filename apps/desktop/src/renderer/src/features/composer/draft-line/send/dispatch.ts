@@ -6,6 +6,8 @@ import type {
   AgentQueueItemCreateResponse,
 } from "@ai-sidekicks/contracts/run/queue";
 
+import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { ComposerMessageOutcome } from "./resolutions.js";
 
 /** The daemon call a send makes, supplied by whoever holds the wire. */
@@ -23,4 +25,12 @@ export async function dispatchQueuedMessage(
 ): Promise<ComposerMessageOutcome> {
   const created = await calls.queueCreate(request);
   return { status: "sent", queueItemId: created.queueItemId };
+}
+
+/** The send call over the daemon; a refused send rejects with the daemon's refusal. */
+export function sendCallsOver(bridge: PlatformBridge): ComposerSendCalls {
+  return {
+    queueCreate: async (request) =>
+      unwrapDaemonReply(await callDaemon(bridge, "agent.queueItem.create", request)),
+  };
 }

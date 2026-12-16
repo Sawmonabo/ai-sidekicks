@@ -155,8 +155,7 @@ async fn hold_left_commands(service: &CodexService, thread_id: &str, claim: Term
     drop(connection);
     let resumed = async {
         let seat = TerminalSeat::open(service, thread_id, Some(claim)).await?;
-        request_bare_thread_resume(&seat.connection, thread_id, None, TurnItemsView::NotLoaded)
-            .await?;
+        request_bare_thread_resume(&seat.connection, thread_id, TurnItemsView::NotLoaded).await?;
         Ok::<_, CodexError>(seat)
     };
     let mut seat = match resumed.await {

@@ -6,10 +6,13 @@
 //! committed write read back.
 
 use std::borrow::Cow;
+use std::path::Path;
 use std::sync::LazyLock;
 
 use rusqlite::types::Value;
-use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, WorkspaceId, WorkspaceState};
+use sidekicks_contracts::repo::mount::{
+    ExecutionMode, RepoMountId, RepoMountState, WorkspaceId, WorkspaceState,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::{WorktreeId, WorktreeState};
@@ -20,12 +23,15 @@ use sidekicks_store::database::stored_column::returned_parsed;
 
 use super::moved_captures::CAPTURES_MOVED_FROM_METADATA_PATH;
 use crate::git::worktree::rows::LIVE_WORKTREE_STATE_PREDICATE;
+use crate::repo::mount::SELECT_IDENTITY_HOLDER_SQL;
 use crate::repo::mount::health::first_verdict::{
     MOVED_SESSIONS_METADATA_PATH, REPLACED_REPO_MOUNT_METADATA_PATH,
 };
 use crate::repo::mount::service::detach::SELECT_RUNNING_RUN_SQL;
+use crate::repo::root_resolver::vcs_type_of;
 use crate::row_guards::{
-    COMMON_DIR_METADATA_PATH, LAST_ERROR_METADATA_PATH, ROOT_COMMIT_METADATA_PATH,
+    BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH,
+    LAST_ERROR_METADATA_PATH, PREPARING_WORKTREE_METADATA_PATH, ROOT_COMMIT_METADATA_PATH,
 };
 
 /// The position of the write's running check, whose refusal names the run that holds the project.
@@ -37,25 +43,6 @@ const MOVED_WORKSPACES_STATEMENT: usize = 2;
 pub(super) const DETACH_OLD_MOUNT_STATEMENT: usize = 3;
 const INSERT_NEW_MOUNT_STATEMENT: usize = 4;
 const UNLISTED_WORKTREES_STATEMENT: usize = 8;
-
-/// Another attached mount of the repository the folder holds now, or of the folder's root, on this
-/// machine in the mount's place; bound to `@repo_mount_id`, `@common_dir` and `@canonical_root`.
-pub(super) static SELECT_IDENTITY_HOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "SELECT holder.id, holder.project_id
-   FROM repo_mounts AS holder
-   JOIN repo_mounts AS mount ON mount.id = @repo_mount_id
-  WHERE holder.machine_id = mount.machine_id
-    AND coalesce(holder.place, '') = coalesce(mount.place, '')
-    AND holder.state = '{}'
-    AND holder.id <> mount.id
-    AND (json_extract(holder.metadata, '{COMMON_DIR_METADATA_PATH}') = @common_dir
-         OR holder.canonical_root = @canonical_root)
-  ORDER BY holder.id
-  LIMIT 1",
-        <&'static str>::from(RepoMountState::Attached)
-    )
-});
 
 // The workspaces that move, read inside the write so the list and the move agree.
 static SELECT_MOVED_WORKSPACES_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -75,7 +62,7 @@ static DETACH_OLD_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
         "UPDATE repo_mounts
     SET state = '{}', updated_at = @now
   WHERE id = @repo_mount_id AND state = '{}'
-    AND json_extract(metadata, '{COMMON_DIR_METADATA_PATH}') = @old_common_dir",
+    AND json_extract(metadata, '{COMMON_DIR_METADATA_PATH}') IS @old_common_dir",
         <&'static str>::from(RepoMountState::Detached),
         <&'static str>::from(RepoMountState::Attached),
     )
@@ -91,7 +78,7 @@ static INSERT_NEW_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     id, machine_id, local_path, canonical_root, place, vcs_type, origin, project_id, lineage_id,
     state, attached_at, updated_at, metadata
   )
-  SELECT @new_repo_mount_id, machine_id, @local_path, @canonical_root, place, vcs_type, origin,
+  SELECT @new_repo_mount_id, machine_id, @local_path, @canonical_root, place, @vcs_type, origin,
          project_id, lineage_id, '{}', @now, @now,
          json_set('{{}}', '{COMMON_DIR_METADATA_PATH}', @common_dir,
                   '{ROOT_COMMIT_METADATA_PATH}', @root_commit,
@@ -113,6 +100,21 @@ static MOVE_WORKSPACES_SQL: LazyLock<String> = LazyLock::new(|| {
         "UPDATE workspaces
     SET repo_mount_id = @new_repo_mount_id, updated_at = @now
   WHERE repo_mount_id = @repo_mount_id AND state <> '{}'",
+        <&'static str>::from(WorkspaceState::Archived)
+    )
+});
+
+// A plain folder admits only its root, including for a session that had requested a worktree.
+static BIND_PLAIN_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "UPDATE workspaces
+    SET execution_mode = '{}',
+        fs_root = CASE WHEN fs_root IS NOT NULL THEN @canonical_root END,
+        metadata = json_set(json_remove(metadata, '{PREPARING_WORKTREE_METADATA_PATH}'),
+                            '{BOUND_ROOT_METADATA_PATH}', @canonical_root,
+                            '{CHECKOUT_ROOT_METADATA_PATH}', @canonical_root)
+  WHERE repo_mount_id = @new_repo_mount_id AND state <> '{}'",
+        <&'static str>::from(ExecutionMode::BoundRoot),
         <&'static str>::from(WorkspaceState::Archived)
     )
 });
@@ -188,6 +190,7 @@ static RECORD_CAPTURES_MOVED_FROM_SQL: LazyLock<String> = LazyLock::new(|| {
              FROM repo_mounts AS old WHERE old.id = @repo_mount_id),
           '$[#]', @old_common_dir))
   WHERE id = @new_repo_mount_id
+    AND @old_common_dir IS NOT NULL AND @common_dir IS NOT NULL
     AND (@is_moved OR EXISTS (
       SELECT 1 FROM repo_mounts AS old
        WHERE old.id = @repo_mount_id
@@ -231,12 +234,12 @@ pub(super) struct ReattachBindings {
     /// The mount that takes its place.
     pub(super) new_repo_mount_id: RepoMountId,
     /// The old mount's anchor, which the detach compares.
-    pub(super) old_common_dir: String,
+    pub(super) old_common_dir: Option<String>,
     /// Whether the root moved, so the old anchor is recorded on the new mount until its captures
     /// are carried.
     pub(super) is_moved: bool,
     /// The repository's common folder now, the new mount's anchor.
-    pub(super) common_dir: String,
+    pub(super) common_dir: Option<String>,
     /// The new mount's path as entered: the old one's for a re-attach in place.
     pub(super) local_path: String,
     /// The new mount's root: the old one's for a re-attach in place.
@@ -270,7 +273,7 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
         bindings.new_repo_mount_id.text().as_str(),
     );
     let now = text_binding("@now", bindings.now.as_str());
-    let common_dir = text_binding("@common_dir", &bindings.common_dir);
+    let common_dir = nullable_text_binding("@common_dir", bindings.common_dir.as_deref());
     let canonical_root = text_binding("@canonical_root", &bindings.canonical_root);
     let statement = |sql: &'static str, bindings, expected_row_count| WriteStatement {
         sql: Cow::Borrowed(sql),
@@ -297,7 +300,7 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
             DETACH_OLD_MOUNT_SQL.as_str(),
             vec![
                 mount.clone(),
-                text_binding("@old_common_dir", &bindings.old_common_dir),
+                nullable_text_binding("@old_common_dir", bindings.old_common_dir.as_deref()),
                 now.clone(),
             ],
             Some(1),
@@ -309,7 +312,13 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
                 mount.clone(),
                 text_binding("@local_path", &bindings.local_path),
                 canonical_root.clone(),
-                common_dir,
+                common_dir.clone(),
+                text_binding(
+                    "@vcs_type",
+                    <&'static str>::from(vcs_type_of(
+                        bindings.common_dir.as_deref().map(Path::new),
+                    )),
+                ),
                 nullable_text_binding("@root_commit", bindings.root_commit.as_deref()),
                 now.clone(),
             ],
@@ -347,7 +356,7 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
         ),
         statement(
             UPDATE_PROJECT_FOLDER_SQL,
-            vec![canonical_root, new_mount.clone(), now.clone()],
+            vec![canonical_root.clone(), new_mount.clone(), now.clone()],
             None,
         ),
         statement(
@@ -355,7 +364,8 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
             vec![
                 new_mount.clone(),
                 mount.clone(),
-                text_binding("@old_common_dir", &bindings.old_common_dir),
+                common_dir,
+                nullable_text_binding("@old_common_dir", bindings.old_common_dir.as_deref()),
                 (
                     "@is_moved".into(),
                     Value::Integer(i64::from(bindings.is_moved)),
@@ -363,8 +373,16 @@ pub(super) fn reattach_statements(bindings: &ReattachBindings) -> Vec<WriteState
             ],
             None,
         ),
-        statement(CLEAR_TAKEN_CARRY_SQL.as_str(), vec![mount], None),
     ];
+    if bindings.common_dir.is_none() {
+        statements.push(statement(
+            BIND_PLAIN_FOLDER_SQL.as_str(),
+            vec![new_mount.clone(), canonical_root],
+            None,
+        ));
+    } else if bindings.old_common_dir.is_some() {
+        statements.push(statement(CLEAR_TAKEN_CARRY_SQL.as_str(), vec![mount], None));
+    }
     // Last, so every statement position named above holds.
     statements.extend(bindings.rebased_workspaces.iter().map(|rebased| {
         statement(

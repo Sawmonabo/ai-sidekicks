@@ -1,8 +1,5 @@
-//! The kept index: one per checkout in its capture folder, a copy of the checkout's own index that
-//! a command's two captures stage into. It is seeded from the live index at first use and again
-//! whenever HEAD has moved since, and reused as it stands in between; a checkout with no commit yet
-//! seeds it empty, since it may have no live index to copy. A turn snapshot never stages into it:
-//! it keeps a scratch index of its own.
+//! A checkout's command captures and a plain project's turn snapshots share a kept index.
+//! Seed from the live index whenever HEAD changes. With no commit or no repository, start empty.
 
 use std::io;
 use std::path::{Path, PathBuf};

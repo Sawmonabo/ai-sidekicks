@@ -13,8 +13,8 @@ import { createFixtureBridge } from "#renderer/services/platform/bridge.fixture.
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { PlatformBridgeProvider } from "#renderer/services/platform/PlatformBridgeProvider.js";
-import { useMachineSettings } from "#renderer/features/settings/machine/hooks/useMachineSettings.js";
-import { useSettingsFileLoadingDelay } from "#renderer/features/settings/machine/hooks/useSettingsFileLoadingDelay.js";
+import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
+import { useSettingsFileLoadingDelay } from "#renderer/features/settings/hooks/useSettingsFileLoadingDelay.js";
 import { MACHINE_SETTINGS_DEFAULTS } from "@ai-sidekicks/contracts/machine/settings";
 import { useUpdateReading } from "#renderer/store/update/hooks/useUpdateReading.js";
 import type { UpdaterCalls } from "#renderer/store/update/reading.js";

@@ -35,6 +35,9 @@ export function unparsableIdentifier(): Refusal {
  * The line a failed send leaves in the transcript: `Send failed · <cause>`, the cause as
  * `refusalCause` reads it, `Not connected` for a call that never left among them.
  */
-export function sendFailedLabel(refusal: ExtendedRefusal): string {
+export function sendFailedLabel(refusal: ExtendedRefusal, provider?: string): string {
+  if (refusal.code === "provider.process.ended" && provider !== undefined) {
+    return `Send failed · ${provider} ended unexpectedly`;
+  }
   return `Send failed · ${refusalCause(refusal.code, refusal.reason, refusal.detail)}`;
 }

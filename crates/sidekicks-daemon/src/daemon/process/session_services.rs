@@ -105,12 +105,9 @@ use tokio_util::sync::CancellationToken;
 use crate::daemon::process::approvals::{
     ApprovalAttachments, ApprovalStart, Approvals, build_approvals, start_approval_attachments,
 };
-use crate::daemon::process::session_services::stored_resumes::StoredSessionResumes;
 use crate::daemon::process::stop::TaskStopFailure;
 use crate::highlight::colorer::{CodeHighlighter, CodeHighlighterOptions};
 use crate::ipc::handlers::run::safety_holds::RunSafetyHolds;
-
-pub(crate) mod stored_resumes;
 
 /// What the session services are built from.
 pub(crate) struct SessionServiceStart {
@@ -309,8 +306,6 @@ pub(crate) struct SessionServices {
     /// Stops an idle session's process and wakes it; the start's attachments start it and their
     /// stop stops it.
     pub(crate) idle_sleep: Arc<SessionIdleSleep>,
-    /// The resume of a session no driver holds in memory, composed from its stored leg.
-    pub(crate) stored_resumes: Arc<StoredSessionResumes>,
     /// The one keeper of every MCP server binding's status, which each process's status producer
     /// reports to; the daemon's stop ends its first-observation drain through it.
     pub(crate) mcp_status: Arc<McpServerStatusTracker>,
@@ -575,10 +570,6 @@ pub(crate) fn build_session_services(
     idle_sleep
         .set_process_waker(Arc::downgrade(&provider_sessions) as Weak<dyn SessionProcessWaker>)
         .expect("a new idle sleep holds no process waker yet");
-    let stored_resumes = Arc::new(StoredSessionResumes::new(
-        Arc::clone(&reads),
-        Arc::clone(&provider_sessions),
-    ));
     let signals = Arc::new(QueueChangeSignals::new());
     let queue = RunQueue::new(RunQueueDeps {
         pool: Arc::clone(&reads),
@@ -732,7 +723,6 @@ pub(crate) fn build_session_services(
         usage,
         running_commands,
         idle_sleep,
-        stored_resumes,
         mcp_status,
         mcp_first_observations: Some(mcp_first_observations),
     })

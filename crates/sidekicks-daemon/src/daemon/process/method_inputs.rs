@@ -1,9 +1,4 @@
-//! What the daemon's start builds over its store, its providers and its repository services for the
-//! serving socket: the MCP services, the session directory's port, the session services, the MCP
-//! server sign-ins, the terminals' table, the project and clone services, the worktree creator and
-//! its setup card, the workspace services, the recovery services and the stored data's methods,
-//! then every method table registered over them; it hands back the parts the start runs next and
-//! the stop ends.
+//! Builds the daemon's services and registers their socket methods before recovery.
 
 use std::path::Path;
 use std::sync::{Arc, OnceLock};
@@ -142,6 +137,7 @@ use crate::orchestration::goal_service::SessionGoals;
 use crate::orchestration::session_directory::SessionDirectory;
 use crate::plan_verdict::hand_off::PlanHandOff;
 
+mod agent_switches;
 mod clones;
 mod data;
 pub(crate) mod error;
@@ -235,6 +231,8 @@ pub(crate) struct MethodInputsStart<'start> {
 
 /// What the start runs next and the stop ends, of what it built for the method tables.
 pub(crate) struct MethodInputs {
+    /// Restores immediate switches once recovery has settled the runs.
+    pub(crate) switches: Arc<crate::orchestration::provider_switch::ProviderSwitches>,
     /// The session services.
     pub(crate) session: SessionServices,
     /// The recovery pass, run once the socket is bound and before any follow of the log begins.
@@ -500,6 +498,7 @@ pub(crate) async fn register_method_inputs(
     })
     .map_err(MethodInputsError::McpSignInPools)?;
     let accounts = build_provider_account_plane(ProviderAccountPlaneStart {
+        project_changes: repo.mounts.attach_notice().subscribe(),
         reads: Arc::clone(&reads),
         writer: Arc::clone(&writer),
         data_folder,
@@ -521,6 +520,19 @@ pub(crate) async fn register_method_inputs(
             .expect("the clock reads after year 0000"),
     })
     .await;
+    let switches = agent_switches::register_switches(
+        database,
+        &session,
+        Arc::clone(&accounts.reader),
+        Arc::clone(&registry),
+        Arc::clone(&settings),
+        data_folder,
+        git.clone(),
+    )?;
+    providers
+        .ports
+        .binding_reports
+        .register(Arc::new(switches.agent_changes.clone()))?;
     // Before the drivers' ports, the socket and the recovery pass, so every session open now is
     // held before a driver can publish for it and no create or close races the read.
     session.open_sessions.take_in_stored(&reads).await?;
@@ -564,7 +576,6 @@ pub(crate) async fn register_method_inputs(
             held_tool_calls: Arc::new(StoredHeldToolCalls::new(Arc::clone(&reads))),
             agent_tree_lookup: Arc::new(StoredAgentTreeLookup::new(Arc::clone(&reads))),
             idle_sleep: Arc::clone(&session.idle_sleep),
-            session_resumes: Arc::clone(&session.stored_resumes),
             provider_sessions: Arc::clone(&session.provider_sessions),
             bun_program: bun,
             raw_provider_messages: Arc::new(raw_message_recorder(data_folder, &configuration)),
@@ -742,6 +753,7 @@ pub(crate) async fn register_method_inputs(
                 reviewer_denials: Arc::clone(&session.approvals.denials),
                 queue: Arc::clone(&session.queue),
             }),
+            switches: Arc::clone(&switches),
             run_control: RunControlServices {
                 interventions: Arc::clone(&session.interventions),
                 pauses: Arc::clone(&session.pauses),
@@ -824,6 +836,7 @@ pub(crate) async fn register_method_inputs(
                 writer: Arc::clone(&database.writer),
             },
             session_goals: Arc::new(SessionGoals {
+                read_damaged_from_sequence: Arc::clone(&database.read_damaged_from_sequence),
                 pool: Arc::clone(&reads),
                 providers: Arc::clone(&registry),
                 session_wakes: Arc::clone(&session.idle_sleep) as Arc<dyn SessionWaker>,
@@ -856,6 +869,7 @@ pub(crate) async fn register_method_inputs(
         },
     )?;
     Ok(MethodInputs {
+        switches,
         session,
         recovery,
         restart_settle,

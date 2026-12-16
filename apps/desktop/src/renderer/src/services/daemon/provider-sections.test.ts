@@ -16,7 +16,7 @@ import {
 import { providerSectionsFeedFor } from "./provider-sections.js";
 
 describe("the provider store", () => {
-  it("fills from the list, then each streamed section replaces only its own provider", async () => {
+  it("keeps the latest streamed section across the opening read and later changes", async () => {
     const { bridge: answering } = withDaemonCall(
       bridgeOnClock("provider-sections").bridge,
       async (call, passThrough) =>
@@ -37,9 +37,10 @@ describe("the provider store", () => {
       deliveries[0]?.(payload);
     };
 
-    // The stream is open before the list is read; a section ahead of the list moves nothing.
+    // Two changes cross the list reply. Only the newer one should survive it.
     expect(deliveries).toHaveLength(1);
     deliver({ settings: providerSection("codex", "Early") });
+    deliver({ settings: providerSection("codex", "Newer") });
     expect(store.state.status).toBe("reading");
 
     await vi.waitFor(() => {
@@ -47,7 +48,7 @@ describe("the provider store", () => {
     });
     const served = (): readonly string[] =>
       store.state.status === "served" ? store.state.sections.map((section) => section.name) : [];
-    expect(served()).toStrictEqual(["Claude Code", "Codex"]);
+    expect(served()).toStrictEqual(["Claude Code", "Newer"]);
 
     deliver({ settings: providerSection("codex", "Codex CLI") });
     expect(served()).toStrictEqual(["Claude Code", "Codex CLI"]);

@@ -23,7 +23,7 @@ use sidekicks_contracts::session::draft::{
     ProviderRefusedReason, SessionAttachmentCopyFailure, SessionAttachmentDiskFull,
     SessionAttachmentIngestBusy, SessionAttachmentLimitReason, SessionAttachmentLimitRefusal,
     SessionAttachmentProviderRefusal, SessionAttachmentRefusal, SessionAttachmentRefusalCause,
-    SessionAttachmentRefusedCode, SessionAttachmentSummary,
+    SessionAttachmentRefusedCode, SessionAttachmentSummary, StagedSessionAttachment,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::ClientUuid;
@@ -68,8 +68,9 @@ const INSERT_STAGED_SQL: &str = "INSERT INTO session_staged_attachments
 const DELETE_STAGED_SQL: &str = "DELETE FROM session_staged_attachments
   WHERE session_id = @sessionId AND artifact_id = @artifactId";
 
-const STAGED_ID_SQL: &str = "SELECT 1 FROM session_staged_attachments
-  WHERE session_id = @sessionId AND client_staging_id = @clientStagingId";
+const STAGED_IDS_SQL: &str = "SELECT artifact_id FROM session_staged_attachments
+  WHERE session_id = @sessionId AND client_staging_id = @clientStagingId
+  ORDER BY position";
 
 // Each staged artifact in staging order, with the name its manifest keeps and the media type and
 // size its payload reference records.
@@ -103,12 +104,12 @@ pub enum StagingSource {
     },
 }
 
-/// What an earlier call answered for one client staging id.
-pub enum EarlierStaging {
-    /// The item is staged; the set read answers it.
-    Staged,
-    /// The item was refused with this refusal.
-    Refused(SessionAttachmentRefusal),
+/// An item's earlier answer. A resource can have both staged and refused contents.
+pub struct EarlierStaging {
+    /// The files still staged for the item, in staging order.
+    pub staged: Vec<StagedSessionAttachment>,
+    /// The refusals still held for the item, in the order they occurred.
+    pub refused: Vec<SessionAttachmentRefusal>,
 }
 
 /// A source opened for its copy: its name, its size when opened and its reader.
@@ -201,36 +202,45 @@ impl StagedAttachmentStore {
         Ok(Ok(summary_of(copy)))
     }
 
-    /// What an earlier call answered for `client_staging_id` in `session_id`, if anything: staged
-    /// while its row stands, refused while the record keeps its refusal. Fails as the read does.
+    /// Returns every staged file and remembered refusal for this item in this session, or
+    /// `None` if neither remains. Fails as the read does.
     pub async fn earlier_answer(
         &self,
         session_id: SessionId,
         client_staging_id: &ClientUuid,
     ) -> Result<Option<EarlierStaging>, ArtifactError> {
-        let staging_id = client_staging_id.as_str().to_owned();
-        let is_staged = self
+        let staging_id = client_staging_id.clone();
+        let staged = self
             .reads
-            .read(ReadLength::Short, move |connection| {
-                Ok::<_, ArtifactError>(connection.prepare_cached(STAGED_ID_SQL)?.exists(
-                    named_params! {
-                        "@sessionId": session_id.text().as_str(),
-                        "@clientStagingId": staging_id,
-                    },
-                )?)
-            })
+            .read(
+                ReadLength::Short,
+                move |connection| -> Result<_, ArtifactError> {
+                    let mut statement = connection.prepare_cached(STAGED_IDS_SQL)?;
+                    let rows = statement.query_map(
+                        named_params! {
+                            "@sessionId": session_id.text().as_str(),
+                            "@clientStagingId": staging_id.as_str(),
+                        },
+                        |row| {
+                            Ok(StagedSessionAttachment {
+                                client_staging_id: staging_id.clone(),
+                                artifact_id: text_column(row, 0, |text| ArtifactId::new(&text))?,
+                            })
+                        },
+                    )?;
+                    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+                },
+            )
             .await?;
-        if is_staged {
-            return Ok(Some(EarlierStaging::Staged));
-        }
-        let refusals = lock(&self.refusals);
-        Ok(refusals
+        let refused: Vec<_> = lock(&self.refusals)
             .iter()
-            .rev()
-            .find(|(refused_session_id, refusal)| {
+            .filter(|(refused_session_id, refusal)| {
                 *refused_session_id == session_id && refusal.client_staging_id == *client_staging_id
             })
-            .map(|(_, refusal)| EarlierStaging::Refused(refusal.clone())))
+            .map(|(_, refusal)| refusal.clone())
+            .collect();
+        Ok((!staged.is_empty() || !refused.is_empty())
+            .then_some(EarlierStaging { staged, refused }))
     }
 
     /// Records `refusal` so a retry of its id answers it again, letting the oldest record go past

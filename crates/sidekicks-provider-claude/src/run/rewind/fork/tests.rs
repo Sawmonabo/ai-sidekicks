@@ -110,7 +110,7 @@ async fn a_cut_before_the_last_compaction_answers_only_once_the_restart_on_the_f
     assert!(arguments.contains(PARENT_ENTRY_ID));
     assert!(!arguments.contains(TARGET_MESSAGE_ID));
 
-    drop(release.send(()));
+    release.send(()).expect("the restart waits for its release");
     let result = rewind.await.expect("the undo's task ends");
 
     let started = session.starts.take_started();

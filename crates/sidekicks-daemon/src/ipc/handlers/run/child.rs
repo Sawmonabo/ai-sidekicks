@@ -9,6 +9,7 @@ use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::run::control::{
     AgentChildRunInterrupt, AgentChildRunPausedUpdate, AgentChildRunStopAll,
 };
+use sidekicks_contracts::run::events::InterventionActor;
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
 use sidekicks_session::agent_tree::controls::ChildRunControls;
 
@@ -25,7 +26,9 @@ pub(crate) fn register_child_run_controls(
         let controls = Arc::clone(&interrupts);
         async move {
             let actor = calling_person(&context, AgentChildRunInterrupt::DESCRIPTOR.method)?;
-            Ok(controls.interrupt(request, actor).await?)
+            Ok(controls
+                .interrupt(request, InterventionActor::Device(actor))
+                .await?)
         }
         .boxed()
     })?;
@@ -40,7 +43,9 @@ pub(crate) fn register_child_run_controls(
         let controls = Arc::clone(&controls);
         async move {
             let actor = calling_person(&context, AgentChildRunStopAll::DESCRIPTOR.method)?;
-            Ok(controls.stop_all(request, actor).await?)
+            Ok(controls
+                .stop_all(request, InterventionActor::Device(actor))
+                .await?)
         }
         .boxed()
     })

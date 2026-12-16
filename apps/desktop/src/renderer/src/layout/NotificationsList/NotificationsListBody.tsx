@@ -26,13 +26,12 @@ export function NotificationsListBody(props: {
       <InlineRefusal
         code={reading.refusal.code}
         detail={`Couldn't load ${ATTENTION_SUBJECT}`}
+        isQuiet
         onTryAgain={reading.readAgain}
       />
     );
   }
-  const newestFirst = [...reading.summary.liveItems].reverse();
-  const waiting = newestFirst.filter((item) => item.severity === "actionable");
-  const earlier = newestFirst.filter((item) => item.severity !== "actionable");
+  const { waiting, earlier } = reading.summary;
   if (waiting.length === 0 && earlier.length === 0) {
     return null;
   }

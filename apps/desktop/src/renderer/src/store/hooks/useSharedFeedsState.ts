@@ -9,8 +9,12 @@ import type { Feed, SharedFeeds } from "../shared-feed.js";
 export function useSharedFeedsState<Frame, State>(
   feeds: SharedFeeds<Frame, State>,
   feed: Feed<Frame>,
+  canRead = true,
 ): State {
-  const watch = useCallback((onChange: () => void) => feeds.watch(feed, onChange), [feeds, feed]);
+  const watch = useCallback(
+    (onChange: () => void) => (canRead ? feeds.watch(feed, onChange) : () => undefined),
+    [feeds, feed, canRead],
+  );
   const read = useCallback(() => feeds.stateOf(feed), [feeds, feed]);
   return useSyncExternalStore(watch, read, read);
 }

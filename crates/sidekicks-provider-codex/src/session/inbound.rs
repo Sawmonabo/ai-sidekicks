@@ -232,6 +232,15 @@ pub(crate) enum CodexSessionCall {
         /// Where the reading goes.
         reply: oneshot::Sender<CodexSessionReading>,
     },
+    /// Reopens the conversation of a helper or a stored approval under the session's settings.
+    ReopenThread {
+        /// The conversation to reopen.
+        thread_id: String,
+        /// Whether to route the helper's frames to the session before its resume.
+        register_helper: bool,
+        /// The service's resume reply, or its failure.
+        reply: oneshot::Sender<Result<Box<RawValue>, CodexError>>,
+    },
     /// A call of run control: an interrupt, a pause or a continue.
     RunControl(CodexRunControlCall),
     /// Restores a helper re-attached after a restart, its conversation reopened: bound to its

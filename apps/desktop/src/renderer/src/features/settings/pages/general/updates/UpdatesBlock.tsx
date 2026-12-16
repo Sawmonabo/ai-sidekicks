@@ -22,7 +22,7 @@ import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { MachineSettingSwitchRow } from "#renderer/features/settings/components/MachineSettingSwitchRow.js";
-import type { MachineSettingsBinding } from "#renderer/features/settings/machine/hooks/useMachineSettings.js";
+import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import type { UpdaterCalls, UpdateReading } from "#renderer/store/update/reading.js";
 import { UPDATER_UNREACHABLE_DETAIL } from "#renderer/store/update/unreachable.js";
 import { GENERAL_CONTROLS, UPDATES_HEADING } from "../controls.js";

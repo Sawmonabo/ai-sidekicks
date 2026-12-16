@@ -22,6 +22,11 @@ import {
   type ArtifactMethodTypes,
 } from "@ai-sidekicks/contracts/artifacts/methods";
 import {
+  ATTENTION_METHOD_DESCRIPTORS,
+  type AttentionMethodDescriptors,
+  type AttentionMethodTypes,
+} from "@ai-sidekicks/contracts/attention";
+import {
   COMMAND_METHOD_DESCRIPTORS,
   type CommandMethodDescriptors,
   type CommandMethodTypes,
@@ -165,9 +170,14 @@ import {
   type WorkflowSubscriptionMethodTypes,
 } from "@ai-sidekicks/contracts/workflow/subscription";
 
+// The sessions list reads the projection without access to notification delivery settings.
+const ATTENTION_SUBSCRIBE: AttentionMethodDescriptors["attention.subscribe"] =
+  ATTENTION_METHOD_DESCRIPTORS["attention.subscribe"];
+
 /** Every generated method table a window reaches, merged and keyed by each method's wire name. */
 type WindowMethodTables = AgentMethodDescriptors &
   ArtifactMethodDescriptors &
+  Pick<AttentionMethodDescriptors, typeof ATTENTION_SUBSCRIBE.method> &
   CommandMethodDescriptors &
   DaemonStatusMethodDescriptors &
   GitMethodDescriptors &
@@ -201,6 +211,7 @@ type WindowMethodTables = AgentMethodDescriptors &
 /** The params, result and emission types of every method a window reaches, by its wire name. */
 export type WindowMethodTypes = AgentMethodTypes &
   ArtifactMethodTypes &
+  Pick<AttentionMethodTypes, typeof ATTENTION_SUBSCRIBE.method> &
   CommandMethodTypes &
   DaemonStatusMethodTypes &
   GitMethodTypes &
@@ -285,6 +296,7 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
   Object.freeze({
     ...AGENT_METHOD_DESCRIPTORS,
     ...ARTIFACT_METHOD_DESCRIPTORS,
+    [ATTENTION_SUBSCRIBE.method]: ATTENTION_SUBSCRIBE,
     ...COMMAND_METHOD_DESCRIPTORS,
     ...DAEMON_STATUS_METHOD_DESCRIPTORS,
     ...GIT_METHOD_DESCRIPTORS,

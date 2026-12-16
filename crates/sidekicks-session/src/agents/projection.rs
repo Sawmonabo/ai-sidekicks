@@ -14,10 +14,11 @@ use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::binding::{AgentProviderBinding, ProviderToken};
-use sidekicks_contracts::agent::definition::{AgentDefinitionId, AgentId, ToolName};
+use sidekicks_contracts::agent::definition::{AgentId, AgentResolvedConfiguration, ToolName};
 use sidekicks_contracts::agent::provider_binding::{
     AgentBindingSwitchPending, AgentProviderBindingChangedPayload, SwitchId,
 };
+use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::event::envelope::EventEnvelope;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
@@ -25,7 +26,6 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::queued::AgentRunQueuedPayload;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
@@ -52,9 +52,9 @@ const AGENTS_EVENT_TYPES: [SessionEventType; 4] = [
 
 const INSERT_AGENT_SQL: &str = "INSERT INTO agents
   (id, session_id, name, provider_name, model_id, provider_account_id, effort, options,
-   output_speed, larger_window, instructions, resolved_from_definition_id, created_at, updated_at)
+   output_speed, larger_window, resolved_configuration, ancestry, created_at, updated_at)
   VALUES (@agentId, @sessionId, @name, @providerName, @modelId, @providerAccountId, @effort,
-          @options, @outputSpeed, @largerWindow, @instructions, @resolvedFromDefinitionId,
+          @options, @outputSpeed, @largerWindow, @resolvedConfiguration, @ancestry,
           @createdAt, @updatedAt)";
 
 // An agent's birth when its id is new; an agent already in the table keeps its row.
@@ -70,8 +70,8 @@ static REFRESH_AGENT_SQL: LazyLock<String> = LazyLock::new(|| {
     provider_name = excluded.provider_name, model_id = excluded.model_id,
     provider_account_id = excluded.provider_account_id, effort = excluded.effort,
     options = excluded.options, output_speed = excluded.output_speed,
-    larger_window = excluded.larger_window, instructions = excluded.instructions,
-    resolved_from_definition_id = excluded.resolved_from_definition_id,
+    larger_window = excluded.larger_window,
+    resolved_configuration = excluded.resolved_configuration, ancestry = excluded.ancestry,
     created_at = excluded.created_at, updated_at = excluded.updated_at"
     )
 });
@@ -103,7 +103,7 @@ const DELETE_UNBORN_AGENTS_SQL: &str = "DELETE FROM agents
   WHERE session_id = @sessionId AND id NOT IN (SELECT value FROM json_each(@bornAgentIds))";
 
 const AGENT_COLUMNS: &str = "id, session_id, name, provider_name, model_id, provider_account_id,
-  effort, options, output_speed, larger_window, instructions, resolved_from_definition_id,
+  effort, options, output_speed, larger_window, resolved_configuration, ancestry,
   pending_switch, created_at, updated_at";
 
 static SELECT_AGENT_SQL: LazyLock<String> =
@@ -112,6 +112,13 @@ static SELECT_AGENT_SQL: LazyLock<String> =
 static SELECT_SESSION_AGENTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT {AGENT_COLUMNS} FROM agents WHERE session_id = @sessionId
+  ORDER BY created_at, rowid"
+    )
+});
+
+static SELECT_PENDING_SWITCHES_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {AGENT_COLUMNS} FROM agents WHERE pending_switch IS NOT NULL
   ORDER BY created_at, rowid"
     )
 });
@@ -155,14 +162,14 @@ pub struct AgentRow {
     /// The binding it runs on now, its account the one the binding pins, `None` for one that
     /// follows the provider's current account.
     pub binding: AgentProviderBinding,
-    /// The instructions as applied, from the saved definition it was resolved from.
-    pub instructions: Option<String>,
-    /// The saved definition it was resolved from.
-    pub resolved_from_definition_id: Option<AgentDefinitionId>,
+    /// The definition as it was resolved at birth, when the agent came from one.
+    pub resolved_configuration: Option<AgentResolvedConfiguration>,
+    /// The agent's ancestors, from the lead down to its parent.
+    pub ancestry: Vec<AgentTreeMember>,
     /// The switch it has pending.
     pub pending_switch: Option<StoredPendingSwitch>,
     /// When it joined the session, in the stored form.
-    pub created_at: String,
+    pub created_at: WireInstant,
     /// When its row last moved, in the stored form.
     pub updated_at: String,
 }
@@ -193,8 +200,8 @@ struct AgentBirth<'event> {
     session_id: SessionId,
     name: &'event ToolName,
     binding: &'event AgentProviderBinding,
-    instructions: Option<&'event str>,
-    resolved_from_definition_id: Option<&'event AgentDefinitionId>,
+    resolved_configuration: Option<&'event AgentResolvedConfiguration>,
+    ancestry: &'event [AgentTreeMember],
     created_at: &'event str,
 }
 
@@ -268,6 +275,14 @@ pub fn read_session_agents(
             named_params! { "@sessionId": session_id.text().as_str() },
             agent_row,
         )?
+        .collect()
+}
+
+/// Agents awaiting a switch, oldest first. Fails if SQLite or a stored row cannot be read.
+pub fn read_pending_switches(connection: &Connection) -> rusqlite::Result<Vec<AgentRow>> {
+    connection
+        .prepare_cached(&SELECT_PENDING_SWITCHES_SQL)?
+        .query_map([], agent_row)?
         .collect()
 }
 
@@ -348,15 +363,13 @@ fn event_statements(
 ) -> Vec<WriteStatement> {
     let birth = if let SessionEvent::SessionCreated(created) = event {
         let lead = &created.main_agent;
-        let resolved = lead.resolved_configuration.as_ref();
         AgentBirth {
             agent_id: &lead.agent_id,
             session_id: created.session_id,
             name: &lead.name,
             binding: &lead.binding,
-            instructions: resolved.map(|configuration| configuration.instructions.as_str()),
-            resolved_from_definition_id: resolved
-                .map(|configuration| &configuration.resolved_from_definition_id),
+            resolved_configuration: lead.resolved_configuration.as_ref(),
+            ancestry: &lead.ancestry,
             created_at: lead.created_at.as_str(),
         }
     } else if let SessionEvent::AgentRunQueued(AgentRunQueuedPayload::ResolvedAgent(queued)) = event
@@ -367,10 +380,8 @@ fn event_statements(
             session_id: queued.session_id,
             name: &agent.name,
             binding: &agent.binding,
-            instructions: Some(agent.resolved_configuration.instructions.as_str()),
-            resolved_from_definition_id: Some(
-                &agent.resolved_configuration.resolved_from_definition_id,
-            ),
+            resolved_configuration: Some(&agent.resolved_configuration),
+            ancestry: &agent.ancestry,
             created_at: agent.created_at.as_str(),
         }
     } else if let SessionEvent::AgentProviderBindingChanged(changed) = event {
@@ -392,14 +403,18 @@ fn event_statements(
         text_binding("@agentId", birth.agent_id.text().as_str()),
         text_binding("@sessionId", birth.session_id.text().as_str()),
         text_binding("@name", birth.name.as_str()),
-        nullable_text_binding("@instructions", birth.instructions),
         nullable_text_binding(
-            "@resolvedFromDefinitionId",
+            "@resolvedConfiguration",
             birth
-                .resolved_from_definition_id
-                .map(AgentDefinitionId::text)
-                .as_ref()
-                .map(UuidText::as_str),
+                .resolved_configuration
+                .map(serde_json::to_string)
+                .transpose()
+                .expect("the resolved agent configuration writes as JSON")
+                .as_deref(),
+        ),
+        text_binding(
+            "@ancestry",
+            &serde_json::to_string(birth.ancestry).expect("the agent's ancestry writes as JSON"),
         ),
         text_binding("@createdAt", birth.created_at),
         text_binding("@updatedAt", occurred_at),
@@ -491,14 +506,16 @@ fn agent_row(row: &Row<'_>) -> rusqlite::Result<AgentRow> {
         session_id: text_column(row, 1, |text| SessionId::new(&text))?,
         name: text_column(row, 2, ToolName::new)?,
         binding: stored_binding(row, 3)?,
-        instructions: row.get(10)?,
-        resolved_from_definition_id: optional_text_column(row, 11, |text| {
-            AgentDefinitionId::new(&text)
+        resolved_configuration: optional_text_column(row, 10, |text| {
+            serde_json::from_str(&text).map_err(StoredJsonFault::from)
+        })?,
+        ancestry: text_column(row, 11, |text| {
+            serde_json::from_str(&text).map_err(StoredJsonFault::from)
         })?,
         pending_switch: optional_text_column(row, 12, |text| {
             serde_json::from_str(&text).map_err(StoredJsonFault::from)
         })?,
-        created_at: row.get(13)?,
+        created_at: text_column(row, 13, WireInstant::try_from)?,
         updated_at: row.get(14)?,
     })
 }

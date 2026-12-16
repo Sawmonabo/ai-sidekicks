@@ -1,6 +1,6 @@
 //! The steps a session takes from `provisioning` to `active`: the bind in the folder its create
 //! recorded, or at its mount's root once that folder is no longer a live tree of the mount, the
-//! level and mode its provider starts it at, and `session.activated`. A create runs them at once;
+//! draft choices or the provider defaults, and `session.activated`. A create runs them at once;
 //! a project's clone runs them for the sessions made while it cloned; the person's unarchive runs
 //! them for a session archived before its create finished; the daemon's start runs them for every
 //! session a stop left provisioning, after removing the workspace of each chat whose create
@@ -111,6 +111,18 @@ static SELECT_PROJECT_CLONING_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
+fn is_project_cloning(
+    reader: &rusqlite::Connection,
+    project_id: &ProjectId,
+) -> rusqlite::Result<bool> {
+    reader
+        .prepare_cached(&SELECT_PROJECT_CLONING_SQL)?
+        .query_row(
+            named_params! { "@projectId": project_id.text().as_str() },
+            |row| row.get(0),
+        )
+}
+
 // Holds for a session whose create never wrote `session.created`: it has no directory row, no
 // recorded create and no event, each of which that write leaves.
 fn never_born_sql(session_id_sql: &str) -> String {
@@ -153,6 +165,10 @@ pub(crate) struct SessionToFinish {
     pub(crate) execution_mode: ExecutionMode,
     /// The group of its project it asked for.
     pub(crate) group_id: Option<SessionGroupId>,
+    /// The draft's access choice, if set before its first send.
+    pub(crate) permission_level: Option<PermissionLevel>,
+    /// The draft's mode choice, if set before its first send.
+    pub(crate) session_mode: Option<SessionMode>,
     /// Its lead.
     pub(crate) agent_id: AgentId,
     /// The binding its lead was born on.
@@ -224,7 +240,7 @@ impl SessionCreation {
             .map_err(|failed| failed.failure)
     }
 
-    /// The bind and the activation at the level and mode the lead's driver starts the session at,
+    /// The bind and the activation at the draft choices or the provider defaults,
     /// with the driver's provider warning posted once in the activation's write where it answers
     /// one, of a session no hand-off names or whose hand-off ended, answering as [`Self::finish`]
     /// does once its state is read, each failure with the step it stopped at: the driver's lookup
@@ -246,17 +262,18 @@ impl SessionCreation {
         };
         let lead = &session.lead;
         let starting = driver
-            .read_starting_level(StartingLevelParams::new(
+            .read_starting_level(StartingLevelParams {
                 working_folder,
-                lead.model_id.clone(),
-                session.provider_account_id.clone(),
-            ))
+                model: lead.model_id.clone(),
+                provider_account_id: session.provider_account_id.clone(),
+                requested_level: session.permission_level,
+            })
             .await
             .map_err(failed_at(PlanHandOffStep::Activation))?;
         self.activate(
             session,
             starting.level,
-            starting.session_mode,
+            session.session_mode.unwrap_or(starting.session_mode),
             starting.provider_warning,
         )
         .await
@@ -540,12 +557,7 @@ impl SessionCreation {
     async fn is_project_cloning(&self, project_id: ProjectId) -> Result<bool, SessionCreateError> {
         self.reads
             .read(ReadLength::Short, move |connection| {
-                Ok(connection
-                    .prepare_cached(&SELECT_PROJECT_CLONING_SQL)?
-                    .query_row(
-                        named_params! { "@projectId": project_id.text().as_str() },
-                        |row| row.get::<_, bool>(0),
-                    )?)
+                Ok(is_project_cloning(connection, &project_id)?)
             })
             .await
     }

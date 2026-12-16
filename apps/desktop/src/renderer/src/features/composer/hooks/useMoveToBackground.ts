@@ -25,7 +25,7 @@ import { heldIdAsWireId, readSessionId } from "#renderer/services/daemon/wire/id
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
-import type { SessionAgentListState } from "#renderer/store/agents/list.js";
+import { findSessionLead, type SessionAgentListState } from "#renderer/store/agents/list.js";
 import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { useSessionChildRunLinks } from "#renderer/store/session/hooks/useSessionChildRunLinks.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
@@ -36,7 +36,6 @@ import {
   subscribeToBackgroundRequests,
   type LeadForeground,
 } from "../background-requests.js";
-import { findSessionLead } from "../session-lead.js";
 
 /** The last background request's refusal in `sessionStore`'s session, or `undefined`. */
 export function useMoveToBackground(

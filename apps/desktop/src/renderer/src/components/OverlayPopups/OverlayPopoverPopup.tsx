@@ -12,6 +12,8 @@ import { overlayClassName } from "./overlay-class-name.js";
 export interface OverlayPopoverPopupProps {
   /** Where the popup portals. The frame's overlay root; `undefined` is its own window's body. */
   readonly container?: HTMLElement | null | undefined;
+  /** Preferred side of the anchor, subject to the room in the window. */
+  readonly side?: Popover.Positioner.Props["side"];
   /** Distance from the anchor, in pixels, as the positioner takes it. */
   readonly sideOffset?: number | undefined;
   /** The popup's own id, where a trigger names it. */
@@ -26,7 +28,11 @@ export function OverlayPopoverPopup(props: OverlayPopoverPopupProps): React.JSX.
   const airspaceRef = useAirspaceRegistration();
   return (
     <Popover.Portal container={props.container ?? ownerWindow.document.body}>
-      <Popover.Positioner className={overlayClassName(undefined)} sideOffset={props.sideOffset}>
+      <Popover.Positioner
+        className={overlayClassName(undefined)}
+        side={props.side}
+        sideOffset={props.sideOffset}
+      >
         <Popover.Popup
           ref={airspaceRef}
           id={props.popupId}

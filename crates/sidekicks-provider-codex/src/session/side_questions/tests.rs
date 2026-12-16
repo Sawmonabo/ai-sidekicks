@@ -7,22 +7,22 @@ use interprocess::local_socket::tokio::Listener;
 use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
-use sidekicks_provider::driver::session_control::AskSideQuestionParams;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::driver::session_control::{AskSideQuestionParams, SubagentPolicy};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::oneshot;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::task::TaskTracker;
 
-use super::test_copies::{
-    COPY_THREAD, COPY_TURN, accept_copy, read_only_profile, resting_question,
-};
+use super::test_copies::{COPY_THREAD, COPY_TURN, accept_copy, resting_question};
 use super::{CodexSideQuestions, wait_for_side_question_answer};
 use crate::permission_level::compose_codex_profile_name;
 use crate::service::supervisor::test_service::{
     bind_test_listener, next_socket_request, send_on_socket,
 };
 use crate::session::test_fixture::TestCodexSession;
+use crate::session::test_fixture::messages::answer_personal_permissions_reads;
 
 mod session_ask;
 
@@ -54,7 +54,7 @@ async fn a_resting_copy_whose_session_closes_while_it_opens_leaves_no_turn_runni
     #[case] held: HeldReply,
     #[case] sent_after: Value,
 ) {
-    let session = TestCodexSession::start().await;
+    let mut session = TestCodexSession::start().await;
     let Some(listener) = bind_test_listener(session.scripted.service.socket_path()) else {
         return;
     };
@@ -67,15 +67,9 @@ async fn a_resting_copy_whose_session_closes_while_it_opens_leaves_no_turn_runni
     let (reached, held_came) = oneshot::channel();
     let (release, released) = oneshot::channel();
     let is_start_held = matches!(held, HeldReply::TurnStart);
-    let served = tokio::spawn(serve_held_reply(
-        listener,
-        read_only_profile(folder.path()),
-        held,
-        reached,
-        released,
-    ));
+    let served = tokio::spawn(serve_held_reply(listener, held, reached, released));
 
-    let (asked, ()) = tokio::time::timeout(SERVE_WAIT, async {
+    let (asked, (), ()) = tokio::time::timeout(SERVE_WAIT, async {
         tokio::join!(
             side_questions.ask_at_rest(
                 &establishment,
@@ -87,6 +81,7 @@ async fn a_resting_copy_whose_session_closes_while_it_opens_leaves_no_turn_runni
                 Arc::new(PortRegistration::new("usage")),
                 Arc::clone(&session.task.pricing),
             ),
+            answer_personal_permissions_reads(&mut session.scripted.script),
             async {
                 held_came.await.expect("the service took the held request");
                 side_questions.forget_session(session_id).await;
@@ -119,6 +114,11 @@ async fn a_resting_copy_whose_session_closes_while_it_opens_leaves_no_turn_runni
 #[tokio::test]
 async fn a_live_copy_whose_session_closes_during_its_fork_starts_no_turn() {
     let mut session = TestCodexSession::start().await;
+    session.task.record.thread_settings.subagent_policy = Some(SubagentPolicy::from_helper_limit(
+        SafeInt::new(2),
+        None,
+        Vec::new(),
+    ));
     let tasks = TaskTracker::new();
     let side_questions = CodexSideQuestions::new(Arc::clone(&session.engine) as _, tasks.clone());
     let session_id = session.task.record.session_id;
@@ -130,28 +130,38 @@ async fn a_live_copy_whose_session_closes_during_its_fork_starts_no_turn() {
         PermissionLevel::Readonly,
         &session.task.record.thread_settings.profile_folders,
     );
+    let services = &session.task.calls.forks.services;
     let script = &mut session.scripted.script;
 
     let (asked, ()) = tokio::time::timeout(SERVE_WAIT, async {
-        tokio::join!(side_questions.ask(&session.task.record, &params), async {
-            let read = script.next_sent().await;
-            assert_eq!(read["method"], "config/read");
-            script.answer(&read, &json!({"config": {}, "origins": {}}));
-            let fork = script.next_sent().await;
-            assert_eq!(fork["method"], "thread/fork");
-            side_questions.forget_session(session_id).await;
-            script.answer(
-                &fork,
-                &json!({
-                    "thread": {"id": COPY_THREAD, "sessionId": "codex-session"},
-                    "activePermissionProfile": {"id": profile},
-                }),
-            );
-            let unsubscribe = script.next_sent().await;
-            assert_eq!(unsubscribe["method"], "thread/unsubscribe");
-            assert_eq!(unsubscribe["params"]["threadId"], COPY_THREAD);
-            script.answer(&unsubscribe, &json!({}));
-        })
+        tokio::join!(
+            side_questions.ask(&session.task.record, services, &params),
+            async {
+                answer_personal_permissions_reads(script).await;
+                let read = script.next_sent().await;
+                assert_eq!(read["method"], "config/read");
+                script.answer(&read, &json!({"config": {}, "origins": {}}));
+                let fork = script.next_sent().await;
+                assert_eq!(fork["method"], "thread/fork");
+                assert_ne!(fork["params"]["permissions"], profile);
+                assert_eq!(
+                    fork["params"]["config"]["features.multi_agent_v2"],
+                    json!({"enabled": true, "max_concurrent_threads_per_session": 3})
+                );
+                side_questions.forget_session(session_id).await;
+                script.answer(
+                    &fork,
+                    &json!({
+                        "thread": {"id": COPY_THREAD, "sessionId": "codex-session"},
+                        "activePermissionProfile": {"id": fork["params"]["permissions"]},
+                    }),
+                );
+                let unsubscribe = script.next_sent().await;
+                assert_eq!(unsubscribe["method"], "thread/unsubscribe");
+                assert_eq!(unsubscribe["params"]["threadId"], COPY_THREAD);
+                script.answer(&unsubscribe, &json!({}));
+            }
+        )
     })
     .await
     .expect("the ask ends once its copy is let go");
@@ -176,7 +186,6 @@ async fn a_live_copy_whose_session_closes_during_its_fork_starts_no_turn() {
 // the connection go; an interrupt among them is answered.
 async fn serve_held_reply(
     listener: Listener,
-    profile: String,
     held: HeldReply,
     reached: oneshot::Sender<()>,
     release: oneshot::Receiver<()>,
@@ -196,7 +205,7 @@ async fn serve_held_reply(
             &mut socket,
             json!({"id": fork["id"], "result": {
                 "thread": {"id": COPY_THREAD, "sessionId": "codex-session"},
-                "activePermissionProfile": {"id": profile},
+                "activePermissionProfile": {"id": fork["params"]["permissions"]},
             }}),
         )
         .await;

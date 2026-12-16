@@ -37,7 +37,7 @@ use sidekicks_provider::driver::session_control::{
     AskSideQuestionParams, SideQuestionPurpose, SubscribeProviderCommandsParams,
 };
 use sidekicks_queue::provider_session::ProviderSessions;
-use sidekicks_queue::provider_session::controls::SideQuestionSource;
+use sidekicks_queue::provider_session::resume::StoredResume;
 use sidekicks_queue::service::RunQueue;
 use sidekicks_session::driver_resolution::read_session_driver;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
@@ -146,9 +146,9 @@ async fn ask_side_question(
     } = request;
     let (_, driver) = methods.sources.resolve_driver(session_id).await?;
     // A session that never ran has no conversation to ask about, and no binding to record on.
-    let Some(SideQuestionSource { binding_id, resume }) = methods
+    let Some(StoredResume { binding_id, resume }) = methods
         .provider_sessions
-        .side_question_source(session_id)
+        .read_stored_resume(session_id)
         .await?
     else {
         return Err(DomainError::new(

@@ -381,7 +381,7 @@ impl Fixture {
     }
 
     /// The session's draft, read back.
-    fn draft_text(&self) -> Option<String> {
+    pub(super) fn draft_text(&self) -> Option<String> {
         self.database
             .reader()
             .query_row(

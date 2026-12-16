@@ -1,10 +1,8 @@
-/* Remount carrier: holds a React key and must hold no box, or it breaks percentage heights. */
-.meridian-render-region {
-  display: contents;
-}
-
-/* One line in the region's slot, ending in its faint `Retry`. */
 .meridian-render-failure {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--meridian-space-2);
   margin: 0;
   padding: var(--meridian-space-3) var(--meridian-space-4);
   color: var(--meridian-text-muted);

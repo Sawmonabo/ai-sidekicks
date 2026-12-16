@@ -4,8 +4,11 @@
 // session's store opens, the screen mounts the composer's resting space instead, which needs no
 // session, so the conversation above it is already at the height it keeps.
 
+import type { Clock } from "#renderer/lib/clock.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import { type WindowStore } from "#renderer/store/window/store.js";
+import type { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
 import { type DraftStore } from "#renderer/store/drafts.js";
 import { type AppRoute } from "#renderer/routing/routes.js";
@@ -13,6 +16,7 @@ import { SingleEntryRegistry } from "#renderer/lib/single-entry-registry.js";
 
 /** What the session screen hands the composer on every render. */
 export interface ComposerProps {
+  readonly waitForProject?: () => Promise<DaemonReply<void>>;
   /** The session the composer is addressed within. */
   readonly sessionStore: SessionStore;
   readonly bridge: PlatformBridge;
@@ -30,10 +34,39 @@ export interface ComposerProps {
 /** The composer body; returns a node so the mount can render it directly. */
 export type ComposerRenderer = (props: ComposerProps) => React.ReactNode;
 
+/** The view that owns a new session's unsent draft and first message. */
+export interface DraftView {
+  readonly draftStore: DraftStore;
+  readonly draftId: string;
+}
+
+/** The picked destination and lead controls before the session exists. */
+export interface DraftComposerProps
+  extends DraftView, Omit<ComposerProps, "sessionStore" | "draftStore" | "waitForProject"> {
+  readonly projectName: string | undefined;
+  readonly controls: React.ReactNode;
+  readonly boundPercent: number | undefined;
+  /** Promote the message into the store before navigating. Only a served start permits delivery. */
+  readonly start:
+    | ((promote: (store: SessionStore) => void) => Promise<DaemonReply<void>>)
+    | undefined;
+}
+
 /** What the composer feature fills the registry with. */
 export interface ComposerRenderers {
   /** The composer over an open session. */
   readonly open: ComposerRenderer;
+  /** The editable box before the session exists. */
+  readonly draft: (props: DraftComposerProps) => React.ReactNode;
+  /** Transfer a draft to a newly created session before its first send. */
+  readonly promote: (
+    view: DraftView,
+    bridge: PlatformBridge,
+    sessionStore: SessionStore,
+    clock: Clock,
+  ) => void;
+  /** The first press and any start failure in the draft's conversation. */
+  readonly draftMessages: (props: DraftView) => React.ReactNode;
   /** The box the composer takes at rest with nothing drawn in it, for before the session opens. */
   readonly resting: () => React.ReactNode;
 }
@@ -53,3 +86,7 @@ export function registerComposer(owner: string, render: ComposerRenderers): void
 export function findComposerRenderers(): ComposerRenderers | undefined {
   return composerRegistry.renderer();
 }
+
+/** The transcript owns the conversation above an unsent session's composer. */
+export const draftConversation: SingleEntryRegistry<(messages: SentMessages) => React.ReactNode> =
+  new SingleEntryRegistry("draft conversation", "one transcript draws the first press");

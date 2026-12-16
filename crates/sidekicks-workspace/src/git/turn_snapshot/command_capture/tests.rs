@@ -357,6 +357,7 @@ fn a_diff_tree_record_that_does_not_read_is_refused(
 pub(super) fn command_in(repository: &Path, owner: &Path) -> CheckoutCaptureInput {
     CheckoutCaptureInput {
         owner_folder: owner.to_path_buf(),
+        is_plain: false,
         execution_root: repository.to_path_buf(),
         checkout_root: repository.to_path_buf(),
         lineage_id: workspace_mount_id(),

@@ -159,6 +159,13 @@ pub(crate) mod tests {
             }
             .boxed()
         }
+
+        fn record_uncovered(&self, request: EditCheckpointRequest) -> BoxFuture<'_, ()> {
+            panic!(
+                "a pre-tool hook waits for its copy of {}",
+                request.path.display()
+            )
+        }
     }
 
     /// Whether `channel` holds an answer to `request_id`.

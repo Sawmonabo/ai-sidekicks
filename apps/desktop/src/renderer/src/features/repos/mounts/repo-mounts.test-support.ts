@@ -160,9 +160,12 @@ function worktreeRecord(overrides: WireOverrides<AppMadeWorktree> = {}): AppMade
     baseBranchName: "main",
     path: "/Users/dev/.desktopBridge/roots/worktree-01",
     state: "ready",
-    uncommittedFileCount: 0,
-    unpushedCommitCount: 0,
-    occupyingSessionIds: [],
+    risks: {
+      uncommittedFileCount: 0,
+      ignoredFileCount: 0,
+      unpushedCommitCount: 0,
+      occupyingSessionIds: [],
+    },
     runningSessionId: null,
     createdBySessionId: "session-repos",
     createdByRunId: "run-01",
@@ -242,7 +245,7 @@ export function sessionOperations(script: Partial<RepoOperations> = {}): RepoOpe
     },
     readWorktreeStatus: (projectId) =>
       Promise.resolve({
-        repoRoot: { path: CANONICAL_ROOT, branchName: "main" },
+        repoRoot: { path: CANONICAL_ROOT, branchName: "main", hasUncommittedWork: false },
         worktrees:
           projectId === HEALTHY_PROJECT_ID
             ? [worktreeRecord(), worktreeRecord({ worktreeId: "worktree-02" })]

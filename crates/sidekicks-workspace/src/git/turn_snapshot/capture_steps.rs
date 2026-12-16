@@ -39,7 +39,9 @@ use crate::git::turn_snapshot::capture::{
     SparseListingPartition, UnreadPath, UnrecognizedObjectFormat, join_nul_terminated_listing,
     split_nul_terminated_listing_bytes, to_raw_git_date,
 };
-use crate::git::turn_snapshot::capture_folder::{CaptureFolder, CaptureFolderError, in_git_folder};
+use crate::git::turn_snapshot::capture_folder::{
+    CaptureFolder, CaptureFolderError, git_folder_argument, in_git_folder,
+};
 use crate::git::turn_snapshot::diagnostics::CaptureStep;
 use crate::git::turn_snapshot::refs::USE_REPLACE_REFS_PIN;
 
@@ -178,6 +180,9 @@ impl SnapshotCheckout<'_> {
     pub(crate) async fn resolve_base_commit(
         &self,
     ) -> Result<Option<GitObjectId>, CaptureStepError> {
+        if self.capture_folder.is_plain() {
+            return Ok(None);
+        }
         // `--verify` prints nothing on a miss; the bare form echoes `HEAD` with a non-zero exit.
         let call = GitCall::read(self.in_checkout(&["rev-parse", "--verify", "-q", "HEAD"]));
         match self.git.run(self.place, call).await {
@@ -571,7 +576,15 @@ impl SnapshotCheckout<'_> {
 
     /// The arguments of a git call in the checkout: `-C <root>` and then `arguments`.
     pub(crate) fn in_checkout(&self, arguments: &[&str]) -> Vec<OsString> {
-        in_folder(self.root, arguments)
+        if self.capture_folder.is_plain() {
+            let mut work_tree = OsString::from("--work-tree=");
+            work_tree.push(self.root);
+            let mut call = vec![git_folder_argument(self.capture_folder.folder()), work_tree];
+            call.extend(in_folder(self.root, arguments));
+            call
+        } else {
+            in_folder(self.root, arguments)
+        }
     }
 
     /// The arguments of a git call in the checkout on an index of the capture's own: the index

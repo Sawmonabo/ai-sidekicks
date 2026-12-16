@@ -557,6 +557,46 @@ impl From<SessionServiceError> for HandlerError {
     }
 }
 
+/// The session's stored settings and directory record, without reading its runs or transcript.
+/// Returns `None` for an unknown session and fails on a database error or an unreadable row.
+pub fn read_session_record(
+    reader: &Connection,
+    session_id: &SessionId,
+) -> rusqlite::Result<Option<SessionReadRecord>> {
+    let Some(row) = reader
+        .prepare_cached(SELECT_ROW_SQL)?
+        .query_row([session_id.text().as_str()], SessionRow::from_row)
+        .optional()?
+    else {
+        return Ok(None);
+    };
+    let tags = reader
+        .prepare_cached(SELECT_TAGS_SQL)?
+        .query_map([session_id.text().as_str()], |tag_row| {
+            text_column(tag_row, 0, |text| Tag::new(text).ok_or(NotATag))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(Some(SessionReadRecord {
+        id: *session_id,
+        state: row.state,
+        shape: row.shape,
+        place: row.place,
+        name: row.name,
+        muted: row.is_muted,
+        pending_working_folder: row
+            .pending_working_folder
+            .map(|path| SessionPendingWorkingFolder { path }),
+        created_at: row.created_at,
+        updated_at: row.updated_at,
+        max_steps_per_turn: read_session_max_steps_per_turn(reader, session_id)?,
+        permission_level: read_session_permission_level(reader, session_id)?,
+        session_mode: read_session_mode(reader, session_id)?,
+        waiting_changes: row.waiting_changes,
+        added_folders: row.added_folders,
+        tags: TagList(UniqueList::new(tags).expect("a tag list has no count bound")),
+    }))
+}
+
 fn read_session(
     reader: &Connection,
     read_damaged_from_sequence: &DamagedFromSequenceReader,
@@ -565,22 +605,8 @@ fn read_session(
     let snapshot = reader.unchecked_transaction()?;
     let event_reads = SessionEventReads::new(&snapshot, read_damaged_from_sequence);
     let head = event_reads.read_head(session_id)?;
-    let Some(row) = snapshot
-        .prepare_cached(SELECT_ROW_SQL)?
-        .query_row([session_id.text().as_str()], SessionRow::from_row)
-        .optional()?
-    else {
-        return Err(session_not_found(session_id).into());
-    };
-    let tags = snapshot
-        .prepare_cached(SELECT_TAGS_SQL)?
-        .query_map([session_id.text().as_str()], |tag_row| {
-            text_column(tag_row, 0, |text| Tag::new(text).ok_or(NotATag))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    let max_steps_per_turn = read_session_max_steps_per_turn(&snapshot, session_id)?;
-    let permission_level = read_session_permission_level(&snapshot, session_id)?;
-    let session_mode = read_session_mode(&snapshot, session_id)?;
+    let session =
+        read_session_record(&snapshot, session_id)?.ok_or_else(|| session_not_found(session_id))?;
     let read_bound = session_read_bound(read_damaged_from_sequence, session_id, None);
     let live_runs = read_live_runs(
         &snapshot,
@@ -610,25 +636,7 @@ fn read_session(
         .collect();
     snapshot.commit()?;
     Ok(SessionLogRead {
-        session: SessionReadRecord {
-            id: *session_id,
-            state: row.state,
-            shape: row.shape,
-            place: row.place,
-            name: row.name,
-            muted: row.is_muted,
-            pending_working_folder: row
-                .pending_working_folder
-                .map(|path| SessionPendingWorkingFolder { path }),
-            created_at: row.created_at,
-            updated_at: row.updated_at,
-            max_steps_per_turn,
-            permission_level,
-            session_mode,
-            waiting_changes: row.waiting_changes,
-            added_folders: row.added_folders,
-            tags: TagList(UniqueList::new(tags).expect("a tag list has no count bound")),
-        },
+        session,
         transcript_cursors: SessionTranscriptCursors {
             earliest: encode_event_cursor(START_OF_LOG_POSITION)
                 .expect("the start of the log is a position"),

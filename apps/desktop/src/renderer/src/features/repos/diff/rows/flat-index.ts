@@ -47,6 +47,8 @@ export class DiffRowIndex {
      * the renderer: in split view a modified line is one row addressing two lines.
      */
     viewMode: DiffViewMode = "unified",
+    /** Each failed file occupies one measured row in place of its whole diff. */
+    failedFiles?: ReadonlySet<number>,
   ) {
     this.#model = model;
     // The mode is not held: it only shapes the flattening done here.
@@ -58,6 +60,17 @@ export class DiffRowIndex {
         return;
       }
       const startRowIndex = rowCursor;
+      if (failedFiles?.has(fileIndex) === true) {
+        fileSpans.push({
+          fileIndex,
+          startRowIndex,
+          rowCount: 1,
+          hasUnshownReason: false,
+          hunkSpans: [],
+        });
+        rowCursor += 1;
+        return;
+      }
       // The header, and under it the line saying why the contents are not drawn, where they are
       // not.
       const hasUnshownReason = diffFileUnshownReason(file) !== undefined;

@@ -16,6 +16,8 @@ use std::sync::{Arc, LazyLock, Mutex};
 
 use rusqlite::types::Value;
 use rusqlite::{Connection, OptionalExtension as _, named_params};
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::provider::settings::{CompactPercent, ProviderAutoCompactBound};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::{
     SessionCompactionBound, SessionContextReading, SessionContextUsage,
@@ -33,6 +35,7 @@ use sidekicks_store::database::stored_column::{
 };
 use sidekicks_store::database::writer::messages::WriteJob;
 use sidekicks_store::database::writer::{DatabaseWriter, PendingWrite, WriteError};
+use tokio::sync::watch;
 
 use super::latest::LatestReadings;
 use super::{OpenSessions, ReadingFollowError, detach_if_attached, is_session_ended};
@@ -79,6 +82,26 @@ pub struct ContextReadings {
     // The settings readings reading their session's kept row, since none was held.
     settings_merges: Arc<Mutex<SettingsMerges>>,
     open_sessions: Arc<OpenSessions>,
+    provider_stops: watch::Sender<ProviderCompactionStops>,
+}
+
+/// The outer limits of the compaction points reported by drafts and sessions, one pair per
+/// provider. A model's top stop can arrive before its first usage report gives the bottom stop.
+#[derive(Default)]
+pub struct ProviderCompactionStops {
+    by_provider: HashMap<ProviderId, (Option<Percent>, Percent)>,
+}
+
+impl ProviderCompactionStops {
+    /// The setting at the selected step within the reported range, once both limits are known.
+    pub fn bound_for(
+        &self,
+        provider: &ProviderId,
+        selected: Option<CompactPercent>,
+    ) -> Option<ProviderAutoCompactBound> {
+        let &(bottom, top) = self.by_provider.get(provider)?;
+        ProviderAutoCompactBound::from_stops(bottom?, top, selected)
+    }
 }
 
 /// The newest settings reading of each session that reads its kept row for the usage to keep,
@@ -147,7 +170,45 @@ impl ContextReadings {
             kept_writes,
             settings_merges,
             open_sessions: Arc::clone(open_sessions),
+            provider_stops: watch::Sender::new(ProviderCompactionStops::default()),
         }
+    }
+
+    /// The latest compaction threshold the session's driver reported, if held.
+    pub fn bound_percent(&self, session_id: &SessionId) -> Option<Percent> {
+        self.readings
+            .latest(session_id)
+            .map(|reading| reading.compaction.bound_percent)
+    }
+
+    /// The latest reported limits and every change to them, coalesced for a slow reader.
+    pub fn watch_provider_stops(&self) -> watch::Receiver<ProviderCompactionStops> {
+        self.provider_stops.subscribe()
+    }
+
+    /// Extends a provider's range with one model's reading. Usage changes within the known
+    /// range wake no settings reader.
+    pub fn record_provider_stops(
+        &self,
+        provider: ProviderId,
+        bottom: Option<Percent>,
+        top: Percent,
+    ) {
+        self.provider_stops.send_if_modified(|stops| {
+            let Some((lowest, highest)) = stops.by_provider.get_mut(&provider) else {
+                stops.by_provider.insert(provider, (bottom, top));
+                return true;
+            };
+            let lowers = bottom.is_some_and(|value| lowest.is_none_or(|held| value < held));
+            let raises = top > *highest;
+            if lowers {
+                *lowest = bottom;
+            }
+            if raises {
+                *highest = top;
+            }
+            lowers || raises
+        });
     }
 
     /// Sends `session_id`'s held reading through `outlet` at once, if there is one, then each newer
@@ -250,13 +311,23 @@ impl ContextReadings {
 }
 
 impl ContextReadingPublisher for ContextReadings {
-    fn publish_context_reading(&self, reading: SessionContextReading) {
+    fn publish_context_reading(&self, provider: ProviderId, reading: SessionContextReading) {
+        self.record_provider_stops(
+            provider,
+            reading.compaction.bottom_stop_percent,
+            reading.compaction.top_stop_percent,
+        );
         self.hold_published(reading, |_held, _published| true);
     }
 
     // Merged at once with the reading held; with none held, with the kept row, read off the
     // caller's task.
-    fn publish_settings_reading(&self, reading: SessionContextReading) {
+    fn publish_settings_reading(&self, provider: ProviderId, reading: SessionContextReading) {
+        self.record_provider_stops(
+            provider,
+            reading.compaction.bottom_stop_percent,
+            reading.compaction.top_stop_percent,
+        );
         let session_id = reading.session_id;
         let mut merge = None;
         self.hold_published(reading.clone(), |held, published| {
@@ -682,7 +753,16 @@ mod tests {
         let readings =
             ContextReadings::new(Arc::clone(&pool), Arc::clone(&log.writer), &open_sessions);
         readings.publish_compacting(session_id, true);
-        readings.publish_context_reading(published.clone());
+        let provider = sidekicks_provider::driver::registry::test_provider();
+        let stops = readings.watch_provider_stops();
+        readings.publish_context_reading(provider.clone(), published.clone());
+        let bound = stops
+            .borrow()
+            .bound_for(&provider, None)
+            .expect("both stops reported");
+        assert_eq!(bound.lowest.get(), 14);
+        assert_eq!(bound.highest.get(), 92);
+        assert_eq!(bound.value.get(), 90);
         log.writer.flush().await;
         // As at a restart: nothing the first readings held in memory is left.
         drop(readings);

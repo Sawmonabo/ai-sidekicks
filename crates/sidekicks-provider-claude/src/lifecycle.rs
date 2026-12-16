@@ -41,9 +41,8 @@ use crate::frame_routing::ClaudeFrameRouting;
 use crate::goals::ClaudeGoalCommands;
 use crate::goals::endings::ClaudeGoalEndings;
 use crate::handshake_register::ClaudeHandshakeRegister;
+use crate::hooks::callbacks::helper_calls::ClaudeMessageChecks;
 use crate::hooks::command_capture::ClaudeCommandWindows;
-use crate::hooks::helper_limit::ClaudeHelperLimit;
-use crate::hooks::helper_limit::copy::ClaudeSessionHelperCount;
 use crate::hooks::helper_steers::ClaudeHelperSteers;
 use crate::hooks::pause::ClaudeRunPauses;
 use crate::inbox::address::ClaudeRegisteredPlacesAddresser;
@@ -72,8 +71,6 @@ use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::idle_sleep::ClaudeIdleSleep;
 use crate::session::ignored_settings::ClaudeIgnoredSettings;
 use crate::session::inspector_reads::ClaudeInspectorReads;
-use crate::session::permission_level::ClaudeCommandSandboxCheck;
-use crate::session::permission_level::check_claude_command_sandbox;
 use crate::session::restart::ClaudeSessionRestarts;
 use crate::session::restart::ended_process::{ClaudeEndedConversation, ended_conversation_of};
 use crate::session::resting_listing::ClaudeRestingListingReads;
@@ -186,10 +183,10 @@ impl ClaudeDriver {
     /// account folder the setup in the config folder the person's own environment names. Stores
     /// handles and does no I/O.
     pub(crate) fn new(services: &DriverServices) -> Self {
-        let own_setup = Arc::new(ClaudeOwnSetup::new(claude_config_folder(
-            &services.base_environment,
-            PathRules::NATIVE,
-        )));
+        let own_setup = Arc::new(ClaudeOwnSetup::new(
+            claude_config_folder(&services.base_environment, PathRules::NATIVE),
+            services,
+        ));
         let launcher = compose_claude_launcher(services, &own_setup);
         let agent_sdk = Arc::new(ClaudeAgentSdkCalls::new(services));
         let starts = Arc::new(ClaudeInstalledBuild::new(
@@ -203,7 +200,6 @@ impl ClaudeDriver {
             starts,
             launcher,
             ClaudeSignInReader::new(sign_in_move(), &services.spawner, &services.keychain_turn),
-            check_claude_command_sandbox,
             agent_sdk,
             own_setup,
         )
@@ -217,41 +213,24 @@ impl ClaudeDriver {
         starts: Arc<dyn ClaudeProcessStarts>,
         keychain: Option<sidekicks_platforms::SignInMove>,
     ) -> Self {
-        Self::with_test_sign_in(services, starts, keychain, check_claude_command_sandbox)
-    }
-
-    // The driver over the shared services, starting every process through `starts`, reading
-    // keychain items through `keychain`, the test's stand-in tool, and checking the command
-    // sandbox with `command_sandbox_check`; it hands no one's own setup to an account folder.
-    #[cfg(test)]
-    fn with_test_sign_in(
-        services: &DriverServices,
-        starts: Arc<dyn ClaudeProcessStarts>,
-        keychain: Option<sidekicks_platforms::SignInMove>,
-        command_sandbox_check: ClaudeCommandSandboxCheck,
-    ) -> Self {
-        let own_setup = Arc::new(ClaudeOwnSetup::new(None));
+        let own_setup = Arc::new(ClaudeOwnSetup::new(None, services));
         Self::with_sign_in(
             services,
             starts,
             compose_claude_launcher(services, &own_setup),
             ClaudeSignInReader::new(keychain, &services.spawner, &services.keychain_turn),
-            command_sandbox_check,
             Arc::new(ClaudeAgentSdkCalls::new(services)),
             own_setup,
         )
     }
 
     // The driver over the shared services, starting every process through `starts`, reading each
-    // account's claude.ai sign-in through `sign_in`, checking the command sandbox with
-    // `command_sandbox_check`, calling the Agent SDK through `agent_sdk` and handing `own_setup`
-    // to each account folder before a process starts on it.
+    // account's claude.ai sign-in through `sign_in` and handing `own_setup` to each account folder.
     fn with_sign_in(
         services: &DriverServices,
         starts: Arc<dyn ClaudeProcessStarts>,
         launcher: Arc<ClaudeProcessLauncher>,
         sign_in: ClaudeSignInReader,
-        command_sandbox_check: ClaudeCommandSandboxCheck,
         agent_sdk: Arc<ClaudeAgentSdkCalls>,
         own_setup: Arc<ClaudeOwnSetup>,
     ) -> Self {
@@ -262,7 +241,6 @@ impl ClaudeDriver {
         )));
         let sources = Arc::new(ClaudeSpawnSources {
             spawner: services.spawner.clone(),
-            command_sandbox_check,
             runtime_bindings: Arc::clone(&services.runtime_bindings),
             pool: Arc::clone(&services.pool),
             execution_postures: Arc::clone(&services.execution_postures),
@@ -344,9 +322,7 @@ impl ClaudeDriver {
         }
     }
 
-    /// The driver with its session pieces composed over `engine` and its `dispatch` now, checking
-    /// the command sandbox with `command_sandbox_check`, for a test that records what reaches the
-    /// run engine.
+    /// The driver with its session pieces composed over the recording run engine.
     #[cfg(test)]
     pub(crate) fn with_engine(
         services: &DriverServices,
@@ -354,9 +330,8 @@ impl ClaudeDriver {
         keychain: Option<sidekicks_platforms::SignInMove>,
         engine: &Arc<dyn RunHost>,
         dispatch: &Arc<dyn InboundDispatch>,
-        command_sandbox_check: ClaudeCommandSandboxCheck,
     ) -> Result<Self, DriverError> {
-        let driver = Self::with_test_sign_in(services, starts, keychain, command_sandbox_check);
+        let driver = Self::with_starts(services, starts, keychain);
         let parts = driver.compose(engine, dispatch)?;
         drop(driver.parts.set(Arc::new(parts)));
         Ok(driver)
@@ -413,7 +388,9 @@ impl ClaudeDriver {
         );
         let routes = Arc::new(ClaudeRunRoutes::default());
         let streams = Arc::new(ClaudeSessionStreams::default());
-        let handshakes = Arc::new(ClaudeHandshakeRegister::default());
+        let handshakes = Arc::new(ClaudeHandshakeRegister::new(Arc::clone(
+            &ports.binding_reports,
+        )));
         let resting_listings = ClaudeRestingListingReads {
             handshakes: Arc::clone(&handshakes),
             sources: Arc::clone(&self.sources),
@@ -421,7 +398,6 @@ impl ClaudeDriver {
         };
         let prompts = Arc::new(Mutex::new(ClaudeSentPrompts::default()));
         let pauses = Arc::new(Mutex::new(ClaudeRunPauses::default()));
-        let helpers = Arc::new(Mutex::new(ClaudeHelperLimit::default()));
         let helper_steers = Arc::new(Mutex::new(ClaudeHelperSteers::default()));
         let command_windows = Arc::clone(&self.command_windows);
         let dialogs = Arc::new(ClaudeProviderDialogs::new(ClaudeStreamDialogPorts::new(
@@ -562,11 +538,9 @@ impl ClaudeDriver {
                     usage: Arc::clone(&ports.usage),
                     live: Arc::clone(&pricing),
                 },
-                ClaudeSessionHelperCount {
-                    limit: Arc::clone(&helpers),
+                ClaudeMessageChecks {
                     agent_tree_lookup: Arc::clone(&ports.agent_tree_lookup),
                     pauses: Arc::clone(&pauses),
-                    tasks: one_turn_tasks.clone(),
                 },
                 one_turn_tasks,
             ));
@@ -589,7 +563,6 @@ impl ClaudeDriver {
                 reviewer: Arc::clone(&reviewer),
                 prompts: Arc::clone(&prompts),
                 pauses: Arc::clone(&pauses),
-                helpers: Arc::clone(&helpers),
                 helper_steers,
                 interventions: Arc::clone(&interventions),
                 goals: Arc::clone(&goals),
@@ -601,7 +574,6 @@ impl ClaudeDriver {
                 settlement: ClaudeTurnSettlement {
                     handshakes: Arc::clone(&handshakes),
                     engine: Arc::clone(engine),
-                    helpers: Arc::clone(&helpers),
                     pending_compactions: self.pending_compactions.clone(),
                 },
                 cuts: Arc::clone(&cuts),
@@ -646,7 +618,6 @@ impl ClaudeDriver {
                 prompts: Arc::clone(&prompts),
                 handshakes: Arc::clone(&handshakes),
                 routing,
-                helpers,
                 task_services,
                 sources: Arc::clone(&self.sources),
                 account_servers: Arc::clone(&self.account_servers),

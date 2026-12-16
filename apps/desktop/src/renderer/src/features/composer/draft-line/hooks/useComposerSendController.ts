@@ -1,20 +1,19 @@
 // Builds one composer's send controller from its props: the address the draft goes to, the
-// commands its line runs, the line's caret and the frame's banner. The composer holds it, so Send
+// commands its line runs, and the line's caret. The composer holds it, so Send
 // and the command list send through the one controller, a picked row's line as Enter sends it.
 // The address is read from the session store when an act runs, never subscribed to, so an event
 // the store takes re-renders no part of the composer through this.
 
-import { useCallback, useMemo } from "react";
+import { useCallback } from "react";
 
 import type { Clock } from "#renderer/lib/clock.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 
 import { useCommandHandling } from "../../command-list/hooks/useCommandHandling.js";
 import type { ComposerCommandLineHandlers } from "../../command-list/line-handlers.js";
+import type { ComposerStaging } from "../../attachments/staging.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
-import { isBannerClass } from "../../refusal-banner-selection.js";
 import { readComposerTarget } from "../../target.js";
 import { draftLineIn, isCaretFreeFor } from "../caret.js";
 import type { DraftLineCaret, SendController } from "../send/controller-contract.js";
@@ -29,8 +28,9 @@ export type ComposerSendControllerInput = ComposerProps & {
   readonly commandLineHandlers: ComposerCommandLineHandlers;
   /** What rides with the words, which the send carries. */
   readonly heldDraft: ComposerHeldDraft;
+  readonly staging?: ComposerStaging | undefined;
   /** The composer region holding the line whose caret a failed send puts back. */
-  readonly region: React.RefObject<HTMLElement | null>;
+  readonly lineCaret: DraftLineCaret;
 };
 
 /** Send for the addressed draft, resolving to the wire call the addressed target admits. */
@@ -43,27 +43,17 @@ export function useComposerSendController(input: ComposerSendControllerInput): S
     commandLineHandlers: input.commandLineHandlers,
   });
   const clock = useClock();
-  const { region, frameStore } = input;
-  const lineCaret = useMemo(() => draftLineCaretIn(region, clock), [region, clock]);
-  // A failed send whose refusal changes what the whole session can do raises the frame's banner.
-  const raiseRefusalBanner = useCallback(
-    (refusal: Refusal) => {
-      if (isBannerClass(refusal)) {
-        frameStore.raiseRefusalBanner(refusal);
-      }
-    },
-    [frameStore],
-  );
   return useSendController({
     bridge: input.bridge,
     calls: input.calls,
     readTarget,
     draftStore: input.draftStore,
     heldDraft: input.heldDraft,
+    staging: input.staging,
+    waitForProject: input.waitForProject,
     sessionStore,
     clock,
-    lineCaret,
-    raiseRefusalBanner,
+    lineCaret: input.lineCaret,
     recognizeConsoleCommand: commandZone.recognizeConsoleCommand,
     commandExecutor: commandZone.commandExecutor,
   });
@@ -74,7 +64,7 @@ export function useComposerSendController(input: ComposerSendControllerInput): S
  * written back, once the line has drawn them, since a line drawing new words moves its caret, and
  * only while no field outside the region takes typing.
  */
-function draftLineCaretIn(
+export function draftLineCaretIn(
   region: React.RefObject<HTMLElement | null>,
   clock: Clock,
 ): DraftLineCaret {

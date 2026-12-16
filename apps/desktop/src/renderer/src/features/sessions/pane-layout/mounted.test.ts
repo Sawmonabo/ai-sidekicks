@@ -1,11 +1,6 @@
-// Which mounted pane layout a palette act reaches, and the refusal when none is mounted.
-//
-// The refusal arm fails silently otherwise: a command that quietly did nothing would look like
-// one that ran.
-
 import { describe, expect, it } from "vitest";
 
-import { PANE_LAYOUT_NOT_MOUNTED_REFUSAL, MountedPaneLayouts } from "./mounted.js";
+import { MountedPaneLayouts } from "./mounted.js";
 import { createSpyingPaneLayoutActs } from "./acts.test-support.js";
 
 describe("which pane layout a command acts on", () => {
@@ -19,10 +14,7 @@ describe("which pane layout a command acts on", () => {
     // Mounted last, but in another window: an act run here never reaches it.
     mountedLayouts.adopt(inAnotherWindow, document.implementation.createHTMLDocument());
 
-    expect(mountedLayouts.perform("focusNextPane", document)).toStrictEqual({
-      status: "performed",
-      act: "focusNextPane",
-    });
+    mountedLayouts.perform("focusNextPane", document);
     expect(second.focusNextPane).toHaveBeenCalledTimes(1);
     expect(first.focusNextPane).not.toHaveBeenCalled();
     expect(inAnotherWindow.focusNextPane).not.toHaveBeenCalled();
@@ -38,10 +30,5 @@ describe("which pane layout a command acts on", () => {
 
     mountedLayouts.perform("closeFocusedPane", document);
     expect(second.closeFocusedPane).toHaveBeenCalledTimes(1);
-  });
-
-  it("refuses rather than doing nothing when no pane layout is mounted", () => {
-    const outcome = new MountedPaneLayouts().perform("focusNextPane", document);
-    expect(outcome).toStrictEqual({ status: "refused", refusal: PANE_LAYOUT_NOT_MOUNTED_REFUSAL });
   });
 });

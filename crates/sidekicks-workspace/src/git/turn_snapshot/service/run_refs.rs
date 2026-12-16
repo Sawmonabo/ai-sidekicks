@@ -66,10 +66,11 @@ impl TurnSnapshotService {
         let Some(row) = row else {
             return Ok(none());
         };
+        let common_folder = row.common_folder(owner_folder);
         let opening = CaptureFolder::open_existing(
             &self.packing,
             owner_folder,
-            &row.git_common_dir,
+            &common_folder,
             row.lineage_id,
         );
         let Some(capture_folder) = opening.await.map_err(RunSnapshotRefsError::CaptureFolder)?

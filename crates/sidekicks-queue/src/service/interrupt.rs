@@ -34,10 +34,8 @@ use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
 use super::RunQueue;
-use crate::delivery::run_end::stop_message_ends;
 use crate::delivery::{InterruptHoldRelease, LeadHand, QueueWithdrawal, reordered_of};
 use crate::error::QueueError;
-use crate::recorder::QueueRecordError;
 use crate::refusals::{
     UnreturnedReason, left_queue_refusal, queue_item_not_found, unreturned_refusal,
 };
@@ -544,12 +542,7 @@ impl RunQueue {
                 if returned.is_empty() {
                     return Ok(());
                 }
-                // Every outcome and the draft in one write, so no message reads canceled with its
-                // words lost.
-                let ends = stop_message_ends(&returned, &WireInstant::now())
-                    .map_err(QueueRecordError::from)?;
-                self.recorder.record_ends(ends).await?;
-                self.recorder.raise_committed(&returned, false);
+                self.recorder.return_to_draft(&returned).await?;
                 let item_ids: Vec<QueueItemId> = returned.iter().map(|item| item.id).collect();
                 self.delivery.forget(&item_ids);
                 let mut run_ids: Vec<RunId> = Vec::new();

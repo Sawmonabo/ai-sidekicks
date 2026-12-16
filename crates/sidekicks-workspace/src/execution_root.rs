@@ -53,7 +53,7 @@ use crate::errors::{WorkspaceRefusal, WorkspaceServiceInvariantError};
 use crate::folder::absence::is_folder_gone;
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::process::{GitError, GitRunner};
-use crate::git::turn_snapshot::repack::CapturePacking;
+use crate::git::turn_snapshot::service::TurnSnapshotService;
 use crate::git::worktree::creation::rebuild::{
     TreeRebuildError, find_listed_tree, is_rebuild_leftover,
 };
@@ -80,6 +80,7 @@ mod rebuild;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_fixture;
 
+pub use self::bind::PlainFolderCapture;
 pub(crate) use self::bind::last_error_detail;
 
 /// The statements the execution roots' reads keep prepared on each read connection: the mount's
@@ -239,8 +240,8 @@ pub struct ExecutionRootServiceDeps<W = RecommendedWatcher> {
     pub creator: Arc<WorktreeCreator<W>>,
     /// Forgets the setup card of a tree once its retirement is written.
     pub setup: Arc<WorktreeSetupRunner<W>>,
-    /// Opens the capture folders a rebuilt tree's uncommitted work is put back from.
-    pub packing: Arc<CapturePacking>,
+    /// Records a plain project's initial files and opens a rebuilt tree's saved changes.
+    pub snapshots: Arc<TurnSnapshotService>,
     /// The daemon's data folder, which holds each session's capture folders.
     pub data_folder: PathBuf,
     /// The working-folder watch, which watches a rebuilt tree's folder again.
@@ -260,7 +261,7 @@ pub struct ExecutionRootService<W = RecommendedWatcher> {
     worktrees: Arc<WorktreeService>,
     creator: Arc<WorktreeCreator<W>>,
     setup: Arc<WorktreeSetupRunner<W>>,
-    packing: Arc<CapturePacking>,
+    snapshots: Arc<TurnSnapshotService>,
     data_folder: PathBuf,
     folder_watch: Arc<WorkingFolderWatcher<W>>,
     preparation_lock: Arc<KeyedLock<WorkspaceId>>,
@@ -292,7 +293,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             worktrees: deps.worktrees,
             creator: deps.creator,
             setup: deps.setup,
-            packing: deps.packing,
+            snapshots: deps.snapshots,
             data_folder: deps.data_folder,
             folder_watch: deps.folder_watch,
             preparation_lock: deps.preparation_lock,

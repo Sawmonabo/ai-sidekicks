@@ -1,9 +1,5 @@
-//! A lost mount moved to a picked folder that holds its repository: the repository is known by the
-//! first commit its attach recorded, never by the folder's name or path, so a folder holding
-//! another repository is refused for the screen to attach as its own project. The move commits
-//! through the re-attach's write with the picked root: git repairs the moved main checkout's links
-//! to the daemon's worktrees, which stay where they are, and the project's folder and each
-//! workspace path inside the old root are carried to the new one.
+//! A lost project follows the chosen folder. A recorded first commit must be present there.
+//! Git repairs the links to any worktrees. A plain project works directly in the new root.
 
 use std::path::{Path, PathBuf};
 use std::sync::LazyLock;
@@ -57,15 +53,14 @@ struct WorkspacePaths {
 }
 
 impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
-    /// Moves the lost mount to the picked folder when it holds the mount's repository, answering
+    /// Moves a lost mount to the picked folder if it holds any recorded first commit, answering
     /// the new mount; the project, its sessions and every workspace keep their ids. Refuses,
     /// writing nothing: `repoMount.notFound` for a mount that is not attached, `repoMount.managed`
     /// for a chat's managed workspace, `repoMount.reattachRefused` when the mount reads `healthy`,
     /// `repoMount.distributionNotFound` for a folder in a WSL distribution,
     /// `repoMount.rootResolutionFailed` for a folder attach would refuse,
-    /// `repoMount.repositoryUnknown` when the mount recorded no first commit to know its
-    /// repository by, `repoMount.repositoryDiffers` when the folder does not hold the mount's
-    /// repository, `repoMount.reattachConflict` while a run is live in the project,
+    /// `repoMount.repositoryDiffers` when the folder lacks a recorded first commit,
+    /// `repoMount.reattachConflict` while a run is live in the project,
     /// `repoMount.alreadyAttached` when another mount holds the repository or the folder, and
     /// `repoMount.rootResolutionFailed` when git's repair of the moved checkout's worktrees does
     /// not finish. Fails as [`Self::reattach`] fails after its write.
@@ -74,8 +69,8 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         request: &RepoMountMoveRequest,
     ) -> Result<RepoMountReattachResponse, RepoMountReattachError> {
         let repo_mount_id = request.repo_mount_id;
-        let (mount, old_anchor) = self.require_project_mount(repo_mount_id).await?;
-        match self.probe_health(&mount, &old_anchor).await? {
+        let mount = self.require_project_mount(repo_mount_id).await?;
+        match self.probe_health(&mount).await? {
             RepoMountHealth::Unreachable { .. } | RepoMountHealth::IdentityMismatch { .. } => {}
             RepoMountHealth::Healthy { .. } => {
                 return Err(RepoRefusal::ReattachRefused { repo_mount_id }.into());
@@ -84,7 +79,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         refuse_distribution(request.place.as_ref())?;
         let resolution = self
             .resolver
-            .resolve_canonical_root(Path::new(request.local_path.as_str()))
+            .resolve_project_root(Path::new(request.local_path.as_str()))
             .await?;
         wire_root(&resolution.canonical_root)?;
 
@@ -97,23 +92,27 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                 ))
             })
             .await?;
-        let Some(root_commit) = root_commit else {
-            return Err(RepoRefusal::RepositoryUnknown { repo_mount_id }.into());
+        let root_commit = if let Some(commit) = root_commit {
+            if resolution.common_folder.is_none()
+                || !self
+                    .resolver
+                    .holds_commit(mount.place.as_ref(), &resolution.canonical_root, &commit)
+                    .await?
+            {
+                return Err(RepoRefusal::RepositoryDiffers { repo_mount_id }.into());
+            }
+            Some(commit)
+        } else if resolution.common_folder.is_some() {
+            self.resolver
+                .read_root_commit(mount.place.as_ref(), &resolution.canonical_root)
+                .await?
+        } else {
+            None
         };
-        if !self
-            .resolver
-            .holds_commit(
-                mount.place.as_ref(),
-                &resolution.canonical_root,
-                &root_commit,
-            )
-            .await?
-        {
-            return Err(RepoRefusal::RepositoryDiffers { repo_mount_id }.into());
-        }
 
         let rebased_workspaces = workspaces
             .into_iter()
+            .filter(|_| resolution.common_folder.is_some())
             .filter_map(|paths| {
                 rebase_workspace(paths, &mount.canonical_root, &resolution.canonical_root)
             })
@@ -122,10 +121,10 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             local_path: PathBuf::from(request.local_path.as_str()),
             canonical_root: resolution.canonical_root,
             common_folder: resolution.common_folder,
-            root_commit: Some(root_commit),
+            root_commit,
             rebased_workspaces,
         };
-        self.commit(&mount, &old_anchor, target).await
+        self.commit(&mount, target).await
     }
 }
 

@@ -12,6 +12,16 @@
   color: var(--meridian-text-muted);
 }
 
+.meridian-composer-strip__workspace,
+.meridian-composer-strip__worktree {
+  min-inline-size: 0;
+  max-inline-size: 100%;
+}
+
+.meridian-composer-strip__workspace {
+  cursor: default;
+}
+
 .meridian-composer-strip__end {
   margin-inline-start: auto;
 }
@@ -109,10 +119,6 @@
 
 .meridian-composer-worktrees__rule {
   border-top: 1px solid var(--meridian-edge);
-}
-
-.meridian-composer-worktrees__failed {
-  margin: 0;
 }
 
 .meridian-composer-convert {

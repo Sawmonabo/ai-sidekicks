@@ -1,0 +1,204 @@
+//! The target, lead and controls of a draft, and the session one press creates.
+
+use schemars::JsonSchema;
+use serde::{Deserialize, Serialize};
+
+use crate::agent::definition::AgentId;
+use crate::agent::definition::binding::{AgentProviderBinding, provider_binding};
+use crate::method::KeyedRequest;
+use crate::place::Place;
+use crate::project::ProjectId;
+use crate::repo::mount::ExecutionMode;
+use crate::session::controls::methods::{PermissionLevel, SessionMode};
+use crate::session::groups::SessionGroupId;
+use crate::session::id::SessionId;
+use crate::session::methods::{SessionShape, SessionState};
+use crate::wire::id::ClientUuid;
+use crate::wire::{Never, literal};
+
+literal! {
+    /// The `chat` word of a binding.
+    pub enum ChatBindingKind = "chat";
+    /// The `project` word of a binding.
+    pub enum ProjectBindingKind = "project";
+}
+
+/// A chat works in a managed workspace the daemon makes for it in the same step.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionChatBinding {
+    /// `chat`.
+    pub kind: ChatBindingKind,
+}
+
+/// A project session binds to the project's mount in the same step, working in a worktree of its
+/// own (`provisionedWorktree`) or in the project's checkout (`boundRoot`).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionProjectBinding {
+    /// `project`.
+    pub kind: ProjectBindingKind,
+    /// The project.
+    pub project_id: ProjectId,
+    /// Where in it the session works.
+    pub execution_mode: ExecutionMode,
+}
+
+/// Where a new session works, split on `kind`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(untagged)]
+pub enum SessionBinding {
+    /// A managed workspace.
+    Chat(SessionChatBinding),
+    /// A project's mount.
+    Project(SessionProjectBinding),
+}
+
+provider_binding! {
+    /// The lead as the app chose it: its provider, model and effort, and its output speed where one
+    /// was picked. It names no account: the daemon resolves that.
+    #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+    #[serde(rename_all = "camelCase", deny_unknown_fields)]
+    pub struct SessionLead {}
+}
+
+/// `session.create` for a project session, which may be filed in a group of its project.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(inline)]
+pub struct SessionCreateProjectRequest {
+    /// The key that makes a repeated create one session.
+    pub client_idempotency_key: ClientUuid,
+    /// The project's mount.
+    pub binding: SessionProjectBinding,
+    /// The lead, as the app chose it; a session is born with its lead.
+    pub lead: SessionLead,
+    /// The draft's chosen access, or the provider's starting level when absent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "PermissionLevel")]
+    pub permission_level: Option<PermissionLevel>,
+    /// The draft's chosen mode, or the provider's starting mode when absent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionMode")]
+    pub session_mode: Option<SessionMode>,
+    /// The group of its project to file the session in.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionGroupId")]
+    pub group_id: Option<SessionGroupId>,
+}
+
+/// `session.create` for a chat, which sits in no group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[schemars(inline)]
+pub struct SessionCreateChatRequest {
+    /// The key that makes a repeated create one session.
+    pub client_idempotency_key: ClientUuid,
+    /// The managed workspace.
+    pub binding: SessionChatBinding,
+    /// The lead, as the app chose it; a session is born with its lead.
+    pub lead: SessionLead,
+    /// The draft's chosen access, or the provider's starting level when absent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "PermissionLevel")]
+    pub permission_level: Option<PermissionLevel>,
+    /// The draft's chosen mode, or the provider's starting mode when absent.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SessionMode")]
+    pub session_mode: Option<SessionMode>,
+    /// Never present: a chat sits in no group.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Never")]
+    pub group_id: Option<Never>,
+}
+
+/// What `session.create` takes: where the session works and who leads it. Only a project session
+/// is filed in a group.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(untagged)]
+#[garde(allow_unvalidated)]
+pub enum SessionCreateRequest {
+    /// A project session.
+    Project(SessionCreateProjectRequest),
+    /// A chat.
+    Chat(SessionCreateChatRequest),
+}
+
+impl KeyedRequest for SessionCreateRequest {}
+
+/// Looks up a draft's unanswered create without starting a session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct SessionCreateReadRequest {
+    /// The original create key.
+    pub client_idempotency_key: ClientUuid,
+}
+
+/// The session already made for a draft, if its first write landed.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct SessionCreateReadResponse {
+    /// The session as it reads now, or null if the key made no session.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<SessionCreateResponse>")]
+    #[garde(dive)]
+    pub session: Option<SessionCreateResponse>,
+}
+
+/// The session, its current lead binding and the controls in effect at the time of the reply.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct SessionCreateResponse {
+    /// The session.
+    pub session_id: SessionId,
+    /// Its shape.
+    pub shape: SessionShape,
+    /// Its state.
+    pub state: SessionState,
+    /// Where it runs, written at its creation and never changed; absent on macOS and Linux.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Place")]
+    pub place: Option<Place>,
+    /// Whether this answers a key whose session already existed.
+    pub is_replay: bool,
+    /// Where the session works in its mount.
+    pub execution_mode: ExecutionMode,
+    /// The session's lead agent.
+    pub agent_id: AgentId,
+    /// The lead's resolved binding.
+    pub lead: AgentProviderBinding,
+    /// The session's access at this read. A provisioning session cannot run yet.
+    pub permission_level: PermissionLevel,
+    /// The session's current Build or Plan mode.
+    pub session_mode: SessionMode,
+}

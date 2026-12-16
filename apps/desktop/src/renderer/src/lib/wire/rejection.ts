@@ -111,11 +111,12 @@ interface RefusalMembers {
 
 /** Reads each refusal member once; the only place a candidate's members are touched. */
 function readRefusalMembers(candidate: unknown): RefusalMembers {
+  const code = readGuardedProperty(candidate, "code");
   return {
-    code: readGuardedProperty(candidate, "code"),
+    code,
     detail: readGuardedProperty(candidate, "detail"),
     origin: readGuardedProperty(candidate, "origin"),
-    extensions: readRefusalExtensions(candidate),
+    extensions: readRefusalExtensions(candidate, code),
   };
 }
 
@@ -169,7 +170,7 @@ function classifyRejection(
     const fields = readGuardedProperty(data, "fields");
     return withRefusalExtensions(refuse(origin, dottedCode, envelopeDetail(message, fallback)), {
       ...wireRetryExtension(fields),
-      ...wireDetailsExtension(fields),
+      ...wireDetailsExtension(dottedCode, fields),
     });
   }
   // The flat envelope, from the readings already taken. It carries its retry bound at the root
@@ -177,7 +178,7 @@ function classifyRejection(
   if (typeof members.code === "string" && members.code.length > 0) {
     return withRefusalExtensions(refuse(origin, members.code, envelopeDetail(message, fallback)), {
       ...wireRetryExtension(rejection),
-      ...wireDetailsExtension(readGuardedProperty(rejection, "details")),
+      ...wireDetailsExtension(members.code, readGuardedProperty(rejection, "details")),
     });
   }
   if (fallback !== undefined) {

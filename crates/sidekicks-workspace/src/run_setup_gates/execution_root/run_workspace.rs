@@ -7,7 +7,9 @@ use std::sync::LazyLock;
 use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountId, WorkspaceId, WorkspaceState};
+use sidekicks_contracts::repo::mount::{
+    ExecutionMode, RepoMountId, VcsType, WorkspaceId, WorkspaceState,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidText;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
@@ -31,7 +33,8 @@ pub(crate) static SELECT_RUN_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| 
         workspace.fs_root, json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'),
         json_extract(mount.metadata, '{COMMON_DIR_METADATA_PATH}'), mount.place,
         mount.managed_session_id IS NOT NULL,
-        json_extract(workspace.metadata, '{PREPARING_WORKTREE_METADATA_PATH}')
+        json_extract(workspace.metadata, '{PREPARING_WORKTREE_METADATA_PATH}'),
+        mount.vcs_type, mount.canonical_root
    FROM workspaces AS workspace
    JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
   WHERE workspace.session_id = @session_id AND workspace.state <> '{archived}'
@@ -81,6 +84,10 @@ pub(crate) struct RunWorkspace {
     pub(crate) checkout_root: Option<PathBuf>,
     /// The repository the mount was attached as; `None` on a mount that records none.
     pub(crate) mount_common_folder: Option<PathBuf>,
+    /// The mount's version control at the start of this run.
+    pub(crate) vcs_type: VcsType,
+    /// The only execution root of a plain project.
+    pub(crate) canonical_root: PathBuf,
     /// Where the mount's folder sits.
     pub(crate) place: Option<Place>,
     /// A chat's own folder, whose runs write no context.
@@ -154,6 +161,8 @@ pub(crate) fn read_run_workspace(
                     mount_common_folder: row.get::<_, Option<String>>(6)?.map(PathBuf::from),
                     place: place_column(row, 7)?,
                     is_managed: row.get(8)?,
+                    vcs_type: text_column(row, 10, closed_word)?,
+                    canonical_root: PathBuf::from(row.get::<_, String>(11)?),
                     preparing_worktree_id: optional_text_column(row, 9, |text| {
                         WorktreeId::new(&text)
                     })?,

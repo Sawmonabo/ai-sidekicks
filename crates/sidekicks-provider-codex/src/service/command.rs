@@ -10,7 +10,8 @@ use std::time::Duration;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_platforms::{
-    ChildTree, ChildTreeOutputError, Spawner, read_child_exit, start_child_tree,
+    ChildTree, ChildTreeOutputError, Spawner, read_child_exit, read_stderr_left_at_exit,
+    start_child_tree,
 };
 use sidekicks_std::output_tail::{NO_OUTPUT, OutputTail, read_output_chunks};
 use tokio::process::Command;
@@ -153,11 +154,9 @@ pub(crate) async fn run_codex_command(
     Err(failure)
 }
 
-/// Runs a short Codex command to its end on `spawner`'s thread, leading a tree of its own, with
-/// its input and standard output closed and its error output read only for why it failed; its
-/// tree ended when the caller drops the wait, since it has no deadline of its own. Fails with
-/// [`CodexCommandError`] when it cannot start or exits with a failure code or a signal, as
-/// `Refused` in Codex's words where its error output shows any.
+/// Starts a short Codex command on `spawner`'s thread and waits for its own exit, ending its tree
+/// if the caller drops the wait. A failed start, wait or exit returns [`CodexCommandError`], with
+/// Codex's words from its error output when available.
 pub(crate) async fn run_codex_command_to_exit(
     spawner: &Spawner,
     launch: CodexProcessLaunch,
@@ -170,14 +169,31 @@ pub(crate) async fn run_codex_command_to_exit(
     let mut child = start_codex_child_tree(spawner, command)
         .await
         .map_err(CodexCommandError::Start)?;
-    let error_output = child
+    let mut error_output = child
         .take_stderr()
         .expect("the command's error output is piped");
     let mut tail = OutputTail::<PROVIDER_FAILURE_DETAIL_MAX_LEN>::new();
-    read_output_chunks(error_output, "the Codex command's error output", |chunk| {
-        tail.push(chunk);
-    })
-    .await;
+    // A process Codex leaves running can hold the pipe open past the command's exit.
+    tokio::select! {
+        () = read_output_chunks(&mut error_output, "the Codex command's error output", |chunk| {
+            tail.push(chunk);
+        }) => {}
+        exited = child.wait_for_exit() => {
+            exited.map_err(CodexCommandError::Wait)?;
+            let mut left = Vec::new();
+            if let Err(error) = read_stderr_left_at_exit(
+                &mut error_output,
+                &mut left,
+                CODEX_COMMAND_MAX_OUTPUT_BYTES,
+            ).await {
+                tracing::warn!(
+                    error = &error as &(dyn std::error::Error + 'static),
+                    "the Codex command's error output could not be read at exit"
+                );
+            }
+            tail.push(&left);
+        }
+    }
     let status = child.wait().await.map_err(CodexCommandError::Wait)?;
     read_command_exit(status).map_err(|exit| {
         let words = tail.into_text();

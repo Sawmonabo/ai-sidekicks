@@ -154,6 +154,10 @@ export interface ResolvedAgent {
    */
   binding: AgentProviderBinding;
   /**
+   * The effort the live provider reports applying, absent until it names a level.
+   */
+  observedEffort?: string;
+  /**
    * The speed the provider declared on the live binding; absent until it declares one.
    */
   observedOutputSpeed?: ProviderOutputSpeedState;

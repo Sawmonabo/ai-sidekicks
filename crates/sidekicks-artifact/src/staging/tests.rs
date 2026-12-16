@@ -6,14 +6,15 @@ use std::sync::Arc;
 
 use sidekicks_contracts::session::draft::{
     SessionAttachmentLimitReason, SessionAttachmentRefusal, SessionAttachmentRefusalCause,
-    SessionAttachmentSummary,
+    SessionAttachmentSummary, StagedSessionAttachment,
 };
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::WallClockTimer;
 use sidekicks_provider::driver::attachments::PictureRefusal;
 
-use super::{EarlierStaging, StagedAttachmentStore, StagingSource};
+use super::{StagedAttachmentStore, StagingSource, copy_failed};
 use crate::admission::UploadAdmission;
 use crate::ingest::limits::MAX_ACTIVE_INGEST_STREAMS;
 use crate::ingest::service::ArtifactIngestService;
@@ -59,16 +60,26 @@ async fn a_retried_item_finds_its_first_answer() {
     let staging = staging_store(&store, Arc::clone(&store.admission));
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let staged_id = client_id();
-    staging
-        .stage(
-            store.session_id,
-            &staged_id,
-            file(&folder, "a.txt", "one"),
-            None,
-        )
-        .await
-        .expect("the stage is no fault")
-        .expect("a text file stages");
+    let mut expected = Vec::new();
+    for name in ["first.txt", "second.txt"] {
+        let summary = staging
+            .stage(
+                store.session_id,
+                &staged_id,
+                StagingSource::Bytes {
+                    file_name: name.to_owned(),
+                    bytes: name.as_bytes().to_vec(),
+                },
+                None,
+            )
+            .await
+            .expect("the stage is no fault")
+            .expect("a resource's text stages");
+        expected.push(StagedSessionAttachment {
+            client_staging_id: staged_id.clone(),
+            artifact_id: summary.artifact_id,
+        });
+    }
     let refused_id = client_id();
     let cause = staging
         .stage(
@@ -87,16 +98,34 @@ async fn a_retried_item_finds_its_first_answer() {
     };
     staging.remember_refusal(store.session_id, refusal.clone());
 
-    let staged = staging
+    let refused_contents = ["third.txt", "fourth.txt"].map(|name| SessionAttachmentRefusal {
+        client_staging_id: staged_id.clone(),
+        name: NonEmptyText::new(name.to_owned()).expect("a file name is nonempty"),
+        cause: copy_failed("Read failed"),
+    });
+    for content in &refused_contents {
+        staging.remember_refusal(store.session_id, content.clone());
+    }
+    let retried = staging
         .earlier_answer(store.session_id, &staged_id)
         .await
-        .expect("the read is no fault");
-    assert!(matches!(staged, Some(EarlierStaging::Staged)));
+        .expect("the read is no fault")
+        .expect("the resource has an answer");
+    assert_eq!(retried.staged, expected);
+    assert_eq!(retried.refused, refused_contents);
     let refused = staging
         .earlier_answer(store.session_id, &refused_id)
         .await
+        .expect("the read is no fault")
+        .expect("the folder has an answer");
+    assert!(refused.staged.is_empty());
+    assert_eq!(refused.refused, [refusal]);
+    let other_session = SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
+    let unrelated = staging
+        .earlier_answer(other_session, &staged_id)
+        .await
         .expect("the read is no fault");
-    assert!(matches!(refused, Some(EarlierStaging::Refused(answered)) if answered == refusal));
+    assert!(unrelated.is_none());
     let unknown = staging
         .earlier_answer(store.session_id, &client_id())
         .await
@@ -104,7 +133,7 @@ async fn a_retried_item_finds_its_first_answer() {
     assert!(unknown.is_none());
     assert_eq!(
         set_of(&staging, &store).await.len(),
-        1,
+        expected.len(),
         "the retry staged nothing more"
     );
 }

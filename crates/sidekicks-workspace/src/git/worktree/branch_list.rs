@@ -17,7 +17,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::git_reads::{
     BranchHolder, ProjectBranchListEntry, ProjectBranchListResponse,
 };
-use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState};
+use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, VcsType};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
@@ -40,8 +40,9 @@ use crate::repo::errors::RepoRefusal;
 
 static SELECT_ATTACHED_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT canonical_root, place FROM repo_mounts WHERE id = ? AND state = '{}'",
-        <&'static str>::from(RepoMountState::Attached)
+        "SELECT canonical_root, place FROM repo_mounts WHERE id = ? AND state = '{}' AND vcs_type = '{}'",
+        <&'static str>::from(RepoMountState::Attached),
+        <&'static str>::from(VcsType::Git)
     )
 });
 

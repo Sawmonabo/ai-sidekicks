@@ -111,6 +111,10 @@ const QUEUE_ROW_CARRIED_OPTIONAL_MEMBERS: Readonly<
   >
 > = {
   attachments: true,
+  skills: true,
+  outputSpeedForTurn: true,
+  workspaceId: true,
+  clientIdempotencyKey: true,
   childHandle: true,
   isCompacting: true,
   isSentNow: true,

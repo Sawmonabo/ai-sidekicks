@@ -61,10 +61,10 @@ export function MountCard(props: MountCardProps): React.JSX.Element {
           ? "meridian-mount-card"
           : "meridian-mount-card meridian-mount-card--withheld"
       }
-      aria-label={`Repo mount ${mount.canonicalRoot}`}
+      aria-label={`Mounted folder ${mount.canonicalRoot}`}
     >
       <header className="meridian-mount-card__head">
-        <Glyph name="repo" size={GLYPH_SIZE_CHROME} />
+        <Glyph name={mount.vcsType === "git" ? "repo" : "workspace"} size={GLYPH_SIZE_CHROME} />
         {/* The hover label carries the whole string the stylesheet truncates. */}
         <WireFigure value={mount.canonicalRoot} hoverLabel={mount.canonicalRoot} truncate />
         <button

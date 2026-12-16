@@ -21,6 +21,7 @@ use crate::session::answered_commands::{
 };
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::model_figures::{ClaudeFigureResult, ClaudeModelFigures};
+use crate::session::permission_level::ClaudeOfferedLevels;
 use crate::session::reply_reserve::{ClaudeReplyReserve, derive_claude_reply_reserve};
 use crate::session::state::ClaudeHeldCommandChoices;
 use crate::session::transport::readings::ClaudeSessionFolderReadRequest;
@@ -90,6 +91,43 @@ impl ClaudeHeldFigures {
         Arc::clone(&current)
     }
 
+    /// The account's latest level reading, shared with catalog reads. A failed read is recorded
+    /// and retried on the next request, leaving the two levels that need confirmation unavailable.
+    pub(crate) async fn read_offered_levels(
+        &self,
+        environment: &[(String, String)],
+        account: ProviderAccountId,
+    ) -> ClaudeOfferedLevels {
+        let starts = Arc::clone(&self.starts);
+        let turns = Arc::clone(&self.read_turns);
+        let result = self
+            .current()
+            .offered_levels(account.clone(), || {
+                let environment = environment.to_vec();
+                async move {
+                    let _turn = take_read_turn(&turns).await;
+                    let catalog = starts
+                        .read_model_catalog(environment, account, None)
+                        .await
+                        .map_err(Arc::new)?;
+                    Ok(ClaudeOfferedLevels::from_catalog(&catalog))
+                }
+            })
+            .await;
+        match result {
+            Ok(offered) => offered,
+            Err(error) => {
+                record_unheard_claude_failure(
+                    DriverDiagnosticKind::ControlOnlyReadFailed,
+                    None,
+                    "the model catalog read for a session's levels",
+                    &*error,
+                );
+                ClaudeOfferedLevels::default()
+            }
+        }
+    }
+
     /// Reads the figures of a session spawned on `legs` on `provider_account_id`'s account beside
     /// its spawn, so creating it waits on nothing more, and answers the command choices it holds;
     /// a figure already held is not read again. Never fails: a failed read is recorded and held as
@@ -142,10 +180,18 @@ impl ClaudeHeldFigures {
         place: &ClaudeSessionFolderReadRequest,
     ) -> ClaudeFigureResult<ClaudeCommandChoices> {
         let figures = self.current();
-        let creation = self.creation_read(&figures, place);
+        let held = Arc::clone(self);
+        let request = place.clone();
         figures
             .command_choices(place, move || async move {
-                creation.await.map(|figures| figures.command_choices)
+                let _turn = take_read_turn(&held.read_turns).await;
+                let reading = held
+                    .starts
+                    .read_settings_choices(request)
+                    .await
+                    .map_err(Arc::new)?;
+                held.note_build(&reading.build_version);
+                Ok(read_claude_command_choices(&reading))
             })
             .await
     }
@@ -203,10 +249,10 @@ impl ClaudeHeldFigures {
                 .read_creation_figures(place, read_models)
                 .await
                 .map_err(Arc::new)?;
-            let store = held.note_build(&reading.build_version);
+            let store = held.note_build(&reading.commands.build_version);
             store.record_context_reads(&environment, std::mem::take(&mut reading.context_reads));
             Ok(CreationFigures {
-                command_choices: read_claude_command_choices(&reading),
+                command_choices: read_claude_command_choices(&reading.commands),
                 reply_reserve: derive_claude_reply_reserve(&model, &reading.reply_reserve_reads),
             })
         }

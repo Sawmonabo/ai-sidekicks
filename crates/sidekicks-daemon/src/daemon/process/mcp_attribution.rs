@@ -1,5 +1,5 @@
 //! The fills of the MCP attribution table outside the inventory's own reads: one once the
-//! providers' first reads landed, and one after each project attach, re-attach or move, so a
+//! providers' first reads landed, and one after each project attach, detach or move, so a
 //! session's reports resolve to their servers before any list.
 
 use std::sync::Arc;
@@ -22,6 +22,7 @@ impl McpAttributionFills {
         attach_notice: Arc<ProjectAttachNotice>,
         stop: CancellationToken,
     ) -> Self {
+        let mut changes = attach_notice.subscribe();
         let task = tokio::spawn(async move {
             loop {
                 tokio::select! {
@@ -29,7 +30,7 @@ impl McpAttributionFills {
                     () = stop.cancelled() => return,
                 }
                 tokio::select! {
-                    () = attach_notice.wait() => {}
+                    result = changes.changed() => if result.is_err() { return; },
                     () = stop.cancelled() => return,
                 }
             }

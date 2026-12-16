@@ -1,5 +1,5 @@
 //! The Codex leg of the output-speed axis: the service tier a thread and each turn carry, resolved
-//! against the model's catalog row so a level the model does not list runs at standard; the tier
+//! against the model's catalog row, with flex always available; the tier
 //! the thread declares back; and the per-run report of the tier each turn settled at.
 
 use std::future::Future;
@@ -74,9 +74,8 @@ pub(crate) fn compose_codex_service_tier(level: Option<&str>) -> Option<Option<S
     level.map(|level| (level != DESCRIPTOR.standard_output_speed).then(|| level.to_owned()))
 }
 
-/// The level a carried `level` runs at on `model`: itself where the catalog `read_catalog` reads
-/// lists it for that model, else standard, so no carried level is refused and none the model lacks
-/// is sent. Standard and an absent level read no catalog. Fails as the catalog read does.
+/// Standard and flex are always available. Other tiers run at standard when absent from
+/// the model's row. Fails if the required catalog read fails.
 pub(crate) async fn resolve_codex_output_speed_level<CatalogRead>(
     read_catalog: impl FnOnce() -> CatalogRead,
     model: &str,
@@ -88,7 +87,7 @@ where
     let Some(level) = level else {
         return Ok(None);
     };
-    if level == DESCRIPTOR.standard_output_speed {
+    if level == DESCRIPTOR.standard_output_speed || level == "flex" {
         return Ok(Some(level));
     }
     let catalog = read_catalog().await?;

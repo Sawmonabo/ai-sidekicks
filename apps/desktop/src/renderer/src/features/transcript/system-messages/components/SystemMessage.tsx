@@ -5,8 +5,11 @@
 // system message here before the row renderer, which draws row bodies; a system message has only
 // the words its classifier read.
 
-import { useId } from "react";
+import { useContext, useId } from "react";
 
+import type { SentMessages } from "#renderer/store/session/sent-messages.js";
+import { WaitingRowsContext } from "../../queue/waiting-rows.js";
+import { FolderRecovery } from "./FolderRecovery.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { useVisibleFlowHeight } from "#renderer/components/TranscriptBodyViewport/hooks/useVisibleFlowHeight.js";
 import { useDrawOverlayScrollbar } from "#renderer/hooks/useDrawOverlayScrollbar.js";
@@ -24,6 +27,7 @@ import "./SystemMessage.css";
 /** Props for `SystemMessage`. */
 export interface SystemMessageProps {
   readonly systemMessage: SystemMessageReading;
+  readonly failures?: SentMessages;
   /** The actor's allocated hue, or `undefined` on an unattributed row. */
   readonly agentHue?: AgentHueAssignment | undefined;
   /** Whether the row's summary is open under it; held by the feed, so it outlives the row. */
@@ -38,6 +42,12 @@ export interface SystemMessageProps {
  */
 export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
   const { systemMessage, onToggleSummary } = props;
+  const sessionStore = useContext(WaitingRowsContext)?.sessionStore;
+  const messages = props.failures ?? sessionStore?.sentMessages;
+  const failure =
+    systemMessage.kind === "send-failed"
+      ? messages?.snapshot().find((entry) => entry.key === systemMessage.rowId)
+      : undefined;
   const binding = SYSTEM_MESSAGE_BINDINGS[systemMessage.kind];
   const labelId = useId();
   const summaryId = useId();
@@ -49,7 +59,7 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
       agentHueStep={hueStepOf(props.agentHue)}
       occurredAtIso={systemMessage.timestamp}
     >
-      <p
+      <div
         className={
           binding.isCaution
             ? "meridian-system-message meridian-system-message--caution"
@@ -75,7 +85,15 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
             </span>
           </button>
         )}
-      </p>
+        {failure?.kind === "failed" && failure.folder !== undefined && messages !== undefined ? (
+          <FolderRecovery
+            rowKey={failure.key}
+            folder={failure.folder}
+            sessionStore={sessionStore}
+            messages={messages}
+          />
+        ) : null}
+      </div>
       {systemMessage.lastLines === undefined ? null : (
         <pre className="meridian-system-message__last-lines">{systemMessage.lastLines}</pre>
       )}

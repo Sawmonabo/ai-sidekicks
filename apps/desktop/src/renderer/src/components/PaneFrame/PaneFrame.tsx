@@ -49,6 +49,11 @@ export const TITLE_BY_PANE_KIND: Readonly<Record<PaneKind, string>> = {
   agents: "Sidekicks",
 };
 
+/** The part a failed pane names. The conversation has no visible pane title. */
+export function paneRegionName(kind: PaneKind): string {
+  return kind === "transcript" ? "conversation" : TITLE_BY_PANE_KIND[kind].toLowerCase();
+}
+
 /**
  * The kind glyph's size in CSS pixels: the default size, larger than the chrome's control glyphs.
  */

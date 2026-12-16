@@ -61,18 +61,9 @@ refusal_codes! {
         (InvalidArgument, 422);
     /// Agent does not exist in the session (`data.fields`: `agentId`).
     AgentNotFound = "agent.notFound" (NotFound, 404);
-    /// A provider-axis member names something the machine cannot honor. `agent.config.update`
-    /// refuses an unregistered driver, a model absent from the target driver's
-    /// `provider.model.list`, an effort absent from that model's `effortLevels`, a larger window
-    /// (the `largerWindow` axis) the target model's catalog does not offer at that figure, an
-    /// output-speed value absent from the `outputSpeedLevels` published for the
-    /// target model (its own list where its provider publishes one per model, else the driver's),
-    /// a session option the target driver does not declare, or a session option's value outside
-    /// the target driver's declaration of it or one the provider reports this session cannot run.
-    /// `session.create` refuses an unregistered driver and a session option the driver does not
-    /// declare or whose value its declaration refuses; the model is the driver's to accept when it
-    /// starts the session, and an effort the model does not list is refused at the first run's
-    /// start.
+    /// An unregistered driver, an option the driver cannot apply, or a switch that cannot carry
+    /// the current model to another provider or names an unavailable window or speed. A provider
+    /// may refuse the model it was asked to start. The provider decides the effort it applies.
     AgentProviderAxisInvalid = "agent.providerAxisInvalid" (InvalidArgument, 422);
     /// A change to a waiting message refused: a removal (`agent.queueItem.cancel`) or an edit
     /// (`agent.queueItem.create` with `replacesQueueItemId`) of a message the agent has already
@@ -552,6 +543,10 @@ refusal_codes! {
     /// distribution of the folder's name is on this computer, naming the name (`data.fields`:
     /// `distro`).
     RepoMountDistributionNotFound = "repoMount.distributionNotFound" (InvalidArgument, 422);
+    /// Git already manages the project folder. No initialization ran.
+    RepoMountGitAlreadyInitialized = "repoMount.git.alreadyInitialized" (FailedPrecondition, 409);
+    /// Git could not initialize the project. Its terminal message is the refusal message.
+    RepoMountGitInitializeFailed = "repoMount.git.initializeFailed" (FailedPrecondition, 409);
     /// The mount is a chat's managed workspace, which only that chat binds and only its purge
     /// removes: another session's bind, any detach and a `session.workingFolder.update` of the chat
     /// are refused, writing nothing (`data.fields`: `repoMountId`).
@@ -569,9 +564,6 @@ refusal_codes! {
     /// `repoMount.move` refused, writing nothing, because the picked folder does not hold the
     /// lost mount's repository; the screen attaches that folder as its own project instead.
     RepoMountRepositoryDiffers = "repoMount.repositoryDiffers" (FailedPrecondition, 409);
-    /// `repoMount.move` refused, writing nothing, because the lost mount recorded no first commit
-    /// to know its repository by, so no picked folder can be checked against it.
-    RepoMountRepositoryUnknown = "repoMount.repositoryUnknown" (FailedPrecondition, 409);
     /// A path's canonical repository root could not be resolved, or a folder a request named
     /// (a mount, a clone's parent) names no complete location, does not exist or cannot be read.
     RepoMountRootResolutionFailed = "repoMount.rootResolutionFailed" (InvalidArgument, 422);
@@ -849,7 +841,7 @@ refusal_codes! {
     /// selected mode and root preparation failed.
     WorkspaceExecutionRootUnresolved = "workspace.executionRoot.unresolved"
         (FailedPrecondition, 409);
-    /// A worktree was requested for a chat's managed workspace, which offers only its own root.
+    /// A worktree was requested for a chat's managed workspace or a project without Git.
     WorkspaceModeUnsupported = "workspace.modeUnsupported" (InvalidArgument, 422);
     /// Workspace does not exist.
     WorkspaceNotFound = "workspace.notFound" (NotFound, 404);

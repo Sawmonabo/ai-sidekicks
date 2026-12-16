@@ -7,6 +7,11 @@
   margin: 0;
 }
 
+.meridian-system-message > .meridian-clickable-word,
+.meridian-system-message > [role="alert"] {
+  margin-inline-start: var(--meridian-space-2);
+}
+
 .meridian-system-message__label {
   color: var(--meridian-text);
 }

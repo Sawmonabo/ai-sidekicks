@@ -1,7 +1,7 @@
 // Every provider's section as the background service lists it, one store per app. Its list
 // replaces what is held, and each section it delivers after that replaces the one provider it
-// names. A section that arrives before the list moves nothing, since the list restates it. A lost
-// feed is the store's failed state, never an empty list, which would read as no providers.
+// names. The feed folds changes that arrived during a list read into its answer. A lost feed
+// is a failed read, since an empty list would say there are no providers.
 
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 

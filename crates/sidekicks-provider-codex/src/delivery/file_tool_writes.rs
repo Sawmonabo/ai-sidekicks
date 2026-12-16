@@ -10,6 +10,7 @@
 
 use std::collections::HashMap;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
 use sidekicks_contracts::session::id::SessionId;
@@ -24,6 +25,7 @@ use crate::delivery::patches::{
     CodexFileMove, CodexPatchChangeKind, read_change_kind, strip_codex_move_suffix,
 };
 use crate::delivery::rows::CODEX_FAILED_ITEM_STATUSES;
+use crate::exec_relay::RelayedFileChange;
 use crate::session::state::CodexSessionRecord;
 use crate::transport::socket::CODEX_MAX_RECEIVED_MESSAGE_BYTES;
 
@@ -46,14 +48,15 @@ pub(crate) struct CodexOpenFileChanges {
     turn_id: String,
     /// Each change's open call, in the item's order.
     changes: Vec<CodexOpenFileChange>,
+    // Dropped at every settlement, including interruption and session shutdown.
+    _relayed: Option<Arc<RelayedFileChange>>,
 }
 
 impl CodexFrameDelivery {
     /// Opens one call on the intake for each change the `fileChange` item `item_id` of turn
     /// `turn_id` starts, on the file it writes, and keeps them on `record` until the item ends. A
     /// change whose kind or path is not read opens nothing and is logged, and so does an item
-    /// whose frame names no turn; nothing opens while the intake is unregistered or for an item
-    /// already open.
+    /// whose frame names no turn. The relay tracks the item independently of the intake.
     pub(crate) async fn open_file_changes(
         &self,
         record: &mut CodexSessionRecord,
@@ -62,11 +65,10 @@ impl CodexFrameDelivery {
         turn_id: Option<&str>,
     ) {
         let file_tool_writes = &self.dependencies.file_tool_writes;
-        if file_tool_writes.port().is_none()
-            || record
-                .delivery
-                .open_file_changes_by_item_id
-                .contains_key(item_id)
+        if record
+            .delivery
+            .open_file_changes_by_item_id
+            .contains_key(item_id)
         {
             return;
         }
@@ -81,6 +83,7 @@ impl CodexFrameDelivery {
             return;
         };
         let mut changes: Vec<CodexOpenFileChange> = Vec::new();
+        let mut paths = Vec::new();
         for change in read_changes(item) {
             let Some(path) = read_opened_path(change) else {
                 tracing::warn!(
@@ -92,6 +95,13 @@ impl CodexFrameDelivery {
                 );
                 continue;
             };
+            // A move removes the old path as well as writing its destination.
+            if let Some(source) = read_non_empty_string(change, "path")
+                && path != std::path::Path::new(source)
+            {
+                paths.push(PathBuf::from(source));
+            }
+            paths.push(path.clone());
             let call_id = format!("{item_id}:{}", path.display());
             if changes.iter().all(|open| open.call_id != call_id) {
                 changes.push(CodexOpenFileChange { call_id, path });
@@ -100,6 +110,10 @@ impl CodexFrameDelivery {
         if changes.is_empty() {
             return;
         }
+        let relayed = record
+            .service
+            .exec_relay()
+            .and_then(|relay| relay.track_file_change(session_id, item_id, paths));
         let opened = changes
             .iter()
             .map(|change| FileToolWriteOpened {
@@ -113,9 +127,12 @@ impl CodexFrameDelivery {
             CodexOpenFileChanges {
                 turn_id: turn_id.to_owned(),
                 changes,
+                _relayed: relayed,
             },
         );
-        open_file_tool_writes(file_tool_writes, opened).await;
+        if file_tool_writes.port().is_some() {
+            open_file_tool_writes(file_tool_writes, opened).await;
+        }
     }
 
     /// Settles each call the `fileChange` item `item_id` opened, by `item`, its `item/completed`:

@@ -91,7 +91,7 @@ describe("leaving a screen that holds unsaved edits", () => {
     expect(ask).toHaveBeenCalledTimes(2);
   });
 
-  it("stays and says so on the window's banner when the screen's ask fails", async () => {
+  it("stays and says so in a quiet toast when the screen's ask fails", async () => {
     const frameStore = new WindowStore({ initialRoute: EDITOR_ROUTE });
     frameStore.leaveGuard.register({
       ask: () => Promise.reject(new Error("the dialog did not open")),
@@ -102,10 +102,12 @@ describe("leaving a screen that holds unsaved edits", () => {
     await crossMacrotaskBoundary();
 
     expect(frameStore.getState().route).toEqual(EDITOR_ROUTE);
-    expect(frameStore.getState().banners).toMatchObject([
+    expect(frameStore.getState().banners).toStrictEqual([]);
+    expect(frameStore.getState().toasts).toMatchObject([
       {
-        code: "leave-not-asked",
-        detail: "Couldn't check for unsaved changes, so you're still here.",
+        title: "Couldn't check for unsaved changes",
+        detail: "Screen unchanged",
+        ink: "settled",
       },
     ]);
   });

@@ -43,6 +43,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_policy::ask_rule::ProviderAskRule;
+use strum::VariantArray;
 use tokio::sync::oneshot;
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -79,12 +80,11 @@ pub struct CreateSessionParams {
     /// The session's model. A provider that takes it at process start applies a usage-credits
     /// prompt's `switchDefault` to this session alone, never to the account's saved default.
     pub model: ProviderToken,
-    /// The lead's reasoning effort, sent at the start as each provider's wire takes it; the start
-    /// refuses `agent.providerAxisInvalid` on the effort axis when the provider lists the model
-    /// without that level, or without any level for the model's default; `None` checks none.
+    /// The lead's requested effort. The provider decides which level to apply, even for a
+    /// model that lists no levels.
     pub effort: Option<RequestedEffort>,
-    /// The larger window chosen for the model, in tokens, as recorded when it was picked; `None`
-    /// runs the model's default window. A provider whose model id names the window refuses one.
+    /// The larger window chosen for the model, in tokens where reported. A provider whose
+    /// model id selects the window receives that id unchanged.
     pub larger_window: Option<SafeInt<1>>,
     /// How the session may touch the machine.
     pub execution_posture: Option<ExecutionPosture>,
@@ -93,11 +93,11 @@ pub struct CreateSessionParams {
     pub mode: SessionMode,
     /// The agent's accepted output-speed level (gated on `outputSpeed`), sent when the process
     /// starts and never refused: a level the model does not list runs at standard. The provider's
-    /// declared state is read through `observed_output_speed_for`, never written back here.
+    /// declared state is read through `observed_binding_for`, never written back here.
     pub output_speed: Option<ProviderToken>,
     /// The agent's values of the session options its driver declares, sent when the process starts;
     /// an option left out keeps the provider's default. What the provider reports is read through
-    /// `observed_options_for`.
+    /// `observed_binding_for`.
     pub options: Vec<ProviderOptionSetting>,
     /// The values set in the app on the rows the driver declares, passed to the process through
     /// the provider's own command-line layer; a row left out follows the provider's own settings.
@@ -395,6 +395,8 @@ pub struct StartingLevelParams {
     pub working_folder: PathBuf,
     /// The session's model.
     pub model: ProviderToken,
+    /// A person's explicit choice, still subject to the provider's current allowed levels.
+    pub requested_level: Option<PermissionLevel>,
     /// The account the session runs on, for a driver that reads the levels the account runs or
     /// reads the level's settings through the account's own environment.
     pub provider_account_id: ProviderAccountId,
@@ -812,23 +814,21 @@ where
     }
 }
 
-impl StartingLevelParams {
-    /// The params of a session starting in `working_folder` on `model`, run on
-    /// `provider_account_id`.
-    pub fn new(
-        working_folder: PathBuf,
-        model: ProviderToken,
-        provider_account_id: ProviderAccountId,
-    ) -> Self {
-        Self {
-            working_folder,
-            model,
-            provider_account_id,
-        }
-    }
-}
-
 impl StartingLevel {
+    /// The requested level if available, or the nearest more careful one the provider offers.
+    pub fn nearest_allowed(
+        requested: PermissionLevel,
+        offers: impl Fn(PermissionLevel) -> bool,
+    ) -> PermissionLevel {
+        PermissionLevel::VARIANTS
+            .iter()
+            .rev()
+            .copied()
+            .skip_while(|level| *level != requested)
+            .find(|&level| offers(level))
+            .unwrap_or(PermissionLevel::Readonly)
+    }
+
     /// A session starting at `level` in `session_mode` with no provider warning, as a test's
     /// driver answers it.
     #[cfg(any(test, feature = "test-support"))]

@@ -1,7 +1,6 @@
 // The pane layout's palette rows, the four moves' chords and the inspector's. Each row is
 // contributed once at composition time and resolves the newest mounted pane layout
-// (`MountedPaneLayouts`) when it is pressed; with none mounted the press raises a refusal a person
-// reads.
+// (`MountedPaneLayouts`) when it is pressed. A layout that closed takes no press.
 //
 // The moves are chords in the window's table, live only with focus in a pane, and the inspector's
 // is live anywhere in a session: the table skips a press in a text field, so there the keys reach
@@ -10,7 +9,6 @@
 // closing stay on the block's own element behind the wider `isEditableTarget`
 // (`lib/editable-target.ts`), since a listbox in a pane takes bare arrows.
 
-import { raiseCommandRefusal } from "#renderer/registries/commands/refusal.js";
 import { readCommandWindow } from "#renderer/registries/commands/command-window.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { type CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
@@ -133,7 +131,7 @@ export function paneLayoutPaletteCommands(acts: PaneLayoutActs): readonly Comman
     {
       id: OPEN_INSPECTOR_COMMAND_ID,
       title: "Inspector",
-      isTitleVerbPhrase: false,
+      name: "Open inspector",
       group: PANE_LAYOUT_COMMAND_GROUP,
       when: WHEN_SESSION_ACTIVE,
       keywords: ["pane", "workspace", "details", "facts"],
@@ -163,7 +161,7 @@ export function registerPaneLayoutCommands(
  */
 function actsOnTheMountedPaneLayout(mountedLayouts: MountedPaneLayouts): PaneLayoutActs {
   const perform = (act: PaneLayoutActName): void => {
-    performOnMountedPaneLayout(mountedLayouts, act);
+    mountedLayouts.perform(act, readCommandWindow());
   };
   return {
     focusNextPane: () => {
@@ -191,15 +189,4 @@ function actsOnTheMountedPaneLayout(mountedLayouts: MountedPaneLayouts): PaneLay
       perform("openInspector");
     },
   };
-}
-
-/** Perform one act, and state the refusal where a person can see it. */
-function performOnMountedPaneLayout(
-  mountedLayouts: MountedPaneLayouts,
-  act: PaneLayoutActName,
-): void {
-  const outcome = mountedLayouts.perform(act, readCommandWindow());
-  if (outcome.status === "refused") {
-    raiseCommandRefusal(outcome.refusal);
-  }
 }

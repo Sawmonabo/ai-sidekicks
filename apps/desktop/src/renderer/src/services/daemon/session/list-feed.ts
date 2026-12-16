@@ -17,32 +17,11 @@ import { ReadRetries } from "#renderer/lib/reads/refresh/retries.js";
 import type { SessionDirectoryFeed } from "#renderer/store/session/directory/state.js";
 import type { PlatformBridge } from "../../platform/bridge.js";
 import { openReopeningSubscription } from "../../transport/reopening-subscription.js";
+import { BridgeFeeds } from "../bridge-feeds.js";
 
-/**
- * The window's session list feed over `bridge`, the same function for every caller with that
- * bridge, so every view reading the list shares one stream.
- */
-export function sessionDirectoryFeedFor(bridge: PlatformBridge): SessionDirectoryFeed {
-  return sessionListFeeds.feedFor(bridge);
-}
-
-/** One feed per bridge, made on first ask. */
-class SessionListFeeds {
-  readonly #feedByBridge = new WeakMap<PlatformBridge, SessionDirectoryFeed>();
-
-  public feedFor(bridge: PlatformBridge): SessionDirectoryFeed {
-    const known = this.#feedByBridge.get(bridge);
-    if (known !== undefined) {
-      return known;
-    }
-    const feed = sessionListFeedOver(bridge);
-    this.#feedByBridge.set(bridge, feed);
-    return feed;
-  }
-}
-
-/** The feeds this window's bridges have handed out. */
-const sessionListFeeds = new SessionListFeeds();
+/** The session list shared by readers of this bridge. */
+export const sessionDirectoryFeedFor: (bridge: PlatformBridge) => SessionDirectoryFeed =
+  new BridgeFeeds(sessionListFeedOver).feedFor;
 
 function sessionListFeedOver(bridge: PlatformBridge): SessionDirectoryFeed {
   const clock = new RealClock();

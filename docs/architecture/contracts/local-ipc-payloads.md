@@ -48,6 +48,7 @@ The grammar rejects:
 | Method | Procedure type | Notes |
 | --- | --- | --- |
 | `session.create` | `mutation` | Materialize new session row + emit `session.created`. |
+| `session.create.read` | `query` | Look up the session made by an unanswered create key, or return null. |
 | `session.read` | `query` | Resolve session by id. |
 | `session.event.subscribe` | `subscription` (`SubscribeAcknowledgmentResponse`, then `SessionStreamFrame` notifications) | Event stream that catches up, then follows. |
 

@@ -1,5 +1,11 @@
+import { createElement, lazy, Suspense } from "react";
+import { draftConversation } from "#renderer/registries/composer/registry.js";
 import { type PaneRegistry } from "#renderer/registries/panes/registry.js";
 import { TRANSCRIPT_OWNER } from "./screens.js";
+
+const DraftConversation = lazy(async () => ({
+  default: (await import("../queue/components/DraftConversation.js")).DraftConversation,
+}));
 
 /**
  * Claim the pane layout's `transcript` kind. The body mounts with no close handler: closing is
@@ -7,6 +13,11 @@ import { TRANSCRIPT_OWNER } from "./screens.js";
  * can perform is left out rather than drawn disabled.
  */
 export function registerTranscriptPanes(registry: PaneRegistry): void {
+  draftConversation.register({
+    owner: TRANSCRIPT_OWNER,
+    render: (messages) =>
+      createElement(Suspense, { fallback: null }, createElement(DraftConversation, { messages })),
+  });
   registry.register({
     kind: "transcript",
     owner: TRANSCRIPT_OWNER,

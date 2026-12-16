@@ -39,21 +39,6 @@ export type WorkflowStepAgentResolutionRefusedDetails =
       modelId: string | null;
     }
   | {
-      reason: "effortUnsupported";
-      /**
-       * The definition.
-       */
-      definitionId: AgentDefinitionId | null;
-      /**
-       * The stored effort.
-       */
-      effort: string;
-      /**
-       * The model's efforts.
-       */
-      effortLevels: string[];
-    }
-  | {
       reason: "accountUnavailable";
       /**
        * The definition.

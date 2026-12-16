@@ -9,8 +9,8 @@ import type { Keybinding } from "../keybinding.js";
  * `transcriptHoldsRunGroup`, whether the window's transcript holds a run group, `paneFocused`,
  * whether the window's focus is in one of a session's panes, and `commandCanMoveToBackground`,
  * whether the open session's lead waits on a command its provider offers to move to the background
- * or on a helper in the foreground. The types below derive from it, so a new key is a compile
- * error until every context builder supplies it.
+ * or on a helper in the foreground. `canInitializeGit` marks a palette opened on a plain folder.
+ * Every context builder supplies every key.
  */
 export const WHEN_CLAUSE_KEYS = [
   "sessionActive",
@@ -21,6 +21,7 @@ export const WHEN_CLAUSE_KEYS = [
   "transcriptHoldsRunGroup",
   "paneFocused",
   "commandCanMoveToBackground",
+  "canInitializeGit",
 ] as const;
 
 /** One key of the window's `when` vocabulary. */

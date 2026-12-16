@@ -9,8 +9,8 @@ use crate::project::{
     ProjectList, ProjectRenameRequest, ProjectSetupUpdateRequest, ProjectStateChangeRequest,
 };
 use crate::repo::clone::{
-    ProjectCloneAnswerRequest, ProjectCloneFolderReadResponse, ProjectCloneRequest,
-    ProjectCloneStartRequest, ProjectCloneStartResponse, ProjectCloneStatus,
+    ProjectCloneAnswerRequest, ProjectCloneFolderReadRequest, ProjectCloneFolderReadResponse,
+    ProjectCloneRequest, ProjectCloneStartRequest, ProjectCloneStartResponse, ProjectCloneStatus,
 };
 use crate::repo::folders::{
     MachineFolderListRequest, MachineFolderListResponse, RepoMountAttachRequest,
@@ -59,6 +59,18 @@ methods! {
             result: RepoMountReadResponse,
             refusals: [RepoMountNotFound, RepoMountRootResolutionFailed],
         },
+        /// Initializes Git in a plain project and reports the same mount with its Git identity.
+        RepoMountGitInitialize = mutation "repoMount.git.initialize" {
+            mutating: true,
+            params: RepoMountRequest,
+            result: RepoMountReadResponse,
+            refusals: [
+                RepoMountNotFound,
+                RepoMountGitAlreadyInitialized,
+                RepoMountGitInitializeFailed,
+                RepoMountRootResolutionFailed,
+            ],
+        },
         /// Every folder the service can reach.
         RepoMountList = query "repoMount.list" {
             mutating: false,
@@ -100,7 +112,6 @@ methods! {
                 RepoMountRootResolutionFailed,
                 RepoMountAlreadyAttached,
                 RepoMountRepositoryDiffers,
-                RepoMountRepositoryUnknown,
                 RepoMountDistributionNotFound,
             ],
         },
@@ -228,9 +239,12 @@ methods! {
         /// Where a clone goes, and why.
         ProjectCloneFolderRead = query "project.clone.folder.read" {
             mutating: false,
-            params: EmptyPayload,
+            params: ProjectCloneFolderReadRequest,
             result: ProjectCloneFolderReadResponse,
-            refusals: [ProjectCloneUnavailable, RepoMountDistributionNotFound],
+            refusals: [
+                ProjectCloneUnavailable, RepoMountDistributionNotFound,
+                RepoMountRootResolutionFailed, ProjectNotFound,
+            ],
         },
         /// Pulls a cloned project's large files.
         ProjectLargeFilePull = mutation "project.largeFile.pull" {

@@ -18,11 +18,9 @@ pub(crate) enum WorkspaceRefusal {
         /// The workspace asked for.
         workspace_id: WorkspaceId,
     },
-    /// A worktree was asked of a chat's managed workspace, which offers only its own root
-    /// (`workspace.modeUnsupported`).
+    /// A chat or a plain project offers only its bound root (`workspace.modeUnsupported`).
     #[error(
-        "execution mode {} is unavailable on this repo mount: a chat's managed workspace offers \
-         only its own root",
+        "execution mode {} is unavailable on this mount, which offers only its own root",
         <&'static str>::from(*.execution_mode)
     )]
     ModeUnsupported {

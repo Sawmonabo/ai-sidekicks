@@ -259,8 +259,11 @@ impl RunQueue {
     ) -> Result<ProviderCut, ConversationCutError> {
         let read = |message: &AskedMessage| {
             // A read cuts nothing, so it restarts nothing.
-            driver_of(reach)
-                .read_rewind_target(message.rewind_params(session_id, &binding_id, false))
+            driver_of(reach).read_rewind_target(message.rewind_params(
+                session_id,
+                &binding_id,
+                false,
+            ))
         };
         let presence = read(&reach.cut_target).await.map_err(QueueError::from)?;
         match presence {
@@ -346,11 +349,10 @@ impl RunQueue {
             .read_cut_reach(session_id, reach, binding_id, &companions.check)
             .await?;
         let driver = Arc::clone(driver_of(reach));
-        let rewind = reach.cut_target.rewind_params(
-            session_id,
-            &cut_reach.binding.id,
-            is_restart_agreed,
-        );
+        let rewind =
+            reach
+                .cut_target
+                .rewind_params(session_id, &cut_reach.binding.id, is_restart_agreed);
         let mut fork = None;
         if provider_cut == ProviderCut::ToMake {
             // The draft's words come from the daemon's own queue items, never the provider's.

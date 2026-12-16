@@ -162,11 +162,6 @@
         "src/renderer/src/lib/reads/rows-phase.ts",
         // The Preview pane's handback: which chords the page claims, told to the page host.
         "src/renderer/src/features/preview/handback/chord/mirror.ts",
-        // Attaching a folder by path, for the session strip's `Attach a repo` and `Open folder…`.
-        "src/renderer/src/features/repos/mounts/attach/AttachRepositoryDialog.tsx",
-        "src/renderer/src/features/repos/mounts/attach/form.ts",
-        // The attach dialog's controller hook, for the same two acts.
-        "src/renderer/src/features/repos/mounts/attach/hooks/useAttachController.ts",
         // Repository mounts and workspace rows in the attached-folders list.
         "src/renderer/src/features/repos/mounts/components/MountList.tsx",
         "src/renderer/src/features/repos/mounts/components/MountCard.tsx",
@@ -179,29 +174,9 @@
         // What the git host reports about a pull request, for the Pull request tab's header,
         // check rows and review list.
         "src/renderer/src/features/repos/mounts/hosting-status.ts",
-        // The sessions list: its rows, what it says with no sessions, and its header line when a
-        // refresh goes unanswered.
-        "src/renderer/src/features/sessions/components/SessionList.tsx",
-        "src/renderer/src/features/sessions/components/SessionListNothing.tsx",
-        "src/renderer/src/features/sessions/components/SessionRowGroup.tsx",
-        "src/renderer/src/features/sessions/rows/list-degradation.ts",
-        "src/renderer/src/features/sessions/rows/session-directory-rows.ts",
-        // The session header's title read and its fixture answer.
-        "src/renderer/src/features/sessions/header/hooks/useSessionHeaderRead.ts",
-        "src/renderer/src/services/daemon/session/identity.fixture.ts",
-        "src/renderer/src/services/daemon/session/summary.ts",
         // A saved workflow's row in the Workflows tab's table of definitions.
         "src/renderer/src/features/workflows/definitions/components/DefinitionListItem.tsx",
         "src/renderer/src/features/workflows/definitions/rows.ts",
-        // The window's one attention read, for the rail's bell, its Notifications list and the
-        // sessions list.
-        "src/renderer/src/store/attention/AttentionProvider.tsx",
-        // The attention provider retries failed directory reads on focus.
-        "src/renderer/src/store/session/directory/useRereadFailedDirectoryOnWindowFocus.ts",
-        "src/renderer/src/store/attention/hooks/useAttention.ts",
-        // What the Notifications list says of the attention read when a later read changes it.
-        "src/renderer/src/layout/NotificationsList/hooks/useAttentionSettlementAnnouncement.ts",
-        "src/renderer/src/layout/NotificationsList/attention-sentences.ts",
         // The Notifications page's notice when the system denies notifications.
         "src/renderer/src/features/settings/pages/notifications/components/NotificationPermissionNotice.tsx",
         // The operating-system notification permission fold, which moves to main beside the

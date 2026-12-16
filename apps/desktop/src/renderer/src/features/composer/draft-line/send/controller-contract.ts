@@ -4,11 +4,12 @@
 
 import type { SubjectScopedSource } from "#renderer/hooks/subject-scoped/useSubjectScopedState.js";
 import type { Clock } from "#renderer/lib/clock.js";
+import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { DraftStore } from "#renderer/store/drafts.js";
 import type { ComposerRequests } from "#renderer/store/session/composer-requests.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
+import type { ComposerStaging } from "../../attachments/staging.js";
 import type { ComposerHeldDraft } from "../../held-draft/holder.js";
 import type { ComposerTarget } from "../../target.js";
 import type { CommandExecutor } from "../../types.js";
@@ -38,14 +39,14 @@ export interface SendControllerDependencies {
   readonly draftStore: DraftStore;
   /** What rides with the words, taken at the press and put back if the send comes back. */
   readonly heldDraft: ComposerHeldDraft;
+  readonly staging?: ComposerStaging | undefined;
+  readonly waitForProject?: (() => Promise<DaemonReply<void>>) | undefined;
   /** The session the composer sends into, whose transcript draws each message from the press. */
   readonly sessionStore: SessionStore;
   /** The clock a message's time and a failed send's are read from. */
   readonly clock: Clock;
   /** The line's caret, taken at the press and put back if the send comes back. */
   readonly lineCaret: DraftLineCaret;
-  /** Hands a failed send's refusal to the frame, which raises a banner for one that takes one. */
-  readonly raiseRefusalBanner: (refusal: Refusal) => void;
   /**
    * Whether a name is a registered console command. Supplied with `commandExecutor` by the
    * command zone: a recognizer without an executor intercepts into a refusal.

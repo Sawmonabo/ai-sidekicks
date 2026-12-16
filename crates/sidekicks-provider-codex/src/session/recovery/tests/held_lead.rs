@@ -79,7 +79,6 @@ async fn a_persons_restart_carries_the_held_leads_answers_in_place() {
         answer_steers: session.answer_steers(),
         released: None,
     };
-    let settings = session.task.record.thread_settings.clone();
     let mut turn_starts: Vec<Value> = Vec::new();
     let script = &mut session.scripted.script;
     let service_side = async {
@@ -87,8 +86,9 @@ async fn a_persons_restart_carries_the_held_leads_answers_in_place() {
             let sent = script.next_sent().await;
             let answer = match sent["method"].as_str() {
                 Some("config/read") => json!({"config": {}, "origins": {}, "layers": []}),
+                Some("configRequirements/read") => json!({"requirements": null}),
                 Some("thread/resume") => {
-                    let mut reply = fork_reply(TEST_THREAD, &settings);
+                    let mut reply = fork_reply(TEST_THREAD, &sent);
                     reply["thread"]["status"] = json!({"type": "idle"});
                     reply
                 }

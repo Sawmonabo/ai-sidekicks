@@ -4,7 +4,7 @@
 //! helper's interrupt and its pause or continue, and the stop of every agent the session
 //! dispatched, which sweeps its tree.
 
-use sidekicks_contracts::run::events::{InterventionActor, InterventionDeviceActor};
+use sidekicks_contracts::run::events::InterventionDeviceActor;
 use sidekicks_ipc::registry::{HandlerContext, HandlerError};
 
 pub(crate) mod child;
@@ -23,8 +23,7 @@ struct CallingDeviceIsDaemon;
 pub(super) fn calling_person(
     context: &HandlerContext,
     method: &'static str,
-) -> Result<InterventionActor, HandlerError> {
-    let actor = InterventionDeviceActor::new(context.calling_device(method)?)
-        .ok_or_else(|| HandlerError::Internal(Box::new(CallingDeviceIsDaemon)))?;
-    Ok(InterventionActor::Device(actor))
+) -> Result<InterventionDeviceActor, HandlerError> {
+    InterventionDeviceActor::new(context.calling_device(method)?)
+        .ok_or_else(|| HandlerError::Internal(Box::new(CallingDeviceIsDaemon)))
 }

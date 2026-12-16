@@ -1,20 +1,11 @@
-//! A Claude Code turn that settled on its terminal frame: the output speed it ran at is settled,
-//! the session's own `/compact`'s turn ends its compaction's wait uncompacted with Claude Code's
-//! words for why where its compaction did not already apply it (a drop of that command before its
-//! turn started, which no turn follows, ends the wait on the stream instead), and helper starts
-//! the turn held are let go. It releases no turn hold: the process's reader released the lead's
-//! at the `result` that ended the turn, a command's only at that command's own `result`, and a
-//! run another caller started since keeps the hold it took. A move parked for the turn is started
-//! after it by the session's restarts, which read the hold themselves.
+//! Settles a turn's output speed and any pending compaction once its last frame arrives.
 
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 
 use sidekicks_provider::compaction_wait::{CompactionTurnEnd, PendingCompactionRegistry};
 use sidekicks_provider::port::run_host::RunHost;
-use sidekicks_std::mutex_lock::lock;
 
 use crate::handshake_register::ClaudeHandshakeRegister;
-use crate::hooks::helper_limit::{ClaudeHelperLimit, answer_admitted_starts};
 use crate::session::state::LiveClaudeSession;
 
 /// What a turn's settlement settles through.
@@ -23,8 +14,6 @@ pub(crate) struct ClaudeTurnSettlement {
     pub(crate) handshakes: Arc<ClaudeHandshakeRegister>,
     /// The run engine, which records that output speed.
     pub(crate) engine: Arc<dyn RunHost>,
-    /// Each session's helper limit and the starts it holds.
-    pub(crate) helpers: Arc<Mutex<ClaudeHelperLimit>>,
     /// The compaction waits, which the end of a compaction's own turn and the end of the session's
     /// own process settle.
     pub(crate) pending_compactions: PendingCompactionRegistry,
@@ -59,7 +48,5 @@ impl ClaudeTurnSettlement {
             self.pending_compactions
                 .observe_turn_end(&session_id.to_string(), compaction_end);
         }
-        let admitted = lock(&self.helpers).turn_ended(&session_id);
-        answer_admitted_starts(&session_id, admitted).await;
     }
 }

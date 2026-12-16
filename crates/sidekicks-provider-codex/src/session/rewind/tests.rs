@@ -512,6 +512,8 @@ async fn a_turn_start_racing_a_rewind_waits_until_the_revert_is_done() {
                     }],
                     client_message_ids: vec!["message-1".to_owned()],
                     model: None,
+                    larger_window: None,
+                    effort: None,
                     output_speed: None,
                     output_speed_for_turn: None,
                     output_schema: None,

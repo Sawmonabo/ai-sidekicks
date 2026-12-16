@@ -235,7 +235,9 @@ CREATE TABLE session_create_requests (
   execution_mode          TEXT NOT NULL CHECK(execution_mode IN ({execution_modes})),
   group_id                TEXT,
   provider_account_id     TEXT NOT NULL,
-  directory               TEXT
+  directory               TEXT,
+  permission_level        TEXT CHECK(permission_level IN ({permission_levels})),
+  session_mode            TEXT CHECK(session_mode IN ({session_modes}))
 ) STRICT;
 
 -- A project's sessions, which its rules reach, found by the project they were made in.

@@ -21,6 +21,7 @@ import {
 } from "@ai-sidekicks/contracts/workflow/run/failures";
 
 import { readFrozenRecord } from "./frozen-record.js";
+import type { ExtendedRefusal } from "./refusal/extensions.js";
 
 /** Each code root whose screen word differs from its wire spelling, cased as a line starts it. */
 const ROOT_WORDS: Readonly<Record<string, string>> = {
@@ -37,10 +38,23 @@ const CODE_LABELS: Readonly<Record<string, string>> = {
   [WORKFLOW_STEP_THREAD_FAILED_CODE]: "Step thread failed",
   [CONNECTION_UNAVAILABLE_CODE]: "Connection lost",
   [PROVIDER_ACCOUNT_NOT_AUTHENTICATED_CODE]: "Login expired",
-  // Cloning and resolving a folder's root are about the git repository, not the project.
   [PROJECT_CLONE_REFUSED_CODE]: "Repository clone refused",
-  "repoMount.rootResolutionFailed": "Repository root resolution failed",
+  "session.workingFolder.missing": "Working folder gone",
+  "session.workingFolder.identityMismatch": "Working folder is a different repository now",
+  "session.worktree.branchGone": "Worktree and branch gone",
+  "repoMount.rootResolutionFailed": "Folder unavailable",
+  "repoMount.notFound": "Working folder gone",
+  "repoMount.git.alreadyInitialized": "Git already initialized",
 };
+
+/**
+ * A cause with a plain label, for a short action failure that omits unfamiliar causes.
+ */
+export function knownRefusalCause(code: string, reason?: string): string | undefined {
+  return code === CONNECTION_UNAVAILABLE_CODE
+    ? refusalCause(code, reason, "")
+    : readFrozenRecord(CODE_LABELS, code);
+}
 
 /** The form the error contract registers a code in: a wire name, its words joined by case. */
 const REGISTERED_CODE_FORM = /^[a-z][a-zA-Z0-9]*(?:\.[a-z][a-zA-Z0-9]*){1,3}$/;
@@ -69,11 +83,46 @@ export function refusalWords(code: string, reason?: string): string | undefined 
  * app's own sentence for one it wrote. A call the connection refused reads `Not connected` where
  * it never left, as no link stood, and `Connection lost` otherwise.
  */
-export function refusalCause(code: string, reason: string | undefined, message: string): string {
+export function refusalCause(
+  code: string,
+  reason: string | undefined,
+  message: string,
+  cause?: string,
+): string {
+  // Git's cleaned failure is the message. A folder lookup carries its system cause separately.
+  if (code === "repoMount.git.initializeFailed") {
+    return message;
+  }
+  if (code === "repoMount.rootResolutionFailed" && cause !== undefined) {
+    return cause;
+  }
   if (code === CONNECTION_UNAVAILABLE_CODE) {
-    return NEVER_CONNECTED_REASONS.has(reason ?? "") ? "Not connected" : codeWords(code);
+    return connectionWords(reason);
   }
   return refusalWords(code, reason) ?? message;
+}
+
+/** A refused act names only the provider's own words or a known plain cause after the act. */
+export function refusedActWords(act: string, refusal: ExtendedRefusal): string {
+  const { code, reason, providerFailureDetail } = refusal;
+  const words = providerFailureDetail === undefined ? "" : providerSentences(providerFailureDetail);
+  const label = knownRefusalCause(code, reason);
+  const cause = words.length > 0 ? words : label;
+  return cause === undefined ? `Couldn't ${act}` : `Couldn't ${act} · ${cause}`;
+}
+
+function providerSentences(words: string): string {
+  const sentences = new Intl.Segmenter(undefined, { granularity: "sentence" });
+  return [...sentences.segment(words)]
+    .map(({ segment }) => segment.trim().replace(/\.$/, ""))
+    .filter((sentence) => sentence.length > 0)
+    .join(" · ");
+}
+
+function connectionWords(reason: string | undefined): string {
+  return NEVER_CONNECTED_REASONS.has(reason ?? "")
+    ? "Not connected"
+    : codeWords(CONNECTION_UNAVAILABLE_CODE);
 }
 
 /** The reasons a call that never left gives: no link stood to send it on. */

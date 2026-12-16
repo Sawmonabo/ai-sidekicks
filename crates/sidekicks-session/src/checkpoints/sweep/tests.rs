@@ -128,6 +128,7 @@ async fn a_deleted_runs_objects_go_and_every_capture_the_store_holds_stays_whole
                 None,
                 &CheckoutCaptureInput {
                     owner_folder: owner.clone(),
+                    is_plain: false,
                     execution_root: repository.clone(),
                     checkout_root: repository.clone(),
                     lineage_id: workspace_mount_id(),

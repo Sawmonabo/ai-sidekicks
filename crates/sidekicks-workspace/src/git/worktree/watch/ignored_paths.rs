@@ -124,6 +124,7 @@ pub(super) async fn read_ignored_paths(
 pub(super) struct TreeCoverage {
     ignored: IgnoredPaths,
     is_linked_tree: bool,
+    is_plain: bool,
 }
 
 impl TreeCoverage {
@@ -133,6 +134,17 @@ impl TreeCoverage {
         Self {
             ignored,
             is_linked_tree,
+            is_plain: false,
+        }
+    }
+
+    /// A plain folder has no ignore rules. Keep the Git entry during initialization too,
+    /// since a directory creation can be reported before Git writes its HEAD.
+    pub(super) fn plain() -> Self {
+        Self {
+            ignored: IgnoredPaths::default(),
+            is_linked_tree: false,
+            is_plain: true,
         }
     }
 
@@ -142,7 +154,8 @@ impl TreeCoverage {
         if let Some(Component::Normal(first)) = components.next()
             && first == OsStr::new(GIT_ENTRY_NAME)
         {
-            return self.is_linked_tree && components.next().is_none();
+            return (self.is_linked_tree || self.is_plain) && components.next().is_none()
+                || self.is_plain && relative_path.ends_with(HEAD_FILE_NAME);
         }
         !self.ignored.holds(relative_path)
     }

@@ -71,6 +71,7 @@ export async function keepWindows(
 /** The address a window is kept on, or `undefined` where it is kept with none. */
 function keptAddressOf(route: AppRoute): string | undefined {
   switch (route.kind) {
+    case "draft":
     case "not-found":
     case "pane-harness":
       return undefined;
@@ -107,5 +108,7 @@ function keptRouteOf(address: unknown): AppRoute {
     return DEFAULT_ROUTE;
   }
   const route = parseRoute(address);
-  return route.kind === "not-found" || route.kind === "pane-harness" ? DEFAULT_ROUTE : route;
+  return route.kind === "not-found" || route.kind === "pane-harness" || route.kind === "draft"
+    ? DEFAULT_ROUTE
+    : route;
 }

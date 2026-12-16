@@ -119,9 +119,19 @@ export type ProviderUpdateRequest =
        */
       provider: ProviderId;
       /**
-       * The limit, or `null` for none.
+       * The limit, or `null` for the provider's own.
        */
       helpersAtOnce: number | null;
+    }
+  | {
+      /**
+       * The provider.
+       */
+      provider: ProviderId;
+      /**
+       * The limit, or `null` for the provider's own. One layer allows no nesting.
+       */
+      helperDepth: number | null;
     }
   | {
       /**
@@ -351,8 +361,7 @@ export interface ProviderBuiltInTool {
  * One provider's section as `provider.list` reads it, one per registered driver: the fixed facts
  * its driver declares, the moves to the background it can make, whether it can compact on the
  * person's ask, the rows every provider offers, and the rows and session options its driver
- * declares with their live values. `helpersAtOnce` is `null` for no limit and `0` for none; the
- * compaction bound is `null` until the provider has been read.
+ * declares with their live values. A `null` helper limit follows the provider's own setting.
  */
 export interface ProviderSection {
   /**
@@ -415,9 +424,13 @@ export interface ProviderSection {
    */
   availableForNewSessions: boolean;
   /**
-   * How many helpers run at once: `null` for no limit, `0` for none.
+   * How many helpers run at once. A `0` runs none.
    */
   helpersAtOnce: number | null;
+  /**
+   * Layers below the lead, absent where the provider offers no depth setting.
+   */
+  helperDepth?: number | null;
   /**
    * Whether it can move a running command the agent waits on to the background, as its
    * recorded capabilities declare; `false` until the provider has been read.

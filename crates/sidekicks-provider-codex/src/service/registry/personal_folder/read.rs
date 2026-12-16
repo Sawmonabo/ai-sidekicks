@@ -32,9 +32,7 @@ pub(crate) enum PersonalFolderRead {
     /// Codex's config write, served as a read is, which lands in the person's own folder even
     /// where it is absent, Codex then making it.
     Write,
-    /// A read that starts a throwaway conversation, the machine probe's or the settings' posture,
-    /// which must unload as its connection drops: only the terminal service, or a transient one
-    /// that unloads at once.
+    /// The machine probe starts a conversation that must unload as its connection drops.
     Probe,
 }
 

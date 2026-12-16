@@ -126,8 +126,8 @@ describe("AppFrame — a failed screen does not survive a route change", () => {
       </AppFrame>,
       { wrapper: liveBridgeWrapper() },
     );
-    expect(screenFailureCard(container)?.textContent).toContain("stopped rendering.");
-    expect(liveRegionText(container, "assertive")).toBe("The sessions list stopped rendering.");
+    expect(screenFailureCard(container)?.textContent).toContain("Couldn't load sessions");
+    expect(liveRegionText(container, "assertive")).toBe("Couldn't load sessions");
 
     rerender(
       <AppFrame {...frameProps(SETTINGS_ROUTE)}>

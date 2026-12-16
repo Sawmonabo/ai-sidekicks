@@ -23,7 +23,6 @@ use crate::session::recovery::in_place_resume::{
 use crate::session::recovery::never_left;
 use crate::session::test_fixture::messages::{fork_reply, no_turns};
 use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
-use crate::thread::settings::CodexThreadSettings;
 use crate::transport::connection::scripted_service::ScriptedService;
 
 /// The helper's conversation.
@@ -45,7 +44,7 @@ async fn a_helper_held_through_two_moves_reopens_on_the_last_service_alone() {
     last.report_version("codex-cli 0.163.0");
     start_helper(&mut session, HELPER_THREAD).await;
     let session_id = session.task.record.session_id;
-    let settings = session.task.record.thread_settings.clone();
+    last.add_session_environments(session_id);
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let establishment = Arc::new(session.establishment(folder.path()));
     let tasks = TaskTracker::new();
@@ -74,7 +73,7 @@ async fn a_helper_held_through_two_moves_reopens_on_the_last_service_alone() {
     let (mut task, dependencies) = session.task.split();
     let (outcome, _routed) = tokio::select! {
         resumed = resume_codex_session_in_place(&mut task, dependencies, first) => resumed,
-        () = serve_resumes(&mut session.scripted.script, &settings, &mut resumed_on_middle) => {
+        () = serve_resumes(&mut session.scripted.script, &mut resumed_on_middle) => {
             unreachable!("the service answers until the resume ends")
         }
     };
@@ -112,7 +111,7 @@ async fn a_helper_held_through_two_moves_reopens_on_the_last_service_alone() {
     });
     tokio::select! {
         () = session.task.handle(stale_reopen) => {}
-        () = serve_resumes(&mut session.scripted.script, &settings, &mut resumed_on_middle) => {
+        () = serve_resumes(&mut session.scripted.script, &mut resumed_on_middle) => {
             unreachable!("the service answers until the call ends")
         }
     }
@@ -123,7 +122,10 @@ async fn a_helper_held_through_two_moves_reopens_on_the_last_service_alone() {
     let (mut task, dependencies) = session.task.split();
     let (outcome, _routed) = tokio::select! {
         resumed = resume_codex_session_in_place(&mut task, dependencies, second) => resumed,
-        () = serve_resumes(&mut last.script, &settings, &mut resumed_on_last) => {
+        () = serve_resumes(&mut session.scripted.script, &mut resumed_on_middle) => {
+            unreachable!("the registered service answers the settings reads")
+        }
+        () = serve_resumes(&mut last.script, &mut resumed_on_last) => {
             unreachable!("the service answers until the resume ends")
         }
     };
@@ -133,7 +135,10 @@ async fn a_helper_held_through_two_moves_reopens_on_the_last_service_alone() {
         .answer(&unloaded, &json!({"data": [], "nextCursor": null}));
     tokio::select! {
         () = session.task.handle_next() => {}
-        () = serve_resumes(&mut last.script, &settings, &mut resumed_on_last) => {
+        () = serve_resumes(&mut session.scripted.script, &mut resumed_on_middle) => {
+            unreachable!("the account registry also answers the helper's permission reads")
+        }
+        () = serve_resumes(&mut last.script, &mut resumed_on_last) => {
             unreachable!("the service answers until the reopen ends")
         }
     }
@@ -149,17 +154,14 @@ async fn a_helper_held_through_two_moves_reopens_on_the_last_service_alone() {
 
 // Answers a service's requests as a resume in place and a helper's reopen send them, keeping the
 // conversation of each helper reopened, until the caller stops polling.
-async fn serve_resumes(
-    script: &mut ScriptedService,
-    settings: &CodexThreadSettings,
-    helper_resumes: &mut Vec<Value>,
-) {
+async fn serve_resumes(script: &mut ScriptedService, helper_resumes: &mut Vec<Value>) {
     loop {
         let sent = script.next_sent().await;
         let thread_id = sent["params"]["threadId"].clone();
         let answer = match sent["method"].as_str() {
             Some("config/read") => json!({"config": {}, "origins": {}, "layers": []}),
-            Some("thread/resume") if thread_id == TEST_THREAD => fork_reply(TEST_THREAD, settings),
+            Some("configRequirements/read") => json!({"requirements": null}),
+            Some("thread/resume") if thread_id == TEST_THREAD => fork_reply(TEST_THREAD, &sent),
             Some("thread/resume") => {
                 helper_resumes.push(thread_id.clone());
                 json!({

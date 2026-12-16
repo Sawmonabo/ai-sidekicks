@@ -122,7 +122,7 @@ impl WorkspaceService {
     ) -> Result<(), WorkspaceServiceError> {
         let row = self.require_workspace_row(workspace_id).await?;
         let mount = self.require_attached_mount(row.repo_mount_id).await?;
-        assert_mode_offered(target_mode, mount.managed_session_id.is_some())?;
+        assert_mode_offered(target_mode, &mount)?;
         // The precise refusal before the compare-and-swap, which can only say the row moved.
         refuse_illegal_predecessor(
             &row,

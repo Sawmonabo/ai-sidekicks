@@ -49,16 +49,13 @@ use crate::delivery::stream::daemon_ends::ClaudeStreamDialogPorts;
 use crate::delivery::stream::{ClaudeDeliveryStream, ClaudeSessionStream, ClaudeSessionStreams};
 use crate::goals::ClaudeGoalCommands;
 use crate::goals::endings::ClaudeGoalEndings;
-use crate::hooks::callbacks::helper_calls::{
-    route_helper_start, route_helper_wake, route_message_target,
-};
+use crate::hooks::callbacks::helper_calls::{route_helper_start, route_message_target};
 use crate::hooks::callbacks::{
     ClaudeHelperEffort, ClaudeRequestRoute, ClaudeToolCapture, answer_background_work_check,
     answer_claude_request, route_claude_request,
 };
 use crate::hooks::command_capture::{ClaudeCommandOwner, ClaudeCommandWindows};
 use crate::hooks::edit_checkpoint::keep_copy_then_answer;
-use crate::hooks::helper_limit::{ClaudeCountedProcess, ClaudeHelperLimit, answer_admitted_starts};
 use crate::hooks::helper_steers::ClaudeHelperSteers;
 use crate::hooks::hold_renewal::arm_hold_renewal;
 use crate::hooks::pause::{ClaudeHookAnswer, ClaudeRunPauses};
@@ -104,8 +101,6 @@ pub(crate) struct ClaudeSessionTaskServices {
     pub(crate) prompts: Arc<Mutex<ClaudeSentPrompts>>,
     /// Every session's pauses.
     pub(crate) pauses: Arc<Mutex<ClaudeRunPauses>>,
-    /// Every session's helper limit.
-    pub(crate) helpers: Arc<Mutex<ClaudeHelperLimit>>,
     /// The words waiting for each running helper.
     pub(crate) helper_steers: Arc<Mutex<ClaudeHelperSteers>>,
     /// The interventions, which hold the steers a `Send now` keeps back.
@@ -310,6 +305,10 @@ impl ClaudeSessionTask {
                 .observe_lead_frame(session_id, frame_kind, text)
                 .await;
             if let Some(handshake) = &observation.handshake {
+                services
+                    .controls
+                    .observe_sandbox(live, handshake.sandbox_enabled)
+                    .await;
                 if let Some(servers) = &handshake.mcp_servers {
                     live.report_mcp_servers(servers, frame_kind);
                 }
@@ -318,21 +317,12 @@ impl ClaudeSessionTask {
                     .keep_memory_stores(session_id, handshake.memory_stores.clone());
             }
         }
-        // A helper's end, or a counted call answered with no helper started, frees the starts the
-        // helper limit held behind it, on this process or a copy of the session.
-        let admitted = lock(&services.helpers).observe_lifecycle(
-            &session_id,
-            ClaudeCountedProcess::Session,
-            &routed.routed.helper_lifecycle,
-            &observation.answered_call_ids,
-        );
         for emission in &routed.routed.helper_lifecycle {
             if emission.event_type == SubagentLifecycleEventType::Completed {
                 let helper = ClaudeCommandOwner::Helper(emission.subagent_id.clone());
                 self.close_remaining_commands(&helper);
             }
         }
-        answer_admitted_starts(&session_id, admitted).await;
         let lead_costs = (observation.subagent_id.is_none())
             .then(|| observation.model_costs.clone())
             .flatten();
@@ -406,7 +396,6 @@ impl ClaudeSessionTask {
             &session_id,
             level,
             &mut lock(&services.pauses),
-            &mut lock(&services.helpers),
             &mut lock(&services.helper_steers),
         );
         // Answered first, so the report never holds the helper's call back.
@@ -453,12 +442,8 @@ impl ClaudeSessionTask {
         }
     }
 
-    // Answers, holds or hands on one request as its route says; a helper start's, a message
-    // target's or a helper wake's check settles into an answer or a hold, taken in its turn, and a
-    // send check into an answer. An edit's copy or a command's open, and its answer, are spawned,
-    // so the task takes its next arrival meanwhile; the spawned answer ends at its write, failing
-    // as any late answer does. A post-tool hook takes its window first, then is answered, and the
-    // window's close is spawned.
+    // Async checks feed their answer or hold back through the same routes. Edit and command
+    // capture run separately so this task can handle the next arrival.
     async fn take_route(&mut self, route: ClaudeRequestRoute) {
         let services = Arc::clone(&self.services);
         let live = &self.live;
@@ -507,25 +492,6 @@ impl ClaudeSessionTask {
                     request_id,
                     agent_id,
                     to,
-                )
-                .await;
-                Box::pin(self.take_route(settled)).await;
-            }
-            ClaudeRequestRoute::CheckHelperWake {
-                request_id,
-                agent_id,
-                tool_use_id,
-                to,
-            } => {
-                let settled = route_helper_wake(
-                    services.agent_tree_lookup.port().cloned(),
-                    &services.pauses,
-                    &services.helpers,
-                    &session_id,
-                    request_id,
-                    agent_id.as_deref(),
-                    &tool_use_id,
-                    &to,
                 )
                 .await;
                 Box::pin(self.take_route(settled)).await;
@@ -688,14 +654,7 @@ impl ClaudeSessionTask {
                 answer_claude_request(&*live.channel, &session_id, account, request_id, &answer)
                     .await;
             }
-            // A withdrawn helper call starts no helper, whichever of its hooks was withdrawn.
-            ClaudeRequestRoute::Withdrawn {
-                request_id,
-                held_call_id,
-            } => {
-                if let Some(call_id) = held_call_id {
-                    self.stream.forget_helper_call(&call_id);
-                }
+            ClaudeRequestRoute::Withdrawn { request_id } => {
                 self.stream.forget_helper_call_of_request(&request_id);
                 let withdrawal = ClaudeInboundRequestEvent::Cancel { request_id };
                 Box::pin(self.take_route(ClaudeRequestRoute::Forward(withdrawal))).await;
@@ -828,10 +787,6 @@ impl ClaudeSessionTask {
         services.controls.forget_process(session_id).await;
         lock(&services.prompts).forget_session(session_id);
         lock(&services.pauses).forget_session(&session_id);
-        // A copy's start the gone process's helpers held back may start now.
-        let admitted =
-            lock(&services.helpers).forget_process(&session_id, ClaudeCountedProcess::Session);
-        answer_admitted_starts(&session_id, admitted).await;
         if let Some(live) = slots.release_exited(session_id, &self.live.channel) {
             services.restarts.process_exited(live, exit).await;
         }

@@ -429,7 +429,7 @@ impl RunSetupGate for RefusingGate {
 fn posture_at(level: PermissionLevel, git_folder: &Path) -> ExecutionPosture {
     compose_execution_posture(
         level,
-        FilesystemPath::new(git_folder.to_string_lossy().into_owned()).expect("a valid path"),
+        Some(FilesystemPath::new(git_folder.to_string_lossy().into_owned()).expect("a valid path")),
     )
 }
 

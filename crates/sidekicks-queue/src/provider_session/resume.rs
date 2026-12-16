@@ -41,10 +41,12 @@ use sidekicks_session::idle_sleep::kept_schedules::read_session_schedules;
 use sidekicks_session::idle_sleep::openings::{
     SessionProcessWaker, SessionStartTurn, take_start_turn,
 };
+use sidekicks_session::run::agent::SessionLead;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_session::run::stored_leg::{read_lead_leg, read_session_leg};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 
+use crate::provider_session::account_starts::StartAccountHold;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::held_run_continue::{ClaimedContinue, ContinuedWords};
 use crate::provider_session::resumed_runs::ResumedRuns;
@@ -60,8 +62,8 @@ pub struct ComposedResume {
     pub params: ResumeSessionParams,
     // The posture of the level the session stands at.
     execution_posture: ExecutionPosture,
-    // The git folder each level's posture is built on.
-    git_folder: FilesystemPath,
+    // The common git folder, absent for a plain project.
+    git_folder: Option<FilesystemPath>,
     // Opens the function legs of a binding: called only by a relaunch that hands them to the
     // driver, since each call opens a status leg.
     function_legs_for: Arc<dyn Fn(&RuntimeBindingId) -> ResumeFunctionLegs + Send + Sync>,
@@ -92,7 +94,39 @@ enum Relaunch {
     Continue,
 }
 
+/// The lead's own stored conversation and its resume material for a driver or a side question.
+pub struct StoredResume {
+    /// The binding of the session's newest conversation.
+    pub binding_id: RuntimeBindingId,
+    /// That conversation, composed as a resume of it is.
+    pub resume: ResumeSessionParams,
+}
+
 impl ProviderSessions {
+    /// Composes the lead's conversation on its current provider, if any. A failed read or
+    /// composition reaches the caller before a driver can resume or fork it.
+    pub async fn read_stored_resume(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<StoredResume>, ProviderSessionError> {
+        let Some(leg) = read_lead_leg(
+            &self.deps.pool,
+            self.deps.read_damaged_from_sequence.as_ref(),
+            session_id,
+        )
+        .await?
+        else {
+            return Ok(None);
+        };
+        let ComposedResume { params, .. } = self
+            .compose_resume(session_id, &leg, mint_runtime_binding_id(), None)
+            .await?;
+        Ok(Some(StoredResume {
+            binding_id: leg.id,
+            resume: params,
+        }))
+    }
+
     /// The resume of `session_id`'s conversation from its stored `leg` under `binding_id`,
     /// composed from the session's lead as it stands now on the account the leg ran on, at the
     /// level it stands at, in the mode it was last moved to, with the timed fires the idle sleep
@@ -107,12 +141,15 @@ impl ProviderSessions {
         session_id: SessionId,
         leg: &RuntimeBinding,
         binding_id: RuntimeBindingId,
+        lead: Option<SessionLead>,
     ) -> Result<ComposedResume, ProviderSessionError> {
         // The resume runs on the account the leg ran on, with the tool servers it stored, both read
         // back from its spawn record; a switch keeps that set current, so none is composed afresh.
+        let is_targeted = lead.is_some();
         let opening = self
             .compose(
                 session_id,
+                lead,
                 leg.spawn_config.provider_account_id.clone(),
                 OpeningToolServers::Stored(leg.spawn_config.tool_servers.clone()),
             )
@@ -129,11 +166,11 @@ impl ProviderSessions {
                 ))
             })
             .await?;
-        let params = compose_resume_session_params(
+        let mut params = compose_resume_session_params(
             session_id,
             opening.create_params.agent_id,
             leg,
-            binding_id.clone(),
+            binding_id,
             opening.create_params.model,
             opening.create_params.larger_window,
             opening.create_params.effort,
@@ -147,6 +184,9 @@ impl ProviderSessions {
             kept_schedules,
             live_runs,
         )?;
+        if is_targeted {
+            params.output_speed = opening.create_params.output_speed;
+        }
         Ok(ComposedResume {
             params,
             execution_posture,
@@ -218,7 +258,7 @@ impl ProviderSessions {
         relaunch: Relaunch,
         continued_words: Option<&ContinuedWords<'_>>,
     ) -> Result<ResumedSession, ProviderSessionError> {
-        let mut account_hold = None;
+        let mut account_hold: Option<StartAccountHold<'_>> = None;
         loop {
             let hold = self.deps.transition_lock.acquire(session_id).await;
             self.refuse_ended(session_id).await?;
@@ -230,7 +270,13 @@ impl ProviderSessions {
                     return Ok(ResumedSession::default());
                 }
             }
-            let Some(leg) = read_session_leg(&self.deps.pool, session_id).await? else {
+            let leg = match relaunch {
+                Relaunch::Restart => self.read_wake_leg(session_id).await?,
+                Relaunch::Resume | Relaunch::Continue => {
+                    read_session_leg(&self.deps.pool, session_id).await?
+                }
+            };
+            let Some(leg) = leg else {
                 let failed = ProviderSessionError::NoConversation { session_id };
                 return Err(if matches!(relaunch, Relaunch::Continue) {
                     self.answer_failed_continue(session_id, failed).await
@@ -239,11 +285,20 @@ impl ProviderSessions {
                 });
             };
             let account = &leg.spawn_config.provider_account_id;
-            if account_hold.as_ref().is_none_or(|(id, _)| id != account) {
+            if account_hold
+                .as_ref()
+                .is_none_or(|held| !held.covers(&leg.provider_name, account))
+            {
                 drop(hold);
                 drop(account_hold.take());
-                let guard = self.hold_start_account_free(session_id, account).await?;
-                account_hold = Some((leg.spawn_config.provider_account_id, guard));
+                account_hold = Some(
+                    self.hold_start_account_free(
+                        session_id,
+                        leg.provider_name,
+                        leg.spawn_config.provider_account_id,
+                    )
+                    .await?,
+                );
                 continue;
             }
             if matches!(relaunch, Relaunch::Restart)
@@ -257,7 +312,7 @@ impl ProviderSessions {
                     .await);
             }
             let started = self
-                .relaunch(session_id, leg, relaunch, continued_words)
+                .relaunch(session_id, leg, relaunch, continued_words, None)
                 .await;
             return match started {
                 Ok((opened, resumed)) => {
@@ -280,9 +335,10 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
         leg: RuntimeBinding,
+        lead: Option<SessionLead>,
     ) -> Result<ResumedSession, ProviderSessionError> {
         let (opened, resumed) = self
-            .relaunch(session_id, leg, Relaunch::Resume, None)
+            .relaunch(session_id, leg, Relaunch::Resume, None, lead)
             .await?;
         if let Some(opened) = opened {
             self.record_opened(session_id, opened);
@@ -308,6 +364,7 @@ impl ProviderSessions {
         leg: RuntimeBinding,
         relaunch: Relaunch,
         continued_words: Option<&ContinuedWords<'_>>,
+        lead: Option<SessionLead>,
     ) -> Result<(Option<OpenedSession>, ResumedSession), ProviderSessionError> {
         let minted_id = mint_runtime_binding_id();
         let ComposedResume {
@@ -316,7 +373,7 @@ impl ProviderSessions {
             git_folder,
             function_legs_for,
         } = self
-            .compose_resume(session_id, &leg, minted_id.clone())
+            .compose_resume(session_id, &leg, minted_id.clone(), lead)
             .await?;
         let driver = match self.deps.providers.lookup(&leg.provider_name) {
             Ok(driver) => driver,
@@ -650,7 +707,12 @@ impl ProviderSessions {
         Ok(if self.is_opened(session_id) {
             read_session_leg(&self.deps.pool, session_id).await?
         } else {
-            read_lead_leg(&self.deps.pool, session_id).await?
+            read_lead_leg(
+                &self.deps.pool,
+                self.deps.read_damaged_from_sequence.as_ref(),
+                session_id,
+            )
+            .await?
         })
     }
 
@@ -665,9 +727,13 @@ impl ProviderSessions {
             let Some(leg) = self.read_wake_leg(session_id).await? else {
                 return Ok(None);
             };
-            let account = leg.spawn_config.provider_account_id;
-            let guard = self.hold_start_account_free(session_id, &account).await?;
-            Ok::<_, ProviderSessionError>(Some((account, guard)))
+            self.hold_start_account_free(
+                session_id,
+                leg.provider_name,
+                leg.spawn_config.provider_account_id,
+            )
+            .await
+            .map(Some)
         };
         loop {
             let account_hold = match start_turn {
@@ -687,11 +753,14 @@ impl ProviderSessions {
             self.refuse_ended(session_id).await?;
             let leg = self.read_wake_leg(session_id).await?;
             self.refuse_stopping(session_id)?;
-            if account_hold.as_ref().map(|(id, _)| id)
-                != leg
-                    .as_ref()
-                    .map(|leg| &leg.spawn_config.provider_account_id)
-            {
+            let is_held = match (&account_hold, &leg) {
+                (None, None) => true,
+                (Some(held), Some(leg)) => {
+                    held.covers(&leg.provider_name, &leg.spawn_config.provider_account_id)
+                }
+                (None, Some(_)) | (Some(_), None) => false,
+            };
+            if !is_held {
                 if let Some(turn) = start_turn {
                     turn.pass_on();
                 }
@@ -706,7 +775,7 @@ impl ProviderSessions {
                 return Ok(driver.wake_session(session_id).await?);
             }
             let leg = leg.ok_or(ProviderSessionError::NoConversation { session_id })?;
-            let resumed = self.resume_leg(session_id, leg).await?;
+            let resumed = self.resume_leg(session_id, leg, None).await?;
             return Ok(if resumed.is_deferred {
                 SessionSleepState::Asleep
             } else {

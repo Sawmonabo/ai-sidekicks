@@ -11,18 +11,17 @@ import {
   AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE,
   type AgentQueueItemChangeRefusedReason,
 } from "@ai-sidekicks/contracts/run/queue";
-import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
+import { useLeadProviderName } from "#renderer/services/daemon/session/hooks/useLeadProviderName.js";
 
 import { useAnnounce } from "#renderer/hooks/announce/useAnnounce.js";
 import { useReorderDrag } from "#renderer/hooks/useReorderDrag.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
-import { useSessionStore } from "#renderer/store/session/hooks/useOpenSessionStore.js";
-import { selectTranscript } from "#renderer/store/session/selectors.js";
+import { HeldValueKey } from "#renderer/store/session/held-values.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
-import { drawsWaitingRow, waitingRowNounOf } from "../item-words.js";
+import { drawsWaitingRow, handBackOf, waitingRowNounOf } from "../item-words.js";
 import { reorderedQueueItemIds, type QueueMoveAnchor } from "../order.js";
-import { HANDED_BACK_LABEL, handedBackItemIdOf, type WaitingRow } from "../placement.js";
+import { handBackLabel, type WaitingRow } from "../placement.js";
 import type { QueueFeed } from "../reading.js";
 import type { WaitingRowAct, WaitingRowRefusal, WaitingRows } from "../waiting-rows.js";
 import { useAnnounceSendFailures } from "./useAnnounceSendFailures.js";
@@ -146,11 +145,12 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
       setRefusal(undefined);
     }
   }, [isServiceUnreachable]);
-  useHandedBackSendsReturned(sessionStore);
+  useHandedBackSendsReturned(sessionStore, queue);
   useAnnounceSendFailures(sessionStore, queue);
 
   return useMemo<WaitingRows>(
     () => ({
+      sessionStore,
       waitingRowByKey,
       queue,
       composerRequests,
@@ -164,6 +164,7 @@ export function useWaitingRows(input: WaitingRowsInput): WaitingRows {
       lastMove,
     }),
     [
+      sessionStore,
       waitingRowByKey,
       queue,
       composerRequests,
@@ -202,38 +203,23 @@ function refusedAct(
     : { rowKey, act, refusal };
 }
 
-/**
- * A message the service hands back after taking it, a turn too long for the context window: its
- * words go back to the draft once, when the failure arrives, and its line is said. Failures the log
- * already held when the feed mounted were handed back then, so they hand nothing back again.
- */
-function useHandedBackSendsReturned(sessionStore: SessionStore): void {
+// A too-long steer can be handed back before admission. The queue summary carries all of its
+// files even when the transcript has no message. A feed can have more than one mounted view.
+const RETURNED_MESSAGES = new HeldValueKey<WeakSet<object>>();
+
+function useHandedBackSendsReturned(sessionStore: SessionStore, queue: QueueFeed): void {
   const announce = useAnnounce();
-  const transcript = useSessionStore(sessionStore, selectTranscript);
-  const seen = useRef<Set<string> | undefined>(undefined);
+  const provider = useLeadProviderName(sessionStore);
+  const { items } = queue;
   useEffect(() => {
-    const isFirstRead = seen.current === undefined;
-    const held = (seen.current ??= new Set<string>());
-    for (const event of transcript) {
-      const queueItemId = handedBackItemIdOf(event);
-      if (queueItemId === undefined || held.has(event.id)) {
+    const seen = sessionStore.heldValues.valueOf(RETURNED_MESSAGES, () => new WeakSet());
+    for (const item of items) {
+      if (item.kind !== "message" || item.state !== "handedBack" || seen.has(item)) {
         continue;
       }
-      held.add(event.id);
-      if (!isFirstRead) {
-        announce(HANDED_BACK_LABEL, "assertive");
-      }
-      const message = isFirstRead
-        ? undefined
-        : transcript.find(
-            (candidate) =>
-              candidate.kind === USER_MESSAGE_EVENT_TYPE &&
-              candidate.payload?.["queueItemId"] === queueItemId,
-          );
-      const words = message?.payload?.["message"];
-      if (typeof words === "string") {
-        void sessionStore.composerRequests.returnToDraft({ words });
-      }
+      seen.add(item);
+      announce(handBackLabel(item.handedBackReason, provider), "assertive");
+      void sessionStore.composerRequests.returnToDraft(handBackOf(item));
     }
-  }, [transcript, sessionStore, announce]);
+  }, [items, sessionStore, provider, announce]);
 }

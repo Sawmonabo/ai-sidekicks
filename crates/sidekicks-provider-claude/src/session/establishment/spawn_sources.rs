@@ -30,7 +30,6 @@ use crate::mcp::config::ClaudePersonConfigFiles;
 use crate::session::establishment::context::{
     ClaudeSpawnContextError, resolve_session_spawn_context,
 };
-use crate::session::permission_level::ClaudeCommandSandboxCheck;
 use crate::session::settings_file::ClaudeSettingsSources;
 use crate::session::state::LiveClaudeSession;
 use crate::spawn::environment::{
@@ -40,10 +39,8 @@ use crate::spawn::environment::{
 
 /// The daemon's services a spawn reads where it builds its legs and context.
 pub(crate) struct ClaudeSpawnSources {
-    /// The one thread every child is spawned from, which also checks the command sandbox.
+    /// The one thread every child is spawned from.
     pub(crate) spawner: Spawner,
-    /// How the command sandbox is checked: the descriptor's check in production.
-    pub(crate) command_sandbox_check: ClaudeCommandSandboxCheck,
     /// Points the session's binding at the conversation it moved onto.
     pub(crate) runtime_bindings: Arc<dyn RuntimeBindingWriter>,
     /// The read pool, for the session's stored settings.

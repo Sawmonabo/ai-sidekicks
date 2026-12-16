@@ -1,7 +1,7 @@
 // The workflows screen's two keyed acts for the command registry, `Next waiting` and `Answer
 // this run`. They are contributed at composition so they and their chords exist from the first
 // frame, and each presses whatever on screen offers it at that moment. Where nothing on screen can
-// take the act, the palette row stays listed with the reason, and the chord does nothing.
+// take the act, the palette omits the row and the chord leaves the key unclaimed.
 
 import { type CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import { readCommandWindow } from "#renderer/registries/commands/command-window.js";
@@ -21,12 +21,12 @@ export function createWorkflowCommands(
     {
       id: "workflows.nextWaiting",
       title: "Next waiting",
-      isTitleVerbPhrase: false,
+      name: "Open the next waiting run",
       group: WORKFLOWS_COMMAND_GROUP,
       when: WHEN_ON_WORKFLOWS,
       keywords: ["run", "approval", "blocked"],
-      get unavailable() {
-        return commandTargets.nextWaiting.unavailable(readCommandWindow());
+      get isUnavailable() {
+        return commandTargets.nextWaiting.unavailable(readCommandWindow()) !== undefined;
       },
       run: () => {
         commandTargets.nextWaiting.press(readCommandWindow());
@@ -38,8 +38,8 @@ export function createWorkflowCommands(
       group: WORKFLOWS_COMMAND_GROUP,
       when: WHEN_ON_WORKFLOWS,
       keywords: ["approve", "submit", "keep going"],
-      get unavailable() {
-        return commandTargets.answerThisRun.unavailable(readCommandWindow());
+      get isUnavailable() {
+        return commandTargets.answerThisRun.unavailable(readCommandWindow()) !== undefined;
       },
       run: () => {
         commandTargets.answerThisRun.press(readCommandWindow());

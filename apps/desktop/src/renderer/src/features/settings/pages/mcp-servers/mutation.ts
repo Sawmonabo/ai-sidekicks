@@ -34,6 +34,7 @@ import {
   MCP_SERVER_SIGN_IN_UNSUPPORTED_CODE,
   type McpServerSignInUnsupportedReason,
 } from "@ai-sidekicks/contracts/mcp/governance";
+import { refusedActWords } from "#renderer/lib/code-words.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
@@ -182,6 +183,17 @@ export function signInRefusalLine(refusal: ExtendedRefusal): Pick<Refusal, "code
     detail: isSignInAddressNotHttps(refusal)
       ? "Couldn't sign in · Sign-in address isn't https"
       : "Couldn't sign in",
+  };
+}
+
+/** An add always names the server sent, even after its form closed or the name was edited. */
+export function addServerRefusalLine(
+  refusal: ExtendedRefusal,
+  binding: McpServerBindingRef,
+): Pick<Refusal, "code" | "detail"> {
+  return {
+    code: "mcp-add-refused",
+    detail: refusedActWords(`add ${binding.serverName}`, refusal),
   };
 }
 

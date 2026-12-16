@@ -60,12 +60,13 @@ export function AppRouter(props: AppRouterProps): React.JSX.Element {
 }
 
 /**
- * What the mounted screen is about: the session for a session, the pane kind and session for the
- * harness, and the destination alone for the rest, whose screens follow their own address; both
- * sidekicks arms are the one Sidekicks screen.
+ * A draft or session keeps its own screen, as does each pane kind and session pair in the
+ * harness. Both Sidekicks routes share one screen.
  */
 function screenSubjectKey(route: Exclude<AppRoute, { kind: "not-found" }>): string {
   switch (route.kind) {
+    case "draft":
+      return `draft:${route.draftId}`;
     case "session":
       return `session:${route.sessionId}`;
     case "pane-harness":

@@ -16,9 +16,8 @@ export type DriverCatalogRead = PushDrivenRead<DriverCatalogReading>;
 
 /**
  * The driver catalog of one session, whose own provider the service lists first, or with no
- * session each installed provider's models read once on its `Default` account. The read with no
- * session tries again by itself while any provider's models could not be read, drawing the
- * providers that were listed meanwhile.
+ * session each installed provider's models read once on its current account. A partial failure
+ * retries while the screen draws the providers that did answer.
  */
 export function createDriverCatalogRead(
   bridge: PlatformBridge,
@@ -38,15 +37,11 @@ export function createDriverCatalogRead(
       return { models: unwrapDaemonReply(modelsReply) };
     },
     // Nothing on the wire announces that a provider's catalog moved, so no push re-arms the read;
-    // only its holder's triggers and the timed tries with no session read it again.
+    // the holder and timed retries refresh it.
     subscribe: () => () => undefined,
-    ...(sessionId === undefined
-      ? {
-          shouldRetryFailedReads: true,
-          isPartlyFailed: (reading: DriverCatalogReading) =>
-            reading.models.providers.some((report) => report.failure !== undefined),
-        }
-      : {}),
+    shouldRetryFailedReads: true,
+    isPartlyFailed: (reading) =>
+      reading.models.providers.some((report) => report.failure !== undefined),
   });
 }
 

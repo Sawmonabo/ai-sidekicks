@@ -1,89 +1,74 @@
-// The one call a pick makes, the name a pick's create keeps its key under, and the line a refused
-// one reads in the picker. The session exists from the pick: its first message is the opened
-// session's own send, so nothing here queues one.
-
+import type { ExecutionMode } from "@ai-sidekicks/contracts/repo/mount";
 import type { SessionCreateRequest, SessionLead } from "@ai-sidekicks/contracts/session/directory";
+import type {
+  PermissionLevel,
+  SessionMode,
+} from "@ai-sidekicks/contracts/session/controls/methods";
 
-import { refusalCause } from "#renderer/lib/code-words.js";
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
-import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
-import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
-import type { DaemonResult } from "#shared/daemon/method-bindings.js";
-import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { NewSessionProject } from "./control-contract.js";
 
-/** One pick: where the session works, its lead, and the key that names the create. */
-export interface NewSessionPickRequest {
-  /** The picked project; absent, the pick was `Just chat`. */
+/** The draft's choices. Leaving a control untouched preserves the driver's starting value. */
+export interface SessionStartChoice {
   readonly project: NewSessionProject | undefined;
-  readonly lead: SessionLead;
-  /** The create's key: sent again for the same row, the service answers with the session made. */
-  readonly clientIdempotencyKey: string;
+  readonly defaultCheckout: ExecutionMode | undefined;
+  readonly lead: SessionLead | undefined;
+  readonly permissionLevel: PermissionLevel | undefined;
+  readonly sessionMode: SessionMode | undefined;
 }
 
-/** Create the picked session. Never throws: a refused or unreadable create is the refusal arm. */
-export async function createPickedSession(
-  bridge: PlatformBridge,
-  pick: NewSessionPickRequest,
-): Promise<DaemonReply<DaemonResult<"session.create">>> {
-  return await callDaemon(bridge, "session.create", sessionCreateRequest(pick));
+/** Every create member except the key, with the chat and project arms kept distinct. */
+export type PendingCreate = WithoutKey<SessionCreateRequest>;
+
+/** A draft retains keys across lost replies, including failures after the session was recorded. */
+export class UnsettledCreateKeys {
+  readonly #keys = new Map<string, string>();
+
+  /** A repeated press with unchanged choices asks for the same session. */
+  public requestFor(request: PendingCreate): SessionCreateRequest {
+    const identity = createIdentityOf(request);
+    let clientIdempotencyKey = this.#keys.get(identity);
+    if (clientIdempotencyKey === undefined) {
+      clientIdempotencyKey = crypto.randomUUID();
+      this.#keys.set(identity, clientIdempotencyKey);
+    }
+    return { ...request, clientIdempotencyKey };
+  }
 }
 
-/**
- * One row's create on one lead, named by every member the request sends but its key, each object's
- * members in name order: a changed speed or option names another create, and a member the request
- * gains is in the name at once.
- */
-export function createIdentityOf(
-  project: NewSessionProject | undefined,
-  lead: SessionLead,
-): string {
-  const { clientIdempotencyKey: _unsent, ...sent } = sessionCreateRequest({
-    project,
+/** Build the create only when both its lead and its destination are ready. */
+export function pendingCreate(choice: SessionStartChoice): PendingCreate | undefined {
+  const { project, defaultCheckout, lead, permissionLevel, sessionMode } = choice;
+  if (lead === undefined) {
+    return undefined;
+  }
+  const controls = {
     lead,
-    clientIdempotencyKey: "",
-  });
-  return JSON.stringify(sent, inNameOrder);
-}
-
-/**
- * The line a refused create reads in the picker that asked, its cause the refusal code's words,
- * since the service's sentence for a missing project names it by its id. The line carries the
- * app's own code, so it is drawn as worded.
- */
-export function refusedCreateLine(refusal: ExtendedRefusal): Pick<Refusal, "code" | "detail"> {
-  return {
-    code: REFUSED_CREATE_CODE,
-    detail: `Couldn't start session · ${refusalCause(refusal.code, refusal.reason, refusal.detail)}`,
+    ...(permissionLevel === undefined ? {} : { permissionLevel }),
+    ...(sessionMode === undefined ? {} : { sessionMode }),
   };
-}
-
-/** The create, bound where the session works: the picked project, or a chat. */
-function sessionCreateRequest(pick: NewSessionPickRequest): SessionCreateRequest {
-  const { clientIdempotencyKey, lead, project } = pick;
-  return project === undefined
-    ? { clientIdempotencyKey, lead, binding: { kind: "chat" } }
+  if (project === undefined) {
+    return { ...controls, binding: { kind: "chat" } };
+  }
+  const executionMode = project.executionMode ?? defaultCheckout;
+  return executionMode === undefined
+    ? undefined
     : {
-        clientIdempotencyKey,
-        lead,
-        binding: {
-          kind: "project",
-          projectId: project.projectId,
-          executionMode: project.executionMode,
-        },
+        ...controls,
+        binding: { kind: "project", projectId: project.projectId, executionMode },
       };
 }
 
-// An object's members in name order, so one request reads as one text however it was built.
-function inNameOrder(_name: string, value: unknown): unknown {
-  return typeof value === "object" && value !== null && !Array.isArray(value)
-    ? Object.fromEntries(
-        Object.entries(value as Record<string, unknown>).sort(([left], [right]) =>
-          left < right ? -1 : 1,
-        ),
-      )
-    : value;
-}
+type WithoutKey<Request> = Request extends unknown ? Omit<Request, "clientIdempotencyKey"> : never;
 
-/** The code of the picker's line for a refused create, which the app words. */
-const REFUSED_CREATE_CODE = "session-start-refused";
+// The key covers the entire request, with object members in name order, including driver options.
+function createIdentityOf(request: PendingCreate): string {
+  return JSON.stringify(request, (_name: string, value: unknown): unknown =>
+    typeof value === "object" && value !== null && !Array.isArray(value)
+      ? Object.fromEntries(
+          Object.entries(value as Record<string, unknown>).sort(([left], [right]) =>
+            left < right ? -1 : 1,
+          ),
+        )
+      : value,
+  );
+}

@@ -19,7 +19,7 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, DriverResumeResult, ProviderSessionHandle, RequestedEffort,
+    CreateSessionParams, DriverResumeResult, ProviderSessionHandle,
 };
 use sidekicks_provider::run::posture::CredentialPolicyResolveError;
 
@@ -33,10 +33,8 @@ use crate::delivery::commands::{ClaudeCommandChannel, ClaudeSessionChannel};
 use crate::delivery::stream::ClaudeSessionStreams;
 use crate::frame_routing::ClaudeFrameRouting;
 use crate::handshake_register::ClaudeHandshakeRegister;
-use crate::hooks::helper_limit::ClaudeHelperLimit;
 use crate::run::prompts::ClaudeSentPrompts;
 use crate::run::routes::ClaudeRunRoutes;
-use crate::run::start::claude_session_unavailable;
 use crate::session::account_servers::ClaudeAccountServerReads;
 use crate::session::arrivals::task::ClaudeSessionTaskServices;
 use crate::session::errors::{ClaudeSessionError, ClaudeSessionUnavailableReason};
@@ -86,8 +84,6 @@ pub(crate) struct ClaudeSessionEstablishment {
     pub(crate) handshakes: Arc<ClaudeHandshakeRegister>,
     /// The routing every session's frames go through.
     pub(crate) routing: Arc<ClaudeFrameRouting>,
-    /// Every session's helper limit.
-    pub(crate) helpers: Arc<Mutex<ClaudeHelperLimit>>,
     /// What every live process's task shares.
     pub(crate) task_services: Arc<ClaudeSessionTaskServices>,
     /// The daemon's services a spawn reads.
@@ -98,10 +94,9 @@ pub(crate) struct ClaudeSessionEstablishment {
     pub(crate) inspector_reads: Arc<ClaudeInspectorReads>,
 }
 
-// Whether the model the process runs, and the effort the lead asked for, are checked against the
-// catalog it declared.
+// A fork keeps the model its predecessor is already running.
 enum ClaudeModelCheck {
-    Checked { effort: Option<RequestedEffort> },
+    Checked,
     Unchecked,
 }
 
@@ -145,22 +140,13 @@ pub(crate) struct ClaudeResumeAnswer {
 }
 
 impl ClaudeSessionEstablishment {
-    /// Brings a new conversation up for the session, pinned to an id the daemon mints. Refuses a
-    /// larger-window figure, since Claude Code's model id names its window, and a session whose
-    /// slot is held; fails as the bring-up or its checks fail, nothing left running.
+    /// Opens a conversation with the requested model id, including any window mark. Fails
+    /// if the session's slot is held or the bring-up or its checks fail.
     pub(crate) async fn create(
         &self,
         params: CreateSessionParams,
     ) -> Result<ProviderSessionHandle, DriverError> {
         let session_id = params.session_id;
-        if params.larger_window.is_some() {
-            return Err(claude_session_unavailable(
-                ClaudeSessionUnavailableReason::LargerWindowFigureUnsupported,
-                session_id,
-                None,
-            )
-            .into());
-        }
         let claim = self.slots.claim_create(session_id)?;
         let provider_session_id = mint_uuid_v7().to_string();
         let request = ClaudeSpawnRequest {
@@ -178,7 +164,6 @@ impl ClaudeSessionEstablishment {
             ultracode: requested_claude_ultracode(&params.options),
             row_values: params.row_values,
             effort: params.effort,
-            is_effort_checked: true,
             continued_turn: None,
             conversation_home: None,
             began_at: Timestamp::now(),
@@ -286,7 +271,7 @@ impl ClaudeSessionEstablishment {
             ClaudeSpawnLegsRequest {
                 session_id,
                 model: request.model,
-                effort: request.effort.clone(),
+                effort: request.effort,
                 execution_posture: request.execution_posture,
                 subagent_policy: request.subagent_policy,
                 auto_compact_percent: request.auto_compact_percent,
@@ -340,9 +325,7 @@ impl ClaudeSessionEstablishment {
             establishment,
             command_choices,
             spawn_binding,
-            model_check: ClaudeModelCheck::Checked {
-                effort: request.effort.filter(|_| request.is_effort_checked),
-            },
+            model_check: ClaudeModelCheck::Checked,
             ultracode: request.ultracode,
             step_bound,
             resumed_binding_id: None,

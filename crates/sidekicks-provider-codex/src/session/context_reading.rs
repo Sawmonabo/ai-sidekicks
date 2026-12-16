@@ -18,15 +18,15 @@ use sidekicks_contracts::session::inspector::{
 };
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::number::Percent;
-use sidekicks_provider::driver::context_window::{BOTTOM_STOP_HEADROOM_PERCENT, share_percent};
+use sidekicks_provider::driver::context_window::share_percent;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_provider::usage_delta_accountant::WindowTelemetry;
 use sidekicks_std::mutex_lock::lock;
 
+use crate::DESCRIPTOR;
+use crate::compaction::bound::CodexCompactionSettings;
 use crate::lifecycle::CodexDriverParts;
-use crate::model_windows::{
-    CODEX_DEFAULT_COMPACTION_PERCENT, CODEX_DEFAULT_USABLE_PERCENT, CodexModelWindows,
-};
+use crate::model_windows::CodexModelWindows;
 use crate::notification_routing::CodexContextWindowReading;
 use crate::service::home::CodexConversationHome;
 use crate::session::state::CodexSessionRecord;
@@ -34,21 +34,12 @@ use crate::session::state::CodexSessionRecord;
 /// The key of a binding's recovery data that keeps its conversation's fixed start, in tokens.
 const FIXED_START_TOKENS_KEY: &str = "contextFixedStartTokens";
 
-/// What a context reading is composed from beyond its window and usage, in tokens.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-struct CodexContextStops {
-    /// Where Codex compacts: the calibrated limit, else the catalog's default point, `None` while
-    /// neither is known.
-    compaction_limit_tokens: Option<u64>,
-    /// The session's fixed start, `None` while it is unknown.
-    fixed_start_tokens: Option<u64>,
-}
-
 /// The model, chosen window and calibrated compaction limit a reading is composed for.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct CodexReadingSettings {
     model: String,
     requested_window: Option<u64>,
+    compaction: CodexCompactionSettings,
     /// The limit the calibration measured for the session's build, model and window, in tokens,
     /// `None` while it is unknown.
     calibrated_limit_tokens: Option<u64>,
@@ -58,7 +49,7 @@ struct CodexReadingSettings {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct CodexKeptContext {
     /// The conversation's fixed start, in tokens, `None` while it is unknown.
-    fixed_start_tokens: Option<u64>,
+    pub(crate) fixed_start_tokens: Option<u64>,
 }
 
 /// A binding and the context kept on it or being written to it.
@@ -231,21 +222,36 @@ impl CodexSessionContextReadings {
     pub(crate) fn publish_report(
         &mut self,
         parts: &CodexDriverParts,
-        record: &CodexSessionRecord,
+        record: &mut CodexSessionRecord,
         reading: &CodexContextWindowReading,
     ) {
         self.note_fixed_start(reading);
+        if let WindowTelemetry::Counted {
+            window_max_tokens, ..
+        } = reading.window
+        {
+            record.thread_settings.compaction.reported_window = Some(window_max_tokens);
+        }
+        record.thread_settings.compaction.fixed_start_tokens = self.fixed_start_tokens();
         let settings = CodexReadingSettings::of(parts, record);
-        // Before the reading's owner registers there is no one to tell.
-        if let Some(publisher) = parts.ports.context_readings.port().map(Arc::clone) {
-            let windows = parts.model_windows.cached(&record.service);
-            let stops = CodexContextStops {
-                compaction_limit_tokens: read_compaction_limit(&settings, windows.as_deref()),
-                fixed_start_tokens: self.fixed_start_tokens(),
-            };
-            if let Some(composed) = compose_report_reading(self.session_id, reading, stops) {
+        let windows = parts.model_windows.cached(&record.service);
+        let bound = settings.compaction.bound(
+            windows
+                .as_ref()
+                .and_then(|windows| windows.get(&settings.model)),
+            settings.requested_window,
+            settings.calibrated_limit_tokens,
+        );
+        if let Some(bound) = bound {
+            if bound.token_limit != settings.compaction.token_limit {
+                parts.config_forks.owe(record);
+            }
+            if let Some(publisher) = parts.ports.context_readings.port().map(Arc::clone)
+                && let Some(composed) =
+                    compose_report_reading(self.session_id, reading, bound.reading)
+            {
                 publish_counted(&self.published, None, || {
-                    publisher.publish_context_reading(composed);
+                    publisher.publish_context_reading(DESCRIPTOR.provider_id(), composed);
                 });
             }
         }
@@ -273,7 +279,7 @@ impl CodexSessionContextReadings {
     pub(crate) fn publish_settings_change(
         &mut self,
         parts: &CodexDriverParts,
-        record: &CodexSessionRecord,
+        record: &mut CodexSessionRecord,
     ) {
         // A new binding carries what its run started from, so it takes what is known now.
         if self.note_binding(record) {
@@ -289,23 +295,32 @@ impl CodexSessionContextReadings {
             published.settings_generation += 1;
             published.settings_generation
         };
-        let Some(publisher) = parts.ports.context_readings.port().map(Arc::clone) else {
-            return;
-        };
+        let publisher = parts.ports.context_readings.port().map(Arc::clone);
         let session_id = self.session_id;
+        let measured = settings.calibrated_limit_tokens.is_some();
         let compose = move |windows: &CodexModelWindows, fixed_start_tokens: Option<u64>| {
             compose_settings_reading(session_id, windows, &settings, fixed_start_tokens)
         };
         if let Some(windows) = parts.model_windows.cached(&record.service) {
-            let fixed_start_tokens = self.fixed_start_tokens();
-            if let Some(composed) = compose(&windows, fixed_start_tokens) {
+            let Some((composed, limit)) = compose(&windows, self.fixed_start_tokens()) else {
+                return;
+            };
+            // A calibration can settle between turns. Move an explicit setting to the new
+            // stop without waiting for another usage report.
+            if measured && limit != record.thread_settings.compaction.token_limit {
+                parts.config_forks.owe(record);
+            }
+            if let Some(publisher) = publisher {
                 publish_counted(&self.published, None, || {
-                    publisher.publish_settings_reading(composed);
+                    publisher.publish_settings_reading(DESCRIPTOR.provider_id(), composed);
                 });
                 self.keep_context(parts, record);
             }
             return;
         }
+        let Some(publisher) = publisher else {
+            return;
+        };
         let late = LateReading {
             published_before: lock(&self.published).count,
             settings_generation,
@@ -320,9 +335,9 @@ impl CodexSessionContextReadings {
             let windows = model_windows.read(&service).await;
             // Read as the session's task left it, since a report may have set it meanwhile.
             let fixed_start_tokens = lock(&published).fixed_start_tokens;
-            if let Some(composed) = compose(&windows, fixed_start_tokens)
+            if let Some((composed, _)) = compose(&windows, fixed_start_tokens)
                 && publish_counted(&published, Some(late), || {
-                    publisher.publish_settings_reading(composed);
+                    publisher.publish_settings_reading(DESCRIPTOR.provider_id(), composed);
                 })
                 && let Some((marked, home)) = mark_kept_context(&published, &kept_on)
             {
@@ -483,8 +498,12 @@ impl CodexReadingSettings {
     // The settings `record` runs under, with the limit `parts`' calibration measured for them.
     fn of(parts: &CodexDriverParts, record: &CodexSessionRecord) -> Self {
         let model = record.thread_settings.model.clone();
-        let requested_window = record.thread_settings.model_context_window;
+        let compaction = record.thread_settings.compaction;
+        let requested_window = compaction
+            .config
+            .requested_window(record.thread_settings.model_context_window);
         Self {
+            compaction,
             calibrated_limit_tokens: parts.compaction_limits.limit(
                 &record.service,
                 &model,
@@ -494,19 +513,6 @@ impl CodexReadingSettings {
             requested_window,
         }
     }
-}
-
-// Where Codex compacts the session: the limit calibrated for its build, model and window, else
-// the catalog's default point.
-fn read_compaction_limit(
-    settings: &CodexReadingSettings,
-    windows: Option<&CodexModelWindows>,
-) -> Option<u64> {
-    settings.calibrated_limit_tokens.or_else(|| {
-        windows?
-            .get(&settings.model)?
-            .default_compaction_limit(settings.requested_window)
-    })
 }
 
 // Publishes a reading through `publish` and counts it, unless it is `late` and a reading was
@@ -533,7 +539,7 @@ fn publish_counted(
 fn compose_report_reading(
     session_id: SessionId,
     reading: &CodexContextWindowReading,
-    stops: CodexContextStops,
+    compaction: SessionCompactionBound,
 ) -> Option<SessionContextReading> {
     let WindowTelemetry::Counted {
         window_used_tokens,
@@ -556,65 +562,45 @@ fn compose_report_reading(
             reasoning_tokens: count(breakdown.reasoning_output)?,
         },
     };
-    compose_context_reading(session_id, window_max_tokens, stops, Some(usage))
+    Some(SessionContextReading {
+        session_id,
+        window_tokens: SafeInt::new(window_max_tokens)?,
+        compaction,
+        usage: Some(usage),
+        is_compacting: false,
+    })
 }
 
-// The reading with no usage of a session on `settings`, its usable window and default point from
-// `windows`; `None` for a model the catalog gives no window.
+// The settings reading and any token limit needed to apply it. A model with no window
+// has no reading until a usage report supplies one.
 fn compose_settings_reading(
     session_id: SessionId,
     windows: &CodexModelWindows,
     settings: &CodexReadingSettings,
     fixed_start_tokens: Option<u64>,
-) -> Option<SessionContextReading> {
-    let usable_window = windows
-        .get(&settings.model)?
-        .usable_window(settings.requested_window)?;
-    let stops = CodexContextStops {
-        compaction_limit_tokens: read_compaction_limit(settings, Some(windows)),
+) -> Option<(SessionContextReading, Option<u64>)> {
+    let model = windows.get(&settings.model);
+    let usable_window = settings
+        .compaction
+        .reported_window
+        .or_else(|| model?.usable_window(settings.requested_window))?;
+    let compaction = CodexCompactionSettings {
         fixed_start_tokens,
-    };
-    compose_context_reading(session_id, usable_window, stops, None)
-}
-
-// The reading against the usable window `window_tokens`. The session's own bound follows the top
-// stop and is never its own.
-fn compose_context_reading(
-    session_id: SessionId,
-    window_tokens: u64,
-    stops: CodexContextStops,
-    usage: Option<SessionContextUsage>,
-) -> Option<SessionContextReading> {
-    // Codex's default point as a share of the usable window, where the catalog is not known.
-    #[expect(
-        clippy::cast_precision_loss,
-        reason = "both percents are at most 100, which an f64 holds exactly"
-    )]
-    let default_top_stop =
-        CODEX_DEFAULT_COMPACTION_PERCENT as f64 * 100.0 / CODEX_DEFAULT_USABLE_PERCENT as f64;
-    let top_stop = stops
-        .compaction_limit_tokens
-        .map_or(default_top_stop.min(100.0), |limit| {
-            share_percent(limit, window_tokens)
-        });
-    let top_stop_percent = Percent::new(top_stop)?;
-    let bottom_stop_percent = stops.fixed_start_tokens.and_then(|fixed_start| {
-        let bottom = (share_percent(fixed_start, window_tokens) + BOTTOM_STOP_HEADROOM_PERCENT)
-            .ceil()
-            .min(top_stop);
-        Percent::new(bottom)
-    });
-    Some(SessionContextReading {
-        session_id,
-        window_tokens: SafeInt::<1>::new(window_tokens)?,
-        compaction: SessionCompactionBound {
-            bound_percent: top_stop_percent,
-            top_stop_percent,
-            bottom_stop_percent,
-            session_override: false,
+        ..settings.compaction
+    }
+    .bound(
+        model,
+        settings.requested_window,
+        settings.calibrated_limit_tokens,
+    )?;
+    Some((
+        SessionContextReading {
+            session_id,
+            window_tokens: SafeInt::new(usable_window)?,
+            compaction: compaction.reading,
+            usage: None,
+            is_compacting: false,
         },
-        usage,
-        // The readings' intake stamps the session's compacting state over it.
-        is_compacting: false,
-    })
+        compaction.token_limit,
+    ))
 }

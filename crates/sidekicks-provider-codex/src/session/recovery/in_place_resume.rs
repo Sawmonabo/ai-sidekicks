@@ -20,19 +20,17 @@ use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::CodexWriterLeft;
+use crate::app_server_protocol::TurnItemsView;
 use crate::notification_routing::CodexRoutedFrames;
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::calls::{CodexSessionCallDependencies, CodexSessionTask};
 use crate::session::establishment::answer_steer::CodexAnswerSteers;
 use crate::session::establishment::continuation::CodexHeldLeadContinue;
-use crate::session::establishment::helpers::{
-    CodexReopenedHelper, order_parents_first, reopen_registered_codex_helper,
-};
+use crate::session::establishment::helpers::{CodexReopenedHelper, order_parents_first};
 use crate::session::establishment::{CodexInPlaceOutcome, CodexSessionEstablishment};
 use crate::session::inbound::{CodexSessionCall, CodexSessionInbound};
 use crate::session::owed_turn_ends::{end_owed_codex_helper_turn, end_owed_codex_turns};
 use crate::session::state::CodexSessionRecord;
-use crate::thread::settings::memories::CodexMemorySwitch;
 use crate::transport::connection::CodexAppServerConnection;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
@@ -136,7 +134,14 @@ pub(crate) async fn resume_codex_session_in_place(
         released,
     } = resume;
     let mut resumed = establishment
-        .resume_in_place(task, service, binding_id, function_legs, writer_left)
+        .resume_in_place(
+            task,
+            service,
+            binding_id,
+            function_legs,
+            held_lead_continue.is_some(),
+            writer_left,
+        )
         .await;
     let mut routed = resumed.routed;
     routed.extend(
@@ -353,18 +358,16 @@ async fn reopen_bound_codex_helper(
 ) -> CodexRoutedFrames {
     let record = &*task.record;
     let session_id = record.session_id;
-    let service = Arc::clone(&record.service);
-    match reopen_registered_codex_helper(
-        &service,
-        connection,
-        session_id,
-        &helper.thread_id,
-        CodexMemorySwitch::of(
-            record.thread_settings.auto_memory,
-            &record.thread_settings.working_directory,
-        ),
-    )
-    .await
+    match record
+        .reopen_thread(
+            &dependencies.forks.services,
+            connection,
+            &helper.thread_id,
+            TurnItemsView::NotLoaded,
+            true,
+        )
+        .await
+        .map(|reply| CodexReopenedHelper::of_reply(&reply))
     {
         Ok(CodexReopenedHelper {
             newest_turn: Some(newest),

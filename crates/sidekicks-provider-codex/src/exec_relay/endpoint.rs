@@ -7,11 +7,12 @@
 //! let go.
 
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use futures::{SinkExt as _, StreamExt as _};
+use sidekicks_platforms::bind_loopback_listener;
 use sidekicks_provider::bearer_token::BearerToken;
 use sidekicks_std::mutex_lock::lock;
 use tokio::net::{TcpListener, TcpStream};
@@ -49,24 +50,28 @@ pub(super) struct RelayEndpoint {
     address: SocketAddr,
     environments: AdmittedEnvironments,
     accepting: JoinHandle<()>,
+    closed: CancellationToken,
 }
 
 impl RelayEndpoint {
     /// Listens on a free loopback port, admitting no environment yet and handing each admitted
     /// connection to `relay`. Fails with the system's error when no port can be bound.
-    pub(super) async fn listen(relay: Weak<CodexExecRelay>) -> io::Result<Self> {
-        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
+    pub(super) fn listen(relay: Weak<CodexExecRelay>) -> io::Result<Self> {
+        let listener = bind_loopback_listener(0, false)?;
         let address = listener.local_addr()?;
         let environments = AdmittedEnvironments::default();
+        let closed = CancellationToken::new();
         let accepting = tokio::spawn(accept_connections(
             listener,
             Arc::clone(&environments),
             relay,
+            closed.clone(),
         ));
         Ok(Self {
             address,
             environments,
             accepting,
+            closed,
         })
     }
 
@@ -112,6 +117,7 @@ impl RelayEndpoint {
 
 impl Drop for RelayEndpoint {
     fn drop(&mut self) {
+        self.closed.cancel();
         self.accepting.abort();
     }
 }
@@ -123,6 +129,7 @@ async fn accept_connections(
     listener: TcpListener,
     environments: AdmittedEnvironments,
     relay: Weak<CodexExecRelay>,
+    closed: CancellationToken,
 ) {
     let mut retry_wait = ACCEPT_RETRY_FIRST;
     loop {
@@ -148,6 +155,7 @@ async fn accept_connections(
             stream,
             Arc::clone(&environments),
             relay.clone(),
+            closed.child_token(),
         ));
     }
 }
@@ -158,6 +166,7 @@ async fn serve_connection(
     stream: TcpStream,
     environments: AdmittedEnvironments,
     relay: Weak<CodexExecRelay>,
+    closed: CancellationToken,
 ) {
     let mut admitted = None;
     #[expect(
@@ -187,7 +196,13 @@ async fn serve_connection(
         *refusal.status_mut() = StatusCode::UNAUTHORIZED;
         Err(refusal)
     };
-    let socket = match accept_hdr_async(stream, admit).await {
+    let Some(handshake) = closed
+        .run_until_cancelled(accept_hdr_async(stream, admit))
+        .await
+    else {
+        return;
+    };
+    let socket = match handshake {
         Ok(socket) => socket,
         Err(error) => {
             tracing::warn!(
@@ -202,7 +217,6 @@ async fn serve_connection(
         return;
     };
     let (to_client, mut for_client) = mpsc::channel::<String>(CLIENT_QUEUE_CAPACITY);
-    let closed = CancellationToken::new();
     // The executor keeps the queue's only sender, so its detach or end closes the connection.
     let Some((executor, connection)) =
         attached.attach_client(to_client, closed.clone(), environment, session_environment)
@@ -233,7 +247,7 @@ async fn serve_connection(
             incoming = source.next() => incoming,
             // The executor let the queue go or the client can no longer be written.
             _written = &mut writing => break,
-            // The client fell its queue's bound behind.
+            // The endpoint closed or the client fell behind its queue's bound.
             () = closed.cancelled() => break,
         };
         let text = match incoming {

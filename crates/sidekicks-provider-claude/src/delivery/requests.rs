@@ -499,7 +499,6 @@ impl ClaudeInboundRequests {
             Some(
                 RegisteredHook::PauseBeforeTool
                 | RegisteredHook::PauseAfterBatch
-                | RegisteredHook::HelperLimit
                 | RegisteredHook::BackgroundWork
                 | RegisteredHook::HelperSteerAfterTool
                 | RegisteredHook::CaptureAfterTool

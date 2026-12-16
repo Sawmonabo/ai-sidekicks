@@ -1,0 +1,17 @@
+.meridian-transcript-draft {
+  min-block-size: 0;
+  overflow: auto;
+  padding: var(--meridian-space-3);
+}
+
+.meridian-transcript-draft__message {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  outline: 1px solid var(--meridian-edge-strong);
+  outline-offset: var(--meridian-space-1);
+  border-radius: var(--meridian-radius-sm);
+  color: var(--meridian-text-faint);
+}

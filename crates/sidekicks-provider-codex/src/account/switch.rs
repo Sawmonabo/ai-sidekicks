@@ -1,6 +1,6 @@
 //! The Codex switch leg: every session following the current account runs on the one switching
 //! service, so a switch is one `account/login/start` there with the new account's tokens, held
-//! until no turn runs on the service. At that login's answer's place among the service's frames
+//! until every model request in flight finishes. When Codex answers the login,
 //! the service carries the new account, its limit readings start afresh, and each moved session
 //! takes its move in its queue, its binding moving once the spend metered before is recorded. A
 //! refused login moves nothing. Each move's first request is watched by the switching service's

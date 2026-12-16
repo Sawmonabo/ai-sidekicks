@@ -4,7 +4,7 @@
 
 use std::borrow::Cow;
 
-use rusqlite::{Connection, OptionalExtension};
+use rusqlite::Connection;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
@@ -27,17 +27,14 @@ pub fn permission_level_change_statement(
     }
 }
 
-/// The level the session runs at: YOLO for a session never moved. Fails when the read fails or the
-/// stored text names no level.
+/// Reads the session's access. A missing or unreadable row cannot authorize a run.
 pub fn read_session_permission_level(
     reader: &Connection,
     session_id: &SessionId,
 ) -> rusqlite::Result<PermissionLevel> {
-    let level = reader
+    reader
         .prepare_cached("SELECT permission_level FROM sessions WHERE id = ?")?
         .query_row([session_id.text().as_str()], |row| {
             text_column(row, 0, closed_word)
         })
-        .optional()?;
-    Ok(level.unwrap_or(PermissionLevel::Yolo))
 }

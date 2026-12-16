@@ -66,7 +66,7 @@ use sidekicks_store::events::session::followers::{
 };
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use tokio::runtime::Handle;
-use tokio::sync::broadcast;
+use tokio::sync::{broadcast, watch};
 use tokio::task::JoinHandle;
 
 use crate::daemon::process::start::error::DaemonStartError;
@@ -85,6 +85,8 @@ const WAKE_HELPER_PROGRAM_NAME: &str = "sidekicks-wake-helper";
 
 /// What the account plane is built from.
 pub(crate) struct ProviderAccountPlaneStart<'start> {
+    /// Changes of the attached roots that the providers keep in their own account settings.
+    pub(crate) project_changes: watch::Receiver<()>,
     /// The daemon's one read pool.
     pub(crate) reads: Arc<DatabaseReadPool>,
     /// The daemon's one database writer.
@@ -200,6 +202,7 @@ pub(crate) async fn build_provider_account_plane(
     start: ProviderAccountPlaneStart<'_>,
 ) -> ProviderAccountPlane {
     let ProviderAccountPlaneStart {
+        project_changes,
         reads,
         writer,
         data_folder,
@@ -261,7 +264,11 @@ pub(crate) async fn build_provider_account_plane(
         );
     }
     remove_sign_in_move_leftovers(&account_legs, &registry).await;
-    let home_setup = tokio::spawn(set_up_account_homes(Arc::clone(&registry), home_setup_legs));
+    let home_setup = tokio::spawn(set_up_account_homes(
+        Arc::clone(&registry),
+        home_setup_legs,
+        project_changes,
+    ));
     let minted_home_sweep = start_minted_home_sweep(
         &registry,
         &account_legs,
@@ -600,35 +607,49 @@ fn hand_turn_end(
     Ok(false)
 }
 
-// Sets up each registered account's home through its provider's setup, one home after another,
-// logging each provider whose accounts could not be listed and each home not set up; that home's
-// next process start sets it up.
+// One pass at startup and another after each change to the attached roots. A launch also
+// applies the current roots before it starts, so a new home or a failed pass cannot miss them.
 async fn set_up_account_homes(
     registry: Arc<ProviderAccountRegistry>,
     home_setup_legs: HashMap<ProviderId, Arc<dyn ProviderHomeSetupLegs>>,
+    mut project_changes: watch::Receiver<()>,
 ) {
-    for (provider, legs) in home_setup_legs {
-        let accounts = match registry.list(Some(provider.clone())).await {
-            Ok(accounts) => accounts,
-            Err(error) => {
-                tracing::warn!(
-                    provider = provider.as_str(),
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "the accounts were not listed, so their homes are set up at their next start"
-                );
-                continue;
-            }
-        };
-        for account in accounts {
-            if let Err(error) = legs.set_up_home(&account.credential_home).await {
-                tracing::warn!(
-                    provider = provider.as_str(),
-                    error = &error as &(dyn std::error::Error + 'static),
-                    "an account's home was not set up at the start; its next process start sets \
-                     it up"
-                );
+    let mut is_start = true;
+    loop {
+        for (provider, legs) in &home_setup_legs {
+            let accounts = match registry.list(Some(provider.clone())).await {
+                Ok(accounts) => accounts,
+                Err(error) => {
+                    tracing::warn!(
+                        provider = provider.as_str(),
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "the accounts could not be listed for home setup"
+                    );
+                    continue;
+                }
+            };
+            for account in accounts {
+                let home = &account.credential_home;
+                if is_start && let Err(error) = legs.set_up_home(home).await {
+                    tracing::warn!(
+                        provider = provider.as_str(),
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "an account's home could not be set up at startup"
+                    );
+                }
+                if let Err(error) = legs.sync_project_trust(home).await {
+                    tracing::warn!(
+                        provider = provider.as_str(),
+                        error = &error as &(dyn std::error::Error + 'static),
+                        "project trust could not be updated in an account's home"
+                    );
+                }
             }
         }
+        if project_changes.changed().await.is_err() {
+            return;
+        }
+        is_start = false;
     }
 }
 

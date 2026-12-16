@@ -1,10 +1,3 @@
-// The choice of `Commit and pull request text`: `Automatic`, then each provider whose models were
-// read, under its name, with every model it lists by the model's own name in the provider's order.
-// The setting keeps a model, not a window, so each model id is listed once, under its first row's
-// name. A provider whose models could not be read has no group. A chosen model the list does not
-// hold stands alone after the groups, by the name a read of this mount gave it or else by its id,
-// and blank until the first read has come back.
-
 import type { CommitTextModel } from "@ai-sidekicks/contracts/machine/settings";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 
@@ -12,6 +5,7 @@ import type {
   PreferenceChoiceEntry,
   PreferenceChoiceOption,
 } from "#renderer/features/settings/components/PreferenceChoiceRow.js";
+import { modelKeyOf, modelLabel } from "#renderer/lib/provider-binding/driver-catalog.js";
 import type { ProviderModelList } from "../hooks/useProviderModelList.js";
 
 /** `Automatic`, the first entry, which `null` stands for. */
@@ -35,42 +29,27 @@ export function commitTextModelChoiceOf(
   providerNameOf: (provider: ProviderId) => string,
 ): CommitTextModelChoice {
   const choiceByValue = new Map<string, CommitTextModel | null>([[AUTOMATIC_OPTION.value, null]]);
-  let value = chosen === null ? AUTOMATIC_OPTION.value : undefined;
+  const value =
+    chosen === null
+      ? AUTOMATIC_OPTION.value
+      : modelKeyOf(chosen.provider, chosen.modelId, chosen.largerWindow);
   const entries: PreferenceChoiceEntry[] = [AUTOMATIC_OPTION];
   for (const report of modelList.reading?.models.providers ?? []) {
-    if (report.models === undefined) {
+    if (!report.models?.length) {
       continue;
     }
-    const options: PreferenceChoiceOption[] = [];
-    const modelIdsListed = new Set<string>();
-    for (const model of report.models) {
-      if (modelIdsListed.has(model.id)) {
-        continue;
-      }
-      modelIdsListed.add(model.id);
-      const optionValue = `model:${choiceByValue.size}`;
-      choiceByValue.set(optionValue, { provider: report.providerName, modelId: model.id });
-      options.push({ value: optionValue, label: model.name });
-      if (chosen?.provider === report.providerName && chosen.modelId === model.id) {
-        value = optionValue;
-      }
-    }
-    entries.push({ label: providerNameOf(report.providerName), options });
+    const provider = report.providerName;
+    const options = report.models.map((model) => {
+      const { id: modelId, largerWindow } = model;
+      const optionValue = modelKeyOf(provider, modelId, largerWindow);
+      choiceByValue.set(optionValue, { provider, modelId, largerWindow });
+      return { value: optionValue, label: modelLabel(model) };
+    });
+    entries.push({ label: providerNameOf(provider), options });
   }
-  if (chosen === null || value !== undefined) {
-    return { entries, value: value ?? AUTOMATIC_OPTION.value, choiceByValue };
+  if (chosen !== null && !choiceByValue.has(value)) {
+    choiceByValue.set(value, chosen);
+    entries.push({ value, label: modelList.heldLabel ?? chosen.modelId });
   }
-  choiceByValue.set(HELD_CHOICE_VALUE, chosen);
-  entries.push(
-    modelList.hasSettled
-      ? {
-          value: HELD_CHOICE_VALUE,
-          label: modelList.modelNameReadBefore(chosen.provider, chosen.modelId) ?? chosen.modelId,
-        }
-      : { value: HELD_CHOICE_VALUE, label: "", isHidden: true },
-  );
-  return { entries, value: HELD_CHOICE_VALUE, choiceByValue };
+  return { entries, value, choiceByValue };
 }
-
-/** The value of the entry a chosen model the list does not hold stands on. */
-const HELD_CHOICE_VALUE = "held";

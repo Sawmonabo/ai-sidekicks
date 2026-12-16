@@ -1,0 +1,26 @@
+.meridian-clone-line {
+  flex-wrap: wrap;
+  overflow-wrap: anywhere;
+}
+
+.meridian-clone-line > span {
+  min-width: 0;
+  flex: 1 1 auto;
+}
+
+.meridian-clone-line__question,
+.meridian-clone-line > .meridian-clone-form {
+  flex-basis: 100%;
+  min-width: 0;
+}
+
+.meridian-clone-line__question label {
+  display: flex;
+  align-items: baseline;
+  gap: var(--meridian-space-2);
+}
+
+.meridian-clone-line__question input {
+  flex: 1;
+  min-width: 0;
+}

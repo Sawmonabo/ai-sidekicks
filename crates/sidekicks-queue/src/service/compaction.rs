@@ -358,10 +358,14 @@ impl RunQueue {
     // Whether the session ever ran, read before any process starts: a session that never did has
     // no provider conversation, and a provider may compact an empty one and report success.
     async fn has_conversation(&self, session_id: SessionId) -> Result<bool, QueueError> {
-        Ok(read_lead_leg(&self.pool, session_id)
-            .await
-            .map_err(ProviderSessionError::from)?
-            .is_some())
+        Ok(read_lead_leg(
+            &self.pool,
+            self.read_damaged_from_sequence.as_ref(),
+            session_id,
+        )
+        .await
+        .map_err(ProviderSessionError::from)?
+        .is_some())
     }
 
     // A held compaction's checks and call, the session's process opened for `run_id` first as the

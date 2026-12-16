@@ -48,9 +48,6 @@ pub(crate) struct ClaudeSpawnRequest {
     pub(crate) ultracode: Option<bool>,
     /// The effort the session asked for, passed to the process; `None` asks for none.
     pub(crate) effort: Option<RequestedEffort>,
-    /// Whether the effort is checked against the model's levels; a resume's is not, since Claude
-    /// Code clamps a level a newer build stopped listing and reports what it applied.
-    pub(crate) is_effort_checked: bool,
     /// The turn of the run in progress a resume's process continues; `None` for a create or a
     /// resume with no run in progress.
     pub(crate) continued_turn: Option<ClaudeContinuedTurn>,

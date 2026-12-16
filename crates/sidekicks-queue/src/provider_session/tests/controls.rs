@@ -28,8 +28,8 @@ use sidekicks_workspace::run_setup_gates::{RunSetupContext, RunSetupGate as _};
 use tokio::sync::Notify;
 
 use super::Opening;
-use crate::provider_session::controls::SideQuestionSource;
 use crate::provider_session::errors::ProviderSessionError;
+use crate::provider_session::resume::StoredResume;
 use sidekicks_provider::driver::test_registry::new_run_id;
 
 mod recorded_mode;
@@ -117,7 +117,6 @@ async fn a_level_move_re_postures_a_live_run() {
         .await
         .expect("the conversation resumes");
     store_level(&opening, PermissionLevel::Readonly);
-    let root = FilesystemPath::new("/".to_owned()).expect("the root is a path");
     opening
         .execution_postures
         .assert_run_ready(&RunSetupContext {
@@ -126,7 +125,7 @@ async fn a_level_move_re_postures_a_live_run() {
             opening_words: None,
             workspace_id: None,
             parent_run: None,
-            execution_posture: compose_execution_posture(PermissionLevel::Readonly, root.clone()),
+            execution_posture: compose_execution_posture(PermissionLevel::Readonly, None),
         })
         .await
         .expect("the run's posture resolves");
@@ -141,7 +140,7 @@ async fn a_level_move_re_postures_a_live_run() {
         opening
             .execution_postures
             .resolved_posture_for(&opening.run_id),
-        Some(compose_execution_posture(PermissionLevel::Yolo, root))
+        Some(compose_execution_posture(PermissionLevel::Yolo, None))
     );
 }
 
@@ -157,11 +156,11 @@ async fn a_side_question_forks_the_newest_conversation_whatever_the_process() {
     })
     .await;
     let resume_handle =
-        |source: Option<SideQuestionSource>| source.map(|source| source.resume.resume_handle);
+        |source: Option<StoredResume>| source.map(|source| source.resume.resume_handle);
 
     let at_rest = opening
         .sessions
-        .side_question_source(opening.session_id)
+        .read_stored_resume(opening.session_id)
         .await
         .expect("the resume material composes");
     let at_rest_binding = at_rest.as_ref().map(|source| source.binding_id.clone());
@@ -172,7 +171,7 @@ async fn a_side_question_forks_the_newest_conversation_whatever_the_process() {
         .expect("the conversation resumes");
     let running = opening
         .sessions
-        .side_question_source(opening.session_id)
+        .read_stored_resume(opening.session_id)
         .await
         .expect("the resume material composes");
     let never_ran = test_session_id();
@@ -184,7 +183,7 @@ async fn a_side_question_forks_the_newest_conversation_whatever_the_process() {
     );
     let none = opening
         .sessions
-        .side_question_source(never_ran)
+        .read_stored_resume(never_ran)
         .await
         .expect("a session with no conversation reads");
 
@@ -356,7 +355,7 @@ async fn a_run_gated_while_a_failed_move_settles_runs_at_the_stored_level() {
         matches!(moved, Err(ProviderSessionError::LevelNotStored { .. })),
         "{moved:?}"
     );
-    let readonly = compose_execution_posture(PermissionLevel::Readonly, slash());
+    let readonly = compose_execution_posture(PermissionLevel::Readonly, None);
     for run_id in [opening.run_id, window] {
         assert_eq!(
             opening.execution_postures.resolved_posture_for(&run_id),
@@ -488,10 +487,6 @@ fn gated_at(opening: &Opening, run_id: RunId, level: PermissionLevel) -> RunSetu
         opening_words: None,
         workspace_id: None,
         parent_run: None,
-        execution_posture: compose_execution_posture(level, slash()),
+        execution_posture: compose_execution_posture(level, None),
     }
-}
-
-fn slash() -> FilesystemPath {
-    FilesystemPath::new("/".to_owned()).expect("the root is a path")
 }

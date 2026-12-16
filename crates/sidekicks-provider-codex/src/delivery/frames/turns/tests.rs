@@ -142,6 +142,8 @@ async fn a_turn_too_long_for_the_window_is_reverted_before_its_failure() {
             }],
             client_message_ids: vec![opening.to_string()],
             model: None,
+            larger_window: None,
+            effort: None,
             output_speed: None,
             output_speed_for_turn: None,
             output_schema: None,

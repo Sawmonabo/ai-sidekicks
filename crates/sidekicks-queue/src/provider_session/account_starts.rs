@@ -10,12 +10,16 @@ use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::account::sign_in::InFlightGuard;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
+use sidekicks_std::keyed_lock::read_write::{KeyReadHold, KeyedReadWriteLock};
 
 use super::ProviderSessions;
 use super::errors::ProviderSessionError;
 
 /// What a session's start asks of the account switch.
 pub trait SessionAccountStarts: Send + Sync {
+    /// The switch takes the exclusive hold from its read of the leads through driver acceptance.
+    fn provider_locks(&self) -> &KeyedReadWriteLock<ProviderId>;
+
     /// Waits until no sign-in or home reset holds `provider_account_id`, a switch's hold on it
     /// shared, and answers a hold that keeps them off the account until it is dropped; `None`
     /// once the switch has stopped.
@@ -30,26 +34,50 @@ pub trait SessionAccountStarts: Send + Sync {
     fn follow_if_account_gone(&self, provider: ProviderId, provider_account_id: ProviderAccountId);
 }
 
+// A switch to a different account can change the stored leg even while this account is held.
+pub(super) struct StartAccountHold<'lock> {
+    provider: ProviderId,
+    account: ProviderAccountId,
+    _guards: Option<(Arc<InFlightGuard>, KeyReadHold<'lock, ProviderId>)>,
+}
+
+impl StartAccountHold<'_> {
+    pub(super) fn covers(&self, provider: &ProviderId, account: &ProviderAccountId) -> bool {
+        &self.provider == provider && &self.account == account
+    }
+}
+
 impl ProviderSessions {
     /// Keeps sign-ins and resets off the target account until the start finishes. The caller
     /// waits outside the transition lock so a close can proceed even during a long sign-in.
     pub(super) async fn hold_start_account_free(
         &self,
         session_id: SessionId,
-        account: &ProviderAccountId,
-    ) -> Result<Option<Arc<InFlightGuard>>, ProviderSessionError> {
+        provider: ProviderId,
+        account: ProviderAccountId,
+    ) -> Result<StartAccountHold<'_>, ProviderSessionError> {
         self.refuse_stopping(session_id)?;
-        let Some(starts) = self.account_starts.port() else {
-            return Ok(None);
+        let guards = if let Some(starts) = self.account_starts.port() {
+            // Wait for sign-in without either lock, then exclude a switch before taking the
+            // session lock again and re-reading the leg the driver will actually resume.
+            let free = async {
+                let guard = starts.hold_account_free(account.clone()).await?;
+                Some((guard, starts.provider_locks().read(provider.clone()).await))
+            };
+            let held = tokio::select! {
+                guards = free => guards,
+                () = self.deps.stop.cancelled() => None,
+            };
+            Some(held.ok_or_else(|| ProviderSessionError::daemon_stopping(session_id))?)
+        } else {
+            None
         };
-        let held = tokio::select! {
-            guard = starts.hold_account_free(account.clone()) => guard,
-            () = self.deps.stop.cancelled() => None,
-        };
-        match held {
-            Some(guard) if !self.deps.stop.is_cancelled() => Ok(Some(guard)),
-            _ => Err(ProviderSessionError::daemon_stopping(session_id)),
-        }
+        self.refuse_stopping(session_id)?;
+        Ok(StartAccountHold {
+            provider,
+            account,
+            _guards: guards,
+        })
     }
 
     // Has the switch follow the current account of `leg`'s provider where the account `leg`

@@ -7,31 +7,33 @@
 //! a build move retires stays up until it holds none.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
 use futures::future::join_all;
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 
 use crate::app_server_protocol::{
-    COMMAND_EXECUTION_ITEM_TYPE, ITEM_COMPLETED_METHOD, THREAD_RESUME_METHOD,
-    THREAD_STATUS_CHANGED_METHOD,
+    COMMAND_EXECUTION_ITEM_TYPE, ITEM_COMPLETED_METHOD, THREAD_STATUS_CHANGED_METHOD,
 };
+use crate::permission_level::CodexProfileFolders;
+use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::{CodexService, CodexServiceId};
 use crate::session::background_terminals::{
     end_codex_running_commands, list_codex_running_commands,
 };
 use crate::session::errors::CodexError;
+use crate::session::establishment::mcp_read::{CodexServerRead, read_codex_loaded_servers};
+use crate::session::establishment::resumed_thread::{compose_reopen_params, request_thread_resume};
 use crate::session::inbound::CodexSessionInbound;
 use crate::session::slots::let_go_codex_thread;
-use crate::thread::settings::memories::{
-    CodexMemorySwitch, compose_codex_bare_thread_resume_with_memory_switch,
-};
+use crate::thread::settings::CodexThreadSettings;
 use crate::transport::connection::read_codex_object;
 use crate::transport::diagnostics::{CodexTeardownStep, CodexTransportDiagnostic};
 
@@ -44,7 +46,9 @@ struct HeldConversation {
     service: Weak<CodexService>,
     service_id: CodexServiceId,
     session_id: SessionId,
-    memory: Option<(bool, PathBuf)>,
+    account: ProviderAccountId,
+    folders: CodexProfileFolders,
+    auto_memory: Option<bool>,
     // Set when its running-command list could not be read, so its next frame reads it again.
     is_list_read_owed: bool,
     // Told apart from a later hold of the same conversation, so a stale read lets nothing go.
@@ -87,14 +91,15 @@ impl CodexConversationRelease {
         lock(&self.state)
     }
 
-    /// Keeps the thread routed to its session until its last command ends. A reconnect uses
-    /// the session's memory switch and the working folder it was chosen for.
+    /// Holds `thread_id` until its last command ends, keeping its folder, denies and memory switch
+    /// for a reconnect. Routing to `session_id` starts before the first command list request.
     pub(crate) async fn let_go(
         self: &Arc<Self>,
         service: &Arc<CodexService>,
         thread_id: String,
         session_id: SessionId,
-        memory: Option<CodexMemorySwitch<'_>>,
+        account: ProviderAccountId,
+        settings: CodexThreadSettings,
     ) {
         let subscription = self.subscriptions.acquire(thread_id.clone()).await;
         let generation = {
@@ -107,8 +112,9 @@ impl CodexConversationRelease {
                     service: Arc::downgrade(service),
                     service_id: service.id(),
                     session_id,
-                    memory: memory
-                        .map(|setting| (setting.is_on, setting.working_directory.to_owned())),
+                    account,
+                    folders: settings.profile_folders,
+                    auto_memory: settings.auto_memory,
                     is_list_read_owed: false,
                     generation,
                 },
@@ -205,7 +211,11 @@ impl CodexConversationRelease {
     /// go, each resume carrying its session's memory switch; each then reads its list again. A
     /// conversation that cannot be subscribed to again is reported and dropped: no client holds
     /// it, so Codex unloads it and its commands end with it.
-    pub(crate) async fn resubscribe_service(self: &Arc<Self>, service: &Arc<CodexService>) {
+    pub(crate) async fn resubscribe_service(
+        self: &Arc<Self>,
+        service: &Arc<CodexService>,
+        services: &CodexServiceRegistry,
+    ) {
         let held: Vec<_> = self
             .lock()
             .held
@@ -215,23 +225,34 @@ impl CodexConversationRelease {
                 (
                     thread_id.clone(),
                     held.session_id,
-                    held.memory.clone(),
+                    held.account.clone(),
+                    held.folders.clone(),
+                    held.auto_memory,
                     held.generation,
                 )
             })
             .collect();
-        for (thread_id, session_id, memory, generation) in held {
+        for (thread_id, session_id, account, mut folders, auto_memory, generation) in held {
             let prepared = async {
+                folders
+                    .refresh_permissions(services, &account, None)
+                    .await?;
                 let connection = service.connection()?;
-                let params = compose_codex_bare_thread_resume_with_memory_switch(
-                    &connection,
-                    thread_id.clone(),
-                    memory.as_ref().map(|(is_on, folder)| CodexMemorySwitch {
-                        is_on: *is_on,
-                        working_directory: folder,
-                    }),
+                let folder = &folders.working_directory;
+                let loaded =
+                    read_codex_loaded_servers(&connection, folder, CodexServerRead::Disabled)
+                        .await?;
+                // This subscription observes existing commands. If Codex loads the thread again,
+                // give it no servers and no write access to the project.
+                let params = compose_reopen_params(
+                    &thread_id,
+                    &folders,
+                    PermissionLevel::Readonly,
+                    auto_memory,
+                    &loaded,
+                    loaded.disabled_servers(),
                 )
-                .await?;
+                .await;
                 Ok::<_, CodexError>((connection, params))
             }
             .await;
@@ -240,7 +261,9 @@ impl CodexConversationRelease {
                 continue;
             }
             let resumed = match prepared {
-                Ok((connection, params)) => connection.request(THREAD_RESUME_METHOD, &params).await,
+                Ok((connection, params)) => {
+                    request_thread_resume(&connection, &thread_id, &params).await
+                }
                 Err(error) => Err(error),
             };
             if let Err(error) = resumed {
@@ -252,15 +275,7 @@ impl CodexConversationRelease {
                 self.drop_if_current(&thread_id, generation);
                 continue;
             }
-            if self.held_service(&thread_id, generation).is_none() {
-                continue;
-            }
             service.register_thread(thread_id.clone(), session_id);
-            // A service exit forgets its threads synchronously, even during a resume.
-            if self.held_service(&thread_id, generation).is_none() {
-                service.release_thread(&thread_id);
-                continue;
-            }
             drop(subscription);
             self.release_once_idle(thread_id, generation).await;
         }
@@ -289,7 +304,7 @@ impl CodexConversationRelease {
 
     /// Forgets the conversations held on a service whose process ended, or which the daemon
     /// stopped: the commands they ran ended with it.
-    pub(crate) fn forget_service(&self, service_id: CodexServiceId) {
+    pub(crate) async fn forget_service(&self, service_id: CodexServiceId) {
         let dropped: Vec<(String, u64)> = self
             .lock()
             .held
@@ -298,6 +313,7 @@ impl CodexConversationRelease {
             .map(|(thread_id, held)| (thread_id.clone(), held.generation))
             .collect();
         for (thread_id, generation) in dropped {
+            let _subscription = self.subscriptions.acquire(thread_id.clone()).await;
             self.drop_if_current(&thread_id, generation);
         }
         self.lock().publish_count(service_id);

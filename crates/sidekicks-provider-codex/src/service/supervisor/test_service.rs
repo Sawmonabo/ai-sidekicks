@@ -19,6 +19,8 @@ use serde_json::Value;
 #[cfg(test)]
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::control::ProcessExit;
+#[cfg(test)]
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::caller_process::provider_services::ProviderServiceProcesses;
 use sidekicks_ipc::caller_process::system_reader::ProcessTableReader;
 #[cfg(test)]
@@ -82,6 +84,8 @@ use crate::service::registry::switching_home;
 use crate::service::supervisor::CodexServiceSocket;
 use crate::service::supervisor::drain::LastingServiceDrains;
 use crate::service::supervisor::events::{CodexServiceEvents, CodexServiceRecoveryCause};
+#[cfg(test)]
+use crate::service::supervisor::start::compose_exec_relay;
 #[cfg(test)]
 use crate::service::supervisor::transition::CodexServiceAvailability;
 #[cfg(test)]
@@ -176,6 +180,13 @@ pub(crate) struct ExitsHeard {
 
 #[cfg(test)]
 impl ScriptedCodexService {
+    /// Installs the service's command relay with the session's environments already added.
+    pub(crate) fn add_session_environments(&self, session_id: SessionId) {
+        self.service
+            .exec_relay_or_insert_with(|| compose_exec_relay(&self.service))
+            .record_test_environments(session_id);
+    }
+
     /// Publishes the service reconnecting, its connection set aside until [`Self::publish_up`]
     /// hands it back.
     pub(crate) fn publish_reconnecting(&self) -> Option<Arc<CodexAppServerConnection>> {
@@ -312,7 +323,20 @@ pub(crate) fn test_codex_service_dependencies(
         tasks: TaskTracker::new(),
     });
     let provider_accounts = Arc::new(PortRegistration::new("provider accounts"));
+    let limits = crate::calibration::CodexCompactionLimits::new(
+        Arc::new(
+            sidekicks_store::database::connection::read_pool::DatabaseReadPool::new(
+                folder.join("daemon.db"),
+                1,
+            ),
+        ),
+        Arc::new(PortRegistration::new("database writer")),
+        TaskTracker::new(),
+    );
     Arc::new(CodexServiceDependencies {
+        model_windows: Arc::new(crate::model_windows::CodexModelWindowCache::new(Arc::new(
+            limits,
+        ))),
         spawner,
         provider_services: Arc::new(ProviderServiceProcesses::default()),
         processes: Arc::new(ProviderProcessRegistry::default()),

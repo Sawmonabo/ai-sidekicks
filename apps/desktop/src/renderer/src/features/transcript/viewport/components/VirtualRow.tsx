@@ -63,10 +63,20 @@ export const VirtualRow: React.MemoExoticComponent<(props: VirtualRowProps) => R
         totalRowCount={props.totalRowCount}
         rowRef={attachRowElement}
       >
-        <ErrorBoundary regionName="This entry" clock={props.clock}>
-          {props.renderRow(props.row)}
+        <ErrorBoundary
+          regionName="message"
+          itemFailure="inline"
+          subjectKey={props.row.key}
+          clock={props.clock}
+        >
+          <RowBody row={props.row} renderRow={props.renderRow} />
         </ErrorBoundary>
       </WindowedListRow>
     );
   });
 VirtualRow.displayName = "VirtualRow";
+
+// Invoke the renderer under the boundary so a throw while building the row stays in this item.
+function RowBody(props: Pick<VirtualRowProps, "row" | "renderRow">): React.ReactNode {
+  return props.renderRow(props.row);
+}

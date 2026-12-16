@@ -71,6 +71,7 @@ pub(crate) struct CodexModelWindowCache {
 }
 
 struct CachedModelWindows {
+    digest: blake3::Hash,
     provider_version: String,
     windows: Arc<CodexModelWindows>,
 }
@@ -106,16 +107,12 @@ impl CodexModelWindow {
             .map(|whole| whole.saturating_mul(self.usable_percent) / 100)
     }
 
-    /// Where Codex compacts a conversation on `requested`'s window by default: nine tenths of the
-    /// whole window, or the catalog's own point where that is lower.
-    pub(crate) fn default_compaction_limit(&self, requested: Option<u64>) -> Option<u64> {
-        let point = self
-            .whole_window(requested)
-            .map(|whole| whole.saturating_mul(CODEX_DEFAULT_COMPACTION_PERCENT) / 100);
-        match (point, self.auto_compact_token_limit) {
-            (Some(point), Some(limit)) => Some(point.min(limit)),
-            (point, limit) => point.or(limit),
-        }
+    /// Codex caps the configured or catalog limit at nine tenths of the whole window.
+    pub(crate) fn default_compaction_limit(&self, whole: u64, configured: Option<u64>) -> u64 {
+        let point = whole.saturating_mul(CODEX_DEFAULT_COMPACTION_PERCENT) / 100;
+        configured
+            .or(self.auto_compact_token_limit)
+            .map_or(point, |limit| point.min(limit))
     }
 
     /// The model's largest window, only where it exceeds the default.
@@ -159,6 +156,24 @@ impl CodexModelWindowCache {
         }
     }
 
+    /// A draft can reuse measurements only for the same catalog that provided its windows.
+    pub(crate) async fn read_measured_limit(
+        &self,
+        service: &CodexService,
+        windows: &Arc<CodexModelWindows>,
+        model_id: &str,
+        requested_window: Option<u64>,
+    ) -> Option<u64> {
+        let window_tokens = windows.get(model_id)?.whole_window(requested_window)?;
+        let digest = lock(&self.readings)
+            .get(&CodexCatalogOwner::of(service))
+            .filter(|cached| Arc::ptr_eq(&cached.windows, windows))?
+            .digest;
+        self.compaction_limits
+            .read_known_limit(service, model_id, requested_window, window_tokens, digest)
+            .await
+    }
+
     /// Drops the windows and the calibration's catalogs and limits kept for
     /// `provider_account_id`'s account, which was removed.
     pub(crate) fn forget_account(&self, provider_account_id: &ProviderAccountId) {
@@ -190,9 +205,11 @@ impl CodexModelWindowCache {
             return windows;
         }
         let provider_version = version.report.raw_version;
+        let digest = blake3::hash(dump.text.as_bytes());
         lock(&self.readings).insert(
             dump.owner.clone(),
             CachedModelWindows {
+                digest,
                 provider_version: provider_version.clone(),
                 windows: Arc::clone(&windows),
             },
@@ -206,6 +223,7 @@ impl CodexModelWindowCache {
                     dump: Arc::from(dump.text),
                     windows: Arc::clone(&windows),
                 },
+                digest,
                 offered,
             );
         }
@@ -277,30 +295,6 @@ pub(crate) fn join_codex_model_windows(
             }
         })
         .collect()
-}
-
-/// The larger window, in tokens, a `codex debug models` dump offers `model_id`, as its picker row
-/// shows it; `None` for a model with one window or none listed. Fails with
-/// [`ModelCatalogUnreadable`] when the dump, or the model's own row, cannot be read.
-pub(crate) fn read_codex_larger_window(
-    dump: &str,
-    model_id: &str,
-) -> Result<Option<u64>, ModelCatalogUnreadable> {
-    let reading = read_model_windows(dump)?;
-    if let Some(rejected) = reading
-        .rejected_rows
-        .iter()
-        .find(|rejected| rejected.slug.as_deref() == Some(model_id))
-    {
-        return Err(catalog_unreadable(&format!(
-            "the row of model '{model_id}' is unreadable ({})",
-            rejected.detail
-        )));
-    }
-    Ok(reading
-        .windows
-        .get(model_id)
-        .and_then(CodexModelWindow::larger_window))
 }
 
 // Reads the dump row by row: a row that fails is left out among the rejected rows, and a row with

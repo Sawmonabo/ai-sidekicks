@@ -5,7 +5,7 @@
 // from its three producers: the boot cover, the palette's open state and the window store's
 // `isModalDialogOpen`.
 
-import { useId } from "react";
+import { useId, useLayoutEffect, useRef } from "react";
 
 import { Toast } from "#renderer/components/Toast/Toast.js";
 import { ToastStack } from "#renderer/components/Toast/ToastStack.js";
@@ -14,7 +14,9 @@ import { useWindowStore } from "#renderer/store/window/hooks/useWindowStore.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { railDestinationFor } from "#renderer/routing/readers.js";
 import type { LastSettingsPage } from "#renderer/store/last-settings-page.js";
-import type { WindowStore } from "#renderer/store/window/store.js";
+import { useAttention } from "#renderer/store/attention/hooks/useAttention.js";
+import type { ScreenContext } from "#renderer/registries/screens/context.js";
+import { SessionList } from "#renderer/features/sessions/index.js";
 import type { WindowSize } from "#shared/window/size.js";
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 import type { ScreenRegistry } from "#renderer/registries/screens/registry.js";
@@ -27,24 +29,23 @@ import {
   routeForDestination,
   warmDestination,
 } from "../NavigationRail/destinations.js";
-import { RAIL_CONTROL_LABELS } from "../NavigationRail/control-labels.js";
-import { SESSIONS_LIST_COMMAND } from "../NavigationRail/commands.js";
+import { NotificationsList } from "../NotificationsList/NotificationsList.js";
 import { AppFrame } from "./AppFrame.js";
 import { useRailChords } from "./hooks/useRailChords.js";
 
 /** What the window hands `AppShell`: its store, screens, palette and chords, and the screen. */
 export interface AppShellProps {
-  readonly frameStore: WindowStore;
+  readonly context: Pick<ScreenContext, "frameStore" | "draftStore" | "bridge">;
   /** The screen registry the window mounts through, for warming a destination on selection. */
   readonly screenRegistry: ScreenRegistry;
   /** The settings page last open, which the rail's Settings opens again. */
   readonly lastSettingsPage: LastSettingsPage;
   /**
-   * The palette's window-owned props: its `when` context, bindings, open state and revision.
+   * The palette's window-owned props: its `when` context, bindings, open state and folder.
    */
   readonly palette: Pick<
     CommandPaletteProps,
-    "context" | "bindings" | "revision" | "open" | "onOpenChange"
+    "context" | "bindings" | "folder" | "open" | "onOpenChange"
   >;
   /** The chord a command holds now, or `undefined` while it holds none. */
   readonly readBoundChord: (commandId: string) => string | undefined;
@@ -62,7 +63,9 @@ export interface AppShellProps {
 
 /** The window's chrome around the routed screen. */
 export function AppShell(props: AppShellProps): React.JSX.Element {
-  const { frameStore, screenRegistry, palette, lastSettingsPage } = props;
+  const { context, screenRegistry, palette, lastSettingsPage } = props;
+  const { frameStore } = context;
+  const { reading } = useAttention();
   const route = useWindowStore(frameStore, (state) => state.route);
   const banners = useWindowStore(frameStore, (state) => state.banners);
   // A boolean, so a window with no card up re-renders on nothing.
@@ -78,6 +81,17 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
   const sessionsListId = useId();
   const notificationsListId = useId();
   const railChords = useRailChords(props.readBoundChord);
+
+  const sessionsButton = useRef<HTMLButtonElement>(null);
+  const notificationsButton = useRef<HTMLButtonElement>(null);
+  const previousList = useRef(sessionsTrackList);
+  useLayoutEffect(() => {
+    if (sessionsTrackList === undefined && previousList.current !== undefined) {
+      const button = previousList.current === "sessions" ? sessionsButton : notificationsButton;
+      button.current?.focus({ preventScroll: true });
+    }
+    previousList.current = sessionsTrackList;
+  }, [sessionsTrackList]);
 
   return (
     <AppFrame
@@ -96,14 +110,16 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
         sessionsList: {
           isExpanded: sessionsTrackList === "sessions",
           controlsId: sessionsListId,
+          buttonRef: sessionsButton,
           onToggle: () => {
             frameStore.toggleSessionsTrackList("sessions");
           },
         },
-        // No count yet: the window mounts no attention reader, so the bell draws no pip.
         attention: {
           isExpanded: sessionsTrackList === "notifications",
           controlsId: notificationsListId,
+          buttonRef: notificationsButton,
+          ...(reading.phase === "read" ? { count: reading.summary.waiting.length } : {}),
           onToggle: () => {
             frameStore.toggleSessionsTrackList("notifications");
           },
@@ -112,11 +128,18 @@ export function AppShell(props: AppShellProps): React.JSX.Element {
         isUpdateStaged: props.isUpdateStaged,
       }}
       sessionsTrack={
-        // Each list's mount point, which its body fills.
         sessionsTrackList === "sessions" ? (
-          <section id={sessionsListId} aria-label={SESSIONS_LIST_COMMAND.title} />
+          <section id={sessionsListId} aria-label="Sessions">
+            {props.isUnderBootCover ? null : <SessionList {...context} />}
+          </section>
         ) : sessionsTrackList === "notifications" ? (
-          <section id={notificationsListId} aria-label={RAIL_CONTROL_LABELS.notifications} />
+          <NotificationsList
+            id={notificationsListId}
+            reading={reading}
+            onOpen={(route) => {
+              frameStore.navigate(route);
+            }}
+          />
         ) : undefined
       }
       modalOverlayOpen={props.isUnderBootCover || palette.open || isModalDialogOpen}

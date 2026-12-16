@@ -10,7 +10,6 @@ use std::sync::{Arc, Mutex};
 use futures::FutureExt as _;
 use rusqlite::params;
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -202,8 +201,7 @@ pub fn stored_run_state(database: &TestDatabase, run_id: &RunId) -> (String, i64
         .expect("the test reads the run's row")
 }
 
-/// A turn start of `run_id`, read-only at the root, whose driver starts the turn as `start_driver`
-/// does and whose turn interrupt succeeds at once.
+/// A read-only turn in a plain project, started by `start_driver` and interrupted at once.
 pub fn turn_start(
     run_id: RunId,
     start_driver: impl Fn(ExecutionPosture) -> DriverStep + Send + Sync + 'static,
@@ -211,10 +209,7 @@ pub fn turn_start(
     RunTurnStart {
         run_id,
         workspace_id: None,
-        execution_posture: compose_execution_posture(
-            PermissionLevel::Readonly,
-            FilesystemPath::new("/".to_owned()).expect("the root is a path"),
-        ),
+        execution_posture: compose_execution_posture(PermissionLevel::Readonly, None),
         start_driver: Box::new(start_driver),
         interrupt_driver: Box::new(|| async { Ok(()) }.boxed()),
     }

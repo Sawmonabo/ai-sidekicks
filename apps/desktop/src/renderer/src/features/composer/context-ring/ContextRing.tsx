@@ -13,19 +13,20 @@ import "./ContextRing.css";
 export interface ContextRingProps {
   /** The session's newest context reading, or `undefined` before its first one. */
   readonly reading: SessionContextReading | undefined;
+  readonly boundPercent?: number | undefined;
 }
 
 /**
  * The ring at the reading's used share with its notch at the bound, named by its hover; before a
- * reading, `0` with no notch and no hover, since no bound has reached the window yet.
+ * reply the figure is zero and the lead supplies the bound.
  */
 export function ContextRing(props: ContextRingProps): React.JSX.Element {
   const { reading } = props;
   const usedPercent = Math.round(reading?.usage?.usedPercent ?? 0);
-  const boundPercent = reading?.compaction.boundPercent;
+  const boundPercent = reading?.compaction.boundPercent ?? props.boundPercent;
   const meter = (
     // Named by its hover, the ring is one image; with no reading its figure is its only text.
-    <span className="meridian-context-ring" role={reading === undefined ? undefined : "img"}>
+    <span className="meridian-context-ring" role={boundPercent === undefined ? undefined : "img"}>
       <span className="meridian-context-ring__figure">{String(usedPercent)}</span>
       <svg className="meridian-context-ring__meter" viewBox="0 0 16 16" aria-hidden="true">
         <circle {...RING_CIRCLE} className="meridian-context-ring__track" />

@@ -1,4 +1,4 @@
-//! Claude Code's fixed facts: its command and how it is installed and updated, folders, sandbox,
+//! Claude Code's fixed facts: its command and how it is installed and updated, folders,
 //! environment, tool servers and the forms of work it is kept from starting outside a session.
 
 use sidekicks_contracts::agent::provider_binding::AgentBindingSwitchBoundary;
@@ -7,13 +7,11 @@ use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::run::children::ChildStoppedState;
 use sidekicks_contracts::voice::VoiceKind;
 use sidekicks_platforms::{
-    LinuxSystemFolder, MacosSystemFolder, PerSystem, SystemFolder, SystemFolders,
-    WindowsSystemFolder,
+    LinuxSystemFolder, MacosSystemFolder, SystemFolder, SystemFolders, WindowsSystemFolder,
 };
 use sidekicks_provider::driver::agent_tools::{
     AgentToolInstructions, AgentToolLoading, AgentToolLongCall, AgentToolWait,
 };
-use sidekicks_provider::driver::command_sandbox::CommandSandboxNeeds;
 use sidekicks_provider::driver::install_table::{
     InstallFolder, InstallFolderBase, InstallKindUpdate, LatestVersionAddress, LatestVersionMarker,
     LatestVersionReadError, ProviderCommand, ProviderCommandLookup, ProviderInstallKind,
@@ -163,23 +161,6 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
             components: &["ClaudeCode"],
         }),
     },
-    // Seatbelt on macOS and bubblewrap on Linux; on Windows it runs commands unsandboxed.
-    command_sandbox: PerSystem {
-        macos: true,
-        linux: true,
-        windows: false,
-    },
-    // On Linux its sandbox runs the system's bubblewrap and socat in a user namespace; macOS
-    // ships Seatbelt.
-    command_sandbox_needs: PerSystem {
-        macos: CommandSandboxNeeds::NOTHING,
-        linux: CommandSandboxNeeds {
-            programs: &["bwrap", "socat"],
-            user_namespace: true,
-            service_readiness: false,
-        },
-        windows: CommandSandboxNeeds::NOTHING,
-    },
     // Each conversation is a process of its own, measured at a peak of 182 MB.
     memory: ProviderMemoryEstimates {
         process_bytes: 182_000_000,
@@ -217,16 +198,6 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
         // asks text and number questions under a title; unset, a process asks neither.
         ("CLAUDE_CODE_QUESTION_PREVIEW_FORMAT", "markdown"),
         ("CLAUDE_CODE_QUESTION_EXTENDED", "1"),
-        // Claude Code's own helper caps are lifted: the daemon applies the person's limit itself,
-        // and nothing bounds how deep helpers nest.
-        (
-            "CLAUDE_CODE_MAX_SUBAGENT_SPAWN_DEPTH",
-            "9223372036854775807",
-        ),
-        (
-            "CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS",
-            "9223372036854775807",
-        ),
     ],
     launch_environment_names: &[],
     // The account's configuration home, its credential store, and the scratch folder the daemon
@@ -290,6 +261,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     agent_tool_wait: AgentToolWait::Held,
     // A tool-server call still running after 120 s moves to its own background task.
     agent_tool_long_call: AgentToolLongCall::ProviderBackgrounds,
+    offers_helper_depth: true,
     // Its own wake-up tool, so it is not offered the daemon's reminder tool.
     own_wake_up_tool: Some("ScheduleWakeup"),
     // Its sign-in takes the daemon's receiver's address when the authorization server accepts it.

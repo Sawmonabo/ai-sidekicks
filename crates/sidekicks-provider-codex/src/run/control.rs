@@ -385,6 +385,8 @@ impl CodexRunControl {
             messages,
             client_message_ids,
             model: None,
+            larger_window: None,
+            effort: None,
             output_speed: None,
             // The level the run alone was asked to run at holds for each turn it takes.
             output_speed_for_turn: self

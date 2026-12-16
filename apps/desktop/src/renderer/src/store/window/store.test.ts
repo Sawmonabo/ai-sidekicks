@@ -60,8 +60,9 @@ describe("WindowStore — leaving a session the background service does not hold
   });
 
   it("steps back to the screen shown before, on the control pressed, saying Session not found", () => {
-    const store = new WindowStore();
-    store.navigate({ kind: "session", sessionId: "session-alpha" });
+    const store = new WindowStore({
+      initialRoute: { kind: "session", sessionId: "session-alpha" },
+    });
     const runRoute = { kind: "workflows", tab: "runs", runId: "run-one" } as const;
     store.navigate(runRoute);
     store.navigate(

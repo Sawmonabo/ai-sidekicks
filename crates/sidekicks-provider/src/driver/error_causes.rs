@@ -26,7 +26,7 @@ use sidekicks_std::error_description::describe_error;
 use crate::driver::contract::error::{
     DriverError, SESSION_PROCESS_UNAVAILABLE_REASON, read_provider_words,
 };
-use crate::driver::session_control::{DriverResumeResult, RequestedEffort};
+use crate::driver::session_control::DriverResumeResult;
 
 /// The configured provider command names no runnable build, or one whose real path cannot be
 /// read. It carries the command as the person configured it, never a path they did not type.
@@ -86,8 +86,6 @@ pub enum ProviderAxis {
     ModelId,
     /// The model's larger context window.
     LargerWindow,
-    /// The reasoning effort.
-    Effort,
     /// The output speed.
     OutputSpeed,
     /// A session option.
@@ -257,32 +255,6 @@ impl ProviderAxisInvalid {
             }
         }
         Ok(())
-    }
-
-    /// Checks a binding's `effort` against `effort_levels`, the levels the provider lists for the
-    /// binding's model, `None` for a model with no effort axis, which takes none: a level passes
-    /// when listed, and the model's default when the model lists any level.
-    pub fn check_effort<Level: AsRef<str>>(
-        agent_id: AgentId,
-        effort: &RequestedEffort,
-        effort_levels: Option<&[Level]>,
-    ) -> Result<(), Self> {
-        let is_offered = match effort {
-            RequestedEffort::ModelDefault => effort_levels.is_some_and(|levels| !levels.is_empty()),
-            RequestedEffort::Level(requested) => effort_levels.is_some_and(|levels| {
-                levels
-                    .iter()
-                    .any(|level| level.as_ref() == requested.as_str())
-            }),
-        };
-        if is_offered {
-            return Ok(());
-        }
-        Err(Self {
-            agent_id,
-            axis: ProviderAxis::Effort,
-            value: json!(effort.as_str()),
-        })
     }
 
     /// Checks a binding's output `speed` against `output_speed_levels`, the levels the provider

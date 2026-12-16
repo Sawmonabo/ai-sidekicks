@@ -17,10 +17,12 @@ interface SessionCreateRequest {
   // as the app chose them for a new session. A create names this, `leadDefinitionId`, or both;
   // beside a definition, it is the binding the definition runs on. It names no account: the daemon
   // resolves it.
-  // A `largerWindow` the catalog does not offer for that model at that figure refuses
-  // `agent.providerAxisInvalid` on its `largerWindow` axis: the picker offers only current rows, so
-  // it is a stale request.
+  // Keep a chosen window with the binding. The provider resolves it at startup.
   lead?: SessionLead;
+  // A draft can choose either control. Activation takes each missing value from the provider.
+  // The service records these choices with the key while the project is still cloning.
+  permissionLevel?: PermissionLevel;
+  sessionMode?: SessionMode;
   // The saved definition this session's LEAD runs under: a request that spells its axes out in full
   // names none, and one naming a definition need not respell the axes the definition supplies. It is how
   // Try it starts a scratch session led by the definition under test, and it is the same daemon path a
@@ -48,15 +50,31 @@ type SessionBinding =
   | { kind: "chat" }
   | { kind: "project"; projectId: ProjectId; executionMode: ExecutionMode };
 type SessionLead = Omit<AgentProviderBinding, "providerAccountId">;
+// Before changing a draft's settings after a lost reply, look up the original key. The lookup
+// waits for a concurrent create on this key and never starts or resumes provisioning.
+interface SessionCreateReadRequest {
+  clientIdempotencyKey: string;
+}
+
+interface SessionCreateReadResponse {
+  session: SessionCreateResponse | null;
+}
+
 interface SessionCreateResponse {
   sessionId: SessionId;
   shape: SessionShape;
   state: SessionState;
   // Where it runs, written at its creation and never changed; absent on macOS and Linux.
   place?: Place;
-  // The binding the daemon resolved for the lead, the account among it: the same values the session's
-  // `session.created` records.
+  // True for a lookup or a create that found this session under the key.
+  isReplay: boolean;
+  executionMode: ExecutionMode;
+  agentId: AgentId;
+  // The current lead binding. An unpinned account follows the provider's current account.
   lead: AgentProviderBinding;
+  // These are the stored controls at the time of this reply. Only an active session can run.
+  permissionLevel: PermissionLevel;
+  sessionMode: SessionMode;
   // Present iff the request carried `leadDefinitionId`: the echo lets a caller render what it actually
   // got instead of re-reading the registry and assuming it has not moved (agent-definition-payloads.md §Plan-024).
   resolvedConfiguration?: AgentResolvedConfiguration;
@@ -476,8 +494,10 @@ interface SessionAttachmentAddResponse {
   sessionId: SessionId;
   // The WHOLE staged set, so a client renders what the daemon holds instead of merging its own add.
   attachments: SessionAttachmentSummary[];
-  // One entry per item not staged, so no item is dropped in silence. How many were taken is the
-  // request's items less these.
+  // One result per successfully staged file in item and resource content order. A retried id
+  // returns its original artifact. A single resource can produce several files.
+  staged: { clientStagingId: string; artifactId: ArtifactId }[];
+  // The individual items or resource contents the daemon could not stage.
   refused: SessionAttachmentRefusal[];
 }
 // One item the daemon did not stage, by the name the refusal line shows, and the limit it hit. The

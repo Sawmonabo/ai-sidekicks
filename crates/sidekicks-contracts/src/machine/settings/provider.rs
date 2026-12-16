@@ -1,6 +1,6 @@
 //! The provider members of the machine's settings file, which `provider.update` writes and
 //! `machine.settings.update` never does: the values set on each provider's declared Settings rows,
-//! each provider's command paths and the knobs every provider offers.
+//! each provider's command paths and the knobs it offers.
 
 use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
@@ -78,9 +78,8 @@ pub type ProviderCommandPaths = UniqueList<ProviderCommandPath, 1, { usize::MAX 
 /// too.
 pub type ProviderCommandPathValues = Record<ProviderId, ProviderCommandPaths>;
 
-/// The knobs every provider offers, each absent until set: availability absent reads on, the
-/// helper limit absent or `null` reads no limit and `0` none, and the compaction threshold absent
-/// follows the provider's own setting.
+/// The provider's knobs, each absent until set. Availability starts on. Helper limits and the
+/// compaction threshold follow the provider's own settings until overridden.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderKnobs {
@@ -92,7 +91,7 @@ pub struct ProviderKnobs {
     )]
     #[schemars(with = "bool")]
     pub available_for_new_sessions: Option<bool>,
-    /// How many helpers run at once: absent or `null` for no limit, `0` for none.
+    /// How many helpers run at once. Absent or `null` follows the provider, `0` runs none.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
@@ -100,6 +99,14 @@ pub struct ProviderKnobs {
     )]
     #[schemars(with = "NullableSchema<SafeInt<0>>")]
     pub helpers_at_once: Option<Option<SafeInt<0>>>,
+    /// Layers of helpers below the lead. Absent or `null` follows the provider, `1` allows no nesting.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        with = "serde_with::rust::double_option"
+    )]
+    #[schemars(with = "NullableSchema<SafeInt<1>>")]
+    pub helper_depth: Option<Option<SafeInt<1>>>,
     /// The compaction threshold in percent full.
     #[serde(
         default,
@@ -116,10 +123,14 @@ impl ProviderKnobs {
         self.available_for_new_sessions.unwrap_or(true)
     }
 
-    /// How many helpers run at once, `None` for no limit, whether the limit was never set or set
-    /// to `null`.
+    /// How many helpers run at once, or `None` for the provider's own limit.
     pub fn helpers_at_once_limit(&self) -> Option<SafeInt<0>> {
         self.helpers_at_once.flatten()
+    }
+
+    /// Layers below the lead, or `None` for the provider's own limit.
+    pub fn helper_depth(&self) -> Option<SafeInt<1>> {
+        self.helper_depth.flatten()
     }
 }
 
@@ -144,21 +155,33 @@ mod tests {
     // Killed by reading `null` as `0`, or absent as `null`: each keeps its own value and is
     // written back as it was read.
     #[test]
-    fn helpers_at_once_absent_null_and_zero_read_as_three_values() {
+    fn helper_limits_keep_absent_and_null_distinct_from_their_minimum() {
+        let one = SafeInt::new(1).expect("one layer is valid");
         let cases = [
-            (json!({}), None, None),
-            (json!({ "helpersAtOnce": null }), Some(None), None),
+            (json!({}), None, None, None, None),
             (
-                json!({ "helpersAtOnce": 0 }),
+                json!({ "helpersAtOnce": null, "helperDepth": null }),
+                Some(None),
+                None,
+                Some(None),
+                None,
+            ),
+            (
+                json!({ "helpersAtOnce": 0, "helperDepth": 1 }),
                 Some(Some(SafeInt::ZERO)),
                 Some(SafeInt::ZERO),
+                Some(Some(one)),
+                Some(one),
             ),
         ];
-        for (file, helpers_at_once, limit) in cases {
+        for (file, helpers_at_once, limit, helper_depth, depth) in cases {
             let knobs: ProviderKnobs = serde_json::from_value(file.clone()).expect("knobs read");
             assert_eq!(knobs.helpers_at_once, helpers_at_once, "{file}");
             assert_eq!(knobs.helpers_at_once_limit(), limit, "{file}");
+            assert_eq!(knobs.helper_depth, helper_depth, "{file}");
+            assert_eq!(knobs.helper_depth(), depth, "{file}");
             assert_eq!(serde_json::to_value(&knobs).expect("knobs serialize"), file);
         }
+        assert!(serde_json::from_value::<ProviderKnobs>(json!({ "helperDepth": 0 })).is_err());
     }
 }

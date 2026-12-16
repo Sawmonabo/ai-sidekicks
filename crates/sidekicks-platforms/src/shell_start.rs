@@ -150,17 +150,10 @@ impl ShellLaunch {
 /// program for this computer`, `its path is too long` or `the disk could not be read` for the
 /// errors the platform reads that way, and otherwise the system's own text for the error.
 pub fn describe_start_failure(error: &io::Error) -> String {
-    let words = error.raw_os_error().and_then(start_failure_words);
-    match (words, error.raw_os_error()) {
-        (Some(words), _) => words.to_owned(),
-        // The system's text, without the code std writes after it.
-        (None, Some(code)) => {
-            let text = error.to_string();
-            text.strip_suffix(&format!(" (os error {code})"))
-                .map_or(text.clone(), str::to_owned)
-        }
-        (None, None) => error.to_string(),
-    }
+    error
+        .raw_os_error()
+        .and_then(start_failure_words)
+        .map_or_else(|| crate::system_error_text(error), str::to_owned)
 }
 
 /// Refuses an environment the `shell` mode could not hand on as given: an empty name, an `=` in a

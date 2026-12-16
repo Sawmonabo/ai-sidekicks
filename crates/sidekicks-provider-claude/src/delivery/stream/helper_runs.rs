@@ -459,8 +459,7 @@ impl ClaudeSessionStream {
             .insert(helper_call.call_id.clone(), helper_call);
     }
 
-    /// Forgets the helper call `call_id`, which starts no helper: it failed before any started, or
-    /// Claude Code withdrew the helper limit's hold on it.
+    /// Forgets a helper call that failed before starting a helper.
     pub(crate) fn forget_helper_call(&self, call_id: &str) {
         self.lock().helper_calls.remove(call_id);
     }

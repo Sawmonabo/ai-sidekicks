@@ -2,7 +2,7 @@
 //! agent's providers publish, and the provider sessions typed in a terminal that a provider's
 //! shared service holds, with each one's provider words. A call that names a session is refused by
 //! the session first, then the agent it names, then the binding, and only then by a driver; the
-//! model list that names none reads each provider once, on its default account, and the terminal
+//! model list that names none reads each provider once, on its current account, and the terminal
 //! sessions' list names none and is refused by none but a driver.
 
 use std::sync::Arc;
@@ -60,6 +60,9 @@ use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_
 use tokio_util::sync::CancellationToken;
 
 use crate::orchestration::session_directory::SessionDirectory;
+
+pub(crate) mod lead;
+pub(crate) mod settings;
 
 /// What the driver methods read and act through.
 pub(crate) struct DriverMethodSources {
@@ -175,7 +178,7 @@ impl DriverMethodSources {
 
 // Each installed provider's catalog, read once per provider and kept nowhere: with a session, its
 // own provider first, read against its bound account; with none, every provider in the table's
-// order, read against its default account. A provider whose bare command name no search found is
+// order, read against its current account. A provider whose bare command name no search found is
 // not installed and is left out, and one whose read failed, a typed command path with nothing
 // runnable at it or no account registered among them, carries its failure. Every model listed is
 // marked in use on the held price list, so its prices are read from then on, and one whose row the
@@ -392,8 +395,8 @@ impl From<DriverMethodReadError> for HandlerError {
 }
 
 // The catalogs a model list reads: with a session, its own provider first, read against the session
-// and its bound account, and every other one against its default account; with none, every
-// provider in the table's order against its default account, which its driver resolves.
+// and its bound account, and every other one against its current account; with none, every
+// provider in the table's order against its current account, which its driver resolves.
 async fn read_catalogs(
     sources: &DriverMethodSources,
     session_id: Option<SessionId>,

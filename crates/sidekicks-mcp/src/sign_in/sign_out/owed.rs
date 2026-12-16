@@ -35,6 +35,7 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_provider::driver::mcp_server::write::McpWriteFailureWords;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -530,7 +531,7 @@ impl OwedSignOuts {
                 );
                 McpRefusal::ProviderRefusedWrite {
                     binding: Box::new(binding.clone()),
-                    words: CONFIG_UNREAD_WORDS.to_owned(),
+                    words: McpWriteFailureWords::service(CONFIG_UNREAD_WORDS),
                 }
             })?;
         // The removal's count stamps its server, and it never waits on a settle's sign-out.

@@ -56,6 +56,8 @@ use crate::session::transport::user_message::{
 };
 use crate::spawn::legs::assert_claude_session_realization;
 
+mod settings;
+
 /// What a turn the daemon starts on a session itself opens with: words, with the blocks of the
 /// files a person's message carries, written to the session's own process under the message id a
 /// later cut names; a command of Claude Code's own, written as words are only where the process
@@ -208,12 +210,6 @@ impl ClaudeRunStart {
             )
             .into());
         }
-        // The next run carries the agent's own level, which differs and so is sent again.
-        let output_speed = params
-            .output_speed_for_turn
-            .as_ref()
-            .or(params.output_speed.as_ref())
-            .map(|level| level.as_str().to_owned());
         self.open_turn(
             &live,
             ClaudeBoundRun {
@@ -223,8 +219,7 @@ impl ClaudeRunStart {
             text,
             opening.message_id.to_string(),
             attachment_blocks,
-            output_speed.as_deref(),
-            matches!(opening.item, RunOpeningItem::Review { .. }),
+            Some(params),
         )
         .await?;
         Ok(())
@@ -528,7 +523,7 @@ impl ClaudeRunStart {
             }
             .into());
         }
-        self.open_turn(&live, run, &text, message_id, attachment_blocks, None, true)
+        self.open_turn(&live, run, &text, message_id, attachment_blocks, None)
             .await?;
         Ok(())
     }
@@ -541,18 +536,8 @@ impl ClaudeRunStart {
             .is_some_and(|held| held.invocable_command_names.contains(name))
     }
 
-    // Holds the session's turn for the run and writes its opening words and files, after the
-    // output-speed level it asks for, recorded as the daemon's own where `is_daemons_opening`, as
-    // a review's or a daemon turn's, which carries none of the person's words. The hold is taken
-    // before any other await, waiting only while a turn Claude Code started by itself holds the
-    // turn for its opening run, so it covers the level's request, and before the write, since an
-    // interrupt racing the words must find the run. Words that would reset the session refuse the
-    // run before anything is held, sent or recorded; words whose write may have left open the run,
-    // as Claude Code may still take them.
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "the session, the run, the opening's words, id and files, its level and its owner"
-    )]
+    // Hold the turn through the settings requests and the opening write so a concurrent
+    // interrupt can find the run. A write Claude Code may have taken keeps its hold.
     async fn open_turn(
         &self,
         live: &Arc<LiveClaudeSession>,
@@ -560,8 +545,7 @@ impl ClaudeRunStart {
         text: &OutboundText,
         message_id: String,
         attachment_blocks: Vec<ClaudeUserContentBlock>,
-        output_speed: Option<&str>,
-        is_daemons_opening: bool,
+        params: Option<&StartRunParams>,
     ) -> Result<(), DriverError> {
         if text.origin != OutboundTextOrigin::SystemNarration && is_reset_request(&text.text) {
             return Err(
@@ -591,8 +575,22 @@ impl ClaudeRunStart {
         // the turn for the process it brings, never for this run.
         self.refuse_unless_live(live, run_id)?;
         live.record_served_binding(binding_id);
-        if let Some(level) = output_speed {
-            self.apply_output_speed(live, run_id, level).await?;
+        if let Some(params) = params {
+            if let Err(error) = self.apply_turn_settings(live, params).await {
+                if self.is_live(live) {
+                    self.routes.unbind_run(run_id);
+                    self.restarts.start_moves_waiting_for_turn(live);
+                }
+                return Err(error.into());
+            }
+            if let Some(level) = params
+                .output_speed_for_turn
+                .as_ref()
+                .or(params.output_speed.as_ref())
+            {
+                self.apply_output_speed(live, run_id, level.as_str())
+                    .await?;
+            }
         }
         // Armed before the write, so the turn's handshake cannot outrun it; recorded before the
         // write, since Claude Code may report the message taken before the write returns.
@@ -601,7 +599,9 @@ impl ClaudeRunStart {
         {
             let mut prompts = lock(&self.prompts);
             prompts.record_written(session_id, run_id, &message_id, false);
-            if is_daemons_opening {
+            if params
+                .is_none_or(|params| matches!(params.opening.item, RunOpeningItem::Review { .. }))
+            {
                 prompts.record_daemon_opening(session_id, &message_id);
             }
         }

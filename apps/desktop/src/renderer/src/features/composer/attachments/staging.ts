@@ -1,17 +1,16 @@
-// The composer's file staging over the daemon: each file picked, dropped or pasted goes out as one
-// `session.attachment.add` item under the token main minted for its path, and the staged set the
-// daemon answers with replaces the held draft's files. A file still copying shows as pending, and
-// the held draft holds the next send until the copy settles. A file that was not staged becomes
-// one refusal line naming it and its cause; a failed copy can be copied again. A pick of several
-// files also says how many of them were taken.
+// A file belongs to the line until Send takes it. An add answers the session's entire staged
+// set, so only files mapped to this pick's ids can join its line or its message.
 
 import type {
   SessionAttachmentAddResponse,
+  SessionAttachmentSummary,
   SessionAttachmentRefusalCause,
   SessionAttachmentRemoveResponse,
 } from "@ai-sidekicks/contracts/session/draft";
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 
+import { attachmentName } from "#renderer/lib/attachment-name.js";
+import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
 import { refusalCause } from "#renderer/lib/code-words.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -22,7 +21,7 @@ import type { ComposerHeldDraft } from "../held-draft/holder.js";
 
 /** One file offered for staging: main's token for its path, and the name and size a line draws. */
 export interface OfferedFile {
-  readonly ref: FilePathRef;
+  readonly ref: FilePathRef | (() => Promise<FilePathRef>);
   readonly name: string;
   readonly sizeBytes: number;
 }
@@ -33,11 +32,19 @@ export interface UnofferedFile {
   readonly cause: StagingRefusalCause;
 }
 
-/** A file whose copy to the daemon has not answered yet. */
+/** A picked file, held by token in a draft, or copying into its real session. */
 export interface PendingCopy {
   readonly clientStagingId: string;
   readonly name: string;
+  readonly sizeBytes: number;
+  readonly source: () => Promise<PreparedFile>;
+  readonly copy?: Promise<CopyResult>;
 }
+
+/** The answer for one file. Only an unanswered add can be replayed under its original id. */
+export type CopyResult =
+  | { readonly status: "staged"; readonly file: SessionAttachmentSummary }
+  | { readonly status: "failed"; readonly line: StagingRefusalLine; readonly retry: PendingCopy };
 
 /**
  * Why one file was not staged: a session rule, the disk too full for it, other files still taking
@@ -58,7 +65,7 @@ export interface StagingRefusalLine {
   readonly name: string;
   readonly cause: StagingRefusalCause;
   /** The file to copy again, present only for a copy that failed. */
-  readonly retry: OfferedFile | undefined;
+  readonly retry: PendingCopy | undefined;
 }
 
 /** How many files of one pick of several were staged, while any of them was not. */
@@ -103,7 +110,7 @@ export const NOTHING_STAGING: ComposerStagingSnapshot = {
 
 /** One session's file staging, publishing what is copying and what was refused. */
 export class ComposerStaging {
-  readonly #calls: StagingCalls;
+  readonly #calls: StagingCalls | undefined;
   readonly #heldDraft: ComposerHeldDraft;
   readonly #newStagingId: () => string;
   readonly #changes = new Emitter<void>("composer staging");
@@ -116,7 +123,7 @@ export class ComposerStaging {
   public subscribe = (listener: () => void): (() => void) => this.#changes.subscribe(listener);
 
   public constructor(
-    calls: StagingCalls,
+    calls: StagingCalls | undefined,
     heldDraft: ComposerHeldDraft,
     newStagingId: () => string,
   ) {
@@ -139,7 +146,11 @@ export class ComposerStaging {
       cause: file.cause,
       retry: undefined,
     }));
-    this.#stage(files, offerRefusals, files.length + unoffered.length);
+    this.#stage(
+      files.map((file) => this.#pick(file)),
+      offerRefusals,
+      files.length + unoffered.length,
+    );
   }
 
   /** Name why the file picker could not answer, in place of the lines an earlier pick left. */
@@ -165,26 +176,51 @@ export class ComposerStaging {
     );
   }
 
-  /** Take one staged file off the next message. */
-  public unstage(artifactId: ArtifactId): void {
+  /** Transfer the picks to the pressed row. No completion can write them to the next line. */
+  public takePending(): readonly PendingCopy[] {
+    const { pending } = this.#snapshot;
+    if (pending.length > 0) {
+      this.#publish({ ...this.#snapshot, pending: [], pickCount: undefined });
+    }
+    return pending;
+  }
+
+  /** Put picked files back ahead of later picks, copying when a session is available. */
+  public restore(files: readonly PendingCopy[]): void {
+    if (files.length > 0) {
+      this.#stage(files, this.#snapshot.refusals, files.length, true);
+    }
+  }
+
+  /** Drop one in-memory pick before a session has been made. */
+  public discard(clientStagingId: string): void {
+    this.#publish({
+      ...this.#snapshot,
+      pending: this.#snapshot.pending.filter((each) => each.clientStagingId !== clientStagingId),
+    });
+  }
+
+  /** Remove only this file. Other messages can still own files from the same staged set. */
+  public unstage(artifactId: ArtifactId, belongsToQueue: boolean): void {
+    const file = this.#heldDraft.snapshot().files.find((each) => each.artifactId === artifactId);
+    if (file === undefined || this.#calls === undefined) {
+      return;
+    }
+    this.#heldDraft.removeFile(artifactId);
+    if (belongsToQueue) {
+      return;
+    }
     void this.#calls.remove(artifactId).then((reply) => {
-      if (reply.status === "served") {
-        this.#heldDraft.setStagedFiles(reply.value.attachments);
-      } else {
-        const file = this.#heldDraft
-          .snapshot()
-          .files.find((each) => each.artifactId === artifactId);
+      if (reply.status === "refused") {
+        this.#heldDraft.addFiles([file]);
         this.#publish({
           ...this.#snapshot,
           refusals: [
             ...this.#snapshot.refusals,
             {
               clientStagingId: artifactId,
-              name: file?.fileName ?? artifactId,
-              cause: {
-                kind: "ownWords",
-                words: refusalCause(reply.refusal.code, reply.refusal.reason, reply.refusal.detail),
-              },
+              name: attachmentName(file),
+              cause: refusalOf(reply.refusal),
               retry: undefined,
             },
           ],
@@ -193,84 +229,157 @@ export class ComposerStaging {
     });
   }
 
-  /** Publish `files` as copying beside `refusals`, then send them in one call. */
+  /** Start just the copies that do not already have an outstanding request. */
+  public copy(files: readonly PendingCopy[]): readonly PendingCopy[] {
+    const missing = files.filter((file) => file.copy === undefined);
+    if (this.#calls === undefined || missing.length === 0) {
+      return files;
+    }
+    const results = this.#add(this.#calls, missing);
+    return files.map((file) =>
+      file.copy === undefined
+        ? { ...file, copy: results.then((byId) => byId.get(file.clientStagingId)!) }
+        : file,
+    );
+  }
+
+  #pick(file: OfferedFile): PendingCopy {
+    return {
+      clientStagingId: this.#newStagingId(),
+      name: file.name,
+      sizeBytes: file.sizeBytes,
+      source: prepareOnce(file),
+    };
+  }
+
   #stage(
-    files: readonly OfferedFile[],
+    files: readonly PendingCopy[],
     refusals: readonly StagingRefusalLine[],
     offered: number,
+    prepend = false,
   ): void {
-    const items = files.map((file) => ({ file, clientStagingId: this.#newStagingId() }));
+    const picks = this.copy(files);
+    const pending = this.#snapshot.pending;
     this.#publish({
-      pending: [
-        ...this.#snapshot.pending,
-        ...items.map((item) => ({ clientStagingId: item.clientStagingId, name: item.file.name })),
-      ],
+      pending: prepend ? [...picks, ...pending] : [...pending, ...picks],
       refusals,
-      pickCount: undefined,
+      pickCount: pickCountOf(files.length, offered),
       pickerRefusal: undefined,
+    });
+    if (picks.length === 0) {
+      return;
+    }
+    void Promise.all(
+      picks.map(async (pick) => {
+        if (pick.copy !== undefined) {
+          return await pick.copy;
+        }
+        const source = await pick.source();
+        return source.status === "refused"
+          ? this.#failed(pick, source.cause, source.file)
+          : undefined;
+      }),
+    ).then((results) => {
+      const active = new Set(this.#snapshot.pending);
+      const done = new Set<PendingCopy>();
+      const failed: StagingRefusalLine[] = [];
+      const added: SessionAttachmentSummary[] = [];
+      picks.forEach((pick, index) => {
+        const result = results[index];
+        if (active.has(pick) && result !== undefined) {
+          done.add(pick);
+          if (result.status === "failed") {
+            failed.push(result.line);
+          } else {
+            added.push(result.file);
+          }
+        }
+      });
+      if (done.size === 0) {
+        return;
+      }
+      this.#publish({
+        ...this.#snapshot,
+        pending: this.#snapshot.pending.filter((pick) => !done.has(pick)),
+        refusals: [...this.#snapshot.refusals, ...failed],
+        pickCount: pickCountOf(added.length, offered),
+      });
+      this.#heldDraft.addFiles(added, prepend);
+    });
+  }
+
+  async #add(calls: StagingCalls, files: readonly PendingCopy[]): Promise<Map<string, CopyResult>> {
+    const results = new Map<string, CopyResult>();
+    const prepared = await Promise.all(files.map((file) => file.source()));
+    const items: StagingItem[] = [];
+    const offered: PendingCopy[] = [];
+    files.forEach((file, index) => {
+      const source = prepared[index]!;
+      if (source.status === "refused") {
+        results.set(file.clientStagingId, this.#failed(file, source.cause, source.file));
+      } else {
+        items.push({ clientStagingId: file.clientStagingId, path: source.ref });
+        offered.push(file);
+      }
     });
     const [first, ...rest] = items;
     if (first === undefined) {
-      this.#publish({ ...this.#snapshot, pickCount: pickCountOf(0, offered) });
-      return;
+      return results;
     }
-    const toItem = (item: (typeof items)[number]): StagingItem => ({
-      clientStagingId: item.clientStagingId,
-      path: item.file.ref,
-    });
-    const copy = this.#calls.add([toItem(first), ...rest.map(toItem)]).then((reply) => {
-      this.#settle(items, offered, reply);
-    });
-    this.#heldDraft.trackCopy(copy);
+    const reply = await calls.add([first, ...rest]);
+    if (reply.status === "refused") {
+      for (const pick of offered) {
+        results.set(pick.clientStagingId, this.#failed(pick, refusalOf(reply.refusal)));
+      }
+      return results;
+    }
+    const { staged, refused, attachments } = reply.value;
+    const filesById = new Map(attachments.map((file) => [file.artifactId, file]));
+    const stagedById = new Map(staged.map((item) => [item.clientStagingId, item.artifactId]));
+    const refusedById = new Map(refused.map((item) => [item.clientStagingId, item.cause]));
+    for (const pick of offered) {
+      const id = pick.clientStagingId;
+      const cause = refusedById.get(id);
+      const artifact = stagedById.get(id);
+      const file = artifact === undefined ? undefined : filesById.get(artifact);
+      if (cause !== undefined || file === undefined) {
+        const why: StagingRefusalCause =
+          cause === undefined
+            ? { kind: "ownWords", words: "File did not copy" }
+            : causeOf(cause, pick.sizeBytes);
+        results.set(
+          id,
+          this.#failed(pick, why, undefined, true, cause === undefined || isCopyFailure(cause)),
+        );
+      } else {
+        results.set(id, { status: "staged", file });
+      }
+    }
+    return results;
   }
 
-  #settle(
-    items: readonly { readonly file: OfferedFile; readonly clientStagingId: string }[],
-    offered: number,
-    reply: DaemonReply<SessionAttachmentAddResponse>,
-  ): void {
-    const settledIds = new Set(items.map((item) => item.clientStagingId));
-    const pending = this.#snapshot.pending.filter((each) => !settledIds.has(each.clientStagingId));
-    if (reply.status === "refused") {
-      // The whole call was refused: every file it carried is named with the daemon's words.
-      this.#publish({
-        ...this.#snapshot,
-        pending,
-        refusals: [
-          ...this.#snapshot.refusals,
-          ...items.map((item) => ({
-            clientStagingId: item.clientStagingId,
-            name: item.file.name,
-            cause: {
-              kind: "ownWords",
-              words: refusalCause(reply.refusal.code, reply.refusal.reason, reply.refusal.detail),
-            } as const,
-            retry: item.file,
-          })),
-        ],
-        pickCount: pickCountOf(0, offered),
-      });
-      return;
-    }
-    this.#heldDraft.setStagedFiles(reply.value.attachments);
-    const byId = new Map(items.map((item) => [item.clientStagingId, item.file]));
-    this.#publish({
-      ...this.#snapshot,
-      pending,
-      refusals: [
-        ...this.#snapshot.refusals,
-        ...reply.value.refused.map((refusal) => {
-          const file = byId.get(refusal.clientStagingId);
-          return {
-            clientStagingId: refusal.clientStagingId,
-            name: refusal.name,
-            cause: causeOf(refusal.cause, file?.sizeBytes ?? 0),
-            retry: isCopyFailure(refusal.cause) ? file : undefined,
-          };
-        }),
-      ],
-      pickCount: pickCountOf(items.length - reply.value.refused.length, offered),
-    });
+  #failed(
+    pick: PendingCopy,
+    cause: StagingRefusalCause,
+    file?: OfferedFile,
+    wasAnswered = false,
+    offerRetry = true,
+  ): Extract<CopyResult, { status: "failed" }> {
+    const { clientStagingId, name, sizeBytes, source } = pick;
+    const retry =
+      file === undefined
+        ? {
+            clientStagingId: wasAnswered ? this.#newStagingId() : clientStagingId,
+            name,
+            sizeBytes,
+            source,
+          }
+        : this.#pick(file);
+    return {
+      status: "failed",
+      line: { clientStagingId, name, cause, retry: offerRetry ? retry : undefined },
+      retry,
+    };
   }
 
   #publish(snapshot: ComposerStagingSnapshot): void {
@@ -340,4 +449,39 @@ function causeOf(cause: SessionAttachmentRefusalCause, fileBytes: number): Stagi
 
 function isCopyFailure(cause: SessionAttachmentRefusalCause): boolean {
   return "reason" in cause && cause.reason === "copyFailed";
+}
+
+type PreparedFile =
+  | { readonly status: "ready"; readonly ref: FilePathRef }
+  | { readonly status: "refused"; readonly cause: StagingRefusalCause; readonly file: OfferedFile };
+
+// A failed token request must wait for Retry before it calls main again.
+function prepareOnce(file: OfferedFile): () => Promise<PreparedFile> {
+  // Once main has the token, a pasted file's bytes need not stay alive in the draft.
+  let source: OfferedFile | Promise<PreparedFile> = file;
+  return () => {
+    if ("ref" in source) {
+      source = prepare(source);
+    }
+    return source;
+  };
+}
+
+async function prepare(file: OfferedFile): Promise<PreparedFile> {
+  try {
+    return { status: "ready", ref: typeof file.ref === "function" ? await file.ref() : file.ref };
+  } catch (rejection) {
+    return {
+      status: "refused",
+      cause: refusalOf(coerceToRefusal(rejection, "composer-staging", "file-not-offered")),
+      file,
+    };
+  }
+}
+
+function refusalOf(refusal: ExtendedRefusal): StagingRefusalCause {
+  return {
+    kind: "ownWords",
+    words: refusalCause(refusal.code, refusal.reason, refusal.detail),
+  };
 }

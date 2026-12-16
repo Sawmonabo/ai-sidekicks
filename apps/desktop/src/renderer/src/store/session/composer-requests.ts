@@ -8,11 +8,8 @@
 // cleared waits here the same way, so the session's composer draws it whenever it is in view,
 // until the person's next key or edit in its line or its next act.
 
-import type { AttachmentReferenceList } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
-import type {
-  SessionAttachmentSummary,
-  SessionDraftExtras,
-} from "@ai-sidekicks/contracts/session/draft";
+import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
+import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 
 import { Emitter } from "#renderer/lib/emitter.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
@@ -23,13 +20,18 @@ import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
  */
 export interface SentDraftExtras {
   readonly extras: SessionDraftExtras;
-  readonly files: readonly SessionAttachmentSummary[];
+  readonly files: readonly MessageAttachmentSummary[];
   readonly callFormByPick: ReadonlyMap<string, string>;
 }
 
 /** What goes back into the draft: words, ahead of anything typed, and what a send took too. */
 export interface DraftHandBack {
   readonly words: string;
+  readonly caret?: {
+    readonly selectionStart: number;
+    readonly selectionEnd: number;
+    readonly textLength: number;
+  };
   /** What a failed send took from the held draft, which goes back with its words. */
   readonly sent?: SentDraftExtras;
 }
@@ -42,12 +44,14 @@ export interface WaitingMessageEdit {
   readonly queueItemId: string;
   readonly content: string;
   /** The files the waiting message carries, which the edit sends again unless one is taken off. */
-  readonly attachments: AttachmentReferenceList;
+  readonly attachments: readonly MessageAttachmentSummary[];
 }
 
 /** A waiting message the draft is editing, and what the draft held before, which comes back. */
 export interface DraftEdit extends WaitingMessageEdit {
   readonly draftBefore: string;
+  /** Restore the chips set aside with the draft, including any that were still copying. */
+  readonly restoreFiles: () => void;
 }
 
 /** The acts the composer performs when the transcript asks for them. */

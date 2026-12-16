@@ -9,8 +9,12 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 
 import type { ArtifactId } from "@ai-sidekicks/contracts/artifacts/id";
 import type { SessionAttachmentSummary, SessionDraft } from "@ai-sidekicks/contracts/session/draft";
-import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
+import type { FilePathRef } from "#shared/preload-api.js";
+import {
+  ComposerStaging,
+  type StagingCalls,
+} from "#renderer/features/composer/attachments/staging.js";
 import { inertBridge } from "#renderer/features/composer/Composer.test-support.js";
 import { refuse } from "#renderer/lib/refusal/contract.js";
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
@@ -40,6 +44,7 @@ import {
 } from "../../hooks/useSendControllerReading.js";
 import { useSendController } from "./useSendController.js";
 import { ManualClock } from "#renderer/lib/clock.js";
+import { manualGate } from "#test/helpers/held-calls.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
 import { COMPOSER_DRAFT_SAVE_PAUSE_MILLISECONDS } from "#renderer/features/composer/bounds.js";
 import {
@@ -78,6 +83,7 @@ type ReadController = SendController & SendControllerReading;
 function ControllerProbe(props: {
   readonly draftStore: DraftStore;
   readonly heldDraft: ComposerHeldDraft;
+  readonly staging: ComposerStaging;
   readonly calls: ComposerSendCalls;
   readonly commandExecutor: CommandExecutor | undefined;
   readonly onController: (controller: ReadController) => void;
@@ -88,10 +94,10 @@ function ControllerProbe(props: {
     readTarget: () => SESSION_TARGET,
     draftStore: props.draftStore,
     heldDraft: props.heldDraft,
+    staging: props.staging,
     sessionStore: SESSION_STORE,
     clock: CLOCK,
     lineCaret: NO_LINE_CARET,
-    raiseRefusalBanner: () => undefined,
     recognizeConsoleCommand: (commandName) =>
       commandName === "clear" || commandName === WORKFLOW_COMMAND_ROOT,
     commandExecutor: props.commandExecutor,
@@ -105,6 +111,7 @@ interface DrivenController {
   readonly draftStore: DraftStore;
   readonly draftKey: string;
   readonly heldDraft: ComposerHeldDraft;
+  readonly staging: ComposerStaging;
   latest(): ReadController;
 }
 
@@ -112,6 +119,7 @@ function driveController(
   commandExecutor: CommandExecutor | undefined,
   calls: ComposerSendCalls = UNREACHABLE_CALLS,
   saving?: DraftSaving,
+  stagingCalls?: StagingCalls,
 ): DrivenController {
   const draftStore = new DraftStore({
     maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT,
@@ -122,11 +130,13 @@ function driveController(
     draftKey,
     ...(saving === undefined ? {} : { saving }),
   });
+  const staging = new ComposerStaging(stagingCalls, heldDraft, () => crypto.randomUUID());
   let latest: ReadController | undefined;
   render(
     <ControllerProbe
       draftStore={draftStore}
       heldDraft={heldDraft}
+      staging={staging}
       calls={calls}
       commandExecutor={commandExecutor}
       onController={(controller) => {
@@ -138,6 +148,7 @@ function driveController(
     draftStore,
     draftKey,
     heldDraft,
+    staging,
     latest: () => {
       if (latest === undefined) {
         throw new Error("the probe reported no controller");
@@ -275,7 +286,7 @@ describe("useSendController — a sent message and the held draft", () => {
           return {
             status: "served",
             value: {
-              sessionId: SESSION_ID as SessionId,
+              sessionId: SESSION_ID,
               revision: expectedRevision + 1,
               updatedAt: "2026-11-09T10:00:00.000Z",
             },
@@ -325,22 +336,54 @@ describe("useSendController — a press takes the draft as it stands", () => {
       sizeBytes: 2048,
     };
     const wireCalls: RecordedDaemonCall[] = [];
+    const copy = manualGate();
     const driven = driveController(
       undefined,
       sendCallsAnswering(async (call) => {
         wireCalls.push(call);
         return QUEUE_CREATED;
       }),
+      undefined,
+      {
+        add: async ([item]) => {
+          await copy.promise;
+          const { clientStagingId } = item;
+          return {
+            status: "served",
+            value:
+              item.path === "bad-file"
+                ? {
+                    sessionId: SESSION_ID,
+                    attachments: [notes],
+                    staged: [],
+                    refused: [
+                      {
+                        clientStagingId,
+                        name: "bad.txt",
+                        cause: {
+                          code: "session.attachment.refused",
+                          reason: "copyFailed",
+                          detail: "Read failed",
+                        },
+                      },
+                    ],
+                  }
+                : {
+                    sessionId: SESSION_ID,
+                    attachments: [notes],
+                    staged: [{ clientStagingId, artifactId: notes.artifactId }],
+                    refused: [],
+                  },
+          };
+        },
+        remove: async () => {
+          throw new Error("No file should be removed");
+        },
+      },
     );
-    let landCopy: () => void = () => undefined;
-    driven.heldDraft.trackCopy(
-      new Promise<void>((resolve) => {
-        landCopy = () => {
-          driven.heldDraft.setStagedFiles([notes]);
-          resolve();
-        };
-      }),
-    );
+    driven.staging.stage([
+      { name: notes.fileName, sizeBytes: notes.sizeBytes, ref: "token-notes" as FilePathRef },
+    ]);
     driven.draftStore.write(driven.draftKey, "Read the notes");
     let first: Promise<void> = Promise.resolve();
     act(() => {
@@ -350,13 +393,11 @@ describe("useSendController — a press takes the draft as it stands", () => {
 
     driven.draftStore.write(driven.draftKey, "Then fix the tests");
     await act(async () => {
-      landCopy();
-      await first;
-    });
-    expect(driven.draftStore.read(driven.draftKey)?.text).toBe("Then fix the tests");
-
-    await act(async () => {
-      await driven.latest().send();
+      const second = driven.latest().send();
+      await crossMacrotaskBoundary();
+      expect(wireCalls).toHaveLength(0);
+      copy.open();
+      await Promise.all([first, second]);
     });
     expect(wireCalls.map((call) => call.params)).toStrictEqual([
       {
@@ -372,5 +413,16 @@ describe("useSendController — a press takes the draft as it stands", () => {
       },
     ]);
     expect(driven.draftStore.read(driven.draftKey)).toBeUndefined();
+
+    driven.draftStore.write(driven.draftKey, "Never send this alone");
+    driven.staging.stage([{ name: "bad.txt", sizeBytes: 23, ref: "bad-file" as FilePathRef }]);
+    await act(async () => {
+      await driven.latest().send();
+    });
+    expect(wireCalls).toHaveLength(2);
+    const failure = SESSION_STORE.sentMessages.snapshot().at(-1);
+    expect(failure?.kind === "sent" && failure.failedCopy?.reasons).toStrictEqual([
+      "bad.txt did not copy",
+    ]);
   });
 });

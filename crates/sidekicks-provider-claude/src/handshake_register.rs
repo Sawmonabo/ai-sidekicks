@@ -28,6 +28,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
 };
+use sidekicks_provider::driver::ports::BindingReports;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
 use sidekicks_std::mutex_lock::lock;
 
@@ -101,8 +102,8 @@ struct ClaudeSessionDeclarations {
 /// Holds each live session's handshake declaration, its latest fast-mode declaration and the run
 /// whose output speed has yet to settle, never persisted: each stamped with the provider session
 /// id it was read under and discarded with the session. Its lock is never held across an await.
-#[derive(Default)]
 pub(crate) struct ClaudeHandshakeRegister {
+    binding_reports: BindingReports,
     sessions: Mutex<HashMap<SessionId, ClaudeSessionDeclarations>>,
     // Each resting session's listing reads in flight on each account, each gone once it settles.
     resting_reads: Arc<Mutex<HashMap<ClaudeRestingReadKey, Vec<ClaudeRestingListingFlight>>>>,
@@ -117,6 +118,22 @@ enum ClaudeCommandKind<'a> {
 }
 
 impl ClaudeHandshakeRegister {
+    /// Tracks the live declarations that wake each session's agent readers.
+    pub(crate) fn new(binding_reports: BindingReports) -> Self {
+        Self {
+            binding_reports,
+            sessions: Mutex::default(),
+            resting_reads: Arc::default(),
+        }
+    }
+
+    /// Wakes the session's agent readers after a settings reply or speed report.
+    pub(crate) fn binding_changed(&self, session_id: SessionId) {
+        if let Some(reports) = self.binding_reports.port() {
+            reports.binding_changed(session_id);
+        }
+    }
+
     /// Records one `system/init` declaration; the last wins, since the surface can change mid-run.
     /// A declaration reporting a fast-mode state replaces the held one; one reporting none keeps
     /// it. Answers the armed run's settled output speed, since the handshake of the turn the run
@@ -236,7 +253,9 @@ impl ClaudeHandshakeRegister {
 
     /// Discards the session's declarations and armed run: live reads of a replaced process.
     pub(crate) fn forget_handshake(&self, session_id: SessionId) {
-        lock(&self.sessions).remove(&session_id);
+        if lock(&self.sessions).remove(&session_id).is_some() {
+            self.binding_changed(session_id);
+        }
     }
 
     /// The handshake the process under `provider_session_id` declared, or `None` before it did.
@@ -287,13 +306,19 @@ impl ClaudeHandshakeRegister {
                 reason: declaration.fast_mode_disabled_reason.clone(),
             })
         });
-        lock(&self.sessions)
-            .entry(session_id)
-            .or_default()
-            .fast_mode = Some(ClaudeHeldFastMode {
+        let mut sessions = lock(&self.sessions);
+        let fast_mode = &mut sessions.entry(session_id).or_default().fast_mode;
+        if fast_mode.as_ref().is_some_and(|held| {
+            held.provider_session_id == provider_session_id && held.state == state
+        }) {
+            return;
+        }
+        *fast_mode = Some(ClaudeHeldFastMode {
             provider_session_id: provider_session_id.to_owned(),
             state,
         });
+        drop(sessions);
+        self.binding_changed(session_id);
     }
 
     /// The listing read of resting `session_id` on `provider_account_id`'s account offering

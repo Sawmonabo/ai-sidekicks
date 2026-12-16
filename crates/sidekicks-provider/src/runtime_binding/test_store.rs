@@ -14,7 +14,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::{
-    free_form_string::FilesystemPath,
     machine::settings::ProviderRowValues,
     session::controls::methods::{PermissionLevel, SessionMode},
 };
@@ -137,10 +136,7 @@ pub fn compose_test_resume_params(
         None,
         None,
         SessionMode::Build,
-        compose_execution_posture(
-            PermissionLevel::Readonly,
-            FilesystemPath::new("/".to_owned()).expect("the root is a path"),
-        ),
+        compose_execution_posture(PermissionLevel::Readonly, None),
         Vec::new(),
         ProviderRowValues::default(),
         None,

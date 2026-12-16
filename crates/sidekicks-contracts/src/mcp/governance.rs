@@ -268,6 +268,14 @@ pub struct McpServerConfigFileInvalidDetails {
     /// layer with no file is named by its kind. A path read from the provider's words never goes
     /// in.
     pub config_files: Vec<String>,
+    /// The provider's own answer, absent for a local config read failure.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>")]
+    pub provider_failure_detail: Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>,
 }
 
 /// The `mcp.server.blockedByPolicy` refusal's `data.fields`: the server, the policy that keeps it

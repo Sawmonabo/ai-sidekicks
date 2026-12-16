@@ -5,6 +5,7 @@ use std::error::Error;
 use std::path::Path;
 
 use sidekicks_contracts::git::shared::GitRefName;
+use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_contracts::worktree::events::SessionBranchChangedPayload;
 use sidekicks_store::events::session::appender::SessionEventLinkage;
 
@@ -26,15 +27,19 @@ impl BranchWriteBack {
     /// The branch counts as seen only once every append succeeded, so the next HEAD change tries a
     /// failed one again; every failure is logged, and the other sessions still get theirs.
     pub(super) async fn check(&mut self, shared: &WatcherShared, key: &Path, target: &WatchTarget) {
-        let branch = match read_current_branch(&shared.deps.git, target.place.as_ref(), key).await {
-            Ok(branch) => branch,
-            Err(error) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "a working folder's branch could not be read, so a branch changed there is \
+        let branch = if target.vcs_type == VcsType::None {
+            None
+        } else {
+            match read_current_branch(&shared.deps.git, target.place.as_ref(), key).await {
+                Ok(branch) => branch,
+                Err(error) => {
+                    tracing::warn!(
+                        error = &error as &(dyn Error + 'static),
+                        "a working folder's branch could not be read, so a branch changed there is \
                          not written back yet"
-                );
-                return;
+                    );
+                    return;
+                }
             }
         };
         if self.has_seen && self.last_seen == branch {

@@ -20,7 +20,6 @@ import { Dialog } from "@base-ui/react/dialog";
 
 import "./CommandPalette.css";
 
-import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { OverlayDialogPopup } from "#renderer/components/OverlayPopups/OverlayDialogPopup.js";
 import { SearchFailed } from "#renderer/components/SearchFailed/SearchFailed.js";
 import { PaletteEmptyState } from "./PaletteEmptyState.js";
@@ -43,7 +42,6 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
     results,
     capturedScopeLabel,
     capturedContext,
-    invocationRefusal,
     inputRef,
     runResult,
     highlightResult,
@@ -107,17 +105,6 @@ export function CommandPalette(props: CommandPaletteProps): React.JSX.Element {
           <Combobox.Status className="meridian-visually-hidden">
             {results.length === 0 ? "" : resultCountLabel}
           </Combobox.Status>
-
-          {invocationRefusal === undefined ? null : (
-            // Below the rows: the answer to the press just made.
-            <div className="command-palette__refusal">
-              <InlineRefusal
-                code={invocationRefusal.code}
-                detail={invocationRefusal.detail}
-                attempt={invocationRefusal}
-              />
-            </div>
-          )}
 
           <div className="command-palette__footer">
             <span>Enter to run · Escape to close</span>

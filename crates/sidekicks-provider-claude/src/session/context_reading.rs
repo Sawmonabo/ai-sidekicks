@@ -19,6 +19,7 @@ use serde_json::value::RawValue;
 use sidekicks_contracts::context_window::ContextWindowSource;
 use sidekicks_contracts::event::usage::UsageContextWindowUpdatedPayload;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::{
@@ -41,6 +42,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::sync::oneshot;
 
+use crate::DESCRIPTOR;
 use crate::compaction::bound::ClaudeCompactionFigures;
 use crate::delivery::stream::ClaudeSessionStreams;
 use crate::run::routes::ClaudeBoundRun;
@@ -326,7 +328,7 @@ impl ClaudeContextReadings {
             ..last.reading
         };
         if let Some(publisher) = self.publisher.port() {
-            publisher.publish_context_reading(reading.clone());
+            publisher.publish_context_reading(DESCRIPTOR.provider_id(), reading.clone());
         }
         Some(window_row(
             &ClaudeContextRead {
@@ -371,7 +373,7 @@ impl ClaudeContextReadings {
             return false;
         };
         if let Some(publisher) = self.publisher.port() {
-            publisher.publish_context_reading(read.reading.clone());
+            publisher.publish_context_reading(DESCRIPTOR.provider_id(), read.reading.clone());
         }
         reads.last = Some(read);
         true
@@ -484,6 +486,72 @@ pub(crate) fn claude_exceeded_window_row(
     })
 }
 
+/// What a draft learns about its model, before there is a session to publish a reading for.
+pub(crate) struct ClaudeDraftContext {
+    /// The running model, with the window suffix where Claude Code names it.
+    pub(crate) model: Option<String>,
+    /// The catalog's window, before any cap.
+    pub(crate) window: Option<SafeInt<1>>,
+    /// The stops and the threshold in effect for this model.
+    pub(crate) compaction: Option<SessionCompactionBound>,
+}
+
+/// Reads the selected model and the same compaction stops the live session will use.
+pub(crate) fn read_claude_draft_context(
+    reply: Option<&RawValue>,
+    selected: Option<CompactPercent>,
+) -> Option<ClaudeDraftContext> {
+    let reply = ClaudeContextReply::read_usage(reply)?;
+    let mut compaction = reply
+        .window()
+        .and_then(|window| reply.compaction(window.get()));
+    if let (Some(bound), Some(selected), Some(_)) = (
+        &mut compaction,
+        selected,
+        count(reply.auto_compact_threshold.as_deref()),
+    ) {
+        let bottom = bound.bottom_stop_percent.map_or(0.0, Percent::get);
+        bound.bound_percent =
+            Percent::new(f64::from(selected.get()).clamp(bottom, bound.top_stop_percent.get()))?;
+    }
+    Some(ClaudeDraftContext {
+        window: count(reply.raw_max_tokens.as_deref()).and_then(SafeInt::new),
+        model: reply.model.filter(|model| !model.is_empty()),
+        compaction,
+    })
+}
+
+impl ClaudeContextReply {
+    fn read_usage(reply: Option<&RawValue>) -> Option<Self> {
+        <Self as Lenient>::read(&mut serde_json::Deserializer::from_str(reply?.get()))
+            .ok()
+            .flatten()
+    }
+
+    fn window(&self) -> Option<SafeInt<1>> {
+        SafeInt::new(count(self.max_tokens.as_deref()).or(count(self.raw_max_tokens.as_deref()))?)
+    }
+
+    fn rows(&self) -> &[ClaudeContextRow] {
+        self.categories.as_ref().map_or(&[], |rows| &rows.0)
+    }
+
+    fn compaction(&self, window: u64) -> Option<SessionCompactionBound> {
+        // With no compaction point Claude Code does not compact, so the slider reaches the window.
+        let top = count(self.auto_compact_threshold.as_deref())
+            .map_or(100.0, |threshold| share_percent(threshold, window));
+        let top_stop_percent = Percent::new(top)?;
+        let bottom_stop_percent =
+            bottom_stop(self.rows(), window).and_then(|bottom| Percent::new(bottom.min(top)));
+        Some(SessionCompactionBound {
+            bound_percent: top_stop_percent,
+            top_stop_percent,
+            bottom_stop_percent,
+            session_override: false,
+        })
+    }
+}
+
 /// `session_id`'s context reading from a `get_context_usage` `reply`: the used tokens against the
 /// window (`maxTokens`, else `rawMaxTokens`), the top stop where Claude Code compacts, the bottom
 /// stop the fixed start plus a tenth of the window, and the report's rows, each memory file the
@@ -493,26 +561,14 @@ pub(crate) fn compose_claude_context_read(
     reply: Option<&RawValue>,
     person_files: ClaudePersonFiles<'_>,
 ) -> Option<ClaudeContextRead> {
-    let mut reply = <ClaudeContextReply as Lenient>::read(&mut serde_json::Deserializer::from_str(
-        reply?.get(),
-    ))
-    .ok()
-    .flatten()?;
+    let mut reply = ClaudeContextReply::read_usage(reply)?;
     if let Some(memory_files) = reply.memory_files.as_mut() {
         name_memory_files_as_person(&mut memory_files.0, person_files);
     }
-    let window = count(reply.max_tokens.as_deref()).or(count(reply.raw_max_tokens.as_deref()))?;
-    let window_tokens = SafeInt::<1>::new(window)?;
-    // With no compaction point Claude Code does not compact, so the slider reaches the window.
-    let top_stop = count(reply.auto_compact_threshold.as_deref())
-        .map_or(100.0, |threshold| share_percent(threshold, window));
-    let top_stop_percent = Percent::new(top_stop)?;
-    let rows = reply
-        .categories
-        .as_ref()
-        .map_or(&[][..], |rows| &rows.0[..]);
-    let bottom_stop_percent =
-        bottom_stop(rows, window).and_then(|bottom_stop| Percent::new(bottom_stop.min(top_stop)));
+    let window_tokens = reply.window()?;
+    let window = window_tokens.get();
+    let compaction = reply.compaction(window)?;
+    let rows = reply.rows();
     let usage = count(reply.total_tokens.as_deref()).and_then(|used| {
         Some(SessionContextUsage {
             used_tokens: SafeInt::new(used)?,
@@ -540,12 +596,7 @@ pub(crate) fn compose_claude_context_read(
         reading: SessionContextReading {
             session_id,
             window_tokens,
-            compaction: SessionCompactionBound {
-                bound_percent: top_stop_percent,
-                top_stop_percent,
-                bottom_stop_percent,
-                session_override: false,
-            },
+            compaction,
             usage,
             // The readings' intake stamps the session's compacting state over it.
             is_compacting: false,
@@ -559,14 +610,7 @@ pub(crate) fn compose_claude_context_read(
 /// (`mcpTools[].name`), the names Claude Code delivers them to its model under, in the reply's
 /// order; none for a reply that lists none or does not read.
 pub(crate) fn read_claude_delivered_tool_names(reply: Option<&RawValue>) -> Vec<String> {
-    let Some(reply) = reply else {
-        return Vec::new();
-    };
-    let reply =
-        <ClaudeContextReply as Lenient>::read(&mut serde_json::Deserializer::from_str(reply.get()))
-            .ok()
-            .flatten();
-    reply
+    ClaudeContextReply::read_usage(reply)
         .and_then(|reply| reply.mcp_tools)
         .map_or_else(Vec::new, |tools| {
             tools
@@ -591,29 +635,15 @@ pub(crate) fn read_claude_compaction_figures(
     reply_reserve_tokens: u64,
     constant_tokens: u64,
 ) -> Result<Option<ClaudeCompactionFigures>, ClaudeCompactionReplyUnread> {
-    let reply = reply
-        .and_then(|reply| {
-            <ClaudeContextReply as Lenient>::read(&mut serde_json::Deserializer::from_str(
-                reply.get(),
-            ))
-            .ok()
-            .flatten()
-        })
-        .ok_or(ClaudeCompactionReplyUnread)?;
-    let window = count(reply.max_tokens.as_deref())
-        .or(count(reply.raw_max_tokens.as_deref()))
-        .ok_or(ClaudeCompactionReplyUnread)?;
+    let reply = ClaudeContextReply::read_usage(reply).ok_or(ClaudeCompactionReplyUnread)?;
+    let window = reply.window().ok_or(ClaudeCompactionReplyUnread)?.get();
     let Some(own_point_tokens) = count(reply.auto_compact_threshold.as_deref()) else {
         return Ok(None);
     };
-    let rows = reply
-        .categories
-        .as_ref()
-        .map_or(&[][..], |rows| &rows.0[..]);
     Ok(Some(ClaudeCompactionFigures {
         window_tokens: window,
         own_point_tokens,
-        bottom_stop_percent: bottom_stop(rows, window),
+        bottom_stop_percent: bottom_stop(reply.rows(), window),
         is_auto_source: reply.autocompact_source.as_deref() == Some("auto"),
         reply_reserve_tokens,
         constant_tokens,

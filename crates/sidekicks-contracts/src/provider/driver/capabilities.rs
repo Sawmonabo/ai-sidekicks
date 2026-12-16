@@ -43,7 +43,7 @@ pub struct ProviderModel {
     )]
     #[schemars(with = "Vec<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>")]
     pub output_speed_levels: Option<Vec<FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>>>,
-    /// Whether the model has a fast output mode, as its provider reports it.
+    /// Whether the model supports fast output. When true, the driver lists fast last.
     pub fast: bool,
     /// Whether this row is the model's larger window, offered beside its default row.
     pub larger_window: bool,

@@ -34,7 +34,6 @@ import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import { isReadAbandoned } from "#renderer/lib/reads/scope.js";
 import { subscribeToSessionEventKinds } from "#renderer/store/session/events/signal.js";
-import { MOUNT_HEALTH_EVENT_KIND } from "#renderer/store/session/standing-events.js";
 import { type SessionStore } from "#renderer/store/session/store.js";
 
 /** Names this read in a refusal, so a failure says which read failed. */
@@ -75,7 +74,7 @@ const MOUNT_AFFECTING_EVENT_KINDS: readonly SessionEventType[] = [
   "agent.run.failed",
   "agent.run.interrupted",
   "agent.run.stopped",
-  MOUNT_HEALTH_EVENT_KIND,
+  "repoMount.health.changed",
 ];
 
 /** What one inventory read answers. */

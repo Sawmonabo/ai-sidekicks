@@ -10,12 +10,16 @@ use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::declaration::{
-    ProviderDeclarationId, ProviderOptionSetting, ProviderOptionSettings, ProviderValue,
+    ObservedProviderOptions, ProviderDeclarationId, ProviderOptionSetting, ProviderOptionSettings,
+    ProviderValue,
 };
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBinding;
+use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
+use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::ProviderToolMetadata;
+use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::session::controls::methods::{
@@ -23,9 +27,12 @@ use sidekicks_contracts::session::controls::methods::{
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::number::Percent;
 
 use crate::driver::capabilities::{DriverCapabilities, DriverCapabilityFlag};
 use crate::driver::run_control::PickedSkill;
+use crate::driver::session_control::RequestedEffort;
+use crate::outbound_text::OutboundTextOrigin;
 use crate::port::permission_ask::ProviderPermissionAnswer;
 use crate::port::question::QuestionReply;
 
@@ -58,6 +65,17 @@ pub struct ProviderReportedLevel {
     pub session_mode: SessionMode,
 }
 
+/// What a session's live provider last reported applying, independent of the requested binding.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ObservedBinding {
+    /// The reasoning level in the provider's own words, absent until it names one.
+    pub effort: Option<ProviderToken>,
+    /// The declared output speed and the provider's reason for it.
+    pub output_speed: Option<ProviderOutputSpeedState>,
+    /// The provider's session option readings, including each option's availability.
+    pub options: Option<ObservedProviderOptions>,
+}
+
 /// A follow of a session's command list, ended when this drops.
 #[must_use = "the command list is followed only while the subscription lives"]
 pub struct ProviderCommandsSubscription {
@@ -85,6 +103,15 @@ pub struct StartRunParams {
     pub run_id: RunId,
     /// The queued message the run opens with, on the binding the daemon opened for it.
     pub opening: RunOpening,
+    /// Who composed the message opening this run.
+    pub origin: OutboundTextOrigin,
+    /// The settled model to apply before this turn, or `None` to keep the running model.
+    pub model: Option<ProviderToken>,
+    /// The settled model's larger window in tokens, or `None` for its default.
+    pub larger_window: Option<SafeInt<1>>,
+    /// The requested effort. A settled model with no level clears an old explicit override.
+    /// A turn carrying neither model nor level keeps the current request.
+    pub effort: Option<RequestedEffort>,
     /// The conversation so far, for a provider that takes it per run.
     pub conversation_history: Option<Vec<Value>>,
     /// The agent's accepted output-speed level, resolved as on [`CreateSessionParams`]. A provider
@@ -247,6 +274,31 @@ pub struct ListProviderCommandsParams {
     pub run_id: Option<RunId>,
 }
 
+/// Where a draft's lead will run and the picks the provider must take into account.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LeadReadParams {
+    /// The session's bound account or the provider's current one.
+    pub provider_account_id: ProviderAccountId,
+    /// The working folder when available. A new chat or pending clone has no folder yet.
+    pub working_folder: Option<PathBuf>,
+    /// The selected or remembered model, absent for the provider's own choice.
+    pub model_id: Option<ProviderToken>,
+    /// The selected larger window, in tokens.
+    pub larger_window: Option<SafeInt<1>>,
+    /// The app's compaction threshold for the provider, when set.
+    pub auto_compact_percent: Option<CompactPercent>,
+}
+
+/// The draft's provider choices and the reported limits on its model's compaction threshold.
+pub struct LeadReading {
+    /// Choices the draft shows.
+    pub lead: ProviderLeadReadResponse,
+    /// Lowest stop, absent until the provider reports the fixed start.
+    pub bottom_stop_percent: Option<Percent>,
+    /// Highest stop, absent until the provider reports a compaction point.
+    pub top_stop_percent: Option<Percent>,
+}
+
 /// Params of `list_models`: the session whose model control reads the catalog, and the account
 /// to read it against, `None` for the provider's current account, which the driver resolves.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -255,7 +307,7 @@ pub struct ListModelsParams {
     /// a list no session asks for.
     pub session_id: Option<SessionId>,
     /// The session's own bound account for its own provider; `None` for any other and for a list
-    /// no session asks for, each read on the provider's current account, its default one, refused
+    /// no session asks for, each read on the provider's current account, refused
     /// as no account is registered.
     pub provider_account_id: Option<ProviderAccountId>,
 }
@@ -272,15 +324,11 @@ pub struct ListModesParams {
     pub model: Option<ProviderToken>,
 }
 
-/// Params of `check_lead_binding`: a new session's lead and the axes its binding sets.
+/// The lead and its session options as checked before a create or switch.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeadBindingCheckParams {
     /// The lead, which a refusal names.
     pub agent_id: AgentId,
-    /// The model.
-    pub model_id: ProviderToken,
-    /// The reasoning effort, where the binding sets one.
-    pub effort: Option<ProviderToken>,
     /// The session options, where the binding sets any.
     pub options: Option<ProviderOptionSettings>,
 }

@@ -60,20 +60,10 @@ struct ListedServer {
     name: String,
 }
 
-/// The config overrides of a throwaway conversation, each a dotted key and its value: those of
-/// [`compose_quiet_overrides`] and the built-in read-only profile.
+/// Read-only settings with features, tools and web search off. Disabling each configured server
+/// by name preserves names containing a dot.
 pub(crate) fn compose_lockdown_overrides(server_names: &[String]) -> Vec<(String, Value)> {
-    let mut overrides = compose_quiet_overrides(server_names);
     let (key, value) = READ_ONLY_PERMISSIONS;
-    overrides.push((key.to_owned(), Value::String(value.to_owned())));
-    overrides
-}
-
-/// The overrides that keep a throwaway conversation from starting anything, each a dotted key and
-/// its value, and that name no permission, so the conversation keeps the settings' own: every
-/// feature and tool switch off, web search off, and each of `server_names` disabled under the
-/// server table, where a name may hold a dot.
-pub(crate) fn compose_quiet_overrides(server_names: &[String]) -> Vec<(String, Value)> {
     let switches = SWITCHES_OFF
         .iter()
         .map(|key| ((*key).to_owned(), Value::Bool(false)));
@@ -89,6 +79,7 @@ pub(crate) fn compose_quiet_overrides(server_names: &[String]) -> Vec<(String, V
                 Value::String(web_search_off.to_owned()),
             ),
             (MCP_SERVERS_KEY.to_owned(), Value::Object(servers)),
+            (key.to_owned(), Value::String(value.to_owned())),
         ])
         .collect()
 }
@@ -114,7 +105,7 @@ pub(super) fn read_listed_server_names(listing: &str) -> Result<Vec<String>, Cod
 }
 
 /// The MCP servers the effective config `config` names, its TOML keys at the top.
-pub(crate) fn read_config_server_names(config: &Map<String, Value>) -> Vec<String> {
+pub(super) fn read_config_server_names(config: &Map<String, Value>) -> Vec<String> {
     config
         .get(MCP_SERVERS_KEY)
         .and_then(Value::as_object)

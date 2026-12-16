@@ -219,6 +219,9 @@ impl ClaudeProcessLauncher {
         }
         if let Some(account_home) = self.read_account_home(&launch.environment) {
             if let Some(own_setup) = &self.own_setup {
+                own_setup
+                    .sync_project_trust(&account_home, &launch.environment)
+                    .await?;
                 own_setup.hand_over(&account_home).await?;
             }
             // A config switch runs on the person's own config folder, never an account's home, so

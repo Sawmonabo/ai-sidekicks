@@ -157,6 +157,8 @@ pub(crate) struct CodexSessionRecord {
     /// Whether the conversation still owes a fork onto a config `thread_settings` changed; a turn
     /// never starts while it is set.
     pub(crate) is_config_fork_owed: bool,
+    /// The model and optional larger window in tokens a turn needs to change by fork.
+    pub(crate) model_for_config_fork: Option<(String, Option<u64>)>,
     /// The conversations forks moved the session off before it had a binding, oldest first.
     pub(crate) left_thread_ids_awaiting_binding: Vec<String>,
     /// The session's level and roots as they stand now; a turn the daemon starts runs at it.
@@ -323,6 +325,7 @@ impl CodexSessionRecord {
             is_fallback_level_owed: false,
             thread_settings: established.thread_settings,
             is_config_fork_owed: false,
+            model_for_config_fork: None,
             left_thread_ids_awaiting_binding: Vec::new(),
             execution_posture: established.execution_posture,
             session_mode: established.session_mode,

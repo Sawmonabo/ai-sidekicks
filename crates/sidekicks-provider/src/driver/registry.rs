@@ -17,6 +17,7 @@ use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_CONTRACT_VERSI
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
+use tokio::sync::watch;
 
 use crate::driver::capabilities::{DriverCapabilities, DriverCapabilityFlag};
 use crate::driver::contract::ProviderDriver;
@@ -45,6 +46,8 @@ struct RegisteredDriver {
 pub struct ProviderRegistry {
     /// The drivers in table order; a short list, scanned.
     drivers: Vec<RegisteredDriver>,
+    // A refresh may change the command version even when all the same flags are on.
+    capability_changes: watch::Sender<()>,
 }
 
 impl ProviderRegistry {
@@ -52,6 +55,7 @@ impl ProviderRegistry {
     /// build does no I/O and starts no process, so it cannot fail.
     pub fn register_from(table: &[ProviderRegistration], services: &DriverServices) -> Self {
         Self {
+            capability_changes: watch::Sender::new(()),
             drivers: table
                 .iter()
                 .map(|registration| RegisteredDriver {
@@ -87,7 +91,13 @@ impl ProviderRegistry {
             .capabilities
             .write()
             .expect("no snapshot writer panics holding the lock") = Some(capabilities);
+        self.capability_changes.send_replace(());
         Ok(())
+    }
+
+    /// Wakes after a capability snapshot is replaced. A reader takes the latest values each time.
+    pub fn watch_capabilities(&self) -> watch::Receiver<()> {
+        self.capability_changes.subscribe()
     }
 
     /// The contract version `provider`'s recorded snapshot declares, `None` until a snapshot is
@@ -129,14 +139,7 @@ impl ProviderRegistry {
         provider: &ProviderId,
         flag: DriverCapabilityFlag,
     ) -> Result<(), DomainError> {
-        let is_on = self
-            .entry(provider)?
-            .capabilities
-            .read()
-            .expect("no snapshot writer panics holding the lock")
-            .as_ref()
-            .map(|capabilities| capabilities.flags.is_on(flag));
-        match is_on {
+        match self.supports(provider, flag)? {
             Some(true) => Ok(()),
             Some(false) => Err(provider_capability_unsupported(provider, flag)),
             None => Err(DomainError::new(
@@ -145,6 +148,21 @@ impl ProviderRegistry {
             )
             .with_detail(json!({ "providerId": provider.as_str() }))),
         }
+    }
+
+    /// Whether the recorded snapshot offers `flag`, or `None` before the first read.
+    pub fn supports(
+        &self,
+        provider: &ProviderId,
+        flag: DriverCapabilityFlag,
+    ) -> Result<Option<bool>, DomainError> {
+        Ok(self
+            .entry(provider)?
+            .capabilities
+            .read()
+            .expect("no snapshot writer panics holding the lock")
+            .as_ref()
+            .map(|capabilities| capabilities.flags.is_on(flag)))
     }
 
     /// The logs the registered providers' running services write, which the diagnostic-log expiry

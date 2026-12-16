@@ -48,6 +48,7 @@ mod policy;
 mod project_key;
 mod root;
 mod session_tool_servers;
+pub(crate) mod trust;
 mod write;
 
 pub(crate) use self::compose::compose_claude_mcp_entry;
@@ -385,6 +386,12 @@ impl ClaudePersonConfigFiles {
     /// it, which takes the custom sign-in suffix where `CLAUDE_CODE_CUSTOM_OAUTH_URL` holds
     /// anything.
     pub(crate) async fn resolve(environment: &[(String, String)], home: &Path) -> Self {
+        let places = claude_configured_places(environment, PathRules::NATIVE)
+            .unwrap_or_else(|| ClaudeConfigPlaces::in_home(home.to_path_buf()));
+        Self::resolve_in(environment, places).await
+    }
+
+    async fn resolve_in(environment: &[(String, String)], places: ClaudeConfigPlaces) -> Self {
         let suffix = PathRules::NATIVE
             .environment_value(environment, CUSTOM_SIGN_IN_HOST_VARIABLE)
             .filter(|host| !host.is_empty())
@@ -393,8 +400,7 @@ impl ClaudePersonConfigFiles {
         let ClaudeConfigPlaces {
             config_folder,
             config_file_folder,
-        } = claude_configured_places(environment, PathRules::NATIVE)
-            .unwrap_or_else(|| ClaudeConfigPlaces::in_home(home.to_path_buf()));
+        } = places;
         let person_config = config_file_folder.join(&person_config_file);
         let legacy_config = config_folder.join(LEGACY_PERSON_CONFIG_FILE);
         let is_legacy_read = tokio::fs::metadata(&legacy_config)

@@ -33,8 +33,8 @@ static ANSWERER_FAILURE_FALLBACK: LazyLock<FreeFormText<PROVIDER_FAILURE_DETAIL_
             .expect("the fallback is non-blank and within the cap")
     });
 
-/// The tools on the daemon's hooks entry, one per event, in [`CodexHookEvent::ALL`]'s order.
-pub(super) const CODEX_HOOK_TOOLS: [HookTool; 2] = [
+/// The tools on the daemon's hooks entry, one per event, in [`CodexHook::ALL`]'s order.
+pub(super) const CODEX_HOOK_TOOLS: [HookTool; 4] = [
     HookTool {
         name: "pre_tool_use",
         description: "Answers the daemon's hook before a tool call runs.",
@@ -43,7 +43,26 @@ pub(super) const CODEX_HOOK_TOOLS: [HookTool; 2] = [
         name: "post_tool_use",
         description: "Answers the daemon's hook after a tool call ran.",
     },
+    HookTool {
+        name: "pre_model_request",
+        description: "Waits for a pending account switch before sending a model request.",
+    },
+    HookTool {
+        name: "post_model_request",
+        description: "Releases the account after a model request ends.",
+    },
 ];
+
+/// The hooks a conversation calls through the daemon's tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CodexHook {
+    /// The checks and context around a tool call.
+    Tool(CodexHookEvent),
+    /// Before a request attempt leaves the service.
+    PreModelRequest,
+    /// After an attempt completes, fails or is canceled.
+    PostModelRequest,
+}
 
 /// The tool hook events the daemon answers.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -176,7 +195,7 @@ struct HookCallMeta {
 }
 
 impl CodexHookEvent {
-    /// Every event the daemon answers, each with one row and one tool on the hooks entry.
+    /// The tool events also answered through the command line.
     pub(crate) const ALL: [Self; 2] = [Self::PreToolUse, Self::PostToolUse];
 
     /// The event as a hook's config and its output name it: `PreToolUse`.
@@ -186,20 +205,33 @@ impl CodexHookEvent {
             Self::PostToolUse => "PostToolUse",
         }
     }
+}
 
-    /// The event as Codex writes it in a hook's trust key and hash: `pre_tool_use`.
-    pub(crate) const fn key_label(self) -> &'static str {
+impl CodexHook {
+    /// One event for each tool on the hooks entry.
+    pub(crate) const ALL: [Self; 4] = [
+        Self::Tool(CodexHookEvent::PreToolUse),
+        Self::Tool(CodexHookEvent::PostToolUse),
+        Self::PreModelRequest,
+        Self::PostModelRequest,
+    ];
+
+    /// The spelling Codex uses in a hook's config and event.
+    pub(crate) const fn config_name(self) -> &'static str {
         match self {
-            Self::PreToolUse => "pre_tool_use",
-            Self::PostToolUse => "post_tool_use",
+            Self::Tool(event) => event.config_name(),
+            Self::PreModelRequest => "PreModelRequest",
+            Self::PostModelRequest => "PostModelRequest",
         }
     }
 
-    /// The tool on the hooks entry the event's row calls.
+    /// The tool name doubles as the event label in Codex's trust key and hash.
     pub(crate) const fn hook_tool(self) -> &'static HookTool {
         match self {
-            Self::PreToolUse => &CODEX_HOOK_TOOLS[0],
-            Self::PostToolUse => &CODEX_HOOK_TOOLS[1],
+            Self::Tool(CodexHookEvent::PreToolUse) => &CODEX_HOOK_TOOLS[0],
+            Self::Tool(CodexHookEvent::PostToolUse) => &CODEX_HOOK_TOOLS[1],
+            Self::PreModelRequest => &CODEX_HOOK_TOOLS[2],
+            Self::PostModelRequest => &CODEX_HOOK_TOOLS[3],
         }
     }
 

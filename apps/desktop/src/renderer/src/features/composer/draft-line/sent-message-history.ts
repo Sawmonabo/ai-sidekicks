@@ -1,6 +1,8 @@
 // The sent-message history: ArrowUp and ArrowDown at the line's edge offsets recall this
 // window's sent messages without destroying an unsent draft.
 
+import { HeldValueKey } from "#renderer/store/session/held-values.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import { COMPOSER_HISTORY_RECALL_CAP } from "../bounds.js";
 
 /**
@@ -64,4 +66,11 @@ export class SentMessageHistory {
     this.#recallIndex = -1;
     this.#stashedDraft = "";
   }
+}
+
+const HISTORY = new HeldValueKey<SentMessageHistory>();
+
+/** First delivery and the session's line record and recall the same messages. */
+export function sentHistory(sessionStore: SessionStore): SentMessageHistory {
+  return sessionStore.heldValues.valueOf(HISTORY, () => new SentMessageHistory());
 }

@@ -19,6 +19,7 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_ipc::domain_error::{DomainError, refusal_fields};
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::mcp_server::write::McpWriteFailureWords;
 use sidekicks_store::credential_store::KeychainRefusal;
 
 use crate::binding::store::McpBindingKey;
@@ -49,8 +50,8 @@ pub enum McpConfigWriteConflict {
 pub struct McpConfigFileInvalid {
     /// The binding the write was for.
     pub(crate) binding: McpServerBindingRef,
-    /// The provider's words about the file, with no config value.
-    pub(crate) words: String,
+    /// Why the file could not be read, with no config value.
+    pub(crate) words: McpWriteFailureWords,
     /// The paths of the config's layers the read before the write reported, never a path read
     /// from the provider's words.
     pub(crate) config_files: Vec<String>,
@@ -84,8 +85,8 @@ pub enum McpRefusal {
     /// The submitted configuration failed validation before anything was written.
     #[error("the MCP server configuration is invalid: {reason}")]
     ServerConfigInvalid {
-        /// The field and the rule it broke, in words the daemon writes; never a submitted value.
-        reason: String,
+        /// The field and the rule it broke, never a submitted value.
+        reason: McpWriteFailureWords,
     },
     /// A write to the provider's own config lost to a concurrent edit; nothing was written.
     #[error(
@@ -115,7 +116,7 @@ pub enum McpRefusal {
         /// The binding the write was for.
         binding: Box<McpServerBindingRef>,
         /// Why, in the provider's words or the daemon's, with no config value.
-        words: String,
+        words: McpWriteFailureWords,
     },
     /// A per-project switch named a folder no attached project is at; nothing was written.
     #[error(
@@ -218,19 +219,25 @@ impl From<McpRefusal> for DomainError {
                 Some(binding_fields(&binding)),
                 None,
             ),
-            McpRefusal::ServerConfigInvalid { .. } => {
-                (RefusalCode::McpServerConfigInvalid, None, None)
-            }
+            McpRefusal::ServerConfigInvalid { reason } => (
+                RefusalCode::McpServerConfigInvalid,
+                reason
+                    .provider_failure_detail()
+                    .map(|detail| refusal_fields(json!({ "providerFailureDetail": detail }))),
+                None,
+            ),
             McpRefusal::ServerConfigFileInvalid { details } => (
                 RefusalCode::McpServerConfigFileInvalid,
                 Some(config_file_invalid_fields(*details)),
                 None,
             ),
-            McpRefusal::ProviderRefusedWrite { binding, .. } => (
-                RefusalCode::ProviderUnavailable,
-                Some(binding_fields(&binding)),
-                None,
-            ),
+            McpRefusal::ProviderRefusedWrite { binding, words } => {
+                let mut fields = binding_fields(&binding);
+                if let Some(detail) = words.provider_failure_detail() {
+                    fields.insert("providerFailureDetail".to_owned(), json!(detail));
+                }
+                (RefusalCode::ProviderUnavailable, Some(fields), None)
+            }
             McpRefusal::ServerConfigWriteConflict { binding, conflict } => (
                 RefusalCode::McpServerConfigWriteConflict,
                 Some(write_conflict_fields(&binding, &conflict)),
@@ -386,6 +393,7 @@ fn config_file_invalid_fields(details: McpConfigFileInvalid) -> Map<String, Valu
         scope: key.scope,
         server_name: key.server_name,
         config_files: details.config_files,
+        provider_failure_detail: details.words.provider_failure_detail(),
     })
 }
 

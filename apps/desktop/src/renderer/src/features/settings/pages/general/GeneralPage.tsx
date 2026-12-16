@@ -1,18 +1,3 @@
-// The General page: the facts about this build, the update block and the crash-report switch,
-// then what a new session starts from and the machine's other preferences.
-//
-// Each `app` value is a string the main process chose, so it renders through `WireFigure`:
-// verbatim, in mono, never re-cased or abbreviated. The update block draws the window's one
-// reading of the updater, which the window binds, and this page's machine-settings binding. The
-// page reads the providers' models once, for the commit text choice and the line naming the last
-// model used, which waits for that read and names the model by its id where the read left it out.
-// Every row kept in the settings file stands from the first frame with its label, reading
-// `Loading…` or the failed read with `Try again` in its control's place until the file is read, so
-// none shows a value the file does not hold and the page does not move when the read lands; the
-// rows read the page's one loading delay, so the page arms one timer for them. A refused write
-// leaves its control where it was and draws the refusal in the strip under it, with `Try again`
-// sending the same change again.
-
 import type { ReactNode } from "react";
 
 import {
@@ -21,7 +6,7 @@ import {
 } from "@ai-sidekicks/contracts/machine/settings";
 import type { ExecutionMode } from "@ai-sidekicks/contracts/repo/mount";
 import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { modelNameFor } from "#renderer/lib/provider-binding/driver-catalog.js";
+import { modelForBinding } from "#renderer/lib/provider-binding/driver-catalog.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { MachineSettingRow } from "../../components/MachineSettingRow.js";
 import { MachineSettingSwitchRow } from "../../components/MachineSettingSwitchRow.js";
@@ -30,8 +15,8 @@ import {
   type PreferenceChoiceOption,
 } from "../../components/PreferenceChoiceRow.js";
 import { SettingsFact } from "../../components/SettingsFact.js";
-import { useMachineSettings } from "../../machine/hooks/useMachineSettings.js";
-import { useSettingsFileLoadingDelay } from "../../machine/hooks/useSettingsFileLoadingDelay.js";
+import { useMachineSettings } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
+import { useSettingsFileLoadingDelay } from "../../hooks/useSettingsFileLoadingDelay.js";
 import type { SettingsPageContext } from "../../types.js";
 import { CommitTextModelRow } from "./commit-text/CommitTextModelRow.js";
 import { descriptionLinesOf, GENERAL_CONTROLS, keepAwakeControlOn } from "./controls.js";
@@ -50,8 +35,8 @@ export function GeneralPage(props: { readonly context: SettingsPageContext }): R
   const preferences = useMachineSettings(bridge);
   const clock = useClock();
   const isPastLoadingDelay = useSettingsFileLoadingDelay(preferences.snapshot, clock);
-  const modelList = useProviderModelList(bridge, clock);
   const { settings } = preferences;
+  const modelList = useProviderModelList(bridge, clock, settings.commitTextModel);
   const keepAwakeControl = keepAwakeControlOn(app.platform);
   return (
     <div className="meridian-settings-page">
@@ -162,7 +147,11 @@ function lastUsedLines(
     return [];
   }
   const modelName =
-    modelNameFor(modelList.reading, lastLeadModel.providerName, lastLeadModel.modelId) ??
-    lastLeadModel.modelId;
+    modelForBinding(
+      modelList.reading,
+      lastLeadModel.providerName,
+      lastLeadModel.modelId,
+      lastLeadModel.largerWindow,
+    )?.name ?? lastLeadModel.modelId;
   return [`Last used: ${modelName}, at ${lastLeadModel.effort ?? "auto"} effort`];
 }

@@ -73,6 +73,35 @@ pub(crate) struct CodexCompactionLimits {
     runs: tokio::sync::Mutex<()>,
 }
 
+impl CodexLimitKey {
+    fn for_model(
+        service: &CodexService,
+        model_id: &str,
+        requested_window: Option<u64>,
+    ) -> Option<Self> {
+        let provider_version = service.version_reading()?.report.raw_version;
+        Some(Self {
+            catalog: CodexCatalogKey {
+                provider_version,
+                owner: CodexCatalogOwner::of(service),
+            },
+            request: CodexCalibrationRequest {
+                model_id: model_id.to_owned(),
+                requested_window,
+            },
+        })
+    }
+
+    fn measured_window(&self, window_tokens: u64, digest: blake3::Hash) -> CodexMeasuredWindow {
+        CodexMeasuredWindow {
+            provider_version: self.catalog.provider_version.clone(),
+            model_id: self.request.model_id.clone(),
+            window_tokens,
+            catalog_digest: digest.to_hex().to_string(),
+        }
+    }
+}
+
 impl CodexCompactionLimits {
     /// The limits over the daemon's read pool and its writer's registration, their reads and
     /// measurements run on `tasks`.
@@ -103,17 +132,7 @@ impl CodexCompactionLimits {
         model_id: &str,
         requested_window: Option<u64>,
     ) -> Option<u64> {
-        let provider_version = service.version_reading()?.report.raw_version;
-        let key = CodexLimitKey {
-            catalog: CodexCatalogKey {
-                provider_version,
-                owner: CodexCatalogOwner::of(service),
-            },
-            request: CodexCalibrationRequest {
-                model_id: model_id.to_owned(),
-                requested_window,
-            },
-        };
+        let key = CodexLimitKey::for_model(service, model_id, requested_window)?;
         let mut limits = lock(&self.limits);
         match limits.get(&key) {
             Some(CodexLimitState::Known { limit, .. }) => return Some(*limit),
@@ -126,6 +145,35 @@ impl CodexCompactionLimits {
         None
     }
 
+    /// Reads an existing measurement for this catalog and window, including one from a previous
+    /// run. A draft starts no calibration and keeps the catalog's point on a failed database read.
+    pub(crate) async fn read_known_limit(
+        &self,
+        service: &CodexService,
+        model_id: &str,
+        requested_window: Option<u64>,
+        window_tokens: u64,
+        digest: blake3::Hash,
+    ) -> Option<u64> {
+        let key = CodexLimitKey::for_model(service, model_id, requested_window)?;
+        if let Some(CodexLimitState::Known {
+            limit,
+            digest: measured,
+        }) = lock(&self.limits).get(&key)
+            && digest == *measured
+        {
+            return Some(*limit);
+        }
+        let measured = key.measured_window(window_tokens, digest);
+        match read_stored_codex_limit(&self.reads, &measured).await {
+            Ok(limit) => limit,
+            Err(error) => {
+                report_unsettled(&key, &error);
+                None
+            }
+        }
+    }
+
     /// Measures where `service`'s build compacts each model of `offered`, the picker's list, that
     /// `catalog` lists, and each model a limit is already kept for on that catalog's account, on
     /// its default window and on its larger one, in the background: each limit not settled yet,
@@ -135,9 +183,9 @@ impl CodexCompactionLimits {
         service: &Arc<CodexService>,
         provider_version: &str,
         catalog: &CodexCatalogReading,
+        digest: blake3::Hash,
         offered: &[ProviderModel],
     ) {
-        let digest = blake3::hash(catalog.dump.as_bytes());
         let catalog_key = CodexCatalogKey {
             provider_version: provider_version.to_owned(),
             owner: catalog.owner.clone(),
@@ -259,12 +307,7 @@ impl CodexCompactionLimits {
         digest: blake3::Hash,
     ) -> Result<u64, Box<dyn std::error::Error + Send + Sync>> {
         let catalog = compose_codex_calibration_catalog(catalog, &key.request)?;
-        let measured = CodexMeasuredWindow {
-            provider_version: key.catalog.provider_version.clone(),
-            model_id: key.request.model_id.clone(),
-            window_tokens: catalog.window_tokens,
-            catalog_digest: digest.to_hex().to_string(),
-        };
+        let measured = key.measured_window(catalog.window_tokens, digest);
         if let Some(limit) = read_stored_codex_limit(&self.reads, &measured).await? {
             return Ok(limit);
         }

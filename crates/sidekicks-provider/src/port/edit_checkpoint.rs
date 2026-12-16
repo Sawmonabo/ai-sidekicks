@@ -25,4 +25,8 @@ pub trait EditCheckpoint: Send + Sync {
     /// answered, and answers once the copy, or the record that it failed, is written. It never
     /// fails, so the hook is answered either way.
     fn keep_before_edit(&self, request: EditCheckpointRequest) -> BoxFuture<'_, ()>;
+
+    /// Records a failed copy when the driver must release the write before the copy completes.
+    /// An earlier version of the path in this checkpoint still takes precedence.
+    fn record_uncovered(&self, request: EditCheckpointRequest) -> BoxFuture<'_, ()>;
 }

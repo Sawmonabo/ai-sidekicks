@@ -69,6 +69,15 @@ use crate::pricing::receiver::TelemetryTarget;
 use crate::pricing::store::HeldPriceList;
 use crate::runtime_binding::resume::ResumeFunctionLegs;
 
+/// A listener for changes to a session's observed effort, speed or options.
+pub trait BindingReportListener: Send + Sync {
+    /// Wakes the session's readers once the driver can answer with its updated observations.
+    fn binding_changed(&self, session_id: SessionId);
+}
+
+/// The daemon's registration for live binding observations.
+pub type BindingReports = Arc<PortRegistration<Arc<dyn BindingReportListener>>>;
+
 /// The run queue's intake of a message the provider took into a run's turn.
 pub trait MessageTakenListener: Send + Sync {
     /// The provider took the message `message_id`, which the queue handed it, into `run_id`'s turn
@@ -343,6 +352,8 @@ pub struct DriverPorts {
     pub tool_server_route: Arc<PortRegistration<Arc<dyn ToolServerRoute>>>,
     /// The one callback-tool dispatcher, which each spawn's callback tools are bound through.
     pub callback_tool_host: Arc<PortRegistration<Arc<CallbackToolHost>>>,
+    /// The agents stream's wakeup for a live binding report, dropped before registration.
+    pub binding_reports: BindingReports,
     /// The daemon's follow of a level or mode a provider reported running.
     pub session_level_followers: Arc<PortRegistration<Arc<dyn SessionLevelFollower>>>,
     /// The pause and continue of runs.
@@ -432,6 +443,7 @@ impl DriverPorts {
             in_process_tool_servers: Arc::new(PortRegistration::new("in-process tool servers")),
             tool_server_route: Arc::new(PortRegistration::new("tool server route")),
             callback_tool_host: Arc::new(PortRegistration::new("callback tool host")),
+            binding_reports: Arc::new(PortRegistration::new("binding reports")),
             session_level_followers: Arc::new(PortRegistration::new("session level followers")),
             run_pauses: Arc::new(PortRegistration::new("run pauses")),
             continued_messages: Arc::new(PortRegistration::new("continued messages")),

@@ -1,24 +1,227 @@
-// What the destination's acts do once they are handed a session, driven through
-// `sessionDestinationActs` against a recording context so nothing is mounted.
+import { act, renderHook } from "@testing-library/react";
+import { describe, expect, it, onTestFinished, vi } from "vitest";
+import type { ProjectId } from "@ai-sidekicks/contracts/project";
+import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
+import type {
+  SessionCreateRequest,
+  SessionCreateResponse,
+  SessionLead,
+} from "@ai-sidekicks/contracts/session/directory";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
-import { describe, expect, it } from "vitest";
+import { PROJECT_CLONE_STREAM } from "#shared/daemon/streams.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { DraftStore } from "#renderer/store/drafts.js";
+import { SessionStoreRegistry } from "#renderer/store/session/registry.js";
+import { WindowStore } from "#renderer/store/window/store.js";
+import { bridgeAnswering, withDaemonSubscribe } from "#test/helpers/fixture/bridge.js";
+import {
+  openingPageLimit,
+  offScreenRowLimit,
+  readsNothing,
+} from "#test/helpers/session/store/fixtures.js";
+import { sessionDestinationActs, sessionDraftAt } from "./destination-acts.js";
+import { useSessionStartFlight } from "./hooks/useSessionStartFlight.js";
+import type { NewSessionProject } from "./new-session/control-contract.js";
+import { pendingCreate } from "./new-session/create.js";
+import { cloningSessionFor, startSession } from "./start.js";
 
-import { contextWith } from "./destination-acts.test-support.js";
-import { sessionDestinationActs } from "./destination-acts.js";
+const LEAD: SessionLead = {
+  providerName: "test-provider" as ProviderId,
+  modelId: "test-model",
+  effort: "high",
+};
 
-const CREATED_SESSION_ID = "7f3c1a2b-4d5e-4f60-8a71-9c2d3e4f5061";
+const CREATED: SessionCreateResponse = {
+  agentId: "019b793b-7b60-75e5-8510-ada11a5ac0df" as SessionCreateResponse["agentId"],
+  executionMode: "boundRoot",
+  isReplay: false,
+  sessionId: "019b793b-7b60-75e5-8510-ada11a5ac0de" as SessionId,
+  shape: "chat",
+  state: "active",
+  permissionLevel: "readonly",
+  sessionMode: "plan",
+  lead: { ...LEAD, providerAccountId: null },
+};
 
-// The pick that settles into a full start is `new-session/components/NewSessionControl.test.tsx`.
-describe("a settled start", () => {
-  it("does not open a store through a registry this window has already left", () => {
-    // `open` raises on a disposed registry, which would otherwise take the navigation with it.
-    const navigations: unknown[] = [];
+function openDraft(bridge: PlatformBridge, project?: NewSessionProject) {
+  const frameStore = new WindowStore({ initialRoute: { kind: "sessions" } });
+  const draftStore = new DraftStore({ maximumDraftCount: 4 });
+  const sessionStoreRegistry = new SessionStoreRegistry({
+    openingPageLimit,
+    offScreenRowLimit,
+    read: readsNothing,
+  });
+  onTestFinished(() => {
+    sessionStoreRegistry.disposeAll();
+  });
+  const context = { frameStore, draftStore, sessionStoreRegistry, bridge };
+  const destinations = sessionDestinationActs(context);
+  if (project === undefined) {
+    destinations.openDraft(undefined);
+  } else {
+    destinations.openClone(project);
+  }
+  const { route } = frameStore.getState();
+  if (route.kind !== "draft") {
+    throw new Error("The pick did not open a draft.");
+  }
+  const draft = sessionDraftAt(context, route.draftId) ?? expect.fail("The draft was lost.");
+  const request =
+    pendingCreate({
+      project,
+      lead: LEAD,
+      defaultCheckout: "boundRoot",
+      permissionLevel: "readonly",
+      sessionMode: "plan",
+    }) ?? expect.fail("No create for the chosen lead.");
+  const recheckDirectory = vi.fn();
+  const promote = vi.fn(() => {
+    draftStore.discardNewSession(route.draftId);
+  });
+  const { result } = renderHook(() => useSessionStartFlight(draft.held));
+  return { context, draft, request, flight: result.current, recheckDirectory, promote };
+}
 
-    sessionDestinationActs(
-      contextWith({ navigations, isRegistryDisposed: true }),
-      () => undefined,
-    ).settleStartedSession(CREATED_SESSION_ID);
+describe("a draft's first send", () => {
+  it("creates only on Send, recovers a lost reply on the same key and promotes once", async () => {
+    let answer = false;
+    const { bridge, calls } = bridgeAnswering(async (call, passThrough) => {
+      if (call.method !== "session.create") {
+        return await passThrough();
+      }
+      if (!answer) {
+        throw new Error("The service did not answer.");
+      }
+      return CREATED;
+    });
+    const start = openDraft(bridge);
+    const { frameStore, sessionStoreRegistry, draftStore } = start.context;
+    const { route } = frameStore.getState();
+    expect(calls).toHaveLength(0);
+    expect(sessionStoreRegistry.openSessionIds).toHaveLength(0);
 
-    expect(navigations).toStrictEqual([{ kind: "session", sessionId: CREATED_SESSION_ID }]);
+    await act(async () => {
+      expect((await startSession(start)).status).toBe("refused");
+    });
+    expect(start.recheckDirectory).toHaveBeenCalledTimes(1);
+    expect(start.promote).not.toHaveBeenCalled();
+    expect(frameStore.getState().route).toStrictEqual(route);
+
+    answer = true;
+    await act(async () => {
+      const retry = startSession(start);
+      expect((await startSession(start)).status).toBe("refused");
+      expect((await retry).status).toBe("served");
+    });
+    const creates = calls.filter((call) => call.method === "session.create");
+    expect(creates).toHaveLength(2);
+    expect(creates[0]?.params).toMatchObject({
+      clientIdempotencyKey: expect.any(String),
+      binding: { kind: "chat" },
+      lead: LEAD,
+      permissionLevel: "readonly",
+      sessionMode: "plan",
+    });
+    expect(creates[1]?.params).toStrictEqual(creates[0]?.params);
+    expect(draftStore.peekNewSession(start.draft.draftId)).toBeUndefined();
+    expect(sessionStoreRegistry.openSessionIds).toStrictEqual([CREATED.sessionId]);
+    expect(start.promote).toHaveBeenCalledTimes(1);
+    expect(start.promote).toHaveBeenCalledWith(sessionStoreRegistry.peek(CREATED.sessionId));
+    expect(start.recheckDirectory).toHaveBeenCalledTimes(2);
+    expect(frameStore.getState().route).toStrictEqual({
+      kind: "session",
+      sessionId: CREATED.sessionId,
+    });
+  });
+
+  it("changes the key with speed and permission, and holds a send if the level differs", async () => {
+    const { bridge, calls } = bridgeAnswering(async (call, passThrough) => {
+      if (call.method !== "session.create") {
+        return await passThrough();
+      }
+      if ((call.params as SessionCreateRequest).permissionLevel === "ask") {
+        throw new Error("The service did not answer.");
+      }
+      return { ...CREATED, permissionLevel: "yolo" };
+    });
+    const start = openDraft(bridge);
+    const ask = { ...start.request, permissionLevel: "ask" as const };
+    const fast = { ...ask, lead: { ...LEAD, outputSpeed: "fast" } };
+    await act(async () => {
+      expect((await startSession({ ...start, request: ask })).status).toBe("refused");
+      expect((await startSession({ ...start, request: fast })).status).toBe("refused");
+      const outcome = await startSession({
+        ...start,
+        request: { ...fast, permissionLevel: "readonly" },
+      });
+      expect(outcome).toMatchObject({ status: "refused", refusal: { code: "permission-changed" } });
+    });
+    const keys = calls.map((call) => (call.params as SessionCreateRequest).clientIdempotencyKey);
+    expect(new Set(keys).size).toBe(3);
+    expect(start.promote).toHaveBeenCalledTimes(1);
+  });
+
+  it("finishes a canceled clone without waiting for a directory change or taking focus", async () => {
+    const projectId = "019b793b-7b60-75e5-8510-ada11a5ac0df" as ProjectId;
+    const provisioning = { ...CREATED, shape: "project", state: "provisioning" };
+    let attached = false;
+    const { bridge, calls } = bridgeAnswering(async (call, passThrough) => {
+      if (call.method === "session.create") {
+        return provisioning;
+      }
+      if (call.method === "session.read") {
+        return { session: attached ? { ...provisioning, state: "active" } : provisioning };
+      }
+      return await passThrough();
+    });
+    const release = vi.fn();
+    const canceled = withDaemonSubscribe(bridge, (passThrough, deliver, request, _end, event) => {
+      if (event !== PROJECT_CLONE_STREAM) {
+        return passThrough();
+      }
+      expect(request).toStrictEqual({ projectId });
+      deliver({ state: "canceled", projectId });
+      return release;
+    });
+    const start = openDraft(canceled, { projectId, name: "Source" });
+    await act(async () => {
+      const first = startSession(start);
+      sessionDestinationActs(start.context).openDraft(undefined);
+      const { route } = start.context.frameStore.getState();
+      expect((await first).status).toBe("served");
+      expect(start.context.frameStore.getState().route).toStrictEqual(route);
+      const store =
+        start.context.sessionStoreRegistry.peek(CREATED.sessionId) ??
+        expect.fail("The submitted clone opened no session.");
+      const clone =
+        cloningSessionFor(start.context, store, undefined) ??
+        expect.fail("A cloning session lost its pending project.");
+      const waits = await Promise.all([clone.waitForProject(), clone.waitForProject()]);
+      for (const outcome of waits) {
+        expect(outcome).toMatchObject({ status: "refused", refusal: { code: "clone-canceled" } });
+      }
+      expect(release).toHaveBeenCalledTimes(1);
+
+      // The same status after attachment belongs to a later canceled large-file pull.
+      attached = true;
+      expect((await clone.waitForProject()).status).toBe("served");
+    });
+    expect(calls[0]?.params).toMatchObject({
+      binding: { kind: "project", projectId, executionMode: "boundRoot" },
+    });
+    expect(release).toHaveBeenCalledTimes(2);
+  });
+
+  it("leaves the registry alone when the window closed before the reply", async () => {
+    const { bridge } = bridgeAnswering(() => Promise.resolve(CREATED));
+    const start = openDraft(bridge);
+    await act(async () => {
+      const first = startSession(start);
+      start.context.sessionStoreRegistry.disposeAll();
+      expect((await first).status).toBe("refused");
+    });
+    expect(start.promote).not.toHaveBeenCalled();
+    expect(start.context.sessionStoreRegistry.openSessionIds).toHaveLength(0);
   });
 });

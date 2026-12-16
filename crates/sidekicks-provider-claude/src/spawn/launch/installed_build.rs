@@ -43,8 +43,8 @@ use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::session::transport::readings::{
-    ClaudeCreationFiguresReading, ClaudeModelCatalogReading, ClaudeReplyReserveReads,
-    ClaudeSessionFolderReadRequest,
+    ClaudeCommandChoicesReading, ClaudeCreationFiguresReading, ClaudeDraftRead,
+    ClaudeModelCatalogReading, ClaudeReplyReserveReads, ClaudeSessionFolderReadRequest,
 };
 use crate::spawn::launch::bring_up::{
     ClaudeBringUpRequest, ClaudeSettingsReadback, bring_up_claude_process,
@@ -53,7 +53,9 @@ use crate::spawn::launch::control_only::{
     CLAUDE_CONTROL_ONLY_ARGUMENTS, ClaudeShortProcess, read_claude_model_catalog,
 };
 use crate::spawn::launch::conversation_rename::rename_claude_conversation;
-use crate::spawn::launch::figures::{read_claude_creation_figures, read_claude_reply_reserve};
+use crate::spawn::launch::figures::{
+    read_claude_creation_figures, read_claude_reply_reserve, read_claude_settings_choices,
+};
 use crate::spawn::launch::one_turn::{
     ClaudeOneTurnOutcome, ClaudeOneTurnRequest, run_claude_one_turn,
 };
@@ -100,6 +102,12 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
         request: ClaudeBringUpRequest<'a>,
     ) -> BoxFuture<'a, Result<ClaudeStartedSession, ClaudeLaunchError>>;
 
+    /// Reads Settings' local command replies without checking any model.
+    fn read_settings_choices(
+        &self,
+        place: ClaudeSessionFolderReadRequest,
+    ) -> BoxFuture<'_, Result<ClaudeCommandChoicesReading, ClaudeLaunchError>>;
+
     /// Reads a session's creation figures in one process that keeps nothing.
     fn read_creation_figures(
         &self,
@@ -141,11 +149,12 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
     ) -> BoxFuture<'_, Result<(), ClaudeLaunchError>>;
 
     /// Reads the model catalog from a process that keeps nothing, started in `environment` on
-    /// `provider_account_id`'s account.
+    /// `provider_account_id`'s account. A draft reads its settings in that same process.
     fn read_model_catalog(
         &self,
         environment: Vec<(String, String)>,
         provider_account_id: ProviderAccountId,
+        draft: Option<ClaudeDraftRead>,
     ) -> BoxFuture<'_, Result<ClaudeModelCatalogReading, ClaudeLaunchError>>;
 
     /// Reads the installed build's version and probes its capabilities, both from one process
@@ -326,6 +335,22 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
         .boxed()
     }
 
+    fn read_settings_choices(
+        &self,
+        place: ClaudeSessionFolderReadRequest,
+    ) -> BoxFuture<'_, Result<ClaudeCommandChoicesReading, ClaudeLaunchError>> {
+        async move {
+            let executable = resolve_claude_build(
+                &self.command_search,
+                &self.home_folder,
+                place.spawn_environment.clone(),
+            )
+            .await?;
+            read_claude_settings_choices(&self.launcher, &executable, &place).await
+        }
+        .boxed()
+    }
+
     fn read_creation_figures(
         &self,
         place: ClaudeSessionFolderReadRequest,
@@ -442,11 +467,12 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
         &self,
         environment: Vec<(String, String)>,
         provider_account_id: ProviderAccountId,
+        draft: Option<ClaudeDraftRead>,
     ) -> BoxFuture<'_, Result<ClaudeModelCatalogReading, ClaudeLaunchError>> {
         async move {
             let executable =
                 resolve_claude_build(&self.command_search, &self.home_folder, environment).await?;
-            read_claude_model_catalog(&self.launcher, &executable, provider_account_id).await
+            read_claude_model_catalog(&self.launcher, &executable, provider_account_id, draft).await
         }
         .boxed()
     }

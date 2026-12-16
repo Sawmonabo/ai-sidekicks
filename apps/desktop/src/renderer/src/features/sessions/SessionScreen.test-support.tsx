@@ -13,13 +13,19 @@ import {
 } from "#renderer/services/platform/bridge.fixture.js";
 import type { Scenario } from "#fixtures/scenario.js";
 import type { StoredRecord } from "#renderer/store/persistence/adapter.js";
+import { WindowAttentionContext } from "#renderer/store/attention/hooks/useAttention.js";
+import { SessionStoreRegistry } from "#renderer/store/session/registry.js";
+import {
+  openingPageLimit,
+  offScreenRowLimit,
+  readsNothing,
+} from "#test/helpers/session/store/fixtures.js";
 import { DraftStore } from "#renderer/store/drafts.js";
 import { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import { MemoryPersistenceAdapter } from "#renderer/store/persistence/memory-adapter.js";
 import { WindowStore } from "#renderer/store/window/store.js";
 import { SessionStore } from "#renderer/store/session/store.js";
-import { DismissedSessionNotices } from "#renderer/store/session/open/dismissed-notices.js";
 import { PaneRegistry } from "#renderer/registries/panes/registry.js";
 import { PaneLayoutStore } from "./pane-layout/store.js";
 import { PANE_LAYOUT_RECORD_KEY } from "./pane-layout/persistence.js";
@@ -190,21 +196,29 @@ export function workspaceFor(
   }),
   paneRegistry: PaneRegistry = testRegistry(),
 ): React.JSX.Element {
-  const dismissedNotices = new DismissedSessionNotices();
   return (
     <FixtureBridgeProvider fixture={fixture}>
       <LiveAnnouncerProvider>
-        <SessionScreen
-          bridge={fixture.bridge}
-          frameStore={frameStore}
-          sessionStore={session.store}
-          uiStateStore={uiStateStore}
-          draftStore={new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT })}
-          route={{ kind: "session", sessionId: session.sessionId }}
-          paneRegistry={paneRegistry}
-          rereadSession={() => undefined}
-          dismissedNoticesFor={() => dismissedNotices}
-        />
+        <WindowAttentionContext
+          value={{
+            directory: { status: "reading" },
+            reading: { phase: "reading" },
+            recheckDirectory: () => undefined,
+          }}
+        >
+          <SessionScreen
+            bridge={fixture.bridge}
+            frameStore={frameStore}
+            sessionStore={session.store}
+            sessionStoreRegistry={
+              new SessionStoreRegistry({ openingPageLimit, offScreenRowLimit, read: readsNothing })
+            }
+            uiStateStore={uiStateStore}
+            draftStore={new DraftStore({ maximumDraftCount: MAXIMUM_LIVE_DRAFT_COUNT })}
+            route={{ kind: "session", sessionId: session.sessionId }}
+            paneRegistry={paneRegistry}
+          />
+        </WindowAttentionContext>
       </LiveAnnouncerProvider>
     </FixtureBridgeProvider>
   );

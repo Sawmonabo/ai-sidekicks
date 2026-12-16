@@ -1,17 +1,18 @@
-use std::path::Path;
 use std::sync::Arc;
 
 use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::test_registry::new_session_id;
+use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 
+use crate::config_read::permission_profiles::CODEX_READ_ONLY_PROFILE;
 use crate::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_codex_service,
 };
 use crate::session::inbound::{CodexSessionInboundReceiver, codex_session_inbound};
-
-use crate::thread::settings::memories::CodexMemorySwitch;
+use crate::session::test_fixture::messages::answer_personal_permissions_reads;
+use crate::session::test_fixture::{TestCodexSession, test_thread_settings};
 
 const THREAD: &str = "thread-1";
 
@@ -57,34 +58,67 @@ async fn ending_a_session_terminates_every_listed_command_then_cleans_then_unsub
     );
 }
 
-// Fails when the resume of a held conversation on a connection opened again drops the session's
-// memory switch, so the reloaded conversation runs on the home's memory setting instead of the
-// session's: a set switch sends both keys, a never-set one none.
+// A held conversation resumes with the session's switch, even when its project uses the legacy key.
 #[rstest]
-#[case::set_on(Some(true))]
-#[case::set_off(Some(false))]
-#[case::never_set(None)]
+#[case::set_on(Some(true), false)]
+#[case::set_off(Some(false), false)]
+#[case::never_set(None, false)]
+#[case::released_while_reading(Some(true), true)]
 #[tokio::test]
 async fn a_held_conversations_resume_carries_the_sessions_memory_switch(
     #[case] auto_memory: Option<bool>,
+    #[case] is_released: bool,
 ) {
-    let mut scripted = start_scripted_codex_service();
-    let _held = hold_with_a_running_command(&mut scripted, auto_memory).await;
+    let mut session = TestCodexSession::start().await;
+    let services = Arc::clone(&session.task.calls.forks.services);
+    let scripted = &mut session.scripted;
+    let (session_id, _held) = hold_with_a_running_command(scripted, auto_memory).await;
 
     let release = Arc::clone(&scripted.dependencies.release);
     let service = Arc::clone(&scripted.service);
-    let resubscribing = tokio::spawn(async move { release.resubscribe_service(&service).await });
-    if auto_memory == Some(true) {
-        let read = scripted.next_request("config/read").await;
-        assert_eq!(read["params"]["cwd"], "/project");
-        scripted
-            .script
-            .answer(&read, &json!({"config": {}, "origins": {}}));
+    let resubscribing =
+        tokio::spawn(async move { release.resubscribe_service(&service, &services).await });
+    answer_personal_permissions_reads(&mut scripted.script).await;
+    let read = scripted.next_request("config/read").await;
+    assert_eq!(read["params"]["cwd"], "/work/repository", "{read}");
+    if is_released {
+        scripted.script.send(&json!({
+            "jsonrpc": "2.0", "method": "thread/status/changed",
+            "params": {"threadId": THREAD, "status": {"type": "idle"}},
+        }));
+        let listed = next_thread_request(scripted, "thread/backgroundTerminals/list").await;
+        scripted.script.answer(&listed, &json!({"data": []}));
+        let unsubscribed = next_thread_request(scripted, "thread/unsubscribe").await;
+        scripted.script.answer(&unsubscribed, &json!({}));
     }
-    let resume = next_thread_request(&mut scripted, "thread/resume").await;
+    scripted.script.answer(
+        &read,
+        &json!({
+            "config": {"features": {"memory_tool": false}},
+            "origins": {"features.memory_tool": {"name": {"type": "project"}}},
+        }),
+    );
+    if is_released {
+        resubscribing.await.expect("the stale resume ends");
+        assert!(scripted.service.threads_of(&session_id).is_empty());
+        assert!(scripted.script.sent.try_recv().is_err());
+        return;
+    }
+    let resume = next_thread_request(scripted, "thread/resume").await;
     resubscribing.abort();
 
     let config = &resume["params"]["config"];
+    let profile = resume["params"]["permissions"].as_str().expect("a profile");
+    assert_eq!(
+        config["permissions"][profile]["extends"],
+        CODEX_READ_ONLY_PROFILE
+    );
+    let legacy = (auto_memory == Some(true)).then_some(Value::Bool(true));
+    assert_eq!(
+        config.get("features.memory_tool"),
+        legacy.as_ref(),
+        "{resume}"
+    );
     match auto_memory {
         Some(switch) => {
             assert_eq!(config["memories.use_memories"], json!(switch), "{resume}");
@@ -94,7 +128,13 @@ async fn a_held_conversations_resume_carries_the_sessions_memory_switch(
                 "{resume}"
             );
         }
-        None => assert!(config.is_null(), "{resume}"),
+        None => {
+            assert!(config.get("memories.use_memories").is_none(), "{resume}");
+            assert!(
+                config.get("memories.generate_memories").is_none(),
+                "{resume}"
+            );
+        }
     }
 }
 
@@ -110,12 +150,15 @@ async fn hold_with_a_running_command(
     let release = Arc::clone(&scripted.dependencies.release);
     let service = Arc::clone(&scripted.service);
     let held = tokio::spawn(async move {
+        let mut settings = test_thread_settings();
+        settings.auto_memory = auto_memory;
         release
             .let_go(
                 &service,
                 THREAD.to_owned(),
                 session_id,
-                CodexMemorySwitch::of(auto_memory, Path::new("/project")),
+                test_provider_account_id(),
+                settings,
             )
             .await;
     });

@@ -22,13 +22,16 @@ use sidekicks_platforms::{
     LeftoverSweep, PathRules, create_file_atomically, is_link_refusal, make_file_link,
     make_folder_link, remove_link,
 };
+use sidekicks_provider::driver::DriverServices;
 use sidekicks_std::file::atomic_write::write_and_flush_if_changed;
 use sidekicks_std::file::run_on_blocking_thread;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_workspace::file_watch::{
     FileWatch, FileWatchError, FileWatchNotice, WalkFilter, WatchedRoot,
 };
 use tokio_util::task::AbortOnDropHandle;
 
+use crate::mcp::config::trust::sync_claude_project_trust;
 use crate::session::rules::CLAUDE_USER_SETTINGS_FILE;
 
 // The person's instructions, linked, or imported where the system refuses a file link.
@@ -56,6 +59,8 @@ const IMPORT_LINE_MODE: u32 = 0o600;
 /// again when the person's files change.
 pub(crate) struct ClaudeOwnSetup {
     own_folder: Option<PathBuf>,
+    data_folder: PathBuf,
+    pool: Arc<DatabaseReadPool>,
     // Held across each hand-over and refresh, so two never write one account folder at once.
     handed_over: tokio::sync::Mutex<HandedOverFolders>,
 }
@@ -63,7 +68,7 @@ pub(crate) struct ClaudeOwnSetup {
 /// Why the person's own setup could not be handed to an account folder.
 #[derive(Debug, thiserror::Error)]
 #[error(
-    "the person's own Claude Code setup could not be handed over at {}",
+    "Claude Code's account setup could not be applied at {}",
     .place.display()
 )]
 pub(crate) struct ClaudeOwnSetupError {
@@ -96,11 +101,26 @@ impl ClaudeOwnSetup {
     /// The setup in `own_folder`, the person's config folder, `None` where no home is known, handed
     /// to an account folder at each start of a process on it and again whenever the person's files
     /// change. Holds no watch until the first hand-over.
-    pub(crate) fn new(own_folder: Option<PathBuf>) -> Self {
+    pub(crate) fn new(own_folder: Option<PathBuf>, services: &DriverServices) -> Self {
         Self {
             own_folder,
+            data_folder: services.data_folder.clone(),
+            pool: Arc::clone(&services.pool),
             handed_over: tokio::sync::Mutex::default(),
         }
+    }
+
+    /// Applies the attached folders under the same lock at startup, on project changes and
+    /// before a launch, so a delayed update cannot restore a revoked grant.
+    pub(crate) async fn sync_project_trust(
+        &self,
+        account_folder: &Path,
+        environment: &[(String, String)],
+    ) -> Result<(), ClaudeOwnSetupError> {
+        let _hold = self.handed_over.lock().await;
+        sync_claude_project_trust(&self.pool, &self.data_folder, account_folder, environment)
+            .await
+            .map_err(failure_at(account_folder))
     }
 
     /// Hands the setup to `account_folder` before a process starts on it, each entry compared and

@@ -102,8 +102,7 @@ pub enum RepoMountState {
     Archived,
 }
 
-/// The version-control system behind a mount. `repoMount.attach` refuses a path that is not a git
-/// repository, so every mount is `git`.
+/// The version-control system behind the mount, including a plain project folder.
 #[derive(
     Clone,
     Copy,
@@ -122,6 +121,8 @@ pub enum RepoMountState {
 pub enum VcsType {
     /// Git.
     Git,
+    /// A folder without version control.
+    None,
 }
 
 /// A mount's health, probed on every read and never stored. `unreachable` means the root cannot be

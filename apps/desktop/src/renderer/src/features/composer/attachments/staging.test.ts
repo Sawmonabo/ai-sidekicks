@@ -75,18 +75,17 @@ async function settle(): Promise<void> {
 }
 
 describe("the composer's file staging", () => {
-  it("holds a send until the copy lands, then the staged set is the held draft's files", async () => {
-    // Mutation: dropping `trackCopy` leaves the copy out of the copies a press waits for, and a
-    // send reads a draft with no file.
+  it("adds only this pick's file, even when another message has a staged file", async () => {
     const { staging, heldDraft, sent, answer } = stagingWithHandAnsweredAdd();
     staging.stage([{ ref: "token-notes" as FilePathRef, name: "notes.md", sizeBytes: 2048 }]);
+    await settle();
     expect(sent).toStrictEqual([
       [{ clientStagingId: "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e81", path: "token-notes" }],
     ]);
     expect(staging.snapshot().pending.map((each) => each.name)).toStrictEqual(["notes.md"]);
 
     let isCopied = false;
-    void Promise.allSettled(heldDraft.copiesInFlight()).then(() => {
+    void Promise.allSettled(staging.snapshot().pending.map((each) => each.copy)).then(() => {
       isCopied = true;
     });
     await settle();
@@ -94,7 +93,17 @@ describe("the composer's file staging", () => {
 
     answer({
       status: "served",
-      value: { sessionId: SESSION_ID, attachments: [NOTES], refused: [] },
+      value: {
+        sessionId: SESSION_ID,
+        attachments: [
+          { ...NOTES, artifactId: "6a7b8c9d-0e1f-4a2b-8c3d-4e5f6a7b8c9e" as ArtifactId },
+          NOTES,
+        ],
+        staged: [
+          { clientStagingId: "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e81", artifactId: NOTES.artifactId },
+        ],
+        refused: [],
+      },
     });
     await settle();
     expect(isCopied).toBe(true);
@@ -109,11 +118,13 @@ describe("the composer's file staging", () => {
       { ref: "token-shot" as FilePathRef, name: "shot.png", sizeBytes: 4096 },
       { ref: "token-big" as FilePathRef, name: "big.iso", sizeBytes: 8192 },
     ]);
+    await settle();
     answer({
       status: "served",
       value: {
         sessionId: SESSION_ID,
         attachments: [],
+        staged: [],
         refused: [
           {
             clientStagingId: "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e81",
@@ -146,6 +157,7 @@ describe("the composer's file staging", () => {
     expect(staging.snapshot().pickCount).toStrictEqual({ attached: 0, offered: 2 });
 
     staging.retry("0b1c2d3e-4f50-4617-8829-3a4b5c6d7e81");
+    await settle();
     expect(sent[1]).toStrictEqual([
       { clientStagingId: "0b1c2d3e-4f50-4617-8829-3a4b5c6d7e83", path: "token-shot" },
     ]);

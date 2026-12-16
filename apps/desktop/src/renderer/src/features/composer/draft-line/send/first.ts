@@ -1,0 +1,145 @@
+import type { SessionStore } from "#renderer/store/session/store.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import type { Clock } from "#renderer/lib/clock.js";
+import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
+import type { DraftComposerProps, DraftView } from "#renderer/registries/composer/registry.js";
+import { CALL_REJECTED_FALLBACK, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import { HeldValueKey } from "#renderer/store/session/held-values.js";
+import { SentMessages } from "#renderer/store/session/sent-messages.js";
+import { ComposerStaging } from "../../attachments/staging.js";
+import { ComposerHeldDraft } from "../../held-draft/holder.js";
+import { sessionComposition } from "../../hooks/useHeldDraft.js";
+import { readComposerTarget } from "../../target.js";
+import { composerDraftKey } from "../draft-key.js";
+import { returnWordsToDraft } from "../returned-words.js";
+import type { DraftLineCaret } from "./controller-contract.js";
+import { deliverMessage, instantOf, sentFiles } from "./delivery.js";
+import { sendCallsOver } from "./dispatch.js";
+import { DAEMON_REFUSAL_ORIGIN, sendFailedLabel } from "./refusals.js";
+import { carriesNothing, ComposerSendRouter } from "./router.js";
+
+/** The box and conversation of one pick, before a session store exists. */
+export interface FirstComposition {
+  readonly heldDraft: ComposerHeldDraft;
+  readonly staging: ComposerStaging;
+  readonly messages: SentMessages;
+}
+
+const FIRST_COMPOSITION = new HeldValueKey<FirstComposition>();
+
+/** Read the picked view without creating a draft for an unknown address. */
+export function firstComposition(view: DraftView): FirstComposition | undefined {
+  const { draftStore, draftId } = view;
+  return draftStore.peekNewSession(draftId)?.valueOf(FIRST_COMPOSITION, () => {
+    const heldDraft = new ComposerHeldDraft({ draftStore, draftKey: draftId });
+    return {
+      heldDraft,
+      staging: new ComposerStaging(undefined, heldDraft, () => crypto.randomUUID()),
+      messages: new SentMessages(),
+    };
+  });
+}
+
+/** A clone can create the session while the person is still composing the first message. */
+export function promoteDraft(
+  view: DraftView,
+  bridge: PlatformBridge,
+  sessionStore: SessionStore,
+  clock: Clock,
+): void {
+  const composition = firstComposition(view);
+  if (composition === undefined) {
+    return;
+  }
+  const { draftStore, draftId } = view;
+  const newer = draftStore.read(draftId)?.text;
+  if (newer !== undefined) {
+    returnWordsToDraft(draftStore, composerDraftKey(sessionStore.sessionId), newer);
+  }
+  const session = sessionComposition(bridge, sessionStore, draftStore, clock);
+  session.staging?.restore(composition.staging.takePending());
+  draftStore.discardNewSession(draftId);
+}
+
+/** Transfer the row and reserve its queue position before the session screen takes over. */
+export async function sendFirstMessage(
+  props: DraftComposerProps,
+  composition: FirstComposition,
+  lineCaret: DraftLineCaret,
+  clock: Clock,
+  providerName: (provider: string) => string | undefined,
+): Promise<void> {
+  const { start, draftStore, draftId, bridge } = props;
+  const { heldDraft, staging, messages } = composition;
+  if (
+    start === undefined ||
+    messages.snapshot().some((entry) => entry.kind === "sent") ||
+    firstComposition(props) !== composition
+  ) {
+    return;
+  }
+  const content = draftStore.read(draftId)?.text ?? "";
+  const extras = heldDraft.extrasFor(content);
+  if (carriesNothing(content, extras) && staging.snapshot().pending.length === 0) {
+    return;
+  }
+  const key = crypto.randomUUID();
+  const caret = lineCaret.read();
+  const copies = staging.takePending();
+  draftStore.clear(draftId);
+  const taken = heldDraft.clearSent(extras);
+  const row = { key, content, sentAt: instantOf(clock), files: sentFiles(taken.files, copies) };
+  messages.press(row);
+  let delivery: Promise<void> | undefined;
+  const ready: Promise<DaemonReply<void>> = start((sessionStore) => {
+    const router = new ComposerSendRouter({
+      calls: sendCallsOver(bridge),
+      mintIdempotencyKey: () => key,
+    });
+    const resolved = router.resolveAsTyped(content, readComposerTarget(sessionStore), extras);
+    if (resolved.outcome === "refused") {
+      throw resolved.refusal;
+    }
+    const session = sessionComposition(bridge, sessionStore, draftStore, clock);
+    sessionStore.sentMessages.press(row);
+    promoteDraft(props, bridge, sessionStore, clock);
+    delivery = deliverMessage({
+      sessionStore,
+      clock,
+      key,
+      request: resolved.request,
+      copies,
+      taken,
+      caret,
+      router,
+      staging: session.staging,
+      ready: () => ready,
+      providerName,
+    });
+  }).catch((rejection: unknown) => ({
+    status: "refused" as const,
+    refusal: normalizeWireRejection(DAEMON_REFUSAL_ORIGIN, rejection, CALL_REJECTED_FALLBACK),
+  }));
+  const result = await ready;
+  if (delivery !== undefined) {
+    await delivery;
+  } else if (result.status === "refused" && firstComposition(props) === composition) {
+    const { refusal } = result;
+    messages.fail({
+      key,
+      label: sendFailedLabel(
+        refusal,
+        refusal.provider === undefined ? undefined : providerName(refusal.provider),
+      ),
+      failedAt: instantOf(clock),
+      afterEventId: undefined,
+      ...(refusal.folder === undefined ? {} : { folder: refusal.folder }),
+    });
+    returnWordsToDraft(draftStore, draftId, content);
+    staging.restore(copies);
+    await heldDraft.restoreSent(taken);
+    if (caret !== undefined) {
+      lineCaret.place(caret);
+    }
+  }
+}

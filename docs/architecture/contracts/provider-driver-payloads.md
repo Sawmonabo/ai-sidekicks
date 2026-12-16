@@ -123,11 +123,12 @@ interface ProviderDriver {
   // name, every entry stamped with that binding; the daemon joins the groups of an agent's
   // bindings into the reply.
   listProviderCommands(params: ListProviderCommandsParams): Promise<ProviderCommandBindingGroup>;
-  // The output-speed state the provider last declared for the session's live binding, verbatim
-  // (Spec-004 §The output-speed axis), for a driver declaring `outputSpeed`. A synchronous read
-  // of state the driver already holds; `undefined` with no live binding or no declaration yet,
-  // which means unread, never off, and never the requested level, which may differ.
-  observedOutputSpeedFor(sessionId: SessionId): ProviderOutputSpeedState | undefined;
+  // Synchronous read of the live provider's reports. No declaration means the member is absent.
+  observedBindingFor(sessionId: SessionId): {
+    effort?: string;
+    outputSpeed?: ProviderOutputSpeedState;
+    options?: ObservedProviderOption[];
+  };
 }
 
 // Supplied to each driver when it is built, beside its other report callbacks: receives, once per

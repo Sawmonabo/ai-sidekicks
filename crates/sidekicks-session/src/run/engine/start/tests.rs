@@ -131,7 +131,7 @@ async fn a_run_that_ended_during_its_gate_lets_go_its_resolved_posture() {
     let mut turn = turn_start(run_id, never_started);
     turn.execution_posture = compose_execution_posture(
         PermissionLevel::Sandboxed,
-        FilesystemPath::new(git_folder.to_string_lossy().into_owned()).expect("a valid path"),
+        Some(FilesystemPath::new(git_folder.to_string_lossy().into_owned()).expect("a valid path")),
     );
     let request = RunStartRequest {
         turn,

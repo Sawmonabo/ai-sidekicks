@@ -3,7 +3,13 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jiff::Timestamp;
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::repo::folders::RepoMountAttachRequest;
+use sidekicks_contracts::repo::mount::VcsType;
 use sidekicks_platforms::real_path;
+use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_store::database::writer::test_file::TestDatabase;
 
 use super::{CaptureFolder, git_folder_argument};
 use crate::git::process::test_repository::{git_in, make_test_repository};
@@ -12,8 +18,14 @@ use crate::git::process::{
 };
 use crate::git::turn_snapshot::capture::TURN_SNAPSHOT_SUBJECT;
 use crate::git::turn_snapshot::capture_steps::SnapshotCheckout;
+use crate::git::turn_snapshot::command_capture::before_images::BeforeImage;
+use crate::git::turn_snapshot::command_capture::{CommandCaptureService, TreeChange};
 use crate::git::turn_snapshot::repack::CapturePacking;
-use crate::test_rows::workspace_mount_id;
+use crate::git::turn_snapshot::service::test_support::{checkout_of, utf8};
+use crate::git::worktree::schema::schema_parts;
+use crate::repo::mount::service::RepoMountService;
+use crate::repo::root_resolver::RepoRootResolver;
+use crate::test_rows::{project_and_mount_rows, workspace_mount_id};
 
 // A snapshot written through the steps into a capture folder adds nothing to the repository's own
 // objects or refs, and a call in the repository reads it once the folder is attached. Fails when
@@ -112,6 +124,104 @@ async fn a_capture_writes_into_its_folder_and_leaves_the_repository_as_it_was() 
     )
     .await;
     assert_eq!(commit_type.as_deref(), Some("commit"));
+}
+
+// Even ignored paths must round-trip byte for byte, without a .git entry in the project.
+#[tokio::test]
+async fn plain_folder_capture_and_undo() {
+    let git = test_git_runner();
+    let root = tempfile::tempdir().expect("the temporary folder is made");
+    let folder = root.path().join("project");
+    std::fs::create_dir(&folder).expect("the project folder is made");
+    let folder = real_path(&folder).expect("the folder resolves");
+    let file = folder.join("notes.txt");
+    let original = b"before\r\n";
+    std::fs::write(&file, original).expect("the file is written");
+    std::fs::write(folder.join(".gitignore"), "*.txt\n").expect("the ignore rule is written");
+    std::fs::write(folder.join(".gitattributes"), "*.txt text\n")
+        .expect("the attribute is written");
+    let entries = files_under(&folder);
+
+    let database = TestDatabase::new(schema_parts());
+    let mounts = RepoMountService::for_test(&database, RepoRootResolver::new(git.clone())).await;
+    let id = workspace_mount_id().text();
+    let [project, _] = project_and_mount_rows(id.as_str(), None);
+    database
+        .reader()
+        .execute_batch(&project)
+        .expect("the project is stored");
+    let resolved = mounts
+        .resolve_folder(&RepoMountAttachRequest {
+            local_path: FilesystemPath::new(utf8(&folder).to_owned()).expect("the path fits"),
+            place: None,
+        })
+        .await
+        .expect("the plain folder resolves");
+    let target = mounts
+        .attach_target_of(&resolved)
+        .await
+        .expect("the folder is available");
+    let mount = mounts
+        .insert_attached_mount(
+            &target,
+            ProjectId::new(id.as_str()).expect("a UUID"),
+            Vec::new(),
+        )
+        .await
+        .expect("the folder attaches");
+    assert_eq!(mount.vcs_type, VcsType::None);
+    let owner = root.path().join("owner");
+    let packing = Arc::new(CapturePacking::new(git.clone(), Arc::default()));
+    let captures = CommandCaptureService::new(
+        git,
+        Arc::new(KeyedLock::new()),
+        Arc::clone(&packing),
+        Arc::default(),
+    );
+    let mut input = checkout_of(&folder, &owner);
+    input.is_plain = mount.vcs_type == VcsType::None;
+    input.lineage_id = mount.repo_mount_id;
+    let before = captures
+        .capture_before(None, &input)
+        .await
+        .expect("the initial capture succeeds");
+    packing.pack(None, &before.objects).await;
+    std::fs::write(&file, "changed\n").expect("the file changes");
+    let after = captures
+        .capture_after(None, &input, &before.tree)
+        .await
+        .expect("the change is captured");
+    packing.pack(None, &after.capture.objects).await;
+    let [
+        TreeChange::Modified {
+            path,
+            before: prior,
+            ..
+        },
+    ] = after.changes.as_slice()
+    else {
+        panic!("only notes.txt changed: {:?}", after.changes);
+    };
+    assert_eq!(path, Path::new("notes.txt"));
+    let mut images = captures
+        .read_before_images(None, &before.objects, vec![prior.object.clone()])
+        .await
+        .expect("the packed before-image is found");
+    let batch = images
+        .next_batch()
+        .await
+        .expect("the image reads")
+        .expect("one group");
+    let [(_, BeforeImage::Read(bytes))] = batch.as_slice() else {
+        panic!("the original bytes are missing");
+    };
+    std::fs::write(folder.join(path), bytes).expect("the before-image is restored");
+    assert_eq!(
+        std::fs::read(file).expect("the restored file reads"),
+        original
+    );
+    assert_eq!(files_under(&folder), entries);
+    assert!(!folder.join(".git").exists());
 }
 
 // What `arguments` against the git folder `folder` printed, its line end dropped, run with

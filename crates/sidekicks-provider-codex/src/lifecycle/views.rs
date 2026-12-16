@@ -11,11 +11,15 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, MutexGuard};
 
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::driver::contract::params_and_results::ProviderReportedLevel;
+use sidekicks_provider::driver::contract::params_and_results::{
+    ObservedBinding, ProviderReportedLevel,
+};
+use sidekicks_provider::driver::ports::BindingReports;
 use sidekicks_std::mutex_lock::lock;
 
 use crate::commands::CodexCommandSource;
@@ -32,6 +36,7 @@ struct CodexSessionView {
     cwd: Option<String>,
     model: String,
     run_id: Option<RunId>,
+    reasoning_effort: Option<String>,
     declared_output_speed: Option<ProviderOutputSpeedState>,
     open_turn_ids: Vec<String>,
     reported_level: Option<ProviderReportedLevel>,
@@ -57,8 +62,8 @@ pub(crate) struct CodexConversationView {
 }
 
 /// Every live session's view, and every session's kept paths, for every session of one driver.
-#[derive(Default)]
 pub(crate) struct CodexSessionViews {
+    binding_reports: BindingReports,
     /// Never held across an await.
     views: Mutex<HashMap<SessionId, CodexSessionView>>,
     /// The paths each session's record last held, by session; never held across an await, and
@@ -76,6 +81,7 @@ impl CodexSessionView {
             cwd: record.thread_paths.cwd.clone(),
             model: record.thread_settings.model.clone(),
             run_id: record.sole_active_run(),
+            reasoning_effort: record.reasoning_effort.clone(),
             declared_output_speed: record.declared_output_speed.clone(),
             open_turn_ids: record
                 .active_turns
@@ -94,6 +100,7 @@ impl CodexSessionView {
             && self.cwd == record.thread_paths.cwd
             && self.model == record.thread_settings.model
             && self.run_id == record.sole_active_run()
+            && self.reasoning_effort == record.reasoning_effort
             && self.declared_output_speed == record.declared_output_speed
             && self
                 .open_turn_ids
@@ -104,6 +111,15 @@ impl CodexSessionView {
 }
 
 impl CodexSessionViews {
+    /// Creates the views that report changes to a session's applied binding.
+    pub(crate) fn new(binding_reports: BindingReports) -> Self {
+        Self {
+            binding_reports,
+            views: Mutex::default(),
+            thread_paths: Mutex::default(),
+        }
+    }
+
     /// Shows `record` as it stands, where its view or its paths changed.
     pub(crate) fn show(&self, record: &CodexSessionRecord) {
         self.keep_thread_paths(record);
@@ -114,12 +130,24 @@ impl CodexSessionViews {
         {
             return;
         }
-        views.insert(record.session_id, CodexSessionView::of(record));
+        let previous = views.insert(record.session_id, CodexSessionView::of(record));
+        drop(views);
+        if previous.is_none_or(|view| {
+            view.reasoning_effort != record.reasoning_effort
+                || view.declared_output_speed != record.declared_output_speed
+        }) && let Some(reports) = self.binding_reports.port()
+        {
+            reports.binding_changed(record.session_id);
+        }
     }
 
     /// Takes `session_id`'s view away as its record is let go; its kept paths stay.
     pub(crate) fn remove(&self, session_id: SessionId) {
-        self.lock().remove(&session_id);
+        if self.lock().remove(&session_id).is_some()
+            && let Some(reports) = self.binding_reports.port()
+        {
+            reports.binding_changed(session_id);
+        }
     }
 
     /// The instruction files and folder `session_id`'s conversation was last named, kept past its
@@ -183,15 +211,18 @@ impl CodexSessionViews {
             .map_or_default(|view| view.open_turn_ids.clone())
     }
 
-    /// The tier `session_id`'s conversation last declared, `None` with no live record or no
-    /// declaration.
-    pub(crate) fn declared_output_speed(
-        &self,
-        session_id: SessionId,
-    ) -> Option<ProviderOutputSpeedState> {
+    /// The level and speed the live conversation last declared.
+    pub(crate) fn observed_binding(&self, session_id: SessionId) -> ObservedBinding {
         self.lock()
             .get(&session_id)
-            .and_then(|view| view.declared_output_speed.clone())
+            .map_or_default(|view| ObservedBinding {
+                effort: view
+                    .reasoning_effort
+                    .clone()
+                    .and_then(|level| ProviderToken::new(level).ok()),
+                output_speed: view.declared_output_speed.clone(),
+                options: None,
+            })
     }
 
     /// The level Codex fell back to for `session_id`'s conversation, in the session's mode, until
@@ -225,6 +256,8 @@ fn compose_reported_level(record: &CodexSessionRecord) -> Option<ProviderReporte
 
 #[cfg(test)]
 mod tests {
+    use sidekicks_provider::driver::ports::DriverPorts;
+
     use super::CodexSessionViews;
     use crate::session::test_fixture::TestCodexSession;
     use crate::thread::view::CodexThreadPaths;
@@ -240,7 +273,7 @@ mod tests {
         };
         session.task.record.thread_paths = paths.clone();
         let session_id = session.task.record.session_id;
-        let views = CodexSessionViews::default();
+        let views = CodexSessionViews::new(DriverPorts::new().binding_reports);
         views.show(&session.task.record);
 
         views.remove(session_id);

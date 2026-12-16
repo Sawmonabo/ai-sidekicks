@@ -10,7 +10,9 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::session_control::{CloseSessionParams, SessionCloseCause};
 use sidekicks_session::agent_tree::sweep::SweepRoot;
-use sidekicks_session::run::agent::{RunAgent, RunAgentReader};
+use sidekicks_session::agents::projection::AgentRow;
+use sidekicks_session::driver_resolution::read_session_provider;
+use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::session_read_bound;
 
@@ -18,6 +20,33 @@ use crate::provider_session::ProviderSessions;
 use crate::provider_session::errors::ProviderSessionError;
 
 impl ProviderSessions {
+    /// Closes a destination that failed to take a brief. A newer opening or a committed move
+    /// keeps its process. A read or close failure reaches the caller.
+    pub async fn close_failed_hand_over(
+        &self,
+        session_id: SessionId,
+        target: &ProviderId,
+    ) -> Result<(), ProviderSessionError> {
+        let _hold = self.deps.transition_lock.acquire(session_id).await;
+        if self
+            .lock_opened()
+            .get(&session_id)
+            .is_none_or(|opened| &opened.provider != target)
+        {
+            return Ok(());
+        }
+        let lead = read_session_provider::<ProviderSessionError>(
+            &self.deps.pool,
+            self.deps.read_damaged_from_sequence.as_ref(),
+            session_id,
+        )
+        .await?;
+        if lead.is_some_and(|(provider, _)| &provider != target) {
+            self.close_moved_process(session_id, target).await?;
+        }
+        Ok(())
+    }
+
     /// Moves the session's open process off `from`, under the caller's hold of the session: stops
     /// its live helpers first, so each records its end, then closes the process, its conversation
     /// kept for a switch back, and forgets it as opened as a process gone is forgotten, keeping the
@@ -84,7 +113,7 @@ impl ProviderSessions {
         &self,
         session_id: SessionId,
         run_id: RunId,
-    ) -> Result<RunAgent, ProviderSessionError> {
+    ) -> Result<AgentRow, ProviderSessionError> {
         self.deps
             .pool
             .read(ReadLength::Short, move |reader| {

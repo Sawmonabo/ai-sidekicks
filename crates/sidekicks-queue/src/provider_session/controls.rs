@@ -1,12 +1,10 @@
 //! The session controls that act on a session's provider process: its level and mode moves, the
-//! follow of a level or mode its provider reported moving to, and the resume material a side
-//! question's copy is forked from. A move reads where the process stands from its driver under the
+//! follow of a level or mode its provider reported moving to. A move reads the driver under the
 //! session's transition lock: a process that runs, or that the driver brings back itself, takes the
 //! move first; a session with none takes it from the store when its next process opens. Each move
 //! is stored with the `LevelMoved` notice every client reads the session's level and mode from.
 
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::id::SessionId;
@@ -15,16 +13,14 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::session_control::{
-    ResumeSessionParams, UpdatePermissionLevelParams, UpdateSessionModeParams,
+    UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
 use sidekicks_provider::run::posture::{compose_execution_posture, resolve_posture};
-use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_session::console_state::{read_session_mode, session_mode_change_statement};
 use sidekicks_session::directory::lookups::session_exists_statement;
 use sidekicks_session::permission_level::{
     permission_level_change_statement, read_session_permission_level,
 };
-use sidekicks_session::run::stored_leg::read_lead_leg;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::log_service::EventAppendError;
@@ -33,17 +29,7 @@ use sidekicks_store::events::session::appender::{
 };
 
 use super::errors::ProviderSessionError;
-use super::resume::ComposedResume;
 use super::{OpenedProcess, ProviderSessions};
-
-/// What a side question is asked from: the session's binding its usage is recorded on, and the
-/// resume material its copy is forked from.
-pub struct SideQuestionSource {
-    /// The binding of the session's newest conversation.
-    pub binding_id: RuntimeBindingId,
-    /// That conversation, composed as a resume of it is.
-    pub resume: ResumeSessionParams,
-}
 
 /// Why a session notice, with any change it tells of, was not stored; nothing of its write is kept.
 /// Both failures are boxed, so the session errors that carry it stay small.
@@ -310,28 +296,6 @@ impl ProviderSessions {
             .execution_postures
             .move_session(&session_id, resolved);
         Ok(())
-    }
-
-    /// What a side question's throwaway copy is forked from and recorded on: the lead's own newest
-    /// conversation on its provider, composed as a resume of it is, whether or not a process runs
-    /// it, since the driver forks the live process where one runs, and that conversation's
-    /// binding, which the copy's usage is recorded on. `None` for a session whose lead never ran
-    /// there. Fails as the leg's read or the opening's composition fails.
-    pub async fn side_question_source(
-        &self,
-        session_id: SessionId,
-    ) -> Result<Option<SideQuestionSource>, ProviderSessionError> {
-        let Some(leg) = read_lead_leg(&self.deps.pool, session_id).await? else {
-            return Ok(None);
-        };
-        // The copy runs under no binding of the session's; the id only fills the material.
-        let ComposedResume { params, .. } = self
-            .compose_resume(session_id, &leg, mint_runtime_binding_id())
-            .await?;
-        Ok(Some(SideQuestionSource {
-            binding_id: leg.id,
-            resume: params,
-        }))
     }
 
     // The level and the mode the session stands at, as stored.

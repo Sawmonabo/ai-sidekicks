@@ -1,21 +1,23 @@
-// The strip under the composer: on a project session the project chip and the worktree switcher,
-// on a chat `Session workspace` beside `Attach a repo`, and at the right the Sidekicks badge. The
-// session's shape, project and tree are read off the window's shared session and project lists.
+// A plain project shows just its folder until the project feed reports Git. On a chat the strip
+// offers conversion to a project. The Sidekicks badge stays at the right on both.
 
 import { useState } from "react";
 
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
-import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { formatWireString } from "#renderer/lib/wire/figures.js";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
+import { canUseProjectFolder, projectFolderLabel } from "#renderer/store/projects/list.js";
+import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
 import { listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { ConvertToProjectForm } from "./ConvertToProjectForm.js";
 import { SidekicksBadge } from "./SidekicksBadge.js";
+import { WorkspaceChip } from "./WorkspaceChip.js";
 import { WorktreeSwitcher } from "./WorktreeSwitcher.js";
 
 import "./ComposerStrip.css";
@@ -40,8 +42,10 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
     props.sessionId,
   );
   const [isConverting, setIsConverting] = useState(false);
-  const sessionNameOf = (sessionId: string): string =>
-    listedSessionOf(directory, sessionId)?.name ?? sessionId;
+  const sessionNameOf = (sessionId: string): string | undefined => {
+    const entry = listedSessionOf(directory, sessionId);
+    return entry === undefined ? undefined : formatWireString(sessionDisplayTitleOf(entry).text);
+  };
   return (
     <>
       {isConverting && session?.shape === "chat" ? (
@@ -56,24 +60,24 @@ export function ComposerStrip(props: ComposerStripProps): React.JSX.Element {
       <div className="meridian-composer-strip">
         {session?.shape === "project" && project !== undefined ? (
           <>
-            <span className="meridian-composer-chip">{project.name}</span>
-            <WorktreeSwitcher
-              bridge={props.bridge}
-              sessionId={props.sessionId}
-              sessionStore={props.sessionStore}
-              project={project}
-              currentName={session.branch ?? project.name}
-              sessionNameOf={sessionNameOf}
-              openDetails={props.openDetails}
-            />
+            <WorkspaceChip projectName={projectFolderLabel(project)} />
+            {project.vcsType === "git" && canUseProjectFolder(project) ? (
+              <WorktreeSwitcher
+                key={`${project.projectId}:${props.sessionId}`}
+                bridge={props.bridge}
+                sessionId={props.sessionId}
+                sessionStore={props.sessionStore}
+                project={project}
+                currentName={session.branch ?? project.name}
+                sessionNameOf={sessionNameOf}
+                openDetails={props.openDetails}
+              />
+            ) : null}
           </>
         ) : null}
         {session?.shape === "chat" ? (
           <>
-            <span className="meridian-composer-chip">
-              <Glyph name="worktree" />
-              Session workspace
-            </span>
+            <WorkspaceChip />
             <button
               type="button"
               className="meridian-clickable-word"

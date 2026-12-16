@@ -98,6 +98,9 @@ pub struct CheckoutCaptureInput {
     /// The folder of the capture's owner, whose capture folders hold its captures: a session's
     /// storage folder, or the folder a workflow run's caller names.
     pub owner_folder: PathBuf,
+    /// Whether this run started in a plain folder. A Git repository added mid-run must not
+    /// change the object store between the before and after captures of a command.
+    pub is_plain: bool,
     /// Where the run or the command works: the worktree, or the bound folder of a bound root.
     pub execution_root: PathBuf,
     /// The top level of the working tree holding `execution_root`, as its caller records it; a
@@ -115,6 +118,7 @@ impl CheckoutCaptureInput {
     pub(crate) fn roots(&self) -> CaptureRoots<'_> {
         CaptureRoots {
             owner_folder: &self.owner_folder,
+            is_plain: self.is_plain,
             execution_root: &self.execution_root,
             checkout_root: &self.checkout_root,
         }

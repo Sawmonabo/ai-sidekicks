@@ -9,7 +9,23 @@
 // reads its key. Held with the session store, so a transcript mounted again draws the sends as
 // they were, and none is written anywhere.
 
+import type { RefusalFolder } from "#renderer/lib/refusal/extensions.js";
 import { Emitter } from "#renderer/lib/emitter.js";
+
+/** A staged file or the local chip shown while it copies. */
+export interface SentFile {
+  readonly id: string;
+  readonly name: string;
+  readonly sizeBytes: number | undefined;
+  readonly isCopying?: boolean;
+}
+
+/** The message cannot leave until the person retries or takes it back to edit. */
+export interface FailedCopy {
+  readonly reasons: readonly string[];
+  readonly retry: () => void;
+  readonly edit: () => void;
+}
 
 /** One message sent from this window: its words, and the item the service queued. */
 export interface SentMessage {
@@ -17,6 +33,10 @@ export interface SentMessage {
   /** The send's own key, which its transcript row is drawn under from the press on. */
   readonly key: string;
   readonly content: string;
+  readonly files?: readonly SentFile[];
+  readonly failedCopy?: FailedCopy;
+  /** Edits keep their row key but send under the new request's key. */
+  readonly clientIdempotencyKey?: string;
   /** When Send was pressed, as an ISO-8601 instant. */
   readonly sentAt: string;
   /** The queue item the service answered with; absent until it answers. */
@@ -40,6 +60,8 @@ export interface FailedSend {
   readonly key: string;
   /** The line's words: `Send failed · <cause>`. */
   readonly label: string;
+  readonly folder?: RefusalFolder;
+  readonly pendingFolder?: string;
   /** When the send failed, as an ISO-8601 instant. */
   readonly failedAt: string;
   /** The newest event of the session's log when the send failed, which the line stands after. */
@@ -66,6 +88,33 @@ export class SentMessages {
     this.#publish([...this.#entries, { kind: "sent", ...message }]);
   }
 
+  /** Update files under the original key so a retry never appends another row. */
+  public showFiles(key: string, files: readonly SentFile[], failedCopy?: FailedCopy): void {
+    this.#publish(
+      this.#entries.map((entry) => {
+        if (entry.kind !== "sent" || entry.key !== key) {
+          return entry;
+        }
+        const { failedCopy: _earlier, ...message } = entry;
+        return failedCopy === undefined ? { ...message, files } : { ...message, files, failedCopy };
+      }),
+    );
+  }
+
+  /** Remove one failure whose cause the person fixed. */
+  public dismiss(key: string): void {
+    this.#publish(this.#entries.filter((entry) => entry.kind !== "failed" || entry.key !== key));
+  }
+
+  /** A requested move can wait until a run ends, even after this row has scrolled away. */
+  public waitForFolder(key: string, pendingFolder: string): void {
+    this.#publish(
+      this.#entries.map((entry) =>
+        entry.kind === "failed" && entry.key === key ? { ...entry, pendingFolder } : entry,
+      ),
+    );
+  }
+
   /** The service has the message pressed under `key`, as the queue item `queueItemId`. */
   public settle(key: string, queueItemId: string): void {
     this.#publish(
@@ -80,9 +129,22 @@ export class SentMessages {
    * a row this window sent keeps its entry, and a row it did not send takes one under its key.
    * Returns what puts the row back as it was, for an edit the service refuses.
    */
-  public edit(key: string, content: string, sentAt: string, editOf: string): () => void {
+  public edit(
+    key: string,
+    content: string,
+    sentAt: string,
+    editOf: string,
+    clientIdempotencyKey?: string,
+  ): () => void {
     const before = this.#entries;
-    const edited: SentMessage = { kind: "sent", key, content, sentAt, editOf };
+    const edited: SentMessage = {
+      kind: "sent",
+      key,
+      content,
+      sentAt,
+      editOf,
+      ...(clientIdempotencyKey === undefined ? {} : { clientIdempotencyKey }),
+    };
     this.#publish(
       before.some((entry) => entry.key === key)
         ? before.map((entry) => (entry.key === key ? edited : entry))
@@ -99,11 +161,14 @@ export class SentMessages {
   }
 
   /** The service has reported the messages under `keys`, by their item or their logged message. */
-  public noteReported(keys: ReadonlySet<string>): void {
+  public noteReported(keys: ReadonlyMap<string, string>): void {
     this.#publish(
-      this.#entries.map((entry) =>
-        entry.kind === "sent" && keys.has(entry.key) ? { ...entry, isReported: true } : entry,
-      ),
+      this.#entries.map((entry) => {
+        const queueItemId = keys.get(entry.key);
+        return entry.kind === "sent" && queueItemId !== undefined
+          ? { ...entry, queueItemId, isReported: true }
+          : entry;
+      }),
     );
   }
 

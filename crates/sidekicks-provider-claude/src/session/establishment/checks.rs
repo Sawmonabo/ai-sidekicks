@@ -1,33 +1,25 @@
-//! The checks a started process passes before it is adopted: the model it runs is one its build
-//! offers, or one Claude Code takes at the switch; the effort asked for is one the offered model
-//! lists; it can run at the session's level; and the output speed and the Ultracode value asked
-//! for are set on it, with the person's compaction bound.
+//! Checks the started model and permission level, then applies speed, Ultracode and compaction
+//! before the process starts taking turns.
 
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
-use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_provider::driver::session_control::permission_level_not_offered;
 
 use super::errors::ClaudeEstablishmentError;
 use super::{ClaudeModelCheck, ClaudeSessionEstablishment};
 use crate::compaction::bound::{ClaudeCompactionProcess, apply_claude_compaction_bound};
 use crate::output_speed::apply_claude_output_speed;
-use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
-use crate::session::permission_level::{can_run_claude_level, read_claude_sandbox_support};
-use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
+use crate::session::errors::record_unheard_claude_failure;
+use crate::session::transport::channel::set_claude_model;
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::session::ultracode::{ClaudeUltracodeReading, apply_claude_ultracode};
 use crate::spawn::launch::installed_build::ClaudeStartedSession;
 
 impl ClaudeSessionEstablishment {
-    /// Checks `started` before it is adopted and answers the output speed it took and
-    /// Ultracode's state once the value asked for is set. A model the build's catalog does not
-    /// list is set once with `set_model`, whose refusal answers `ModelNotOffered` for `agent_id`,
-    /// the session's lead; an effort a listed model does not list fails `AxisNotOffered` on the
-    /// effort axis; fails `LevelNotOffered` where Claude Code cannot run the session's level. The
-    /// person's compaction bound is set as Claude Code's own keys, a failure to set it reported as
-    /// a diagnostic.
+    /// Returns the applied speed and Ultracode reading. Claude Code decides an unlisted model
+    /// through `set_model`, and a level the process cannot run fails with `LevelNotOffered`.
     pub(super) async fn check_started(
         &self,
         started: &ClaudeStartedSession,
@@ -39,56 +31,32 @@ impl ClaudeSessionEstablishment {
     ) -> Result<(Option<String>, Option<ClaudeUltracodeReading>), ClaudeEstablishmentError> {
         let session_id = legs.session_id;
         let channel = &*started.channel;
-        let offered = started.initialize.offered_model(&legs.model);
-        if let (
-            ClaudeModelCheck::Checked {
-                effort: Some(effort),
-            },
-            Some(offered),
-        ) = (&model_check, offered)
+        if matches!(model_check, ClaudeModelCheck::Checked)
+            && started.initialize.offered_model(&legs.model).is_none()
         {
-            ProviderAxisInvalid::check_effort(agent_id, effort, offered.effort_levels.as_deref())
-                .map_err(ClaudeEstablishmentError::AxisNotOffered)?;
-        }
-        if matches!(model_check, ClaudeModelCheck::Checked { .. }) && offered.is_none() {
-            // An unlisted model may still run; Claude Code's own check of it decides.
-            channel
-                .send_control_request(ClaudeControlRequest::SetModel {
-                    model: legs.model.clone(),
-                })
-                .await
-                .map_err(|error| match error {
-                    ClaudeSessionError::ControlRequestRefused {
-                        subtype: ClaudeControlSubtype::SetModel,
-                        provider_error,
-                    } => ClaudeSessionError::ModelNotOffered {
-                        agent_id,
-                        model: legs.model.clone(),
-                        provider_error,
-                    },
-                    error @ (ClaudeSessionError::Unavailable { .. }
-                    | ClaudeSessionError::InputUnwritable(_)
-                    | ClaudeSessionError::Unanswered { .. }
-                    | ClaudeSessionError::ControlRequestRefused { .. }
-                    | ClaudeSessionError::ModelNotOffered { .. }
-                    | ClaudeSessionError::SessionAlreadyLive { .. }) => error,
-                })?;
+            set_claude_model(channel, agent_id, &legs.model).await?;
         }
         if let Some(posture) = &legs.execution_posture {
-            let can_run_sandbox = read_claude_sandbox_support(
-                &self.sources,
-                &legs.spawn_environment,
-                &legs.working_directory,
-                Some(session_id),
-            )
-            .await;
             let level = posture.permission_level();
-            if !can_run_claude_level(
-                level,
-                &legs.model,
-                &started.initialize.auto_mode_models,
-                can_run_sandbox,
-            ) {
+            if level == PermissionLevel::Sandboxed
+                && started.initialize.sandbox_enabled != Some(true)
+            {
+                // A continuing turn holds the sandbox at launch. A fresh process receives it
+                // after initialize, so the account's sandbox-enabled catalog checks availability.
+                let mut levels = self
+                    .figures
+                    .read_offered_levels(&legs.spawn_environment, provider_account_id.clone())
+                    .await;
+                if legs.continues_interrupted_turn {
+                    levels.sandbox_enabled = false;
+                }
+                levels
+                    .check_sandbox()
+                    .map_err(ClaudeEstablishmentError::LevelNotOffered)?;
+            }
+            if level == PermissionLevel::Reviewed
+                && !started.initialize.auto_mode_models.contains(&legs.model)
+            {
                 return Err(ClaudeEstablishmentError::LevelNotOffered(
                     permission_level_not_offered(level),
                 ));

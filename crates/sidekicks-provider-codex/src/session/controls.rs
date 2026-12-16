@@ -1,6 +1,6 @@
 //! The session controls Codex carries on the conversation itself: its permission level, moved
 //! from its next turn; Build or Plan as its collaboration mode, sent with the session's model and
-//! the effort Codex last reported; and `Allow once` on a block its reviewer made at Reviewed,
+//! the session's requested effort; and `Allow once` on a block its reviewer made at Reviewed,
 //! which starts no turn: Codex adds the approval to the turn running on the conversation or, with
 //! none running, to the conversation's history.
 
@@ -10,26 +10,27 @@ use serde::Deserialize;
 use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_provider::driver::run_control::OverrideDenialParams;
 use sidekicks_provider::driver::session_control::UpdatePermissionLevelParams;
 
 use crate::app_server_protocol::{
-    THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD, THREAD_RESUME_METHOD,
-    THREAD_SETTINGS_UPDATE_METHOD, THREAD_SETTINGS_UPDATED_METHOD,
-    ThreadApproveGuardianDeniedActionParams,
+    THREAD_APPROVE_GUARDIAN_DENIED_ACTION_METHOD, THREAD_SETTINGS_UPDATE_METHOD,
+    THREAD_SETTINGS_UPDATED_METHOD, ThreadApproveGuardianDeniedActionParams,
 };
+use crate::lifecycle::CodexDriverParts;
+use crate::notification_routing::CodexRoutedFrames;
 use crate::permission_level::compose_codex_level_settings;
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
-use crate::session::calls::{call_codex_session, wait_for_codex_turns};
+use crate::session::calls::{CodexSessionTask, call_codex_session, wait_for_codex_turns};
 use crate::session::errors::CodexError;
-use crate::session::fork::config_change::CodexConfigForks;
-use crate::session::inbound::CodexSessionCall;
+use crate::session::fork::fork_onto_settings;
+use crate::session::inbound::{CodexSessionCall, CodexSessionInboundSender};
 use crate::session::slots::CodexSessionSlots;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::{
     CodexThreadSettingsUpdateParams, compose_codex_collaboration_mode, compose_codex_level_config,
-    memories::{CodexMemorySwitch, compose_codex_bare_thread_resume_with_memory_switch},
 };
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 
@@ -81,20 +82,44 @@ pub(crate) async fn update_codex_session_mode(
     Ok(())
 }
 
-/// Moves `record`'s conversation to the level of `params.execution_posture` from its next turn
-/// through `thread/settings/update`, its profile noted as asked for first; the record then runs at
-/// that posture as handed in, and owes a fork onto the level's config where that changed, since
-/// only a fork carries it. On a service on its way back nothing is sent: its resume carries the
-/// level the record holds, and the fork waits for the next turn. A move that follows the level
-/// Codex fell back to sends nothing either, since Codex already runs it. Refused
-/// `session.permissionLevel.notOffered` when Codex refuses the level; fails as the request fails,
-/// the level left as it was.
+impl CodexSessionRecord {
+    /// Leaving requested or reported full access requires new profile names.
+    pub(super) fn leaves_full_access(&self, next: PermissionLevel) -> bool {
+        next != PermissionLevel::Yolo
+            && (self.thread_settings.level == PermissionLevel::Yolo
+                || self.fallback_level == Some(PermissionLevel::Yolo))
+    }
+}
+
+/// Changes the level from the next turn. Leaving full access waits for an idle conversation and
+/// a confirmed fork under fresh names, with the old binding and level retained on failure.
 pub(crate) async fn move_codex_permission_level(
-    record: &mut CodexSessionRecord,
-    config_forks: &Arc<CodexConfigForks>,
+    task: &mut CodexSessionTask<'_>,
+    parts: &CodexDriverParts,
     params: &UpdatePermissionLevelParams,
-) -> Result<(), CodexError> {
+) -> Result<CodexRoutedFrames, CodexError> {
     let level = params.execution_posture.permission_level();
+    let record = &mut *task.record;
+    if !params.is_provider_reported && record.leaves_full_access(level) {
+        // A settings update would select a name the project could have written while at YOLO.
+        if record.is_turn_in_flight(None) {
+            return Err(CodexError::SessionTurnInFlight {
+                session_id: record.session_id,
+            });
+        }
+        let binding = record.binding_id.clone();
+        let routed = fork_onto_settings(task, &parts.calls.forks, None, binding, level)
+            .await
+            .map_err(|error| {
+                error.refused_as(
+                    RefusalCode::SessionPermissionLevelNotOffered,
+                    "Codex refused the permission level",
+                )
+            })?;
+        task.record.execution_posture = params.execution_posture.clone();
+        task.record.is_config_fork_owed = false;
+        return Ok(routed);
+    }
     let folders = &record.thread_settings.profile_folders;
     let posture = compose_codex_level_settings(level, folders);
     let config_before = compose_codex_level_config(record.thread_settings.level, folders);
@@ -135,10 +160,10 @@ pub(crate) async fn move_codex_permission_level(
         if is_coming_back {
             record.is_config_fork_owed = true;
         } else {
-            config_forks.owe(record);
+            parts.config_forks.owe(record);
         }
     }
-    Ok(())
+    Ok(CodexRoutedFrames::default())
 }
 
 /// Keeps the reasoning effort a `thread/settings/updated` of the session's own conversation names,
@@ -220,7 +245,7 @@ impl CodexSessionControls {
             thread_id.clone(),
             event,
             !reading.is_thread_loaded,
-            CodexMemorySwitch::of(reading.auto_memory, &reading.working_directory),
+            &inbound,
         )
         .await;
         // A helper Codex no longer holds is let go whole on its session; a session that ended
@@ -252,20 +277,15 @@ async fn send_approval(
     thread_id: String,
     event: Value,
     needs_resume: bool,
-    memory: Option<CodexMemorySwitch<'_>>,
+    inbound: &CodexSessionInboundSender,
 ) -> Result<(), CodexError> {
     if needs_resume {
-        connection
-            .request(
-                THREAD_RESUME_METHOD,
-                &compose_codex_bare_thread_resume_with_memory_switch(
-                    connection,
-                    thread_id.clone(),
-                    memory,
-                )
-                .await?,
-            )
-            .await?;
+        call_codex_session(inbound, |reply| CodexSessionCall::ReopenThread {
+            thread_id: thread_id.clone(),
+            register_helper: false,
+            reply,
+        })
+        .await??;
     }
     connection
         .request(
@@ -287,6 +307,9 @@ mod tests {
     use sidekicks_provider::driver::test_registry::new_run_id;
 
     use super::CodexSessionControls;
+    use crate::session::test_fixture::messages::{
+        answer_loaded_servers_reads, answer_personal_permissions_reads,
+    };
     use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
 
     // Kills: the resume dropped, which Codex answers with "thread not found"; the resume sent with
@@ -311,27 +334,30 @@ mod tests {
         let task = &mut session.task;
         let script = &mut session.scripted.script;
         let flow = async {
-            task.handle_next().await;
-            // On reads the person's settings first, for the memories feature's legacy name.
-            let settings = script.next_sent().await;
-            assert_eq!(settings["method"], "config/read");
-            script.answer(&settings, &json!({"config": {}, "origins": {}}));
+            answer_personal_permissions_reads(script).await;
+            answer_loaded_servers_reads(script).await;
             let resumed = script.next_sent().await;
             assert_eq!(
                 resumed["method"], "thread/resume",
                 "the conversation is loaded first"
             );
             assert_eq!(resumed["params"]["threadId"], "thread-left");
+            let config = &resumed["params"]["config"];
+            assert_eq!(config["memories.use_memories"], true);
+            assert_eq!(config["memories.generate_memories"], true);
+            assert_eq!(config["features.memories"], true);
             assert_eq!(
-                resumed["params"]["config"],
-                json!({
-                    "memories.use_memories": true,
-                    "memories.generate_memories": true,
-                    "features.memories": true,
-                }),
-                "the conversation loads under the session's memory switch"
+                config["default_permissions"],
+                resumed["params"]["permissions"]
             );
-            script.answer(&resumed, &json!({"thread": {"id": "thread-left"}}));
+            let cwd = resumed["params"]["cwd"]
+                .as_str()
+                .expect("the session folder");
+            assert_eq!(config["projects"][cwd]["trust_level"], "trusted");
+            script.answer(
+                &resumed,
+                &json!({"thread": {"id": "thread-left", "sessionId": "codex-session"}}),
+            );
             let approved = script.next_sent().await;
             assert_eq!(approved["method"], "thread/approveGuardianDeniedAction");
             assert_eq!(approved["params"]["threadId"], "thread-left");
@@ -343,7 +369,7 @@ mod tests {
         };
         let (allowed, ()) = tokio::time::timeout(
             Duration::from_secs(10),
-            Box::pin(async { tokio::join!(allow, flow) }),
+            Box::pin(async { tokio::join!(task.drive(allow), flow) }),
         )
         .await
         .expect("the approval settles");

@@ -11,6 +11,9 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::machine::settings::{MachineSettings, ProviderKnobs};
 use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::provider::declaration::{
+    ProviderDeclarationId, ProviderOptionSetting, ProviderOptionSettings, ProviderValue,
+};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::ExecutionMode;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
@@ -29,7 +32,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::real_path;
 use sidekicks_provider::driver::contract::MockProviderDriver;
-use sidekicks_provider::driver::registry::test_token;
+use sidekicks_provider::driver::error_causes::ProviderAxisInvalid;
 use sidekicks_provider::driver::session_control::StartingLevel;
 use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
 use sidekicks_provider::driver::test_registry::{
@@ -214,21 +217,10 @@ impl Fixture {
             .boxed()
         });
         let settings = Arc::new(StoredSettings(Mutex::new(MachineSettings::default())));
-        // The driver's own rule stands in as one refusal: it refuses every lead setting an effort.
-        driver
-            .expect_check_lead_binding()
-            .returning(|params| match params.effort {
-                None => Ok(()),
-                Some(effort) => Err(DomainError::new(
-                    "The provider does not offer that effort",
-                    RefusalCode::AgentProviderAxisInvalid,
-                )
-                .with_detail(
-                    serde_json::json!({ "agentId": params.agent_id, "axis": "effort",
-                "value": effort }),
-                )
-                .into()),
-            });
+        driver.expect_check_lead_binding().returning(|params| {
+            ProviderAxisInvalid::check_options(params.agent_id, params.options.as_ref(), &[])
+                .map_err(Into::into)
+        });
         let creation = Arc::new(SessionCreation::new(SessionCreationDeps {
             reads,
             appender: Arc::new(SessionEventAppender::new(
@@ -343,6 +335,8 @@ pub(super) fn project_request(
             execution_mode: ExecutionMode::BoundRoot,
         },
         lead: lead(),
+        permission_level: None,
+        session_mode: None,
         group_id,
     })
 }
@@ -355,6 +349,8 @@ pub(super) fn chat_request(key: ClientUuid) -> SessionCreateRequest {
             kind: ChatBindingKind::Value,
         },
         lead: lead(),
+        permission_level: None,
+        session_mode: None,
         group_id: None,
     })
 }
@@ -396,7 +392,17 @@ async fn two_creates_with_one_key_make_one_session() {
 
     let first: SessionCreateResponse = first.expect("the first create lands");
     let second = second.expect("the second create answers the first's session");
-    assert_eq!(second.session_id, first.session_id);
+    assert!(!first.is_replay);
+    assert!(second.is_replay);
+    assert_eq!(
+        second,
+        SessionCreateResponse {
+            is_replay: true,
+            ..first.clone()
+        }
+    );
+    assert_eq!(first.permission_level, PermissionLevel::Readonly);
+    assert_eq!(first.session_mode, SessionMode::Plan);
     assert_eq!(first.state, SessionState::Active);
     assert_eq!(fixture.count("SELECT count(*) FROM sessions"), 1);
     assert_eq!(provider_warnings(&fixture), 1);
@@ -454,9 +460,15 @@ async fn a_session_made_while_its_project_clones_is_finished_when_the_clone_atta
     let fixture = Fixture::new().await;
     fixture.start_cloning();
 
+    let key = new_key();
+    let SessionCreateRequest::Project(mut draft) = project_request(key.clone(), None) else {
+        unreachable!("the fixture builds a project request")
+    };
+    draft.permission_level = Some(PermissionLevel::Ask);
+    draft.session_mode = Some(SessionMode::Build);
     let created = fixture
         .creation
-        .create(project_request(new_key(), None))
+        .create(SessionCreateRequest::Project(draft))
         .await
         .expect("the create lands");
     assert_eq!(created.state, SessionState::Provisioning);
@@ -467,6 +479,15 @@ async fn a_session_made_while_its_project_clones_is_finished_when_the_clone_atta
         .clone_attached(ProjectId::new(PROJECT_ID).expect("a project id"))
         .await
         .expect("the clone's sessions are finished");
+
+    let replay = fixture
+        .creation
+        .create(project_request(key, None))
+        .await
+        .expect("a retry reads the controls kept at the first send");
+    assert_eq!(replay.session_id, created.session_id);
+    assert_eq!(replay.permission_level, PermissionLevel::Ask);
+    assert_eq!(replay.session_mode, SessionMode::Build);
 
     let session = created.session_id;
     assert_eq!(
@@ -531,7 +552,10 @@ async fn a_lead_binding_its_driver_refuses_is_refused_and_nothing_lands() {
     let SessionCreateRequest::Project(mut request) = project_request(new_key(), None) else {
         unreachable!("the request is a project's");
     };
-    request.lead.effort = Some(test_token("max"));
+    request.lead.options = ProviderOptionSettings::new(vec![ProviderOptionSetting {
+        id: ProviderDeclarationId::new("unknown".to_owned()).expect("the id fits"),
+        value: ProviderValue::Switch(true),
+    }]);
 
     let refusal = refusal_of(
         fixture

@@ -50,8 +50,8 @@ use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{ClaudeControlSubtype, ClaudePermissionMode};
 use crate::session::transport::declarations::ClaudeInitializeDeclaration;
 use crate::session::transport::readings::{
-    ClaudeCreationFiguresReading, ClaudeModelCatalogReading, ClaudeReplyReserveReads,
-    ClaudeSessionFolderReadRequest,
+    ClaudeCommandChoicesReading, ClaudeCreationFiguresReading, ClaudeDraftRead,
+    ClaudeModelCatalogReading, ClaudeReplyReserveReads, ClaudeSessionFolderReadRequest,
 };
 use crate::spawn::arguments::ClaudeConversationStart;
 use crate::spawn::launch::ClaudeLaunchError;
@@ -364,6 +364,19 @@ impl ClaudeProcessStarts for ScriptedStarts {
         .boxed()
     }
 
+    fn read_settings_choices(
+        &self,
+        place: ClaudeSessionFolderReadRequest,
+    ) -> BoxFuture<'_, Result<ClaudeCommandChoicesReading, ClaudeLaunchError>> {
+        async move {
+            Ok(self
+                .read_creation_figures(place, HashSet::new())
+                .await?
+                .commands)
+        }
+        .boxed()
+    }
+
     fn read_creation_figures(
         &self,
         _place: ClaudeSessionFolderReadRequest,
@@ -438,16 +451,19 @@ impl ClaudeProcessStarts for ScriptedStarts {
         &self,
         _environment: Vec<(String, String)>,
         _provider_account_id: ProviderAccountId,
+        _draft: Option<ClaudeDraftRead>,
     ) -> BoxFuture<'_, Result<ClaudeModelCatalogReading, ClaudeLaunchError>> {
         let initialize = self.lock().catalogs.pop_front();
         async move {
             let initialize = initialize.ok_or_else(|| spawn_failure("no catalog scripted"))?;
             Ok(ClaudeModelCatalogReading {
+                sandbox_unavailable_reason: None,
                 initialize: Some(
                     serde_json::value::to_raw_value(&initialize)
                         .expect("a scripted reply serializes"),
                 ),
                 context_usage: None,
+                settings: None,
             })
         }
         .boxed()

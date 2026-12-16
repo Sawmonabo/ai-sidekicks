@@ -14,20 +14,28 @@ pub enum RequestedEffort {
 }
 
 impl RequestedEffort {
+    /// The change to send before a turn. A settled model with no level clears an old explicit
+    /// override but leaves the person's own settings alone when no level was ever chosen.
+    pub fn change_for_turn(
+        requested: Option<&Self>,
+        running: Option<&Self>,
+        has_settled_model: bool,
+    ) -> Option<Self> {
+        match requested {
+            Some(level) => (Some(level) != running).then(|| level.clone()),
+            None if has_settled_model && matches!(running, Some(Self::Level(_))) => {
+                Some(Self::ModelDefault)
+            }
+            None => None,
+        }
+    }
+
     /// Reads a stored effort token: `auto` is the model's default, any other word a level.
     pub fn from_token(token: ProviderToken) -> Self {
         if token.as_str() == AUTO_EFFORT {
             Self::ModelDefault
         } else {
             Self::Level(token)
-        }
-    }
-
-    /// The word stored and sent on the wire for this effort.
-    pub fn as_str(&self) -> &str {
-        match self {
-            Self::ModelDefault => AUTO_EFFORT,
-            Self::Level(level) => level.as_str(),
         }
     }
 }

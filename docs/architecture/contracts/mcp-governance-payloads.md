@@ -442,7 +442,9 @@ interface McpLiveApplicationResult {
 // the daemon last recorded and no plugin verdict, which only mcp.server.list and mcp.server.read
 // read. A server a provider's policy keeps out at the binding's scope is refused with
 // mcp.server.blockedByPolicy and nothing is written, its `providerFailureDetail` the provider's own
-// words where its own command refused the server
+// words where its own command refused the server. On writes, mcp.server.configInvalid,
+// mcp.server.configFileInvalid and provider.unavailable also carry data.fields.providerFailureDetail
+// when the provider itself refused. A local failure carries no provider words.
 //   mcp.server.delete      McpWritableBindingRef & {clientIdempotencyKey: string} → {applied:
 // McpApplicationGrade, liveResults?: McpLiveApplicationResult[], reloadFailure?: string} //
 // removing an emulated Codex

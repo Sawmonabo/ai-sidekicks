@@ -9,6 +9,7 @@ use serde_json::{Map, Value, json};
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::child_records::UnrecordedChildren;
+use sidekicks_provider::driver::session_control::SubagentPolicy;
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAMES;
 use sidekicks_std::mutex_lock::lock;
@@ -18,9 +19,10 @@ use tokio_util::task::TaskTracker;
 
 use super::SERVE_WAIT;
 use crate::app_server_protocol::{THREAD_FORK_METHOD, THREAD_START_METHOD};
+use crate::config_read::permission_profiles::CODEX_READ_ONLY_PROFILE;
 use crate::exec_relay::CODEX_RELAY_ENVIRONMENT_ID;
 use crate::lifecycle::naming::REASONING_EFFORT_KEY;
-use crate::permission_level::{CodexProfileFolders, compose_codex_profile_name};
+use crate::permission_level::{CodexProfileFolders, CodexProfileId, compose_codex_profile_name};
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::supervisor::test_service::{
     TestCodexProgram, UnheardEvents, bind_test_listener, test_codex_service_dependencies,
@@ -29,11 +31,12 @@ use crate::service::supervisor::{CodexService, CodexServiceSocket};
 use crate::session::detached_conversation::{CodexDetachedFrame, CodexDetachedFrames};
 use crate::session::errors::CodexError;
 use crate::session::side_questions::test_copies::{
-    ANSWER, read_only_profile, resting_session_ask, serve_copy, serve_unprofiled_copy,
+    ANSWER, resting_session_ask, serve_copy, serve_unprofiled_copy,
 };
 use crate::session::side_questions::{
     CodexSideQuestions, request_copy_fork, start_turn, wait_for_side_question_answer,
 };
+use crate::session::test_fixture::messages::answer_personal_permissions_reads;
 use crate::session::test_fixture::{TestCodexSession, test_thread_settings};
 use crate::thread::settings::{
     CodexThreadSettings, MCP_SERVERS_KEY, compose_codex_thread_start_params,
@@ -45,7 +48,7 @@ use crate::thread::view::{assert_active_permission_profile, read_thread};
 // drawn on the asked session's stream.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_session_ask_copy_runs_untrusted_with_no_daemon_entry_and_answers_only_its_asker() {
-    let session = TestCodexSession::start().await;
+    let mut session = TestCodexSession::start().await;
     let Some(listener) = bind_test_listener(session.scripted.service.socket_path()) else {
         return;
     };
@@ -53,12 +56,16 @@ async fn a_session_ask_copy_runs_untrusted_with_no_daemon_entry_and_answers_only
     let establishment = session.establishment(folder.path());
     let tasks = TaskTracker::new();
     let side_questions = CodexSideQuestions::new(Arc::clone(&session.engine) as _, tasks.clone());
-    let params = resting_session_ask(session.task.record.session_id, Path::new("/"));
-    let profile = read_only_profile(folder.path());
-    let served = tokio::spawn(serve_copy(listener, profile.clone()));
+    let mut params = resting_session_ask(session.task.record.session_id, Path::new("/"));
+    params
+        .resume
+        .as_mut()
+        .expect("a resting session")
+        .subagent_policy = Some(SubagentPolicy::from_helper_limit(None, None, Vec::new()));
+    let served = tokio::spawn(serve_copy(listener));
 
-    let answer = side_questions
-        .ask_at_rest(
+    let (answer, ()) = tokio::join!(
+        side_questions.ask_at_rest(
             &establishment,
             params
                 .resume
@@ -67,9 +74,10 @@ async fn a_session_ask_copy_runs_untrusted_with_no_daemon_entry_and_answers_only
             &params,
             Arc::new(PortRegistration::new("usage")),
             Arc::clone(&session.task.pricing),
-        )
-        .await
-        .expect("the copy takes the question");
+        ),
+        answer_personal_permissions_reads(&mut session.scripted.script),
+    );
+    let answer = answer.expect("the copy takes the question");
     let fork = tokio::time::timeout(SERVE_WAIT, served)
         .await
         .expect("the daemon lets the copy's connection go once it answered")
@@ -80,7 +88,13 @@ async fn a_session_ask_copy_runs_untrusted_with_no_daemon_entry_and_answers_only
         .await
         .expect("the question is answered");
 
-    assert_eq!(fork["permissions"], profile.as_str());
+    let profile = fork["permissions"]
+        .as_str()
+        .expect("the copy names its profile");
+    assert_eq!(
+        fork["config"]["permissions"][profile]["extends"],
+        CODEX_READ_ONLY_PROFILE
+    );
     assert!(
         !fork.contains_key("sandbox"),
         "a profile is never combined with a sandbox"
@@ -90,6 +104,10 @@ async fn a_session_ask_copy_runs_untrusted_with_no_daemon_entry_and_answers_only
     assert_eq!(
         fork["config"]["projects"][copy_folder],
         json!({"trust_level": "untrusted"})
+    );
+    assert_eq!(
+        fork["config"]["features.multi_agent_v2"],
+        json!({"enabled": true})
     );
     let servers = &fork["config"][MCP_SERVERS_KEY];
     for name in DAEMON_TOOL_SERVER_NAMES {
@@ -117,7 +135,7 @@ async fn a_session_ask_copy_runs_untrusted_with_no_daemon_entry_and_answers_only
 // whatever Codex runs it with.
 #[tokio::test(flavor = "multi_thread")]
 async fn a_copy_fork_whose_reply_names_no_permission_profile_is_refused_and_dropped() {
-    let session = TestCodexSession::start().await;
+    let mut session = TestCodexSession::start().await;
     let Some(listener) = bind_test_listener(session.scripted.service.socket_path()) else {
         return;
     };
@@ -128,19 +146,22 @@ async fn a_copy_fork_whose_reply_names_no_permission_profile_is_refused_and_drop
     let params = resting_session_ask(session.task.record.session_id, Path::new("/"));
     let served = tokio::spawn(serve_unprofiled_copy(listener));
 
-    let refused = tokio::time::timeout(
-        SERVE_WAIT,
-        side_questions.ask_at_rest(
-            &establishment,
-            params
-                .resume
-                .as_ref()
-                .expect("the question is asked at rest"),
-            &params,
-            Arc::new(PortRegistration::new("usage")),
-            Arc::clone(&session.task.pricing),
-        ),
-    )
+    let asked = side_questions.ask_at_rest(
+        &establishment,
+        params
+            .resume
+            .as_ref()
+            .expect("the question is asked at rest"),
+        &params,
+        Arc::new(PortRegistration::new("usage")),
+        Arc::clone(&session.task.pricing),
+    );
+    let (refused, ()) = tokio::time::timeout(SERVE_WAIT, async {
+        tokio::join!(
+            asked,
+            answer_personal_permissions_reads(&mut session.scripted.script)
+        )
+    })
     .await
     .expect("the ask answers once the fork replied");
     let later = tokio::time::timeout(SERVE_WAIT, served)
@@ -219,22 +240,22 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
         .open_detached_connection(events)
         .await
         .expect("the service starts and is dialed");
-    let settings = CodexThreadSettings {
+    let mut settings = CodexThreadSettings {
         working_directory: work.clone(),
         model,
         profile_folders: CodexProfileFolders {
+            profile_id: CodexProfileId::new().expect("a fresh profile name"),
             working_directory: work.clone(),
             git_common_folder: None,
             worktree_record: None,
             deny_paths: Vec::new(),
             personal_denies: Vec::new(),
+            additional_writable_folders: Vec::new(),
             command_channel_folder: command_channel,
         },
         command_environment: environment,
         ..test_thread_settings()
     };
-    let read_only_profile =
-        compose_codex_profile_name(PermissionLevel::Readonly, &settings.profile_folders);
 
     let ran = tokio::time::timeout(LIVE_TURN_DEADLINE, async {
         let started = connection
@@ -262,6 +283,10 @@ async fn a_session_ask_copy_refuses_a_pre_approved_write_and_leaves_no_file() {
         .await
         .expect("the session's turn starts");
         read_live_turn(&mut frames, &session_thread).await;
+        settings.profile_folders.profile_id = CodexProfileId::new().expect("a fresh profile name");
+        settings.level = PermissionLevel::Readonly;
+        let read_only_profile =
+            compose_codex_profile_name(settings.level, &settings.profile_folders);
         let forked = request_copy_fork(&connection, &settings, &session_thread, true)
             .await
             .expect("the copy forks");

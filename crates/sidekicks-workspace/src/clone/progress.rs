@@ -10,6 +10,7 @@ use sidekicks_contracts::repo::clone::{
 };
 use sidekicks_contracts::wire::integer::BoundedInt;
 use sidekicks_contracts::wire::text::{ECMASCRIPT_WHITESPACE_CLASS, is_ecmascript_whitespace};
+use sidekicks_std::terminal_text::strip_terminal_controls;
 use sidekicks_std::text_cut::cut_to_code_points;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -36,6 +37,7 @@ const PENDING_TEXT_MAX_LEN: usize = 4 * PROJECT_CLONE_LINE_MAX_LEN;
 pub(crate) struct GitProgressReader<OnProgress: FnMut(ProjectCloneProgress)> {
     on_progress: OnProgress,
     pending_text: String,
+    drawing: Option<CloneLine>,
     last_error_line: Option<CloneLine>,
     last_line: Option<CloneLine>,
 }
@@ -46,6 +48,7 @@ impl<OnProgress: FnMut(ProjectCloneProgress)> GitProgressReader<OnProgress> {
         Self {
             on_progress,
             pending_text: String::new(),
+            drawing: None,
             last_error_line: None,
             last_line: None,
         }
@@ -57,8 +60,11 @@ impl<OnProgress: FnMut(ProjectCloneProgress)> GitProgressReader<OnProgress> {
         let text = std::mem::take(&mut self.pending_text);
         let unfinished = match text.rfind(['\r', '\n']) {
             Some(last_break) => {
-                for line in text[..last_break].split(['\r', '\n']) {
-                    self.read_line(line);
+                for line in text[..=last_break].split_inclusive(['\r', '\n']) {
+                    self.read_drawing(&line[..line.len() - 1]);
+                    if line.ends_with('\n') {
+                        self.finish_line();
+                    }
                 }
                 &text[last_break + 1..]
             }
@@ -71,27 +77,35 @@ impl<OnProgress: FnMut(ProjectCloneProgress)> GitProgressReader<OnProgress> {
     /// else its last line, else `None` when git wrote nothing.
     pub(crate) fn failure_line(mut self) -> Option<CloneLine> {
         let unfinished = std::mem::take(&mut self.pending_text);
-        self.read_line(&unfinished);
+        self.read_drawing(&unfinished);
+        self.finish_line();
         self.last_error_line.or(self.last_line)
     }
 
-    fn read_line(&mut self, raw_line: &str) {
-        let trimmed = raw_line.trim_matches(is_ecmascript_whitespace);
-        // A line blank once trimmed, or once its NULs are dropped, is no line of git's.
-        let Ok(line) = CloneLine::new(
-            cut_to_code_points(trimmed, PROJECT_CLONE_LINE_MAX_LEN).replace('\0', ""),
-        ) else {
-            return;
-        };
-        if line.as_str().starts_with("fatal: ") || line.as_str().starts_with("error: ") {
-            self.last_error_line = Some(line.clone());
-            self.last_line = Some(line);
+    // A carriage return redraws progress at once. Only the drawing that survives to the end
+    // of the line can explain a failure, including when the CR and LF arrive separately.
+    fn read_drawing(&mut self, raw_line: &str) {
+        let shown = strip_terminal_controls(raw_line.as_bytes());
+        if shown.is_empty() {
             return;
         }
-        if let Some(progress) = progress_of(line.as_str()) {
+        let trimmed = shown.trim_matches(is_ecmascript_whitespace);
+        let text = cut_to_code_points(trimmed, PROJECT_CLONE_LINE_MAX_LEN);
+        self.drawing = CloneLine::new(text.to_owned()).ok();
+        if let Some(line) = &self.drawing
+            && let Some(progress) = progress_of(line.as_str())
+        {
             (self.on_progress)(progress);
         }
-        self.last_line = Some(line);
+    }
+
+    fn finish_line(&mut self) {
+        if let Some(line) = self.drawing.take() {
+            if line.as_str().starts_with("fatal: ") || line.as_str().starts_with("error: ") {
+                self.last_error_line = Some(line.clone());
+            }
+            self.last_line = Some(line);
+        }
     }
 }
 
@@ -185,7 +199,10 @@ mod tests {
             gate.offer(progress.percent.map_or(-1, BoundedInt::get));
         });
         for tick in 0..400 {
-            reader.read(&format!("Receiving objects: {}% ({tick}/400)\r", tick / 4));
+            reader.read(&format!(
+                "\x1b[32mReceiving objects\x1b[m: {}% ({tick}/400)\r",
+                tick / 4
+            ));
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
         tokio::time::sleep(CLONE_UPDATE_INTERVAL).await;
@@ -202,6 +219,7 @@ mod tests {
     fn keeps_only_the_last_code_points_of_a_line_git_never_ends() {
         let tail = format!("b{}", "é".repeat(4 * 1024 - 1));
         let mut reader = GitProgressReader::new(|_: ProjectCloneProgress| {});
+        reader.read("\x1b[31mfatal: redrawn\x1b[m\r");
         reader.read(&"a".repeat(5_000));
         reader.read(&tail);
         let line = reader.failure_line().expect("the unfinished line is read");

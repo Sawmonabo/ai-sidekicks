@@ -8,44 +8,49 @@
 
 .meridian-composer__toolbar-cluster {
   display: flex;
-  flex-wrap: wrap;
   gap: var(--meridian-space-3);
   align-items: center;
   justify-content: space-between;
 }
 
 .meridian-composer__meters {
+  flex: none;
   display: flex;
   gap: var(--meridian-space-2);
   align-items: center;
+}
+
+.meridian-composer__chip-space {
+  flex: 1;
+  min-inline-size: 0;
+  position: relative;
 }
 
 .meridian-composer__chips {
   display: flex;
-  flex-wrap: wrap;
+  inline-size: max-content;
+  white-space: nowrap;
   gap: var(--meridian-space-2);
   align-items: center;
 }
 
-/* A value chip reads its value as a word and never carries a pressed tint. */
-.meridian-composer-chip {
-  display: inline-flex;
-  gap: var(--meridian-space-1);
-  align-items: center;
-  padding: 0 var(--meridian-space-2);
-  font: inherit;
-  font-size: var(--meridian-text-xs);
-  color: var(--meridian-text-muted);
-  cursor: pointer;
-  background: none;
-  border: 1px solid var(--meridian-edge);
-  border-radius: var(--meridian-radius-sm);
+.meridian-composer__chips[inert] {
+  position: absolute;
+  visibility: hidden;
 }
 
-/* A value the model cannot take stays in place, lightly grayed. */
-.meridian-composer-chip--grayed {
-  cursor: default;
-  color: var(--meridian-text-faint);
+.meridian-composer__chip-space:has([inert]) {
+  overflow: clip;
+}
+
+.meridian-composer__overflow {
+  max-inline-size: var(--available-width);
+  max-block-size: var(--available-height);
+  overflow: auto;
+  padding: var(--meridian-space-1);
+  background: var(--meridian-surface-raised);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
 }
 
 .meridian-composer__attach {

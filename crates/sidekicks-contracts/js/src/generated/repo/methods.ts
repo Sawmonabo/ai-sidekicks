@@ -35,6 +35,7 @@ import type {
 import type { WorktreeSetupRequest, WorktreeSetupStatus } from "../worktree/setup.js";
 import type {
   ProjectCloneAnswerRequest,
+  ProjectCloneFolderReadRequest,
   ProjectCloneFolderReadResponse,
   ProjectCloneRequest,
   ProjectCloneStartRequest,
@@ -79,6 +80,11 @@ export interface RepoMethodDescriptors {
     readonly method: "repoMount.read";
     readonly procedureType: "query";
     readonly mutating: false;
+  };
+  readonly "repoMount.git.initialize": {
+    readonly method: "repoMount.git.initialize";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
   };
   readonly "repoMount.list": {
     readonly method: "repoMount.list";
@@ -251,6 +257,10 @@ export interface RepoMethodTypes {
     readonly params: RepoMountRequest;
     readonly result: RepoMountReadResponse;
   };
+  readonly "repoMount.git.initialize": {
+    readonly params: RepoMountRequest;
+    readonly result: RepoMountReadResponse;
+  };
   readonly "repoMount.list": {
     readonly params: EmptyPayload;
     readonly result: RepoMountListResponse;
@@ -326,7 +336,7 @@ export interface RepoMethodTypes {
     readonly result: EmptyPayload;
   };
   readonly "project.clone.folder.read": {
-    readonly params: EmptyPayload;
+    readonly params: ProjectCloneFolderReadRequest;
     readonly result: ProjectCloneFolderReadResponse;
   };
   readonly "project.largeFile.pull": {
@@ -396,6 +406,11 @@ export const REPO_METHOD_DESCRIPTORS: RepoMethodDescriptors = /* @__PURE__ */ Ob
     method: "repoMount.read",
     procedureType: "query",
     mutating: false,
+  }),
+  "repoMount.git.initialize": /* @__PURE__ */ Object.freeze({
+    method: "repoMount.git.initialize",
+    procedureType: "mutation",
+    mutating: true,
   }),
   "repoMount.list": /* @__PURE__ */ Object.freeze({
     method: "repoMount.list",

@@ -264,12 +264,8 @@ impl CodexSwitchingAccount {
         }
     }
 
-    // Hands `window`'s previous account its `api_key` once this task holds the hand and no turn
-    // runs, as a held switch lands, where the service still carries the account the window moved
-    // onto, so a switch that landed meanwhile is never undone and the window dropped settles each
-    // watch as unobserved. The refused turn ends on the refresh's refusal, so the wait is for the
-    // others. A login that cannot be sent or is refused fails every watch with its error and moves
-    // no session.
+    // Wait for outstanding answers before handing back the key. A newer login supersedes
+    // the window, so the previous account cannot overwrite a later choice.
     async fn hand_back_key(
         self: Arc<Self>,
         window: HandBackWindow,
@@ -279,7 +275,7 @@ impl CodexSwitchingAccount {
         let Some(service) = window.service.upgrade() else {
             return;
         };
-        let hand = self.take_hand_between_turns(&service).await;
+        let hand = self.take_hand_between_requests(&service).await;
         let sent = if self.carried_account().as_ref() == Some(&window.to) {
             let unlanded = Arc::new(Mutex::new(Some(window)));
             let sent = self

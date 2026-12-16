@@ -9,12 +9,13 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use sidekicks_std::mutex_lock::lock;
-use tokio::sync::mpsc;
 use tokio::sync::mpsc::error::TrySendError;
+use tokio::sync::{Semaphore, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use super::{CodexExecutor, RelayConnectionId};
 use crate::exec_relay::session_environments::SessionEnvironment;
+use crate::exec_relay::write_hold::FileConnection;
 
 /// How long a connection's writer may take nothing from its full queue before it is let go.
 pub(in crate::exec_relay) const QUEUE_STALL_BOUND: Duration = Duration::from_secs(10);
@@ -44,6 +45,8 @@ pub(super) struct ConnectionQueue {
     closed: CancellationToken,
     environment: Arc<str>,
     session_environment: Option<SessionEnvironment>,
+    // File work waiting for a copy or a preceding request is bounded per connection.
+    file_slots: Arc<Semaphore>,
     spill: VecDeque<String>,
     spill_bytes: usize,
     // Whether a task hands the spill on, holding a line of it the while.
@@ -64,6 +67,7 @@ impl ConnectionQueue {
             closed,
             environment,
             session_environment,
+            file_slots: Arc::new(Semaphore::new(FileConnection::CAPACITY)),
             spill: VecDeque::new(),
             spill_bytes: 0,
             is_draining: false,
@@ -114,7 +118,68 @@ impl ConnectionQueue {
     }
 }
 
+impl Drop for ConnectionQueue {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 impl CodexExecutor {
+    /// The connection's file work, canceled at detach or when its environment closes.
+    pub(in crate::exec_relay) fn file_connection(
+        &self,
+        connection: RelayConnectionId,
+    ) -> Option<FileConnection> {
+        let clients = lock(&self.clients);
+        let queue = clients.get(&connection)?;
+        Some(FileConnection {
+            slots: Arc::clone(&queue.file_slots),
+            closed: queue.closed.clone(),
+            environment: queue.session_environment,
+        })
+    }
+
+    /// Enqueues a held request only while its connection still owns it. A full input queue
+    /// must not keep either the executor or a dropped connection's file holds alive.
+    pub(in crate::exec_relay) fn send_file_line(
+        &self,
+        connection: RelayConnectionId,
+        line: String,
+        closed: CancellationToken,
+        stopped: CancellationToken,
+    ) -> impl Future<Output = ()> + Send + use<> {
+        let executor = self.me.clone();
+        let lines = self.lines.clone();
+        let mut ended = self.ended();
+        async move {
+            let permit = tokio::select! {
+                biased;
+                _ = ended.wait_for(|ended| *ended) => return,
+                () = closed.cancelled() => None,
+                () = stopped.cancelled() => None,
+                permit = lines.reserve() => permit.ok(),
+            };
+            let Some(executor) = executor.upgrade() else {
+                return;
+            };
+            {
+                let clients = lock(&executor.clients);
+                if let Some(permit) = permit
+                    && clients.contains_key(&connection)
+                    && !closed.is_cancelled()
+                    && !stopped.is_cancelled()
+                    && executor.is_running()
+                {
+                    permit.send(line);
+                    return;
+                }
+            }
+            if executor.is_running() {
+                executor.cancel_file_request(&line);
+            }
+        }
+    }
+
     /// Hands `line` to the connection `connection` alone without waiting, answering whether it
     /// was handed on: dropped once that connection is gone. A line that meets a full queue waits
     /// in order in the connection's spill, and a connection whose writer takes nothing for

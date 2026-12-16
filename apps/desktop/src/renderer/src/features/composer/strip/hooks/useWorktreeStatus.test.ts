@@ -10,6 +10,7 @@ import type { WorktreeStatusReadResponse } from "@ai-sidekicks/contracts/worktre
 
 import { bridgeOnClock, withDaemonCall } from "#test/helpers/fixture/bridge.js";
 import { handAnsweredCall } from "#test/helpers/held-calls.js";
+import { settleScheduledRead } from "#test/helpers/scheduled-read.js";
 import { useWorktreeStatus, type WorktreeStatusAsk } from "./useWorktreeStatus.js";
 
 const PROJECT = {
@@ -19,17 +20,17 @@ const PROJECT = {
 const SESSION_ID = "019b7a33-3300-75e5-8510-ada11a5a55a5" as SessionId;
 
 const STATUS: WorktreeStatusReadResponse = {
-  repoRoot: { path: "/work/atlas", branchName: "main" },
+  repoRoot: { path: "/work/atlas", branchName: "main", hasUncommittedWork: false },
   worktrees: [],
 };
 
 describe("the worktree read", () => {
   it("finishes a read a pending move's folder waits on after the popover closes", async () => {
     const statusRead = handAnsweredCall<WorktreeStatusReadResponse>();
-    const { bridge, calls } = withDaemonCall(
-      bridgeOnClock("worktree-status").bridge,
-      async (call, passThrough) =>
-        call.method === "worktree.status.read" ? await statusRead.invoke() : await passThrough(),
+    const fixture = bridgeOnClock("worktree-status");
+    const { clock } = fixture;
+    const { bridge, calls } = withDaemonCall(fixture.bridge, async (call, passThrough) =>
+      call.method === "worktree.status.read" ? await statusRead.invoke() : await passThrough(),
     );
     const initialProps: WorktreeStatusAsk = {
       isOpen: true,
@@ -37,10 +38,10 @@ describe("the worktree read", () => {
       pendingPath: undefined,
     };
     const { result, rerender } = renderHook(
-      (ask: WorktreeStatusAsk) => useWorktreeStatus(bridge, PROJECT, SESSION_ID, ask),
+      (ask: WorktreeStatusAsk) => useWorktreeStatus(bridge, PROJECT, SESSION_ID, clock, ask),
       { initialProps },
     );
-    // The call goes out once the method's checks have loaded.
+    await settleScheduledRead(clock);
     await vi.waitFor(() => {
       expect(calls).toHaveLength(1);
     });

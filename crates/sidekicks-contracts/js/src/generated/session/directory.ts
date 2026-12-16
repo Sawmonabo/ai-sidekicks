@@ -3,7 +3,7 @@
 
 // The session directory as a client reads and moves it: the live sessions list, creating, converting and forking a session, moving its working folder and the details of the refusals a lost one raises, and the terminal pane's overview.
 
-import type { AgentProviderBinding } from "../agent/definition.js";
+import type { AgentId, AgentProviderBinding } from "../agent/definition.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse, SubscriptionId } from "../jsonrpc/streaming.js";
 import type { EmptyPayload } from "../method-descriptor.js";
@@ -13,6 +13,7 @@ import type { ProviderOptionSetting } from "../provider/declaration.js";
 import type { ProviderId } from "../provider/id.js";
 import type { ExecutionMode, RepoMountId } from "../repo/mount.js";
 import type { WorktreeId } from "../worktree/lifecycle.js";
+import type { PermissionLevel, SessionMode } from "./controls/methods.js";
 import type { SessionConvertRequest, SessionConvertResponse } from "./convert.js";
 import type { SessionGroupId } from "./groups.js";
 import type { EventCursor, SessionId } from "./id.js";
@@ -221,6 +222,14 @@ export type SessionCreateRequest =
        */
       lead: SessionLead;
       /**
+       * The draft's chosen access, or the provider's starting level when absent.
+       */
+      permissionLevel?: PermissionLevel;
+      /**
+       * The draft's chosen mode, or the provider's starting mode when absent.
+       */
+      sessionMode?: SessionMode;
+      /**
        * The group of its project to file the session in.
        */
       groupId?: SessionGroupId;
@@ -238,6 +247,14 @@ export type SessionCreateRequest =
        * The lead, as the app chose it; a session is born with its lead.
        */
       lead: SessionLead;
+      /**
+       * The draft's chosen access, or the provider's starting level when absent.
+       */
+      permissionLevel?: PermissionLevel;
+      /**
+       * The draft's chosen mode, or the provider's starting mode when absent.
+       */
+      sessionMode?: SessionMode;
       /**
        * Never present: a chat sits in no group.
        */
@@ -372,7 +389,7 @@ export interface SessionLead {
    */
   modelId: string;
   /**
-   * The effort, or `null` for the driver's default; checked when a run resolves.
+   * The requested effort, or `null` to leave the choice to the provider.
    */
   effort: string | null;
   /**
@@ -393,9 +410,7 @@ export interface SessionLead {
   largerWindow?: number;
 }
 /**
- * What `session.create` answers. `lead` is the binding the daemon resolved for the lead, the
- * account among it; `place` is where the session runs, its project's place, or for a chat the
- * place its provider is installed in.
+ * The session, its current lead binding and the controls in effect at the time of the reply.
  */
 export interface SessionCreateResponse {
   /**
@@ -415,9 +430,47 @@ export interface SessionCreateResponse {
    */
   place?: Place;
   /**
+   * Whether this answers a key whose session already existed.
+   */
+  isReplay: boolean;
+  /**
+   * Where the session works in its mount.
+   */
+  executionMode: ExecutionMode;
+  /**
+   * The session's lead agent.
+   */
+  agentId: AgentId;
+  /**
    * The lead's resolved binding.
    */
   lead: AgentProviderBinding;
+  /**
+   * The session's access at this read. A provisioning session cannot run yet.
+   */
+  permissionLevel: PermissionLevel;
+  /**
+   * The session's current Build or Plan mode.
+   */
+  sessionMode: SessionMode;
+}
+/**
+ * Looks up a draft's unanswered create without starting a session.
+ */
+export interface SessionCreateReadRequest {
+  /**
+   * The original create key.
+   */
+  clientIdempotencyKey: string;
+}
+/**
+ * The session already made for a draft, if its first write landed.
+ */
+export interface SessionCreateReadResponse {
+  /**
+   * The session as it reads now, or null if the key made no session.
+   */
+  session: SessionCreateResponse | null;
 }
 /**
  * Forks a session from a message: a new session of the same shape carrying every row up to and
@@ -651,6 +704,11 @@ export interface SessionDirectoryMethodDescriptors {
     readonly procedureType: "mutation";
     readonly mutating: true;
   };
+  readonly "session.create.read": {
+    readonly method: "session.create.read";
+    readonly procedureType: "query";
+    readonly mutating: false;
+  };
   readonly "session.subscribe": {
     readonly method: "session.subscribe";
     readonly procedureType: "subscription";
@@ -688,6 +746,10 @@ export interface SessionDirectoryMethodTypes {
     readonly params: SessionCreateRequest;
     readonly result: SessionCreateResponse;
   };
+  readonly "session.create.read": {
+    readonly params: SessionCreateReadRequest;
+    readonly result: SessionCreateReadResponse;
+  };
   readonly "session.subscribe": {
     readonly params: EmptyPayload;
     readonly result: SessionSubscribeResponse;
@@ -722,6 +784,11 @@ export const SESSION_DIRECTORY_METHOD_DESCRIPTORS: SessionDirectoryMethodDescrip
       method: "session.create",
       procedureType: "mutation",
       mutating: true,
+    }),
+    "session.create.read": /* @__PURE__ */ Object.freeze({
+      method: "session.create.read",
+      procedureType: "query",
+      mutating: false,
     }),
     "session.subscribe": /* @__PURE__ */ Object.freeze({
       method: "session.subscribe",

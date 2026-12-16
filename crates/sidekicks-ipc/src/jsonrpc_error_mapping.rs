@@ -17,6 +17,7 @@ use sidekicks_contracts::jsonrpc::message::{
     JsonRpcError, JsonRpcErrorData, JsonRpcId, JsonRpcMessage, MessageError,
 };
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::session::event_cursor::SessionEventCursorUnresolvable;
 use sidekicks_contracts::transcript::content::BodyReadOffsetRefused;
 use sidekicks_contracts::wire::AnyValue;
@@ -26,10 +27,10 @@ use sidekicks_store::events::log_service::{EventLogFollowError, EventLogReadErro
 
 use crate::domain_error::{DomainError, refusal_fields};
 use crate::not_found::session::session_not_found;
-use crate::redaction::{cap_text, redact_paths};
+use crate::redaction::{cap_text, redact_paths, sanitize_failure_reason};
 use crate::registry::{DispatchError, HandlerError};
 
-/// Longest string kept in a field, in code points, so one long string cannot balloon the reply.
+/// Longest ordinary field in code points. The provider's own failure has its own contract cap.
 const FIELDS_VALUE_MAX_LEN: usize = 512;
 
 /// Most members kept per object.
@@ -335,7 +336,12 @@ fn sanitize_members(
         }
         *budget -= 1;
         let redacts_child_paths = redacts_paths && path_kept_member != Some(key.as_str());
-        let child = sanitize_value(child, depth + 1, budget, redacts_child_paths);
+        let child = match child {
+            Value::String(words) if depth == 0 && key == "providerFailureDetail" => Value::String(
+                sanitize_failure_reason(&words, PROVIDER_FAILURE_DETAIL_MAX_LEN),
+            ),
+            child => sanitize_value(child, depth + 1, budget, redacts_child_paths),
+        };
         kept.insert(key, child);
         kept_count += 1;
     }
@@ -431,6 +437,7 @@ mod tests {
     use sidekicks_contracts::jsonrpc::issue::{IssuePathSegment, ShapeFault};
     use sidekicks_contracts::jsonrpc::message::JsonRpcId;
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+    use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
     use sidekicks_contracts::wire::attachment::{ReceivedError, parse_received};
     use sidekicks_contracts::wire::integer::BoundedInt;
 
@@ -588,9 +595,12 @@ mod tests {
         #[case] code: RefusalCode,
         #[case] sent_path: &str,
     ) {
+        let words = "é".repeat(PROVIDER_FAILURE_DETAIL_MAX_LEN);
         let detail = json!({
             "configFiles": ["/Users/x/.codex/config.toml"],
             "serverName": "/Users/x/secret",
+            "providerFailureDetail": format!("cannot parse /Users/x/secret token=hidden {words}"),
+            "other": { "providerFailureDetail": words },
         });
         let detail = serde_json::from_value(detail).expect("the detail is an object");
         let response = refused(code, "cannot parse /Users/x/secret", Some(detail));
@@ -598,6 +608,15 @@ mod tests {
         let fields = &response["error"]["data"]["fields"];
         assert_eq!(fields["configFiles"], json!([sent_path]));
         assert_eq!(fields["serverName"], "<redacted-path>");
+        let sent = fields["providerFailureDetail"]
+            .as_str()
+            .expect("the provider's words");
+        assert!(sent.starts_with("cannot parse <redacted-path> token=***"));
+        assert_eq!(sent.chars().count(), PROVIDER_FAILURE_DETAIL_MAX_LEN);
+        let nested = fields["other"]["providerFailureDetail"]
+            .as_str()
+            .expect("an ordinary nested field");
+        assert_eq!(nested.chars().count(), FIELDS_VALUE_MAX_LEN);
     }
 
     /// The largest extent a value reaches: members per object, elements per array, code points per

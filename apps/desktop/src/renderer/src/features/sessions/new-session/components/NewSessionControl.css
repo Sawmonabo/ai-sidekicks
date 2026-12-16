@@ -51,12 +51,21 @@
   cursor: default;
 }
 
+.meridian-new-session__row[hidden] {
+  display: none;
+}
+
 .meridian-new-session__row:hover {
   background: var(--meridian-surface);
 }
 
-/* Held while a pick's create runs; left in place so the picker does not reflow. */
-.meridian-new-session__row[aria-disabled="true"] {
+.meridian-new-session__row-title {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.meridian-new-session__row:is(:disabled, [aria-disabled="true"]) {
   color: var(--meridian-text-muted);
 }
 

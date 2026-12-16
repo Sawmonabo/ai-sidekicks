@@ -10,6 +10,7 @@ import { ComposerMeterStrip } from "./ComposerMeterStrip.js";
 export type ComposerToolbarProps = ComposerProps & {
   /** The session's followed context reading, which the ring draws. */
   readonly sessionContext: FollowedSessionContext;
+  readonly boundPercent?: number | undefined;
   readonly chips?: React.ReactNode;
   readonly attach?: React.ReactNode;
 };
@@ -24,6 +25,11 @@ export function ComposerToolbar(props: ComposerToolbarProps): React.JSX.Element 
   );
 
   return (
-    <ComposerMeterStrip contextReading={contextReading} chips={props.chips} attach={props.attach} />
+    <ComposerMeterStrip
+      boundPercent={props.boundPercent}
+      contextReading={contextReading}
+      chips={props.chips}
+      attach={props.attach}
+    />
   );
 }

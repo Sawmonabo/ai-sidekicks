@@ -83,6 +83,12 @@ impl<Key: Eq + Hash + Clone> KeyedReadWriteLock<Key> {
     pub fn handle_count(&self, key: &Key) -> usize {
         self.locks.handle_count(key)
     }
+
+    /// Waits until a new reader or writer joins the callers holding or waiting for this key.
+    #[cfg(any(test, feature = "test-support"))]
+    pub async fn wait_for_handles_past(&self, key: &Key, handles: usize) {
+        self.locks.wait_for_handles_past(key, handles).await;
+    }
 }
 
 impl<Key: Eq + Hash + Clone> Default for KeyedReadWriteLock<Key> {

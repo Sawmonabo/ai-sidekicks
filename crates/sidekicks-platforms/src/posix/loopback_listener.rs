@@ -24,6 +24,20 @@ pub fn bind_loopback_listener(
     port: u16,
     passes_closing_connections: bool,
 ) -> io::Result<TcpListener> {
+    // On mirrored WSL, a port the kernel picks at bind can be busy on the host at
+    // listen. Ask for another ephemeral port without retrying a specific port.
+    let mut attempts = if port == 0 { 12 } else { 1 };
+    loop {
+        match listen(port, passes_closing_connections) {
+            Err(error) if error.kind() == io::ErrorKind::AddrInUse && attempts > 1 => {
+                attempts -= 1;
+            }
+            result => return result,
+        }
+    }
+}
+
+fn listen(port: u16, passes_closing_connections: bool) -> io::Result<TcpListener> {
     #[cfg(target_os = "linux")]
     let _wildcard_guard = if passes_closing_connections {
         Some(crate::linux::loopback_listener::exclude_wildcard_holder(

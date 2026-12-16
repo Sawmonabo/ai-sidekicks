@@ -60,11 +60,8 @@ export function KeyboardPage(): ReactNode {
   // accessor as the frame so the page cannot draw a different keyboard.
   const keybindingSnapshot = useKeybindingSnapshot(keybindingOverrides);
 
-  // Read on every render, not once per visit: the registry has no change signal, and the frame
-  // registers this window's commands from an effect that runs after this page's first render, so
-  // a memo would keep the empty registry and show no rows. The frame bumps its command revision
-  // on registering, which re-renders this subtree. Bindings are live because this page
-  // changes them.
+  // The keyboard snapshot changes on every contribution, including the app's own commands
+  // registered after the page's first render.
   const commands = commandRegistry.all();
   const rows = composeKeybindingRows({
     commands,

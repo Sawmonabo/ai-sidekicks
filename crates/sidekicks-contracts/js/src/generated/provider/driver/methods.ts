@@ -1,9 +1,12 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The driver methods a client calls (`provider.model.list`, `provider.mode.list`, `provider.command.list`), their requests and replies, grouped by provider.
+// The draft lead read and the model, mode and command lists grouped by provider.
 
 import type { AgentId } from "../../agent/definition.js";
+import type { ProjectId } from "../../project.js";
+import type { SessionWaitingChange } from "../../session/controls/events.js";
+import type { PermissionLevel, SessionMode } from "../../session/controls/methods.js";
 import type { SessionId } from "../../session/id.js";
 import type { ProviderId } from "../id.js";
 import type { ProviderMode, ProviderModel } from "./capabilities.js";
@@ -33,7 +36,7 @@ export const PROVIDER_TIMEOUT_CODE = "provider.timeout" as const;
 /**
  * One installed provider's outcome in the `provider.model.list` reply: its models, or the failure
  * its catalog's read answered, so one provider's outage never hides another's models. With no
- * session named, the provider is read once, on its default account, and the outcome is that
+ * session named, the provider is read once, on its current account, and the outcome is that
  * read's: its models with that account's own mark, or its failure, a provider with no account
  * registered among them.
  */
@@ -102,8 +105,83 @@ export type ProviderModeReport =
     };
 
 /**
+ * The lead's destination and optional model pick. An existing session supplies the folder and
+ * bound account. For a draft the provider resolves the person's settings on its current account.
+ */
+export interface ProviderLeadReadRequest {
+  /**
+   * The provider the picker is reading.
+   */
+  provider: ProviderId;
+  /**
+   * The session whose current lead is being read, absent for a draft.
+   */
+  sessionId?: SessionId;
+  /**
+   * The attached project, absent for a chat.
+   */
+  projectId?: ProjectId;
+  /**
+   * The selected or remembered model.
+   */
+  modelId?: string;
+  /**
+   * The selected larger window, in tokens.
+   */
+  largerWindow?: number;
+}
+/**
+ * The lead's settings, resolved by its provider without sending a turn.
+ */
+export interface ProviderLeadReadResponse {
+  /**
+   * The model the draft opens on.
+   */
+  modelId: string;
+  /**
+   * The larger window in tokens, absent for the model's default window.
+   */
+  largerWindow?: number;
+  /**
+   * The person's effort, or `null` where the provider chooses.
+   */
+  effort: string | null;
+  /**
+   * The permission level the project starts at.
+   */
+  permissionLevel: PermissionLevel;
+  /**
+   * Whether the provider starts in Build or Plan.
+   */
+  sessionMode: SessionMode;
+  /**
+   * The levels on this account, model and system, including a temporarily unavailable sandbox.
+   */
+  modes: PermissionLevel[];
+  /**
+   * The provider's own warning when it could not read settings and chose Read-only.
+   */
+  providerWarning?: string;
+  /**
+   * The provider's reason where Sandboxed is temporarily unavailable.
+   */
+  sandboxUnavailableReason?: string;
+  /**
+   * Changes the process has yet to apply. Absent for a draft.
+   */
+  waitingChanges?: SessionWaitingChange[];
+  /**
+   * The compaction threshold, in percent of the window, or `null` until the provider reports it.
+   */
+  boundPercent: number | null;
+  /**
+   * The extra folders the person's own settings make writable in the sandbox.
+   */
+  additionalWritableFolders: string[];
+}
+/**
  * The request of `provider.model.list`: the session whose model control reads the catalog, or
- * none for each installed provider's models read once on its default account, as a page with no
+ * none for each installed provider's models read once on its current account, as a page with no
  * session reads them; no account is named.
  */
 export interface ProviderModelListRequest {
@@ -136,7 +214,7 @@ export interface ProviderReadFailure {
   providerFailureDetail?: string;
 }
 /**
- * A provider whose catalog was read: its models, with no session named those its default
+ * A provider whose catalog was read: its models, with no session named those its current
  * account's read listed.
  */
 export interface ProviderModelsListed {
@@ -242,6 +320,11 @@ export interface ProviderCommandListRequest {
 
 /** The methods of {@link PROVIDER_DRIVER_METHOD_DESCRIPTORS}, each with its kind. */
 export interface ProviderDriverMethodDescriptors {
+  readonly "provider.lead.read": {
+    readonly method: "provider.lead.read";
+    readonly procedureType: "query";
+    readonly mutating: false;
+  };
   readonly "provider.model.list": {
     readonly method: "provider.model.list";
     readonly procedureType: "query";
@@ -260,6 +343,10 @@ export interface ProviderDriverMethodDescriptors {
 }
 /** The params, result and emission types of each method of {@link PROVIDER_DRIVER_METHOD_DESCRIPTORS}. */
 export interface ProviderDriverMethodTypes {
+  readonly "provider.lead.read": {
+    readonly params: ProviderLeadReadRequest;
+    readonly result: ProviderLeadReadResponse;
+  };
   readonly "provider.model.list": {
     readonly params: ProviderModelListRequest;
     readonly result: ProviderModelListResponse;
@@ -276,6 +363,11 @@ export interface ProviderDriverMethodTypes {
 /** The driver methods a client calls: their names, how each answers, and their shapes. */
 export const PROVIDER_DRIVER_METHOD_DESCRIPTORS: ProviderDriverMethodDescriptors =
   /* @__PURE__ */ Object.freeze({
+    "provider.lead.read": /* @__PURE__ */ Object.freeze({
+      method: "provider.lead.read",
+      procedureType: "query",
+      mutating: false,
+    }),
     "provider.model.list": /* @__PURE__ */ Object.freeze({
       method: "provider.model.list",
       procedureType: "query",

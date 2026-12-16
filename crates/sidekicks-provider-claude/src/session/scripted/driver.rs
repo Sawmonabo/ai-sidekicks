@@ -3,8 +3,7 @@
 //! create.
 
 use std::collections::HashMap;
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
@@ -27,9 +26,6 @@ use sidekicks_platforms::RUNS_COMMAND_WRAPPER;
 use sidekicks_provider::bounded_poll::poll_until;
 use sidekicks_provider::command::channel::test_support::link_command_helpers;
 use sidekicks_provider::command::running_set::unbound_running_command_sets;
-use sidekicks_provider::driver::command_sandbox::{
-    CommandSandboxAvailability, MissingSandboxPrerequisite,
-};
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::params_and_results::DriverCliVersionReport;
 use sidekicks_provider::driver::mcp_server::status::McpServerStatusProducer;
@@ -73,7 +69,6 @@ use super::{
 };
 use crate::DESCRIPTOR;
 use crate::lifecycle::ClaudeDriver;
-use crate::session::permission_level::ClaudeCommandSandboxCheck;
 
 /// The statements the driver's read pool caches.
 const POOL_STATEMENT_CAPACITY: usize = 16;
@@ -324,27 +319,7 @@ impl SessionRelaunchListener for RecordedRelaunches {
     }
 }
 
-/// A command sandbox check that answers the sandbox cannot start, on every system.
-#[expect(
-    clippy::unnecessary_wraps,
-    reason = "the check's signature is the driver's, whose production check can fail"
-)]
-pub(crate) fn sandbox_cannot_run(
-    _environment: &[(String, String)],
-    _working_folder: &Path,
-) -> io::Result<CommandSandboxAvailability> {
-    Ok(CommandSandboxAvailability::CannotRun(
-        MissingSandboxPrerequisite::NoSandbox,
-    ))
-}
-
 impl ScriptedDriver {
-    /// The driver whose accounts run on Claude Code's default folder in the fixture's home, and
-    /// whose command sandbox cannot start.
-    pub(crate) fn new() -> Self {
-        Self::with_account_folders_and_sandbox_check(None, sandbox_cannot_run)
-    }
-
     /// Records running commands and installs the real helper links where Claude Code uses
     /// a channel.
     pub(crate) fn register_running_commands(&self) {
@@ -360,22 +335,8 @@ impl ScriptedDriver {
             .expect("the running commands register once");
     }
 
-    /// The driver whose accounts run on `account_folders`, else on Claude Code's default folder in
-    /// the fixture's home, and whose command sandbox answers as `sandbox_check` does.
-    pub(crate) fn with_account_folders_and_sandbox_check(
-        account_folders: Option<ProviderAccountFolders>,
-        sandbox_check: ClaudeCommandSandboxCheck,
-    ) -> Self {
-        Self::build(account_folders, sandbox_check, true)
-    }
-
-    // The driver over `account_folders` and `sandbox_check`, its callback tool host registered
-    // where `is_host_registered`.
-    fn build(
-        account_folders: Option<ProviderAccountFolders>,
-        sandbox_check: ClaudeCommandSandboxCheck,
-        is_host_registered: bool,
-    ) -> Self {
+    /// A driver whose account folders live inside the fixture's home.
+    pub(crate) fn new() -> Self {
         let folder = tempfile::tempdir().expect("the test makes a temporary folder");
         let database = TestDatabase::new(schema_parts());
         drop(
@@ -418,10 +379,10 @@ impl ScriptedDriver {
         let default_folder = home.join(".claude");
         let contexts = Arc::new(FolderContexts {
             work: work.clone(),
-            account_folders: account_folders.unwrap_or(ProviderAccountFolders {
+            account_folders: ProviderAccountFolders {
                 configuration_folder: default_folder.clone(),
                 credential_store_folder: default_folder,
-            }),
+            },
             accounts: Arc::clone(&accounts),
         });
         ports
@@ -435,12 +396,10 @@ impl ScriptedDriver {
         let recording = Arc::new(RecordingPorts::default());
         let usage = Arc::new(RecordingUsage::default());
         let relaunches = Arc::new(RecordedRelaunches::default());
-        if is_host_registered {
-            ports
-                .callback_tool_host
-                .register(test_callback_tool_host())
-                .expect("the host registers once");
-        }
+        ports
+            .callback_tool_host
+            .register(test_callback_tool_host())
+            .expect("the host registers once");
         register_scripted_ports(ports, &recording);
         ports
             .usage
@@ -463,15 +422,12 @@ impl ScriptedDriver {
             .inbound_dispatch
             .register(Arc::clone(&dispatch))
             .expect("the inbound dispatch registers once");
-        // The command sandbox answers as the test sets it, so its outcome is the same wherever it
-        // runs.
         let driver = ClaudeDriver::with_engine(
             &base,
             starts.clone(),
             starts.keychain.sign_in_move(),
             &host,
             &dispatch,
-            sandbox_check,
         )
         .expect("the session pieces compose");
         Self {

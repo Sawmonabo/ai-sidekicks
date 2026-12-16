@@ -17,7 +17,7 @@ pub const RUN_CHECKOUT_STATEMENT_CAPACITY: usize = 1;
 // The run's checkout and the place, mount and lineage of the repository it was mounted from, by its
 // execution context, whatever the mount's state.
 const SELECT_RUN_CHECKOUT_SQL: &str = "SELECT context.execution_root, context.checkout_root,
-       mount.place, mount.id, mount.lineage_id
+       mount.place, mount.id, mount.lineage_id, context.git_common_dir IS NULL
   FROM run_execution_contexts AS context
   JOIN workspaces AS workspace ON workspace.id = context.workspace_id
   JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
@@ -36,6 +36,8 @@ pub struct RunCheckout {
     pub repo_mount_id: RepoMountId,
     /// That mount's lineage, which the checkout's capture folder is named for.
     pub lineage_id: RepoMountId,
+    /// Whether the run started before the project had Git.
+    pub is_plain: bool,
 }
 
 /// The checkout the run `run_key` names works in, an agent run's or a workflow run's, `None` for a
@@ -53,6 +55,7 @@ pub fn read_run_checkout(
                 place: place_column(row, 2)?,
                 repo_mount_id: text_column(row, 3, |text| RepoMountId::new(&text))?,
                 lineage_id: text_column(row, 4, |text| RepoMountId::new(&text))?,
+                is_plain: row.get(5)?,
             })
         })
         .optional()

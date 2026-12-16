@@ -31,7 +31,6 @@
 //! - The projects list reads each project's folder from the health a mount's last pass read, and
 //!   is told when a pass finds the folder gone or back (see `project_folder`).
 
-use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::path::{Path, PathBuf};
@@ -44,7 +43,7 @@ use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::repo::folders::RepoMountRootResolutionReason;
 use sidekicks_contracts::repo::mount::{
-    CapturesHeld, RepoMountHealth, RepoMountId, RepoMountState, WorkspaceState,
+    CapturesHeld, RepoMountHealth, RepoMountId, RepoMountState, VcsType, WorkspaceState,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -56,8 +55,9 @@ use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::{optional_text_column, place_column, text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_text_column, place_column, text_column,
+};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::appender::{SessionEventEmitError, SessionEventLinkage};
 use tokio::sync::broadcast;
@@ -84,6 +84,8 @@ use crate::trust_envelope::{components_equal, is_contained_within};
 pub(crate) mod current_verdict;
 pub(crate) mod first_verdict;
 mod hold_change;
+mod initialize;
+pub use initialize::GitInitializationError;
 mod project_folder;
 mod verdict;
 
@@ -98,20 +100,9 @@ static ATTACHED_MOUNT_COLUMNS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT id, canonical_root, place, json_extract(metadata, '{COMMON_DIR_METADATA_PATH}'),
         json_extract(metadata, '{ROOT_COMMIT_METADATA_PATH}') IS NOT NULL,
-        json_extract(metadata, '{REPLACED_REPO_MOUNT_METADATA_PATH}'), project_id
+        json_extract(metadata, '{REPLACED_REPO_MOUNT_METADATA_PATH}'), project_id, vcs_type
    FROM repo_mounts
   WHERE state = '{}'",
-        <&'static str>::from(RepoMountState::Attached)
-    )
-});
-
-// The first commit of an attached mount that recorded none, written only while it has none.
-static RECORD_ROOT_COMMIT_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        "UPDATE repo_mounts
-    SET metadata = json_set(metadata, '{ROOT_COMMIT_METADATA_PATH}', @root_commit)
-  WHERE id = @repo_mount_id AND state = '{}'
-    AND json_extract(metadata, '{ROOT_COMMIT_METADATA_PATH}') IS NULL",
         <&'static str>::from(RepoMountState::Attached)
     )
 });
@@ -216,6 +207,9 @@ pub enum MountHealthReadError {
 /// Why one mount's pass did not tell every session on it what it found.
 #[derive(Debug, thiserror::Error)]
 pub enum MountPassFailure {
+    /// A repository added to a plain folder could not be adopted.
+    #[error(transparent)]
+    Git(#[from] GitInitializationError),
     /// The mount's rows could not be read.
     #[error("repo mount {repo_mount_id}: its rows could not be read")]
     Read {
@@ -320,6 +314,7 @@ struct AttachedMount {
     place: Option<Place>,
     common_dir_anchor: Option<PathBuf>,
     has_root_commit: bool,
+    vcs_type: VcsType,
     // The mount a re-attach or a move replaced with this one, while its first verdict is owed.
     replaced_repo_mount_id: Option<RepoMountId>,
     // The project the mount serves; `None` for a chat's managed mount.
@@ -371,6 +366,7 @@ pub struct RepoMountHealthReprobe {
     mounts: Mutex<HashMap<RepoMountId, MountMemory>>,
     // Each project whose folder a pass found gone, or back.
     folder_changes: broadcast::Sender<ProjectId>,
+    git_changes: broadcast::Sender<RepoMountId>,
 }
 
 impl RepoMountHealthReprobe {
@@ -397,6 +393,7 @@ impl RepoMountHealthReprobe {
             pass_requests: AtomicU64::new(0),
             mounts: Mutex::new(HashMap::new()),
             folder_changes: broadcast::channel(FOLDER_CHANGE_CAPACITY).0,
+            git_changes: broadcast::channel(FOLDER_CHANGE_CAPACITY).0,
         }
     }
 
@@ -610,7 +607,11 @@ impl RepoMountHealthReprobe {
         } else {
             Ok(())
         };
-        let recorded = if verdict.is_root_healthy() {
+        let recorded = if verdict.is_root_healthy() && mount.vcs_type == VcsType::None {
+            self.adopt_git_if_present(&mount)
+                .await
+                .map_err(MountPassFailure::from)
+        } else if verdict.is_root_healthy() {
             self.record_root_commit(&mount).await
         } else {
             Ok(())
@@ -657,41 +658,6 @@ impl RepoMountHealthReprobe {
                 Err(error)
             }
         }
-    }
-
-    // Records the first commit of a healthy project mount that recorded none, once its repository
-    // has one; a managed mount has no repository identity to keep.
-    async fn record_root_commit(&self, mount: &AttachedMount) -> Result<(), MountPassFailure> {
-        if mount.has_root_commit || mount.common_dir_anchor.is_none() || self.stop.is_cancelled() {
-            return Ok(());
-        }
-        let repo_mount_id = mount.id;
-        let Some(root_commit) = self
-            .resolver
-            .read_root_commit(mount.place.as_ref(), &mount.canonical_root)
-            .await
-            .map_err(|source| MountPassFailure::RootCommitRead {
-                repo_mount_id,
-                source,
-            })?
-        else {
-            return Ok(());
-        };
-        self.writer
-            .write(vec![WriteStatement {
-                sql: Cow::Borrowed(RECORD_ROOT_COMMIT_SQL.as_str()),
-                bindings: StatementBindings::Named(vec![
-                    text_binding("@repo_mount_id", repo_mount_id.text().as_str()),
-                    text_binding("@root_commit", &root_commit),
-                ]),
-                expected_row_count: None,
-            }])
-            .await
-            .map(drop)
-            .map_err(|source| MountPassFailure::RootCommitWrite {
-                repo_mount_id,
-                source,
-            })
     }
 
     // The mount's health, waiting on its probe for the git runner's bound; `None` when there is no
@@ -834,6 +800,7 @@ fn attached_mount_of(row: &Row<'_>) -> rusqlite::Result<AttachedMount> {
         place: place_column(row, 2)?,
         common_dir_anchor: row.get::<_, Option<String>>(3)?.map(PathBuf::from),
         has_root_commit: row.get(4)?,
+        vcs_type: text_column(row, 7, closed_word)?,
         replaced_repo_mount_id: optional_text_column(row, 5, |text| RepoMountId::new(&text))?,
         project_id: optional_text_column(row, 6, |text| ProjectId::new(&text))?,
     })

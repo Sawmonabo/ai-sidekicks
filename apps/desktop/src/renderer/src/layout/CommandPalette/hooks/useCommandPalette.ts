@@ -26,12 +26,8 @@ import {
   type CommandResultGroup,
   type PaletteListRow,
 } from "../group-results.js";
-import {
-  runLatchedCommand,
-  type LatchedPaletteScope,
-  type PaletteInvocationRefusal,
-  type PaletteRowPressOutcome,
-} from "../latch.js";
+import type { CommandFolder } from "#renderer/registries/commands/definition.js";
+import { capturePaletteScope, type LatchedPaletteScope } from "../latch.js";
 
 /** What the mount hands the palette overlay: the registry, the live context, and the acts. */
 export interface CommandPaletteProps {
@@ -49,8 +45,8 @@ export interface CommandPaletteProps {
   readonly bindings?: KeybindingTable;
   /** What these commands act on. Read once at open, together with `context`, as one reading. */
   readonly scopeLabel?: string | undefined;
-  /** Bump to recompute results after late registration; React cannot see a registry change. */
-  readonly revision?: number;
+  /** A folder targeted by the session's palette, captured alongside its commands. */
+  readonly folder?: CommandFolder | undefined;
   /** Where popups portal. The frame's overlay root; `undefined` is its own window's body. */
   readonly overlayContainer?: HTMLElement | null;
 }
@@ -65,9 +61,8 @@ export interface CommandPaletteState {
   readonly results: readonly CommandSearchResult[];
   readonly capturedScopeLabel: string | undefined;
   readonly capturedContext: WhenClauseContext;
-  readonly invocationRefusal: PaletteInvocationRefusal | undefined;
   readonly inputRef: React.RefObject<HTMLInputElement | null>;
-  readonly runResult: (result: CommandSearchResult) => PaletteRowPressOutcome;
+  readonly runResult: (result: CommandSearchResult) => void;
   readonly highlightResult: (
     highlighted: CommandSearchResult | undefined,
     details: Combobox.Root.HighlightEventDetails,
@@ -79,43 +74,23 @@ export interface CommandPaletteState {
 
 /** Owns the palette's state, effects and derivations; the component only renders the result. */
 export function useCommandPalette(props: CommandPaletteProps): CommandPaletteState {
-  const { registry, context, open, onOpenChange, scopeLabel, revision } = props;
+  const { registry, context, open, onOpenChange, scopeLabel, folder } = props;
   const ownerWindow = useOwnerWindow();
 
   const [query, setQuery] = useState("");
-  const [invocationRefusal, setInvocationRefusal] = useState<PaletteInvocationRefusal | undefined>(
-    undefined,
-  );
   const inputRef = useRef<HTMLInputElement | null>(null);
   const rowWindowRef = useRef<RowWindow | null>(null);
 
-  // The label and context, latched at the open transition. Adjusted during render, not in an
-  // effect, so the first frame of an open palette never shows the last open's scope. Both are
-  // retained on close so the closing frame renders what the open one did.
-  const [latchedScope, setLatchedScope] = useState<LatchedPaletteScope>({
-    wasOpen: open,
-    scopeLabel,
-    context,
-  });
-  if (latchedScope.wasOpen !== open) {
-    setLatchedScope(
-      open
-        ? { wasOpen: open, scopeLabel, context }
-        : { wasOpen: open, scopeLabel: latchedScope.scopeLabel, context: latchedScope.context },
-    );
-  }
-  const capturedScopeLabel = open ? latchedScope.scopeLabel : undefined;
-  const capturedContext = latchedScope.context;
-
-  const matcher = useFuzzyMatcher();
-  const results = useMemo(
-    // Gated on `open`: a closed palette ranks nothing and returns one frozen array, so route
-    // changes cost nothing while it is closed. Searches the captured context, which does not move.
-    () => (open ? registry.search(query, capturedContext) : NO_RESULTS),
-    // `revision` and the matcher's state are dependencies with no use in the body: the signals
-    // that the registry changed and that the matcher started to score.
-    [open, registry, query, capturedContext, revision, matcher.state],
+  // Capture during the opening render. A query change searches the same commands even if a
+  // contributor withdraws a row. Release the captured handlers and folder when the palette closes.
+  const [scope, setScope] = useState<LatchedPaletteScope | undefined>(() =>
+    open ? capturePaletteScope(registry, context, scopeLabel, folder) : undefined,
   );
+  if (open !== (scope !== undefined)) {
+    setScope(open ? capturePaletteScope(registry, context, scopeLabel, folder) : undefined);
+  }
+  const matcher = useFuzzyMatcher();
+  const results = useMemo(() => scope?.search(query) ?? NO_RESULTS, [scope, query, matcher.state]);
   const groups = useMemo(() => groupResults(results), [results]);
   const { rows, rowIndexByItemIndex } = useMemo(() => paletteRowsFromGroups(groups), [groups]);
 
@@ -125,25 +100,15 @@ export function useCommandPalette(props: CommandPaletteProps): CommandPaletteSta
   useEffect(() => {
     if (!open) {
       setQuery("");
-      // The refusal is about one press against one captured reading, so it does not carry over.
-      setInvocationRefusal(undefined);
     }
   }, [open]);
 
   const runResult = useCallback(
-    (result: CommandSearchResult): PaletteRowPressOutcome => {
-      // Invoke first, close second: whether to close depends on whether the command ran.
-      const refusal = runLatchedCommand(registry, result.command.id, capturedContext);
-      if (refusal === undefined) {
-        setInvocationRefusal(undefined);
-        onOpenChange(false);
-        return "ran";
-      }
-      // The rows stay on screen (see the row's `onClick`), so the refusal shows inline.
-      setInvocationRefusal(refusal);
-      return "refused";
+    (result: CommandSearchResult): void => {
+      onOpenChange(false);
+      queueMicrotask(() => scope?.run(result));
     },
-    [onOpenChange, registry, capturedContext],
+    [onOpenChange, scope],
   );
 
   // Warm the highlighted row, not the hover: the highlight is where intent is legible before the
@@ -206,9 +171,8 @@ export function useCommandPalette(props: CommandPaletteProps): CommandPaletteSta
     rows,
     rowWindowRef,
     results,
-    capturedScopeLabel,
-    capturedContext,
-    invocationRefusal,
+    capturedScopeLabel: scope?.scopeLabel,
+    capturedContext: scope?.context ?? context,
     inputRef,
     runResult,
     highlightResult,

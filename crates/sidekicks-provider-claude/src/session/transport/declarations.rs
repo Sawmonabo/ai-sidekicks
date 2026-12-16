@@ -15,6 +15,7 @@ use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use uuid::Uuid;
 
 use crate::event_normalizer::ClaudeSubagentLifecycleSignal;
+use crate::session::transport::control::ClaudePermissionMode;
 
 /// A fast-mode declaration as sent: `fast_mode_state` and `fast_mode_disabled_reason`, as the
 /// `initialize` reply and each `system/init` report them; `None` where the frame carries none.
@@ -29,6 +30,8 @@ pub(crate) struct ClaudeFastModeDeclaration {
 /// The `system/init` declaration, as sent and whole.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClaudeHandshakeDeclaration {
+    /// Whether the process runs this turn's commands in its sandbox.
+    pub(crate) sandbox_enabled: Option<bool>,
     /// The fast mode it reports.
     pub(crate) fast_mode: ClaudeFastModeDeclaration,
     /// `slash_commands`: invocable here, names without a leading `/`.
@@ -66,6 +69,10 @@ pub(crate) struct ClaudeOfferedModel {
 /// process offers, the commands it lists, and the agents it offers.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ClaudeInitializeDeclaration {
+    /// The permission mode Claude Code started in, where it names one we know.
+    pub(crate) current_permission_mode: Option<ClaudePermissionMode>,
+    /// Whether Claude Code started with its command sandbox enabled.
+    pub(crate) sandbox_enabled: Option<bool>,
     /// The fast mode it reports.
     pub(crate) fast_mode: ClaudeFastModeDeclaration,
     /// The models, in its order.

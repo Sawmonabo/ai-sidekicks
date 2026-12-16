@@ -43,8 +43,15 @@ export const WORKFLOW_NOTICE_STREAM: Subscription<"workflow.subscribe"> = "workf
 /** The subscription name for the sessions on this machine: the list, then each change to it. */
 export const SESSION_LIST_STREAM: Subscription<"session.subscribe"> = "session.subscribe";
 
+/** The current attention items across the machine or within the requested session. */
+export const ATTENTION_STREAM: Subscription<"attention.subscribe"> = "attention.subscribe";
+
 /** The subscription name for the machine's projects: the whole list, then again on each change. */
 export const PROJECT_LIST_STREAM: Subscription<"project.subscribe"> = "project.subscribe";
+
+/** The full state of one project's clone, including progress and any question awaiting an answer. */
+export const PROJECT_CLONE_STREAM: Subscription<"project.clone.subscribe"> =
+  "project.clone.subscribe";
 
 /** The subscription name for a session's shells: the whole list, then again on each change. */
 export const TERMINAL_LIST_STREAM: Subscription<"terminal.subscribe"> = "terminal.subscribe";
@@ -95,7 +102,9 @@ export type DaemonStream =
   | typeof PROVIDER_NOTICE_STREAM
   | typeof WORKFLOW_NOTICE_STREAM
   | typeof SESSION_LIST_STREAM
+  | typeof ATTENTION_STREAM
   | typeof PROJECT_LIST_STREAM
+  | typeof PROJECT_CLONE_STREAM
   | typeof TERMINAL_LIST_STREAM
   | typeof TERMINAL_OUTPUT_STREAM
   | typeof AGENT_LIST_STREAM

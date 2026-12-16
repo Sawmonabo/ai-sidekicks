@@ -3,10 +3,8 @@
 //! `model/list` pages driven to their end into the picker's models.
 
 use std::collections::HashSet;
-use std::future::Future;
 
 use serde::Deserialize;
-use serde_json::value::RawValue;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::capabilities::{ProviderModel, find_provider_model_row};
 use sidekicks_contracts::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
@@ -41,8 +39,8 @@ const CODEX_MODEL_CATALOG_MAX_PAGES: usize = 20;
 /// The most rows, hidden ones included, a catalog read keeps across its pages.
 const CODEX_MODEL_CATALOG_MAX_ROWS: usize = 1000;
 
-/// The name the catalog gives the tier that speeds output up; the tier's id is free-form.
-const CODEX_FAST_TIER_NAME: &str = "Fast";
+/// The request value Codex uses for fast output.
+const CODEX_FAST_TIER_ID: &str = "priority";
 
 /// One catalog model text: an id, a name, a tier id or an effort.
 type CatalogText = FreeFormText<PROVIDER_WIRE_TOKEN_MAX_LEN>;
@@ -66,12 +64,16 @@ struct RowPlace {
 
 /// The `model/list` catalog read so far, page by page: the visible rows as models, every id seen,
 /// hidden rows included, and every cursor a page answered, each bounded by the read's limits.
-pub(crate) struct CodexModelCatalogReader {
+struct CodexModelCatalogReader {
     provider: ProviderId,
     models: Vec<ProviderModel>,
+    // When resolving a pick, read its effort on the same page as the model.
+    selected_model: Option<CatalogText>,
+    selected_effort: Option<CatalogText>,
     seen_ids: HashSet<String>,
     seen_cursors: CodexPageCursors,
     pages_read: usize,
+    rows_read: usize,
 }
 
 /// Reads the capabilities of the build `version` describes: probes that same build through
@@ -93,53 +95,56 @@ pub(crate) async fn read_codex_capabilities(
     .await
 }
 
-/// Reads Codex's whole model catalog, asking `request_page` for each `model/list` result's JSON,
-/// first with no cursor and then with each cursor a page answers, until a page answers none.
-/// Fails with the first page request's failure, or as [`CodexModelCatalogReader::read_page`]
-/// fails, at most 20 pages in; never answers a short catalog.
-pub(crate) async fn read_codex_model_catalog<Page, PageReply>(
-    mut request_page: Page,
-    diagnostics: &mut OnceReportedDiagnostics,
-) -> Result<Vec<ProviderModel>, DriverError>
-where
-    Page: FnMut(Option<String>) -> PageReply,
-    PageReply: Future<Output = Result<Box<RawValue>, DriverError>>,
-{
-    let mut reader = CodexModelCatalogReader::default();
-    let mut cursor = None;
-    loop {
-        let reply = request_page(cursor).await?;
-        cursor = reader.read_page(reply.get(), diagnostics)?;
-        if cursor.is_none() {
-            return Ok(reader.into_models());
-        }
-    }
-}
-
-/// Reads the whole model catalog of the service `connection` reaches, as
-/// [`read_codex_model_catalog`] does; a fault in a row is reported again on each read. Fails as
-/// that read does.
+/// The visible models on this service. Fails on a failed request or unreadable page.
 pub(crate) async fn read_codex_service_model_catalog(
     connection: &CodexAppServerConnection,
 ) -> Result<Vec<ProviderModel>, DriverError> {
+    Ok(read_catalog(connection, None).await?.models)
+}
+
+/// The selected model and its default effort, using the catalog's default row only where no
+/// model was selected. Fails on an unreadable catalog or a missing default when one is needed.
+pub(crate) async fn read_codex_lead_model(
+    connection: &CodexAppServerConnection,
+    selected: Option<CatalogText>,
+    effort: Option<CatalogText>,
+) -> Result<(CatalogText, Option<CatalogText>), DriverError> {
+    if let (Some(model), Some(effort)) = (&selected, &effort) {
+        return Ok((model.clone(), Some(effort.clone())));
+    }
+    let catalog = read_catalog(connection, selected).await?;
+    let Some(model) = catalog.selected_model else {
+        return Err(catalog.unreadable("the catalog names no default model"));
+    };
+    Ok((model, effort.or(catalog.selected_effort)))
+}
+
+async fn read_catalog(
+    connection: &CodexAppServerConnection,
+    selected_model: Option<CatalogText>,
+) -> Result<CodexModelCatalogReader, DriverError> {
+    let mut reader = CodexModelCatalogReader {
+        selected_model,
+        ..CodexModelCatalogReader::default()
+    };
     let mut diagnostics = OnceReportedDiagnostics::default();
-    read_codex_model_catalog(
-        |cursor| async move {
-            connection
-                .request(
-                    MODEL_LIST_METHOD,
-                    &ModelListParams {
-                        cursor,
-                        include_hidden: None,
-                        limit: None,
-                    },
-                )
-                .await
-                .map_err(DriverError::from)
-        },
-        &mut diagnostics,
-    )
-    .await
+    let mut cursor = None;
+    loop {
+        let reply = connection
+            .request(
+                MODEL_LIST_METHOD,
+                &ModelListParams {
+                    cursor,
+                    include_hidden: None,
+                    limit: None,
+                },
+            )
+            .await?;
+        cursor = reader.read_page(reply.get(), &mut diagnostics)?;
+        if cursor.is_none() {
+            return Ok(reader);
+        }
+    }
 }
 
 /// `model`'s row in a Codex catalog, `None` for a model it does not list. `model/list` lists each
@@ -152,12 +157,9 @@ pub(crate) fn find_codex_model_row<'catalog>(
 }
 
 impl CodexModelCatalogReader {
-    /// Reads one `model/list` result's JSON text and keeps its visible rows, answering the next
-    /// page's cursor or `None` on the last page. Fails with [`DriverError::ModelCatalogUnreadable`]
-    /// for a result with no `data` array, a row that is not an object, a row with no readable
-    /// `id` or `displayName`, an id listed twice, a cursor an earlier page already answered, a row
-    /// past the 1,000th or a cursor on the 20th page.
-    pub(crate) fn read_page(
+    /// Keeps readable rows up to the first repeated cursor or read limit. Fails only if the
+    /// page itself is unreadable or missing its data array.
+    fn read_page(
         &mut self,
         reply: &str,
         diagnostics: &mut OnceReportedDiagnostics,
@@ -175,67 +177,71 @@ impl CodexModelCatalogReader {
                 page,
                 row: index + 1,
             };
-            self.read_row(row, place, diagnostics)?;
+            if self.rows_read == CODEX_MODEL_CATALOG_MAX_ROWS {
+                self.report_catalog_fault(
+                    diagnostics,
+                    "data",
+                    place,
+                    None,
+                    "the catalog reached the row limit, keeping the rows already read",
+                );
+                return Ok(None);
+            }
+            self.rows_read += 1;
+            if let Err(reason) = self.read_row(row, place, diagnostics) {
+                self.report_catalog_fault(diagnostics, "data[]", place, None, reason);
+            }
         }
         self.pages_read = page;
-        let next = self
-            .seen_cursors
-            .next(MODEL_LIST_METHOD, next_cursor)
-            .map_err(|_repeated| {
-                self.unreadable(&format!(
-                    "page {page} answers a cursor an earlier page already answered"
-                ))
-            })?;
-        let Some(cursor) = next else {
-            return Ok(None);
+        let place = RowPlace {
+            page,
+            row: rows.len(),
         };
-        if page == CODEX_MODEL_CATALOG_MAX_PAGES {
-            return Err(self.past_limits(page));
+        match self.seen_cursors.next(MODEL_LIST_METHOD, next_cursor) {
+            Ok(None) => Ok(None),
+            Ok(Some(cursor)) if page < CODEX_MODEL_CATALOG_MAX_PAGES => Ok(Some(cursor)),
+            Ok(Some(_)) => {
+                self.report_catalog_fault(
+                    diagnostics,
+                    "nextCursor",
+                    place,
+                    None,
+                    "the catalog reached the page limit, keeping the rows already read",
+                );
+                Ok(None)
+            }
+            Err(_) => {
+                self.report_catalog_fault(
+                    diagnostics,
+                    "nextCursor",
+                    place,
+                    None,
+                    "the catalog repeated a cursor, keeping the rows already read",
+                );
+                Ok(None)
+            }
         }
-        Ok(Some(cursor))
     }
 
-    /// The models of every page read, in the catalog's order.
-    pub(crate) fn into_models(self) -> Vec<ProviderModel> {
-        self.models
-    }
-
-    // Reads one row: a hidden one is only counted against duplicates; a visible one becomes a
-    // model, its optional members read as absent where they cannot be read.
     fn read_row(
         &mut self,
         row: &Value,
         place: RowPlace,
         diagnostics: &mut OnceReportedDiagnostics,
-    ) -> Result<(), DriverError> {
-        let RowPlace { page, row: index } = place;
-        let Some(row) = row.as_object() else {
-            return Err(self.unreadable(&format!("row {index} of page {page} is not an object")));
-        };
-        if self.seen_ids.len() == CODEX_MODEL_CATALOG_MAX_ROWS {
-            return Err(self.past_limits(page));
-        }
-        let Some(id) = read_catalog_text(row, "id") else {
-            return Err(
-                self.unreadable(&format!("row {index} of page {page} has no readable `id`"))
-            );
-        };
-        // The catalog has no alias, so an id listed twice is a malformed reply.
+    ) -> Result<(), &'static str> {
+        let row = row
+            .as_object()
+            .ok_or("skipping a row that is not an object")?;
+        let id =
+            read_catalog_text(row, "id").ok_or("skipping a row with an unreadable model id")?;
         if !self.seen_ids.insert(id.as_str().to_owned()) {
-            return Err(self.unreadable(&format!(
-                "row {index} of page {page} lists the model {:?} a second time",
-                id.as_str()
-            )));
+            return Err("skipping a duplicate model id");
         }
         if row.get("hidden") == Some(&Value::Bool(true)) {
             return Ok(());
         }
-        let Some(name) = read_catalog_text(row, "displayName") else {
-            return Err(self.unreadable(&format!(
-                "row {index} of page {page}, the model {:?}, has no readable `displayName`",
-                id.as_str()
-            )));
-        };
+        let name = read_catalog_text(row, "displayName")
+            .ok_or("skipping a row with an unreadable display name")?;
         let (tier_ids, fast) = self.read_service_tiers(row, &id, place, diagnostics);
         // Absent, not empty, when the model publishes no tier: it has no speed selection. The
         // standard level leads so a person can ask for it back, never doubled.
@@ -247,6 +253,15 @@ impl CodexModelCatalogReader {
                 .collect()
         });
         let effort_levels = self.read_effort_levels(row, &id, place, diagnostics);
+        let is_default = row.get("isDefault") == Some(&Value::Bool(true));
+        if self
+            .selected_model
+            .as_ref()
+            .map_or(is_default, |selected| selected == &id)
+        {
+            self.selected_model = Some(id.clone());
+            self.selected_effort = read_catalog_text(row, "defaultReasoningEffort");
+        }
         self.models.push(ProviderModel {
             id,
             name,
@@ -257,8 +272,7 @@ impl CodexModelCatalogReader {
             fast,
             // A larger window is read from the catalog dump, which adds its own row for it.
             larger_window: false,
-            // Copied as the catalog marks it; anything but `true` marks nothing.
-            is_default: row.get("isDefault") == Some(&Value::Bool(true)),
+            is_default,
             context_window: None,
         });
         Ok(())
@@ -274,25 +288,41 @@ impl CodexModelCatalogReader {
         diagnostics: &mut OnceReportedDiagnostics,
     ) -> (Vec<CatalogText>, bool) {
         let mut tier_ids = Vec::new();
-        let mut fast = false;
-        let tiers = match row.get("serviceTiers") {
-            None | Some(Value::Null) => return (tier_ids, fast),
+        let mut fast = match row.get("additionalSpeedTiers") {
+            Some(Value::Array(tiers)) => tiers.iter().any(|tier| tier.as_str() == Some("fast")),
+            None | Some(Value::Null) => false,
+            Some(_) => {
+                self.report_unreadable_member(diagnostics, "additionalSpeedTiers", id, place);
+                false
+            }
+        };
+        let tiers: &[Value] = match row.get("serviceTiers") {
+            None | Some(Value::Null) => &[],
             Some(Value::Array(tiers)) => tiers,
             Some(_) => {
                 self.report_unreadable_member(diagnostics, "serviceTiers", id, place);
-                return (tier_ids, fast);
+                &[]
             }
         };
         for tier in tiers {
-            let readable = tier
+            let Some(tier_id) = tier
                 .as_object()
-                .and_then(|tier| read_catalog_text(tier, "id").map(|tier_id| (tier, tier_id)));
-            let Some((tier, tier_id)) = readable else {
+                .and_then(|tier| read_catalog_text(tier, "id"))
+            else {
                 self.report_unreadable_member(diagnostics, "serviceTiers[]", id, place);
                 continue;
             };
-            fast |= tier.get("name").and_then(Value::as_str) == Some(CODEX_FAST_TIER_NAME);
-            tier_ids.push(tier_id);
+            if tier_id.as_str() == CODEX_FAST_TIER_ID {
+                fast = true;
+            } else {
+                tier_ids.push(tier_id);
+            }
+        }
+        if fast {
+            tier_ids.push(
+                CatalogText::new(CODEX_FAST_TIER_ID.to_owned())
+                    .expect("the fast tier id fits the catalog"),
+            );
         }
         (tier_ids, fast)
     }
@@ -341,35 +371,40 @@ impl CodexModelCatalogReader {
         id: &CatalogText,
         place: RowPlace,
     ) {
+        self.report_catalog_fault(
+            diagnostics,
+            member,
+            place,
+            Some(id),
+            "the model keeps its other settings, skipping the unreadable member",
+        );
+    }
+
+    fn report_catalog_fault(
+        &self,
+        diagnostics: &mut OnceReportedDiagnostics,
+        member: &str,
+        place: RowPlace,
+        id: Option<&CatalogText>,
+        reason: &str,
+    ) {
+        let mut details = Map::from_iter([
+            ("page".to_owned(), Value::from(place.page)),
+            ("row".to_owned(), Value::from(place.row)),
+        ]);
+        if let Some(id) = id {
+            details.insert("modelId".to_owned(), Value::from(id.as_str()));
+        }
         diagnostics.report(&DriverDiagnosticRecord {
             provider: self.provider.clone(),
             provider_account_id: None,
             kind: DriverDiagnosticKind::ModelCatalogMemberUnreadable,
             raw_wire_type: Some(format!("{MODEL_LIST_METHOD}:{member}")),
-            disposition_reason: format!(
-                "the catalog row's `{member}` could not be read, so the model reads it as absent; \
-                 the row and the rest of the catalog stand"
-            ),
-            details: Map::from_iter([
-                ("modelId".to_owned(), Value::from(id.as_str())),
-                ("page".to_owned(), Value::from(place.page)),
-                ("row".to_owned(), Value::from(place.row)),
-            ]),
+            disposition_reason: reason.to_owned(),
+            details,
         });
     }
 
-    // The fault of a catalog that runs past the pages or rows a read takes, naming the pages
-    // reached and the rows read.
-    fn past_limits(&self, pages: usize) -> DriverError {
-        self.unreadable(&format!(
-            "the catalog runs past {CODEX_MODEL_CATALOG_MAX_PAGES} pages or \
-             {CODEX_MODEL_CATALOG_MAX_ROWS} rows: {pages} pages and {} rows read",
-            self.seen_ids.len()
-        ))
-    }
-
-    // The whole catalog's fault, naming the row, the cursor or the counts in `detail`, which is
-    // bounded, since a cursor or an id is the service's own text.
     fn unreadable(&self, detail: &str) -> DriverError {
         DriverError::from(ModelCatalogUnreadable {
             provider: self.provider.clone(),
@@ -384,9 +419,12 @@ impl Default for CodexModelCatalogReader {
         Self {
             provider: DESCRIPTOR.provider_id(),
             models: Vec::new(),
+            selected_model: None,
+            selected_effort: None,
             seen_ids: HashSet::new(),
             seen_cursors: CodexPageCursors::default(),
             pages_read: 0,
+            rows_read: 0,
         }
     }
 }

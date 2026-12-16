@@ -8,8 +8,8 @@ import {
   MACHINE_SETTINGS_DEFAULTS,
   type MachineSettings,
 } from "@ai-sidekicks/contracts/machine/settings";
-import type { MachineSettingsBinding } from "../machine/hooks/useMachineSettings.js";
-import type { MachineSettingsMember } from "../machine/snapshot.js";
+import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
+import type { MachineSettingsMember } from "#renderer/services/machine-settings/snapshot.js";
 import type { SettingsControl } from "../types.js";
 import { MachineSettingRow } from "./MachineSettingRow.js";
 import { PreferenceToggleRow } from "./PreferenceToggleRow.js";

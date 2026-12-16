@@ -4,7 +4,6 @@
 // `callDaemon`, so each reply is parsed against its method's registered shape; a refusal rejects
 // the read and becomes its failed state.
 
-import type { ProviderAccountListResponse } from "@ai-sidekicks/contracts/provider/account/record";
 import type { WorkflowDefinitionListResponse } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import type { WorkflowRunAttentionListResponse } from "@ai-sidekicks/contracts/workflow/run/attention";
@@ -18,10 +17,8 @@ import type { WorkflowRunReadResponse } from "@ai-sidekicks/contracts/workflow/r
 import type { Clock } from "#renderer/lib/clock.js";
 import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
-import { PROVIDER_ACCOUNT_NOTICE_STREAM } from "#shared/daemon/streams.js";
 import { unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
 import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
 import { runListRequestFor } from "./runs/filters.js";
 import { RUNS_PAGE_SIZE, type RunListAnswer, type RunListAsk } from "./runs/list-pages.js";
@@ -138,33 +135,6 @@ export function createDefinitionListRead(
         if (runSignal.scope === "all") {
           onChange();
         }
-      }),
-  });
-}
-
-/**
- * The machine's provider accounts, for the label a cost's account is named by. It listens on
- * the account registry's own stream, so a renamed account reads its new label.
- */
-export function createProviderAccountRead(
-  bridge: PlatformBridge,
-  clock: Clock,
-): PushDrivenRead<ProviderAccountListResponse> {
-  return new PushDrivenRead({
-    clock,
-    origin: "workflow-provider-accounts",
-    read: async (signal) =>
-      unwrapDaemonReply(await callDaemon(bridge, "provider.account.list", {}, { signal })),
-    // A stream opened again after it ended reads again, since a rename in the gap went unheard.
-    subscribe: (onChange) =>
-      openReopeningSubscription({
-        signal: bridge.transportReconnect,
-        subject: PROVIDER_ACCOUNT_NOTICE_STREAM,
-        clock,
-        open: (deliver, onEnded) =>
-          bridge.daemon.subscribe(PROVIDER_ACCOUNT_NOTICE_STREAM, {}, deliver, onEnded),
-        onFrame: onChange,
-        onReopened: onChange,
       }),
   });
 }

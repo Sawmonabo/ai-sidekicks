@@ -1,150 +1,167 @@
-// A pick makes the session: one `session.create` and nothing else, settled into the destination's
-// own start (the session's store opened, the list asked again, the screen on the session). A
-// refused create is said in the picker and asks the list again, and the same row picked again,
-// even after the picker was closed and opened, sends the same key, while a changed output speed
-// names another create.
-
-import { act, cleanup, render, screen } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
-
-import type { ProviderAccountId } from "@ai-sidekicks/contracts/provider/account/record";
-import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
-import type { SessionCreateResponse, SessionLead } from "@ai-sidekicks/contracts/session/directory";
-import type { SessionId } from "@ai-sidekicks/contracts/session/id";
-
+import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { ProjectId } from "@ai-sidekicks/contracts/project";
+import type { FilePathRef, PickedFolder } from "#shared/preload-api.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { WindowStore } from "#renderer/store/window/store.js";
 import { bridgeAnswering } from "#test/helpers/fixture/bridge.js";
-import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
-import { contextWith } from "../../destination-acts.test-support.js";
-import { sessionDestinationActs } from "../../destination-acts.js";
+import { manualGate } from "#test/helpers/held-calls.js";
+import { settle } from "#test/helpers/settle.js";
 import { NewSessionControl } from "./NewSessionControl.js";
 
-const CREATED_SESSION_ID = "019b793b-7b60-75e5-8510-ada11a5ac0de";
+const PROJECT = { projectId: "019b793b-7b60-75e5-8510-ada11a5ac0de" as ProjectId, name: "Web" };
+const PICKED = { ref: "file-ref-picked" as FilePathRef, name: "Workspace" };
 
-const LEAD: SessionLead = {
-  providerName: "claude" as ProviderId,
-  modelId: "claude-opus-4-5",
-  effort: "high",
-};
+function mount(
+  answer: Parameters<typeof bridgeAnswering>[0],
+  choose: () => Promise<PickedFolder | null>,
+) {
+  const { bridge, calls } = bridgeAnswering(answer);
+  const frameStore = new WindowStore({ initialRoute: { kind: "workflows", tab: "runs" } });
+  const openDraft = vi.fn();
+  const openSession = vi.fn();
+  const picking = {
+    ...bridge,
+    native: {
+      ...bridge.native,
+      showOpenDialog: choose as PlatformBridge["native"]["showOpenDialog"],
+    },
+  };
+  render(
+    <LiveAnnouncerProvider>
+      <NewSessionControl
+        bridge={picking}
+        frameStore={frameStore}
+        recentProjects={[{ ...PROJECT, folderPath: "/dev/Web", vcsType: "git" }]}
+        destinations={{ openSession, openDraft, openClone: vi.fn() }}
+      />
+    </LiveAnnouncerProvider>,
+  );
+  return { frameStore, calls, openDraft, openSession };
+}
 
-const CREATE_REPLY: SessionCreateResponse = {
-  sessionId: CREATED_SESSION_ID as SessionId,
-  shape: "chat",
-  state: "active",
-  lead: { ...LEAD, providerAccountId: "claude-work-account" as ProviderAccountId },
-};
-
-/** The picker's chat row, whose name reads on into its `no repo`. */
-const JUST_CHAT = /^Just chat/u;
-
-/** Press a control by its name and let the create settle. */
 async function press(name: string | RegExp): Promise<void> {
-  await act(async () => {
-    screen.getByRole("button", { name }).click();
-    await crossMacrotaskBoundary();
-  });
+  fireEvent.click(screen.getByRole("button", { name }));
+  await settle();
 }
 
 describe("the New session picker", () => {
   afterEach(cleanup);
 
-  it("makes the session at the pick and opens it, after an unanswered create on the same key", async () => {
-    let createCount = 0;
-    const { bridge, calls } = bridgeAnswering(async (call, passThrough) => {
-      if (call.method !== "session.create") {
-        return await passThrough();
-      }
-      createCount += 1;
-      if (createCount === 1) {
-        throw new Error("the service did not answer");
-      }
-      return CREATE_REPLY;
+  it("restores the prior list on Escape and opens drafts without any daemon call", async () => {
+    const { frameStore, openDraft, calls } = mount(
+      (_call, passThrough) => passThrough(),
+      () => Promise.resolve(null),
+    );
+    act(() => {
+      frameStore.toggleNewSessionPicker();
     });
-    const navigations: unknown[] = [];
-    const openedSessionIds: string[] = [];
-    let directoryRechecks = 0;
-    const recheckDirectory = (): void => {
-      directoryRechecks += 1;
-    };
-    const acts = sessionDestinationActs(
-      contextWith({ navigations, openedSessionIds }),
-      recheckDirectory,
-    );
-    const { container } = render(
-      <LiveAnnouncerProvider>
-        <NewSessionControl
-          bridge={bridge}
-          lead={LEAD}
-          recentProjects={[]}
-          onSessionCreated={acts.settleStartedSession}
-          recheckDirectory={recheckDirectory}
-        />
-      </LiveAnnouncerProvider>,
-    );
+    const chat = screen.getByRole("button", { name: /^Just chat/u });
+    expect(document.activeElement).toBe(chat);
+    fireEvent.keyDown(chat, { key: "Escape" });
+    expect(frameStore.getState().sessionsTrackList).toBeUndefined();
+
+    act(() => {
+      frameStore.toggleSessionsTrackList("notifications");
+      frameStore.toggleNewSessionPicker();
+    });
+    await press("New session");
+    expect(frameStore.getState().sessionsTrackList).toBe("notifications");
 
     await press("New session");
-    await press(JUST_CHAT);
-
-    // Refused: said in the picker that asked, which stays open, and nothing is opened.
-    expect(container.querySelector(".meridian-refusal__message")?.textContent).toMatch(
-      /^Couldn't start session · /u,
-    );
-    expect(navigations).toStrictEqual([]);
-    // The unanswered create may have made a session, so the list is asked again.
-    expect(directoryRechecks).toBe(1);
-
-    // Closing and opening the picker clears the line and keeps the row's key.
-    await press("New session");
-    await press("New session");
-    expect(container.querySelector(".meridian-refusal__message")).toBeNull();
-    await press(JUST_CHAT);
-
-    // One create per pick, a chat on the named lead, the second carrying the first one's key.
-    const creates = calls.filter((call) => call.method === "session.create");
-    expect(creates).toHaveLength(2);
-    expect(creates[0]?.params).toMatchObject({ binding: { kind: "chat" }, lead: LEAD });
-    const keys = creates.map(
-      (call) => (call.params as { clientIdempotencyKey: string }).clientIdempotencyKey,
-    );
-    expect(keys[1]).toBe(keys[0]);
-    // Settled into the destination's start: the store the list merges opened, the list asked
-    // again and the screen on the session; the picker closed with its line.
-    expect(openedSessionIds).toStrictEqual([CREATED_SESSION_ID]);
-    expect(directoryRechecks).toBe(2);
-    expect(navigations).toStrictEqual([{ kind: "session", sessionId: CREATED_SESSION_ID }]);
-    expect(screen.queryByRole("button", { name: JUST_CHAT })).toBeNull();
-    expect(container.querySelector(".meridian-refusal__message")).toBeNull();
+    await press("Open folder…");
+    await press(/^Just chat/u);
+    await press(PROJECT.name);
+    expect(openDraft.mock.calls).toStrictEqual([[undefined], [PROJECT]]);
+    expect(calls).toStrictEqual([]);
   });
 
-  it("sends a fresh key for the same row once the lead's output speed changed", async () => {
-    const { bridge, calls } = bridgeAnswering(async (call, passThrough) => {
-      if (call.method !== "session.create") {
-        return await passThrough();
-      }
-      throw new Error("the service did not answer");
-    });
-    const control = (lead: SessionLead): React.JSX.Element => (
-      <LiveAnnouncerProvider>
-        <NewSessionControl
-          bridge={bridge}
-          lead={lead}
-          recentProjects={[]}
-          onSessionCreated={() => undefined}
-          recheckDirectory={() => undefined}
-        />
-      </LiveAnnouncerProvider>
+  it("uses a token only after trust, recovers the project on a feed race and drops late replies", async () => {
+    const late = manualGate();
+    const { calls, openDraft, openSession } = mount(
+      (call) => {
+        if (call.method === "repoMount.read") {
+          return Promise.resolve({
+            origin: { kind: "attached", projectId: PROJECT.projectId },
+            displayName: PROJECT.name,
+            canonicalRoot: "/dev/notes",
+            vcsType: "none",
+          });
+        }
+        if (calls.length === 1) {
+          return late.promise.then(() => {
+            throw Object.assign(new Error("Already attached"), {
+              code: "repoMount.alreadyAttached",
+              details: {
+                conflictingProjectId: PROJECT.projectId,
+                conflictingRepoMountId: "workspace",
+              },
+            });
+          });
+        }
+        return Promise.resolve({ repoMountId: "workspace" });
+      },
+      () => Promise.resolve(PICKED),
     );
-    const { rerender } = render(control({ ...LEAD, outputSpeed: "standard" }));
+    await press("New session");
+    await press("Open folder…");
+    fireEvent.keyDown(screen.getByRole("button", { name: "Attach" }), { key: "Escape" });
+    expect(screen.queryByRole("button", { name: "Attach" })).toBeNull();
+    await press("Open folder…");
+    expect(calls).toHaveLength(0);
+    await press("Attach");
+    expect(calls).toStrictEqual([
+      { method: "repoMount.attach", params: { localPath: PICKED.ref } },
+    ]);
 
     await press("New session");
-    await press(JUST_CHAT);
-    rerender(control({ ...LEAD, outputSpeed: "fast" }));
-    await press(JUST_CHAT);
+    await press("New session");
+    await settle(late.open);
+    expect(openDraft).not.toHaveBeenCalled();
+    await press("Open folder…");
+    await press("Attach");
+    expect(openDraft).toHaveBeenCalledExactlyOnceWith({
+      kind: "project",
+      projectId: PROJECT.projectId,
+      name: "notes",
+      executionMode: "boundRoot",
+    });
+    expect(openSession).not.toHaveBeenCalled();
+  });
 
-    const keys = calls
-      .filter((call) => call.method === "session.create")
-      .map((call) => (call.params as { clientIdempotencyKey: string }).clientIdempotencyKey);
-    expect(keys).toHaveLength(2);
-    expect(keys[1]).not.toBe(keys[0]);
+  it("keeps an attach cause under its row and opens an existing chat without duplicating it", async () => {
+    const { calls, openDraft, openSession } = mount(
+      (call) => {
+        if (call.method === "repoMount.read") {
+          return Promise.resolve({ origin: { kind: "managed", sessionId: "existing-chat" } });
+        }
+        return calls.length === 1
+          ? Promise.reject({
+              code: -32000,
+              message: "Do not display the raw path",
+              data: {
+                type: "repoMount.rootResolutionFailed",
+                fields: { detail: "Permission denied" },
+              },
+            })
+          : Promise.reject({
+              code: "repoMount.alreadyAttached",
+              details: { conflictingProjectId: null, conflictingRepoMountId: "chat-mount" },
+            });
+      },
+      () => Promise.resolve(PICKED),
+    );
+    await press("New session");
+    await press("Open folder…");
+    await press("Attach");
+    const picker = screen.getByRole("group", { name: "New session" });
+    expect(picker.textContent).toContain("Couldn't attach · Permission denied");
+    expect(picker.textContent).not.toContain("raw path");
+    await press("Open folder…");
+    expect(picker.textContent).not.toContain("Couldn't attach");
+    await press("Attach");
+    expect(openSession).toHaveBeenCalledExactlyOnceWith("existing-chat");
+    expect(openDraft).not.toHaveBeenCalled();
   });
 });

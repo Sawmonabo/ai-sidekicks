@@ -40,18 +40,30 @@ const CODEX_TRANSPORT_MEMBER_REFUSALS: [&str; 2] = [
     "is not supported for streamable_http",
 ];
 
+/// Which tool servers and project files the conversation will use.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CodexServerRead {
+    /// The session switches its own servers on.
+    Session,
+    /// A copy or a subscription switches all servers off in the session's project.
+    Disabled,
+    /// Another session's question runs outside project trust, with all servers off.
+    UntrustedCopy,
+}
+
 /// The servers Codex loads for `worktree`, the conversation's folder, read on `connection`, the
 /// session's own service, with the approval values the service's config for no folder, which
-/// leaves every project's own file out, sets for them; a side question's copy, which switches
-/// every server off, reads none. Fails as either read fails.
+/// leaves every project's own file out, sets for them. A copy disabling every server needs
+/// the second read only if the project also sets connector approvals. Fails as either read fails.
 pub(crate) async fn read_codex_loaded_servers(
     connection: &CodexAppServerConnection,
     worktree: &Path,
-    is_copy_fork: bool,
+    purpose: CodexServerRead,
 ) -> Result<CodexLoadedServers, CodexError> {
-    let read = read_codex_config::<Value>(connection, Some(worktree), false).await?;
+    let trusts_project = purpose != CodexServerRead::UntrustedCopy;
+    let read = read_codex_config::<Value>(connection, Some(worktree), trusts_project).await?;
     let loaded = CodexLoadedServers::of_read(read);
-    if is_copy_fork {
+    if purpose != CodexServerRead::Session && !loaded.has_connector_approvals() {
         return Ok(loaded);
     }
     let without_project = read_codex_config::<Value>(connection, None, false).await?;
@@ -120,7 +132,7 @@ pub(crate) async fn compose_codex_call_table(
 }
 
 /// Reads what Codex loads for `worktree` on `connection`, as [`read_codex_loaded_servers`] reads
-/// it for a side question's copy where `is_copy_fork`, then runs `compose_and_send`, which
+/// it for `purpose`, then runs `compose_and_send`, which
 /// composes the call's table and params over that read and sends the call. Where Codex refuses
 /// the call, with no `data`, because it could not load the configuration or a server's entry
 /// holds a member its transport does not take, the servers are read again, and the call is sent
@@ -129,18 +141,18 @@ pub(crate) async fn compose_codex_call_table(
 pub(crate) async fn send_with_stale_name_resend<Reply, Sending>(
     connection: &CodexAppServerConnection,
     worktree: &Path,
-    is_copy_fork: bool,
+    purpose: CodexServerRead,
     mut compose_and_send: impl FnMut(CodexLoadedServers) -> Sending,
 ) -> Result<Reply, CodexError>
 where
     Sending: Future<Output = Result<Reply, CodexError>>,
 {
-    let loaded = read_codex_loaded_servers(connection, worktree, is_copy_fork).await?;
+    let loaded = read_codex_loaded_servers(connection, worktree, purpose).await?;
     let refusal = match compose_and_send(loaded.clone()).await {
         Err(refusal) if is_stale_configuration_refusal(&refusal) => refusal,
         sent => return sent,
     };
-    let reread = read_codex_loaded_servers(connection, worktree, is_copy_fork).await?;
+    let reread = read_codex_loaded_servers(connection, worktree, purpose).await?;
     if reread.has_same_names(&loaded) {
         return Err(refusal);
     }

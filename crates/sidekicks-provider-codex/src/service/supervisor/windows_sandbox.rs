@@ -2,6 +2,9 @@
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_platforms::PathRules;
 
 use crate::app_server_protocol::WINDOWS_SANDBOX_READINESS_METHOD;
 use crate::service::supervisor::CodexService;
@@ -10,7 +13,7 @@ use crate::transport::connection::read_codex_object;
 
 /// What `windowsSandbox/readiness` says of the service's sandbox.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CodexWindowsSandboxReadiness {
+enum CodexWindowsSandboxReadiness {
     /// The sandbox runs commands.
     Ready,
     /// It is not set up, or the reply named a status this daemon does not know.
@@ -26,20 +29,26 @@ struct WindowsSandboxReadinessReply {
 }
 
 impl CodexService {
-    /// Whether the service's Windows sandbox runs commands: only `Ready` offers it; a status this
-    /// daemon does not know reads as not configured, never as ready. Fails as the request does.
-    #[expect(
-        dead_code,
-        reason = "the sandboxed permission level's check asks the service on Windows"
-    )]
-    pub(crate) async fn read_windows_sandbox_readiness(
+    /// Why the service cannot yet run sandboxed commands. Only the Windows service requires
+    /// setup. Fails when it cannot answer the readiness request.
+    pub(crate) async fn sandbox_unavailable_reason(
         &self,
-    ) -> Result<CodexWindowsSandboxReadiness, CodexError> {
+    ) -> Result<Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>, CodexError> {
+        if PathRules::NATIVE != PathRules::Windows {
+            return Ok(None);
+        }
         let reply = self
             .connection()?
             .request(WINDOWS_SANDBOX_READINESS_METHOD, &())
             .await?;
-        Ok(read_windows_sandbox_readiness(&reply))
+        let reason = match read_windows_sandbox_readiness(&reply) {
+            CodexWindowsSandboxReadiness::Ready => return Ok(None),
+            CodexWindowsSandboxReadiness::NotConfigured => "Windows sandbox not configured",
+            CodexWindowsSandboxReadiness::UpdateRequired => "Windows sandbox update required",
+        };
+        Ok(Some(
+            FreeFormText::new(reason.to_owned()).expect("a short sandbox status"),
+        ))
     }
 }
 

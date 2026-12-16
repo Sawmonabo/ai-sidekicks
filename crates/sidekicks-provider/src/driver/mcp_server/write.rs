@@ -8,7 +8,11 @@ use regex::Regex;
 use serde::Serialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpWritableBindingRef};
-use sidekicks_ipc::redaction::{redact_paths, scrub_credentials};
+use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_ipc::redaction::sanitize_failure_reason;
+
+use crate::driver::contract::error::bound_provider_words;
 
 // A double-quoted span, its escaped characters included, or a backtick span, each running to the
 // text's end where it is left open.
@@ -98,13 +102,52 @@ pub enum McpServerWriteOutcome {
     Unknown,
 }
 
+/// A write failure's words, with their source so the service never presents its own diagnostic
+/// as the provider's answer.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct McpWriteFailureWords {
+    text: String,
+    is_from_provider: bool,
+}
+
+impl McpWriteFailureWords {
+    /// A command's error output or a reply's own message, stripped of config values.
+    pub fn provider(words: &str) -> Self {
+        Self {
+            text: provider_words_without_values(words),
+            is_from_provider: true,
+        }
+    }
+
+    /// A failure the driver or service described itself, kept only in the diagnostic.
+    pub fn service(words: &str) -> Self {
+        Self {
+            text: provider_words_without_values(words),
+            is_from_provider: false,
+        }
+    }
+
+    /// The provider's own answer, bounded for the wire. Absent for a local failure or no words.
+    pub fn provider_failure_detail(&self) -> Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>> {
+        self.is_from_provider
+            .then(|| bound_provider_words(&self.text))
+            .flatten()
+    }
+}
+
+impl fmt::Display for McpWriteFailureWords {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.text)
+    }
+}
+
 /// Why the provider surely does not hold a write.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum McpServerWriteRefusal {
-    /// The provider's own command or reply refused the write.
+    /// The provider refused the write or the driver could not make it.
     Provider {
-        /// The provider's words, with no config value.
-        words: String,
+        /// What prevented the write.
+        words: McpWriteFailureWords,
     },
     /// The config's version moved past the one the write expected.
     StaleVersion {
@@ -123,21 +166,21 @@ pub enum McpServerWriteRefusal {
     ConfigFileBusy,
     /// The provider refused the entry the write composed.
     EntryInvalid {
-        /// The provider's words, with no config value.
-        words: String,
+        /// Why the entry was refused.
+        words: McpWriteFailureWords,
     },
     /// The config file does not parse, so nothing was written to it.
     ConfigFileInvalid {
-        /// The provider's words, with no config value.
-        words: String,
+        /// Why the file could not be read.
+        words: McpWriteFailureWords,
     },
 }
 
 impl McpServerWriteOutcome {
-    /// A refusal in the provider's or the daemon's `words`, its quoted values and paths removed.
+    /// A failure the driver described in its own `words`, its quoted values and paths removed.
     pub fn refused_in_words(words: &str) -> Self {
         Self::Refused(McpServerWriteRefusal::Provider {
-            words: provider_words_without_values(words),
+            words: McpWriteFailureWords::service(words),
         })
     }
 }
@@ -181,7 +224,7 @@ impl fmt::Debug for McpServerEntry {
 /// it refuses. Every [`McpServerWriteRefusal`] word goes through it.
 pub fn provider_words_without_values(words: &str) -> String {
     let elided = QUOTED_SPAN.replace_all(words, ELIDED_SPAN);
-    redact_paths(&scrub_credentials(&elided))
+    sanitize_failure_reason(&elided, PROVIDER_FAILURE_DETAIL_MAX_LEN)
 }
 
 /// `member` set to the submitted value, removed where it is cleared (`Some(None)`), and `None`
@@ -197,7 +240,7 @@ pub fn set_member<T: Serialize>(
                 .transpose()
                 .map(|value| (member, value))
                 .map_err(|failure| McpServerWriteRefusal::EntryInvalid {
-                    words: provider_words_without_values(&format!(
+                    words: McpWriteFailureWords::service(&format!(
                         "The daemon could not write the server's {member} setting: {failure}"
                     )),
                 })

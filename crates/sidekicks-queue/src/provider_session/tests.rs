@@ -49,14 +49,16 @@ use sidekicks_provider::runtime_binding::store::{CreateRuntimeBindingInput, Runt
 use sidekicks_provider::runtime_binding::test_store::{
     binding_input, spawn_config_on, spawned_build, test_provider_account_id,
 };
+use sidekicks_session::agent_tree::sweep::AgentTreeSweep;
 use sidekicks_session::agents::schema::insert_test_agent_row;
 use sidekicks_session::changes::{SESSION_CHANGES_STATEMENT_CAPACITY, SessionChanges};
 use sidekicks_session::directory::provider_port::OpeningToolServers;
 use sidekicks_session::directory::row::{DirectoryEvent, directory_statements_for};
 use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
+use sidekicks_session::interventions::service::test_fixture::test_intervention_service;
 use sidekicks_session::questions::schema::schema_parts;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
-use sidekicks_session::run::engine::test_fixture::insert_run;
+use sidekicks_session::run::engine::test_fixture::{insert_run, test_engine};
 use sidekicks_session::run::epochs::ExecutionEpochs;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -120,6 +122,7 @@ type ClosedAppendHook = Box<dyn Fn() + Send + Sync>;
 // row as they reached it; the orphaned answers' stand-ins owe what a test gives them.
 struct Opening {
     database: TestDatabase,
+    event_log: Arc<EventLogService>,
     session_id: SessionId,
     lead_id: AgentId,
     earlier_run_id: RunId,
@@ -389,7 +392,7 @@ impl Opening {
         let sessions = Arc::new(ProviderSessions::new(ProviderSessionsDeps {
             pool,
             appender: Arc::new(SessionEventAppender::new(
-                event_log,
+                Arc::clone(&event_log),
                 SESSION_EVENT_VERSION.clone(),
             )),
             binding_cursors,
@@ -411,6 +414,7 @@ impl Opening {
             .expect("a new posture service reads no stored level yet");
         Self {
             database,
+            event_log,
             session_id,
             lead_id,
             earlier_run_id,
@@ -432,6 +436,28 @@ impl Opening {
             handed_rows_at_take,
             orphaned_approvals,
         }
+    }
+
+    fn attach_sweep(&self) -> Arc<AgentTreeSweep> {
+        let deps = &self.sessions.deps;
+        let path = self.database.path();
+        let engine = test_engine(
+            &self.database,
+            Arc::clone(&self.event_log),
+            path.parent().expect("the store has a folder"),
+        );
+        let interventions =
+            test_intervention_service(Arc::clone(&deps.pool), &engine, Arc::clone(&deps.providers));
+        let sweep = Arc::new(AgentTreeSweep::new(
+            Arc::clone(&deps.pool),
+            Arc::clone(&deps.providers),
+            (*interventions).clone(),
+            Arc::clone(&deps.appender),
+        ));
+        deps.helper_sweep
+            .register(Arc::downgrade(&sweep))
+            .expect("one sweep per test");
+        sweep
     }
 
     // The binding the latest opening's process was handed to run under.
@@ -501,7 +527,7 @@ fn recording_composer(
     let composer = test_opening_composer();
     let (handed_ids, git_folder) = (Arc::clone(handed_ids), Arc::clone(git_folder));
     let stored_sets = Arc::clone(stored_sets);
-    Arc::new(move |session_id, provider_account_id, tool_servers| {
+    Arc::new(move |session_id, lead, provider_account_id, tool_servers| {
         let (composer, handed_ids) = (Arc::clone(&composer), Arc::clone(&handed_ids));
         lock(&stored_sets).push(match &tool_servers {
             OpeningToolServers::Stored(stored) => Some(stored.clone()),
@@ -509,10 +535,8 @@ fn recording_composer(
         });
         let git_folder = lock(&git_folder).clone();
         async move {
-            let mut opening = composer(session_id, provider_account_id, tool_servers).await?;
-            if let Some(git_folder) = git_folder {
-                opening.git_folder = git_folder;
-            }
+            let mut opening = composer(session_id, lead, provider_account_id, tool_servers).await?;
+            opening.git_folder = git_folder;
             opening.function_legs_for = Arc::new(move |binding_id| {
                 lock(&handed_ids).push(binding_id.clone());
                 ResumeFunctionLegs::default()
@@ -523,18 +547,18 @@ fn recording_composer(
     })
 }
 
-// Reads every session's git folder as `git_folder` names it once one is set, else the root; a
-// folder deleted since is unavailable, as git finds no repository there.
+// A plain project has no git folder. A repository deleted since opening is unavailable.
 fn recording_git_folder(
     git_folder: &Arc<Mutex<Option<FilesystemPath>>>,
 ) -> ProviderSessionGitFolderReader {
     let git_folder = Arc::clone(git_folder);
     Arc::new(move |_session_id| {
-        let git_folder = lock(&git_folder)
-            .clone()
-            .unwrap_or_else(|| FilesystemPath::new("/".to_owned()).expect("the root is a path"));
+        let git_folder = lock(&git_folder).clone();
         async move {
-            if !Path::new(git_folder.as_str()).exists() {
+            if git_folder
+                .as_ref()
+                .is_some_and(|folder| !Path::new(folder.as_str()).exists())
+            {
                 return Err(GitFolderReadError::Unavailable(
                     "the repository folder is gone".into(),
                 ));

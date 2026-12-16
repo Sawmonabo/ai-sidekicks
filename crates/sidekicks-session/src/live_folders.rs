@@ -20,6 +20,7 @@ use futures::future::BoxFuture;
 use notify::{RecommendedWatcher, Watcher};
 use rusqlite::Connection;
 use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_std::file::real_location::resolve_real_path;
@@ -95,6 +96,7 @@ pub struct LiveSessionFolders<W = RecommendedWatcher> {
 
 // What a live session holds on its folder.
 struct HeldFolder {
+    plain_mount: Option<RepoMountId>,
     // The folder's key, as two holds of one folder compare.
     folder: PathBuf,
     _watch: WatchHold,
@@ -105,7 +107,7 @@ struct HeldFolder {
 struct LiveFolder {
     target: WatchTarget,
     repository_root: PathBuf,
-    is_project: bool,
+    is_git_project: bool,
 }
 
 /// Why the live sessions, or a session's folder, could not be read, synced or followed.
@@ -175,6 +177,17 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
         Ok(())
     }
 
+    /// Switches the sessions on a newly initialized mount to Git watches and background fetch.
+    /// A lagged receiver names no mount, so every plain session is checked again.
+    pub fn git_added(self: &Arc<Self>, mount_id: Option<RepoMountId>) {
+        let runtime = Handle::current();
+        for (&session, held) in self.lock_held().iter() {
+            if held.plain_mount.is_some() && (mount_id.is_none() || held.plain_mount == mount_id) {
+                self.start_sync(session, &runtime);
+            }
+        }
+    }
+
     /// Stops following the log, waits for the syncs under way, then lets every hold go.
     pub async fn stop(&self) {
         self.stopping.cancel();
@@ -232,16 +245,18 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
         let folder = canonical_folder_path(&live.target.folder)
             .await
             .map_err(LiveFolderError::Folder)?;
+        let plain_mount =
+            (live.target.vcs_type == VcsType::None).then_some(live.target.repo_mount_id);
         if self
             .lock_held()
             .get(session_id)
-            .is_some_and(|held| held.folder == folder)
+            .is_some_and(|held| held.folder == folder && held.plain_mount == plain_mount)
         {
             return Ok(());
         }
         // The new folder is held before the old one goes, so what both share keeps running.
         let watch = self.deps.watcher.hold(&live.target).await?;
-        let fetch = live.is_project.then(|| {
+        let fetch = live.is_git_project.then(|| {
             self.deps.fetch.keep_fresh(FetchedRepository {
                 repo_mount_id: live.target.repo_mount_id,
                 repository_root: live.repository_root,
@@ -252,6 +267,7 @@ impl<W: Watcher + Send + 'static> LiveSessionFolders<W> {
             *session_id,
             HeldFolder {
                 folder,
+                plain_mount,
                 _watch: watch,
                 _fetch: fetch,
             },
@@ -313,7 +329,7 @@ impl<W: Watcher + Send + 'static> ReviewNoteFolders for LiveSessionFolders<W> {
                 .read_folder(session_id)
                 .await
                 .map_err(review_note_folder_error)?
-                .filter(|live| live.is_project)
+                .filter(|live| live.is_git_project)
             else {
                 return Ok(None);
             };
@@ -381,10 +397,11 @@ fn live_folder_of(working: SessionWorkingFolder) -> Option<LiveFolder> {
         target: WatchTarget {
             folder,
             repo_mount_id: repository.repo_mount_id,
+            vcs_type: repository.vcs_type,
             place: working.place,
         },
         repository_root: repository.repository_root,
-        is_project: repository.is_project,
+        is_git_project: repository.is_project && repository.vcs_type == VcsType::Git,
     })
 }
 

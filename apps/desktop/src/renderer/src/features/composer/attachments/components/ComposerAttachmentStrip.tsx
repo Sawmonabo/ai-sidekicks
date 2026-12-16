@@ -4,18 +4,16 @@
 // line per file that was not staged. Present only while something is staged, copying or refused,
 // so the composer carries no standing tray.
 
-import type { SessionAttachmentSummary } from "@ai-sidekicks/contracts/session/draft";
+import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
-import { Glyph } from "#renderer/components/Glyph/Glyph.js";
+import { AttachmentChip } from "#renderer/components/AttachmentChip/AttachmentChip.js";
+import { attachmentName } from "#renderer/lib/attachment-name.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
-import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
 import { TryAgainButton } from "#renderer/components/TryAgainButton/TryAgainButton.js";
-import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
-import { formatByteQuantity } from "#renderer/lib/wire/figures.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
-import { useLeadProviderName } from "../../hooks/useLeadProviderName.js";
+import { useLeadProviderName } from "#renderer/services/daemon/session/hooks/useLeadProviderName.js";
 import {
   stagingRefusalWords,
   type ComposerStaging,
@@ -27,8 +25,8 @@ import "./ComposerAttachmentStrip.css";
 
 /** What the strip draws: the held draft's staged files and the staging beside them. */
 export interface ComposerAttachmentStripProps {
-  readonly sessionStore: SessionStore;
-  readonly files: readonly SessionAttachmentSummary[];
+  readonly sessionStore?: SessionStore | undefined;
+  readonly files: readonly MessageAttachmentSummary[];
   readonly staging: ComposerStaging;
   readonly snapshot: ComposerStagingSnapshot;
   /** Whether a file drag is over the composer, which tints the strip. */
@@ -56,35 +54,33 @@ export function ComposerAttachmentStrip(
       aria-label="Attachments on this message"
     >
       <ul className="meridian-composer-attachments__list">
-        {files.map((file) => {
-          const size = formatByteQuantity(file.sizeBytes);
-          return (
-            <li key={file.artifactId} className="meridian-composer-attachment">
-              <span className="meridian-composer-attachment__line">
-                <Glyph name="artifact" />
-                <WireFigure value={file.fileName} />
-                <WireFigure value={size.text} hoverLabel={size.exactText} />
-                <button
-                  type="button"
-                  className="meridian-composer-attachment__act"
-                  aria-label={`Remove ${file.fileName}`}
-                  onClick={() => {
-                    staging.unstage(file.artifactId);
-                  }}
-                >
-                  <Glyph name="close" />
-                </button>
-              </span>
-            </li>
-          );
-        })}
+        {files.map((file) => (
+          <li key={file.artifactId}>
+            <AttachmentChip
+              name={attachmentName(file)}
+              sizeBytes={file.sizeBytes}
+              remove={() => {
+                const edit = props.sessionStore?.composerRequests.editSnapshot();
+                staging.unstage(
+                  file.artifactId,
+                  edit?.attachments.some((item) => item.artifactId === file.artifactId) === true,
+                );
+              }}
+            />
+          </li>
+        ))}
         {snapshot.pending.map((pending) => (
-          <li key={pending.clientStagingId} className="meridian-composer-attachment">
-            <span className="meridian-composer-attachment__line">
-              <Glyph name="artifact" />
-              <WireFigure value={pending.name} />
-              <LoadingNotice title="Copying…" placement="inline" clock={clock} />
-            </span>
+          <li key={pending.clientStagingId}>
+            <AttachmentChip
+              name={pending.name}
+              sizeBytes={pending.sizeBytes}
+              copying={pending.copy === undefined ? undefined : clock}
+              remove={
+                pending.copy === undefined
+                  ? () => staging.discard(pending.clientStagingId)
+                  : undefined
+              }
+            />
           </li>
         ))}
       </ul>
@@ -111,12 +107,30 @@ export function ComposerAttachmentStrip(
 
 /** One file's `<name> was not attached · <cause>` line, with `Try again` on a failed copy. */
 function StagingRefusal(props: {
+  readonly sessionStore?: SessionStore | undefined;
+  readonly staging: ComposerStaging;
+  readonly refusal: StagingRefusalLine;
+}): React.JSX.Element {
+  if (props.sessionStore !== undefined && props.refusal.cause.kind === "providerTakesNoFiles") {
+    return <ProviderRefusal {...props} sessionStore={props.sessionStore} />;
+  }
+  return <RefusalLine {...props} />;
+}
+
+function ProviderRefusal(props: {
   readonly sessionStore: SessionStore;
   readonly staging: ComposerStaging;
   readonly refusal: StagingRefusalLine;
 }): React.JSX.Element {
-  const { refusal, staging } = props;
-  const providerName = useLeadProviderName(props.sessionStore);
+  return <RefusalLine {...props} providerName={useLeadProviderName(props.sessionStore)} />;
+}
+
+function RefusalLine(props: {
+  readonly staging: ComposerStaging;
+  readonly refusal: StagingRefusalLine;
+  readonly providerName?: string | undefined;
+}): React.JSX.Element {
+  const { refusal, staging, providerName } = props;
   const line = `${refusal.name} was not attached · ${stagingRefusalWords(refusal.cause, providerName)}`;
   return (
     <AnnouncedLine

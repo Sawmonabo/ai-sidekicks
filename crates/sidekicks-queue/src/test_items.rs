@@ -72,6 +72,7 @@ impl Form {
                 target: SessionReviewTarget::Staged,
             },
             Self::PlanMessage => QueueItemBody::PlanMessage {
+                is_retry: false,
                 plan_message: PlanMessage {
                     plan_id: PlanId::try_from(mint_uuid_v7()).expect("a minted UUID is a plan id"),
                     kind: PlanMessageKind::Build,

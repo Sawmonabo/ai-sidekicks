@@ -2,10 +2,10 @@
 //! provider processes runs and the folder its runs work in, what its provider session opens with,
 //! the binding each resume a driver started on its own minted, and the function legs each
 //! process is handed. The lead is read from the session's log; a session opens and resumes at the
-//! permission level stored on it, at the posture that level runs at in the session's repository.
+//! permission level stored on it, using the session's working folder.
 
 use std::error::Error;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 use futures::FutureExt;
@@ -22,7 +22,7 @@ use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::repo::mount::WorkspaceState;
+use sidekicks_contracts::repo::mount::{RepoMountState, VcsType, WorkspaceState};
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
@@ -50,7 +50,7 @@ use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::stored_column::place_column;
+use sidekicks_store::database::stored_column::{closed_word, place_column, text_column};
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 use sidekicks_workspace::git::process::{
     GIT_FATAL_EXIT_CODE, GitError, GitRunner, read_git_common_folder,
@@ -82,20 +82,27 @@ pub const SESSION_DIRECTORY_PROVIDER_PORT_STATEMENT_CAPACITY: usize = 10;
 // or the checkout that holds it.
 static RUN_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
     let archived = <&'static str>::from(WorkspaceState::Archived);
+    let attached = <&'static str>::from(RepoMountState::Attached);
     format!(
-        "SELECT sessions.place,
-       (SELECT COALESCE(workspace.fs_root,
-                        json_extract(workspace.metadata, '{BOUND_ROOT_METADATA_PATH}'),
-                        json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'))
-          FROM workspaces AS workspace
-         WHERE workspace.session_id = sessions.id AND workspace.state <> '{archived}'
-           AND workspace.workflow_run_id IS NULL
-         ORDER BY workspace.created_at DESC, workspace.id DESC
-         LIMIT 1)
-  FROM sessions
- WHERE sessions.id = ?"
+        "SELECT sessions.place, mount.vcs_type,
+                COALESCE(workspace.fs_root,
+                         json_extract(workspace.metadata, '{BOUND_ROOT_METADATA_PATH}'),
+                         json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'))
+           FROM sessions
+           JOIN workspaces AS workspace ON workspace.session_id = sessions.id
+           JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
+          WHERE sessions.id = ? AND workspace.state <> '{archived}'
+            AND workspace.workflow_run_id IS NULL AND mount.state = '{attached}'
+          ORDER BY workspace.created_at DESC, workspace.id DESC
+          LIMIT 1"
     )
 });
+
+struct RunFolder {
+    place: Option<Place>,
+    vcs_type: VcsType,
+    path: PathBuf,
+}
 
 /// Why the port could not answer for a session.
 #[derive(Debug, thiserror::Error)]
@@ -181,12 +188,14 @@ pub enum GitFolderUnavailable {
     Refused(#[source] GitError),
 }
 
-/// A session's git folder as the port reads it: the folder, or why the session has none.
+/// The session's git folder, a plain project, or a workspace that cannot run.
 #[derive(Debug)]
 pub enum SessionGitFolder {
     /// The common git folder of the repository the session runs in.
     Available(FilesystemPath),
-    /// The session has no git folder to build on now.
+    /// The attached project runs in its own folder without git.
+    Plain,
+    /// The session has no working folder or its repository could not be read.
     Unavailable(GitFolderUnavailable),
 }
 
@@ -205,8 +214,8 @@ pub enum OpeningToolServers {
 pub struct SessionProviderOpening {
     /// The provider the lead runs on.
     pub provider: ProviderId,
-    /// The git folder of the session's repository, which the posture of Sandboxed is built on.
-    pub git_folder: FilesystemPath,
+    /// The common git folder Sandboxed may write to, absent for a plain project.
+    pub git_folder: Option<FilesystemPath>,
     /// The create's data legs, its posture the one of the level the session stands at.
     pub create_params: CreateSessionParams,
     /// The function legs of each binding the session's processes run under.
@@ -259,7 +268,7 @@ pub struct SessionDirectoryProviderPort {
 // The session's level's posture, its mode and every provider's row values and knobs, as they
 // stand now, and the git folder the posture is built on.
 struct StandingOpening {
-    git_folder: FilesystemPath,
+    git_folder: Option<FilesystemPath>,
     execution_posture: ExecutionPosture,
     mode: SessionMode,
     provider_settings: ProviderSettingValues,
@@ -272,29 +281,25 @@ impl SessionDirectoryProviderPort {
         Self { deps }
     }
 
-    /// What `session_id`'s provider session opens with on `provider_account_id`'s account: its
-    /// lead's provider, the model it runs on now and the effort, output speed, options and larger
-    /// window its binding names, at the posture of the level it stands at, in the mode it was last
-    /// moved to, with the row values set in the app for that provider, the helper policy of the
-    /// person's `Helpers at once` and the person's compaction bound for it, the tool servers
-    /// `tool_servers` names, and each binding's function legs over them. Fails for a session with
-    /// no lead or no workspace, as the reads, git or the settings file fail, when its project root
-    /// is no path, and, for a composed set, as it cannot be composed.
+    /// Composes a process from the requested lead or the stored lead when none is given.
+    /// Fails if the lead, workspace, settings, git folder or tool servers cannot be resolved.
     pub async fn compose_opening(
         &self,
         session_id: SessionId,
+        lead: Option<SessionLead>,
         provider_account_id: ProviderAccountId,
         tool_servers: OpeningToolServers,
     ) -> Result<SessionProviderOpening, SessionDirectoryProviderPortError> {
-        let lead = self
-            .read_lead(session_id)
-            .await?
-            .ok_or(SessionDirectoryProviderPortError::NoLead { session_id })?;
+        let SessionLead { agent_id, binding } = match lead {
+            Some(lead) => lead,
+            None => self
+                .read_lead(session_id)
+                .await?
+                .ok_or(SessionDirectoryProviderPortError::NoLead { session_id })?,
+        };
         let standing = self.read_standing_opening(session_id).await?;
-        let SessionLead { agent_id, binding } = lead;
         let row_values = row_values_of(&standing.provider_settings, &binding.provider_name);
         let knobs = standing.provider_knobs.knobs_of(&binding.provider_name);
-        let helpers_at_once = knobs.helpers_at_once_limit();
         let root = self
             .deps
             .project_records
@@ -329,7 +334,8 @@ impl SessionDirectoryProviderPort {
                 .map_or_default(|options| options.as_slice().to_vec()),
             row_values,
             subagent_policy: Some(SubagentPolicy::from_helper_limit(
-                helpers_at_once,
+                knobs.helpers_at_once_limit(),
+                knobs.helper_depth(),
                 read_spawn_subagent_definitions(),
             )),
             auto_compact_percent: knobs.auto_compact_percent,
@@ -339,8 +345,11 @@ impl SessionDirectoryProviderPort {
             tool_servers,
             output_schema: None,
             provider_account_id,
-            // No agent definition or workflow step names an account of its own yet.
-            account_pin: SessionAccountPin::FollowsCurrent,
+            account_pin: if binding.provider_account_id.is_some() {
+                SessionAccountPin::Pinned
+            } else {
+                SessionAccountPin::FollowsCurrent
+            },
             on_mcp_server_status: None,
         };
         let function_legs_for = self.compose_function_legs(
@@ -378,56 +387,71 @@ impl SessionDirectoryProviderPort {
             .await
     }
 
-    // The place the session works in and the folder its runs work in, `None` where it names no
-    // folder yet.
+    // Read the root and its mount together, including before a workspace is prepared.
     async fn read_run_folder(
         &self,
         session_id: SessionId,
-    ) -> Result<Option<(Option<Place>, PathBuf)>, SessionDirectoryProviderPortError> {
-        let (place, folder) = self
-            .deps
+    ) -> Result<Option<RunFolder>, SessionDirectoryProviderPortError> {
+        self.deps
             .pool
             .read(ReadLength::Short, move |reader| {
-                Ok::<_, SessionDirectoryProviderPortError>(
-                    reader
-                        .prepare_cached(&RUN_FOLDER_SQL)?
-                        .query_row([session_id.text().as_str()], |row| {
-                            Ok((place_column(row, 0)?, row.get::<_, Option<String>>(1)?))
-                        })
-                        .optional()?,
-                )
+                let row = reader
+                    .prepare_cached(&RUN_FOLDER_SQL)?
+                    .query_row([session_id.text().as_str()], |row| {
+                        let place = place_column(row, 0)?;
+                        let vcs_type = text_column(row, 1, closed_word)?;
+                        Ok(row.get::<_, Option<String>>(2)?.map(|path| RunFolder {
+                            place,
+                            vcs_type,
+                            path: PathBuf::from(path),
+                        }))
+                    })
+                    .optional()?;
+                Ok(row.flatten())
             })
-            .await?
-            .unwrap_or_default();
-        Ok(folder.map(|folder| (place, PathBuf::from(folder))))
+            .await
     }
 
-    /// The common git folder of the repository `session_id` runs in, which the posture of
-    /// Sandboxed is built on, or why it is unavailable: no folder named yet, or one git refuses.
-    /// Fails as the reads fail, or git fails any other way.
+    /// Reads the common git folder only on Git mounts. Missing workspaces and git refusals
+    /// return `Unavailable`, while database and other git failures fail the read.
     pub async fn read_git_folder(
         &self,
         session_id: SessionId,
     ) -> Result<SessionGitFolder, SessionDirectoryProviderPortError> {
-        let Some((place, run_folder)) = self.read_run_folder(session_id).await? else {
+        let Some(folder) = self.read_run_folder(session_id).await? else {
             return Ok(SessionGitFolder::Unavailable(
                 GitFolderUnavailable::NoRunFolder,
             ));
         };
-        let git_folder = match self
-            .read_git_common_folder_or_refusal(place.as_ref(), &run_folder)
-            .await?
-        {
-            Ok(git_folder) => git_folder,
-            Err(refusal) => {
+        let git_folder = match self.read_common_folder(&folder).await {
+            Ok(Some(path)) => path,
+            Ok(None) => return Ok(SessionGitFolder::Plain),
+            Err(
+                refusal @ GitError::Exited {
+                    code: Some(GIT_FATAL_EXIT_CODE),
+                    ..
+                },
+            ) => {
                 return Ok(SessionGitFolder::Unavailable(
                     GitFolderUnavailable::Refused(refusal),
                 ));
             }
+            Err(error) => return Err(error.into()),
         };
         FilesystemPath::new(git_folder.to_string_lossy().into_owned())
             .map(SessionGitFolder::Available)
             .map_err(SessionDirectoryProviderPortError::GitFolderPath)
+    }
+
+    async fn read_common_folder(&self, folder: &RunFolder) -> Result<Option<PathBuf>, GitError> {
+        match folder.vcs_type {
+            VcsType::None => Ok(None),
+            VcsType::Git => {
+                read_git_common_folder(&self.deps.git, folder.place.as_ref(), &folder.path, None)
+                    .await
+                    .map(Some)
+            }
+        }
     }
 
     // What an opening and a resume take from the session's records and the settings file now: the
@@ -450,7 +474,8 @@ impl SessionDirectoryProviderPort {
         let (git_folder, settings) =
             tokio::try_join!(self.read_git_folder(session_id), self.read_settings())?;
         let git_folder = match git_folder {
-            SessionGitFolder::Available(git_folder) => git_folder,
+            SessionGitFolder::Available(git_folder) => Some(git_folder),
+            SessionGitFolder::Plain => None,
             SessionGitFolder::Unavailable(why) => {
                 return Err(SessionDirectoryProviderPortError::GitFolderUnavailable {
                     session_id,
@@ -473,25 +498,6 @@ impl SessionDirectoryProviderPort {
             .read_machine_settings()
             .await
             .map_err(SessionDirectoryProviderPortError::MachineSettings)
-    }
-
-    // The common git folder of the repository `folder` sits in, or git's error where it refuses
-    // the folder with its fatal exit: outside a repository, or a folder it cannot or will not use.
-    async fn read_git_common_folder_or_refusal(
-        &self,
-        place: Option<&Place>,
-        folder: &Path,
-    ) -> Result<Result<PathBuf, GitError>, SessionDirectoryProviderPortError> {
-        match read_git_common_folder(&self.deps.git, place, folder, None).await {
-            Ok(git_folder) => Ok(Ok(git_folder)),
-            Err(
-                refusal @ GitError::Exited {
-                    code: Some(GIT_FATAL_EXIT_CODE),
-                    ..
-                },
-            ) => Ok(Err(refusal)),
-            Err(error) => Err(error.into()),
-        }
     }
 
     // The folders of `provider_account_id`'s account.
@@ -524,17 +530,21 @@ impl SessionDirectoryProviderPort {
                 ))
             })
             .await?;
-        let working_directory = working_folder
-            .working_folder
-            .ok_or(SessionDirectoryProviderPortError::NoWorkingFolder { session_id })?;
+        let (Some(path), Some(repository)) =
+            (working_folder.working_folder, working_folder.repository)
+        else {
+            return Err(SessionDirectoryProviderPortError::NoWorkingFolder { session_id });
+        };
+        let folder = RunFolder {
+            place: working_folder.place,
+            vcs_type: repository.vcs_type,
+            path,
+        };
         let (git_common_folder, settings, project_rows, account_folders) = tokio::try_join!(
             async {
-                self.read_git_common_folder_or_refusal(
-                    working_folder.place.as_ref(),
-                    &working_directory,
-                )
-                .await
-                .map(Result::ok)
+                self.read_common_folder(&folder)
+                    .await
+                    .map_err(SessionDirectoryProviderPortError::from)
             },
             self.read_settings(),
             async {
@@ -547,7 +557,7 @@ impl SessionDirectoryProviderPort {
             self.read_account_folders(provider_account_id),
         )?;
         Ok(SessionSpawnContext {
-            working_directory,
+            working_directory: folder.path,
             git_common_folder,
             every_project_rows: settings.environment_rows,
             project_rows,
@@ -675,7 +685,7 @@ impl SessionSpawnContextResolver for SessionDirectoryProviderPort {
     ) -> BoxFuture<'_, Result<Option<PathBuf>, Box<dyn Error + Send + Sync>>> {
         async move {
             let read = self.read_run_folder(session_id).await?;
-            Ok::<_, Box<dyn Error + Send + Sync>>(read.map(|(_, folder)| folder))
+            Ok::<_, Box<dyn Error + Send + Sync>>(read.map(|folder| folder.path))
         }
         .boxed()
     }

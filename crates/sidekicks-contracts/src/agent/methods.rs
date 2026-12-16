@@ -61,6 +61,14 @@ macro_rules! agent_entry {
             pub name: $crate::agent::definition::ToolName,
             /// The binding it runs under now, never the pending one.
             pub binding: $crate::agent::definition::binding::AgentProviderBinding,
+            /// The effort the live provider reports applying, absent until it names a level.
+            #[serde(
+                default,
+                skip_serializing_if = "Option::is_none",
+                deserialize_with = "crate::wire::present"
+            )]
+            #[schemars(with = "crate::agent::definition::binding::ProviderToken")]
+            pub observed_effort: Option<$crate::agent::definition::binding::ProviderToken>,
             /// The speed the provider declared on the live binding; absent until it declares one.
             #[serde(
                 default,

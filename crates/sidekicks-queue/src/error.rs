@@ -72,6 +72,9 @@ pub enum QueueError {
     /// The session's lead could not be read.
     #[error(transparent)]
     Agent(#[from] RunAgentReadError),
+    /// A pending switch could not be read, sent or settled.
+    #[error("the agent's provider switch failed")]
+    Switch(#[source] Box<dyn Error + Send + Sync>),
     /// A run's place at the memory gate refused what was asked of it.
     #[error(transparent)]
     Gate(#[from] MemoryAdmissionError),
@@ -139,6 +142,7 @@ impl From<QueueError> for HandlerError {
             | QueueError::Record(_)
             | QueueError::Engine(_)
             | QueueError::Agent(_)
+            | QueueError::Switch(_)
             | QueueError::Gate(_)
             | QueueError::DrainEnded
             | QueueError::Stopped

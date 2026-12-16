@@ -37,7 +37,8 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::folders::RepoMountRootResolutionReason;
 use sidekicks_contracts::repo::mount::{
-    ExecutionMode, RepoMountHealth, RepoMountId, RepoMountState, WorkspaceId, WorkspaceState,
+    ExecutionMode, RepoMountHealth, RepoMountId, RepoMountState, VcsType, WorkspaceId,
+    WorkspaceState,
 };
 use sidekicks_contracts::repo::workspace::{WorkspaceBindRequest, WorkspaceBindResponse};
 use sidekicks_contracts::session::id::SessionId;
@@ -137,7 +138,7 @@ static BIND_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| {
 static SELECT_ATTACHED_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT id, local_path, canonical_root, place, managed_session_id,
-        json_extract(metadata, '{COMMON_DIR_METADATA_PATH}'), lineage_id
+        json_extract(metadata, '{COMMON_DIR_METADATA_PATH}'), lineage_id, vcs_type
    FROM repo_mounts
   WHERE id = @repo_mount_id AND state = '{}'",
         <&'static str>::from(RepoMountState::Attached)
@@ -286,6 +287,8 @@ pub(crate) struct AttachedMount {
     pub(crate) managed_session_id: Option<SessionId>,
     /// The git common folder recorded at attach; `None` on a managed mount.
     pub(crate) common_folder_anchor: Option<PathBuf>,
+    /// The mount's version control, including plain folders.
+    pub(crate) vcs_type: VcsType,
     /// The mount's lineage, which its capture folders are named for.
     pub(crate) lineage_id: RepoMountId,
 }
@@ -420,11 +423,6 @@ impl WorkspaceService {
         if !self.session_exists(session_id).await? {
             return Err(session_not_found(&session_id).into());
         }
-        if workflow_run_id.is_none()
-            && let Some(bound) = self.read_live_workspace(session_id, repo_mount_id).await?
-        {
-            return Ok(bound);
-        }
         let mount = self.require_attached_mount(repo_mount_id).await?;
         // A managed mount admits only the chats holding it; a hold goes only with its chat's
         // purge, so the read decides.
@@ -433,7 +431,12 @@ impl WorkspaceService {
         {
             return Err(RepoRefusal::MountManaged { repo_mount_id }.into());
         }
-        assert_mode_offered(execution_mode, mount.managed_session_id.is_some())?;
+        assert_mode_offered(execution_mode, &mount)?;
+        if workflow_run_id.is_none()
+            && let Some(bound) = self.read_live_workspace(session_id, repo_mount_id).await?
+        {
+            return Ok(bound);
+        }
 
         // A bind that names no folder roots at the working tree the person attached, never at the
         // repository's main checkout.
@@ -571,6 +574,7 @@ impl WorkspaceService {
         Ok(validate_execution_root(
             &self.resolver,
             WorkspaceExecutionRootCandidate {
+                vcs_type: mount.vcs_type,
                 mount_canonical_root: &mount.canonical_root,
                 directory: Some(folder),
                 attached_mount_roots: &attached_mount_roots,
@@ -849,6 +853,7 @@ fn read_attached_mount(
                     managed_session_id: optional_text_column(row, 4, |text| SessionId::new(&text))?,
                     common_folder_anchor: row.get::<_, Option<String>>(5)?.map(PathBuf::from),
                     lineage_id: text_column(row, 6, |text| RepoMountId::new(&text))?,
+                    vcs_type: text_column(row, 7, closed_word)?,
                 })
             },
         )

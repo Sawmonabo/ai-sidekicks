@@ -6,7 +6,7 @@ import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory
 
 import { listedSessionOf, type SessionDirectoryFeed } from "../../session/directory/state.js";
 import { useSessionDirectory } from "../../session/directory/useSessionDirectory.js";
-import type { ProjectListFeed } from "../list.js";
+import { projectOfSession, type ProjectListFeed } from "../list.js";
 import { useProjectList } from "./useProjectList.js";
 
 /** A session's listing and, for a project session, its project; each absent until listed. */
@@ -22,10 +22,6 @@ export function useSessionProject(
   sessionId: string,
 ): SessionProject {
   const session = listedSessionOf(useSessionDirectory(directoryFeed), sessionId);
-  const projects = useProjectList(projectFeed);
-  const project =
-    session?.shape === "project" && projects.status === "served"
-      ? projects.projects.find((listed) => listed.projectId === session.projectId)
-      : undefined;
+  const project = projectOfSession(useProjectList(projectFeed), session);
   return { session, project };
 }

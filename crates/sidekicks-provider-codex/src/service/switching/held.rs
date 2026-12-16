@@ -1,11 +1,6 @@
-//! The switch held on the switching service until no turn runs there, because Codex revokes every
-//! model request in flight whenever its sign-in changes owner: the running turns finish on the
-//! account they started on and no turn starts while the switch is held. A person's switch asked
-//! meanwhile takes the held one's account, so one login lands both; a session start's carry and a
-//! re-supplied key join it as it is. A session two switches name lands by the newer one, which
-//! reports it, and the older one's caller is told so. A switch lands on the switching service
-//! signed in last, read under the hand, and a service started beside another signs in only once
-//! any held switch has landed, so neither carries an account the other left.
+//! Hold the next model request across the shared service and let all outstanding answers
+//! finish before changing sign-in. A switch asked while waiting replaces the destination,
+//! so everyone waiting shares one login.
 
 use std::sync::Arc;
 
@@ -18,12 +13,10 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::{oneshot, watch};
 
 use crate::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
-use crate::run::turn_end_waiters::CodexTurnWait;
 use crate::service::home::CodexHomeKind;
 use crate::service::supervisor::CodexService;
 use crate::service::supervisor::running_turns::CodexTurnLease;
 use crate::service::switching::{CodexHandedLogin, CodexNamedMove, CodexSwitchingAccount};
-use crate::session::calls::wait_for_codex_turns;
 use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
 
@@ -47,7 +40,7 @@ pub(crate) struct CodexSwitchLanding {
     pub(crate) replaced: Vec<SessionId>,
 }
 
-// A switch held until no turn runs on the switching service: the account it moves to, the
+// A switch held until every model request finishes: the account it moves to, the
 // sessions it names, each with the caller that named it, the person whose switch it is, the key
 // re-supplied for the account it moves to, handed again where the service carries it, and each
 // caller it lands for.
@@ -107,7 +100,7 @@ impl HeldSwitch {
 }
 
 impl CodexSwitchingAccount {
-    /// The wait of a turn start on `service` for a held switch to land, `None` where none is
+    /// The wait of a turn or model request on `service` for a held switch to land, `None` where none is
     /// held or `service` is not the switching one, the only service whose sign-in a switch changes;
     /// the receiver reads `false` once no switch is held.
     pub(crate) fn held_switch_on(&self, service: &CodexService) -> Option<watch::Receiver<bool>> {
@@ -190,11 +183,11 @@ impl CodexSwitchingAccount {
         })
     }
 
-    // Lands the held switch once no turn runs on the switching service, `held_on` or the one
+    // Lands the held switch once no model request runs on the switching service, `held_on` or the one
     // signed in beside it since: its one login under the hand, then,
     // with the hand let go, the check of the hand-back window it opened, whose refresh is answered
     // under the hand. A switch asking only to carry the account the service carries sends
-    // nothing, unless a re-supplied key asks it handed again. The turn starts go on once the login
+    // nothing, unless a re-supplied key asks it handed again. The requests go on once the login
     // is answered and no newer switch is held, and every caller is answered.
     async fn land_held_switch(&self, held_on: &Arc<CodexService>) {
         let (hand, service) = self.take_hand_on_serving_service(held_on).await;
@@ -230,7 +223,7 @@ impl CodexSwitchingAccount {
                 Err(error) => Err(error),
             },
         };
-        // Under the hand, so no newer switch's login is sent before turn starts are told.
+        // Under the hand, so no newer switch's login is sent before requests are released.
         self.let_turns_start();
         drop(hand);
         let landed = match landed {
@@ -244,19 +237,19 @@ impl CodexSwitchingAccount {
         answer_held_switch(callers, &to, landed);
     }
 
-    // Takes the hand between turns on the switching service signed in last, read under the hand,
-    // else on `held_on`, waiting out the turns of each it reads, and answers that service.
+    // Takes the hand between requests on the switching service signed in last, read under the hand,
+    // else on `held_on`, waiting out the requests of each it reads, and answers that service.
     async fn take_hand_on_serving_service(
         &self,
         held_on: &Arc<CodexService>,
     ) -> (tokio::sync::MutexGuard<'_, ()>, Arc<CodexService>) {
         let mut service = Arc::clone(held_on);
         loop {
-            let hand = self.take_hand_between_turns(&service).await;
+            let hand = self.take_hand_between_requests(&service).await;
             let serving = lock(&self.serving)
                 .upgrade()
                 .unwrap_or_else(|| Arc::clone(&service));
-            if Arc::ptr_eq(&serving, &service) || !serving.is_turn_running() {
+            if Arc::ptr_eq(&serving, &service) || !serving.has_model_request() {
                 return (hand, serving);
             }
             drop(hand);
@@ -264,27 +257,26 @@ impl CodexSwitchingAccount {
         }
     }
 
-    /// Takes the hand once no turn runs on `service`, with turn starts held from then until
-    /// [`Self::let_turns_start`], so a login sent under it cuts no request in flight; a turn that
-    /// began while the hand was awaited is waited out too.
-    pub(super) async fn take_hand_between_turns(
+    /// Serializes logins while no requests are in flight. Recheck after acquiring the
+    /// lock because another login may have released parked requests in the meantime.
+    pub(super) async fn take_hand_between_requests(
         &self,
         service: &CodexService,
     ) -> tokio::sync::MutexGuard<'_, ()> {
         loop {
             self.is_switch_held.send_replace(true);
-            wait_until_no_turn_runs(service).await;
+            service.wait_for_no_model_requests().await;
             let hand = self.hands.lock().await;
-            // A switch landed meanwhile may have let turn starts go; they are held again here.
+            // A switch landed meanwhile may have let requests go; they are held again here.
             self.is_switch_held.send_replace(true);
-            if !service.is_turn_running() {
+            if !service.has_model_request() {
                 return hand;
             }
             self.let_turns_start();
         }
     }
 
-    /// Lets turn starts go unless a switch is still held; called under the hand.
+    /// Lets requests go unless a switch is still held; called under the hand.
     pub(super) fn let_turns_start(&self) {
         let held = lock(&self.held);
         self.is_switch_held.send_replace(held.is_some());
@@ -314,23 +306,6 @@ impl CodexSwitchingAccount {
             prepared.is_signed_out,
         )
         .map(drop)
-    }
-}
-
-/// Waits until no turn runs on `service`: no session attached to it runs, starts or still ends a
-/// turn, and none of its conversations or copies, a side question's, a helper's or one Codex
-/// started itself, runs one; looked at again after each wait, since a turn may start meanwhile.
-/// It has no clock of its own: a turn that never ends is ended by the service's silence handling.
-pub(crate) async fn wait_until_no_turn_runs(service: &CodexService) {
-    loop {
-        for session in service.attached_sessions() {
-            // Answered once the session runs no turn: idle, or its record let go or closed.
-            let _no_turn_runs = wait_for_codex_turns(&session, CodexTurnWait::Idle, None).await;
-        }
-        if !service.is_turn_running() {
-            return;
-        }
-        service.wait_for_no_running_turn().await;
     }
 }
 

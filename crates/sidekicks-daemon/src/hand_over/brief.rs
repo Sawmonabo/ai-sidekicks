@@ -5,14 +5,13 @@
 //! an older one. The composition frames that summary with the working folder's branch and changes
 //! read from disk and the session's steps and newest exchanges read from its log, at that moment.
 
-#![cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the provider switch's hand-over brief")
-)]
-
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use rusqlite::named_params;
+use sidekicks_contracts::agent::definition::AgentId;
+use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -28,6 +27,7 @@ use sidekicks_provider::hand_over::session_transcript::{
 };
 use sidekicks_std::random_hex::random_hex;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, ReadLength};
+use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
 use sidekicks_workspace::git::process::{GitCall, GitError, GitOutput, GitRunner, background_read};
 use sidekicks_workspace::working_folder::{WorkingFolderReadError, read_working_folder};
 
@@ -78,9 +78,49 @@ pub(crate) enum HandOverBriefComposeError {
     /// git could not read the working folder's branch, status or diff.
     #[error("the working folder's branch or changes could not be read")]
     Git(#[source] GitError),
+    /// The last move away from the target conversation could not be read.
+    #[error("the previous hand-over could not be read")]
+    PreviousMove(#[from] rusqlite::Error),
     /// The session's log could not be read, or a row did not read as its type's.
     #[error(transparent)]
     Transcript(#[from] CanonicalTranscriptFoldError),
+}
+
+impl TranscriptFileWriter {
+    /// Returns the last readable move off this provider, excluding changes on the same provider.
+    /// A failed log read prevents the move from exporting a misleading transcript.
+    pub(crate) async fn last_move_from(
+        &self,
+        session_id: SessionId,
+        agent_id: AgentId,
+        provider: ProviderId,
+    ) -> Result<Option<i64>, HandOverBriefComposeError> {
+        let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
+        self.reads
+            .read(ReadLength::Short, move |connection| {
+                let query = format!(
+                    "SELECT MAX(changed.sequence) FROM session_events AS changed
+                   WHERE changed.session_id = @session_id AND changed.type = @type
+                     AND json_extract(changed.payload, '$.agentId') = @agent_id
+                     AND json_extract(changed.payload, '$.from.providerName') = @provider
+                     AND json_extract(changed.payload, '$.to.providerName') <> @provider
+                     AND {}",
+                    readable_event_sql("changed"),
+                );
+                Ok(connection.query_row(
+                    &query,
+                    named_params! {
+                        "@session_id": session_id.text().as_str(),
+                        "@agent_id": agent_id.text().as_str(),
+                        "@provider": provider.as_str(),
+                        "@type": SessionEventType::AgentProviderBindingChanged.as_str(),
+                        "@read_bound": bound,
+                    },
+                    |row| row.get(0),
+                )?)
+            })
+            .await
+    }
 }
 
 /// Takes `params`' session's summary through `driver`, then writes the session's transcript as a
@@ -229,13 +269,13 @@ fn split_stat_and_patch(output: &str) -> (&str, &str) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use std::fs;
-    use std::path::PathBuf;
+    use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
     use futures::FutureExt as _;
-    use rusqlite::params;
+    use rusqlite::{Connection, params};
     use serde_json::{Map, json};
     use sidekicks_artifact::schema::ARTIFACT_STATEMENT_CAPACITY;
     use sidekicks_contracts::agent::definition::AgentId;
@@ -397,6 +437,35 @@ mod tests {
         }
     }
 
+    /// Binds a session to a local repository so the composer reads the branch and changes.
+    pub(crate) fn store_repository(
+        connection: &Connection,
+        session_id: SessionId,
+        repository: &Path,
+    ) {
+        let mount_id = mint_uuid_v7().to_string();
+        for row in project_and_mount_rows(&mount_id, None) {
+            connection
+                .execute_batch(&row)
+                .expect("the project and its mount are stored");
+        }
+        connection
+            .execute(
+                "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, fs_root, \
+                 state, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![
+                    mint_uuid_v7().to_string(),
+                    session_id.text().as_str(),
+                    mount_id,
+                    <&'static str>::from(ExecutionMode::BoundRoot),
+                    repository.to_str().expect("the repository's path is text"),
+                    <&'static str>::from(WorkspaceState::Ready),
+                    PARENT_ROWS_AT,
+                ],
+            )
+            .expect("the workspace is stored");
+    }
+
     // Killed by the diff or the branch read from anything but the folder on disk, by the
     // transcript file left out of section 5, and by the start ignored.
     #[tokio::test]
@@ -410,27 +479,7 @@ mod tests {
         git_in(&git, &repository, &["add", "a.txt"]).await;
         commit_empty(&git, &repository, "add a.txt").await;
         fs::write(repository.join("a.txt"), "two\n").expect("the file is changed");
-        let mount_id = mint_uuid_v7().to_string();
-        for row in project_and_mount_rows(&mount_id, None) {
-            log.writer
-                .execute_batch(&row)
-                .expect("the project and its mount are stored");
-        }
-        log.writer
-            .execute(
-                "INSERT INTO workspaces (id, session_id, repo_mount_id, execution_mode, fs_root, \
-                 state, created_at, updated_at) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
-                params![
-                    mint_uuid_v7().to_string(),
-                    log.session_id.text().as_str(),
-                    mount_id,
-                    <&'static str>::from(ExecutionMode::BoundRoot),
-                    repository.to_str().expect("the repository's path is text"),
-                    <&'static str>::from(WorkspaceState::Ready),
-                    PARENT_ROWS_AT,
-                ],
-            )
-            .expect("the workspace is stored");
+        store_repository(&log.writer, log.session_id, &repository);
         run_with_call(&log, log.run_id, "call-before");
         let (start, _) = log.reply("m1", None, "Done before the move.");
         run_with_call(

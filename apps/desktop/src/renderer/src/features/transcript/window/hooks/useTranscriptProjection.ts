@@ -4,6 +4,7 @@ import {
   useSessionPartition,
   useSessionStore,
 } from "#renderer/store/session/hooks/useOpenSessionStore.js";
+import { useLeadProviderName } from "#renderer/services/daemon/session/hooks/useLeadProviderName.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
@@ -70,9 +71,10 @@ export function useTranscriptProjection(
     derivation: new TranscriptWindowDerivation(),
     placement: new SentMessagePlacement(sessionStore.sessionId),
   }));
+  const leadProvider = useLeadProviderName(sessionStore);
   const queue = useMemo<PlacedQueue>(
-    () => ({ items: queueItems, retriedItemFrom }),
-    [queueItems, retriedItemFrom],
+    () => ({ items: queueItems, retriedItemFrom, leadProvider }),
+    [queueItems, retriedItemFrom, leadProvider],
   );
   const providerSections = useProviderSections();
   const nameOfProvider = useCallback<ProviderNameOf>(

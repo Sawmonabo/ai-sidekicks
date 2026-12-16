@@ -59,6 +59,7 @@ use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use sidekicks_workspace::project::list_feed::ProjectListFeed;
 use sidekicks_workspace::project::records::ProjectRecords;
 use sidekicks_workspace::project::service::ProjectService;
+use sidekicks_workspace::repo::mount::health::RepoMountHealthReprobe;
 use sidekicks_workspace::repo::mount::reattach::moved_captures::{
     CaptureCarryError, UncarriedCaptures,
 };
@@ -262,6 +263,8 @@ pub(crate) struct RepoMountMethods {
     pub(crate) projects: Arc<ProjectService>,
     /// The repository mounts.
     pub(crate) mounts: Arc<RepoMountService>,
+    /// Detects Git added to a plain project or initializes it on request.
+    pub(crate) health: Arc<RepoMountHealthReprobe>,
     /// The capture folders' packing, which says whether a moved repository's captures are held.
     pub(crate) packing: Arc<CapturePacking>,
     /// The folders the service can reach and the sessions using each.
@@ -344,7 +347,7 @@ pub(crate) fn build_execution_root_services(
         worktrees: Arc::clone(&repo.worktrees),
         creator,
         setup,
-        packing: Arc::clone(&repo.packing),
+        snapshots: Arc::clone(&repo.snapshots),
         data_folder: data_folder.clone(),
         folder_watch: Arc::clone(&repo.folder_watch),
         preparation_lock,
@@ -480,11 +483,13 @@ pub(crate) fn build_workspace_services(start: WorkspaceServiceStart<'_>) -> Work
         mounts: Arc::clone(&repo.mounts),
         projects: Arc::clone(&projects),
         workspaces: Arc::clone(&roots.workspaces),
+        captures: Arc::clone(&roots.execution_roots) as _,
     }));
     WorkspaceServices {
         repo_mounts: RepoMountMethods {
             projects,
             mounts: Arc::clone(&repo.mounts),
+            health: Arc::clone(&repo.mount_health),
             packing: Arc::clone(&repo.packing),
             usage: Arc::new(RepoFolderUsage::new(
                 Arc::clone(&reads),

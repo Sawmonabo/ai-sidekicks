@@ -17,7 +17,8 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::repo::clone::{
-    ProjectCloneFailedStep, ProjectCloneStartRequest, ProjectCloneStatus,
+    ProjectCloneFailedStep, ProjectCloneFolderReadRequest, ProjectCloneStartRequest,
+    ProjectCloneStatus,
 };
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -394,7 +395,17 @@ async fn a_failed_clone_keeps_no_credential_in_its_record_or_its_card() {
     }
     .expect("the clone fails with the hook's line");
     assert!(line.as_str().contains("file://127.0.0.1/"), "{line:?}");
+    let retry = service
+        .read_clone_folder(&ProjectCloneFolderReadRequest {
+            project_id: Some(project_id),
+            ..ProjectCloneFolderReadRequest::default()
+        })
+        .await
+        .expect("the clone can be retried");
+    assert_eq!(Path::new(retry.folder.as_str()), folder.join("projects"));
+    assert_eq!(retry.repository.expect("a name").as_str(), "app");
     for kept in [
+        Some(retry.retry_url.expect("an address").into_string()),
         Some(line.into_string()),
         harness.project_column(project_id, "clone_failure"),
         harness.project_column(project_id, "clone_url"),

@@ -9,7 +9,9 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 
 use super::adoption::answer_codex_resumed_turns;
-use super::resumed_thread::{CodexResumedThread, prepare_adoption, read_resumed_thread};
+use super::resumed_thread::{
+    CodexResumedThread, ContinuationSettings, prepare_adoption, read_resumed_thread,
+};
 use super::{
     CodexInPlaceOutcome, CodexInPlaceResume, CodexSessionEstablishment, compose_failed_resume,
 };
@@ -20,10 +22,18 @@ use crate::notification_routing::CodexRoutedFrames;
 use crate::service::supervisor::CodexService;
 use crate::session::calls::CodexSessionTask;
 use crate::session::errors::CodexError;
+use crate::session::slots::let_go_codex_thread;
 use crate::session::state::CodexSessionRecord;
-use crate::thread::permission_profiles::CodexThreadPermissionProfiles;
+use crate::thread::settings::CodexThreadSettings;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
+
+// Staged across retries. Installation follows the last check that can fail.
+struct PreparedResume {
+    resumed: CodexResumedThread,
+    settings: CodexThreadSettings,
+    tool_servers: Option<CodexDaemonToolServers>,
+}
 
 impl CodexSessionEstablishment {
     /// Resumes the session's conversation on `service` in place, on the session's task: after its
@@ -40,27 +50,36 @@ impl CodexSessionEstablishment {
         service: Arc<CodexService>,
         binding_id: RuntimeBindingId,
         function_legs: ResumeFunctionLegs,
+        should_continue: bool,
         mut writer_left: impl FnMut() -> WriterLeft,
     ) -> CodexInPlaceResume
     where
         WriterLeft: Future<Output = bool>,
     {
-        // Asked for before the resume, so no report of it can arrive ahead of the record knowing.
-        task.record.permission_profiles =
-            CodexThreadPermissionProfiles::established(&task.record.thread_settings);
-        // Opened once, so every resume sent again carries the same secret.
-        let resumed = match self.open_tool_servers(
-            &service,
-            task.record.session_id,
-            task.record.callback_tools(),
-        ) {
-            Ok(tool_servers) => loop {
+        // Stage both once for all writer retries. Frames wait on the session's task until adoption.
+        let resumed = async {
+            let settings = task
+                .record
+                .fresh_thread_settings(&self.dependencies.services)
+                .await?;
+            let tool_servers = self.open_tool_servers(
+                &service,
+                task.record.session_id,
+                task.record.callback_tools(),
+            )?;
+            loop {
                 match self
-                    .resume_thread(task.record, &service, tool_servers.as_ref())
+                    .resume_thread(task.record, &settings, &service, tool_servers.as_ref())
                     .await
                 {
                     Err(error) if error.is_active_writer_refusal() && writer_left().await => {}
-                    Ok(resumed) => break Ok((resumed, tool_servers)),
+                    Ok(resumed) => {
+                        break Ok(PreparedResume {
+                            resumed,
+                            settings,
+                            tool_servers,
+                        });
+                    }
                     Err(error) => {
                         if let Some(tool_servers) = tool_servers {
                             tool_servers.rollback();
@@ -68,15 +87,16 @@ impl CodexSessionEstablishment {
                         break Err(error);
                     }
                 }
-            },
-            Err(error) => Err(error),
-        };
+            }
+        }
+        .await;
         match self
             .adopt_resumed_thread(
                 task,
                 Arc::clone(&service),
                 binding_id,
                 function_legs,
+                should_continue,
                 resumed,
             )
             .await
@@ -103,33 +123,45 @@ impl CodexSessionEstablishment {
         }
     }
 
-    // Moves the record onto the resumed conversation: its service, binding, status sink, turns,
-    // tier, effort, running profile, instruction files and folder, its hold on the daemon's tool
-    // servers, its mode sent again, and its routing band rebound on the sum already metered; the
-    // binding it retires lets go of its held presses and ends its leg's status, once, where its
-    // process's end has not. The record changes only once every step that can fail is done; a
-    // failure releases the
-    // conversation's registration on `service` when the resume made it.
+    // Install the new binding and rebase its usage only after Codex confirms its settings.
     async fn adopt_resumed_thread(
         &self,
         task: &mut CodexSessionTask<'_>,
         service: Arc<CodexService>,
         binding_id: RuntimeBindingId,
         function_legs: ResumeFunctionLegs,
-        resumed: Result<(CodexResumedThread, Option<CodexDaemonToolServers>), CodexError>,
+        should_continue: bool,
+        prepared: Result<PreparedResume, CodexError>,
     ) -> Result<CodexInPlaceResume, CodexError> {
-        let (mut resumed, tool_servers) = resumed?;
+        let PreparedResume {
+            mut resumed,
+            settings,
+            tool_servers,
+        } = prepared?;
         let runs = answer_codex_resumed_turns(
             resumed.status,
             &resumed.listed_turns,
             group_turns_by_run(&task.record.active_turns),
         );
-        let adopted = prepare_adoption(task.record, &service, &resumed, &binding_id, runs).await;
-        let result = match adopted {
+        let continuation = (resumed.was_held && should_continue).then_some(ContinuationSettings {
+            settings: &settings,
+            services: &self.dependencies.services,
+            tool_servers: tool_servers.as_ref(),
+        });
+        let adopted = prepare_adoption(
+            task.record,
+            &service,
+            &resumed,
+            &binding_id,
+            runs,
+            continuation,
+        )
+        .await;
+        let (result, fork) = match adopted {
             Ok(adopted) => adopted,
             Err(error) => {
                 if !resumed.was_held {
-                    service.release_thread(&task.record.thread_id);
+                    let_go_codex_thread(&service, &task.record.thread_id).await;
                 }
                 if let Some(tool_servers) = tool_servers {
                     tool_servers.rollback();
@@ -138,6 +170,7 @@ impl CodexSessionEstablishment {
             }
         };
         let record = &mut *task.record;
+        record.thread_settings = settings;
         record.service = service;
         record.daemon_tool_servers = tool_servers;
         let retired = record.binding_id.replace(binding_id);
@@ -155,17 +188,25 @@ impl CodexSessionEstablishment {
             .collect();
         record.declared_output_speed = resumed.declared_output_speed;
         record.reasoning_effort = resumed.reasoning_effort;
-        record.note_running_profile(resumed.profile_fallback.take());
+        record.note_resumed_profile(resumed.profile_fallback.take(), resumed.was_held);
         record.thread_paths = resumed.thread_paths;
         self.record_service_process(record.session_id, &record.service);
         self.dependencies
             .provider_commands
             .discard_listing(record.session_id);
-        let thread_id = record.thread_id.clone();
-        let routed = task
-            .routing
-            .rebind_session_thread(&self.dependencies.delivery, task.record, thread_id)
-            .await;
+        let delivery = &self.dependencies.delivery;
+        let routed = if let Some(fork) = fork {
+            let previous = fork.install(record).await;
+            let thread_id = record.thread_id.clone();
+            task.routing
+                .move_session_thread(delivery, record, thread_id, &previous)
+                .await
+        } else {
+            let thread_id = record.thread_id.clone();
+            task.routing
+                .rebind_session_thread(delivery, record, thread_id)
+                .await
+        };
         Ok(CodexInPlaceResume {
             outcome: CodexInPlaceOutcome {
                 result,
@@ -184,6 +225,7 @@ impl CodexSessionEstablishment {
     async fn resume_thread(
         &self,
         record: &CodexSessionRecord,
+        settings: &CodexThreadSettings,
         service: &CodexService,
         tool_servers: Option<&CodexDaemonToolServers>,
     ) -> Result<CodexResumedThread, CodexError> {
@@ -201,8 +243,20 @@ impl CodexSessionEstablishment {
         let was_held = service
             .threads_of(&record.session_id)
             .contains(&record.thread_id);
+        let kind = if was_held {
+            super::ResumeKind::Held
+        } else {
+            super::ResumeKind::Cold
+        };
         let (reply, profile_fallback) = self
-            .request_resume_with_settings(record, service, &connection, tool_servers, was_held)
+            .request_resume_with_settings(
+                record,
+                settings,
+                service,
+                &connection,
+                tool_servers,
+                kind,
+            )
             .await?;
         // Registered before the history read, so the thread's frames reach the session from now.
         service.register_thread(record.thread_id.clone(), record.session_id);
@@ -210,7 +264,7 @@ impl CodexSessionEstablishment {
             Ok(resumed) => Ok(resumed),
             Err(error) => {
                 if !was_held {
-                    service.release_thread(&record.thread_id);
+                    let_go_codex_thread(service, &record.thread_id).await;
                 }
                 Err(error)
             }

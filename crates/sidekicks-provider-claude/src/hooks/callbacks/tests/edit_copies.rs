@@ -61,7 +61,6 @@ fn a_paused_or_stopped_callers_edit_is_denied_with_no_copy() {
         let route = route_hook_input(
             RegisteredHook::PauseBeforeTool,
             &pauses,
-            &Mutex::default(),
             &write_input(agent_id, &path, "toolu_1"),
             request_id,
         );
@@ -96,7 +95,6 @@ async fn a_released_helper_edit_is_copied_before_its_answer_only_when_passed() {
         let route = route_hook_input(
             RegisteredHook::PauseBeforeTool,
             &pauses,
-            &Mutex::default(),
             &write_input(Some(agent_id), path, request_id),
             request_id,
         );

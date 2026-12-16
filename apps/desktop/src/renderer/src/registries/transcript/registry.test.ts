@@ -5,11 +5,7 @@ import { render } from "@testing-library/react";
 import { createElement } from "react";
 import { describe, expect, it } from "vitest";
 
-import {
-  TRANSCRIPT_NOT_MOUNTED_REFUSAL,
-  MountedTranscript,
-  type TranscriptActs,
-} from "./registry.js";
+import { MountedTranscript, type TranscriptActs } from "./registry.js";
 import { useMountedTranscript } from "#renderer/features/transcript/hooks/useMountedTranscript.js";
 
 function namedActs(name: string, fired: string[]): TranscriptActs {
@@ -24,14 +20,11 @@ function namedActs(name: string, fired: string[]): TranscriptActs {
 }
 
 describe("mounted transcript — which feed an act reaches", () => {
-  it("performs on the mounted transcript and says so", () => {
+  it("performs on the mounted transcript", () => {
     const fired: string[] = [];
     const mountedTranscript = new MountedTranscript();
     mountedTranscript.adopt(namedActs("pane", fired), document, false);
-    expect(mountedTranscript.perform("openFind", document)).toStrictEqual({
-      status: "performed",
-      act: "openFind",
-    });
+    mountedTranscript.perform("openFind", document);
     expect(fired).toStrictEqual(["pane:openFind"]);
   });
 
@@ -60,15 +53,6 @@ describe("mounted transcript — which feed an act reaches", () => {
     mountedTranscript.perform("foldEveryRun", document);
     expect(fired).toStrictEqual(["second:foldEveryRun"]);
   });
-
-  it("refuses rather than silently doing nothing when nothing is mounted", () => {
-    const mountedTranscript = new MountedTranscript();
-    expect(mountedTranscript.perform("openFind", document)).toStrictEqual({
-      status: "refused",
-      refusal: TRANSCRIPT_NOT_MOUNTED_REFUSAL,
-    });
-    expect(TRANSCRIPT_NOT_MOUNTED_REFUSAL.code).toBe("no-mounted-transcript");
-  });
 });
 
 describe("mounted transcript — a component fills the holder for its lifetime", () => {
@@ -90,7 +74,8 @@ describe("mounted transcript — a component fills the holder for its lifetime",
     mountedTranscript.perform("jumpToLatest", document);
     expect(fired).toStrictEqual(["feed:jumpToLatest"]);
     mounted.unmount();
-    expect(mountedTranscript.perform("jumpToLatest", document).status).toBe("refused");
+    mountedTranscript.perform("jumpToLatest", document);
+    expect(fired).toStrictEqual(["feed:jumpToLatest"]);
   });
 
   it("acts through the latest render's callbacks rather than the first render's", () => {

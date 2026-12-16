@@ -22,11 +22,13 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::record_readers::{read_count, read_non_empty_string};
 use sidekicks_std::mutex_lock::lock;
 
 use crate::session::answered_commands::ClaudeCommandChoices;
+use crate::session::permission_level::ClaudeOfferedLevels;
 use crate::session::reply_reserve::{ClaudeReplyReserve, read_context_reply};
 use crate::session::transport::readings::{ClaudeModelContextRead, ClaudeSessionFolderReadRequest};
 use crate::spawn::environment::{
@@ -89,6 +91,7 @@ pub(crate) struct ClaudeModelFigures {
     /// read notes for its own process before it records a figure.
     pub(crate) build_version: OnceLock<String>,
     rules: PathRules,
+    levels: HeldReads<ProviderAccountId, ClaudeOfferedLevels>,
     command_choices: HeldReads<ClaudeChoicesKey, ClaudeCommandChoices>,
     reply_reserves: HeldReads<ClaudeModelKey, ClaudeReplyReserve>,
     context_reads: Mutex<HashMap<ClaudeEndpoint, EndpointContextReads>>,
@@ -101,10 +104,28 @@ impl ClaudeModelFigures {
         Self {
             build_version: build_version.map_or_default(OnceLock::from),
             rules,
+            levels: Arc::default(),
             command_choices: Arc::default(),
             reply_reserves: Arc::default(),
             context_reads: Mutex::default(),
         }
+    }
+
+    /// The account's level reading, sharing a first read and forgetting any failed attempt.
+    pub(crate) async fn offered_levels<Read>(
+        &self,
+        account: ProviderAccountId,
+        read: impl FnOnce() -> Read,
+    ) -> ClaudeFigureResult<ClaudeOfferedLevels>
+    where
+        Read: Future<Output = ClaudeFigureResult<ClaudeOfferedLevels>> + Send + 'static,
+    {
+        read_once(&self.levels, account, read).await
+    }
+
+    /// Replaces any older answer when a draft or a catalog refresh reads the account.
+    pub(crate) fn record_levels(&self, account: ProviderAccountId, levels: ClaudeOfferedLevels) {
+        lock(&self.levels).insert(account, futures::future::ready(Ok(levels)).boxed().shared());
     }
 
     /// The style and advisor choices of `place`'s folder and config folder: the held read's

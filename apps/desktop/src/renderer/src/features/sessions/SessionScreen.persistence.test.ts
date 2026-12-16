@@ -6,6 +6,8 @@ import { createElement, Fragment } from "react";
 import { afterEach, describe, expect, it } from "vitest";
 
 import { collectSentDiagnostics, type SentDiagnostics } from "#test/helpers/sent-diagnostics.js";
+import { PersistenceAdapterError } from "#renderer/store/persistence/adapter.js";
+import { refusePersistence } from "#renderer/store/persistence/refusals.js";
 import { MemoryPersistenceAdapter } from "#renderer/store/persistence/memory-adapter.js";
 import { UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
 import { openStoreOver } from "#renderer/store/persistence/ui-state-store.test-support.js";
@@ -26,17 +28,76 @@ import {
   type SessionWithStore,
 } from "./SessionScreen.test-support.js";
 
+type WriteMode = "accept" | "throw" | "full" | "gone";
+
+class ScriptedWriteAdapter extends MemoryPersistenceAdapter {
+  public mode: WriteMode = "accept";
+
+  public override async write(record: Parameters<MemoryPersistenceAdapter["write"]>[0]) {
+    switch (this.mode) {
+      case "throw":
+        throw new Error("the store is closed");
+      case "full":
+        throw new PersistenceAdapterError(
+          refusePersistence("quota-exceeded", "The store has no room left."),
+        );
+      case "gone":
+        throw new PersistenceAdapterError(
+          refusePersistence("adapter-unavailable", "The store went away."),
+        );
+      case "accept":
+        await super.write(record);
+    }
+  }
+}
+
+/** Cycle pane layout focus, which commits an arrangement without opening or closing a pane. */
+function cyclePaneFocus(container: HTMLElement): void {
+  const paneLayoutElement = container.querySelector(".meridian-pane-layout__block");
+  expect(paneLayoutElement).not.toBeNull();
+  if (paneLayoutElement !== null) {
+    fireEvent.keyDown(paneLayoutElement, { key: "ArrowRight", altKey: true });
+  }
+}
+
 /** How many panes a saved pane layout record holds. Its one non-pane key is `$paneLayout`. */
 function panesInRecord(value: unknown): number {
   return Object.keys(value as Record<string, unknown>).length - 1;
 }
 
-describe("SessionScreen — the saved arrangement", () => {
-  let diagnostics: SentDiagnostics | undefined;
+let diagnostics: SentDiagnostics | undefined;
 
-  afterEach(() => {
-    diagnostics?.stop();
-    diagnostics = undefined;
+afterEach(() => {
+  diagnostics?.stop();
+  diagnostics = undefined;
+});
+
+describe("SessionScreen — the saved arrangement", () => {
+  it("records every refused save while keeping the arrangement on screen", async () => {
+    const adapter = new ScriptedWriteAdapter();
+    const store = new UiStateStore({ adapter });
+    await saveLayout(store, SESSION_ID, ["browser", "terminal"]);
+    const { container } = renderSessionScreen(store);
+    await waitFor(() => {
+      expect(container.querySelectorAll(".meridian-pane-layout__pane")).toHaveLength(2);
+    });
+    const sent = await collectSentDiagnostics();
+    diagnostics = sent;
+    for (const mode of ["throw", "full", "gone"] as const) {
+      adapter.mode = mode;
+      cyclePaneFocus(container);
+      await crossMacrotaskBoundary();
+      await crossMacrotaskBoundary();
+    }
+    expect(container.querySelectorAll(".meridian-pane-layout__pane")).toHaveLength(2);
+    const failures = (await sent.records())
+      .filter((record) => record.kind === "pane-layout-not-saved")
+      .map((record) => record.detail);
+    expect(failures).toStrictEqual([
+      `session ${SESSION_ID}: adapter-unavailable`,
+      `session ${SESSION_ID}: quota-exceeded`,
+      `session ${SESSION_ID}: adapter-unavailable`,
+    ]);
   });
 
   it("records what a restore refused in the diagnostics and draws none of it", async () => {
@@ -61,15 +122,6 @@ describe("SessionScreen — the saved arrangement", () => {
 });
 
 describe("SessionScreen — navigating between two sessions the window already has open", () => {
-  /** Cycle pane layout focus, which commits an arrangement without opening or closing a pane. */
-  function cyclePaneFocus(container: HTMLElement): void {
-    const paneLayoutElement = container.querySelector(".meridian-pane-layout__block");
-    expect(paneLayoutElement).not.toBeNull();
-    if (paneLayoutElement !== null) {
-      fireEvent.keyDown(paneLayoutElement, { key: "ArrowRight", altKey: true });
-    }
-  }
-
   it("files a queued arrangement under the session that made it, not the one shown", async () => {
     // The route keys each session screen by subject. The queued arrangement can outlive the
     // first screen, so its write still needs to carry the first session's partition.
@@ -160,7 +212,9 @@ describe("SessionScreen — the pane sizes kept for this install", () => {
     expect(setWidth).not.toBe(openingWidth);
   });
 
-  it("opens every pane at its opening width, and says so in one line, when the store throws", async () => {
+  it("restores the opening widths and records a failed read in diagnostics", async () => {
+    const sent = await collectSentDiagnostics();
+    diagnostics = sent;
     const store = new UiStateStore({ adapter: new ReadFailurePersistenceAdapter() });
     const frameStore = new WindowStore({
       initialRoute: { kind: "session", sessionId: SESSION_ID },
@@ -168,13 +222,15 @@ describe("SessionScreen — the pane sizes kept for this install", () => {
     const first: SessionWithStore = { sessionId: SESSION_ID, store: sessionStore() };
     const { container } = render(workspaceFor(first, store, undefined, frameStore));
     frameStore.paneOpenRequests.request({ sessionId: SESSION_ID, address: { kind: "browser" } });
-    await waitFor(() => {
-      expect(container.textContent).toContain(
-        "Couldn't read what you last set here, so this view starts from its defaults.",
+    await waitFor(async () => {
+      expect(previewWidth(container)).toMatch(/rem$/u);
+      expect(await sent.records()).toContainEqual(
+        expect.objectContaining({
+          kind: "pane-sizes-not-read",
+          detail: "pane sizes: adapter-unavailable",
+        }),
       );
     });
-    await waitFor(() => {
-      expect(previewWidth(container)).toMatch(/rem$/u);
-    });
+    expect(container.textContent).not.toContain("Couldn't read what you last set here");
   });
 });

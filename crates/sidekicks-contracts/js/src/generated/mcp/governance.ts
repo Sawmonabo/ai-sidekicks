@@ -319,6 +319,10 @@ export interface McpServerConfigFileInvalidDetails {
    * in.
    */
   configFiles: string[];
+  /**
+   * The provider's own answer, absent for a local config read failure.
+   */
+  providerFailureDetail?: string;
 }
 /**
  * The `mcp.server.blockedByPolicy` refusal's `data.fields`: the server, the policy that keeps it

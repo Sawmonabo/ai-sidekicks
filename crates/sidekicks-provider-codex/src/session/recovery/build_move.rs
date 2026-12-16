@@ -385,7 +385,7 @@ impl CodexServiceRecovery {
             // A transient service is never restarted.
             CodexServiceKind::Transient => {}
         }
-        self.dependencies.release.forget_service(service.id());
+        self.dependencies.release.forget_service(service.id()).await;
         for (claim, inbound) in held {
             let Some(outcome) = self
                 .resume_claimed(service, &inbound, never_left(), None, None)

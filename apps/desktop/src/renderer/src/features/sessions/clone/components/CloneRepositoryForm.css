@@ -1,0 +1,25 @@
+.meridian-clone-form,
+.meridian-clone-form label {
+  display: grid;
+  min-width: 0;
+  gap: var(--meridian-space-2);
+  overflow-wrap: anywhere;
+  color: var(--meridian-text);
+  font-size: var(--meridian-text-sm);
+}
+
+.meridian-clone-form__destination,
+.meridian-clone-form__actions {
+  display: flex;
+  align-items: baseline;
+  gap: var(--meridian-space-2);
+  color: var(--meridian-text-muted);
+}
+
+.meridian-clone-form__destination > span {
+  min-width: 0;
+}
+
+.meridian-clone-form__actions {
+  justify-content: flex-end;
+}

@@ -8,6 +8,7 @@ use std::path::Path;
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpWritableBindingRef};
 use sidekicks_provider::driver::ProviderDescriptor;
+use sidekicks_provider::driver::mcp_server::write::McpWriteFailureWords;
 
 use crate::errors::McpRefusal;
 use crate::inventory_service::unread_config::McpUnreadConfig;
@@ -68,15 +69,15 @@ fn check_upsert(
 ) -> Result<(), McpRefusal> {
     let binding = binding.binding();
     let Some(descriptor) = descriptor else {
-        return Err(config_invalid("no provider has this id".to_owned()));
+        return Err(config_invalid("no provider has this id"));
     };
     descriptor
         .mcp_server_names
         .check(binding.server_name())
-        .map_err(|refusal| config_invalid(refusal.to_string()))?;
+        .map_err(|refusal| config_invalid(&refusal.to_string()))?;
     config
         .check_declared(&descriptor.mcp_declaration())
-        .map_err(|error| config_invalid(error.to_string()))?;
+        .map_err(|error| config_invalid(&error.to_string()))?;
     if !descriptor.is_mcp_local_scope_emulated || user_file_holder(&binding).is_none() {
         return Ok(());
     }
@@ -85,7 +86,7 @@ fn check_upsert(
         .filter(|other| **other != binding && other.server_name() == binding.server_name())
         .find_map(user_file_holder)
     {
-        Some(holder) => Err(config_invalid(format!(
+        Some(holder) => Err(config_invalid(&format!(
             "the name is already {holder}, and the provider keeps one server of a name across its \
              user file"
         ))),
@@ -131,8 +132,10 @@ fn user_file_holder(binding: &McpServerBindingRef) -> Option<String> {
     }
 }
 
-fn config_invalid(reason: String) -> McpRefusal {
-    McpRefusal::ServerConfigInvalid { reason }
+fn config_invalid(reason: &str) -> McpRefusal {
+    McpRefusal::ServerConfigInvalid {
+        reason: McpWriteFailureWords::service(reason),
+    }
 }
 
 #[cfg(test)]

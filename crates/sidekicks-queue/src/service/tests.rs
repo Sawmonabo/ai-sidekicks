@@ -37,7 +37,7 @@ use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::MockProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::{
-    RunOpeningItem, SessionProcessState,
+    RunOpeningItem, SessionProcessState, StartRunParams,
 };
 use sidekicks_provider::driver::error_causes::{
     provider_failure_refusal, session_process_unavailable,
@@ -112,6 +112,7 @@ mod interrupt;
 mod run_ends;
 mod sends;
 mod starts;
+mod switches;
 mod undo;
 mod withdrawal;
 mod working_folder;
@@ -128,10 +129,8 @@ const HELD_WATCH: Duration = Duration::from_millis(200);
 /// What the stand-in driver was asked, in order, and how it answers.
 #[derive(Default)]
 struct DriverCalls {
-    /// Each run start or continue, with the item it opened with.
-    starts: Mutex<Vec<(RunId, QueueItemId)>>,
-    /// What each start or continue opened its turn with, in the order of `starts`.
-    opening_items: Mutex<Vec<RunOpeningItem>>,
+    /// Each turn opening as the provider received it.
+    starts: Mutex<Vec<StartRunParams>>,
     /// Each steer, with whether it was marked priority.
     steers: Mutex<Vec<(QueueItemId, bool)>>,
     /// Each resume, with the messages it carried.
@@ -169,11 +168,17 @@ struct DriverCalls {
 
 impl DriverCalls {
     fn starts(&self) -> Vec<(RunId, QueueItemId)> {
-        lock(&self.starts).clone()
+        lock(&self.starts)
+            .iter()
+            .map(|start| (start.run_id, start.opening.message_id))
+            .collect()
     }
 
     fn opening_items(&self) -> Vec<RunOpeningItem> {
-        lock(&self.opening_items).clone()
+        lock(&self.starts)
+            .iter()
+            .map(|start| start.opening.item.clone())
+            .collect()
     }
 
     fn steers(&self) -> Vec<(QueueItemId, bool)> {
@@ -185,7 +190,6 @@ impl DriverCalls {
     }
 }
 
-// Takes one from `left` when any is left.
 /// The provider's own words for a start the stand-in provider refuses.
 const PROVIDER_START_WORDS: &str = "the provider's own words for the refused start";
 
@@ -203,6 +207,7 @@ fn start_failed() -> RecordedQueueItemState {
     }
 }
 
+// Takes one from `left` when any is left.
 fn take_one(left: &AtomicUsize) -> bool {
     left.try_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
         left.checked_sub(1)
@@ -271,8 +276,7 @@ fn recording_driver(calls: &Arc<DriverCalls>) -> MockProviderDriver {
                     session_id: params.opening.session_id,
                 });
             }
-            lock(&calls.starts).push((params.run_id, params.opening.message_id));
-            lock(&calls.opening_items).push(params.opening.item);
+            lock(&calls.starts).push(params);
             if take_one(&calls.start_failures_left) {
                 return Err(DriverError::from(provider_failure_refusal(
                     &test_provider(),

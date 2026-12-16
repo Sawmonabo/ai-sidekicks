@@ -1,5 +1,5 @@
 // A recognized command settles before the line is cleared: a failure is stated on the window's
-// banner in the command's own name, and a command that reads its line gets the line. Driven
+// toast in the command's own name, and a command that reads its line gets the line. Driven
 // through the real `commandRegistry` a person's `/name` reaches.
 
 import { afterEach, describe, expect, it, vi } from "vitest";
@@ -24,7 +24,7 @@ const registeredIds: string[] = [];
 function registerCommand(command: {
   readonly id: string;
   readonly title?: string;
-  readonly isTitleVerbPhrase?: false;
+  readonly name?: string;
   readonly when?: string;
   readonly run: () => void | Promise<void>;
 }): void {
@@ -32,17 +32,17 @@ function registerCommand(command: {
     id: command.id,
     title: command.title ?? "Run the executor test",
     group: "Test",
-    ...(command.isTitleVerbPhrase === undefined ? {} : { isTitleVerbPhrase: false }),
+    ...(command.name === undefined ? {} : { name: command.name }),
     ...(command.when === undefined ? {} : { when: command.when }),
     run: command.run,
   });
   registeredIds.push(command.id);
 }
 
-/** The window's banner as a list of what it was handed, published until the case ends. */
-function bannerSink(): Refusal[] {
+/** The window's toast as a list of what it was handed, published until the case ends. */
+function toastSink(): Refusal[] {
   const stated: Refusal[] = [];
-  withdrawals.push(publishCommandRefusalSink((refusal) => stated.push(refusal)));
+  withdrawals.push(publishCommandRefusalSink(() => (refusal) => stated.push(refusal)));
   return stated;
 }
 
@@ -79,14 +79,14 @@ describe("createConsoleCommandExecutor", () => {
       id: FAILING_COMMAND_ID,
       run: () => Promise.reject(new Error("the act did not complete")),
     });
-    const banner = bannerSink();
+    const toast = toastSink();
     const recorded = vi.spyOn(windowDiagnosticCapture, "record");
 
     const outcome = await executorOverConsoleRegistry()(commandLine(FAILING_COMMAND_ID));
 
-    // The line stays as typed and the composer draws nothing; the window's banner says it.
+    // The line stays as typed and the composer draws nothing; the window's toast says it.
     expect(outcome).toStrictEqual({ status: "not-run" });
-    expect(banner.map((refusal) => refusal.detail)).toStrictEqual([
+    expect(toast.map((refusal) => refusal.detail)).toStrictEqual([
       "Couldn't run the executor test",
     ]);
     expect(recorded).toHaveBeenCalledWith(
@@ -108,19 +108,19 @@ describe("createConsoleCommandExecutor", () => {
     registerCommand({
       id: "test.undo",
       title: "Undo",
-      isTitleVerbPhrase: false,
+      name: "Undo changes",
       run: () => Promise.reject(refuse("daemon", "session.restoreFailed", cause)),
     });
-    const banner = bannerSink();
+    const toast = toastSink();
     const recorded = vi.spyOn(windowDiagnosticCapture, "record");
     const executor = executorOverConsoleRegistry();
 
     await executor(commandLine("test.stopRun"));
     await executor(commandLine("test.undo"));
 
-    expect(banner.map((refusal) => refusal.detail)).toStrictEqual([
+    expect(toast.map((refusal) => refusal.detail)).toStrictEqual([
       "Couldn't stop run · Run not running",
-      "Undo failed · Session restore failed",
+      "Couldn't undo changes · Session restore failed",
     ]);
     // A cause drawn in words is not captured as a defect.
     expect(recorded).not.toHaveBeenCalled();
@@ -129,7 +129,7 @@ describe("createConsoleCommandExecutor", () => {
 
 describe("a command that reads arguments off its own line", () => {
   it("is reached through its handler rather than through the registry's invoke", async () => {
-    // The registry's `run()` takes nothing, so `invoke` would run it with the line dropped.
+    // The registry never gets the typed line, so `invoke` would run it with the line dropped.
     const invoked = vi.fn();
     const handled = vi.fn(async () => ({ status: "applied" }) as const);
     registerCommand({ id: "test.withArguments", run: invoked });
@@ -152,9 +152,9 @@ describe("a command handler that fails", () => {
   // The executor never throws to report a failure, and a command handler is reached through
   // it; the send controller awaits under a `finally` with no `catch`, so an escaping rejection
   // would leave the line unexplained.
-  it("states a handler that returns a rejected promise on the banner", async () => {
+  it("states a handler that returns a rejected promise on the toast", async () => {
     registerCommand({ id: "test.rejectingHandler", run: vi.fn() });
-    const banner = bannerSink();
+    const toast = toastSink();
     const executor = executorOverConsoleRegistry(
       new Map([["test.rejectingHandler", () => Promise.reject(new Error("the wire went away"))]]),
     );
@@ -162,6 +162,6 @@ describe("a command handler that fails", () => {
     const outcome = await executor(commandLine("test.rejectingHandler"));
 
     expect(outcome).toStrictEqual({ status: "not-run" });
-    expect(banner.map((refusal) => refusal.code)).toStrictEqual(["command-failed"]);
+    expect(toast.map((refusal) => refusal.code)).toStrictEqual(["command-failed"]);
   });
 });

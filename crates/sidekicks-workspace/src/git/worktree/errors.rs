@@ -337,7 +337,7 @@ fn retire_conflict_message(details: &WorktreeRetireConflictDetails) -> String {
         ),
         WorktreeRetireConflictDetails::HasChanges { worktree_id, .. } => format!(
             "worktree {worktree_id} cannot be removed without discarding: it holds uncommitted, \
-             ignored or unpushed work"
+             ignored or unpushed work, or an attached session"
         ),
     }
 }

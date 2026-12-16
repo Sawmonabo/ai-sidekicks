@@ -14,6 +14,7 @@ use sidekicks_contracts::run::queue::summary::{
 };
 use sidekicks_contracts::session::draft::SessionAttachmentSummary;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_provider::driver::attachments::{
     AttachmentReadError, AttachmentResolver, ProviderAttachment, ResolvedAttachment,
     resolve_message_attachments,
@@ -86,6 +87,22 @@ fn attachment_summary_of(attachment: ProviderAttachment) -> (ArtifactId, Message
     }
 }
 
+impl QueueItemBody {
+    /// The key the client sent into this session. An original plan message uses a plan id or a
+    /// hand-off key from another session for deduplication alone.
+    pub fn client_send_key(&self, key: Option<ClientUuid>) -> Option<ClientUuid> {
+        key.filter(|_| {
+            !matches!(
+                self,
+                Self::PlanMessage {
+                    is_retry: false,
+                    ..
+                }
+            )
+        })
+    }
+}
+
 // The pending row a screen draws for `record`, its message's files taken from `files` by id and
 // a waiting compaction read as running where `compacting` holds it.
 fn summary_of<Hasher: BuildHasher>(
@@ -95,6 +112,7 @@ fn summary_of<Hasher: BuildHasher>(
 ) -> QueueItemSummary {
     let QueueItemRecord {
         id,
+        client_idempotency_key,
         state,
         body,
         child_handle,
@@ -104,6 +122,7 @@ fn summary_of<Hasher: BuildHasher>(
         updated_at,
         ..
     } = record;
+    let client_idempotency_key = body.client_send_key(client_idempotency_key);
     let is_sent_now = sent_now_id.is_some();
     match body {
         QueueItemBody::Message(message) => {
@@ -122,9 +141,13 @@ fn summary_of<Hasher: BuildHasher>(
             QueueItemSummary::Message(match state {
                 RecordedQueueItemState::Queued => QueueMessageSummary::Queued {
                     id,
+                    client_idempotency_key,
                     position,
                     content,
                     attachments,
+                    skills: message.skill_picks,
+                    output_speed_for_turn: message.output_speed_for_turn,
+                    workspace_id: message.workspace_id,
                     child_handle,
                     is_sent_now,
                     created_at,
@@ -134,9 +157,13 @@ fn summary_of<Hasher: BuildHasher>(
                 },
                 RecordedQueueItemState::Admitted => QueueMessageSummary::Admitted {
                     id,
+                    client_idempotency_key,
                     position,
                     content,
                     attachments,
+                    skills: message.skill_picks,
+                    output_speed_for_turn: message.output_speed_for_turn,
+                    workspace_id: message.workspace_id,
                     child_handle,
                     is_sent_now,
                     created_at,
@@ -146,9 +173,13 @@ fn summary_of<Hasher: BuildHasher>(
                 },
                 RecordedQueueItemState::Superseded => QueueMessageSummary::Superseded {
                     id,
+                    client_idempotency_key,
                     position,
                     content,
                     attachments,
+                    skills: message.skill_picks,
+                    output_speed_for_turn: message.output_speed_for_turn,
+                    workspace_id: message.workspace_id,
                     child_handle,
                     is_sent_now,
                     created_at,
@@ -158,9 +189,13 @@ fn summary_of<Hasher: BuildHasher>(
                 },
                 RecordedQueueItemState::Canceled => QueueMessageSummary::Canceled {
                     id,
+                    client_idempotency_key,
                     position,
                     content,
                     attachments,
+                    skills: message.skill_picks,
+                    output_speed_for_turn: message.output_speed_for_turn,
+                    workspace_id: message.workspace_id,
                     child_handle,
                     is_sent_now,
                     created_at,
@@ -171,9 +206,13 @@ fn summary_of<Hasher: BuildHasher>(
                 RecordedQueueItemState::NotDelivered { reason } => {
                     QueueMessageSummary::NotDelivered {
                         id,
+                        client_idempotency_key,
                         position,
                         content,
                         attachments,
+                        skills: message.skill_picks,
+                        output_speed_for_turn: message.output_speed_for_turn,
+                        workspace_id: message.workspace_id,
                         child_handle,
                         is_sent_now,
                         created_at,
@@ -184,9 +223,13 @@ fn summary_of<Hasher: BuildHasher>(
                 }
                 RecordedQueueItemState::HandedBack { reason } => QueueMessageSummary::HandedBack {
                     id,
+                    client_idempotency_key,
                     position,
                     content,
                     attachments,
+                    skills: message.skill_picks,
+                    output_speed_for_turn: message.output_speed_for_turn,
+                    workspace_id: message.workspace_id,
                     child_handle,
                     is_sent_now,
                     created_at,
@@ -200,6 +243,7 @@ fn summary_of<Hasher: BuildHasher>(
         QueueItemBody::Review { target } => QueueItemSummary::Review(match state {
             RecordedQueueItemState::Queued => QueueReviewSummary::Queued {
                 id,
+                client_idempotency_key,
                 position,
                 target,
                 is_sent_now,
@@ -210,6 +254,7 @@ fn summary_of<Hasher: BuildHasher>(
             },
             RecordedQueueItemState::Admitted => QueueReviewSummary::Admitted {
                 id,
+                client_idempotency_key,
                 position,
                 target,
                 is_sent_now,
@@ -220,6 +265,7 @@ fn summary_of<Hasher: BuildHasher>(
             },
             RecordedQueueItemState::Superseded => QueueReviewSummary::Superseded {
                 id,
+                client_idempotency_key,
                 position,
                 target,
                 is_sent_now,
@@ -230,6 +276,7 @@ fn summary_of<Hasher: BuildHasher>(
             },
             RecordedQueueItemState::Canceled => QueueReviewSummary::Canceled {
                 id,
+                client_idempotency_key,
                 position,
                 target,
                 is_sent_now,
@@ -240,6 +287,7 @@ fn summary_of<Hasher: BuildHasher>(
             },
             RecordedQueueItemState::NotDelivered { reason } => QueueReviewSummary::NotDelivered {
                 id,
+                client_idempotency_key,
                 position,
                 target,
                 is_sent_now,
@@ -250,6 +298,7 @@ fn summary_of<Hasher: BuildHasher>(
             },
             RecordedQueueItemState::HandedBack { reason } => QueueReviewSummary::HandedBack {
                 id,
+                client_idempotency_key,
                 position,
                 target,
                 is_sent_now,
@@ -263,6 +312,7 @@ fn summary_of<Hasher: BuildHasher>(
         QueueItemBody::Compaction {} => QueueItemSummary::Compaction(match state {
             RecordedQueueItemState::Queued => QueueCompactionSummary::Queued {
                 id,
+                client_idempotency_key,
                 position,
                 is_sent_now,
                 is_compacting: compacting.contains(&id),
@@ -273,6 +323,7 @@ fn summary_of<Hasher: BuildHasher>(
             },
             RecordedQueueItemState::Admitted => QueueCompactionSummary::Admitted {
                 id,
+                client_idempotency_key,
                 position,
                 is_sent_now,
                 is_compacting: false,
@@ -283,6 +334,7 @@ fn summary_of<Hasher: BuildHasher>(
             },
             RecordedQueueItemState::Superseded => QueueCompactionSummary::Superseded {
                 id,
+                client_idempotency_key,
                 position,
                 is_sent_now,
                 is_compacting: false,
@@ -293,6 +345,7 @@ fn summary_of<Hasher: BuildHasher>(
             },
             RecordedQueueItemState::Canceled => QueueCompactionSummary::Canceled {
                 id,
+                client_idempotency_key,
                 position,
                 is_sent_now,
                 is_compacting: false,
@@ -304,6 +357,7 @@ fn summary_of<Hasher: BuildHasher>(
             RecordedQueueItemState::NotDelivered { reason } => {
                 QueueCompactionSummary::NotDelivered {
                     id,
+                    client_idempotency_key,
                     position,
                     is_sent_now,
                     is_compacting: false,
@@ -315,6 +369,7 @@ fn summary_of<Hasher: BuildHasher>(
             }
             RecordedQueueItemState::HandedBack { reason } => QueueCompactionSummary::HandedBack {
                 id,
+                client_idempotency_key,
                 position,
                 is_sent_now,
                 is_compacting: false,
@@ -330,6 +385,7 @@ fn summary_of<Hasher: BuildHasher>(
             QueueItemSummary::PlanMessage(match state {
                 RecordedQueueItemState::Queued => QueuePlanMessageSummary::Queued {
                     id,
+                    client_idempotency_key,
                     position,
                     plan_message,
                     is_sent_now,
@@ -340,6 +396,7 @@ fn summary_of<Hasher: BuildHasher>(
                 },
                 RecordedQueueItemState::Admitted => QueuePlanMessageSummary::Admitted {
                     id,
+                    client_idempotency_key,
                     position,
                     plan_message,
                     is_sent_now,
@@ -350,6 +407,7 @@ fn summary_of<Hasher: BuildHasher>(
                 },
                 RecordedQueueItemState::Superseded => QueuePlanMessageSummary::Superseded {
                     id,
+                    client_idempotency_key,
                     position,
                     plan_message,
                     is_sent_now,
@@ -360,6 +418,7 @@ fn summary_of<Hasher: BuildHasher>(
                 },
                 RecordedQueueItemState::Canceled => QueuePlanMessageSummary::Canceled {
                     id,
+                    client_idempotency_key,
                     position,
                     plan_message,
                     is_sent_now,
@@ -371,6 +430,7 @@ fn summary_of<Hasher: BuildHasher>(
                 RecordedQueueItemState::NotDelivered { reason } => {
                     QueuePlanMessageSummary::NotDelivered {
                         id,
+                        client_idempotency_key,
                         position,
                         plan_message,
                         is_sent_now,
@@ -383,6 +443,7 @@ fn summary_of<Hasher: BuildHasher>(
                 RecordedQueueItemState::HandedBack { reason } => {
                     QueuePlanMessageSummary::HandedBack {
                         id,
+                        client_idempotency_key,
                         position,
                         plan_message,
                         is_sent_now,

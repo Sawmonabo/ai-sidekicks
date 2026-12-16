@@ -27,6 +27,7 @@ use sidekicks_provider::driver::run_control::{
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageKind, SessionMessageSent,
 };
+use sidekicks_provider::outbound_text::OutboundTextOrigin;
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::port::session_message_reading_publisher::{
     SessionMessageReading, SessionMessageReadingPublisher,
@@ -494,6 +495,10 @@ impl CodexPeerDelivery {
                                     skills: Vec::new(),
                                 },
                             },
+                            origin: OutboundTextOrigin::HumanText,
+                            model: None,
+                            larger_window: None,
+                            effort: None,
                             conversation_history: None,
                             output_speed: None,
                             options: Vec::new(),

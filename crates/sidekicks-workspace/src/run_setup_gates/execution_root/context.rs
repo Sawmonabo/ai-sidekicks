@@ -146,7 +146,7 @@ pub struct RunContextBinding {
     /// The top level of the working tree the run works in.
     pub(super) checkout_root: PathBuf,
     /// The repository's git common folder, which outlives a removed tree.
-    pub(super) common_folder: PathBuf,
+    pub(super) common_folder: Option<PathBuf>,
     /// The daemon's tree at a worktree's root; `None` for a bound folder.
     pub(super) worktree_id: Option<WorktreeId>,
     /// The workspace's branch context for the root.
@@ -185,7 +185,14 @@ pub fn context_statement(binding: &RunContextBinding, now: &WireInstant) -> Writ
             ),
             text_binding("@execution_root", &binding.execution_root.to_string_lossy()),
             text_binding("@checkout_root", &binding.checkout_root.to_string_lossy()),
-            text_binding("@git_common_dir", &binding.common_folder.to_string_lossy()),
+            nullable_text_binding(
+                "@git_common_dir",
+                binding
+                    .common_folder
+                    .as_deref()
+                    .map(Path::to_string_lossy)
+                    .as_deref(),
+            ),
             nullable_text_binding("@worktree_id", worktree_id.as_ref().map(UuidText::as_str)),
             text_binding(
                 "@branch_context_id",

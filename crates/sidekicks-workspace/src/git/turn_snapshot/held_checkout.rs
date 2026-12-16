@@ -15,7 +15,7 @@ use crate::git::process::{
     GitCall, GitError, GitRunner, in_folder, read_git_common_folder, strip_line_end,
 };
 use crate::git::turn_snapshot::capture::GitFloorReports;
-use crate::git::turn_snapshot::capture_folder::CaptureFolder;
+use crate::git::turn_snapshot::capture_folder::{CaptureFolder, plain_capture_folder};
 use crate::git::turn_snapshot::capture_steps::{
     CaptureStepError, SnapshotCheckout, detect_sparse_root, joined,
 };
@@ -27,6 +27,8 @@ use crate::git::turn_snapshot::repack::CapturePacking;
 pub(crate) struct CaptureRoots<'roots> {
     /// The folder of the capture's owner, whose capture folders hold its captures.
     pub(crate) owner_folder: &'roots Path,
+    /// A plain folder uses the capture store as its only repository.
+    pub(crate) is_plain: bool,
     /// Where the run works: the worktree, or the bound folder of a bound root.
     pub(crate) execution_root: &'roots Path,
     /// The top level of the working tree holding `execution_root`, as its caller records it; a
@@ -94,12 +96,13 @@ pub(crate) async fn hold_checkout<'lock>(
     use CaptureStep as Step;
 
     check_git_feature(git, place, floor_reports, GitFeature::CoreFsync).await?;
-    let (root, git_common_folder) = verify_checkout_root(git, place, roots)
+    let (root, git_common_folder) = verify_checkout_root(git, place, roots, lineage_id)
         .await
         .map_err(|failure| CaptureStartFailure::Failed(Step::VerifyCheckoutRoot, failure))?;
-    let is_sparse_root = detect_sparse_root(git, place, &root)
-        .await
-        .map_err(|failure| CaptureStartFailure::Failed(Step::DetectSparseRoot, failure))?;
+    let is_sparse_root = !roots.is_plain
+        && detect_sparse_root(git, place, &root)
+            .await
+            .map_err(|failure| CaptureStartFailure::Failed(Step::DetectSparseRoot, failure))?;
     if is_sparse_root {
         check_git_feature(
             git,
@@ -165,7 +168,15 @@ async fn verify_checkout_root(
     git: &GitRunner,
     place: Option<&Place>,
     roots: CaptureRoots<'_>,
+    lineage_id: RepoMountId,
 ) -> Result<(PathBuf, PathBuf), CaptureStepError> {
+    if roots.is_plain {
+        let root = resolve_symlinks(roots.checkout_root.to_path_buf()).await?;
+        if root != roots.execution_root || root != roots.checkout_root {
+            return Err(CaptureStepError::CheckoutMismatch);
+        }
+        return Ok((root, plain_capture_folder(roots.owner_folder, lineage_id)));
+    }
     let (supplied, live, git_common_folder) = tokio::try_join!(
         resolve_symlinks(roots.checkout_root.to_path_buf()),
         read_live_top_level(git, place, roots.execution_root),

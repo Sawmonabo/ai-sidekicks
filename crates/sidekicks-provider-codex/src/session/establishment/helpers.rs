@@ -9,26 +9,18 @@
 use serde::Deserialize;
 use serde_json::value::RawValue;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::driver::run_control::ReattachedHelper;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 
-use super::adoption::request_bare_thread_resume;
-use crate::app_server_protocol::TurnItemsView;
 use crate::delivery::memory::{CodexBoundChildRun, CodexChildRun};
 use crate::notification_routing::CodexRoutedFrames;
 use crate::run::routes::CodexRunRoutes;
-use crate::service::supervisor::CodexService;
 use crate::service::supervisor::routing::CodexMultiAgentVersion;
 use crate::session::calls::{CodexSessionCallDependencies, CodexSessionTask};
-use crate::session::errors::CodexError;
 use crate::session::history::{CodexListedTurn, read_codex_resumed_newest_turn};
 use crate::session::state::CodexSessionRecord;
-use crate::thread::settings::memories::CodexMemorySwitch;
 use crate::thread::view::read_codex_multi_agent_version;
-use crate::transport::connection::{
-    CodexAppServerConnection, read_codex_given_text, read_codex_object,
-};
+use crate::transport::connection::{read_codex_given_text, read_codex_object};
 
 /// A helper Codex reopened, as its resume's reply names it.
 pub(crate) struct CodexReopenedHelper {
@@ -40,49 +32,15 @@ pub(crate) struct CodexReopenedHelper {
     pub(crate) multi_agent_version: CodexMultiAgentVersion,
 }
 
-/// Reopens the helper `thread_id` on `connection` as it stands, with no setting but the session's
-/// memory switch `memory`, which a helper the service loads again starts under, and answers
-/// its newest turn, its items as `items_view` asks, `None` where it holds none, and its model;
-/// Codex answers a resume that asks for its newest-turn page, as this one does, with the page or a
-/// refusal, so a reply with no page holds no turn. Fails as the resume does, a parent not loaded
-/// among Codex's refusals.
-pub(crate) async fn reopen_codex_helper(
-    connection: &CodexAppServerConnection,
-    thread_id: &str,
-    memory: Option<CodexMemorySwitch<'_>>,
-    items_view: TurnItemsView,
-) -> Result<CodexReopenedHelper, CodexError> {
-    let reply = request_bare_thread_resume(connection, thread_id, memory, items_view).await?;
-    Ok(CodexReopenedHelper {
-        newest_turn: read_codex_resumed_newest_turn(&reply),
-        model: read_resumed_model(&reply),
-        multi_agent_version: read_codex_multi_agent_version(&reply),
-    })
-}
-
-/// Reopens the helper `thread_id` as [`reopen_codex_helper`] does, under the session's memory
-/// switch `memory`, which a helper the service loads again starts under, registered on
-/// `service` as session `session_id`'s first, since Codex sends a reopened helper's waiting asks
-/// right after its reply and the service refuses one no session names. A refused reopen lets go of
-/// the registration it made; one already there stays.
-pub(crate) async fn reopen_registered_codex_helper(
-    service: &CodexService,
-    connection: &CodexAppServerConnection,
-    session_id: SessionId,
-    thread_id: &str,
-    memory: Option<CodexMemorySwitch<'_>>,
-) -> Result<CodexReopenedHelper, CodexError> {
-    let was_registered = service
-        .threads_of(&session_id)
-        .iter()
-        .any(|registered| registered == thread_id);
-    service.register_thread(thread_id.to_owned(), session_id);
-    let reopened =
-        reopen_codex_helper(connection, thread_id, memory, TurnItemsView::NotLoaded).await;
-    if reopened.is_err() && !was_registered {
-        service.release_thread(thread_id);
+impl CodexReopenedHelper {
+    /// Reads the helper's newest turn, model and tool generation from its resume reply.
+    pub(crate) fn of_reply(reply: &RawValue) -> Self {
+        Self {
+            newest_turn: read_codex_resumed_newest_turn(reply),
+            model: read_resumed_model(reply),
+            multi_agent_version: read_codex_multi_agent_version(reply),
+        }
     }
-    reopened
 }
 
 /// Records `child` as the helper's on its conversation `thread_id`, so its rows and asks land on

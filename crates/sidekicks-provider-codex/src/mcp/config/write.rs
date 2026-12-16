@@ -12,7 +12,7 @@ use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWr
 use sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER;
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
-    provider_words_without_values,
+    McpWriteFailureWords, provider_words_without_values,
 };
 use sidekicks_std::file::atomic_write::AtomicWriteError;
 
@@ -174,7 +174,7 @@ pub(super) async fn write_codex_mcp_server(
             | McpServerBindingRef::Connector { .. }
             | McpServerBindingRef::Managed { .. } => Err(McpServerWriteOutcome::Refused(
                 McpServerWriteRefusal::Provider {
-                    words: NO_SWITCH_WORDS.to_owned(),
+                    words: McpWriteFailureWords::service(NO_SWITCH_WORDS),
                 },
             )),
         },
@@ -307,7 +307,7 @@ async fn batch_write_failure(
         .and_then(|data| data.get(CONFIG_WRITE_ERROR_CODE_MEMBER))
         .and_then(Value::as_str)
         .filter(|_code| *code == CODEX_INVALID_REQUEST_CODE);
-    let words = provider_words_without_values(message);
+    let words = McpWriteFailureWords::provider(message);
     match write_error_code {
         Some(CONFIG_VERSION_CONFLICT_CODE) => {
             let Some(expected_version) = before.config_version.clone() else {
@@ -380,7 +380,7 @@ async fn write_project_file(
 
 /// The outcome of a project config read or edit that failed with `error`.
 fn project_file_failure(error: &CodexProjectFileError) -> McpServerWriteOutcome {
-    let words = provider_words_without_values(&error.to_string());
+    let words = McpWriteFailureWords::service(&error.to_string());
     McpServerWriteOutcome::Refused(match error {
         CodexProjectFileError::NotToml { .. }
         | CodexProjectFileError::ServersNotATable
@@ -555,7 +555,9 @@ mod tests {
                 panic!("the fault is refused as the file's or the entry's: {outcome:?}");
             };
         assert_eq!(is_refused_as_file_fault, is_file_fault);
-        assert!(!words.contains(SECRET), "{words}");
+        let detail = words.provider_failure_detail().expect("the server refused");
+        assert!(!detail.as_str().contains(SECRET), "{words}");
+        assert!(!words.to_string().contains(SECRET), "{words}");
         assert!(script.sent.try_recv().is_err(), "nothing follows a refusal");
     }
 

@@ -1,5 +1,6 @@
 import type { ReactNode } from "react";
 
+import type { McpServerBindingRef } from "@ai-sidekicks/contracts/mcp/server";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
@@ -45,7 +46,10 @@ export function MutationOutcomeLine(props: {
   /** Sends the refused change again, drawing a refusal as the strip ending in `Try again`. */
   readonly onTryAgain?: (() => void) | undefined;
   /** The line a refusal reads, worded for the control's own act; the refusal's own unless given. */
-  readonly refusalLineFor?: (refusal: ExtendedRefusal) => Pick<Refusal, "code" | "detail">;
+  readonly refusalLineFor?: (
+    refusal: ExtendedRefusal,
+    binding: McpServerBindingRef,
+  ) => Pick<Refusal, "code" | "detail">;
 }): ReactNode {
   const { outcome, sessionDirectory, clock, onTryAgain, refusalLineFor } = props;
   const providerSections = useProviderSections();
@@ -58,8 +62,8 @@ export function MutationOutcomeLine(props: {
     );
   }
   if (outcome.kind === "refused") {
-    const { code, detail } = refusalLineFor?.(outcome.refusal) ?? outcome.refusal;
-    return <InlineRefusal code={code} detail={detail} onTryAgain={onTryAgain} />;
+    const line = refusalLineFor?.(outcome.refusal, outcome.binding) ?? outcome.refusal;
+    return <InlineRefusal {...line} attempt={outcome} onTryAgain={onTryAgain} />;
   }
   if (outcome.kind === "signInPageOpened") {
     return (
@@ -77,6 +81,9 @@ export function MutationOutcomeLine(props: {
   const failedResults = (settlement.liveResults ?? []).filter(
     (liveResult) => liveResult.outcome === "failed",
   );
+  if (outcome.kind === "serverSent" && failedResults.length === 0) {
+    return null;
+  }
   // Each line is said on its own, so a session the list names later adds only its own line.
   return (
     <div className="meridian-mcp__outcome">

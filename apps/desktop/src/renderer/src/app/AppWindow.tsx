@@ -16,11 +16,14 @@ import { WindowHoverLabel } from "#renderer/components/HoverLabel/WindowHoverLab
 import { OwnerWindowProvider } from "#renderer/components/OwnerWindow/OwnerWindowProvider.js";
 import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected-request-record.js";
 import { useLocationHash } from "#renderer/routing/hooks/useLocationHash.js";
+import { attentionFeedFor } from "#renderer/services/daemon/attention.js";
+import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { WindowClockProvider } from "#renderer/services/platform/WindowClockProvider.js";
 import type { AppearanceClient } from "#renderer/services/window/appearance-client.js";
 import type { OpenWindow } from "#renderer/services/window/open-windows.js";
+import { AttentionProvider } from "#renderer/store/attention/AttentionProvider.js";
 import { type DraftStore } from "#renderer/store/drafts.js";
 import { type LastSettingsPage } from "#renderer/store/last-settings-page.js";
 import { type UiStateStore } from "#renderer/store/persistence/ui-state-store.js";
@@ -63,8 +66,6 @@ export interface AppWindowProps {
   readonly bridge: PlatformBridge;
   readonly appStores: AppStores;
   readonly appearance: AppearanceClient;
-  /** The app's command revision, bumped when the command set changed. */
-  readonly commandRevision: number;
   /** The app's own name, the title of a window whose route names nothing more particular. */
   readonly appTitle: string;
   /** Whether the service has answered since the app opened; it never goes back to false. */
@@ -132,7 +133,7 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
     route,
     lastOpenedSessionId,
     ownerWindow,
-    revision: props.commandRevision,
+    bridge,
     canTakeChords: hasServiceAnswered,
   });
 
@@ -149,7 +150,8 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
 
   // The window's one reading of the updater, which the rail's Settings dot and Settings › General
   // read.
-  const updateReading = useUpdateReading(bridge.update, useClock());
+  const clock = useClock();
+  const updateReading = useUpdateReading(bridge.update, clock);
 
   // No session opens before the service has answered, since opening one reads it.
   const sessionStore = useActiveSessionStore(
@@ -173,22 +175,31 @@ function WindowContents(props: AppWindowProps): React.JSX.Element {
   };
 
   return (
-    <AppShell
-      frameStore={frameStore}
-      screenRegistry={screenRegistry}
-      lastSettingsPage={appStores.lastSettingsPage}
-      palette={palette}
-      readBoundChord={readBoundChord}
-      onCycleColorScheme={cycleColorScheme}
-      isUpdateStaged={isUpdateStaged(updateReading.reading)}
-      isUnderBootCover={!hasServiceAnswered}
-      onWindowFloorChange={(floor) => {
-        bridge.window.setMinimumSize(props.openWindow.windowId, floor).catch((failure: unknown) => {
-          recordRejectedRequest("app/AppWindow", "minimum-size-not-set", failure);
-        });
-      }}
+    <AttentionProvider
+      canRead={hasServiceAnswered}
+      attentionFeed={attentionFeedFor(bridge)}
+      sessionDirectoryFeed={sessionDirectoryFeedFor(bridge)}
+      clock={clock}
     >
-      <AppRouter context={screenContext} />
-    </AppShell>
+      <AppShell
+        context={screenContext}
+        screenRegistry={screenRegistry}
+        lastSettingsPage={appStores.lastSettingsPage}
+        palette={palette}
+        readBoundChord={readBoundChord}
+        onCycleColorScheme={cycleColorScheme}
+        isUpdateStaged={isUpdateStaged(updateReading.reading)}
+        isUnderBootCover={!hasServiceAnswered}
+        onWindowFloorChange={(floor) => {
+          bridge.window
+            .setMinimumSize(props.openWindow.windowId, floor)
+            .catch((failure: unknown) => {
+              recordRejectedRequest("app/AppWindow", "minimum-size-not-set", failure);
+            });
+        }}
+      >
+        <AppRouter context={screenContext} />
+      </AppShell>
+    </AttentionProvider>
   );
 }

@@ -7,7 +7,7 @@ use sidekicks_contracts::mcp::server::McpWritableBindingRef;
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 use sidekicks_provider::driver::mcp_server::write::{
     ENTRY_SWITCH_MEMBER, McpServerEntry, McpServerObservedEntry, McpServerWriteRefusal,
-    SubmittedMember, apply_submitted_member, set_member,
+    McpWriteFailureWords, SubmittedMember, apply_submitted_member, set_member,
 };
 
 use crate::mcp::config::server_entry::{
@@ -166,7 +166,9 @@ fn read_submitted_members(
         ),
         McpServerConfigInput::Sse { .. } => {
             return Err(McpServerWriteRefusal::EntryInvalid {
-                words: "Codex reaches no server over server-sent events.".to_owned(),
+                words: McpWriteFailureWords::service(
+                    "Codex reaches no server over server-sent events.",
+                ),
             });
         }
     };

@@ -3,22 +3,22 @@
 //! options, the mode, the commands the daemon answers, a review, and the command list a screen
 //! follows.
 
-use std::collections::HashSet;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::Arc;
 
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::ProviderRowValues;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::declaration::{ObservedProviderOptions, ProviderRow};
+use sidekicks_contracts::provider::declaration::ProviderRow;
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
-use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::ProviderCommandsSubscription;
 use sidekicks_provider::driver::contract::params_and_results::{
-    GetCapabilitiesResult, ListModelsParams, ListModesParams, ProviderReportedLevel,
+    GetCapabilitiesResult, LeadReadParams, ListModelsParams, ListModesParams, ObservedBinding,
+    ProviderReportedLevel,
 };
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::read_current_account;
@@ -38,74 +38,56 @@ use crate::pricing::CLAUDE_CLASSIFIER_MODEL;
 use crate::run::start::claude_session_unavailable;
 use crate::session::errors::{ClaudeSessionUnavailableReason, record_unheard_claude_failure};
 use crate::session::permission_level::{
-    can_run_claude_level, is_offered_on_system, list_claude_modes, move_claude_permission_level,
-    read_claude_sandbox_support, read_claude_starting_level,
+    ClaudeOfferedLevels, list_claude_modes, move_claude_permission_level,
 };
 use crate::session::permissions::{
     ClaudeProjectRuleRemoval, hold_claude_permission_sends, read_claude_session_rules,
     resend_claude_permissions, revoke_claude_project_rule,
 };
 use crate::session::restart::ClaudeSessionStanding;
-use crate::session::settings_file::read_claude_settings_file;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::readings::ClaudeSessionFolderReadRequest;
 use crate::session::ultracode::observe_claude_options;
 use crate::settings_rows::compose_claude_rows;
 use crate::spawn::environment::ClaudeProcessHome;
-use crate::spawn::launch::initialize_reply::read_claude_initialize_declaration;
 use crate::spawn::settings::launch_held::ClaudeRulesChange;
 
+mod lead;
 mod mcp_sign_in;
-
-/// The key of the person's own output style in Claude Code's settings.
-const OUTPUT_STYLE_KEY: &str = "outputStyle";
-
-/// The key of the person's own advisor in Claude Code's settings, empty for none.
-const ADVISOR_MODEL_KEY: &str = "advisorModel";
 
 /// The folder under the daemon's data folder the capability read runs on.
 const CLAUDE_CAPABILITY_READ_FOLDER: &str = "claude-capability-read";
 
-/// Which levels one account and this system run, read once for a starting level or a level list.
-struct ClaudeOfferedLevels {
-    /// The models the account's catalog runs auto mode on; empty where the catalog was not read.
-    auto_mode_models: HashSet<String>,
-    /// Whether Claude Code's command sandbox runs here.
-    can_run_sandbox: bool,
-}
-
 impl ClaudeDriver {
-    /// The level and mode a new session starts at, as Claude Code's own settings for the folder set
-    /// them, moved to the nearest more careful level the model and this system run. A catalog that
-    /// cannot be read offers no Reviewed and is recorded; fails when a settings file that may set
-    /// the mode cannot be read.
+    /// Reads the same mode and available levels as the picker, in the folder where the
+    /// session starts. Fails if Claude Code cannot report its settings there.
     pub(crate) async fn read_starting_level(
         &self,
         params: StartingLevelParams,
     ) -> Result<StartingLevel, DriverError> {
-        let environment = self
-            .sources
-            .account_environment(&params.provider_account_id)
+        let reading = self
+            .read_lead(LeadReadParams {
+                provider_account_id: params.provider_account_id,
+                working_folder: Some(params.working_folder),
+                model_id: Some(params.model),
+                larger_window: None,
+                auto_compact_percent: None,
+            })
             .await?;
-        let (offered, settings) = tokio::join!(
-            self.read_offered_levels(
-                &environment,
-                &params.working_folder,
-                params.provider_account_id.clone(),
-            ),
-            self.sources
-                .read_settings_sources(&environment, &params.working_folder),
-        );
-        let settings = settings?;
-        let starting = read_claude_starting_level(&settings.sources(), |level| {
-            offered.offers(level, params.model.as_str())
-        })
-        .await
-        .map_err(internal)?;
+        let lead = reading.lead;
+        let level = params
+            .requested_level
+            .map_or(lead.permission_level, |requested| {
+                StartingLevel::nearest_allowed(requested, |level| {
+                    lead.modes.contains(&level)
+                        && (level != PermissionLevel::Sandboxed
+                            || lead.sandbox_unavailable_reason.is_none())
+                })
+            });
         Ok(StartingLevel {
-            level: starting.level,
-            session_mode: starting.session_mode,
-            provider_warning: None,
+            level,
+            session_mode: lead.session_mode,
+            provider_warning: lead.provider_warning,
         })
     }
 
@@ -124,52 +106,30 @@ impl ClaudeDriver {
         self.move_session_setting(
             params.session_id,
             |live| async move {
-                let legs = &live.spawn_bound_legs;
                 let turn = hold_claude_permission_sends(params.session_id).await;
-                let (can_run_sandbox, session_rules) = tokio::join!(
-                    read_claude_sandbox_support(
-                        &self.sources,
-                        &legs.spawn_environment,
-                        &legs.working_directory,
-                        Some(params.session_id),
-                    ),
-                    read_claude_session_rules(&self.sources.ports.session_rules, params.session_id),
-                );
-                let session_rules = session_rules.map_err(DriverError::Internal)?;
-                if params.is_provider_reported {
-                    let followed = parts
-                        .session_controls
-                        .follow_reported_level(
-                            &turn,
-                            &live,
-                            params,
-                            can_run_sandbox,
-                            &session_rules,
-                        )
-                        .await;
-                    if followed.is_err() {
-                        // Claude Code runs a mode the session does not show, which only a relaunch
-                        // at the session's level settles.
-                        live.launch_held.record_unsettled_level();
-                        parts.restarts.start_owed_relaunch(&live);
-                    }
-                    followed?;
-                } else {
-                    let moved = move_claude_permission_level(
-                        &turn,
-                        &live,
-                        params,
-                        can_run_sandbox,
-                        &session_rules,
-                        PathRules::NATIVE,
-                    )
-                    .await;
-                    if moved.is_err() {
-                        // A move that failed partway may owe the relaunch at the session's level.
-                        parts.restarts.start_owed_relaunch(&live);
-                    }
-                    moved?;
+                if !params.is_provider_reported && level == PermissionLevel::Sandboxed {
+                    self.live_levels(&live).await.check_sandbox()?;
                 }
+                let session_rules =
+                    read_claude_session_rules(&self.sources.ports.session_rules, params.session_id)
+                        .await
+                        .map_err(DriverError::Internal)?;
+                let moved = move_claude_permission_level(
+                    &turn,
+                    &live,
+                    params,
+                    &session_rules,
+                    PathRules::NATIVE,
+                )
+                .await;
+                if moved.is_err() {
+                    if params.is_provider_reported {
+                        // Only a relaunch can settle a provider mode the session does not show.
+                        live.launch_held.record_unsettled_level();
+                    }
+                    parts.restarts.start_owed_relaunch(&live);
+                }
+                moved?;
                 drop(turn);
                 parts.restarts.waiting_changes().report(&live).await;
                 parts.restarts.start_owed_relaunch(&live);
@@ -178,21 +138,14 @@ impl ClaudeDriver {
             |ended| async move {
                 // The process reported running the level, so a later process starts in it.
                 if !params.is_provider_reported {
-                    let legs = &ended.spawn_bound_legs;
-                    let can_run_sandbox = read_claude_sandbox_support(
-                        &self.sources,
-                        &legs.spawn_environment,
-                        &legs.working_directory,
-                        Some(params.session_id),
-                    )
-                    .await;
-                    let is_runnable = can_run_claude_level(
-                        level,
-                        &lock(&ended.settings).running_model,
-                        &ended.initialize.auto_mode_models,
-                        can_run_sandbox,
-                    );
-                    if !is_runnable {
+                    if level == PermissionLevel::Sandboxed {
+                        self.live_levels(&ended).await.check_sandbox()?;
+                    } else if level == PermissionLevel::Reviewed
+                        && !ended
+                            .initialize
+                            .auto_mode_models
+                            .contains(&lock(&ended.settings).running_model)
+                    {
                         return Err(DriverError::from(permission_level_not_offered(level)));
                     }
                 }
@@ -341,48 +294,31 @@ impl ClaudeDriver {
         };
         let reading = self
             .starts
-            .read_model_catalog(environment.clone(), provider_account_id)
+            .read_model_catalog(environment.clone(), provider_account_id.clone(), None)
             .await?;
         self.exports
             .pricing()
             .mark_in_use(&[CLAUDE_CLASSIFIER_MODEL])
             .await;
-        resolve_claude_model_catalog(reading, &self.figures.current(), &environment)
+        let figures = self.figures.current();
+        figures.record_levels(
+            provider_account_id,
+            ClaudeOfferedLevels::from_catalog(&reading),
+        );
+        resolve_claude_model_catalog(reading, &figures, &environment)
     }
 
     /// The levels Claude Code runs for a session's level control, as modes: with a model named, the
     /// levels that model runs on the named account and this system, in the session's own place
     /// where a session is named; with none, the levels this system runs. With no account named, a
     /// live session's levels are read on the account its process runs on now, and any other list on
-    /// the current account. A live session's process already read its catalog at its launch, so
-    /// only a session with no process, or one listed on another account than its process launched
-    /// on, starts a control-only read. A catalog that cannot be read offers no Reviewed and is
-    /// recorded; fails as the current account, the session's place or the account's environment
-    /// cannot be read.
+    /// the current account. A catalog read is shared by account and build. A failed read offers
+    /// no Reviewed or Sandboxed and is recorded. Fails if the current account, the session's
+    /// place or the account's environment cannot be read.
     pub(crate) async fn list_modes(
         &self,
         params: ListModesParams,
     ) -> Result<Vec<ProviderMode>, DriverError> {
-        let Some(model) = params.model else {
-            // The check only finds the sandbox's programs and starts no Claude Code, so the folder
-            // it names is never made.
-            let folder = self.capability_read_folder();
-            let environment = self.sources.process_environment(
-                ClaudeProcessHome::Throwaway { folder: &folder },
-                &[],
-                &[],
-            )?;
-            let can_run_sandbox = read_claude_sandbox_support(
-                &self.sources,
-                &environment,
-                &self.sources.home_folder,
-                None,
-            )
-            .await;
-            return Ok(list_claude_modes(|level| {
-                is_offered_on_system(level, can_run_sandbox)
-            }));
-        };
         let live = params.session_id.and_then(|session_id| {
             self.composed_parts()
                 .and_then(|parts| parts.slots().live_session(session_id))
@@ -400,17 +336,7 @@ impl ClaudeDriver {
                 .is_some_and(|account| live.account.is_launched_on(account))
         });
         let offered = if let Some(live) = live {
-            let legs = &live.spawn_bound_legs;
-            ClaudeOfferedLevels {
-                auto_mode_models: live.initialize.auto_mode_models.clone(),
-                can_run_sandbox: read_claude_sandbox_support(
-                    &self.sources,
-                    &legs.spawn_environment,
-                    &legs.working_directory,
-                    Some(live.session_id),
-                )
-                .await,
-            }
+            self.live_levels(&live).await
         } else {
             let provider_account_id = match listed_account {
                 Some(provider_account_id) => provider_account_id,
@@ -435,62 +361,41 @@ impl ClaudeDriver {
                 let environment =
                     self.sources
                         .account_process_environment(&context.account_folders, &[], &[])?;
-                self.read_offered_levels(
-                    &environment,
-                    &context.working_directory,
-                    provider_account_id,
-                )
-                .await
+                self.figures
+                    .read_offered_levels(&environment, provider_account_id)
+                    .await
             } else {
                 let environment = self
                     .sources
                     .account_environment(&provider_account_id)
                     .await?;
-                self.read_offered_levels(
-                    &environment,
-                    &self.sources.home_folder,
-                    provider_account_id,
-                )
-                .await
+                self.figures
+                    .read_offered_levels(&environment, provider_account_id)
+                    .await
             }
         };
         Ok(list_claude_modes(|level| {
-            offered.offers(level, model.as_str())
+            offered.offers(level, params.model.as_ref().map(|model| model.as_str()))
         }))
     }
 
-    /// Which levels the account `environment` composes and this system run in `working_folder`:
-    /// `provider_account_id`'s catalog and the command sandbox, read at once. A catalog that cannot
-    /// be read offers no Reviewed and is recorded.
-    async fn read_offered_levels(
-        &self,
-        environment: &[(String, String)],
-        working_folder: &Path,
-        provider_account_id: ProviderAccountId,
-    ) -> ClaudeOfferedLevels {
-        let (catalog, can_run_sandbox) = tokio::join!(
-            self.starts
-                .read_model_catalog(environment.to_vec(), provider_account_id),
-            read_claude_sandbox_support(&self.sources, environment, working_folder, None),
-        );
-        let auto_mode_models = match catalog {
-            Ok(catalog) => {
-                read_claude_initialize_declaration(catalog.initialize.as_deref()).auto_mode_models
-            }
-            Err(error) => {
-                record_unheard_claude_failure(
-                    DriverDiagnosticKind::ControlOnlyReadFailed,
-                    None,
-                    "the model catalog read for a session's levels",
-                    &error,
-                );
-                HashSet::new()
-            }
-        };
-        ClaudeOfferedLevels {
-            auto_mode_models,
-            can_run_sandbox,
+    // A fresh session gets the sandbox after initialize. For a process that held it at launch,
+    // its own answer takes priority over the account's earlier reading.
+    async fn live_levels(&self, live: &LiveClaudeSession) -> ClaudeOfferedLevels {
+        let mut offered = self
+            .figures
+            .read_offered_levels(
+                &live.spawn_bound_legs.spawn_environment,
+                live.admitted_provider_account_id(),
+            )
+            .await;
+        if live.launch_held.holds_sandbox() {
+            offered.sandbox_enabled = live.initialize.sandbox_enabled == Some(true);
         }
+        offered
+            .auto_mode_models
+            .clone_from(&live.initialize.auto_mode_models);
+        offered
     }
 
     /// The installed build's capabilities, version and tools, read live on a configuration folder
@@ -530,75 +435,69 @@ impl ClaudeDriver {
         Ok(result)
     }
 
-    /// `Output style` and `Advisor`, each with the app's pick in `app_values` or what a new
-    /// session runs with, on the provider's current account: the choices read from the installed
-    /// build in that account's home once per build and held, so a later read starts no process,
-    /// and Claude Code's own values from the person's own settings, which that home holds a copy
-    /// of. Fails as the account cannot be resolved or the settings cannot be read.
+    /// The app's picks or Claude Code's own merged values for `Output style` and `Advisor`.
+    /// Choices and values are read together on the current account and held by folder and build.
+    /// A missing account leaves the rows visible with the reason. Other account errors fail.
     pub(crate) async fn read_rows(
         &self,
         app_values: ProviderRowValues,
     ) -> Result<Vec<ProviderRow>, DriverError> {
-        let provider_account_id = read_current_account(
-            &self.sources.ports.provider_accounts,
-            DESCRIPTOR.provider_id(),
-        )
-        .await?;
-        let environment = self
-            .sources
-            .account_environment(&provider_account_id)
+        let place = async {
+            let provider_account_id = read_current_account(
+                &self.sources.ports.provider_accounts,
+                DESCRIPTOR.provider_id(),
+            )
             .await?;
-        let settings_file = self.sources.person_settings_file().await;
-        let place = ClaudeSessionFolderReadRequest {
-            spawn_environment: environment,
-            working_directory: self.sources.home_folder.clone(),
-            // The pointer to the recommended model, which every account's catalog lists.
-            model: CLAUDE_DEFAULT_MODEL_POINTER.to_owned(),
-            provider_account_id,
+            Ok(ClaudeSessionFolderReadRequest {
+                spawn_environment: self
+                    .sources
+                    .account_environment(&provider_account_id)
+                    .await?,
+                working_directory: self.sources.home_folder.clone(),
+                model: CLAUDE_DEFAULT_MODEL_POINTER.to_owned(),
+                provider_account_id,
+            })
+        }
+        .await;
+        let place = match place {
+            Ok(place) => place,
+            Err(DriverError::Refused(refusal))
+                if matches!(
+                    refusal.code,
+                    RefusalCode::ProviderAccountNotRegistered
+                        | RefusalCode::ProviderAccountNotFound
+                        | RefusalCode::ProviderAccountCredentialHomeUnavailable
+                ) =>
+            {
+                return Ok(compose_claude_rows(Err(refusal.message), &app_values));
+            }
+            Err(error) => return Err(error),
         };
-        let (choices, settings) = tokio::join!(
-            self.figures.read_command_choices(&place),
-            read_claude_settings_file(&settings_file),
-        );
-        let settings = settings.map_err(internal)?;
-        let home_setting = |key: &str| {
-            settings
-                .as_ref()?
-                .get(key)?
-                .as_str()
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-        };
-        let offers = choices.map_err(|error| error.to_string());
-        Ok(compose_claude_rows(
-            offers,
-            &app_values,
-            home_setting(OUTPUT_STYLE_KEY),
-            home_setting(ADVISOR_MODEL_KEY),
-        ))
+        let offers = self
+            .figures
+            .read_command_choices(&place)
+            .await
+            .map_err(|error| error.to_string());
+        Ok(compose_claude_rows(offers, &app_values))
     }
 
-    /// Ultracode as the live process last read it back.
-    pub(crate) fn observed_options_for(
-        &self,
-        session_id: SessionId,
-    ) -> Option<ObservedProviderOptions> {
-        let live = self.composed_parts()?.slots().live_session(session_id)?;
-        let reading = lock(&live.settings).ultracode?;
-        Some(observe_claude_options(reading))
-    }
-
-    /// The fast-mode state the live process last declared.
-    pub(crate) fn observed_output_speed_for(
-        &self,
-        session_id: SessionId,
-    ) -> Option<ProviderOutputSpeedState> {
+    /// Reads the settings and speed declared by the same live process.
+    pub(crate) fn observed_binding_for(&self, session_id: SessionId) -> Option<ObservedBinding> {
         let parts = self.composed_parts()?;
         let live = parts.slots().live_session(session_id)?;
-        parts
+        let output_speed = parts
             .run_start
             .handshakes
-            .observed_output_speed_for(session_id, &live.provider_session_id)
+            .observed_output_speed_for(session_id, &live.provider_session_id);
+        let settings = lock(&live.settings);
+        Some(ObservedBinding {
+            effort: settings
+                .applied_effort
+                .clone()
+                .and_then(|level| ProviderToken::new(level).ok()),
+            output_speed,
+            options: settings.ultracode.map(observe_claude_options),
+        })
     }
 
     /// The level and session mode Claude Code itself moved the live process to, from its newest
@@ -681,13 +580,6 @@ impl ClaudeDriver {
                 ProviderCommandsSubscription::new(|| {})
             }
         }
-    }
-}
-
-impl ClaudeOfferedLevels {
-    // Whether a process on `model` runs at `level` on this account and system.
-    fn offers(&self, level: PermissionLevel, model: &str) -> bool {
-        can_run_claude_level(level, model, &self.auto_mode_models, self.can_run_sandbox)
     }
 }
 

@@ -111,11 +111,11 @@ function changedState(
   };
 }
 
-/** The list with `entry` where its session stood, or at the end for a session new to it. */
+/** The list with `entry` where its session stood, or first for a session new to it. */
 function upsertInPlace(
   sessions: readonly SessionListEntry[],
   entry: SessionListEntry,
 ): readonly SessionListEntry[] {
   const at = sessions.findIndex((session) => session.sessionId === entry.sessionId);
-  return at < 0 ? [...sessions, entry] : sessions.with(at, entry);
+  return at < 0 ? [entry, ...sessions] : sessions.with(at, entry);
 }

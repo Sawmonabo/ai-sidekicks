@@ -3,6 +3,7 @@
 // is in a pane, which the window's chords read, and the widths a pane's own window opens at,
 // which `app/` hands main.
 
+export { SessionList } from "./components/SessionList.js";
 export { registerPaneLayoutCommands } from "./contributions/commands.js";
 export { registerSessionsScreen } from "./contributions/screens.js";
 export { useIsFocusInPane } from "./pane-layout/hooks/useIsFocusInPane.js";

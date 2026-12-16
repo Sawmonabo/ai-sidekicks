@@ -445,7 +445,7 @@ async fn ended_without_answer(
 }
 
 /// A fresh key for a request the daemon makes itself, which no one retries.
-pub(crate) fn mint_client_key() -> ClientUuid {
+pub fn mint_client_key() -> ClientUuid {
     ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted UUID is a client UUID")
 }
 

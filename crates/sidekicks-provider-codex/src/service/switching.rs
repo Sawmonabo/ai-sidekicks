@@ -5,7 +5,7 @@
 //! key over handed tokens; either is held in memory alone. The sign-in is handed
 //! at each start or rejoin of the service, before it answers, so before any resume or admission
 //! there; at a switch, and at any hand onto another account than the one carried, its answer the
-//! place among the service's frames where every session on it moves with it, between their turns;
+//! place among the service's frames where every session on it moves with it, between model requests;
 //! and when a limits read in the
 //! carried account's home finds its access token renewed, and when the API key of the account it
 //! carries on its key is re-supplied. Never on a timer, since each such login refreshes the tool
@@ -18,7 +18,7 @@
 //! checked by one `account/read` once the hand is let go: a login refused there hands the previous
 //! account back.
 //! A switch, a session start's hand onto another account and a re-supplied key's hand are held
-//! until no turn runs on the service, in `held`.
+//! until every in-flight request finishes, in `held`.
 
 use std::collections::{HashMap, VecDeque};
 use std::path::{Path, PathBuf};
@@ -84,7 +84,7 @@ pub(crate) struct CodexNamedMove {
 
 /// The account the switching service carries, the sign-in it was last handed for it, the renewer
 /// its token refreshes are answered through, the hand-back window of its last switch, and the
-/// switch held until the service's turns end.
+/// switch held until the service's requests finish.
 pub(crate) struct CodexSwitchingAccount {
     provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
     // Shared with the hook a switch's answer runs on the connection's reader.
@@ -97,10 +97,10 @@ pub(crate) struct CodexSwitchingAccount {
     renewer: OnceLock<CodexTokenRenewer>,
     // Shared with the hook a switch's answer runs, which opens it, and with its check's task.
     windows: Arc<HandBackWindows>,
-    // The one switch waiting for the service's turns to end, which a newer one joins.
+    // The one switch waiting for outstanding answers, which a newer one joins.
     held: Mutex<Option<HeldSwitch>>,
     // `true` from a switch's hold until its login is answered and no other is held, while every
-    // turn start on the switching service waits.
+    // new model request on the switching service waits.
     is_switch_held: watch::Sender<bool>,
     // The switching service last signed in at its start, set under the hand: the one a held switch
     // lands on, so a service started beside another takes the landing.
@@ -237,7 +237,7 @@ impl CodexSwitchingAccount {
     }
 
     /// Hands the switching `service` the sign-in of `to`'s account, the switch's one call for
-    /// `actor`, once no turn runs on it, every turn start there waiting meanwhile, telling
+    /// `actor`, once it has no requests in flight, new requests waiting meanwhile, telling
     /// `accepted` once the switch is held; a person's switch asked while this one is held takes its
     /// place, so one login onto the newest account lands both. At the login's answer's place among
     /// the service's frames its readings start afresh, it carries the account landed on, and every
@@ -378,7 +378,7 @@ impl CodexSwitchingAccount {
 
     /// Hands the switching `service` `api_key`, just re-supplied for `provider_account_id`'s
     /// account, where it carries that account on its key, so its
-    /// conversations take the new key, held as a switch is until no turn runs there, since the
+    /// conversations take the new key, once outstanding answers finish, since the
     /// login cuts every request in flight; a switch held already is joined as it is. Carrying
     /// another account or that one on tokens, it is handed nothing, its next hand reading the
     /// sealed key. Fails with Codex's refusal of the login.

@@ -91,6 +91,7 @@ impl WindowRecorder {
         };
         let input = CheckoutCaptureInput {
             owner_folder: session_storage_folder(&self.data_folder, &session_id),
+            is_plain: window.checkout.is_plain,
             execution_root: window.checkout.execution_root.clone(),
             checkout_root: window.checkout.checkout_root.clone(),
             lineage_id: window.checkout.lineage_id,

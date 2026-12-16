@@ -183,7 +183,8 @@ pub(crate) async fn fork_resting_copy(
     resume: &ResumeSessionParams,
     is_project_untrusted: bool,
 ) -> Result<(Arc<CodexService>, CodexRestingCopy), CodexError> {
-    let (service, settings) = establishment.compose_resting_conversation(resume).await?;
+    let (service, mut settings) = establishment.compose_resting_conversation(resume).await?;
+    settings.level = PermissionLevel::Readonly;
     let (events, frames) = CodexDetachedFrames::new();
     let connection = service.open_detached_connection(events).await?;
     let claim = service.begin_thread_claim();

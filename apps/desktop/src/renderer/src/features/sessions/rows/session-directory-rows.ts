@@ -1,94 +1,119 @@
-// What the all-sessions destination may list, merged from two sources: the daemon's directory
-// (the only one that can name a session this window never opened) and `SessionStoreRegistry`
-// (every session this window holds a store for, including one created a moment ago). Neither
-// subsumes the other, so they are merged, directory first, and a row the local store can describe
-// in full replaces the thin directory row for the same session.
-//
-// The empty state follows the read, never the row count: a read in flight is `not-loaded`, a read
-// that returned no rows is `empty`. Deciding from `rows.length === 0` would conflate them.
-
-import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
-import type { SessionListRow } from "./list-row.js";
-
-/** The kind of nothing the destination renders when it has no row: three of the five kinds. */
-export type SessionListNothingKind = "not-loaded" | "empty" | "error";
-
-/** What a caller hands in for the sessions only this window can describe. */
-export interface SessionRowSources {
-  /** The daemon's answer, whatever it was. */
-  readonly directory: SessionDirectoryState;
-  /** Every session this window holds a store for, in open order. */
-  readonly windowSessionIds: readonly string[];
-  /** The rows the local projection can describe in full, in any order. */
-  readonly projectedRows: readonly SessionListRow[];
-}
+import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
+import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
+import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
+import { sessionDisplayTitleOf } from "#renderer/store/session/directory/display-title.js";
+import { sessionRowDetail } from "./list-row.js";
 
 /**
- * Which empty state a directory state means. Total, so a new state fails to compile here.
- *
- * @consumedBy the sessions list's empty-state line, which takes its kind from the directory read
+ * Group the list using only its directory and the project feed. A session whose project has
+ * yet to arrive remains reachable under Projects.
  */
-export function sessionListNothingKindFor(
-  directory: SessionDirectoryState,
-): SessionListNothingKind {
-  switch (directory.status) {
-    case "reading":
-      return "not-loaded";
-    case "served":
-      return "empty";
-    case "failed":
-      return "error";
+export function sessionDirectoryRows(
+  sessions: readonly SessionListEntry[],
+  projects: readonly ProjectListEntry[],
+  query: string,
+): SessionDirectoryRows {
+  const chats: SessionListEntry[] = [];
+  const archived: SessionListEntry[] = [];
+  const unlisted: SessionListEntry[] = [];
+  const byId = new Map(projects.map((project) => [project.projectId, project]));
+  const rowsByProject = new Map<string, SessionListEntry[]>();
+  for (const row of sessions) {
+    const project = row.shape === "project" ? byId.get(row.projectId) : undefined;
+    if (row.state === "archived" || row.state === "closed" || project?.state === "archived") {
+      archived.push(row);
+    } else if (row.shape === "chat") {
+      chats.push(row);
+    } else if (project === undefined) {
+      unlisted.push(row);
+    } else {
+      const rows = rowsByProject.get(row.projectId) ?? [];
+      rows.push(row);
+      rowsByProject.set(row.projectId, rows);
+    }
   }
-}
+  const needle = query.trim().toLowerCase();
+  const matching = (rows: readonly SessionListEntry[]): SessionListEntry[] =>
+    rows
+      .map((row) => {
+        const path = row.shape === "project" ? byId.get(row.projectId)?.folderPath : undefined;
+        return { row, rank: searchRank(row, path, needle) };
+      })
+      .filter(({ rank }) => rank !== Infinity)
+      .sort((left, right) => left.rank - right.rank || comparePins(left.row, right.row))
+      .map(({ row }) => row);
 
-/**
- * The rows to list, directory first and this window's own appended.
- *
- * Attention is not read here: the caller applies it once over the merged list, so two rows
- * for one session never carry two severities.
- */
-export function mergeSessionRows(sources: SessionRowSources): readonly SessionListRow[] {
-  const rowsBySessionId = new Map<string, SessionListRow>();
-  if (sources.directory.status === "served") {
-    for (const summary of sources.directory.sessions) {
-      rowsBySessionId.set(summary.sessionId, {
-        sessionId: summary.sessionId,
-        name: summary.name,
-        firstMessagePreview: summary.firstMessagePreview,
-        shape: summary.shape,
-        state: summary.state,
-        listedActivity: summary,
-        touchedAtIso: undefined,
-        userIds: [],
-      });
-    }
-  }
-  for (const sessionId of sources.windowSessionIds) {
-    if (!rowsBySessionId.has(sessionId)) {
-      rowsBySessionId.set(sessionId, {
-        sessionId,
-        name: undefined,
-        firstMessagePreview: undefined,
-        shape: undefined,
-        state: undefined,
-        listedActivity: undefined,
-        touchedAtIso: undefined,
-        userIds: [],
-      });
-    }
-  }
-  for (const projected of sources.projectedRows) {
-    const directoryRow = rowsBySessionId.get(projected.sessionId);
-    rowsBySessionId.set(projected.sessionId, {
-      ...projected,
-      // The store projects no name, preview, shape or activity, and one that has seen no session
-      // event has no state; the daemon's answer stands in for all of them.
-      name: directoryRow?.name,
-      firstMessagePreview: directoryRow?.firstMessagePreview,
-      shape: directoryRow?.shape,
-      state: projected.state ?? directoryRow?.state,
-      listedActivity: directoryRow?.listedActivity,
+  const listed = projects
+    .filter((project) => project.state !== "archived")
+    .map((project): ListedProject => {
+      const groups = new Map<string, { name: string; rows: SessionListEntry[] }>();
+      const loose: SessionListEntry[] = [];
+      for (const row of rowsByProject.get(project.projectId) ?? []) {
+        if (row.shape === "project" && row.group !== undefined) {
+          const group = groups.get(row.group.groupId) ?? { name: row.group.name, rows: [] };
+          group.rows.push(row);
+          groups.set(row.group.groupId, group);
+        } else {
+          loose.push(row);
+        }
+      }
+      for (const group of groups.values()) {
+        group.rows = matching(group.rows);
+      }
+      return { project, groups, rows: matching(loose) };
     });
+  return {
+    chats: matching(chats),
+    projects: listed,
+    unlisted: matching(unlisted),
+    archived: matching(archived),
+    archivedCount: archived.length,
+  };
+}
+
+/** A project, including groups above the sessions that belong directly to it. */
+interface ListedProject {
+  readonly project: ProjectListEntry;
+  readonly groups: ReadonlyMap<
+    string,
+    { readonly name: string; readonly rows: SessionListEntry[] }
+  >;
+  readonly rows: readonly SessionListEntry[];
+}
+
+/** A search keeps the headers and the daemon's totals while filtering and ranking their rows. */
+interface SessionDirectoryRows {
+  readonly chats: readonly SessionListEntry[];
+  readonly projects: readonly ListedProject[];
+  readonly unlisted: readonly SessionListEntry[];
+  readonly archived: readonly SessionListEntry[];
+  readonly archivedCount: number;
+}
+
+function searchRank(row: SessionListEntry, path: string | undefined, needle: string): number {
+  if (needle.length === 0) {
+    return 0;
   }
-  return [...rowsBySessionId.values()];
+  const title = sessionDisplayTitleOf(row).text.toLowerCase();
+  if (title.startsWith(needle)) {
+    return 0;
+  }
+  if (title.includes(needle)) {
+    return 1;
+  }
+  return sessionRowDetail(row)?.toLowerCase().includes(needle) ||
+    path?.toLowerCase().includes(needle)
+    ? 2
+    : Infinity;
+}
+
+// A status change leaves the row under the pointer. Only pinning changes its order.
+function comparePins(left: SessionListEntry, right: SessionListEntry): number {
+  if (left.pinnedAt === undefined) {
+    return right.pinnedAt === undefined ? 0 : 1;
+  }
+  if (right.pinnedAt === undefined) {
+    return -1;
+  }
+  return compareInstants(parseInstant(left.pinnedAt), parseInstant(right.pinnedAt), "oldest-first");
 }

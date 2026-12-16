@@ -25,6 +25,27 @@
     minmax(0, 1fr);
 }
 
+/* Below the measured window floor the open list takes the whole width beside the rail.
+   Keep the other screen mounted so returning to it preserves its working position. */
+.meridian-frame[data-single-column] {
+  --meridian-track-available: calc(100vw - var(--meridian-frame-rail-track));
+}
+
+.meridian-frame[data-single-column]:is(
+    [data-sessions-track="opening"],
+    [data-sessions-track="open"]
+  ) {
+  grid-template-columns: var(--meridian-frame-rail-track) var(--meridian-track-available) 0;
+}
+
+.meridian-frame[data-single-column]:is(
+    [data-sessions-track="opening"],
+    [data-sessions-track="open"]
+  )
+  .meridian-frame__column {
+  display: none;
+}
+
 /* The grid itself moves, so the screen column slides over as the sessions track opens or closes.
    Only then: a text-size or full-screen change resizes the tracks at once. */
 .meridian-frame:is([data-sessions-track="opening"], [data-sessions-track="closing"]) {
@@ -56,7 +77,7 @@
 }
 
 .meridian-frame__sessions-track > * {
-  inline-size: var(--meridian-sessions-track-width);
+  inline-size: var(--meridian-track-available, var(--meridian-sessions-track-width));
   block-size: 100%;
 }
 

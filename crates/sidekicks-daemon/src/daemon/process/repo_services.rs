@@ -391,6 +391,7 @@ pub(crate) async fn start_repo_attachments(
     }
     let health_triggers = tokio::spawn(reprobe_mount_health(
         Arc::clone(&services.mount_health),
+        Arc::clone(&services.live_folders),
         tick,
         services.folder_watch.on_repository_change(),
         services.scheduler.on_wake(),
@@ -451,16 +452,26 @@ impl RepoAttachments {
 // repository may have moved.
 async fn reprobe_mount_health(
     health: Arc<RepoMountHealthReprobe>,
+    live_folders: Arc<LiveSessionFolders>,
     tick: Arc<Notify>,
     mut changes: broadcast::Receiver<PathBuf>,
     mut wakes: broadcast::Receiver<WakeSignal>,
     stop: CancellationToken,
 ) {
+    let mut git_added = health.on_git_added();
     log_reprobe_failure(health.start_probe().await);
     let mut is_waking = true;
     loop {
         let trigger = tokio::select! {
             () = stop.cancelled() => return,
+            change = git_added.recv() => {
+                match change {
+                    Ok(id) => live_folders.git_added(Some(id)),
+                    Err(broadcast::error::RecvError::Lagged(_)) => live_folders.git_added(None),
+                    Err(broadcast::error::RecvError::Closed) => return,
+                }
+                continue;
+            }
             () = tick.notified() => ReprobeTrigger::Every,
             change = changes.recv() => match change {
                 Ok(folder) => ReprobeTrigger::Containing(folder),

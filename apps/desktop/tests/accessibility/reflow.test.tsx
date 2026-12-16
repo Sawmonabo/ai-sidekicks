@@ -1,5 +1,5 @@
 // Check WCAG reflow for a busy sessions view and a settings form at the minimum width.
-// Exercise unbroken wire text separately so fixture identifiers cannot hide overflow.
+// Exercise unbroken wire text separately so short fixture names cannot hide overflow.
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
@@ -10,18 +10,16 @@ import { narrowTesterViewportTo, restoreTesterViewport } from "./reflow.js";
 import { CONCURRENT_STREAMING_SCENARIO_ID } from "#fixtures/scenarios/concurrent-streaming.js";
 import { installMeridianTokens } from "#renderer/app/token-installation.js";
 import { formatRoute } from "#renderer/routing/routes.js";
+import { FIX_LOGIN_SESSION_ID } from "#fixtures/data/session-list.js";
+import { sessionListEntry } from "#renderer/store/session/directory/state.test-support.js";
 import { SessionRow } from "#renderer/features/sessions/components/SessionRow.js";
 // Imported for its side effect: the lazily-loaded settings chunk root imports the settings
 // stylesheets the settings case measures.
 import "#renderer/features/settings/screen-body.js";
 import { REFLOW_MIN_WIDTH_PX } from "#renderer/styles/palette.js";
 
-/**
- * A wire identifier with no break opportunity anywhere in it. A UUID's hyphens are break
- * opportunities, so whether one fits depends on the font; this id overflows in every font
- * unless the box wraps whatever the wire sent.
- */
-const UNBREAKABLE_SESSION_ID = "b3a7c1d95e2f48a06b1c3d5e7f9012345678abcdef0123456789abcdef012345";
+// A long unbroken title must stay inside the list even when the window is narrow.
+const UNBREAKABLE_SESSION_NAME = "b3a7c1d95e2f48a06b1c3d5e7f9012345678abcdef0123456789abcdef012345";
 
 beforeEach(() => {
   document.location.hash = "";
@@ -45,31 +43,27 @@ describe("reflow — the console at 320 CSS px", () => {
     },
   );
 
-  it("wraps a session identifier that has no break opportunity in it", async () => {
+  it("keeps an unbroken session name inside the list", async () => {
     // The row writes its clock figures in the machine's clock, which the bridge carries.
     const BridgeHost = liveBridgeWrapper();
     const { container } = await renderSettled(
       <BridgeHost>
         <SessionRow
-          row={{
-            sessionId: UNBREAKABLE_SESSION_ID,
-            name: undefined,
-            firstMessagePreview: undefined,
-            shape: undefined,
-            state: "active",
-            listedActivity: undefined,
-            touchedAtIso: undefined,
-            userIds: [],
-          }}
+          row={sessionListEntry({
+            sessionId: FIX_LOGIN_SESSION_ID,
+            name: UNBREAKABLE_SESSION_NAME,
+          })}
           onOpen={() => undefined}
-          age={undefined}
-          activity={undefined}
+          isCurrent={false}
+          age="1m"
+          activity="idle"
         />
       </BridgeHost>,
     );
 
     // The harness sizes its container to the viewport, which `beforeEach` narrowed to the floor,
     // so the row is laid out in exactly the width 1.4.10 asks about.
+    expect(container.textContent).toContain(UNBREAKABLE_SESSION_NAME);
     expect(container.getBoundingClientRect().width).toBe(REFLOW_MIN_WIDTH_PX);
     expect(describeHorizontalOverflow(container)).toStrictEqual([]);
   });

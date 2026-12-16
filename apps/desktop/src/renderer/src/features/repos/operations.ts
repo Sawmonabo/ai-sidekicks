@@ -11,11 +11,7 @@ import type {
   WorktreeRetireResponse,
   WorktreeStatusReadResponse,
 } from "@ai-sidekicks/contracts/worktree/lifecycle";
-import type {
-  RepoMountAttachRequest,
-  RepoMountAttachResponse,
-  RepoMountReadResponse,
-} from "@ai-sidekicks/contracts/repo/folders";
+import type { RepoMountReadResponse } from "@ai-sidekicks/contracts/repo/folders";
 import type {
   WorkspaceBindRequest,
   WorkspaceBindResponse,
@@ -39,8 +35,6 @@ export interface RepoOperations {
     projectId: ProjectId,
     signal: AbortSignal,
   ) => Promise<WorktreeStatusReadResponse>;
-  /** Attach one folder to this machine, by its path. */
-  readonly attachRepository: (request: RepoMountAttachRequest) => Promise<RepoMountAttachResponse>;
   /** Bind a workspace on one mount, in one explicit execution mode. */
   readonly bindWorkspace: (request: WorkspaceBindRequest) => Promise<WorkspaceBindResponse>;
   /** Prepare an execution root now, ahead of any run. */

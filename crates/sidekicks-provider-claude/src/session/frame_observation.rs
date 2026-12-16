@@ -104,6 +104,8 @@ pub(crate) struct ClaudeStreamFrameRead {
     #[serde(default, deserialize_with = "read_lenient")]
     memory_paths: Option<ClaudeMemoryPaths>,
     #[serde(default, deserialize_with = "read_lenient")]
+    sandbox_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "read_lenient")]
     fast_mode_state: Option<String>,
     #[serde(default, deserialize_with = "read_lenient")]
     fast_mode_disabled_reason: Option<String>,
@@ -436,6 +438,7 @@ impl ClaudeStreamFrameRead {
 
     fn read_handshake(&self) -> ClaudeHandshakeDeclaration {
         ClaudeHandshakeDeclaration {
+            sandbox_enabled: self.sandbox_enabled,
             fast_mode: ClaudeFastModeDeclaration {
                 fast_mode_state: filter_non_empty(self.fast_mode_state.clone()),
                 fast_mode_disabled_reason: filter_non_empty(self.fast_mode_disabled_reason.clone()),

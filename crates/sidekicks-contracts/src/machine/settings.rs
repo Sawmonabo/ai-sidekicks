@@ -20,7 +20,7 @@ use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::{Map, Value};
 use strum::VariantArray;
 
-use crate::agent::definition::binding::ProviderToken;
+use crate::agent::definition::binding::{AgentProviderBinding, ProviderToken};
 use crate::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use crate::free_form_string::FilesystemPath;
 use crate::jsonrpc::refusal::RefusalCode;
@@ -33,7 +33,7 @@ use crate::provider::id::ProviderId;
 use crate::repo::mount::ExecutionMode;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::instant::WireInstant;
-use crate::wire::integer::Port;
+use crate::wire::integer::{Port, SafeInt};
 use crate::wire::record::Record;
 use crate::wire::text::{BoundedText, FreeFormText, NonEmptyText, NulFreeText, pattern_text};
 use crate::wire::{NullableSchema, nullable};
@@ -457,6 +457,25 @@ pub struct LastLeadModel {
     #[serde(deserialize_with = "nullable")]
     #[schemars(with = "NullableSchema<ProviderToken>")]
     pub effort: Option<ProviderToken>,
+    /// The picked larger window in tokens, absent for the model's default window.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub larger_window: Option<SafeInt<1>>,
+}
+
+impl From<&AgentProviderBinding> for LastLeadModel {
+    fn from(binding: &AgentProviderBinding) -> Self {
+        Self {
+            provider_name: binding.provider_name.clone(),
+            model_id: binding.model_id.clone(),
+            effort: binding.effort.clone(),
+            larger_window: binding.larger_window,
+        }
+    }
 }
 
 /// The provider and model Generate writes its commit and pull-request text with.
@@ -467,6 +486,8 @@ pub struct CommitTextModel {
     pub provider: ProviderId,
     /// The model.
     pub model_id: ProviderToken,
+    /// Whether this is the larger of two catalog windows sharing the model id.
+    pub larger_window: bool,
 }
 
 /// Every value the machine's settings file holds; its check refuses two entries for one place in

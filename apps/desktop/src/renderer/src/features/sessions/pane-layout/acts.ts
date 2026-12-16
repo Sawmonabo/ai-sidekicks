@@ -12,7 +12,7 @@ import { TITLE_BY_PANE_KIND } from "#renderer/components/PaneFrame/PaneFrame.js"
 import { refusalCause } from "#renderer/lib/code-words.js";
 import type { Announce } from "#renderer/components/LiveAnnouncer/announcer.js";
 import { type DaemonReply } from "#renderer/services/daemon/reply.js";
-import { type InspectedCheckout } from "../services/session-workspace.js";
+import { type InspectedCheckout } from "#renderer/services/daemon/session/workspace.js";
 import type { PaneLayoutStore } from "./store.js";
 import { paneMoveAnnouncement } from "./move-announcement.js";
 import { adjacentPane, terminalPane, type TerminalPlace } from "./state.js";

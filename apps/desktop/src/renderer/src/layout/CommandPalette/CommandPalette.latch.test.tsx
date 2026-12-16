@@ -82,11 +82,6 @@ class RecordingCommandRegistry extends CommandRegistry {
   }
 }
 
-/** The refusal the palette rendered inline, or `undefined` where it rendered none. */
-function refusalText(): string | undefined {
-  return document.querySelector(".command-palette__refusal")?.textContent ?? undefined;
-}
-
 /**
  * Asserts the palette asked to close and asked for nothing else. The count is not pinned: the
  * combobox and the palette each request a close, and how many is a library detail.
@@ -150,8 +145,17 @@ describe("the palette — the captured command context", () => {
 
     expect(ledger.ran).toStrictEqual([SESSION_COMMAND_ID]);
     expect(palette.registry.invokedContexts).toStrictEqual([ON_SESSION]);
-    expect(refusalText()).toBeUndefined();
-    // And it closes: the ordinary path.
     expectAskedToClose(palette.openChanges);
+
+    // This controlled palette is still open. A replacement cannot take the displayed row's press.
+    palette.registry.unregister(SESSION_COMMAND_ID);
+    palette.registry.register(sessionCommand(ledger));
+    fireEvent.change(screen.getByLabelText("Search commands"), { target: { value: "Interrupt" } });
+    await settle();
+    palette.openChanges.length = 0;
+    pressRow(SESSION_COMMAND_TITLE);
+    await settle();
+    expectAskedToClose(palette.openChanges);
+    expect(ledger.ran).toStrictEqual([SESSION_COMMAND_ID]);
   });
 });

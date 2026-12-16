@@ -2,11 +2,11 @@
 // frame alone while the session has not opened. Its own module so "address or refusal" is a named
 // predicate instead of a condition inside `SessionPaneSlot`. The refusal wears the pane's own
 // chrome, so it is dragged by its header like every pane and its words can be selected. A body
-// that throws while drawing reads as one line with `Retry` under the pane's own header, so the
+// that throws while drawing reads as one line with `Try again` under the pane header, so the
 // pane can still be closed and every other region keeps drawing.
 
 import { ErrorBoundary } from "#renderer/components/ErrorBoundary/ErrorBoundary.js";
-import { PaneFrame, TITLE_BY_PANE_KIND } from "#renderer/components/PaneFrame/PaneFrame.js";
+import { PaneFrame, paneRegionName } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { type PaneContext } from "#renderer/registries/panes/context.js";
@@ -47,7 +47,7 @@ export function PaneBody(props: {
     <ErrorBoundary
       // A failure line leaves with the subject that threw; a re-pointed body drawing well stays.
       subjectKey={paneEntityKey(entity)}
-      regionName={TITLE_BY_PANE_KIND[descriptor.kind]}
+      regionName={paneRegionName(descriptor.kind)}
       clock={clock}
       frame={(line) => (
         <PaneFrame kind={descriptor.kind} sessionId={props.sessionId} entity={entity}>

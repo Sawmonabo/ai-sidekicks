@@ -275,6 +275,10 @@ export type QueueItemSummary =
            */
           id: QueueItemId;
           /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
+          /**
            * Its place in its queue's order, lowest first.
            */
           position: number;
@@ -282,6 +286,18 @@ export type QueueItemSummary =
            * The words; blank on a message of files alone.
            */
           content: string;
+          /**
+           * The person's original skill picks, in composer order.
+           */
+          skills?: QueuedSkillPick[];
+          /**
+           * The speed selected for this message alone.
+           */
+          outputSpeedForTurn?: string;
+          /**
+           * The workspace selected for the turn.
+           */
+          workspaceId?: WorkspaceId;
           /**
            * Each of the message's files in staging order as the daemon holds it, or marked where its
            * stored copy no longer reads.
@@ -319,6 +335,10 @@ export type QueueItemSummary =
            */
           id: QueueItemId;
           /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
+          /**
            * Its place in its queue's order, lowest first.
            */
           position: number;
@@ -326,6 +346,18 @@ export type QueueItemSummary =
            * The words; blank on a message of files alone.
            */
           content: string;
+          /**
+           * The person's original skill picks, in composer order.
+           */
+          skills?: QueuedSkillPick[];
+          /**
+           * The speed selected for this message alone.
+           */
+          outputSpeedForTurn?: string;
+          /**
+           * The workspace selected for the turn.
+           */
+          workspaceId?: WorkspaceId;
           /**
            * Each of the message's files in staging order as the daemon holds it, or marked where its
            * stored copy no longer reads.
@@ -363,6 +395,10 @@ export type QueueItemSummary =
            */
           id: QueueItemId;
           /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
+          /**
            * Its place in its queue's order, lowest first.
            */
           position: number;
@@ -370,6 +406,18 @@ export type QueueItemSummary =
            * The words; blank on a message of files alone.
            */
           content: string;
+          /**
+           * The person's original skill picks, in composer order.
+           */
+          skills?: QueuedSkillPick[];
+          /**
+           * The speed selected for this message alone.
+           */
+          outputSpeedForTurn?: string;
+          /**
+           * The workspace selected for the turn.
+           */
+          workspaceId?: WorkspaceId;
           /**
            * Each of the message's files in staging order as the daemon holds it, or marked where its
            * stored copy no longer reads.
@@ -407,6 +455,10 @@ export type QueueItemSummary =
            */
           id: QueueItemId;
           /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
+          /**
            * Its place in its queue's order, lowest first.
            */
           position: number;
@@ -414,6 +466,18 @@ export type QueueItemSummary =
            * The words; blank on a message of files alone.
            */
           content: string;
+          /**
+           * The person's original skill picks, in composer order.
+           */
+          skills?: QueuedSkillPick[];
+          /**
+           * The speed selected for this message alone.
+           */
+          outputSpeedForTurn?: string;
+          /**
+           * The workspace selected for the turn.
+           */
+          workspaceId?: WorkspaceId;
           /**
            * Each of the message's files in staging order as the daemon holds it, or marked where its
            * stored copy no longer reads.
@@ -451,6 +515,10 @@ export type QueueItemSummary =
            */
           id: QueueItemId;
           /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
+          /**
            * Its place in its queue's order, lowest first.
            */
           position: number;
@@ -458,6 +526,18 @@ export type QueueItemSummary =
            * The words; blank on a message of files alone.
            */
           content: string;
+          /**
+           * The person's original skill picks, in composer order.
+           */
+          skills?: QueuedSkillPick[];
+          /**
+           * The speed selected for this message alone.
+           */
+          outputSpeedForTurn?: string;
+          /**
+           * The workspace selected for the turn.
+           */
+          workspaceId?: WorkspaceId;
           /**
            * Each of the message's files in staging order as the daemon holds it, or marked where its
            * stored copy no longer reads.
@@ -495,6 +575,10 @@ export type QueueItemSummary =
            */
           id: QueueItemId;
           /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
+          /**
            * Its place in its queue's order, lowest first.
            */
           position: number;
@@ -502,6 +586,18 @@ export type QueueItemSummary =
            * The words; blank on a message of files alone.
            */
           content: string;
+          /**
+           * The person's original skill picks, in composer order.
+           */
+          skills?: QueuedSkillPick[];
+          /**
+           * The speed selected for this message alone.
+           */
+          outputSpeedForTurn?: string;
+          /**
+           * The workspace selected for the turn.
+           */
+          workspaceId?: WorkspaceId;
           /**
            * Each of the message's files in staging order as the daemon holds it, or marked where its
            * stored copy no longer reads.
@@ -543,6 +639,10 @@ export type QueueItemSummary =
            */
           id: QueueItemId;
           /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
+          /**
            * Its place in its queue's order, lowest first.
            */
           position: number;
@@ -577,6 +677,10 @@ export type QueueItemSummary =
            * The item.
            */
           id: QueueItemId;
+          /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
           /**
            * Its place in its queue's order, lowest first.
            */
@@ -613,6 +717,10 @@ export type QueueItemSummary =
            */
           id: QueueItemId;
           /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
+          /**
            * Its place in its queue's order, lowest first.
            */
           position: number;
@@ -647,6 +755,10 @@ export type QueueItemSummary =
            * The item.
            */
           id: QueueItemId;
+          /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
           /**
            * Its place in its queue's order, lowest first.
            */
@@ -683,6 +795,10 @@ export type QueueItemSummary =
            */
           id: QueueItemId;
           /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
+          /**
            * Its place in its queue's order, lowest first.
            */
           position: number;
@@ -717,6 +833,10 @@ export type QueueItemSummary =
            * The item.
            */
           id: QueueItemId;
+          /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
           /**
            * Its place in its queue's order, lowest first.
            */
@@ -757,6 +877,10 @@ export type QueueItemSummary =
            */
           id: QueueItemId;
           /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
+          /**
            * Its place in its queue's order, lowest first.
            */
           position: number;
@@ -792,6 +916,10 @@ export type QueueItemSummary =
            * The item.
            */
           id: QueueItemId;
+          /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
           /**
            * Its place in its queue's order, lowest first.
            */
@@ -829,6 +957,10 @@ export type QueueItemSummary =
            */
           id: QueueItemId;
           /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
+          /**
            * Its place in its queue's order, lowest first.
            */
           position: number;
@@ -864,6 +996,10 @@ export type QueueItemSummary =
            * The item.
            */
           id: QueueItemId;
+          /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
           /**
            * Its place in its queue's order, lowest first.
            */
@@ -901,6 +1037,10 @@ export type QueueItemSummary =
            */
           id: QueueItemId;
           /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
+          /**
            * Its place in its queue's order, lowest first.
            */
           position: number;
@@ -936,6 +1076,10 @@ export type QueueItemSummary =
            * The item.
            */
           id: QueueItemId;
+          /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
           /**
            * Its place in its queue's order, lowest first.
            */
@@ -977,6 +1121,10 @@ export type QueueItemSummary =
            */
           id: QueueItemId;
           /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
+          /**
            * Its place in its queue's order, lowest first.
            */
           position: number;
@@ -1011,6 +1159,10 @@ export type QueueItemSummary =
            * The item.
            */
           id: QueueItemId;
+          /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
           /**
            * Its place in its queue's order, lowest first.
            */
@@ -1047,6 +1199,10 @@ export type QueueItemSummary =
            */
           id: QueueItemId;
           /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
+          /**
            * Its place in its queue's order, lowest first.
            */
           position: number;
@@ -1081,6 +1237,10 @@ export type QueueItemSummary =
            * The item.
            */
           id: QueueItemId;
+          /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
           /**
            * Its place in its queue's order, lowest first.
            */
@@ -1117,6 +1277,10 @@ export type QueueItemSummary =
            */
           id: QueueItemId;
           /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
+          /**
            * Its place in its queue's order, lowest first.
            */
           position: number;
@@ -1151,6 +1315,10 @@ export type QueueItemSummary =
            * The item.
            */
           id: QueueItemId;
+          /**
+           * The client's send key in this session, absent on daemon sends.
+           */
+          clientIdempotencyKey?: string;
           /**
            * Its place in its queue's order, lowest first.
            */
@@ -1302,6 +1470,10 @@ export interface UserMessageSentPayload {
    * The queued message, where the send went through the queue.
    */
   queueItemId?: QueueItemId;
+  /**
+   * The client's queue send key in this session, absent on daemon sends and unqueued answers.
+   */
+  clientIdempotencyKey?: string;
   /**
    * The run it was sent toward.
    */
@@ -1653,6 +1825,7 @@ export {
   validateQueueItemId,
   validateQueueItemNotDeliveredReason,
   validateQueueItemSummary,
+  validateQueuedSkillPick,
   validateSessionMessageTooLargeDetails,
   validateUserMessageMovedPayload,
   validateUserMessageSentPayload,

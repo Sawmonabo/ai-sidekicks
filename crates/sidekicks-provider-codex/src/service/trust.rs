@@ -252,7 +252,12 @@ mod tests {
     // as listed, and by a trusted row that is switched off counted as listed.
     #[rstest]
     #[case::every_row_trusted(
-        vec![listed_row("pre_tool_use", "trusted"), listed_row("post_tool_use", "trusted")],
+        vec![
+            listed_row("pre_tool_use", "trusted"),
+            listed_row("post_tool_use", "trusted"),
+            listed_row("pre_model_request", "trusted"),
+            listed_row("post_model_request", "trusted"),
+        ],
         None
     )]
     #[case::a_row_missing(
@@ -264,8 +269,13 @@ mod tests {
         Some("lists it as \"untrusted\" for the hook row \"/<session-flags>/config.toml:pre_tool")
     )]
     #[case::a_row_disabled(
-        vec![listed_row("pre_tool_use", "trusted"), disabled_row("post_tool_use")],
-        Some("lists it as \"disabled\" for the hook row \"/<session-flags>/config.toml:post_tool")
+        vec![
+            listed_row("pre_tool_use", "trusted"),
+            listed_row("post_tool_use", "trusted"),
+            listed_row("pre_model_request", "trusted"),
+            disabled_row("post_model_request"),
+        ],
+        Some("lists it as \"disabled\" for the hook row \"/<session-flags>/config.toml:post_model_request")
     )]
     #[tokio::test]
     async fn a_conversation_starts_only_with_every_sent_hook_row_listed_and_trusted(

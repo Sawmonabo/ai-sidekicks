@@ -153,6 +153,7 @@ impl LiveGitFolders for SweepDuringCopy {
             runtime.block_on(async {
                 let input = CheckoutCaptureInput {
                     owner_folder: self.owner.clone(),
+                    is_plain: false,
                     execution_root: self.repository.clone(),
                     checkout_root: self.repository.clone(),
                     lineage_id: workspace_mount_id(),
@@ -222,6 +223,7 @@ async fn a_capture_folders_copy_holds_its_lock_and_every_object_its_copied_refs_
     ));
     let input = CheckoutCaptureInput {
         owner_folder: owner.clone(),
+        is_plain: false,
         execution_root: repository.clone(),
         checkout_root: repository.clone(),
         lineage_id: workspace_mount_id(),

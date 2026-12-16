@@ -229,7 +229,7 @@ impl QueueSends {
             };
             let continues = matches!(route, SendRoute::InterruptedRun);
             let send = RecordedSend {
-                item: new_item(session_id, &item, run_id, None),
+                item: new_item(session_id, &item, run_id, None, retries.is_some()),
                 route,
                 retries: retries.clone(),
                 attachment_kinds: attachment_kinds.clone(),
@@ -372,7 +372,9 @@ impl QueueSends {
             )
             .into()),
             (
-                QueueItemBody::PlanMessage { plan_message, text },
+                QueueItemBody::PlanMessage {
+                    plan_message, text, ..
+                },
                 RecordedQueueItemState::NotDelivered { .. },
             ) => {
                 if message.body.content.as_str() != text.as_str() {
@@ -481,7 +483,7 @@ impl QueueSends {
             return Err(unreturned_refusal(replaces.id, reason).into());
         }
         let send = RecordedSend {
-            item: new_item(*hold.key(), &item, run_id, Some(replaces.id)),
+            item: new_item(*hold.key(), &item, run_id, Some(replaces.id), false),
             route: SendRoute::Edit {
                 replaces: Box::new(replaces.clone()),
             },
@@ -661,6 +663,7 @@ fn new_item(
     item: &QueueSendItem,
     run_id: RunId,
     replaces_queue_item_id: Option<QueueItemId>,
+    is_retry: bool,
 ) -> NewQueueItem {
     let (id, body, device_id, client_idempotency_key) = match item {
         QueueSendItem::Message { message, device_id } => (
@@ -702,6 +705,7 @@ fn new_item(
             QueueItemBody::PlanMessage {
                 plan_message: plan_message.clone(),
                 text: text.clone(),
+                is_retry,
             },
             Some(device_id.clone()),
             Some(client_idempotency_key.clone()),

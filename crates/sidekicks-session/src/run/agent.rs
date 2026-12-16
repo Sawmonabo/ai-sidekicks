@@ -25,10 +25,10 @@ use sidekicks_store::database::stored_column::{StoredJsonFault, text_column};
 use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, readable_event_sql, session_read_bound,
 };
+use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
+use crate::agents::projection::{AgentRow, read_agent_row};
 use crate::run::ids::read_agent_run_ids;
-
-use crate::agents::projection::read_agent_row;
 
 /// The agent of the run whose `agent.run.queued` row is aliased `queued`, as SQL: the agent the row
 /// names, the one minted from a saved definition with it, else the session's lead.
@@ -41,7 +41,10 @@ pub(crate) fn queued_run_agent_sql(queued: &str) -> String {
       (SELECT json_extract(created.payload, '$.mainAgent.agentId')
          FROM session_events AS created
         WHERE created.session_id = {queued}.session_id
-          AND created.type = '{session_created}'))"
+          AND created.type = '{session_created}'
+          AND created.sequence < {queued}.sequence
+          AND {outside_created}))",
+        outside_created = outside_skipped_ranges_sql("created"),
     )
 }
 
@@ -250,7 +253,7 @@ fn read_following_lead(
     }
     let conversation = read_newest_resumable_binding_on_provider(
         reader,
-        &read_agent_run_ids(reader, &session_id, &lead.agent_id)?,
+        &read_agent_run_ids(reader, &session_id, &lead.agent_id, read_bound)?,
         provider,
     )?;
     Ok(Some(ProviderSessionLead {
@@ -281,16 +284,6 @@ pub(crate) fn is_agent_named(
 /// The statements [`RunAgentReader`] runs: the run's agent, its row, its admitted account and the
 /// session's lead.
 pub const RUN_AGENT_STATEMENT_CAPACITY: usize = 4;
-
-/// The agent a run is for and the binding it runs on now.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct RunAgent {
-    /// The agent.
-    pub agent_id: AgentId,
-    /// Its binding, effort, options and speed included; `provider_account_id` is the account the
-    /// binding pins, `None` for the provider's current account.
-    pub binding: AgentProviderBinding,
-}
 
 /// Why the agent of a run, or a session's lead, could not be read.
 #[derive(Debug, thiserror::Error)]
@@ -427,16 +420,11 @@ impl<'connection> RunAgentReader<'connection> {
         &self,
         session_id: &SessionId,
         run_id: &RunId,
-    ) -> Result<RunAgent, RunAgentReadError> {
+    ) -> Result<AgentRow, RunAgentReadError> {
         let agent_id = self.read_agent(session_id, run_id)?;
-        let row =
-            read_agent_row(self.reader, &agent_id)?.ok_or(RunAgentReadError::NoAgentBinding {
-                session_id: *session_id,
-                agent_id,
-            })?;
-        Ok(RunAgent {
+        read_agent_row(self.reader, &agent_id)?.ok_or(RunAgentReadError::NoAgentBinding {
+            session_id: *session_id,
             agent_id,
-            binding: row.binding,
         })
     }
 

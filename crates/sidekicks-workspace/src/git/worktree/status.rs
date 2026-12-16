@@ -1,6 +1,6 @@
 //! The switcher's list: a project's own checkout and every tree git lists for its repository but
 //! one a rebuild cut short left half made, each with its base, its distance from its upstream, its
-//! uncommitted and unpushed counts and the sessions standing in it, from one read so no row shows
+//! removal risks and the sessions standing in it, from one read so no row shows
 //! a tree free that another read calls occupied. A tree this daemon made carries its record; one
 //! the person made carries none. A record git no longer lists (a tree that failed before git made
 //! it) still has its row, with no figures to read.
@@ -17,15 +17,15 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::shared::GitRefName;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::ProjectId;
-use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState};
+use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, VcsType};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_contracts::worktree::lifecycle::{
-    NewWorktreeSuggestion, RepoRootStatus, WorktreeId, WorktreeState, WorktreeStatusReadRequest,
-    WorktreeStatusReadResponse,
+    NewWorktreeSuggestion, RepoRootStatus, WorktreeId, WorktreeRemovalRisks, WorktreeState,
+    WorktreeStatusReadRequest, WorktreeStatusReadResponse,
 };
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
@@ -51,12 +51,15 @@ use crate::git::worktree::reads::{
     ListedWorktree, commit_count, read_branch_figures, read_listed_worktrees, tree_name_of,
 };
 use crate::git::worktree::risks::{RemovalRiskReadError, read_removal_risks};
+use crate::git::worktree::uncommitted::has_uncommitted_work;
 use crate::repo::errors::RepoRefusal;
 
 static SELECT_PROJECT_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT id, canonical_root, place FROM repo_mounts WHERE project_id = ? AND state = '{}'",
-        <&'static str>::from(RepoMountState::Attached)
+        "SELECT id, canonical_root, place FROM repo_mounts
+          WHERE project_id = ? AND state = '{}' AND vcs_type = '{}'",
+        <&'static str>::from(RepoMountState::Attached),
+        <&'static str>::from(VcsType::Git)
     )
 });
 
@@ -255,7 +258,7 @@ impl WorktreeStatusReader {
         // Each tree's folder and occupants taken first, so the reads hold no borrow of a row.
         let risk_reads: Vec<(PathBuf, Vec<SessionId>)> = listed_trees
             .iter()
-            .map(|(tree, folder, _)| (tree.path.clone(), occupants_of(&occupancy, folder).0))
+            .map(|(tree, folder, _)| (tree.path.clone(), occupants_of(&occupancy, folder)))
             .collect();
         let risks = map_with_processor_bound(
             risk_reads,
@@ -273,17 +276,14 @@ impl WorktreeStatusReader {
                 .as_ref()
                 .and_then(|branch| distance_by_branch.get(branch))
                 .copied();
-            let (occupying_session_ids, running_session_id) = occupants_of(&occupancy, &folder);
             worktrees.push(WorktreeStatusRow {
                 path: path_text(&tree.path)?,
                 name: tree_name_of(&tree.path).map_err(WorktreeStatusReadError::Text)?,
                 branch_name: branch_name_of(tree)?,
                 ahead: distance.and_then(|(ahead, _)| ahead).map(commit_count),
                 behind: distance.and_then(|(_, behind)| behind).map(commit_count),
-                uncommitted_file_count: risks.uncommitted_file_count,
-                unpushed_commit_count: risks.unpushed_commit_count,
-                occupying_session_ids,
-                running_session_id,
+                risks,
+                running_session_id: occupancy.running_by_folder.get(&folder).copied(),
                 record: record.map(|record| record.record),
             });
         }
@@ -291,17 +291,19 @@ impl WorktreeStatusReader {
         // gone. Their rows stand with their recorded branch and nothing to count.
         for (folder, record) in records {
             let Some(record) = record else { continue };
-            let (occupying_session_ids, running_session_id) = occupants_of(&occupancy, &folder);
             worktrees.push(WorktreeStatusRow {
                 path: path_text(&record.folder)?,
                 name: tree_name_of(&record.folder).map_err(WorktreeStatusReadError::Text)?,
                 branch_name: record.branch_name,
                 ahead: None,
                 behind: None,
-                uncommitted_file_count: SafeInt::ZERO,
-                unpushed_commit_count: SafeInt::ZERO,
-                occupying_session_ids,
-                running_session_id,
+                risks: WorktreeRemovalRisks {
+                    uncommitted_file_count: SafeInt::ZERO,
+                    ignored_file_count: SafeInt::ZERO,
+                    unpushed_commit_count: SafeInt::ZERO,
+                    occupying_session_ids: occupants_of(&occupancy, &folder),
+                },
+                running_session_id: occupancy.running_by_folder.get(&folder).copied(),
                 record: Some(record.record),
             });
         }
@@ -321,6 +323,8 @@ impl WorktreeStatusReader {
             repo_root: RepoRootStatus {
                 path: path_text(&main_checkout.path)?,
                 branch_name: branch_name_of(main_checkout)?,
+                has_uncommitted_work: !main_checkout.is_bare
+                    && has_uncommitted_work(git, place, &main_checkout.path).await?,
             },
             worktrees,
             counts_as_of: rows.counts_as_of,
@@ -412,15 +416,11 @@ fn read_rows(
     }))
 }
 
-// The sessions standing in `folder`, and the one whose agent runs there.
-fn occupants_of(occupancy: &MountOccupancy, folder: &Path) -> (Vec<SessionId>, Option<SessionId>) {
-    (
-        occupancy
-            .standing_by_folder
-            .get(folder)
-            .map_or_default(|standing| standing.iter().map(|session| session.session_id).collect()),
-        occupancy.running_by_folder.get(folder).copied(),
-    )
+fn occupants_of(occupancy: &MountOccupancy, folder: &Path) -> Vec<SessionId> {
+    occupancy
+        .standing_by_folder
+        .get(folder)
+        .map_or_default(|standing| standing.iter().map(|session| session.session_id).collect())
 }
 
 // A detached HEAD has no branch to name, so the row names the commit it stands on.

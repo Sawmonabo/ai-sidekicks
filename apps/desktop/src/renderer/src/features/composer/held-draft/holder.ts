@@ -9,11 +9,11 @@
 
 import {
   SESSION_DRAFT_REVISION_STALE_CODE,
-  type SessionAttachmentSummary,
   type SessionDraft,
   type SessionDraftExtras,
   type SessionDraftUpdateResponse,
 } from "@ai-sidekicks/contracts/session/draft";
+import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
 import type { QueuedSkillPick } from "@ai-sidekicks/contracts/run/queue";
 
 import type { Clock, ScheduledHandle } from "#renderer/lib/clock.js";
@@ -30,7 +30,7 @@ import { mergeDrafts } from "./merge.js";
 export interface HeldDraftReading {
   readonly extras: SessionDraftExtras;
   /** The staged files the extras name, as the daemon found them, in the draft's order. */
-  readonly files: readonly SessionAttachmentSummary[];
+  readonly files: readonly MessageAttachmentSummary[];
   /** Why the last save was refused, until a save lands; a stale save is merged, never shown. */
   readonly saveRefusal: ExtendedRefusal | undefined;
 }
@@ -68,8 +68,6 @@ export class ComposerHeldDraft {
   #saveAgain = false;
   #pause: ScheduledHandle | undefined;
   #stopWatchingLine: (() => void) | undefined;
-  /** The copies to the daemon still running, which a send waits for. */
-  readonly #copies = new Set<Promise<void>>();
   /** The call each skill picked here wrote into the line, by the pick's key. */
   readonly #callFormByPick = new Map<string, string>();
   /** Who waits for the next save that carries the draft as it stood when they asked. */
@@ -98,7 +96,11 @@ export class ComposerHeldDraft {
     const landed = hasUnsavedTyping ? mergeDrafts(held, own) : held;
     this.#synced = held;
     this.#draftStore.write(this.#draftKey, landed.text);
-    this.#publish({ ...this.#reading, extras: landed.extras, files: frame.files });
+    const available = new Map(
+      [...this.#reading.files, ...frame.files].map((file) => [file.artifactId, file]),
+    );
+    const files = (landed.extras.attachments ?? []).flatMap((id) => available.get(id) ?? []);
+    this.#publish({ ...this.#reading, extras: landed.extras, files });
     if (hasUnsavedTyping) {
       this.saveNow();
     }
@@ -112,6 +114,9 @@ export class ComposerHeldDraft {
 
   /** Follow the line's words, saving after each pause, until `stop` saves what is left. */
   public start(): void {
+    if (!sameDraft(this.#current(), this.#synced)) {
+      this.#armPause();
+    }
     this.#stopWatchingLine ??= this.#draftStore.subscribe(this.#draftKey, () => {
       this.#armPause();
     });
@@ -160,14 +165,47 @@ export class ComposerHeldDraft {
     return kept.length === 0 ? rest : { ...rest, skills: kept };
   }
 
-  /** Take the staged set the daemon answered a stage or an unstage with, in its order. */
-  public setStagedFiles(files: readonly SessionAttachmentSummary[]): void {
-    const { attachments: _dropped, ...rest } = this.#reading.extras;
+  /** Swap the draft's files for a waiting message's, or the other way back after an edit. */
+  public replaceFiles(files: readonly MessageAttachmentSummary[]): void {
+    const { attachments: _dropped, ...extras } = this.#reading.extras;
     this.#publish({
       ...this.#reading,
       extras:
-        files.length === 0 ? rest : { ...rest, attachments: files.map((file) => file.artifactId) },
+        files.length === 0
+          ? extras
+          : { ...extras, attachments: files.map((file) => file.artifactId) },
       files,
+    });
+    this.#armPause();
+  }
+
+  /** Add only the copies this line still owns. */
+  public addFiles(added: readonly MessageAttachmentSummary[], prepend = false): void {
+    if (added.length === 0) {
+      return;
+    }
+    const { files, extras } = this.#reading;
+    const ids = added.map((file) => file.artifactId);
+    const previous = extras.attachments ?? [];
+    this.#publish({
+      ...this.#reading,
+      extras: {
+        ...extras,
+        attachments: prepend ? [...ids, ...previous] : [...previous, ...ids],
+      },
+      files: prepend ? [...added, ...files] : [...files, ...added],
+    });
+    this.#armPause();
+  }
+
+  /** A press on × removes the file from the next message immediately. */
+  public removeFile(artifactId: string): void {
+    const { attachments = [], ...rest } = this.#reading.extras;
+    const kept = attachments.filter((id) => id !== artifactId);
+    this.#publish({
+      ...this.#reading,
+      extras: kept.length === 0 ? rest : { ...rest, attachments: kept },
+      files: this.#reading.files.filter((file) => file.artifactId !== artifactId),
     });
     this.#armPause();
   }
@@ -180,22 +218,6 @@ export class ComposerHeldDraft {
       extras: level === undefined ? rest : { ...rest, outputSpeedForTurn: level },
     });
     this.#armPause();
-  }
-
-  /** Hold the next send until `copy`, one file's copy to the daemon, settles. */
-  public trackCopy(copy: Promise<void>): void {
-    this.#copies.add(copy);
-    void copy.finally(() => {
-      this.#copies.delete(copy);
-    });
-  }
-
-  /**
-   * The files' copies to the daemon still on their way now, which the message pressed now waits
-   * for and carries; a copy started after is the next message's.
-   */
-  public copiesInFlight(): readonly Promise<void>[] {
-    return [...this.#copies];
   }
 
   /**

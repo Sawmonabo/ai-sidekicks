@@ -7,6 +7,7 @@ import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { projectFolderLabel } from "#renderer/store/projects/list.js";
 import { useSessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
 
 /**
@@ -25,5 +26,7 @@ export function useProjectTreeLine(
   if (session?.shape !== "project" || project === undefined) {
     return undefined;
   }
-  return session.branch === undefined ? project.name : `${project.name} · ${session.branch}`;
+  return project.vcsType === "git" && session.branch !== undefined
+    ? `${project.name} · ${session.branch}`
+    : projectFolderLabel(project);
 }

@@ -4,6 +4,11 @@
 
 import { useEffect, useMemo, useSyncExternalStore } from "react";
 
+import type { Clock } from "#renderer/lib/clock.js";
+import { HeldValueKey } from "#renderer/store/session/held-values.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
+import { ComposerStaging } from "../attachments/staging.js";
+import { stagingCallsOver } from "../attachments/hooks/useComposerStaging.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { followSessionDraft } from "#renderer/services/daemon/session-draft.js";
 import { readSessionId } from "#renderer/services/daemon/wire/identifiers.js";
@@ -14,45 +19,62 @@ import { composerDraftKey } from "../draft-line/draft-key.js";
 import { ComposerHeldDraft, type HeldDraftReading } from "../held-draft/holder.js";
 
 /** The holder of one session's held draft, and what it holds now. */
-export interface HeldDraftBinding {
-  readonly heldDraft: ComposerHeldDraft;
+export interface HeldDraftBinding extends SessionComposition {
   readonly reading: HeldDraftReading;
 }
 
-/**
- * The holder of `sessionId`'s held draft, following and saving the daemon's draft while mounted.
- * A session id the wire would not take follows and saves nothing, and the composer holds only
- * what is typed here.
- */
-export function useHeldDraft(
+/** The session's message and copying files, retained while the view is away. */
+export interface SessionComposition {
+  readonly heldDraft: ComposerHeldDraft;
+  readonly staging: ComposerStaging | undefined;
+}
+
+const COMPOSITION = new HeldValueKey<SessionComposition>();
+
+/** The first press and the mounted composer share one owner for each session's files. */
+export function sessionComposition(
   bridge: PlatformBridge,
-  sessionId: string,
+  sessionStore: SessionStore,
   draftStore: DraftStore,
-): HeldDraftBinding {
-  const clock = useClock();
-  // Holds no connection or timer until `start`, so a holder a discarded render made needs no
-  // closing.
-  const heldDraft = useMemo(() => {
-    const wireSessionId = readSessionId(sessionId);
-    const draftKey = composerDraftKey(sessionId);
-    return new ComposerHeldDraft({
+  clock: Clock,
+): SessionComposition {
+  return sessionStore.heldValues.valueOf(COMPOSITION, () => {
+    const sessionId = readSessionId(sessionStore.sessionId);
+    const heldDraft = new ComposerHeldDraft({
       draftStore,
-      draftKey,
-      ...(wireSessionId === undefined
+      draftKey: composerDraftKey(sessionStore.sessionId),
+      ...(sessionId === undefined
         ? {}
         : {
             saving: {
               clock,
               save: (draft, expectedRevision) =>
-                callDaemon(bridge, "session.draft.update", {
-                  sessionId: wireSessionId,
-                  draft,
-                  expectedRevision,
-                }),
+                callDaemon(bridge, "session.draft.update", { sessionId, draft, expectedRevision }),
             },
           }),
     });
-  }, [bridge, clock, draftStore, sessionId]);
+    const staging =
+      sessionId === undefined
+        ? undefined
+        : new ComposerStaging(stagingCallsOver(bridge, sessionId), heldDraft, () =>
+            crypto.randomUUID(),
+          );
+    return { heldDraft, staging };
+  });
+}
+
+/** Follow the open session's draft for the life of this composer. */
+export function useHeldDraft(
+  bridge: PlatformBridge,
+  sessionStore: SessionStore,
+  draftStore: DraftStore,
+): HeldDraftBinding {
+  const clock = useClock();
+  const { sessionId } = sessionStore;
+  const { heldDraft, staging } = useMemo(
+    () => sessionComposition(bridge, sessionStore, draftStore, clock),
+    [bridge, clock, draftStore, sessionStore],
+  );
   useEffect(() => {
     const wireSessionId = readSessionId(sessionId);
     if (wireSessionId === undefined) {
@@ -72,5 +94,5 @@ export function useHeldDraft(
     };
   }, [bridge, sessionId, heldDraft]);
   const reading = useSyncExternalStore(heldDraft.subscribe, heldDraft.snapshot);
-  return { heldDraft, reading };
+  return { heldDraft, staging, reading };
 }

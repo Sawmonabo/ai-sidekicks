@@ -119,7 +119,10 @@ async fn draw_claude_title(
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?
             .auto_memory;
-        super::controls::one_turn_legs(live, None, None, auto_memory)
+        ClaudeSpawnBoundLegs {
+            effort: None,
+            ..super::controls::one_turn_legs(live, None, None, auto_memory)
+        }
     } else {
         compose_resting_legs(
             sources,
@@ -276,7 +279,7 @@ async fn run_naming_turn(
             text,
             stop: stop.clone(),
             // Its helper tool is withheld.
-            helper_count: None,
+            message_checks: None,
         })
         .await
 }

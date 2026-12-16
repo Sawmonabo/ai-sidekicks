@@ -4,6 +4,7 @@
 //! approval and is taken by the program.
 
 pub mod admission;
+pub mod agent_switch;
 pub mod changes;
 pub mod delivery;
 pub mod error;

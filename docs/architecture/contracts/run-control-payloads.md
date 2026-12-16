@@ -10,8 +10,7 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 // the daemon, whose parent-to-child index minted it.
 type ChildHandle = string & { readonly __brand: "ChildHandle" };
 
-// `agent.queueItem.create`: one message the person sends to the lead, whether a turn is running
-// or not.
+// `agent.queueItem.create` sends a message to the lead whether or not a turn is running.
 interface AgentQueueItemCreateRequest {
   sessionId: SessionId;
   // addresses another session instead: the message arrives there as that session's own row
@@ -22,16 +21,14 @@ interface AgentQueueItemCreateRequest {
   // Binds the run a send starts to its repository; it never reorders what the person sees, which is
   // the daemon's order (`agent.queueItem.reorder`).
   workspaceId?: WorkspaceId;
-  clientIdempotencyKey: string; // a UUID; a retried send returns the saved result
-  // The words; blank only where `attachments` holds a file, so a message holds words or at least
-  // one file and never neither. A message of files alone reaches the provider with no words block.
-  // The `user.message.sent` row the daemon writes for the send carries `firstWords: string`, what
-  // the message reads as wherever its first words stand: its first words, or for a message of
-  // files alone what it carries and how many (`Attached image`, `2 attached images`,
-  // `Attached file`, `3 attached files`), worded once by the daemon from each file's stored media
-  // type, an `image/…` type being an image; a screen reads it and never words a message itself.
-  // After `Before` and `Restored to before` the words of a message whose `message` is blank read
-  // in lower case, and a message's own words as written.
+  // A UUID scoped to the destination (`to` or `sessionId`). After a lost reply, repeating the
+  // request with this key returns the saved item. The queue and `user.message.sent` echo the key.
+  clientIdempotencyKey: string;
+  // Blank only with attachments. A file-only message reaches the provider without a words block.
+  // The daemon writes `firstWords: string` on `user.message.sent` for every screen to use. For
+  // files alone it counts stored media types (`image/…` means image) to write `Attached image`,
+  // `2 attached images`, `Attached file` or `3 attached files`. After `Before` and `Restored to
+  // before` those labels read in lower case. A person's first words always read as written.
   content: string;
   // in staging order; how many a message carries is what the daemon and the provider accept
   attachments?: ArtifactId[];
@@ -160,6 +157,10 @@ type QueueItemSummary =
 // A queued message: its words and files, and the child whose queue holds it.
 type QueueMessageSummary = QueueItemByState<{
   content: string;
+  // A retry or edit keeps these choices with the message, even across a restart.
+  skills?: QueuedSkillPick[];
+  outputSpeedForTurn?: string;
+  workspaceId?: WorkspaceId;
   // Each of its files in staging order, as the daemon holds it or marked where its stored copy no
   // longer reads, so `Edit` puts each back in the message box as a chip with no further call.
   attachments?: MessageAttachmentSummary[];
@@ -230,8 +231,8 @@ type SessionReviewTarget = "workingTree" | "staged" | "branch";
 // `agent.queueItem.handedBack` records the move to `handedBack`.
 type QueueItemByState<Members> = Members & {
   id: QueueItemId;
-  // Its place in its queue's order, lowest first; an edit takes the place of the message it
-  // replaced.
+  clientIdempotencyKey?: string; // only for a client send in this session
+  // Lowest first. An edit takes the place of the message it replaced.
   position: number;
   isSentNow: boolean; // `Send now` marked it and no later order moved it off first place
   createdAt: string;

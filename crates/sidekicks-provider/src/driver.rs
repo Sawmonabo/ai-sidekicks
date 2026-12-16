@@ -27,7 +27,7 @@ use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
 use sidekicks_ipc::caller_process::provider_services::ProviderServiceProcesses;
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_platforms::{PathRules, PerSystem, Spawner, SystemFolders};
+use sidekicks_platforms::{PathRules, Spawner, SystemFolders};
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_store::credential_store::os::KeychainTurn;
@@ -43,7 +43,6 @@ use crate::driver::agent_tools::{
 };
 use crate::driver::attachments::AttachmentResolver;
 use crate::driver::child_records::DaemonChildRecords;
-use crate::driver::command_sandbox::CommandSandboxNeeds;
 use crate::driver::contract::ProviderDriver;
 use crate::driver::contract::account::HelperModeAccountLegs;
 use crate::driver::contract::error::DriverError;
@@ -63,7 +62,6 @@ pub mod binding_switch;
 pub mod callback_tool;
 pub mod capabilities;
 pub mod child_records;
-pub mod command_sandbox;
 pub mod context_window;
 pub mod contract;
 pub mod daemon_stop;
@@ -129,10 +127,6 @@ pub struct ProviderDescriptor {
     /// The folder on each operating system the provider reads the settings an administrator
     /// manages for everyone on the computer from; `None` where its documentation names none.
     pub managed_settings_folders: SystemFolders,
-    /// Whether the provider runs its commands in a kernel sandbox on each operating system.
-    pub command_sandbox: PerSystem<bool>,
-    /// What the provider's command sandbox needs from the computer on each operating system.
-    pub command_sandbox_needs: PerSystem<CommandSandboxNeeds>,
     /// What one start of the provider costs in memory before this machine has measured it.
     pub memory: ProviderMemoryEstimates,
     /// The provider's own word for standard output speed, as its declared state reads it; a run
@@ -202,6 +196,8 @@ pub struct ProviderDescriptor {
     pub agent_tool_wait: AgentToolWait,
     /// What happens to a call of the daemon's agent tools past the provider's time limit.
     pub agent_tool_long_call: AgentToolLongCall,
+    /// Whether a person can set the number of helper layers below the lead.
+    pub offers_helper_depth: bool,
     /// The provider's own tool for waking itself later, in its own spelling; a provider with one is
     /// not offered the daemon's reminder tool.
     pub own_wake_up_tool: Option<&'static str>,
@@ -629,10 +625,7 @@ impl ProviderDescriptor {
     /// The output-speed levels a capability report carries: the driver's fixed set where
     /// `output_speed` resolved on, else `None`, since an empty list would claim a settable axis
     /// with no values.
-    pub(crate) fn static_output_speed_levels(
-        &self,
-        output_speed: bool,
-    ) -> Option<Vec<ProviderToken>> {
+    pub fn static_output_speed_levels(&self, output_speed: bool) -> Option<Vec<ProviderToken>> {
         let levels = self.output_speed_levels.filter(|_| output_speed)?;
         Some(
             levels
@@ -648,7 +641,7 @@ impl ProviderDescriptor {
     /// Every variable the app sets on the provider's processes or its Terminal pane's shells, which
     /// a person's own environment row may not name: the settings, launch, credential-home and
     /// screen-reader names. The withheld names are left out, since a person's command keeps them.
-    pub(crate) fn app_set_environment_names(&self) -> impl Iterator<Item = &'static str> {
+    pub fn app_set_environment_names(&self) -> impl Iterator<Item = &'static str> {
         self.settings_environment
             .iter()
             .map(|(name, _)| *name)

@@ -2,21 +2,20 @@
 //! serializes it, and the filesystem entries in force for a profile once each profile is laid over
 //! the one it `extends`, which no answer of Codex's carries. Codex itself refuses a config whose
 //! chain does not resolve, so a reply that answered holds one Codex accepted; a name the reply
-//! defines no profile for is one of Codex's built-in profiles and ends the chain.
+//! does not define ends the chain. Codex omits profiles defined solely in managed requirements.
 
 use std::collections::BTreeMap;
-use std::path::Path;
 
 use serde::Deserialize;
 use serde::de::IgnoredAny;
-use serde_json::{Map, Value};
+use serde_json::Value;
+use sidekicks_contracts::free_form_string::FilesystemPath;
 
-use crate::config_read::{CodexConfigRead, read_codex_config, unreadable_config_reply};
-use crate::lifecycle::naming::lockdown::read_config_server_names;
+use crate::config_read::{
+    CodexConfigLayer, CodexConfigLayerSource, CodexConfigRead, unreadable_config_reply,
+};
 use crate::permission_level::CodexPathAccess;
-use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
-use crate::thread::permission_profiles::read_codex_settings_posture;
 
 /// The config key that selects a permission profile.
 pub(crate) const DEFAULT_PERMISSIONS_KEY: &str = "default_permissions";
@@ -38,10 +37,17 @@ const FILESYSTEM_KEY: &str = "filesystem";
 /// The sub-path of a scoped filesystem entry that names its path itself.
 pub(crate) const SCOPED_ROOT_SUBPATH: &str = ".";
 
-/// The permission members of Codex's effective config, read raw from its extra members: every
-/// profile, `extends` unresolved; absent or `null` where the config sets none.
+/// Permission values from the merged settings, before Codex applies managed requirements.
 #[derive(Deserialize)]
 pub(crate) struct CodexPermissionConfig {
+    /// The profile named by the merged settings.
+    pub(crate) default_permissions: Option<String>,
+    /// The sandbox requested by the older settings.
+    pub(crate) sandbox_mode: Option<String>,
+    /// When Codex asks, either a policy name or a granular table.
+    pub(crate) approval_policy: Option<Value>,
+    /// Who reviews the asks.
+    pub(crate) approvals_reviewer: Option<String>,
     /// Every profile, by name.
     #[serde(default)]
     pub(crate) permissions: Option<BTreeMap<String, CodexPermissionProfile>>,
@@ -134,7 +140,7 @@ enum FoldedAccess {
 
 /// The chain from the profile `selected` up through each profile it `extends`, `selected` first,
 /// as `profiles` defines them, and the name it stops on: the first name `profiles` defines no
-/// profile for, one of Codex's built-in profiles (`selected` itself where `profiles` does not
+/// profile for, often a built-in profile (`selected` itself where `profiles` does not
 /// define it), or `None` where the chain ends on a profile with no `extends`. Fails with
 /// [`unreadable_config_reply`]'s failure where the chain meets a profile twice, which Codex never
 /// answers.
@@ -235,54 +241,96 @@ pub(crate) fn resolve_filesystem_entries(
     Ok(entries)
 }
 
-/// The permission members of a folder's settings, and the rest, whose tool servers the throwaway
-/// conversation switches off.
-#[derive(Deserialize)]
-pub(crate) struct CodexPermissionValues {
-    /// The permission members.
-    #[serde(flatten)]
-    pub(crate) permissions: CodexPermissionConfig,
-    /// Every other member.
-    #[serde(flatten)]
-    pub(crate) rest: Map<String, Value>,
+/// The profile choices imposed on a home, reported separately from the merged settings.
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct CodexPermissionRequirements {
+    /// Approval policies the account accepts, including granular policies.
+    pub(crate) allowed_approval_policies: Option<Vec<Value>>,
+    /// Reviewers the account accepts.
+    pub(crate) allowed_approvals_reviewers: Option<Vec<Value>>,
+    /// A list forces profile selection even where a higher layer chooses a sandbox.
+    pub(crate) allowed_permission_profiles: Option<BTreeMap<String, bool>>,
+    /// The profile to use if the configured one is absent or disallowed.
+    pub(crate) default_permissions: Option<String>,
 }
 
-/// One folder's settings: its `config/read` reply, and the profile Codex reports active on a
-/// conversation there, `None` where it runs Codex's older sandbox keys.
-pub(crate) struct CodexFolderPermissions {
-    /// The reply.
-    pub(crate) reply: CodexConfigRead<CodexPermissionValues>,
-    /// The profile Codex reports active.
-    pub(crate) active_profile: Option<String>,
+impl<Config> CodexConfigRead<Config> {
+    /// Only the person's own layers may widen a sandbox. Codex resolves relative paths against
+    /// each layer before reporting it, highest priority first. Fails on an unreadable layer list.
+    pub(crate) fn personal_writable_roots(&self) -> Result<Vec<FilesystemPath>, CodexError> {
+        let layers = self.layers.as_deref().ok_or_else(unreadable_config_reply)?;
+        let roots = layers
+            .iter()
+            .filter(|layer| {
+                layer.disabled_reason.is_none()
+                    && layer.name.kind == CodexConfigLayerSource::USER_KIND
+            })
+            .find_map(|layer| {
+                layer
+                    .config
+                    .get("sandbox_workspace_write")?
+                    .get("writable_roots")
+            });
+        roots.map_or_else(
+            || Ok(Vec::new()),
+            |roots| serde_json::from_value(roots.clone()).map_err(|_| unreadable_config_reply()),
+        )
+    }
 }
 
-/// Codex's settings on `service`'s home for `folder`, and the profile it reports active on a
-/// throwaway conversation there. Fails as the read or the conversation's start fails.
-pub(crate) async fn read_codex_folder_permissions(
-    service: &CodexService,
-    folder: Option<&Path>,
-) -> Result<CodexFolderPermissions, CodexError> {
-    let reply: CodexConfigRead<CodexPermissionValues> =
-        read_codex_config(&*service.connection()?, folder, false).await?;
-    let server_names = read_config_server_names(&reply.config.rest);
-    let posture = read_codex_settings_posture(service, folder, &server_names).await?;
-    Ok(CodexFolderPermissions {
-        reply,
-        active_profile: posture.profile,
-    })
+impl CodexPermissionConfig {
+    /// The person's profile before managed requirements, or `None` for the older sandbox keys
+    /// or no selection. Fails if the requested layers are missing.
+    pub(crate) fn configured_profile(
+        &self,
+        layers: Option<&[CodexConfigLayer]>,
+    ) -> Result<Option<&str>, CodexError> {
+        let layers = layers.ok_or_else(unreadable_config_reply)?;
+        let profile = self.default_permissions.as_deref();
+        let enabled = layers
+            .iter()
+            .filter(|layer| layer.disabled_reason.is_none());
+        // Codex honors an explicit session profile even above legacy managed settings.
+        if enabled.clone().any(|layer| {
+            layer.name.kind == "sessionFlags" && layer.config[DEFAULT_PERMISSIONS_KEY].is_string()
+        }) {
+            return Ok(profile);
+        }
+        // Layers arrive highest first. A profile takes priority within its own layer.
+        for layer in enabled {
+            if layer.config[DEFAULT_PERMISSIONS_KEY].is_string() {
+                return Ok(profile);
+            }
+            if layer.config[SANDBOX_MODE_KEY].is_string() {
+                return Ok(None);
+            }
+        }
+        Ok(profile)
+    }
 }
 
-/// The filesystem entries that deny in the profile Codex reports active in `folder`, as
-/// [`resolve_filesystem_entries`] resolves them; none where Codex reports no profile active.
-/// Fails as [`resolve_filesystem_entries`] fails.
+/// The denies in force under the home's managed requirements. Codex only reports the resulting
+/// profile on a conversation, which can write trust. Fails as the layer or profile read fails.
 pub(crate) fn resolve_active_denies(
-    folder: &CodexFolderPermissions,
+    config: &CodexPermissionConfig,
+    layers: Option<&[CodexConfigLayer]>,
+    requirements: &CodexPermissionRequirements,
 ) -> Result<Vec<CodexFilesystemEntry>, CodexError> {
-    let Some(active) = folder.active_profile.as_deref() else {
+    let active = match &requirements.allowed_permission_profiles {
+        Some(allowed) => config
+            .default_permissions
+            .as_deref()
+            .filter(|name| allowed.get(*name) == Some(&true))
+            .or(requirements.default_permissions.as_deref())
+            // Codex accepts an omitted required default only when both built-ins are allowed.
+            .or(Some(CODEX_WORKSPACE_PROFILE)),
+        None => config.configured_profile(layers)?,
+    };
+    let Some(active) = active else {
         return Ok(Vec::new());
     };
-    let profiles = folder.reply.config.permissions.permissions.as_ref();
-    let mut entries = resolve_filesystem_entries(active, profiles)?;
+    let mut entries = resolve_filesystem_entries(active, config.permissions.as_ref())?;
     entries.retain(|entry| entry.access == CodexPathAccess::Deny.as_str());
     Ok(entries)
 }

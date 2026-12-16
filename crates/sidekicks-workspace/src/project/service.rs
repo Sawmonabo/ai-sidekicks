@@ -238,8 +238,8 @@ impl ProjectService {
 
     /// Attaches the folder at `request`'s path as a new project named for the folder, its row and
     /// mount in one write, or answers the project that already holds the folder's repository with
-    /// nothing written. Refuses as the mount's attach refuses: a WSL place, a path that resolves
-    /// to no repository, and `repoMount.alreadyAttached` when a chat's own workspace holds it.
+    /// nothing written. Refuses a WSL place, an unreadable folder, damaged Git metadata or
+    /// `repoMount.alreadyAttached` when a chat's own workspace holds it.
     pub async fn attach_or_find(
         &self,
         request: &RepoMountAttachRequest,
@@ -383,7 +383,7 @@ impl ProjectService {
             id: project_id,
             folder: row.folder_path,
             place: row.place,
-            state: row.state,
+            vcs_type: row.vcs_type,
             has_own_pattern: own_pattern.is_some(),
         };
         refuse_branch_pattern(

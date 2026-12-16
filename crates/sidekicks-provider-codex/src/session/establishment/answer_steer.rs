@@ -166,6 +166,8 @@ impl CodexAnswerSteers {
             }],
             client_message_ids: Vec::new(),
             model: None,
+            larger_window: None,
+            effort: None,
             output_speed: None,
             output_speed_for_turn: run_routes.output_speed_for_turn_of(steer.run_id),
             output_schema: None,

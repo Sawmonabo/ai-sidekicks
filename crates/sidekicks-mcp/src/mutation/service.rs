@@ -20,7 +20,6 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::governance::{
     McpServerDelete, McpServerEnabledUpdate, McpServerUpsert,
 };
-use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 use sidekicks_contracts::mcp::server::inventory::McpServerInventoryEntry;
 use sidekicks_contracts::mcp::server::requests::{
     McpServerDeleteRequest, McpServerDeleteResponse, McpServerMutationResponse,
@@ -36,6 +35,7 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::McpServerDeclaration;
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerObserved, McpServerObservedEntry, McpServerWrite, McpServerWriteOutcome,
+    McpWriteFailureWords,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
@@ -59,6 +59,7 @@ use crate::mutation::reconciler::McpIntentSettlement;
 use crate::mutation::saved_answer::McpSavedAnswer;
 use crate::mutation::service::command::{McpCommand, McpCommandSettler};
 use crate::mutation::service::removal_sign_out::{McpRemovalSignOut, McpRemovalSignOutHold};
+use crate::mutation::service::switch::emulated_local_switch;
 use crate::mutation::settle::{
     McpIntentSettler, McpIntentSettlers, McpLandedCommit, McpPendingSettle, apply_settlement,
     commit_refusal, observe_settlement, rebuilt_binding, store_unavailable,
@@ -336,7 +337,7 @@ impl McpMutationService {
                     "a composed MCP entry has no canonical form, so its change is not made"
                 );
                 McpRefusal::ServerConfigInvalid {
-                    reason: "the declaration has no canonical form".to_owned(),
+                    reason: McpWriteFailureWords::service("the declaration has no canonical form"),
                 }
             })?;
         let intent = McpIntentReceipt {
@@ -474,7 +475,7 @@ impl McpMutationService {
                     "an MCP change's request has no canonical form, so it is not made"
                 );
                 McpRefusal::ServerConfigInvalid {
-                    reason: "the request has no canonical form".to_owned(),
+                    reason: McpWriteFailureWords::service("the request has no canonical form"),
                 }
             })?;
         let saved = self
@@ -561,7 +562,7 @@ impl McpMutationParts {
                 );
                 McpRefusal::ProviderRefusedWrite {
                     binding: Box::new(binding.clone()),
-                    words: DECLARATIONS_UNREAD_WORDS.to_owned(),
+                    words: McpWriteFailureWords::service(DECLARATIONS_UNREAD_WORDS),
                 }
             })
     }
@@ -586,7 +587,7 @@ impl McpMutationParts {
                 );
                 McpRefusal::ProviderRefusedWrite {
                     binding: Box::new(binding.clone()),
-                    words: words.to_owned(),
+                    words: McpWriteFailureWords::service(words),
                 }
             })
     }
@@ -823,29 +824,9 @@ async fn observe_before(
             }
             McpRefusal::ProviderRefusedWrite {
                 binding: Box::new(binding.clone()),
-                words: CONFIG_UNREAD_WORDS.to_owned(),
+                words: McpWriteFailureWords::service(CONFIG_UNREAD_WORDS),
             }
         })
-}
-
-// The daemon's switch an upsert of `binding` sets where its provider, which `descriptor`
-// describes, keeps a `local` server as an off user entry: the switch `config` asks for, on for a
-// server not there `before`, else the one kept; `None` for every other binding, whose switch the
-// provider keeps.
-fn emulated_local_switch(
-    binding: &McpServerBindingRef,
-    descriptor: Option<&ProviderDescriptor>,
-    config: &McpServerConfigInput,
-    before: &McpServerObserved,
-) -> Option<bool> {
-    let is_emulated = matches!(binding, McpServerBindingRef::Local { .. })
-        && descriptor.is_some_and(|descriptor| descriptor.is_mcp_local_scope_emulated);
-    if !is_emulated {
-        return None;
-    }
-    config
-        .enabled()
-        .or_else(|| matches!(before.entry, McpServerObservedEntry::Absent).then_some(true))
 }
 
 // The digest of the declaration `before` holds for `key`, `None` where it holds none; refused as
@@ -869,7 +850,7 @@ fn before_digest(
                 );
                 McpRefusal::ProviderRefusedWrite {
                     binding: Box::new(binding.clone()),
-                    words: UNCOMPARABLE_ENTRY_WORDS.to_owned(),
+                    words: McpWriteFailureWords::service(UNCOMPARABLE_ENTRY_WORDS),
                 }
             }),
         McpServerObservedEntry::Absent | McpServerObservedEntry::Switch(_) => Ok(None),

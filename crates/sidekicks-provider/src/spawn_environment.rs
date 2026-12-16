@@ -395,7 +395,7 @@ mod tests {
     use sidekicks_contracts::machine::settings::{APP_SET_ENVIRONMENT_NAMES, EnvironmentRow};
     use sidekicks_contracts::mcp::server::config::McpTransport;
     use sidekicks_contracts::run::children::ChildStoppedState;
-    use sidekicks_platforms::{PathRules, PerSystem, SystemFolders};
+    use sidekicks_platforms::{PathRules, SystemFolders};
 
     use super::{
         ProviderEnvironmentRequest, ReservedEnvironmentNames, SessionEnvironment,
@@ -405,7 +405,6 @@ mod tests {
     use crate::driver::agent_tools::{
         AgentToolInstructions, AgentToolLoading, AgentToolLongCall, AgentToolWait,
     };
-    use crate::driver::command_sandbox::CommandSandboxNeeds;
     use crate::driver::install_table::ProviderCommand;
     use crate::driver::{
         BackgroundWork, ProviderDescriptor, ProviderMemoryEstimates, ProviderSwitchBoundaries,
@@ -428,16 +427,6 @@ mod tests {
             macos: None,
             linux: None,
             windows: None,
-        },
-        command_sandbox: PerSystem {
-            macos: false,
-            linux: false,
-            windows: false,
-        },
-        command_sandbox_needs: PerSystem {
-            macos: CommandSandboxNeeds::NOTHING,
-            linux: CommandSandboxNeeds::NOTHING,
-            windows: CommandSandboxNeeds::NOTHING,
         },
         memory: ProviderMemoryEstimates {
             process_bytes: 0,
@@ -473,6 +462,7 @@ mod tests {
         is_mcp_local_scope_emulated: false,
         takes_session_tool_servers: false,
         skill_name_max_length: None,
+        offers_helper_depth: false,
         written_name_forms: &[],
         permission_identifiers: &[],
         background_work: None,

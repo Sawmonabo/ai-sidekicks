@@ -22,29 +22,29 @@
 // earlier session does not find a latch held by a parked call. The history walk is held here, and
 // the unsent body lives only in the supplied `DraftStore`.
 
-import { useCallback, useMemo } from "react";
+import { useCallback, useContext, useMemo } from "react";
 
 import type { AgentQueueItemCreateRequest, QueueItemId } from "@ai-sidekicks/contracts/run/queue";
 import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
 
 import { useGenerationLatch } from "#renderer/hooks/useGenerationLatch.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
-import type { Clock } from "#renderer/lib/clock.js";
+import { ProviderSectionsContext } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { mountedTranscript } from "#renderer/registries/transcript/registry.js";
 import { normalizeWireRejection } from "#renderer/lib/wire/rejection.js";
 import { CALL_REJECTED_FALLBACK } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
-import { selectTranscript } from "#renderer/store/session/selectors.js";
 import { composerDraftKey } from "../../draft-key.js";
-import { refusalCause } from "#renderer/lib/code-words.js";
-import type { DraftEdit, SentDraftExtras } from "#renderer/store/session/composer-requests.js";
+import type { DraftEdit } from "#renderer/store/session/composer-requests.js";
 import type { ComposerTarget } from "#renderer/features/composer/target.js";
 import { useComposerActState } from "../../hooks/useComposerActState.js";
 import { useSettlementIdentities } from "../../hooks/useSettlementIdentities.js";
-import { composerRefusal, DAEMON_REFUSAL_ORIGIN, sendFailedLabel } from "../refusals.js";
+import { composerRefusal, DAEMON_REFUSAL_ORIGIN } from "../refusals.js";
+import { sentHistory } from "../../sent-message-history.js";
 import { useSentMessageRecall } from "../../hooks/useSentMessageRecall.js";
 import { visitOperationKey, type ComposerSettlementIdentity } from "../settlement.js";
-import { ComposerSendRouter, carriesNothing, type ComposerSendExtras } from "../router.js";
+import { ComposerSendRouter, type ComposerSendExtras } from "../router.js";
+import { deliverMessage, instantOf, sentFiles } from "../delivery.js";
 import { SEND_ORDER, SendOrder } from "../send-order.js";
 import type { SendController, SendControllerDependencies } from "../controller-contract.js";
 
@@ -62,12 +62,14 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     draftStore,
     heldDraft,
     sessionStore,
+    staging,
+    waitForProject,
     clock,
     lineCaret,
-    raiseRefusalBanner,
     commandExecutor,
     recognizeConsoleCommand,
   } = dependencies;
+  const sections = useContext(ProviderSectionsContext)?.state;
   const router = useMemo(
     () =>
       new ComposerSendRouter({
@@ -110,7 +112,8 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     [draftStore, draftKey],
   );
   // The walk back through what was sent from this session, and the record a send writes into.
-  const { history, recallOlder, recallNewer } = useSentMessageRecall(
+  const { recallOlder, recallNewer } = useSentMessageRecall(
+    sentHistory(sessionStore),
     draftStore,
     draftKey,
     readDraftText,
@@ -122,98 +125,68 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
   const sendMessage = useCallback(
     async (
       body: string,
-      request: AgentQueueItemCreateRequest,
+      resolved: AgentQueueItemCreateRequest,
       draftExtras: SessionDraftExtras,
-      copies: readonly Promise<void>[],
     ): Promise<void> => {
       const identity = issueSettlementIdentity("send");
-      // Where the caret stood at the press, where a message that comes back puts it again.
       const caret = lineCaret.read();
       const { sentMessages, composerRequests } = sessionStore;
-      // The waiting message the draft edits, read at the press: the send replaces it in place.
       const edit = composerRequests.editSnapshot();
       const sentAt = instantOf(clock);
-      // The edit keeps the row it edits, so the row never mounts twice.
+      const copies = staging?.takePending() ?? [];
+      const order = sessionStore.heldValues.valueOf(SEND_ORDER, () => new SendOrder());
+      const request = copies.length === 0 ? order.retryOf(resolved) : resolved;
       const key = edit?.rowKey ?? request.clientIdempotencyKey;
       const undoEdit =
-        edit === undefined ? undefined : sentMessages.edit(key, body, sentAt, edit.queueItemId);
+        edit === undefined
+          ? undefined
+          : sentMessages.edit(key, body, sentAt, edit.queueItemId, request.clientIdempotencyKey);
       if (edit === undefined) {
-        sentMessages.press({ key, content: body, sentAt });
+        if (request !== resolved) {
+          sentMessages.dismiss(key);
+        }
         draftStore.clear(draftKey);
       } else {
         draftStore.write(draftKey, edit.draftBefore);
         composerRequests.publishEdit(undefined);
       }
-      const pressed = heldDraft.clearSent(draftExtras);
-      const stagedAtPress = new Set(heldDraft.snapshot().extras.attachments ?? []);
-      pinFollow(identity);
-      let taken = pressed;
-      try {
-        const sendOrder = sessionStore.heldValues.valueOf(SEND_ORDER, () => new SendOrder());
-        const queueItemId = await sendOrder.after(async () => {
-          // A file dropped before the press goes with the message once its copy lands; with no copy
-          // in flight at the press, a file staged since is the next message's.
-          await Promise.allSettled(copies);
-          const copiedIds =
-            copies.length === 0
-              ? []
-              : (heldDraft.snapshot().extras.attachments ?? []).filter(
-                  (artifactId) => !stagedAtPress.has(artifactId),
-                );
-          if (copiedIds.length > 0) {
-            taken = joinedTaken(pressed, heldDraft.clearSent({ attachments: copiedIds }));
-          }
-          const attachments = [...(request.attachments ?? []), ...copiedIds];
-          if (carriesNothing(body, { attachments })) {
-            return undefined;
-          }
-          const created = await router.dispatch(
-            attachments.length === 0 ? request : { ...request, attachments },
-          );
-          return created.queueItemId;
-        });
-        if (queueItemId === undefined) {
-          // Its only file did not copy: nothing is sent, and the copy's own line says why.
-          sentMessages.release(new Set([key]));
-          undoEdit?.();
-          return;
-        }
-        sentMessages.settle(key, queueItemId);
-        history.recordSent(body);
-        settle(identity, undefined);
-      } catch (rejection) {
-        // A rejected daemon call is held as the daemon's own refusal, its code kept for the remedy.
-        const refusal = normalizeWireRejection(
-          DAEMON_REFUSAL_ORIGIN,
-          rejection,
-          CALL_REJECTED_FALLBACK,
-        );
-        const failure = {
+      const taken = heldDraft.clearSent(draftExtras);
+      edit?.restoreFiles();
+      const files = sentFiles(taken.files, copies);
+      if (edit === undefined) {
+        sentMessages.press({
           key,
-          label: sendFailedLabel(refusal),
-          failedAt: instantOf(clock),
-          afterEventId: selectTranscript(sessionStore.snapshot()).at(-1)?.id,
-        };
-        if (undoEdit === undefined) {
-          sentMessages.fail(failure);
-        } else {
-          // A refused edit leaves the waiting message as it was, in its own words.
-          undoEdit();
-        }
-        raiseRefusalBanner(refusal);
-        settle(identity, undefined);
-        // Everything it carried goes back, ahead of anything typed since, with the caret where it
-        // stood; a write back that is refused says so on the line.
-        const handedBack = composerRequests.returnToDraft({ words: body, sent: taken });
-        if (caret !== undefined && isCurrent(identity)) {
-          lineCaret.place(caret);
-        }
-        const saveRefusal = await handedBack;
-        if (saveRefusal !== undefined && undoEdit === undefined) {
-          const saveCause = refusalCause(saveRefusal.code, saveRefusal.reason, saveRefusal.detail);
-          sentMessages.relabel({ ...failure, label: `${failure.label} · ${saveCause}` });
-        }
+          content: body,
+          sentAt,
+          ...(files.length === 0 ? {} : { files }),
+        });
+      } else if (files.length > 0) {
+        sentMessages.showFiles(key, files);
       }
+      pinFollow(identity);
+      await deliverMessage({
+        sessionStore,
+        request,
+        key,
+        copies,
+        taken,
+        staging,
+        caret,
+        undoEdit,
+        clock,
+        router,
+        ...(waitForProject === undefined ? {} : { ready: waitForProject }),
+        providerName: (provider) =>
+          sections?.status === "served"
+            ? sections.sections.find((section) => section.provider === provider)?.name
+            : undefined,
+        accepted: () => {
+          settle(identity, undefined);
+        },
+        refused: () => {
+          settle(identity, undefined);
+        },
+      });
     },
     [
       router,
@@ -221,11 +194,11 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       draftStore,
       heldDraft,
       sessionStore,
+      staging,
+      sections,
       clock,
       lineCaret,
-      raiseRefusalBanner,
-      history,
-      isCurrent,
+      waitForProject,
       issueSettlementIdentity,
       pinFollow,
       settle,
@@ -283,7 +256,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
               settle(identity, message.refusal);
               return;
             }
-            await sendMessage(body, message.request, extras, heldDraft.copiesInFlight());
+            await sendMessage(body, message.request, extras);
             return;
           }
         }
@@ -306,7 +279,6 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
       bridge,
       router,
       draftKey,
-      heldDraft,
       visit,
       clearSentDraft,
       commandExecutor,
@@ -324,7 +296,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     // What the draft holds at the press is the message: its words, the files staged and still
     // copying, and the skill picks. A press on a draft that holds nothing sends nothing.
     const body = readDraftText();
-    const copies = heldDraft.copiesInFlight();
+    const copies = staging?.snapshot().pending ?? [];
     const draftExtras = heldDraft.extrasFor(body);
     const extras = extrasWithEdit(draftExtras, sessionStore.composerRequests.editSnapshot());
     // Where the composer is addressed at the press is where this message goes.
@@ -347,15 +319,16 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
           settle(issueSettlementIdentity("send"), message.refusal);
           return;
         }
-        await sendMessage(body, message.request, draftExtras, copies);
+        await sendMessage(body, message.request, draftExtras);
         return;
       }
       case "queue":
-        await sendMessage(body, resolution.request, draftExtras, copies);
+        await sendMessage(body, resolution.request, draftExtras);
         return;
     }
   }, [
     heldDraft,
+    staging,
     sessionStore,
     router,
     readTarget,
@@ -377,7 +350,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
 
 /**
  * What rides with a message's words: the draft's extras and, for an edit of a waiting message, the
- * item it replaces in place and that item's own files ahead of any the draft holds.
+ * item it replaces. The draft already holds the chips the person chose to keep.
  */
 function extrasWithEdit(
   extras: SessionDraftExtras,
@@ -386,27 +359,8 @@ function extrasWithEdit(
   if (edit === undefined) {
     return extras;
   }
-  const attachments = [...edit.attachments, ...(extras.attachments ?? [])];
   return {
     ...extras,
-    ...(attachments.length === 0 ? {} : { attachments }),
     replacesQueueItemId: heldIdAsWireId<QueueItemId>(edit.queueItemId),
   };
-}
-
-/** What a message took from the draft at the press, and the files its copies staged after. */
-function joinedTaken(pressed: SentDraftExtras, copied: SentDraftExtras): SentDraftExtras {
-  return {
-    extras: {
-      ...pressed.extras,
-      attachments: [...(pressed.extras.attachments ?? []), ...(copied.extras.attachments ?? [])],
-    },
-    files: [...pressed.files, ...copied.files],
-    callFormByPick: pressed.callFormByPick,
-  };
-}
-
-/** Now on `clock`, as the ISO-8601 instant a transcript row's time is read from. */
-function instantOf(clock: Clock): string {
-  return new Date(clock.now()).toISOString();
 }

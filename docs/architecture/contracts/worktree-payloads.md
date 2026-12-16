@@ -57,8 +57,11 @@ interface WorktreeStatusReadRequest {
 // project is live, under the person's own git identity, never pulling and never pruning. Only
 // standing trees are listed, so a row never carries `retired`; a copy kept by a discard is listed by
 // `worktree.removed.list`.
+// While the switcher is open, a change to the project's `activeRunsDigest` on `project.subscribe`
+// requests an updated read. The digest covers every unreleased execution root's run id in start
+// order, including runs in the same session. A project with no live runs omits the digest.
 interface WorktreeStatusReadResponse {
-  repoRoot: { path: string; branchName: string }; // the project's own checkout and the branch it is on
+  repoRoot: { path: string; branchName: string; hasUncommittedWork: boolean };
   worktrees: WorktreeStatusRecord[]; // every standing tree git lists for the repository, empty when it has none
   // Present when the LAST background fetch failed, and says when `ahead` and `behind` were last true,
   // so a row can say `Last updated <time>` instead of silently reading stale numbers as current.
@@ -89,16 +92,16 @@ type WorktreeStatusRecord = (
   // when the branch has none.
   ahead?: number;
   behind?: number;
-  // The same figures the removal confirm names. Unpushed means not reachable from ANY remote-tracking
-  // branch of this folder, which is local knowledge and never a hosting read.
-  uncommittedFileCount: number;
-  unpushedCommitCount: number;
-  // The sessions standing in this directory. Occupancy is why a removal is refused and why the trash
-  // names its occupant, and it is the daemon's answer rather than a renderer-side tally: two sessions
-  // may share a worktree, and their runs may work in it at once.
-  occupyingSessionIds: SessionId[];
+  risks: WorktreeRemovalRisks;
   runningSessionId: SessionId | null; // the session whose agent is running in the tree, which locks the trash
 };
+// The first confirmation and a removal conflict carry the same figures.
+interface WorktreeRemovalRisks {
+  uncommittedFileCount: number;
+  ignoredFileCount: number; // a folder Git ignores as a whole counts once
+  unpushedCommitCount: number; // commits no local remote-tracking branch reaches
+  occupyingSessionIds: SessionId[]; // every session that would move to the project checkout
+}
 // What the new-worktree form opens with, from the same daemon function that creates the tree and
 // names its folder: the fixed leading part of the name (the project's branch pattern filled in up to
 // `{title}`), the suggested tail derived from the session's title, and the folder the tree will get
@@ -106,7 +109,7 @@ type WorktreeStatusRecord = (
 // it copies none of the daemon's naming.
 interface NewWorktreeSuggestion {
   fixedPart: string;
-  suggestedTail: string;
+  suggestedTail?: string;
   folderBefore: string;
 }
 

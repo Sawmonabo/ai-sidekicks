@@ -4,6 +4,8 @@
 
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 
+import { plainSessionFolder } from "#renderer/features/repos/index.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import type { WhenClauseContext } from "#renderer/registries/commands/when-clause/semantics.js";
 import { type WindowWhenClauseContext } from "#renderer/registries/commands/when-clause/vocabulary.js";
@@ -20,24 +22,22 @@ import { useCanMoveToBackground } from "#renderer/features/composer/index.js";
 export interface WindowCommandsInput {
   readonly route: AppRoute;
   /**
-   * The session this window has in hand, which outlives a route that names none;
-   * `sessionActive` is derived from it rather than from the route.
+   * The session retained across navigation. An unsent draft has no session to act on.
    */
   readonly lastOpenedSessionId: string | undefined;
   /** The window the chords are pressed in. */
   readonly ownerWindow: Window;
-  /** The app's command revision, bumped when the command set changed. */
-  readonly revision: number;
+  readonly bridge: PlatformBridge;
   /** Whether the window takes chords; not under the boot cover, where the console is inert. */
   readonly canTakeChords: boolean;
 }
 
 /** One window's palette props and its reading of the chords bound now. */
 export interface WindowCommands {
-  /** The palette's props: its `when` context, its bindings, its open state and the revision. */
+  /** The palette's props: its `when` context, its bindings, its open state and folder. */
   readonly palette: Pick<
     CommandPaletteProps,
-    "context" | "bindings" | "revision" | "open" | "onOpenChange"
+    "context" | "bindings" | "folder" | "open" | "onOpenChange"
   >;
   /**
    * The chord a command holds now, as its Keyboard row shows it, or `undefined` while it holds
@@ -52,7 +52,15 @@ export interface WindowCommands {
  * bound now.
  */
 export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
-  const { route, lastOpenedSessionId, ownerWindow, revision, canTakeChords } = input;
+  const { route, lastOpenedSessionId, ownerWindow, bridge, canTakeChords } = input;
+  const [paletteOpen, setPaletteOpen] = useState(false);
+  const folder = useMemo(
+    () =>
+      paletteOpen && route.kind === "session"
+        ? plainSessionFolder(bridge, route.sessionId)
+        : undefined,
+    [bridge, paletteOpen, route],
+  );
 
   // Whether this window's transcript holds a run group, so the fold rows are offered only where
   // there is a run to fold.
@@ -65,7 +73,7 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
   // Derived from the route, so the palette cannot disagree with the rail about where it is.
   const whenContext: WindowWhenClauseContext = useMemo(
     () => ({
-      sessionActive: lastOpenedSessionId !== undefined,
+      sessionActive: route.kind !== "draft" && lastOpenedSessionId !== undefined,
       onSessions: route.kind === "sessions",
       onSession: route.kind === "session",
       onWorkflows: route.kind === "workflows",
@@ -73,16 +81,22 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
       transcriptHoldsRunGroup,
       paneFocused,
       commandCanMoveToBackground,
+      canInitializeGit: folder !== undefined,
     }),
-    [route, lastOpenedSessionId, transcriptHoldsRunGroup, paneFocused, commandCanMoveToBackground],
+    [
+      route,
+      lastOpenedSessionId,
+      transcriptHoldsRunGroup,
+      paneFocused,
+      commandCanMoveToBackground,
+      folder,
+    ],
   );
 
   // Read through a ref: a closure captured at construction would evaluate every chord against
   // the opening route.
   const whenContextRef = useRef<WhenClauseContext>(whenContext);
   whenContextRef.current = whenContext;
-
-  const [paletteOpen, setPaletteOpen] = useState(false);
 
   // The shipped chords with this person's overrides, and whether a recording suspends them.
   const keybindingSnapshot = useKeybindingSnapshot(keybindingOverrides);
@@ -121,7 +135,7 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
     palette: {
       context: whenContext,
       bindings: keyBindings,
-      revision,
+      folder,
       open: paletteOpen,
       onOpenChange: setPaletteOpen,
     },

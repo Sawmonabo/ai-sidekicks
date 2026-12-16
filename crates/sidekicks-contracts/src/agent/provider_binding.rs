@@ -63,8 +63,6 @@ pub enum AgentBindingSwitchFailureReason {
     ProviderUnavailable,
     /// The target model is gone.
     ModelUnavailable,
-    /// The target effort is gone.
-    EffortUnavailable,
     /// The account it lands on cannot carry the run.
     AccountUnavailable,
     /// The target driver no longer declares the pended speed.

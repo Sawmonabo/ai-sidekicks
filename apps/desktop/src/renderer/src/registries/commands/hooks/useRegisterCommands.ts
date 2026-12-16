@@ -1,9 +1,6 @@
 // Contributes commands for as long as a component is mounted, and binds no chords.
 //
-// It goes through the contribution registry rather than `registerCommands`: the palette
-// re-reads only when a contribution signal moves its revision, so direct registration
-// would stay invisible to an open palette. Which of several mounts owns the rows is the
-// registry's bookkeeping; the hook returns the registry's release as its cleanup.
+// The registry decides which mount owns the rows. The hook releases only its own claim.
 // A chord is a window-wide claim that panes would race for, so the palette is the keyboard path.
 
 import { useEffect } from "react";
@@ -17,7 +14,7 @@ const NO_KEY_BINDINGS: readonly [] = Object.freeze([]);
 /**
  * Contributes `commands` under `owner` while the component is mounted. `commands` must be
  * referentially stable while its contents are unchanged: a new identity re-registers the rows
- * and bumps the palette revision.
+ * and makes the keyboard map read again.
  */
 export function useRegisterCommands(owner: string, commands: readonly CommandDefinition[]): void {
   useEffect(

@@ -171,19 +171,6 @@ pub(crate) enum CodexError {
         /// The run.
         run_id: RunId,
     },
-    /// A session asked for a larger window its model's catalog does not offer at that figure now;
-    /// no conversation was started.
-    #[error(
-        "Codex's catalog does not offer the {requested}-token window for model \"{model}\" now."
-    )]
-    LargerWindowUnavailable {
-        /// The model.
-        model: String,
-        /// The window asked for, in tokens.
-        requested: u64,
-        /// The larger window the catalog offers the model now, in tokens, if any.
-        offered: Option<u64>,
-    },
     /// A port the daemon wired, which the driver reads or hands work to, failed.
     #[error("the {port} port failed")]
     PortFailed {
@@ -578,22 +565,6 @@ impl From<CodexError> for DriverError {
                 let session_id = *session_id;
                 Self::from(
                     session_turn_in_flight_refusal(error.to_string(), session_id)
-                        .with_source(error),
-                )
-            }
-            CodexError::LargerWindowUnavailable {
-                model,
-                requested,
-                offered,
-            } => {
-                let detail = json!({
-                    "model": model,
-                    "largerWindow": requested,
-                    "offeredLargerWindow": offered,
-                });
-                Self::from(
-                    DomainError::new(error.to_string(), RefusalCode::ProviderUnavailable)
-                        .with_detail(detail)
                         .with_source(error),
                 )
             }

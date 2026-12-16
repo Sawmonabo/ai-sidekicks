@@ -23,7 +23,6 @@ use crate::session::slots::CodexSessionSlots;
 use crate::session::test_fixture::messages::{fork_reply, no_turns};
 use crate::session::test_fixture::relaunches::{RefusedRelaunchStep, TakenRelaunches};
 use crate::session::test_fixture::{TEST_THREAD, TestCodexSession};
-use crate::thread::settings::CodexThreadSettings;
 use crate::transport::connection::scripted_service::ScriptedService;
 
 mod beside_move;
@@ -109,12 +108,7 @@ async fn a_recovery_s_end_leaves_the_resumes_a_later_recovery_owes() {
         let service = Arc::clone(&session.scripted.service);
         let session_id = session.task.record.session_id;
         let slots = Arc::clone(&session.slots);
-        let settings = session.task.record.thread_settings.clone();
-        let service_side = tokio::spawn(serve_resumes(
-            session.scripted.script,
-            settings,
-            Arc::clone(&steps),
-        ));
+        let service_side = tokio::spawn(serve_resumes(session.scripted.script, Arc::clone(&steps)));
 
         let first = recovery.owe_resumes(&service);
         let second = recovery.owe_resumes(&service);
@@ -176,12 +170,7 @@ async fn a_restart_after_a_crash_that_ended_a_turn_says_so_once() {
             .task
             .drive(recovery.end_turns_on_exit(&service, Some(exit_code(1))))
             .await;
-        let settings = session.task.record.thread_settings.clone();
-        let service_side = tokio::spawn(serve_resumes(
-            session.scripted.script,
-            settings,
-            Arc::clone(&steps),
-        ));
+        let service_side = tokio::spawn(serve_resumes(session.scripted.script, Arc::clone(&steps)));
 
         let owed = recovery.owe_resumes(&service);
         session
@@ -297,18 +286,15 @@ fn test_recovery(
 
 // Serves, as the service, every conversation it is asked to resume, with no turns on it, each
 // resume a step of `steps`.
-async fn serve_resumes(
-    mut script: ScriptedService,
-    settings: CodexThreadSettings,
-    steps: Arc<Steps>,
-) {
+async fn serve_resumes(mut script: ScriptedService, steps: Arc<Steps>) {
     loop {
         let sent = script.next_sent().await;
         let answer = match sent["method"].as_str() {
             Some("config/read") => json!({"config": {}, "origins": {}, "layers": []}),
+            Some("configRequirements/read") => json!({"requirements": null}),
             Some("thread/resume") => {
                 steps.push("resume".to_owned());
-                fork_reply(TEST_THREAD, &settings)
+                fork_reply(TEST_THREAD, &sent)
             }
             Some("thread/turns/list") => no_turns(),
             Some("thread/settings/update") => json!({}),

@@ -30,10 +30,9 @@ export type WorkspaceState = "preparing" | "ready" | "rootLost" | "archived";
  */
 export type RepoMountState = "attached" | "detached" | "archived";
 /**
- * The version-control system behind a mount. `repoMount.attach` refuses a path that is not a git
- * repository, so every mount is `git`.
+ * The version-control system behind the mount, including a plain project folder.
  */
-export type VcsType = "git";
+export type VcsType = "git" | "none";
 /**
  * A mount's health, probed on every read and never stored. `unreachable` means the root cannot be
  * probed and outranks the rest; `identityMismatch` means the root's git common directory is not

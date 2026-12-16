@@ -13,15 +13,13 @@ use sidekicks_provider::port::command_capture::{
     CaptureCall, CommandWindowEnd, next_call, no_call, register_held_capture,
 };
 use tokio::sync::{mpsc, watch};
-use tokio_util::sync::CancellationToken;
 
 use super::{
-    CALL, FakeExecutor, LINE_WAIT, THREAD, assert_executor_quiet, command_id, exited,
-    initialized_executor, next_forwarded, next_line, relay_for,
+    CALL, FakeExecutor, LINE_WAIT, THREAD, assert_executor_quiet, command_id, conversation, exited,
+    next_forwarded, next_line, relay_for,
 };
 use crate::exec_relay::CodexExecRelay;
 use crate::exec_relay::executor::{CodexExecutor, RelayConnectionId};
-use crate::exec_relay::session_environments::{SessionEnvironment, SessionEnvironmentKind};
 
 // What comes during a held start.
 enum HeldStop {
@@ -52,21 +50,7 @@ impl HeldRelay {
         let (opens, opens_read) = watch::channel(None);
         let (called, _starts) =
             register_held_capture(&relay.dependencies.command_capture, opens_read);
-        let (executor, fake) = initialized_executor().await;
-        relay.take_executor(Arc::clone(&executor));
-        let conversation = SessionEnvironment {
-            session_id,
-            kind: SessionEnvironmentKind::Conversation,
-        };
-        let (client, received) = mpsc::channel(16);
-        let (executor, connection) = relay
-            .attach_client(
-                client,
-                CancellationToken::new(),
-                conversation.environment_id().into(),
-                Some(conversation),
-            )
-            .expect("an executor runs");
+        let (executor, connection, received, fake) = conversation(&relay, session_id).await;
         Self {
             relay,
             executor,

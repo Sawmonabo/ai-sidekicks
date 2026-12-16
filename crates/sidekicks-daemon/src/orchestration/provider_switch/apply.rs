@@ -1,11 +1,8 @@
-//! The settlement of a pending switch that stays on the agent's provider: under the agent's lock
-//! the switch is read again and its axes checked again, then `agent.providerBinding.changed` lands
-//! the binding it moves to in place, or `agent.providerBinding.changeFailed` records why it could
-//! not. Each terminal event commits with a compare-and-set on the switch id in its own write, so a
-//! switch replaced or canceled meanwhile is abandoned with nothing written.
+//! A switch rechecks its target under the agent's lock. An in-place change commits immediately.
+//! A move with history waits for its first turn to carry the hand-over brief.
 
 use sidekicks_contracts::agent::definition::AgentId;
-use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
+use sidekicks_contracts::agent::definition::binding::{AgentProviderBinding, ProviderToken};
 use sidekicks_contracts::agent::provider_binding::{
     AgentBindingContinuity, AgentBindingSwitchAccountState, AgentBindingSwitchDisposition,
     AgentBindingSwitchFailureReason, AgentBindingSwitchTarget,
@@ -14,17 +11,22 @@ use sidekicks_contracts::agent::provider_binding::{
 };
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_provider::driver::binding_switch::{check_binding_switch, moved_options};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::ProviderAxis;
+use sidekicks_provider::runtime_binding::store::RuntimeBinding;
 use sidekicks_provider::runtime_binding::store::write_output_speed;
+use sidekicks_queue::agent_switch::RunTarget;
 use sidekicks_session::agents::projection::{AgentRow, StoredPendingSwitch, clear_pending_switch};
+use sidekicks_session::run::agent::SessionLead;
 use sidekicks_session::run::stored_leg::read_agent_leg;
 use sidekicks_store::database::statement::WriteStatement;
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 
+use super::carry::PendingHandOver;
 use super::{ProviderSwitchError, ProviderSwitches};
 use crate::orchestration::binding_switch::account_state_of;
 
@@ -37,16 +39,21 @@ pub(crate) enum SwitchSettlement {
     /// The switch left the agent's row before it settled, replaced or canceled; nothing was
     /// written and no terminal event records it.
     Abandoned,
-    /// The switch settled with its one terminal event: `applied` or `failed`.
-    Settled(Box<AgentBindingSwitchDisposition>),
+    /// A move awaits its brief's first delivery on the target conversation.
+    Brief(Box<PendingHandOver>),
+    /// A terminal event with the exact account accepted by a successful move.
+    Settled {
+        /// What the caller sees.
+        disposition: Box<AgentBindingSwitchDisposition>,
+        /// The destination for a run that still needs to open.
+        target: Option<Box<RunTarget>>,
+    },
 }
 
 impl ProviderSwitches {
-    /// Settles `switch_id`, the switch `agent_id` has pending, whose target names no provider
-    /// other than the binding's: `applied` in place, with the agent's own leg taking a speed it
-    /// names, or `failed` where its axes no longer check; `Abandoned` once the switch has left the
-    /// row. A driver error that refuses no axis of the target surfaces with nothing written.
-    pub(crate) async fn settle_in_place(
+    /// Checks the pending switch, returning a brief only when the destination needs history.
+    /// Storage failures leave the pending record intact.
+    pub(crate) async fn settle(
         &self,
         agent_id: AgentId,
         switch_id: SwitchId,
@@ -61,7 +68,7 @@ impl ProviderSwitches {
             return Ok(SwitchSettlement::Abandoned);
         };
         let target = &pending.switch.pending_axes;
-        if let Err(error) = check_binding_switch(
+        let checked = match check_binding_switch(
             &self.providers,
             agent_id,
             row.session_id,
@@ -70,50 +77,61 @@ impl ProviderSwitches {
         )
         .await
         {
-            let Some((reason, account_state)) = failure_of(&error, target) else {
-                return Err(error.into());
-            };
-            return self
-                .settle_failed(&row, &pending, reason, account_state)
-                .await;
-        }
-        let to = target_binding(&row.binding, target);
-        let leg = read_agent_leg(
-            &self.pool,
-            row.session_id,
-            agent_id,
-            to.provider_name.clone(),
-        )
-        .await?;
-        let landed_provider_account_id = match (&leg, &to.provider_account_id) {
-            (Some(leg), _) => leg.spawn_config.provider_account_id.clone(),
-            (None, Some(pinned)) => pinned.clone(),
-            (None, None) => {
-                let current = self
-                    .account_reader
-                    .current_account(to.provider_name.clone())
-                    .await
-                    .map_err(ProviderSwitchError::AccountRead)?;
-                match current.into_required() {
-                    Ok(current) => current,
-                    Err(error) => {
-                        let account_state = Some(account_state_of(&error));
-                        return self
-                            .settle_failed(
-                                &row,
-                                &pending,
-                                AgentBindingSwitchFailureReason::AccountUnavailable,
-                                account_state,
-                            )
-                            .await;
-                    }
-                }
+            Ok(checked) => checked,
+            Err(error) => {
+                let Some((reason, account_state)) = failure_of(&error, target) else {
+                    return Err(error.into());
+                };
+                return self
+                    .settle_failed(&row, &pending, reason, account_state)
+                    .await;
             }
         };
+        let to = target_binding(&row.binding, target, checked.effort);
+        let (leg, landed_provider_account_id) = match self.landing(&row, &to).await {
+            Ok(landing) => landing,
+            Err(ProviderSwitchError::Driver(error)) => {
+                return self
+                    .settle_failed(
+                        &row,
+                        &pending,
+                        AgentBindingSwitchFailureReason::AccountUnavailable,
+                        Some(account_state_of(&error)),
+                    )
+                    .await;
+            }
+            Err(error) => return Err(error),
+        };
+        let changes_provider = row.binding.provider_name != to.provider_name;
+        if changes_provider
+            && let Some(previous) = read_agent_leg(
+                &self.pool,
+                &*self.read_damaged_from_sequence,
+                row.session_id,
+                agent_id,
+                row.binding.provider_name.clone(),
+            )
+            .await?
+        {
+            let window = to
+                .larger_window
+                .or(checked.context_window)
+                .map_or(0, |window| window.get());
+            let target = RunTarget {
+                lead: SessionLead {
+                    agent_id,
+                    binding: to,
+                },
+                account: landed_provider_account_id,
+            };
+            return self
+                .prepare_hand_over(row, pending, previous, target, window)
+                .await;
+        }
         let speed_patch = target
             .output_speed
             .as_ref()
-            .zip(leg.as_ref())
+            .zip(leg.as_ref().filter(|_| !changes_provider))
             .map(|(output_speed, leg)| write_output_speed(&leg.id, output_speed));
         let changed =
             SessionEvent::AgentProviderBindingChanged(AgentProviderBindingChangedPayload {
@@ -124,8 +142,8 @@ impl ProviderSwitches {
                 agent_id,
                 actor: pending.actor.clone(),
                 from: row.binding.clone(),
-                to,
-                landed_provider_account_id,
+                to: to.clone(),
+                landed_provider_account_id: landed_provider_account_id.clone(),
             });
         if !self
             .commit_settlement(row.session_id, agent_id, &switch_id, &changed, speed_patch)
@@ -133,13 +151,48 @@ impl ProviderSwitches {
         {
             return Ok(SwitchSettlement::Abandoned);
         }
-        Ok(SwitchSettlement::Settled(Box::new(
-            AgentBindingSwitchDisposition::Applied {
+        Ok(SwitchSettlement::Settled {
+            target: Some(Box::new(RunTarget {
+                lead: SessionLead {
+                    agent_id,
+                    binding: to,
+                },
+                account: landed_provider_account_id,
+            })),
+            disposition: Box::new(AgentBindingSwitchDisposition::Applied {
                 switch_id,
                 continuity: InPlaceContinuity::Value,
                 declared_losses: BoundedVec::new(Vec::new()).expect("no loss is an empty list"),
-            },
-        )))
+            }),
+        })
+    }
+
+    /// Chooses the destination's own leg before its pin or current account. Only a missing
+    /// current account is a driver refusal here.
+    pub(super) async fn landing(
+        &self,
+        row: &AgentRow,
+        to: &AgentProviderBinding,
+    ) -> Result<(Option<RuntimeBinding>, ProviderAccountId), ProviderSwitchError> {
+        let leg = read_agent_leg(
+            &self.pool,
+            &*self.read_damaged_from_sequence,
+            row.session_id,
+            row.agent_id,
+            to.provider_name.clone(),
+        )
+        .await?;
+        let account = match (&leg, &to.provider_account_id) {
+            (Some(leg), _) => leg.spawn_config.provider_account_id.clone(),
+            (None, Some(pinned)) => pinned.clone(),
+            (None, None) => self
+                .account_reader
+                .current_account(to.provider_name.clone())
+                .await
+                .map_err(ProviderSwitchError::AccountRead)?
+                .into_required()?,
+        };
+        Ok((leg, account))
     }
 
     /// Fails `pending`, the switch `row`'s agent has pending, for `reason`, with `account_state`
@@ -172,19 +225,20 @@ impl ProviderSwitches {
         {
             return Ok(SwitchSettlement::Abandoned);
         }
-        Ok(SwitchSettlement::Settled(Box::new(
-            AgentBindingSwitchDisposition::Failed {
+        Ok(SwitchSettlement::Settled {
+            target: None,
+            disposition: Box::new(AgentBindingSwitchDisposition::Failed {
                 switch_id,
                 reason,
                 account_state,
-            },
-        )))
+            }),
+        })
     }
 
     // Appends `event` with, in its write, the compare-and-set that clears `switch_id` from
     // `agent_id`'s row, then `patch`, and keeps a committed move of the lead as the last pick;
     // answers false, with nothing written, when the switch has left the row.
-    async fn commit_settlement(
+    pub(super) async fn commit_settlement(
         &self,
         session_id: SessionId,
         agent_id: AgentId,
@@ -215,18 +269,20 @@ impl ProviderSwitches {
     }
 }
 
-// The binding `target` moves `binding` to: each member it names set, an option it names set to its
-// value with every other kept, a window of `null` back to the default, and an account it names
-// pinned.
+// A pin and provider-specific settings belong only to the driver that declared them.
 fn target_binding(
     binding: &AgentProviderBinding,
     target: &AgentBindingSwitchTarget,
+    effort: Option<ProviderToken>,
 ) -> AgentProviderBinding {
+    let provider_name = target
+        .provider_name
+        .as_ref()
+        .unwrap_or(&binding.provider_name);
+    let retained = (*provider_name == binding.provider_name).then_some(binding);
+    let options = retained.and_then(|current| current.options.as_ref());
     AgentProviderBinding {
-        provider_name: target
-            .provider_name
-            .clone()
-            .unwrap_or_else(|| binding.provider_name.clone()),
+        provider_name: provider_name.clone(),
         model_id: target
             .model_id
             .clone()
@@ -234,17 +290,19 @@ fn target_binding(
         provider_account_id: target
             .provider_account_id
             .clone()
-            .or_else(|| binding.provider_account_id.clone()),
-        effort: target.effort.clone().or_else(|| binding.effort.clone()),
+            .or_else(|| retained.and_then(|current| current.provider_account_id.clone())),
+        effort,
         output_speed: target
             .output_speed
             .clone()
-            .or_else(|| binding.output_speed.clone()),
+            .or_else(|| retained.and_then(|current| current.output_speed.clone())),
         options: match &target.options {
-            Some(moved) => moved_options(binding.options.as_ref(), moved),
-            None => binding.options.clone(),
+            Some(moved) => moved_options(options, moved),
+            None => options.cloned(),
         },
-        larger_window: target.larger_window.unwrap_or(binding.larger_window),
+        larger_window: target
+            .larger_window
+            .unwrap_or_else(|| retained.and_then(|current| current.larger_window)),
     }
 }
 
@@ -264,7 +322,6 @@ fn failure_of(
                 ProviderAxis::ModelId | ProviderAxis::LargerWindow => {
                     AgentBindingSwitchFailureReason::ModelUnavailable
                 }
-                ProviderAxis::Effort => AgentBindingSwitchFailureReason::EffortUnavailable,
                 ProviderAxis::OutputSpeed => {
                     AgentBindingSwitchFailureReason::OutputSpeedUnavailable
                 }
@@ -309,6 +366,7 @@ mod tests {
     use std::sync::Arc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
+    use crate::hand_over::brief::tests::store_repository;
     use futures::FutureExt as _;
     use rstest::rstest;
     use rusqlite::Connection;
@@ -317,7 +375,6 @@ mod tests {
         AgentBindingSwitchAccountState, AgentBindingSwitchDisposition,
         AgentBindingSwitchFailureReason, AgentBindingSwitchTarget, mint_switch_id,
     };
-    use sidekicks_contracts::event::registry::SessionEventType;
     use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
     use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
     use sidekicks_contracts::session::id::SessionId;
@@ -329,11 +386,16 @@ mod tests {
     use sidekicks_provider::driver::contract::MockProviderDriver;
     use sidekicks_provider::driver::contract::error::DriverError;
     use sidekicks_provider::driver::registry::test_token;
-    use sidekicks_provider::driver::test_registry::{
-        bind_run_to_first_provider, first_provider, new_run_id,
+    use sidekicks_provider::driver::session_control::{
+        DriverHandoverBriefResult, HandoverSummaryKind,
     };
-    use sidekicks_session::agents::projection::test_fixture::{run_statements, write_log_row};
+    use sidekicks_provider::driver::test_registry::{
+        first_provider, new_run_id, registry_of_first_providers, second_provider,
+    };
+    use sidekicks_session::agents::projection::test_fixture::run_statements;
     use sidekicks_session::agents::projection::write_pending_switch;
+    use sidekicks_store::database::schema::session_directory::insert_session_row;
+    use sidekicks_workspace::git::process::test_repository::make_test_repository;
 
     use super::{SwitchSettlement, failure_of};
     use crate::orchestration::provider_switch::tests::{Fixture, MODEL, newer_switch, pending_ids};
@@ -372,12 +434,9 @@ mod tests {
         Abandoned,
     }
 
-    // A pending switch to the `high` effort settles with one terminal event: `changed` where the
-    // re-check passes, `changeFailed` for want of the effort where it refuses, and nothing where a
-    // later switch replaced it first. Killed by the re-check skipped, a `changed` for a refused
-    // re-check, two events for one switch, and a stale switch settled over the newer one.
+    // A provider's effort list cannot block a switch, but a missing larger window can.
     #[rstest]
-    #[case::applies(false, Vec::new(), Outcome::Applied, &["agent.providerBinding.changed"])]
+    #[case::applies(false, low_effort_catalog(), Outcome::Applied, &["agent.providerBinding.changed"])]
     #[case::replaced_before_the_call(true, Vec::new(), Outcome::Abandoned, &[])]
     #[case::refused_by_the_re_check(
         false,
@@ -397,7 +456,7 @@ mod tests {
             let reads = Arc::clone(&reads);
             let mut driver = MockProviderDriver::new();
             driver.expect_list_models().returning(move |_| {
-                // The acceptance reads an empty catalog, which accepts any effort.
+                // The model is unlisted at acceptance. The recheck may list just its base row.
                 let rows = if reads.fetch_add(1, Ordering::SeqCst) == 0 {
                     Vec::new()
                 } else {
@@ -410,7 +469,11 @@ mod tests {
         .await;
         let (switch_id, _) = pending_ids(
             fixture
-                .accept(json!({ "effort": "high" }))
+                .accept(json!({
+                    "modelId": MODEL,
+                    "largerWindow": matches!(outcome, Outcome::Failed).then_some(1_000_000),
+                    "effort": "high"
+                }))
                 .await
                 .expect("the switch is accepted"),
         );
@@ -427,7 +490,7 @@ mod tests {
 
         let settled = fixture
             .switches
-            .settle_in_place(fixture.agent_id, switch_id.clone())
+            .settle(fixture.agent_id, switch_id.clone())
             .await
             .expect("the settlement answers");
 
@@ -451,7 +514,7 @@ mod tests {
             Outcome::Failed => (
                 AgentBindingSwitchDisposition::Failed {
                     switch_id,
-                    reason: AgentBindingSwitchFailureReason::EffortUnavailable,
+                    reason: AgentBindingSwitchFailureReason::ModelUnavailable,
                     account_state: None,
                 },
                 None,
@@ -462,7 +525,10 @@ mod tests {
                 return;
             }
         };
-        assert_eq!(settled, SwitchSettlement::Settled(Box::new(expected)));
+        let SwitchSettlement::Settled { disposition, .. } = settled else {
+            panic!("the switch must settle");
+        };
+        assert_eq!(*disposition, expected);
         assert_eq!(row.binding.effort, effort);
         assert_eq!(row.pending_switch, None);
     }
@@ -495,14 +561,14 @@ mod tests {
         .await;
         let (switch_id, _) = pending_ids(
             fixture
-                .accept(json!({ "effort": "high" }))
+                .accept(json!({ "modelId": "model-b", "largerWindow": null, "effort": "high" }))
                 .await
                 .expect("the switch is accepted"),
         );
 
         let settled = fixture
             .switches
-            .settle_in_place(fixture.agent_id, switch_id)
+            .settle(fixture.agent_id, switch_id)
             .await
             .expect("the settlement answers");
 
@@ -515,17 +581,55 @@ mod tests {
         );
     }
 
-    // An in-place speed switch on a session that ran writes the speed into the agent's own leg in
-    // its settlement's write, so the next spawn runs at it. Killed by the speed patch dropped or
-    // aimed at no leg.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    enum Move {
+        Speed,
+        FirstOpening,
+        ExportFailed,
+        SendFailed,
+        Delivered,
+    }
+
+    // A speed changes the existing leg. A hand-over changes the binding only on delivery,
+    // leaving the old conversation available for a switch back.
+    #[rstest]
+    #[case::speed(Move::Speed)]
+    #[case::first_opening(Move::FirstOpening)]
+    #[case::export_failed(Move::ExportFailed)]
+    #[case::send_failed(Move::SendFailed)]
+    #[case::delivered(Move::Delivered)]
     #[tokio::test]
-    async fn an_in_place_speed_switch_moves_the_agents_leg_to_the_target_speed() {
-        let fixture = Fixture::with_driver(|_| {
+    async fn a_switch_applies_on_its_own_leg_or_after_the_first_delivery(#[case] action: Move) {
+        let fixture = Fixture::with_providers(|_| {
             let mut driver = MockProviderDriver::new();
             driver
                 .expect_list_models()
                 .returning(|_| async { Ok(Vec::new()) }.boxed());
             driver
+                .expect_export_handover_brief()
+                .times(usize::from(!matches!(
+                    action,
+                    Move::Speed | Move::FirstOpening
+                )))
+                .returning(move |params| {
+                    assert_eq!(params.resume.model.as_str(), MODEL);
+                    assert_eq!(params.resume.provider_account_id.as_str(), "account-2");
+                    async move {
+                        if action == Move::ExportFailed {
+                            return Err(DriverError::Internal("summary unavailable".into()));
+                        }
+                        Ok(DriverHandoverBriefResult::summarized(
+                            "Preserve the changes.".to_owned(),
+                            HandoverSummaryKind::Template,
+                        ))
+                    }
+                    .boxed()
+                });
+            let mut other = MockProviderDriver::new();
+            other
+                .expect_list_models()
+                .returning(|_| async { Ok(Vec::new()) }.boxed());
+            registry_of_first_providers(vec![Arc::new(driver), Arc::new(other)])
         })
         .await;
         fixture
@@ -541,50 +645,109 @@ mod tests {
                 },
             )
             .expect("the first provider is registered");
-        // The agent's run, which its log names, bound to a leg.
+        let folder = tempfile::tempdir().expect("a scratch folder");
+        let reader = fixture.database.reader();
+        if matches!(action, Move::Delivered | Move::SendFailed) {
+            let repository =
+                make_test_repository(&fixture.switches.git, folder.path(), "app").await;
+            insert_session_row(&reader, fixture.session_id.text().as_str(), None, None);
+            store_repository(&reader, fixture.session_id, &repository);
+        }
         let run_id = new_run_id();
-        write_log_row(
-            &fixture.database.reader(),
-            fixture.session_id,
-            1,
-            (
-                SessionEventType::AgentRunQueued,
-                &json!({ "agentId": fixture.agent_id }),
-            ),
-            Some(run_id),
-            "2026-10-28T09:02:00.000Z",
-        );
-        let leg_id = bind_run_to_first_provider(&fixture.database, run_id);
-        // A leg with a conversation to resume is the one a session that ran keeps.
-        fixture
-            .database
-            .reader()
-            .execute(
-                "UPDATE runtime_bindings SET resume_handle = 'conversation-1' WHERE id = ?1",
-                [leg_id.as_str()],
-            )
-            .expect("the leg takes its conversation");
+        let leg_id = if action == Move::FirstOpening {
+            None
+        } else {
+            let id = fixture.bind_run(run_id);
+            reader
+                .execute(
+                    "UPDATE runtime_bindings SET resume_handle = 'conversation-1',
+                   spawn_config = json_set(spawn_config, '$.providerAccountId', 'account-2')
+                   WHERE id = ?1",
+                    [id.as_str()],
+                )
+                .expect("the old leg has its own account");
+            Some(id)
+        };
+        let choice = if action == Move::Speed {
+            json!({ "outputSpeed": "fast" })
+        } else {
+            json!({ "providerName":second_provider(), "modelId":"model-b", "largerWindow":null })
+        };
         let (switch_id, _) = pending_ids(
             fixture
-                .accept(json!({ "outputSpeed": "fast" }))
+                .accept(choice)
                 .await
                 .expect("the switch is accepted"),
         );
-
-        let settled = fixture
-            .switches
-            .settle_in_place(fixture.agent_id, switch_id)
-            .await
-            .expect("the settlement answers");
-
-        assert!(
-            matches!(
-                &settled,
-                SwitchSettlement::Settled(disposition)
-                    if matches!(**disposition, AgentBindingSwitchDisposition::Applied { .. })
-            ),
-            "the switch applies: {settled:?}"
+        let switch = || fixture.switches.settle(fixture.agent_id, switch_id.clone());
+        let settled = switch().await.expect("the settlement answers");
+        let settled = if matches!(action, Move::Delivered | Move::SendFailed) {
+            let SwitchSettlement::Brief(hand_over) = settled else {
+                panic!("the move must await its first delivery: {settled:?}");
+            };
+            assert_eq!(fixture.row().binding.provider_name, first_provider());
+            assert_eq!(fixture.pending_id(), Some(switch_id.clone()));
+            assert_eq!(hand_over.target.account.as_str(), "account-1");
+            assert!(hand_over.brief.text.contains("Preserve the changes."));
+            assert_eq!(
+                logged_types(&reader, fixture.session_id),
+                ["agent.run.queued"]
+            );
+            fixture
+                .switches
+                .finish_hand_over(&hand_over, action == Move::Delivered)
+                .await
+                .expect("the delivery settles the switch")
+        } else {
+            settled
+        };
+        let SwitchSettlement::Settled {
+            disposition,
+            target,
+        } = settled
+        else {
+            panic!("the move must have settled: {settled:?}");
+        };
+        if action == Move::FirstOpening {
+            let target = target.expect("a first opening has its chosen account");
+            assert_eq!(target.account.as_str(), "account-1");
+            assert_eq!(target.lead.binding.provider_name, second_provider());
+        }
+        match action {
+            Move::Speed | Move::FirstOpening => {
+                assert!(matches!(
+                    *disposition,
+                    AgentBindingSwitchDisposition::Applied { .. }
+                ));
+            }
+            Move::Delivered => assert!(matches!(
+                *disposition, AgentBindingSwitchDisposition::Degraded { ref declared_losses, .. }
+                    if declared_losses.len() >= 2
+            )),
+            Move::SendFailed | Move::ExportFailed => assert!(matches!(
+                *disposition,
+                AgentBindingSwitchDisposition::Failed {
+                    reason: AgentBindingSwitchFailureReason::TargetUnstartable,
+                    ..
+                }
+            )),
+        }
+        let provider = if matches!(action, Move::Delivered | Move::FirstOpening) {
+            second_provider()
+        } else {
+            first_provider()
+        };
+        assert_eq!(fixture.row().binding.provider_name, provider);
+        assert_eq!(fixture.pending_id(), None);
+        assert_eq!(
+            switch().await.expect("the switch is gone"),
+            SwitchSettlement::Abandoned
         );
+        let events = logged_types(&reader, fixture.session_id);
+        assert_eq!(events.len(), 1 + usize::from(leg_id.is_some()));
+        let Some(leg_id) = leg_id else {
+            return;
+        };
         let speed: Option<String> = fixture
             .database
             .reader()
@@ -595,7 +758,7 @@ mod tests {
                 |row| row.get(0),
             )
             .expect("the leg reads");
-        assert_eq!(speed.as_deref(), Some("fast"));
+        assert_eq!(speed.as_deref(), (action == Move::Speed).then_some("fast"));
     }
 
     // A re-check refused for no account registered, or for the account named not found, fails the

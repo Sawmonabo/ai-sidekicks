@@ -28,13 +28,12 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_platforms::PathRules;
-use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::callback_tools::spawn_binding::CallbackToolSpawnBinding;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::error_causes::side_question_refusal;
 use sidekicks_provider::driver::session_control::{
-    SessionCommandAnswer, SideQuestionPurpose, UpdatePermissionLevelParams, UpdateSessionModeParams,
+    SessionCommandAnswer, SideQuestionPurpose, UpdateSessionModeParams,
 };
 use sidekicks_provider::outbound_text::{OutboundText, OutboundTextOrigin};
 use sidekicks_provider::port::in_process_tool_servers::InProcessToolServers;
@@ -51,7 +50,7 @@ use tokio_util::task::TaskTracker;
 use crate::delivery::commands::{ClaudeCommandChannel, ClaudeCommandChannels};
 use crate::delivery::system::{ClaudeCommandLifecycle, read_claude_command_lifecycle};
 use crate::event_normalizer::{ClaudeWireFrameKind, is_claude_result_frame_kind};
-use crate::hooks::helper_limit::copy::ClaudeSessionHelperCount;
+use crate::hooks::callbacks::helper_calls::ClaudeMessageChecks;
 use crate::pricing::{ClaudeOneTurnCharge, ClaudeOneTurnPricing};
 use crate::run::start::ClaudeRunStart;
 use crate::session::answered_commands::{
@@ -63,10 +62,9 @@ use crate::session::errors::{ClaudeSessionError, record_unheard_claude_failure};
 use crate::session::establishment::context::ClaudeSpawnContextError;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::idle_sleep::ClaudeSideQuestionHold;
-use crate::session::permission_level::{claude_permission_mode_for, move_claude_permission_level};
+use crate::session::permission_level::claude_permission_mode_for;
 use crate::session::permissions::{
-    ClaudePermissionSendTurn, hold_claude_permission_sends, read_claude_session_rules,
-    resend_claude_permissions,
+    hold_claude_permission_sends, read_claude_session_rules, resend_claude_permissions,
 };
 use crate::session::resting_listing::ClaudeRestingListingReads;
 use crate::session::state::LiveClaudeSession;
@@ -125,8 +123,8 @@ pub(crate) struct ClaudeSessionControls {
     resting_listings: ClaudeRestingListingReads,
     command_channels: Arc<ClaudeCommandChannels>,
     one_turn_pricing: Arc<ClaudeOneTurnPricing>,
-    // The helper limit a copy's helpers count under with its session's.
-    helper_count: ClaudeSessionHelperCount,
+    // Stops and pauses also apply to messages from copies.
+    message_checks: ClaudeMessageChecks,
     // The one-turn processes whose spend is recorded apart from their caller, and the answers a
     // copy's freed slot admits, which the daemon's stop waits for.
     recorded_turns: TaskTracker,
@@ -193,12 +191,7 @@ impl ClaudeSideQuestionCopy {
 }
 
 impl ClaudeSessionControls {
-    /// The controls, which start the session's own runs through `run_start`, its one-turn
-    /// processes through `starts`, a staged review's with the person's tool servers read through
-    /// `sources` and on a channel of `command_channels`, whose spend `one_turn_pricing` records and
-    /// prices on `recorded_turns`, the tasks `helper_count` answers on, and whose helpers count
-    /// through `helper_count`, and read its command list through `read_commands`, else at rest
-    /// through `resting_listings`.
+    /// Session controls and the services they share with one-turn copies.
     #[expect(
         clippy::too_many_arguments,
         reason = "the controls take each port and service their session's controls reach"
@@ -214,7 +207,7 @@ impl ClaudeSessionControls {
         resting_listings: ClaudeRestingListingReads,
         command_channels: Arc<ClaudeCommandChannels>,
         one_turn_pricing: ClaudeOneTurnPricing,
-        helper_count: ClaudeSessionHelperCount,
+        message_checks: ClaudeMessageChecks,
         recorded_turns: TaskTracker,
     ) -> Self {
         Self {
@@ -228,7 +221,7 @@ impl ClaudeSessionControls {
             resting_listings,
             command_channels,
             one_turn_pricing: Arc::new(one_turn_pricing),
-            helper_count,
+            message_checks,
             recorded_turns,
             tables: Arc::new(Mutex::new(ClaudeControlTables::default())),
         }
@@ -310,37 +303,22 @@ impl ClaudeSessionControls {
         Ok(())
     }
 
-    /// Moves the live session to the level Claude Code reported running, as
-    /// [`move_claude_permission_level`] does a reported move holding `turn`, and tells the person
-    /// when Claude Code reported Sandboxed where the sandbox cannot start. Fails as the move fails.
-    pub(crate) async fn follow_reported_level(
-        &self,
-        turn: &ClaudePermissionSendTurn,
-        live: &LiveClaudeSession,
-        params: &UpdatePermissionLevelParams,
-        can_run_sandbox: bool,
-        session_rules: &[ProviderAskRule],
-    ) -> Result<(), DriverError> {
-        let moved = move_claude_permission_level(
-            turn,
-            live,
-            params,
-            can_run_sandbox,
-            session_rules,
-            PathRules::NATIVE,
-        )
-        .await?;
-        if moved.sandbox_unavailable {
+    /// Tells the person when Claude Code reports a turn at Sandboxed without its sandbox.
+    pub(crate) async fn observe_sandbox(&self, live: &LiveClaudeSession, enabled: Option<bool>) {
+        let is_sandboxed = lock(&live.settings)
+            .execution_posture
+            .as_ref()
+            .is_some_and(|posture| posture.permission_level() == PermissionLevel::Sandboxed);
+        if is_sandboxed && enabled == Some(false) {
             self.post_notice(
-                params.session_id,
+                live.session_id,
                 SessionNotice::LevelUnavailable {
-                    session_id: params.session_id,
+                    session_id: live.session_id,
                     level: PermissionLevel::Sandboxed,
                 },
             )
             .await;
         }
-        Ok(())
     }
 
     /// Resends the live session's permissions with its rules in force once a settings file
@@ -570,7 +548,7 @@ impl ClaudeSessionControls {
                 .await;
         }
         let reply = ClaudeSettingsReply::read(settings.response.as_deref());
-        Ok(effective_output_style(&reply) == Some(output_style))
+        Ok(reply.effective_text("outputStyle") == Some(output_style))
     }
 
     // Off is Claude Code's own empty advisor, never `null`, which would let the person's own
@@ -660,7 +638,7 @@ impl ClaudeSessionControls {
         let sources = Arc::clone(&self.sources);
         let session_rules = Arc::clone(&self.session_rules);
         let in_process_tool_servers = Arc::clone(&self.in_process_tool_servers);
-        let helper_count = self.helper_count.clone();
+        let message_checks = self.message_checks.clone();
         async move {
             let session_rules =
                 match read_claude_session_rules(&session_rules, legs.session_id).await {
@@ -737,7 +715,7 @@ impl ClaudeSessionControls {
                         origin: OutboundTextOrigin::DriverCommand,
                     },
                     stop,
-                    helper_count: Some(helper_count),
+                    message_checks: Some(message_checks),
                 })
                 .await
         }
@@ -795,6 +773,7 @@ pub(crate) fn one_turn_legs(
     ClaudeSpawnBoundLegs {
         command_channel,
         model: claude_full_model_id(&live.initialize, &settings.running_model),
+        effort: settings.effort,
         execution_posture: settings.execution_posture,
         advisor: settings.advisor,
         output_style: settings.output_style,
@@ -879,9 +858,4 @@ fn confirmed_advisor_line(
         }
         (None | Some(_), _) => None,
     }
-}
-
-// The output style a `get_settings` reply says is in effect.
-fn effective_output_style(reply: &ClaudeSettingsReply) -> Option<&str> {
-    reply.effective.as_ref()?.get("outputStyle")?.as_str()
 }

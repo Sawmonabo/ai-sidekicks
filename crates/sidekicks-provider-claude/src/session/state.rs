@@ -176,10 +176,6 @@ pub(crate) struct ClaudeLiveSettings {
     /// The effort the session asked for, which a relaunch starts with.
     pub(crate) effort: Option<RequestedEffort>,
     /// The effort level Claude Code last reported applying; `None` where it reported none.
-    #[expect(
-        dead_code,
-        reason = "the effort chooser shows the level Claude Code reports applying"
-    )]
     pub(crate) applied_effort: Option<String>,
 }
 

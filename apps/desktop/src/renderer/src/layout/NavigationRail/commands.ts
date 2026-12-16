@@ -1,8 +1,6 @@
 // The rail's own acts: one command per rail destination, walked from `RAIL_DESTINATIONS` so the
 // palette, the chord table and the rail share one closed set, a chord for those that hold one, the
-// rows of the rail's two controls, and the Sessions button's own act, which shows or hides the
-// sessions list. Every row but that act sits in the palette's `Console` group; it sits in
-// `Sessions`, the group the Keyboard page lists it under.
+// rows of the rail's controls and the sessions list and picker the rail opens.
 
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { RAIL_DESTINATIONS, type RailDestination } from "#renderer/routing/readers.js";
@@ -22,6 +20,7 @@ import { routeForDestination, warmDestination } from "./destinations.js";
 /** What the rail's control rows do, each on the window used last. */
 export interface RailControlActs {
   readonly toggleSessionsList: () => void;
+  readonly toggleNewSessionPicker: () => void;
   readonly toggleNotificationsList: () => void;
   readonly chooseNextColorScheme: () => void;
 }
@@ -36,19 +35,16 @@ export const RAIL_NAVIGATION_DETAILS: Readonly<Record<RailDestination, RailNavig
   sessions: {
     commandId: "frame.goToSessions",
     title: RAIL_ENTRY_TEMPLATES.sessions.label,
-    isTitleVerbPhrase: false,
     keywords: ["home"],
   },
   sidekicks: {
     commandId: "frame.goToSidekicks",
     title: RAIL_ENTRY_TEMPLATES.sidekicks.label,
-    isTitleVerbPhrase: false,
     keywords: ["agents", "definitions", "plugins"],
   },
   skills: {
     commandId: "frame.goToSkills",
     title: RAIL_ENTRY_TEMPLATES.skills.label,
-    isTitleVerbPhrase: false,
     keywords: ["instructions", "folders"],
   },
   workflows: {
@@ -80,13 +76,16 @@ export const SESSIONS_LIST_COMMAND: {
   chord: HOST_KEYBOARD_CONVENTION.applicationModifier === "Meta" ? "$mod+b" : "$mod+Alt+KeyB",
 } as const;
 
-/**
- * The rail's chords: the sessions list's, then the destinations' that hold one, in rail order.
- *
- * None fires in a text input, where the field keeps its keys.
- */
+const NEW_SESSION_COMMAND = { id: "frame.newSession", title: "New session" };
+
+/** The list and picker shortcuts also work while typing in search or the message box. */
 export const RAIL_KEYBINDINGS: readonly FrameKeybinding[] = [
-  { chord: SESSIONS_LIST_COMMAND.chord, commandId: SESSIONS_LIST_COMMAND.commandId },
+  {
+    chord: SESSIONS_LIST_COMMAND.chord,
+    commandId: SESSIONS_LIST_COMMAND.commandId,
+    allowInTextInput: true,
+  },
+  { chord: "$mod+n", commandId: NEW_SESSION_COMMAND.id, allowInTextInput: true },
   ...RAIL_DESTINATIONS.flatMap((destination) => {
     const { chord, commandId } = RAIL_NAVIGATION_DETAILS[destination];
     return chord === undefined ? [] : [{ chord, commandId }];
@@ -119,9 +118,6 @@ export function buildNavigationCommands(
   return RAIL_DESTINATIONS.map((destination) => ({
     id: RAIL_NAVIGATION_DETAILS[destination].commandId,
     title: RAIL_NAVIGATION_DETAILS[destination].title,
-    ...(RAIL_NAVIGATION_DETAILS[destination].isTitleVerbPhrase === false
-      ? { isTitleVerbPhrase: false }
-      : {}),
     group: CONSOLE_COMMAND_GROUP,
     keywords: RAIL_NAVIGATION_DETAILS[destination].keywords,
     run: () => {
@@ -134,25 +130,26 @@ export function buildNavigationCommands(
   }));
 }
 
-/**
- * The rows of the rail's controls: the Sessions button's act, which shows or hides the sessions
- * list, then the two controls titled with the rail's labels, one opening or shutting the
- * notifications list, the other stepping the color scheme. The caller's acts pick the window.
- */
+/** The list, picker and rail controls act on the window the person is using. */
 export function buildRailControlCommands(acts: RailControlActs): readonly FrameCommand[] {
   return [
     {
       id: SESSIONS_LIST_COMMAND.commandId,
       title: SESSIONS_LIST_COMMAND.title,
-      isTitleVerbPhrase: false,
       group: SESSIONS_COMMAND_GROUP,
       keywords: ["sidebar", "flyout"],
       run: acts.toggleSessionsList,
     },
     {
+      ...NEW_SESSION_COMMAND,
+      description: "Choose a chat or project for a new session.",
+      group: SESSIONS_COMMAND_GROUP,
+      keywords: ["chat", "project", "folder"],
+      run: acts.toggleNewSessionPicker,
+    },
+    {
       id: "frame.toggleNotifications",
       title: RAIL_CONTROL_LABELS.notifications,
-      isTitleVerbPhrase: false,
       group: CONSOLE_COMMAND_GROUP,
       keywords: ["attention", "waiting", "bell"],
       run: acts.toggleNotificationsList,
@@ -160,7 +157,6 @@ export function buildRailControlCommands(acts: RailControlActs): readonly FrameC
     {
       id: "frame.cycleColorScheme",
       title: RAIL_CONTROL_LABELS.colorScheme,
-      isTitleVerbPhrase: false,
       group: CONSOLE_COMMAND_GROUP,
       keywords: ["dark", "light", "system"],
       run: acts.chooseNextColorScheme,
@@ -171,8 +167,6 @@ export function buildRailControlCommands(acts: RailControlActs): readonly FrameC
 interface RailNavigationDetail {
   readonly commandId: string;
   readonly title: string;
-  /** `false` for a destination titled with its rail label, which is no verb phrase. */
-  readonly isTitleVerbPhrase?: false;
   /** tinykeys syntax, single press; absent while the destination ships with no chord. */
   readonly chord?: string;
   /** Extra words a person might type for this destination in the palette. */
@@ -181,5 +175,5 @@ interface RailNavigationDetail {
 
 const NAVIGATION_COMMAND_OWNER = "navigation";
 
-/** The palette group every rail row but the sessions list's sits in. */
+/** The palette group for navigation and the rail's other controls. */
 const CONSOLE_COMMAND_GROUP = "Console";

@@ -152,6 +152,7 @@ impl ResumeHarness {
     // Resumes the harness's binding naming no live run, `answer` answering as the service each
     // request the resume sends.
     async fn resume(&mut self, answer: impl FnMut(&ScriptedService, &Value)) -> DriverResumeResult {
+        self.scripted.add_session_environments(self.session_id);
         let params = compose_test_resume_params(self.session_id, &self.binding, Vec::new());
         Box::pin(drive_resume(
             &self.driver,

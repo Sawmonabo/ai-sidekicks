@@ -1,13 +1,15 @@
 //! The settings a Codex session's conversation is started and resumed with: its folder, level,
-//! profile folders with the person's own Codex denies, the commands' environment, its helpers'
+//! profile folders with the person's own Codex settings, the commands' environment, its helpers'
 //! role files, its tool servers and its memory switch, resolved afresh at every start and resume,
 //! with the session's step bound read beside them.
 
 use std::path::Path;
 use std::sync::Arc;
 
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::provider::settings::CompactPercent;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_platforms::PathRules;
@@ -23,19 +25,21 @@ use sidekicks_workspace::git::GIT_ENTRY_NAME;
 use sidekicks_workspace::git::worktree::reads::read_record_named_by;
 
 use crate::DESCRIPTOR;
-use crate::config_read::permission_profiles::{
-    read_codex_folder_permissions, resolve_active_denies,
-};
+use crate::compaction::bound::{CodexCompactionRequest, CodexCompactionSettings};
+use crate::config_read::permission_profiles::resolve_active_denies;
+use crate::config_read::{read_codex_config, read_codex_requirements};
 use crate::exec_relay::compose_codex_command_channel_folder;
-use crate::permission_level::{CodexPersonalDeny, CodexProfileFolders};
+use crate::permission_level::{CodexPersonalDeny, CodexProfileFolders, CodexProfileId};
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
+use crate::session::context_reading::read_codex_kept_context;
 use crate::session::errors::CodexError;
 use crate::session::establishment::CodexSessionEstablishment;
 use crate::session::helper_roles::{
     read_codex_role_file_withheld_fields, write_codex_helper_roles,
 };
+use crate::session::starting_level::CodexSessionConfig;
 use crate::thread::settings::CodexThreadSettings;
 use crate::transport::diagnostics::CodexTransportDiagnostic;
 
@@ -44,6 +48,8 @@ pub(super) struct CodexSettingsRequest<'params> {
     pub(super) session_id: SessionId,
     pub(super) model: &'params str,
     pub(super) larger_window: Option<SafeInt<1>>,
+    pub(super) auto_compact_percent: Option<CompactPercent>,
+    pub(super) fixed_start_tokens: Option<u64>,
     pub(super) effort: Option<&'params RequestedEffort>,
     pub(super) execution_posture: Option<&'params ExecutionPosture>,
     pub(super) subagent_policy: Option<&'params SubagentPolicy>,
@@ -97,16 +103,27 @@ impl CodexSessionEstablishment {
             .resolve_credential_policy(posture.credential_policy_ref().as_str())
             .await
             .map_err(|error| config_error("credentialPolicy", "the credential list", error))?;
-        let personal_denies = read_codex_personal_denies(
+        let permissions = read_codex_personal_permissions(
             &dependencies.services,
             request.provider_account_id,
             &context.working_directory,
+            Some(CodexCompactionRequest {
+                model: request.model,
+                larger_window: request.larger_window.map(SafeInt::get),
+                percent: request.auto_compact_percent,
+                fixed_start_tokens: request.fixed_start_tokens,
+                reported_window: None,
+            }),
         )
         .await?;
-        let git_entry = context.working_directory.join(GIT_ENTRY_NAME);
-        let worktree_record = read_record_named_by(&git_entry).await.map_err(|error| {
-            config_error("workingDirectory", "the worktree's own git folder", error)
-        })?;
+        let worktree_record = if context.git_common_folder.is_some() {
+            let git_entry = context.working_directory.join(GIT_ENTRY_NAME);
+            read_record_named_by(&git_entry).await.map_err(|error| {
+                config_error("workingDirectory", "the worktree's own git folder", error)
+            })?
+        } else {
+            None
+        };
         // The account's own Codex home is the commands' too.
         let codex_home = context
             .account_folders
@@ -150,9 +167,11 @@ impl CodexSessionEstablishment {
             // A resume sends the recorded figure whatever the catalog offers now; Codex refuses
             // one it cannot run, and that failure surfaces like any other.
             model_context_window: request.larger_window.map(SafeInt::get),
+            compaction: permissions.compaction,
             effort: request.effort.cloned(),
             level: posture.permission_level(),
             profile_folders: CodexProfileFolders {
+                profile_id: CodexProfileId::new()?,
                 working_directory: context.working_directory,
                 git_common_folder: context.git_common_folder,
                 worktree_record,
@@ -162,7 +181,8 @@ impl CodexSessionEstablishment {
                     .into_iter()
                     .map(|denied| denied.path)
                     .collect(),
-                personal_denies,
+                personal_denies: permissions.denies,
+                additional_writable_folders: permissions.writable_roots,
                 command_channel_folder: compose_codex_command_channel_folder(
                     &dependencies.command_channel_root,
                     request.session_id,
@@ -183,47 +203,87 @@ impl CodexSessionEstablishment {
     }
 }
 
-// The denies of the profile Codex reports active for `working_directory`, on the account's own
-// home and then on the person's own Codex folder, as the protected-path list reads them, each
-// once, read through `config/read` and a throwaway conversation at each start: Codex merges the
-// layers and picks the profile, and its `extends` chain is folded here. Fails as either read
-// fails, Codex's own refusal of the profiles among them.
-async fn read_codex_personal_denies(
+/// The settings from Codex's own homes to carry into the session's profiles.
+pub(crate) struct CodexPersonalPermissions {
+    /// Each active deny from either home, including inherited entries.
+    pub(crate) denies: Vec<CodexPersonalDeny>,
+    /// Extra writable folders only the person's settings can add.
+    pub(crate) writable_roots: Vec<FilesystemPath>,
+    /// The window and compaction settings from the same account read.
+    pub(crate) compaction: CodexCompactionSettings,
+}
+
+enum PermissionsHome<'model> {
+    Account(Option<CodexCompactionRequest<'model>>),
+    Personal,
+}
+
+/// The person's extra writable folders and both homes' denies, each deny included once.
+/// Fails if either home cannot report its settings or managed requirements.
+pub(crate) async fn read_codex_personal_permissions(
     services: &CodexServiceRegistry,
     provider_account_id: &ProviderAccountId,
     working_directory: &Path,
-) -> Result<Vec<CodexPersonalDeny>, CodexError> {
-    let mut denies = services
+    compaction: Option<CodexCompactionRequest<'_>>,
+) -> Result<CodexPersonalPermissions, CodexError> {
+    let account = services
         .read_on_account_home(provider_account_id, |service| {
-            read_selected_denies_on(service, working_directory)
+            read_selected_permissions_on(
+                service,
+                working_directory,
+                PermissionsHome::Account(compaction),
+            )
         })
         .await?;
-    let personal_folder_denies = services
-        .read_on_personal_folder(PersonalFolderRead::Probe, |service| {
-            read_selected_denies_on(service, working_directory)
+    let mut personal = services
+        .read_on_personal_folder(PersonalFolderRead::Config, |service| {
+            read_selected_permissions_on(service, working_directory, PermissionsHome::Personal)
         })
         .await?;
-    for deny in personal_folder_denies {
-        if !denies.contains(&deny) {
-            denies.push(deny);
+    personal.compaction = account.compaction;
+    for deny in account.denies {
+        if !personal.denies.contains(&deny) {
+            personal.denies.push(deny);
         }
     }
-    Ok(denies)
+    Ok(personal)
 }
 
-// The denies of the profile Codex reports active on `service`'s home for `working_directory`.
-async fn read_selected_denies_on(
+async fn read_selected_permissions_on(
     service: Arc<CodexService>,
     working_directory: &Path,
-) -> Result<Vec<CodexPersonalDeny>, CodexError> {
-    let folder = read_codex_folder_permissions(&service, Some(working_directory)).await?;
-    Ok(resolve_active_denies(&folder)?
-        .into_iter()
-        .map(|entry| CodexPersonalDeny {
-            path: entry.path,
-            subpath: entry.subpath,
-        })
-        .collect())
+    home: PermissionsHome<'_>,
+) -> Result<CodexPersonalPermissions, CodexError> {
+    let connection = service.connection()?;
+    let folder =
+        read_codex_config::<CodexSessionConfig>(&connection, Some(working_directory), true).await?;
+    let requirements = read_codex_requirements(&connection)
+        .await?
+        .unwrap_or_default();
+    let denies = resolve_active_denies(
+        &folder.config.permissions,
+        folder.layers.as_deref(),
+        &requirements,
+    )?
+    .into_iter()
+    .map(|entry| CodexPersonalDeny {
+        path: entry.path,
+        subpath: entry.subpath,
+    })
+    .collect();
+    let mut settings = CodexPersonalPermissions {
+        denies,
+        writable_roots: Vec::new(),
+        compaction: CodexCompactionSettings::default(),
+    };
+    match home {
+        PermissionsHome::Account(Some(request)) => {
+            settings.compaction = request.resolve(&service, folder.config.window).await;
+        }
+        PermissionsHome::Account(None) => {}
+        PermissionsHome::Personal => settings.writable_roots = folder.personal_writable_roots()?,
+    }
+    Ok(settings)
 }
 
 /// What a resume composes its conversation's settings from.
@@ -234,6 +294,8 @@ pub(super) fn compose_resume_settings_request(
         session_id: params.session_id,
         model: params.model.as_str(),
         larger_window: params.larger_window,
+        auto_compact_percent: params.auto_compact_percent,
+        fixed_start_tokens: read_codex_kept_context(&params.runtime_metadata).fixed_start_tokens,
         effort: params.effort.as_ref(),
         execution_posture: params.execution_posture.as_ref(),
         subagent_policy: params.subagent_policy.as_ref(),

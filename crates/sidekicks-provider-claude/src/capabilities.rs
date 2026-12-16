@@ -158,6 +158,11 @@ pub(crate) fn normalize_claude_model_catalog(
         .collect())
 }
 
+/// Whether a model id selects Claude Code's larger window.
+pub(crate) fn has_larger_window_mark(model: &str) -> bool {
+    model.ends_with(CLAUDE_LARGER_WINDOW_MARK)
+}
+
 /// `model` without the larger-window mark, the id the model is priced and attributed under.
 pub(crate) fn without_larger_window_mark(model: &str) -> &str {
     model
@@ -233,7 +238,7 @@ fn read_catalog_row(row: CatalogRow) -> Result<(ProviderModel, bool), DriverErro
     let from_pointer = row.value.as_deref() == Some(CLAUDE_DEFAULT_MODEL_POINTER);
     let model = ProviderModel {
         // Read from the id alone, never the name, which is display text.
-        larger_window: id.as_str().ends_with(CLAUDE_LARGER_WINDOW_MARK),
+        larger_window: has_larger_window_mark(id.as_str()),
         id,
         name,
         capabilities: Vec::new(),

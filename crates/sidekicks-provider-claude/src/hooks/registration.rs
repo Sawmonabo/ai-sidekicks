@@ -48,9 +48,6 @@ pub(crate) enum ClaudeHookCallback {
     PauseBeforeTool,
     /// Holds the turn after a batch of tool calls while the run is paused.
     PauseAfterBatch,
-    /// Holds a new helper's start, and a message's wake of an ended helper, past `Helpers at
-    /// once`.
-    HelperLimit,
     /// Answers the question tool and lets the daemon's own tools run.
     QuestionBridge,
     /// Records a tool call the provider denied.
@@ -84,14 +81,7 @@ pub(crate) enum ClaudeDialogKind {
     UsageCredits,
 }
 
-/// The `initialize` request a session's process is brought up with: the daemon's hooks (a failed
-/// helper call's among them, which forgets what the call asked for, the send hook on the message
-/// tool, which refuses a message to another session, a settings file's change, after which the
-/// dropped settings are read again, and a turn's end, whose list of the session's jobs the idle
-/// sleep reads), the session's helper definitions, the two dialogs the console draws, and the
-/// per-task stop the console offers, and the tool servers the daemon hosts in-process, by name,
-/// the daemon's own tool server's calls bounded only by Claude Code's own cap. The helper hold, on
-/// the helper and message tools, is registered only where the policy limits helpers at once.
+/// Brings up a process with the daemon's hooks, helper definitions, dialogs and tool servers.
 pub(crate) fn compose_claude_initialize_request(
     subagent_policy: Option<&SubagentPolicy>,
     in_process_servers: Vec<String>,
@@ -110,7 +100,7 @@ pub(crate) fn compose_claude_initialize_request(
     let question_bridge_matcher = format!(
         "^({CLAUDE_QUESTION_TOOL_NAME}|{TOOL_SERVER_TOOL_PREFIX}{DAEMON_TOOL_SERVER_NAME}__.*)$"
     );
-    let mut pre_tool_use = vec![
+    let pre_tool_use = vec![
         held(None, ClaudeHookCallback::PauseBeforeTool),
         held(
             Some(question_bridge_matcher),
@@ -125,24 +115,12 @@ pub(crate) fn compose_claude_initialize_request(
             ClaudeHookCallback::PeerSend,
         ),
     ];
-    let mut agents = None;
-    if let Some(SubagentPolicy::Enabled {
-        helpers_at_once,
-        definitions,
-    }) = subagent_policy
-    {
-        if helpers_at_once.is_some() {
-            pre_tool_use.push(held(
-                Some(format!(
-                    "^({CLAUDE_HELPER_TOOL_NAME}|{CLAUDE_MESSAGE_TOOL_NAME})$"
-                )),
-                ClaudeHookCallback::HelperLimit,
-            ));
+    let agents = match subagent_policy {
+        Some(SubagentPolicy::Enabled { definitions, .. }) if !definitions.is_empty() => {
+            Some(compose_claude_agents(definitions))
         }
-        if !definitions.is_empty() {
-            agents = Some(compose_claude_agents(definitions));
-        }
-    }
+        _ => None,
+    };
     ClaudeControlRequest::Initialize {
         hooks: Some(ClaudeHooks {
             pre_tool_use,
@@ -197,10 +175,9 @@ pub(crate) fn compose_claude_initialize_request(
 
 impl ClaudeHookCallback {
     /// Every hook, so a callback id is read back against each.
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 13] = [
         Self::PauseBeforeTool,
         Self::PauseAfterBatch,
-        Self::HelperLimit,
         Self::QuestionBridge,
         Self::PermissionDenied,
         Self::BackgroundWork,
@@ -219,7 +196,6 @@ impl ClaudeHookCallback {
         match self {
             Self::PauseBeforeTool => "sidekicks-pause-before-tool",
             Self::PauseAfterBatch => "sidekicks-pause-after-batch",
-            Self::HelperLimit => "sidekicks-helper-limit",
             Self::QuestionBridge => "sidekicks-question-bridge",
             Self::PermissionDenied => "sidekicks-permission-denied",
             Self::BackgroundWork => "sidekicks-background-claude",

@@ -6,8 +6,6 @@
 use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 
-use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::controls::methods::SessionReviewTarget;
 use sidekicks_contracts::session::id::SessionId;
@@ -19,7 +17,7 @@ use sidekicks_provider::run::delivery::InboundDelivery;
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{REVIEW_START_METHOD, ReviewStartParams, ReviewTarget};
 use crate::run::routes::CodexRunBinding;
-use crate::run::start::record::{CodexTurnBegin, CodexTurnStartOutcome};
+use crate::run::start::record::{CodexTurnBegin, CodexTurnKind, CodexTurnStartOutcome};
 use crate::run::start::{CODEX_TURN_START_TIMEOUT, CodexRunStart, wait_out_stopped_turns};
 use crate::run::turn_end_waiters::CodexTurnEndDeadline;
 use crate::session::errors::CodexError;
@@ -56,9 +54,7 @@ impl CodexRunStart {
                 step_bound: params.step_bound,
             },
         );
-        let sent = self
-            .send_review_turn(&inbound, run_id, opening.binding_id.clone(), target)
-            .await;
+        let sent = self.send_review_turn(&inbound, params, target).await;
         if sent.is_err() {
             self.dependencies.run_routes.forget_run(run_id);
         }
@@ -71,19 +67,23 @@ impl CodexRunStart {
     async fn send_review_turn(
         &self,
         inbound: &CodexSessionInboundSender,
-        run_id: RunId,
-        binding_id: RuntimeBindingId,
+        params: &StartRunParams,
         target: SessionReviewTarget,
     ) -> Result<(), CodexError> {
         let session_id = inbound.session_id();
+        let run_id = params.run_id;
         let withdrawn = Arc::new(AtomicBool::new(false));
         self.withdrawable(inbound, run_id, Arc::clone(&withdrawn), async {
             let hold = self.turn_sends.acquire(session_id).await;
             let deadline = CodexTurnEndDeadline::new(CODEX_TURN_START_TIMEOUT);
             let begin = CodexTurnBegin {
                 run_id,
-                turn: None,
-                binding_id,
+                turn: CodexTurnKind::Review {
+                    model: params.model.as_ref().map(|model| model.as_str().to_owned()),
+                    larger_window: params.larger_window,
+                    effort: params.effort.clone(),
+                },
+                binding_id: params.opening.binding_id.clone(),
                 withdrawn: Some(withdrawn),
             };
             let send = self.begin_turn(&hold, inbound, begin, &deadline).await?;

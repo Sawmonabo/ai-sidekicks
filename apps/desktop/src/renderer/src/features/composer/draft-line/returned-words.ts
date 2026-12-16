@@ -13,7 +13,11 @@ export function returnWordsToDraft(draftStore: DraftStore, draftKey: string, wor
 
 /** `words` handed back ahead of `typedSince`, on a line of their own when anything was typed. */
 export function wordsAheadOf(words: string, typedSince: string): string {
-  return typedSince.length === 0 ? words : `${words}\n${typedSince}`;
+  return words.length === 0
+    ? typedSince
+    : typedSince.length === 0
+      ? words
+      : `${words}\n${typedSince}`;
 }
 
 /**
@@ -30,6 +34,7 @@ export function leaveWaitingMessageEdit(
     return false;
   }
   draftStore.write(draftKey, edit.draftBefore);
+  edit.restoreFiles();
   sessionStore.composerRequests.publishEdit(undefined);
   return true;
 }

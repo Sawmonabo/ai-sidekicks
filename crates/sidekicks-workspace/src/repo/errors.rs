@@ -43,6 +43,15 @@ pub enum RepoRefusal {
         /// The mount asked for.
         repo_mount_id: RepoMountId,
     },
+    /// The folder already has Git, so it must not be reinitialized.
+    #[error("Git is already initialized in this folder.")]
+    GitAlreadyInitialized,
+    /// Git could not initialize this folder.
+    #[error("{message}")]
+    GitInitializeFailed {
+        /// Git's own message without terminal control sequences.
+        message: String,
+    },
     /// A path's canonical repository root could not be resolved, a folder to list could not be
     /// read, or a folder a clone goes in names no complete location
     /// (`repoMount.rootResolutionFailed`); only the closed reason and the system's own words are
@@ -114,16 +123,6 @@ pub enum RepoRefusal {
         .repo_mount_id
     )]
     RepositoryDiffers {
-        /// The mount asked for; named in the message, not in the detail.
-        repo_mount_id: RepoMountId,
-    },
-    /// A move of a mount that recorded no first commit to know its repository by
-    /// (`repoMount.repositoryUnknown`).
-    #[error(
-        "repo mount {} cannot move: it recorded no first commit to know its repository by",
-        .repo_mount_id
-    )]
-    RepositoryUnknown {
         /// The mount asked for; named in the message, not in the detail.
         repo_mount_id: RepoMountId,
     },
@@ -219,6 +218,12 @@ impl From<RepoRefusal> for DomainError {
                 RefusalCode::RepoMountNotFound,
                 Some(refusal_fields(json!({ "repoMountId": repo_mount_id }))),
             ),
+            RepoRefusal::GitAlreadyInitialized => {
+                (RefusalCode::RepoMountGitAlreadyInitialized, None)
+            }
+            RepoRefusal::GitInitializeFailed { .. } => {
+                (RefusalCode::RepoMountGitInitializeFailed, None)
+            }
             RepoRefusal::RootResolutionFailed { reason, detail } => (
                 RefusalCode::RepoMountRootResolutionFailed,
                 Some(refusal_fields(RepoMountRootResolutionFailedDetails {
@@ -260,9 +265,6 @@ impl From<RepoRefusal> for DomainError {
             ),
             RepoRefusal::RepositoryDiffers { repo_mount_id: _ } => {
                 (RefusalCode::RepoMountRepositoryDiffers, None)
-            }
-            RepoRefusal::RepositoryUnknown { repo_mount_id: _ } => {
-                (RefusalCode::RepoMountRepositoryUnknown, None)
             }
             RepoRefusal::ReattachConflict {
                 running_session_id,

@@ -1,8 +1,6 @@
-//! The opening tests open a session's provider session with: the table's first provider at a
-//! read-only posture over the root, an idle sleep standing in that records each opening, a resumed
-//! runs' ingress standing in that records each resume's runs, and orphaned answers standing in that
-//! owe what a test gives them, and the provider sessions tests build on these stand-ins; the
-//! queue's own tests also record that provider's contract version.
+//! Provider sessions for queue tests. The first provider opens a plain project read-only.
+//! The idle sleep and resumed runs record each opening and resume. Tests supply the answers
+//! to orphaned requests and record the provider's contract version.
 
 use std::collections::HashSet;
 use std::error::Error;
@@ -17,7 +15,6 @@ use serde_json::Map;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::approval::ApprovalRequestId;
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::question::QuestionId;
 use sidekicks_contracts::run::id::RunId;
@@ -40,7 +37,7 @@ use sidekicks_provider::driver::test_registry::first_provider;
 use sidekicks_provider::run::posture::{ExecutionPostureService, compose_execution_posture};
 use sidekicks_provider::runtime_binding::resume::ResumeFunctionLegs;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
-use sidekicks_session::directory::provider_port::OpeningToolServers;
+use sidekicks_session::directory::provider_port::{OpeningToolServers, SessionProviderOpening};
 use sidekicks_session::idle_sleep::openings::SessionProcessFollower;
 use sidekicks_session::run::binding_cursors::RunBindingCursors;
 use sidekicks_session::run::epochs::ExecutionEpochs;
@@ -60,8 +57,7 @@ use crate::provider_session::held_run_continue::{
 };
 use crate::provider_session::resumed_runs::{ResumedRuns, ResumedRunsIngress};
 use crate::provider_session::{
-    OpenedSession, ProviderSessionGitFolderReader, ProviderSessionOpening,
-    ProviderSessionOpeningComposer, ProviderSessions,
+    OpenedSession, ProviderSessionGitFolderReader, ProviderSessionOpeningComposer, ProviderSessions,
 };
 
 /// Each `providerMissing` notice posted in the database `reader` reads, in the order posted.
@@ -107,15 +103,14 @@ pub(crate) fn read_notices(
         .collect()
 }
 
-/// Composes every session's opening on the table's first provider, read-only over the root, on
+/// Composes every session's opening on the table's first provider, read-only in a plain project, on
 /// the account it is given, with the stored tool servers it is handed and none composed.
 pub fn test_opening_composer() -> ProviderSessionOpeningComposer {
-    Arc::new(|session_id, provider_account_id, tool_servers| {
+    Arc::new(|session_id, lead, provider_account_id, tool_servers| {
         async move {
-            let root = FilesystemPath::new("/".to_owned()).expect("the root is a path");
-            Ok(ProviderSessionOpening {
+            let mut opening = SessionProviderOpening {
                 provider: first_provider(),
-                git_folder: root.clone(),
+                git_folder: None,
                 create_params: CreateSessionParams {
                     session_id,
                     agent_id: AgentId::new(&mint_uuid_v7().to_string())
@@ -128,7 +123,7 @@ pub fn test_opening_composer() -> ProviderSessionOpeningComposer {
                     larger_window: None,
                     execution_posture: Some(compose_execution_posture(
                         PermissionLevel::Readonly,
-                        root,
+                        None,
                     )),
                     mode: SessionMode::Build,
                     output_speed: None,
@@ -147,7 +142,26 @@ pub fn test_opening_composer() -> ProviderSessionOpeningComposer {
                     on_mcp_server_status: None,
                 },
                 function_legs_for: Arc::new(|_| ResumeFunctionLegs::default()),
-            })
+            };
+            if let Some(lead) = lead {
+                opening.provider = lead.binding.provider_name;
+                let params = &mut opening.create_params;
+                params.agent_id = lead.agent_id;
+                params.model = lead.binding.model_id;
+                params.effort = lead.binding.effort.map(RequestedEffort::from_token);
+                params.larger_window = lead.binding.larger_window;
+                params.output_speed = lead.binding.output_speed;
+                params.options = lead
+                    .binding
+                    .options
+                    .map_or_default(|values| values.as_slice().to_vec());
+                params.account_pin = if lead.binding.provider_account_id.is_some() {
+                    SessionAccountPin::Pinned
+                } else {
+                    SessionAccountPin::FollowsCurrent
+                };
+            }
+            Ok(opening)
         }
         .boxed()
     })
@@ -155,28 +169,22 @@ pub fn test_opening_composer() -> ProviderSessionOpeningComposer {
 
 impl ProviderSessions {
     /// Records `session_id`'s process opened in this daemon on the table's first provider,
-    /// read-only over the root, as a test's live lead stands once its process opened.
+    /// read-only in a plain project, as a test's live lead stands once its process opened.
     pub fn record_test_opening(&self, session_id: SessionId) {
-        let root = FilesystemPath::new("/".to_owned()).expect("the root is a path");
         self.record_opened(
             session_id,
             OpenedSession {
                 provider: first_provider(),
-                execution_posture: compose_execution_posture(
-                    PermissionLevel::Readonly,
-                    root.clone(),
-                ),
-                git_folder: root,
+                execution_posture: compose_execution_posture(PermissionLevel::Readonly, None),
+                git_folder: None,
             },
         );
     }
 }
 
-/// Reads every session's git folder as the root, as [`test_opening_composer`] composes it.
+/// Reads every session as a plain project, as [`test_opening_composer`] composes it.
 pub fn test_git_folder_reader() -> ProviderSessionGitFolderReader {
-    Arc::new(|_session_id| {
-        async { Ok(FilesystemPath::new("/".to_owned()).expect("the root is a path")) }.boxed()
-    })
+    Arc::new(|_session_id| async { Ok(None) }.boxed())
 }
 
 /// An idle sleep standing in for the provider sessions' tests, recording each session it was told

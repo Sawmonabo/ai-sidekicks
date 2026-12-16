@@ -5,7 +5,8 @@ use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
-use sidekicks_contracts::repo::mount::{ExecutionMode, WorkspaceState};
+use sidekicks_contracts::repo::mount::{ExecutionMode, VcsType, WorkspaceState};
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -227,11 +228,37 @@ async fn a_git_folder_that_is_gone_or_not_named_is_unavailable(
     let answered = match &read {
         Ok(SessionGitFolder::Unavailable(GitFolderUnavailable::NoRunFolder)) => Some("noRunFolder"),
         Ok(SessionGitFolder::Unavailable(GitFolderUnavailable::Refused(_))) => Some("refused"),
-        Ok(SessionGitFolder::Available(_)) | Err(_) => None,
+        Ok(SessionGitFolder::Available(_) | SessionGitFolder::Plain) | Err(_) => None,
     };
     assert_eq!(answered, unavailable, "{read:?}");
     if unavailable.is_none() {
         assert!(read.is_err(), "{read:?}");
+        // Without git installed, a plain project still opens at its stored permission level.
+        connection
+            .execute(
+                "UPDATE repo_mounts SET vcs_type = ?1 WHERE id = ?2",
+                params![<&'static str>::from(VcsType::None), PROJECT_AND_MOUNT_ID],
+            )
+            .expect("the project is a plain folder");
+        connection
+            .execute(
+                "UPDATE sessions SET permission_level = ?1 WHERE id = ?2",
+                params![
+                    <&'static str>::from(PermissionLevel::Sandboxed),
+                    session_id.text().as_str()
+                ],
+            )
+            .expect("the session runs at Sandboxed");
+        let opening = port
+            .read_standing_opening(session_id)
+            .await
+            .expect("a plain folder opens");
+        assert!(opening.git_folder.is_none());
+        assert_eq!(
+            opening.execution_posture.permission_level(),
+            PermissionLevel::Sandboxed
+        );
+        assert!(opening.execution_posture.writable_roots().is_empty());
     }
 }
 

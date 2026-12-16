@@ -7,7 +7,7 @@
 //! bound and a timeout. On a service terminals join, a status change, close or item end of a
 //! conversation no session holds also reaches the terminal-session code, which watches the
 //! conversations people typed in a terminal with no seat on them. A throwaway conversation of the
-//! driver's own, a title's, a settings read's, a probe's or a resting session's copy, goes nowhere.
+//! driver's own, a title's, a probe's or a resting session's copy, goes nowhere.
 //! A config warning read during a session's own start is kept for that session's attach.
 
 use std::collections::HashMap;

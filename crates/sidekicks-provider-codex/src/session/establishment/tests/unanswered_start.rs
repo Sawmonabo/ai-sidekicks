@@ -17,7 +17,7 @@ use crate::session::establishment::continuation::take_owed_codex_continuation;
 use crate::session::test_fixture::TestCodexSession;
 
 // A continuation whose `turn/start` goes unanswered past its deadline may still have started:
-// a second bare resume asks for the newest turn, and one no turn listed before the start names is
+// a second resume asks for the newest turn, and one no turn listed before the start names is
 // held as the run's; a page holding only a listed turn leaves the run owed the turn Codex may yet
 // start, and a turn Codex then starts by itself lands on the run. Either answers still running,
 // and `turn/start` is sent once. Killed by `Gone` kept on a turn unseen, by a second
@@ -49,9 +49,13 @@ async fn a_continuation_start_left_unanswered_is_held_where_a_second_resume_show
     .await;
 
     assert_eq!(adoption.turn_starts.len(), 1);
-    let [_, check] = adoption.resumes.as_slice() else {
+    let [first, check] = adoption.resumes.as_slice() else {
         panic!("a second resume is sent: {:?}", adoption.resumes);
     };
+    assert_ne!(
+        first["params"]["permissions"],
+        check["params"]["permissions"]
+    );
     assert_eq!(
         check["params"]["initialTurnsPage"],
         json!({"limit": 1, "sortDirection": "desc", "itemsView": "notLoaded"})

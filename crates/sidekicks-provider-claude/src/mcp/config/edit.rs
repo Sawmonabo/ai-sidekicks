@@ -17,7 +17,7 @@ use sidekicks_contracts::mcp::server::McpServerName;
 use sidekicks_platforms::{LeftoverSweep, create_file_atomically, flush_folder};
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObservedEntry, McpServerWriteOutcome, McpServerWriteRefusal,
-    provider_words_without_values,
+    McpWriteFailureWords,
 };
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_std::error_description::describe_error;
@@ -42,8 +42,11 @@ const SERVERS_FILE_MODE: u32 = 0o644;
 /// past which Claude Code's lock library reads a lock as stale, since the lock is never refreshed.
 const LOCK_HOLD_MAX: Duration = Duration::from_secs(2);
 
-/// The tries of an edit to a project's `.mcp.json` that another writer keeps changing.
-const SERVERS_FILE_TRIES: usize = 5;
+/// The longest a change to an account's project settings waits for Claude Code's lock.
+pub(super) const ACCOUNT_CONFIG_WAIT: Duration = Duration::from_secs(5);
+
+/// The tries of a config edit while another writer keeps changing the file.
+pub(super) const CONFIG_EDIT_TRIES: usize = 5;
 
 /// The config file an edit goes to.
 #[derive(Clone, Debug)]
@@ -110,7 +113,7 @@ pub(super) async fn edit_claude_project_switch_offs(
         path: path.to_path_buf(),
         project_key: Some(project_key.to_owned()),
     };
-    for _try in 0..SERVERS_FILE_TRIES {
+    for _try in 0..CONFIG_EDIT_TRIES {
         let held = match read_json_value(path).await {
             Ok(config) => config,
             Err(failure) => {
@@ -188,34 +191,10 @@ where
     };
     match target {
         ClaudeEditTarget::PersonConfig { path, .. } => {
-            let lock = match ClaudeConfigLock::take(&path, deadline).await {
-                Ok(lock) => lock,
-                Err(ClaudeConfigLockError::Held) => {
-                    return McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileBusy);
-                }
-                Err(failure @ ClaudeConfigLockError::Folder(_)) => {
-                    return refused_by_daemon("Claude Code's config could not be locked", &failure);
-                }
-            };
-            match edit_once(
-                &file,
-                keys,
-                edited,
-                before,
-                PERSON_CONFIG_MODE,
-                Some(lock),
-                on_rename_due,
-            )
-            .await
-            {
-                EditTry::Ended(outcome) => outcome,
-                EditTry::FileChanged => {
-                    McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileChanged)
-                }
-            }
+            edit_locked(&path, &file, keys, edited, before, deadline, on_rename_due).await
         }
         ClaudeEditTarget::ProjectServersFile { .. } => {
-            for _try in 0..SERVERS_FILE_TRIES {
+            for _try in 0..CONFIG_EDIT_TRIES {
                 if let EditTry::Ended(outcome) = edit_once(
                     &file,
                     keys,
@@ -230,6 +209,44 @@ where
                     return outcome;
                 }
             }
+            McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileChanged)
+        }
+    }
+}
+
+/// Edits the resolved `file` under Claude Code's lock for `path`, comparing the object at
+/// `keys` with `before` where given. Answers as [`edit_claude_mcp_entry`] does.
+pub(super) async fn edit_locked(
+    path: &Path,
+    file: &Path,
+    keys: &[String],
+    edited: Value,
+    before: Option<&McpServerObservedEntry>,
+    deadline: tokio::time::Instant,
+    on_rename_due: impl FnOnce() + Send + 'static,
+) -> McpServerWriteOutcome {
+    let lock = match ClaudeConfigLock::take(path, deadline).await {
+        Ok(lock) => lock,
+        Err(ClaudeConfigLockError::Held) => {
+            return McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileBusy);
+        }
+        Err(failure @ ClaudeConfigLockError::Folder(_)) => {
+            return refused_by_daemon("Claude Code's config could not be locked", &failure);
+        }
+    };
+    match edit_once(
+        file,
+        keys,
+        edited,
+        before,
+        PERSON_CONFIG_MODE,
+        Some(lock),
+        on_rename_due,
+    )
+    .await
+    {
+        EditTry::Ended(outcome) => outcome,
+        EditTry::FileChanged => {
             McpServerWriteOutcome::Refused(McpServerWriteRefusal::ConfigFileChanged)
         }
     }
@@ -448,7 +465,7 @@ fn containers_object<'config>(
 fn config_file_invalid(words: &str) -> EditTry {
     EditTry::Ended(McpServerWriteOutcome::Refused(
         McpServerWriteRefusal::ConfigFileInvalid {
-            words: provider_words_without_values(words),
+            words: McpWriteFailureWords::service(words),
         },
     ))
 }

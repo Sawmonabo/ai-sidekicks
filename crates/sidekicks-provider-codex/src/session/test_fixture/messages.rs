@@ -4,31 +4,32 @@
 use serde_json::{Value, json};
 
 use super::TEST_THREAD;
-use crate::permission_level::compose_codex_profile_name;
-use crate::thread::settings::CodexThreadSettings;
 use crate::transport::connection::scripted_service::ScriptedService;
 
-/// A `thread/fork` reply naming `thread_id` under the profile `settings` asks for.
-pub(crate) fn fork_reply(thread_id: &str, settings: &CodexThreadSettings) -> Value {
+/// A fork or resume reply under the profile the request asks for.
+pub(crate) fn fork_reply(thread_id: &str, request: &Value) -> Value {
     json!({
         "thread": {"id": thread_id, "sessionId": "codex-session"},
         "activePermissionProfile": {
-            "id": compose_codex_profile_name(settings.level, &settings.profile_folders),
+            "id": request["params"]["permissions"],
         },
     })
 }
 
-/// Answers, as the service, the two `config/read`s a start, resume or fork sends first, of its
+/// Answers, as the service, the two `config/read`s of the servers on a conversation's
 /// folder and of no folder, each with an empty config.
 pub(crate) async fn answer_loaded_servers_reads(script: &mut ScriptedService) {
     answer_config_reads(script, 2).await;
 }
 
-/// Answers, as the service, the two `config/read`s of the person's Codex settings a start or
-/// resume sends before its servers' reads, on the account's home and on the person's own folder,
-/// each with an empty config.
-pub(crate) async fn answer_personal_denies_reads(script: &mut ScriptedService) {
-    answer_config_reads(script, 2).await;
+/// Answers the account and personal settings reads with no denies or extra folders.
+pub(crate) async fn answer_personal_permissions_reads(script: &mut ScriptedService) {
+    for _ in 0..2 {
+        answer_config_reads(script, 1).await;
+        let read = script.next_sent().await;
+        assert_eq!(read["method"], "configRequirements/read");
+        script.answer(&read, &json!({"requirements": null}));
+    }
 }
 
 // Answers the next `count` sent messages, each a `config/read`, with an empty config and layers.
@@ -40,18 +41,15 @@ async fn answer_config_reads(script: &mut ScriptedService, count: usize) {
     }
 }
 
-/// Answers, as the service, a fork of [`TEST_THREAD`] onto `fork_thread_id` under `settings`
+/// Answers, as the service, a fork of [`TEST_THREAD`] onto `fork_thread_id`
 /// and the let-go of the conversation left, answering the fork's model to the caller.
-pub(crate) async fn answer_fork(
-    script: &mut ScriptedService,
-    fork_thread_id: &str,
-    settings: &CodexThreadSettings,
-) -> Value {
+pub(crate) async fn answer_fork(script: &mut ScriptedService, fork_thread_id: &str) -> Value {
+    answer_personal_permissions_reads(script).await;
     answer_loaded_servers_reads(script).await;
     let forked = script.next_sent().await;
     assert_eq!(forked["method"], "thread/fork");
     assert_eq!(forked["params"]["threadId"], TEST_THREAD);
-    script.answer(&forked, &fork_reply(fork_thread_id, settings));
+    script.answer(&forked, &fork_reply(fork_thread_id, &forked));
     let mode = script.next_sent().await;
     assert_eq!(mode["method"], "thread/settings/update");
     script.answer(&mode, &json!({}));

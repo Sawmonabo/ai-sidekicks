@@ -8,7 +8,7 @@ use sidekicks_contracts::canonical_json::CanonicalizationRefusal;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::error_causes::{ProviderAxisInvalid, provider_failure_refusal};
+use sidekicks_provider::driver::error_causes::provider_failure_refusal;
 use sidekicks_provider::port::in_process_tool_servers::ToolServerSecretError;
 use sidekicks_std::port_registration::PortRegistrationError;
 
@@ -67,10 +67,6 @@ pub(crate) enum ClaudeEstablishmentError {
     /// (`session.permissionLevel.notOffered`), so the process was ended.
     #[error(transparent)]
     LevelNotOffered(DomainError),
-    /// The lead asked for a value on a provider axis the started process does not offer
-    /// (`agent.providerAxisInvalid`), so the process was ended.
-    #[error(transparent)]
-    AxisNotOffered(ProviderAxisInvalid),
     /// The session's command channel could not be opened.
     #[error("the session's command channel could not be opened")]
     CommandChannel(#[source] io::Error),
@@ -102,7 +98,6 @@ impl ClaudeEstablishmentError {
             | Self::ConversationUnreadable { .. }
             | Self::Closed
             | Self::LevelNotOffered(_)
-            | Self::AxisNotOffered(_)
             | Self::CommandChannel(_)
             | Self::RepositoryUnreadable(_)
             | Self::ToolServerSecret(_) => false,
@@ -111,17 +106,14 @@ impl ClaudeEstablishmentError {
 }
 
 impl From<ClaudeEstablishmentError> for DriverError {
-    /// A session's refusal or a launch failure answers as its own, a level the session cannot run
-    /// as `session.permissionLevel.notOffered`, an axis value the process does not offer as
-    /// `agent.providerAxisInvalid`, a port not registered yet as `provider.unavailable` with the
-    /// port's words; anything else is internal.
+    /// Preserves failures from the process and refusals of a permission level or repository.
+    /// An unregistered port makes the provider unavailable.
     fn from(error: ClaudeEstablishmentError) -> Self {
         match error {
             ClaudeEstablishmentError::Session(error) => error.into(),
             ClaudeEstablishmentError::Launch(error) => error.into(),
             ClaudeEstablishmentError::LevelNotOffered(refusal)
             | ClaudeEstablishmentError::RepositoryUnreadable(refusal) => Self::from(refusal),
-            ClaudeEstablishmentError::AxisNotOffered(invalid) => Self::from(invalid),
             error @ ClaudeEstablishmentError::Port(PortRegistrationError::NotRegistered(_)) => {
                 Self::from(provider_failure_refusal(
                     &DESCRIPTOR.provider_id(),

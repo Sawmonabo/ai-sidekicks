@@ -433,11 +433,8 @@ impl CodexSessionIntake {
             self.settle_turn(settled);
             return;
         }
-        if self.record.is_none() {
-            self.settle_turn(settled);
-            return;
-        }
         let Some(record) = self.record.as_mut() else {
+            self.settle_turn(settled);
             return;
         };
         open_codex_self_started_turn(
@@ -516,8 +513,20 @@ impl CodexSessionIntake {
                 let _unheard = reply.send(());
             }
             CodexLifecycleCall::MoveLevel { params, reply } => {
-                let moved = move_codex_permission_level(record, &parts.config_forks, &params).await;
-                let _unheard = reply.send(moved);
+                let mut task = CodexSessionTask {
+                    record,
+                    routing: &mut self.routing,
+                    waiters: &mut self.waiters,
+                    context_readings: &self.context_readings,
+                };
+                let moved = move_codex_permission_level(&mut task, &parts, &params).await;
+                let _unheard = match moved {
+                    Ok(routed) => {
+                        self.apply(routed).await;
+                        reply.send(Ok(()))
+                    }
+                    Err(error) => reply.send(Err(error)),
+                };
             }
             CodexLifecycleCall::SwitchToolServers {
                 tool_servers,
@@ -528,9 +537,8 @@ impl CodexSessionIntake {
                 let _unheard = reply.send(switched);
             }
             CodexLifecycleCall::SettleOwedContinuation { run_id, reply } => {
-                let runs = &parts.calls.runs;
                 let engine = parts.self_started.engine.as_ref();
-                settle_owed_codex_continuation(&runs.run_routes, engine, record, run_id).await;
+                settle_owed_codex_continuation(&parts.calls, engine, record, run_id).await;
                 let _unheard = reply.send(());
             }
             CodexLifecycleCall::MoveMode { mode, reply } => {
@@ -566,7 +574,8 @@ impl CodexSessionIntake {
                 let _unheard = reply.send(moved);
             }
             CodexLifecycleCall::AskSideQuestion { params, reply } => {
-                let asked = parts.side_questions.ask(record, &params).await;
+                let services = &parts.calls.forks.services;
+                let asked = parts.side_questions.ask(record, services, &params).await;
                 let _unheard = reply.send(asked);
             }
             CodexLifecycleCall::BeginCompaction {

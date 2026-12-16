@@ -1,79 +1,175 @@
-//! The level a new Codex session starts at, read from the person's own Codex settings for the
-//! session's folder on a service on the person's own Codex folder: `config/read` with the folder as
-//! `cwd`, which names the layer that set each key, and, where a layer sets the level, the posture
-//! Codex gives a throwaway conversation on those settings, so Codex resolves its own layers, the
-//! project's under the person's own trust, and which profile they select. Where Codex reports a
-//! profile active, the level is that of the built-in profile it resolves to through each
-//! `extends`; otherwise it is that of the sandbox the conversation runs in. With none of
-//! `sandbox_mode`, `default_permissions`, `approval_policy` and `approvals_reviewer` set by a layer
-//! the session starts at YOLO. Where Codex refuses the read or the conversation, the session starts
-//! Read-only, the most careful level, with Codex's words as its warning.
+//! A new session requests the level in the person's own settings, or YOLO if no layer sets it.
+//! Codex's profile catalog and approval requirements on the target account constrain the choice.
+//! The real conversation reports any substitution of its own newly generated profile.
 
 use std::path::Path;
 
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::json;
+use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_provider::driver::contract::error::read_provider_words;
-use sidekicks_provider::driver::session_control::StartingLevel;
+use sidekicks_provider::driver::session_control::{StartingLevel, StartingLevelParams};
+use strum::VariantArray;
 
+use crate::app_server_protocol::{PERMISSION_PROFILE_LIST_METHOD, PermissionProfileListParams};
+use crate::compaction::bound::CodexWindowConfig;
 use crate::config_read::permission_profiles::{
-    CodexPermissionConfig, DEFAULT_PERMISSIONS_KEY, SANDBOX_MODE_KEY,
+    CODEX_FULL_ACCESS_PROFILE, CodexPermissionConfig, CodexPermissionRequirements,
+    DEFAULT_PERMISSIONS_KEY, SANDBOX_MODE_KEY,
 };
-use crate::config_read::{CodexConfigRead, read_codex_config};
-use crate::lifecycle::naming::lockdown::read_config_server_names;
-use crate::service::supervisor::CodexService;
+use crate::config_read::{CodexConfigRead, read_codex_config, read_codex_requirements};
+use crate::permission_level::{
+    CodexProfileBase, codex_profile_base, compose_codex_approval_policy,
+    compose_codex_approvals_reviewer,
+};
+use crate::service::registry::CodexServiceRegistry;
+use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::session::errors::CodexError;
-use crate::thread::permission_profiles::{CodexSettingsPosture, read_codex_settings_posture};
+use crate::thread::permission_profiles::CodexSettingsPosture;
+use crate::transport::connection::{
+    CodexAppServerConnection, CodexPageCursors, read_codex_object, unreadable_reply,
+};
 
-/// The two keys a level is read from beside the sandbox's and the profiles'.
-const APPROVAL_POLICY_KEY: &str = "approval_policy";
-const APPROVALS_REVIEWER_KEY: &str = "approvals_reviewer";
-
-// The effective values the level is read from, and the rest of the config, whose tool servers the
-// throwaway conversation switches off.
+/// The person's own settings for a draft or new session, from one layered read.
 #[derive(Deserialize)]
-struct ConfigValues {
-    // A string, or a granular table of the asks it lets through.
-    approval_policy: Option<Value>,
-    approvals_reviewer: Option<String>,
+pub(crate) struct CodexSessionConfig {
+    /// Model selected in the settings.
+    pub(crate) model: Option<ProviderToken>,
+    /// Effort selected in the settings.
+    pub(crate) model_reasoning_effort: Option<ProviderToken>,
+    /// Window and compaction settings Codex resolves for the folder.
     #[serde(flatten)]
-    permissions: CodexPermissionConfig,
+    pub(crate) window: CodexWindowConfig,
+    /// The permission settings from the same read.
     #[serde(flatten)]
-    rest: Map<String, Value>,
+    pub(crate) permissions: CodexPermissionConfig,
 }
 
-/// The level and mode a new session in `working_folder` starts at, as Codex's own settings for
-/// the folder set them on `service`, a started one on the person's own Codex folder that may hold
-/// a throwaway conversation of its own; always in Build, since no setting starts Codex planning.
-/// Where Codex refuses the read or the conversation, Read-only with Codex's words as the warning,
-/// and with no warning where its refusal holds no words. Fails as the read or the conversation
-/// fails otherwise, an overloaded or draining service among them, and with `CodexError::Transport`
-/// for a reply it cannot read.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ProfilePage {
+    data: Vec<Profile>,
+    next_cursor: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct Profile {
+    id: String,
+    allowed: bool,
+}
+
+/// The personal settings for this folder, or for a chat with no project. Fails as the service
+/// startup or the config read fails.
+pub(crate) async fn read_codex_session_config(
+    registry: &CodexServiceRegistry,
+    folder: Option<&Path>,
+) -> Result<CodexConfigRead<CodexSessionConfig>, CodexError> {
+    registry
+        .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
+            let connection = service.connection()?;
+            read_codex_config(&connection, folder, true).await
+        })
+        .await
+}
+
+/// The requested starting level in Build, limited to the nearest more careful allowed level.
+/// A settings refusal gives Read-only and Codex's words. Other failures reach the caller.
 pub(crate) async fn read_codex_starting_level(
-    service: &CodexService,
-    working_folder: &Path,
+    registry: &CodexServiceRegistry,
+    params: StartingLevelParams,
 ) -> Result<StartingLevel, CodexError> {
-    let connection = service.connection()?;
-    let read = match read_codex_config(&connection, Some(working_folder), false).await {
-        Ok(read) => read,
+    let folder = Some(params.working_folder.as_path());
+    let requested = match read_codex_session_config(registry, folder).await {
+        Ok(read) => params
+            .requested_level
+            .unwrap_or(compose_starting_level(&read)?),
         Err(error) => return settle_refusal(error),
     };
-    if !is_level_set(&read) {
-        return Ok(compose_build_level(PermissionLevel::Yolo));
+    let levels = registry
+        .read_on_account_home(&params.provider_account_id, |service| async move {
+            let connection = service.connection()?;
+            read_allowed_levels(&connection, folder).await
+        })
+        .await;
+    match levels {
+        Ok(levels) => Ok(StartingLevel {
+            level: StartingLevel::nearest_allowed(requested, |level| levels.contains(&level)),
+            session_mode: SessionMode::Build,
+            provider_warning: None,
+        }),
+        Err(error) => settle_refusal(error),
     }
-    let server_names = read_config_server_names(&read.config.rest);
-    let posture =
-        match read_codex_settings_posture(service, Some(working_folder), &server_names).await {
-            Ok(posture) => posture,
-            Err(error) => return settle_refusal(error),
-        };
-    Ok(compose_build_level(read.config.level_under(&posture)?))
 }
 
-// Read-only with Codex's words where `error` is Codex's refusal of the settings; `error` itself
-// otherwise.
-fn settle_refusal(error: CodexError) -> Result<StartingLevel, CodexError> {
+/// The levels in menu order for this account and folder. Codex checks the built-ins against
+/// sandbox and filesystem requirements. Fails if either policy or catalog read fails.
+pub(crate) async fn read_allowed_levels(
+    connection: &CodexAppServerConnection,
+    folder: Option<&Path>,
+) -> Result<Vec<PermissionLevel>, CodexError> {
+    let requirements = read_codex_requirements::<CodexPermissionRequirements>(connection)
+        .await?
+        .unwrap_or_default();
+    let mut cursors = CodexPageCursors::default();
+    let mut cursor = None;
+    // Keep the fixed set of levels rather than the whole catalog of custom profiles.
+    let mut candidates = PermissionLevel::VARIANTS
+        .iter()
+        .copied()
+        .filter(|&level| {
+            requirements
+                .allowed_approval_policies
+                .as_ref()
+                .is_none_or(|policies| {
+                    policies.contains(&json!(compose_codex_approval_policy(level)))
+                })
+                && requirements
+                    .allowed_approvals_reviewers
+                    .as_ref()
+                    .is_none_or(|reviewers| {
+                        reviewers.contains(&json!(compose_codex_approvals_reviewer(level)))
+                    })
+        })
+        .map(|level| {
+            let base = codex_profile_base(level)
+                .map_or(CODEX_FULL_ACCESS_PROFILE, CodexProfileBase::as_str);
+            (level, base, false)
+        })
+        .collect::<Vec<_>>();
+    loop {
+        let reply = connection
+            .request(
+                PERMISSION_PROFILE_LIST_METHOD,
+                &PermissionProfileListParams {
+                    cursor,
+                    limit: None,
+                    cwd: folder.map(|folder| folder.to_string_lossy().into_owned()),
+                },
+            )
+            .await?;
+        let page = read_codex_object::<ProfilePage>(reply.get())
+            .ok_or_else(|| unreadable_reply(PERMISSION_PROFILE_LIST_METHOD))?;
+        for (_, base, allowed) in &mut candidates {
+            *allowed |= page
+                .data
+                .iter()
+                .any(|profile| profile.allowed && profile.id == *base);
+        }
+        cursor = cursors.next(PERMISSION_PROFILE_LIST_METHOD, page.next_cursor)?;
+        if cursor.is_none() {
+            break;
+        }
+    }
+    Ok(candidates
+        .into_iter()
+        .filter_map(|(level, _, allowed)| allowed.then_some(level))
+        .collect())
+}
+
+/// Read-only with Codex's words where `error` is Codex's refusal of the settings; `error` itself
+/// otherwise.
+pub(crate) fn settle_refusal(error: CodexError) -> Result<StartingLevel, CodexError> {
     let Some(words) = error.provider_refusal_words() else {
         return Err(error);
     };
@@ -84,18 +180,11 @@ fn settle_refusal(error: CodexError) -> Result<StartingLevel, CodexError> {
     })
 }
 
-fn compose_build_level(level: PermissionLevel) -> StartingLevel {
-    StartingLevel {
-        level,
-        session_mode: SessionMode::Build,
-        provider_warning: None,
-    }
-}
-
-// Whether a layer sets any key a level is read from, a key counting as set where `origins` names
-// it or a leaf under it, since `origins` names only scalar leaves and a table such as a granular
-// `approval_policy` shows as its leaves.
-fn is_level_set(read: &CodexConfigRead<ConfigValues>) -> bool {
+/// The level in the person's explicit settings, or YOLO if unset. Fails for an unreadable
+/// profile chain or missing layers.
+pub(crate) fn compose_starting_level(
+    read: &CodexConfigRead<CodexSessionConfig>,
+) -> Result<PermissionLevel, CodexError> {
     let is_set = |key: &str| {
         read.origins.keys().any(|origin| {
             origin
@@ -103,26 +192,27 @@ fn is_level_set(read: &CodexConfigRead<ConfigValues>) -> bool {
                 .is_some_and(|rest| rest.is_empty() || rest.starts_with('.'))
         })
     };
-    [
+    if ![
         SANDBOX_MODE_KEY,
         DEFAULT_PERMISSIONS_KEY,
-        APPROVAL_POLICY_KEY,
-        APPROVALS_REVIEWER_KEY,
+        "approval_policy",
+        "approvals_reviewer",
     ]
     .into_iter()
     .any(is_set)
-}
-
-impl ConfigValues {
-    // The level `posture` gives under these effective values, its profiles and its asks. Fails as
-    // the posture's level does.
-    fn level_under(&self, posture: &CodexSettingsPosture) -> Result<PermissionLevel, CodexError> {
-        posture.level(
-            self.permissions.permissions.as_ref(),
-            self.approval_policy.as_ref(),
-            self.approvals_reviewer.as_deref(),
-        )
+    {
+        return Ok(PermissionLevel::Yolo);
     }
+    let settings = &read.config.permissions;
+    let posture = CodexSettingsPosture {
+        profile: settings.configured_profile(read.layers.as_deref())?,
+        sandbox_type: settings.sandbox_mode.as_deref(),
+    };
+    posture.level(
+        settings.permissions.as_ref(),
+        settings.approval_policy.as_ref(),
+        settings.approvals_reviewer.as_deref(),
+    )
 }
 
 #[cfg(test)]
@@ -134,10 +224,10 @@ mod tests {
     use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
     use sidekicks_contracts::wire::text::FreeFormText;
 
-    use super::{ConfigValues, is_level_set, settle_refusal};
+    use super::{CodexSessionConfig, compose_starting_level, read_allowed_levels, settle_refusal};
     use crate::config_read::{CodexConfigRead, read_codex_config};
-    use crate::thread::permission_profiles::CodexSettingsPosture;
     use crate::transport::connection::scripted_service::scripted_connection;
+    use sidekicks_provider::driver::session_control::StartingLevel;
 
     // The words Codex answers `config/read` with for a `config.toml` keeping the legacy `profile`
     // key, a `-32603` answer.
@@ -165,8 +255,11 @@ mod tests {
     ) {
         let (connection, mut service, _frames) = scripted_connection();
 
-        let reading =
-            read_codex_config::<ConfigValues>(&connection, Some(Path::new("/work/project")), false);
+        let reading = read_codex_config::<CodexSessionConfig>(
+            &connection,
+            Some(Path::new("/work/project")),
+            true,
+        );
         let answered = async {
             let request = service.next_sent().await;
             assert_eq!(request["method"], "config/read", "{request}");
@@ -189,18 +282,13 @@ mod tests {
         }
     }
 
-    // A person's own setting sets the level, as Codex starts a conversation on it: the built-in
-    // `:read-only` is Read-only, a profile of theirs over `:workspace` that never asks is
-    // Sandboxed, and a granular `approval_policy` on Codex's older keys is the level of the sandbox
-    // Codex runs it in. Killed by `default_permissions` left out of the keys that count as set, by
-    // the profile Codex reports ignored, by a profile ranked by anything but its built-in parent,
-    // by the sandbox Codex runs ignored, and by a key counted as set only where `origins` names
-    // the key itself.
+    // The requested level follows the person's settings. The target account permits asking
+    // in a workspace but neither full access, no-ask execution nor automatic review.
     #[rstest]
     #[case::built_in_read_only(
         json!({"default_permissions": ":read-only", "permissions": null}),
         &["default_permissions"],
-        (Some(":read-only"), "readOnly"),
+        json!({"default_permissions": ":read-only"}),
         PermissionLevel::Readonly
     )]
     #[case::own_profile_over_workspace_that_never_asks(
@@ -213,7 +301,7 @@ mod tests {
             }},
         }),
         &["default_permissions", "approval_policy", "permissions.mine.extends"],
-        (Some("mine"), "workspaceWrite"),
+        json!({"default_permissions": "mine"}),
         PermissionLevel::Sandboxed
     )]
     #[case::granular_approval_policy_read_only(
@@ -230,13 +318,14 @@ mod tests {
             "approval_policy.granular.rules",
             "approval_policy.granular.mcp_elicitations",
         ],
-        (None, "readOnly"),
+        json!({}),
         PermissionLevel::Readonly
     )]
-    fn a_persons_codex_permission_default_sets_the_starting_level(
+    #[tokio::test]
+    async fn a_persons_codex_permission_default_sets_the_starting_level(
         #[case] effective: Value,
         #[case] user_keys: &[&str],
-        #[case] posture: (Option<&str>, &str),
+        #[case] layer: Value,
         #[case] level: PermissionLevel,
     ) {
         let user = json!({"type": "user", "file": "/home/person/.codex/config.toml"});
@@ -250,29 +339,79 @@ mod tests {
             })
             .collect();
         // Codex's effective config names every key it declares, `null` where none is set.
+        let mut layer = layer;
+        layer["sandbox_workspace_write"] = json!({"writable_roots": ["/home/person/notes"]});
         let mut config = effective;
+        config["sandbox_workspace_write"] = json!({"writable_roots": ["/from-project"]});
         let members = config.as_object_mut().expect("the values are an object");
         for key in ["sandbox_mode", "approval_policy", "approvals_reviewer"] {
             members.entry(key).or_insert(Value::Null);
         }
-        let reply: CodexConfigRead<ConfigValues> = serde_json::from_value(json!({
+        let reply: CodexConfigRead<CodexSessionConfig> = serde_json::from_value(json!({
             "config": config,
             "origins": origins,
+            "layers": [
+                {"name": {"type": "project", "dotCodexFolder": "/work/project/.codex"},
+                 "config": {"sandbox_mode": "danger-full-access"},
+                 "version": "sha256:project", "disabledReason": "Untrusted"},
+                {"name": {"type": "project", "dotCodexFolder": "/work/.codex"},
+                 "config": {"sandbox_workspace_write": {"writable_roots": ["/from-project"]}},
+                 "version": "sha256:outer-project"},
+                {"name": user, "version": "sha256:user", "config": layer},
+            ],
         }))
         .expect("the reply reads");
-        let (profile, sandbox_type) = posture;
-        let posture = CodexSettingsPosture {
-            profile: profile.map(str::to_owned),
-            sandbox_type: Some(sandbox_type.to_owned()),
-        };
+        let folders = reply
+            .personal_writable_roots()
+            .expect("the extra folders read");
+        assert_eq!(folders.len(), 1);
+        assert_eq!(folders[0].as_str(), "/home/person/notes");
+        let requested = compose_starting_level(&reply).expect("the level composes");
+        assert_eq!(requested, level);
 
-        assert!(is_level_set(&reply));
+        let (connection, mut service, _frames) = scripted_connection();
+        let reading = read_allowed_levels(&connection, Some(Path::new("/work/project")));
+        let answered = async {
+            let requirements = service.next_sent().await;
+            assert_eq!(requirements["method"], "configRequirements/read");
+            service.answer(
+                &requirements,
+                &json!({"requirements": {
+                    "allowedApprovalPolicies": ["on-request"],
+                    "allowedApprovalsReviewers": ["user"],
+                    "defaultPermissions": ":read-only",
+                    "allowedPermissionProfiles": {":workspace": true, ":read-only": true},
+                }}),
+            );
+            let profiles = service.next_sent().await;
+            assert_eq!(profiles["method"], "permissionProfile/list");
+            assert_eq!(profiles["params"]["cwd"], "/work/project");
+            service.answer(
+                &profiles,
+                &json!({"data": [
+                {"id": ":read-only", "allowed": true},
+                {"id": ":danger-full-access", "allowed": false},
+            ], "nextCursor": "workspace"}),
+            );
+            let workspace = service.next_sent().await;
+            assert_eq!(workspace["params"]["cursor"], "workspace");
+            service.answer(
+                &workspace,
+                &json!({"data": [
+                {"id": ":workspace", "allowed": true},
+            ], "nextCursor": null}),
+            );
+        };
+        let (allowed, ()) = tokio::join!(reading, answered);
+        let expected = if level == PermissionLevel::Readonly {
+            PermissionLevel::Readonly
+        } else {
+            PermissionLevel::Ask
+        };
+        let allowed = allowed.expect("Codex lists the allowed levels");
         assert_eq!(
-            reply
-                .config
-                .level_under(&posture)
-                .expect("the level composes"),
-            level
+            StartingLevel::nearest_allowed(requested, |level| allowed.contains(&level)),
+            expected
         );
     }
 }

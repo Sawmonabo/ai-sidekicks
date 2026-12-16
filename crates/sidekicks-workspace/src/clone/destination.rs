@@ -164,6 +164,38 @@ pub(crate) fn address_without_credentials(url: &str) -> String {
     ADDRESS_CREDENTIALS.replace(url, "$1").into_owned()
 }
 
+/// The name for progress, including a network repository's group but no host or user.
+/// A local address shows only its own folder name.
+pub(crate) fn repository_label(url: &str, name: &str) -> String {
+    let group = |path: &str| {
+        let path = path.trim_matches('/').trim_end_matches("/.git");
+        path.rsplit_once('/')
+            .map_or_else(|| name.to_owned(), |(group, _)| format!("{group}/{name}"))
+    };
+    if let Some((_, path)) = scp_like_parts_of(url, PathRules::NATIVE) {
+        return group(path);
+    }
+    if NETWORK_ADDRESS.is_match(url)
+        && let Ok(parsed) = Url::parse(url)
+        && parsed.scheme() != "file"
+    {
+        return group(parsed.path());
+    }
+    name.to_owned()
+}
+
+/// A saved address is already free of user information. Omit any network query or fragment,
+/// which may also hold a temporary token, from the address offered for editing.
+pub(crate) fn retry_address(url: &str) -> &str {
+    if NETWORK_ADDRESS.is_match(url) {
+        url.split(['?', '#'])
+            .next()
+            .expect("split has a first part")
+    } else {
+        url
+    }
+}
+
 /// A clone destination as it stands: not there, an empty folder, or holding something.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DestinationState {

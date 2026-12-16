@@ -534,7 +534,7 @@ impl CodexServiceRegistry {
             home_socket.clone()
         };
         if home.kind == CodexHomeKind::Switching {
-            // Outside the start's bound, since a held switch waits for the running turns to end.
+            // Outside the start's bound, since a held switch waits for outstanding answers.
             self.dependencies
                 .switching
                 .wait_for_held_switch_to_land()

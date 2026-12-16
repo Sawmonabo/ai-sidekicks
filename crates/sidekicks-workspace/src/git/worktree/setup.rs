@@ -25,7 +25,7 @@ use futures::future::{BoxFuture, join_all};
 use notify::{RecommendedWatcher, Watcher};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::ProjectSetup;
-use sidekicks_contracts::repo::mount::RepoMountId;
+use sidekicks_contracts::repo::mount::{RepoMountId, VcsType};
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_contracts::worktree::setup::{
     WorktreeSetupStage, WorktreeSetupState, WorktreeSetupStatus, WorktreeSetupStepState,
@@ -816,6 +816,7 @@ impl<W: Watcher + Send + 'static> RunnerShared<W> {
             return StepOutcome::succeeded();
         }
         let target = WatchTarget {
+            vcs_type: VcsType::Git,
             folder: made.tree_path.clone(),
             repo_mount_id: made.repo_mount_id,
             place: made.place.clone(),

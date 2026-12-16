@@ -1,14 +1,12 @@
 // What the transcript's palette commands do when run: each runs its own act, reaches the
-// transcript that is mounted, and says so when none is.
+// transcript mounted in this window.
 
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 
-import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import { KeybindingTable } from "#renderer/registries/keybindings/table.js";
 import { commandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import { CommandRegistry, commandRegistry } from "#renderer/registries/commands/registry.js";
 import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/store.js";
-import { publishCommandRefusalSink } from "#renderer/registries/commands/refusal.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
 import {
   MountedTranscript,
@@ -121,18 +119,5 @@ describe("transcript commands — the contribution reaches the palette and the k
     expect(pressModifiedKey(keyBindingTable(), "f")).toBe(true);
     expect(fired).toStrictEqual(["openFind"]);
     adoption.release();
-  });
-
-  it("states a refusal where a person can read it when no transcript is mounted", () => {
-    // With no transcript on screen the refusal goes to the frame's banner, which is what a
-    // transcript chord pressed from the settings page needs.
-    const raised: Refusal[] = [];
-    const withdrawSink = publishCommandRefusalSink((refusal) => raised.push(refusal));
-    registerTranscriptCommands(commandContributionRegistry, new MountedTranscript());
-    expect(pressModifiedKey(keyBindingTable(), "f")).toBe(true);
-    expect(raised).toHaveLength(1);
-    expect(raised[0]?.code).toBe("no-mounted-transcript");
-    expect(raised[0]?.origin).toBe("transcript");
-    withdrawSink();
   });
 });

@@ -47,6 +47,7 @@ use sidekicks_provider::driver::ports::{
     ContinueGivenBackListener, DriverPorts, LeadFreeRunner, ProcessGoneListener, SessionPlace,
 };
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::session_control::ResumeSessionParams;
 use sidekicks_provider::driver::{
     DriverServices, ProviderAccountReader, ProviderDescriptor, ProviderDescriptorLookup,
     ProviderRegistration, descriptor_in,
@@ -56,6 +57,7 @@ use sidekicks_provider::port::repository_reader::{RepositoryReader, RepositoryRe
 use sidekicks_provider::port::server_prompts::ServerPromptPort;
 use sidekicks_provider::port::session_account_move::SessionAccountMoveRecorder;
 use sidekicks_provider::port::session_level_follower::SessionLevelFollower;
+use sidekicks_provider::port::session_resume_reader::SessionResumeReader;
 use sidekicks_provider::process_registry::{ProviderProcessListener, ProviderProcessRegistry};
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStore;
@@ -96,7 +98,6 @@ use tokio::task::JoinError;
 use tokio_util::task::AbortOnDropHandle;
 
 use crate::daemon::bun::BunInstall;
-use crate::daemon::process::session_services::stored_resumes::StoredSessionResumes;
 use crate::observability::diagnostic_buckets::recorders::{RawMessageRecorder, ToolTraceRecorder};
 use crate::program::dispatches_hook_mode;
 
@@ -249,8 +250,6 @@ pub(crate) struct DriverPortOwners {
     pub(crate) agent_tree_lookup: Arc<StoredAgentTreeLookup>,
     /// The idle sleep, which wakes a sleeping session for a message.
     pub(crate) idle_sleep: Arc<SessionIdleSleep>,
-    /// The stored resume of a sleeping session a driver holds nothing for.
-    pub(crate) session_resumes: Arc<StoredSessionResumes>,
     /// Each session's provider session, which follows a level or mode its provider reported.
     pub(crate) provider_sessions: Arc<ProviderSessions>,
     /// The record of each session a driver moves onto another account outside a switch.
@@ -267,9 +266,8 @@ pub(crate) struct DriverPortOwners {
     pub(crate) chat_versions: Arc<ChatFileVersions>,
 }
 
-/// The provider sessions as the drivers' level follower, held weakly: they hold the registry whose
-/// drivers hold this port, so a strong hold would keep both alive for good.
-struct WeakLevelFollower(Weak<ProviderSessions>);
+// A strong reference would keep the registry, drivers and sessions alive through these ports.
+struct WeakProviderSessions(Weak<ProviderSessions>);
 
 /// The drivers' repository reads, answered by the repository resolver, and their owner reads, as
 /// the operating system tells.
@@ -505,7 +503,12 @@ pub(crate) fn register_driver_ports(
         .session_schedule_stores
         .register(Arc::clone(&owners.idle_sleep) as _)?;
     ports.session_wakes.register(owners.idle_sleep)?;
-    ports.session_resumes.register(owners.session_resumes)?;
+    let sessions = Arc::new(WeakProviderSessions(Arc::downgrade(
+        &owners.provider_sessions,
+    )));
+    ports
+        .session_resumes
+        .register(Arc::clone(&sessions) as Arc<_>)?;
     ports.database_writer.register(Arc::clone(&owners.writer))?;
     ports
         .session_advisors
@@ -515,11 +518,7 @@ pub(crate) fn register_driver_ports(
     ports
         .repositories
         .register(Arc::new(ResolvedRepositories(owners.repository_resolver)))?;
-    ports
-        .session_level_followers
-        .register(Arc::new(WeakLevelFollower(Arc::downgrade(
-            &owners.provider_sessions,
-        ))))?;
+    ports.session_level_followers.register(sessions)?;
     ports
         .session_account_moves
         .register(owners.session_account_moves)?;
@@ -533,7 +532,24 @@ pub(crate) fn register_driver_ports(
     ports.run_pauses.register(owners.run_pauses)
 }
 
-impl SessionLevelFollower for WeakLevelFollower {
+impl SessionResumeReader for WeakProviderSessions {
+    fn read_resume(
+        &self,
+        session_id: SessionId,
+    ) -> BoxFuture<'_, Result<Option<ResumeSessionParams>, Box<dyn Error + Send + Sync>>> {
+        let sessions = self.0.upgrade();
+        async move {
+            let sessions = sessions.ok_or("the provider sessions are gone")?;
+            Ok(sessions
+                .read_stored_resume(session_id)
+                .await?
+                .map(|stored| stored.resume))
+        }
+        .boxed()
+    }
+}
+
+impl SessionLevelFollower for WeakProviderSessions {
     /// Follows the report through the provider sessions; fails once they are gone, as while the
     /// daemon stops.
     fn follow_reported_level(

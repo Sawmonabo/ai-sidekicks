@@ -1,7 +1,7 @@
 //! The lead's last-used pick, kept as a person's switch moves the lead: once a settlement commits
-//! `agent.providerBinding.changed` for the session's lead and its provider, model or effort moved,
-//! the machine settings file keeps the binding it moved to, whatever the setting that carries the
-//! pick to a new session says.
+//! `agent.providerBinding.changed` for the session's lead and its provider, model, window or
+//! effort moved, the machine settings file keeps the new binding even if the next draft will
+//! start from the provider's defaults.
 
 use std::error::Error;
 
@@ -28,8 +28,8 @@ enum LastLeadPickError {
 impl ProviderSwitches {
     /// Keeps the binding `event` moved the session's lead to as the machine's last-used pick,
     /// where `event` is a committed `agent.providerBinding.changed` that moved the lead's
-    /// provider, model or effort. The pick is a remembered preference and the switch has already
-    /// settled, so a pick that cannot be kept is logged and the settlement stands.
+    /// provider, model, window or effort. The pick is a remembered preference and the switch has
+    /// already settled, so a pick that cannot be kept is logged and the settlement stands.
     pub(super) async fn keep_lead_move_as_last_pick(&self, event: &SessionEvent) {
         let SessionEvent::AgentProviderBindingChanged(changed) = event else {
             return;
@@ -50,6 +50,7 @@ impl ProviderSwitches {
         let (from, to) = (&changed.from, &changed.to);
         let is_pick_moved = from.provider_name != to.provider_name
             || from.model_id != to.model_id
+            || from.larger_window != to.larger_window
             || from.effort != to.effort;
         if !is_pick_moved {
             return Ok(());
@@ -59,11 +60,7 @@ impl ProviderSwitches {
         if lead != changed.agent_id {
             return Ok(());
         }
-        let pick = LastLeadModel {
-            provider_name: to.provider_name.clone(),
-            model_id: to.model_id.clone(),
-            effort: to.effort.clone(),
-        };
+        let pick = LastLeadModel::from(to);
         self.settings_file
             .update(MachineSettingsChange::LastLeadModel(Some(pick)))
             .await?;
@@ -84,6 +81,7 @@ mod tests {
     use sidekicks_contracts::event::registry::SessionEventType;
     use sidekicks_contracts::machine::settings::LastLeadModel;
     use sidekicks_contracts::wire::id::mint_uuid_v7;
+    use sidekicks_contracts::wire::integer::SafeInt;
     use sidekicks_contracts::wire::text::FreeFormText;
     use sidekicks_provider::driver::capabilities::{
         DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
@@ -103,18 +101,19 @@ mod tests {
     // written before the commit, or written for a move of neither model nor effort.
     #[rstest]
     #[case::lead_model_and_effort(
-        json!({ "modelId": "model-b", "effort": "high" }),
+        json!({ "modelId": "model-b", "largerWindow": 870000, "effort": "high" }),
         true,
         false,
         Some(LastLeadModel {
             provider_name: first_provider(),
             model_id: test_token("model-b"),
             effort: Some(test_token("high")),
+            larger_window: Some(SafeInt::new(870_000).expect("the window fits")),
         })
     )]
     #[case::speed_alone(json!({ "outputSpeed": "fast" }), true, false, None)]
-    #[case::helper_model(json!({ "modelId": "model-b" }), false, false, None)]
-    #[case::abandoned(json!({ "modelId": "model-b" }), true, true, None)]
+    #[case::helper_model(json!({ "modelId": "model-b", "largerWindow": null }), false, false, None)]
+    #[case::abandoned(json!({ "modelId": "model-b", "largerWindow": null }), true, true, None)]
     #[tokio::test]
     async fn a_settled_lead_move_keeps_its_pick_and_nothing_else_does(
         #[case] members: Value,
@@ -181,7 +180,7 @@ mod tests {
 
         let settled = fixture
             .switches
-            .settle_in_place(fixture.agent_id, switch_id)
+            .settle(fixture.agent_id, switch_id)
             .await
             .expect("the settlement answers");
 

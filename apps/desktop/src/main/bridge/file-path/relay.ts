@@ -40,6 +40,13 @@ interface RequestPathMember {
 /** The verb that stages files for the next message, which the service copies into its store. */
 const ATTACHMENT_ADD_METHOD = SESSION_DRAFT_METHOD_DESCRIPTORS["session.attachment.add"].method;
 
+// Moving a mount and attaching a different repository can use the same folder pick.
+const MOUNT_FOLDER: readonly RequestPathMember[] = [{ location: ["localPath"], purpose: "folder" }];
+// Preview and clone both use the chosen parent. Omission asks for the default folder.
+const CLONE_PARENT: readonly RequestPathMember[] = [
+  { location: ["parentFolder"], purpose: "folder" },
+];
+
 /**
  * The request members that hold a file or folder the person picked, dropped or pasted, by verb.
  * The import and export verbs join it as the app calls them.
@@ -52,11 +59,10 @@ const REQUEST_PATH_MEMBERS: ReadonlyMap<string, readonly RequestPathMember[]> = 
   ],
   // A staged file: picked, dropped or pasted into the composer.
   [ATTACHMENT_ADD_METHOD, [{ location: ["items", "*", "path"], purpose: "attach" }]],
-  // A folder attached as a project, picked by the platform's chooser.
-  [
-    REPO_METHOD_DESCRIPTORS["repoMount.attach"].method,
-    [{ location: ["localPath"], purpose: "folder" }],
-  ],
+  [REPO_METHOD_DESCRIPTORS["repoMount.attach"].method, MOUNT_FOLDER],
+  [REPO_METHOD_DESCRIPTORS["repoMount.move"].method, MOUNT_FOLDER],
+  [REPO_METHOD_DESCRIPTORS["project.clone.folder.read"].method, CLONE_PARENT],
+  [REPO_METHOD_DESCRIPTORS["project.clone.start"].method, CLONE_PARENT],
   // A question card's path page, answered with a folder picked by the platform's chooser; a tool
   // server's form closed unanswered carries no answers and crosses as sent.
   [
@@ -76,7 +82,7 @@ const SESSION_EVENT_SUBSCRIBE_METHOD =
 
 /** The session events that offer a path to open, by type, and where in the payload it sits. */
 const EVENT_PATH_LOCATIONS: ReadonlyMap<SessionEventType, readonly PathLocation[]> = new Map([
-  // A provider's notice that it ignored its settings names the file, which the banner opens.
+  // A provider's notice can offer the settings file it ignored.
   ["session.notice.posted", [["file"]]],
 ]);
 
@@ -151,23 +157,20 @@ export function mintTokensForPaths(
   return Object.fromEntries(refsByPath);
 }
 
-/**
- * The paths whose files a served `method` reply says the service copied into its store, read off
- * the params `sent` with paths in place of tokens: for the staging verb, each file item the reply
- * does not refuse. Empty for every other verb.
- */
+/** The local files this staging reply confirms the service copied. Other methods return no paths. */
 export function copiedFilePaths(method: string, sent: unknown, value: unknown): readonly string[] {
   if (method !== ATTACHMENT_ADD_METHOD) {
     return [];
   }
-  const refusedIds = new Set(valuesAt(value, ["refused", "*", "clientStagingId"]));
+  const stagedIds = new Set(valuesAt(value, ["staged", "*", "clientStagingId"]));
   const copied: string[] = [];
   for (const item of valuesAt(sent, ["items", "*"])) {
+    // Only the first item with an id was staged, even when that item was a resource.
     if (
       isPlainObject(item) &&
+      stagedIds.delete(item["clientStagingId"]) &&
       item["kind"] === "file" &&
-      typeof item["path"] === "string" &&
-      !refusedIds.has(item["clientStagingId"])
+      typeof item["path"] === "string"
     ) {
       copied.push(item["path"]);
     }

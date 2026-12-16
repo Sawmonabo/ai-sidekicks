@@ -1,15 +1,8 @@
-// `Commit and pull request text`: the model Generate writes with, kept in the machine's settings
-// file. The row stands with its label from the first frame, as every settings-file control's does,
-// and once the file is read it is one choice over the page's one read of the providers' models.
-// `Automatic` is always there; a provider whose models are not read yet or could not be read is
-// left out with no line while the app reads them again by itself, and a chosen model stays chosen.
-// The row's one line is the control's hint.
-
 import type { ReactNode } from "react";
 
 import { MachineSettingRow } from "#renderer/features/settings/components/MachineSettingRow.js";
 import { PreferenceChoiceRow } from "#renderer/features/settings/components/PreferenceChoiceRow.js";
-import type { MachineSettingsBinding } from "#renderer/features/settings/machine/hooks/useMachineSettings.js";
+import type { MachineSettingsBinding } from "#renderer/services/machine-settings/hooks/useMachineSettings.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { descriptionLinesOf, GENERAL_CONTROLS } from "../controls.js";

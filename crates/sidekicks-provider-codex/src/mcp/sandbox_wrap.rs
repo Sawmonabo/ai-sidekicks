@@ -228,7 +228,9 @@ mod tests {
 
     use super::{compose_codex_sandbox_wrap, wrap_codex_stdio_server};
     use crate::native_program::CodexNativeCommand;
-    use crate::permission_level::{CodexProfileFolders, compose_codex_permission_config};
+    use crate::permission_level::{
+        CodexProfileFolders, CodexProfileId, compose_codex_permission_config,
+    };
     use crate::thread::settings::CodexThreadSettings;
 
     /// The session's service home in every case.
@@ -345,17 +347,20 @@ mod tests {
 
     fn settings_at(level: PermissionLevel) -> CodexThreadSettings {
         let folders = CodexProfileFolders {
+            profile_id: CodexProfileId::new().expect("the test can draw a profile id"),
             working_directory: PathBuf::from("/work/app.feature"),
             git_common_folder: Some(PathBuf::from("/work/app/.git")),
             worktree_record: None,
             deny_paths: vec![PathBuf::from("/home/person/.ssh")],
             personal_denies: Vec::new(),
+            additional_writable_folders: Vec::new(),
             command_channel_folder: PathBuf::from("/data/command-channels/session"),
         };
         CodexThreadSettings {
             working_directory: folders.working_directory.clone(),
             model: "gpt-5".to_owned(),
             model_context_window: None,
+            compaction: crate::compaction::bound::CodexCompactionSettings::default(),
             effort: None,
             level,
             profile_folders: folders,

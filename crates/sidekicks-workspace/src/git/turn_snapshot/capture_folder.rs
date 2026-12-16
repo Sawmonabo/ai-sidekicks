@@ -95,7 +95,7 @@ pub(crate) struct CaptureFolder {
     objects_alternate: OsString,
     /// The repository's common object folder, which a write reads the history it builds on from,
     /// as one quoted entry of git's alternate list.
-    repository_objects: OsString,
+    repository_objects: Option<OsString>,
     /// Whether this open made the folder, so it holds nothing an earlier daemon run left.
     is_made_in_this_run: bool,
     /// The file work in owners' folders the stop waits for, which every blocking write in this
@@ -103,7 +103,27 @@ pub(crate) struct CaptureFolder {
     work: OwnerFolderWork,
 }
 
+/// The self-contained capture store for a plain project. Its name follows the mount lineage
+/// through a move and remains distinct from captures taken after Git is initialized.
+pub fn plain_capture_folder(owner: &Path, lineage_id: RepoMountId) -> PathBuf {
+    owner
+        .join(CAPTURES_SEGMENT)
+        .join(plain_folder_name(lineage_id))
+}
+
+fn plain_folder_name(lineage_id: RepoMountId) -> String {
+    let mut digest = Sha256::new();
+    digest.update(lineage_id.text().as_str().as_bytes());
+    digest.update(b"\0plain");
+    base16ct::lower::encode_string(&digest.finalize())
+}
+
 impl CaptureFolder {
+    /// Whether this folder owns all its objects and uses no repository as an alternate.
+    pub(crate) fn is_plain(&self) -> bool {
+        self.repository_objects.is_none()
+    }
+
     /// The capture folder of the mount lineage `lineage_id` for the repository whose common git
     /// folder is `repository`, for the owner whose folder is `owner`: `<owner>/captures/<name>/`,
     /// the name [`capture_folder_name`]'s, made once as a bare repository in the repository's
@@ -167,6 +187,15 @@ impl CaptureFolder {
         repository: &Path,
         lineage_id: RepoMountId,
     ) -> io::Result<LocatedCaptureFolder> {
+        // A plain folder has no external object store or path-dependent name to carry on move.
+        let plain = plain_capture_folder(owner, lineage_id);
+        if repository == plain {
+            return Ok(LocatedCaptureFolder {
+                name: plain_folder_name(lineage_id),
+                capture_folder: Self::new(plain, None, packing.folder_work())?,
+                repository: repository.to_path_buf(),
+            });
+        }
         let carries = packing.carries();
         // Asked by its path before it resolves, since the path may resolve only once the carry can
         // be made.
@@ -181,7 +210,7 @@ impl CaptureFolder {
                     return Ok(LocatedCaptureFolder {
                         capture_folder: Self::new(
                             captures.join(&name),
-                            &repository.join(OBJECTS_SEGMENT),
+                            Some(&repository.join(OBJECTS_SEGMENT)),
                             packing.folder_work(),
                         )?,
                         repository: repository.to_path_buf(),
@@ -200,7 +229,7 @@ impl CaptureFolder {
                     return Ok(LocatedCaptureFolder {
                         capture_folder: Self::new(
                             to,
-                            &carry.moved_to().join(OBJECTS_SEGMENT),
+                            Some(&carry.moved_to().join(OBJECTS_SEGMENT)),
                             packing.folder_work(),
                         )?,
                         repository: carry.moved_to().to_path_buf(),
@@ -213,11 +242,15 @@ impl CaptureFolder {
 
     // The capture folder at the git folder `folder`, attaching the object folder
     // `repository_objects` to its writes, its blocking writes run as `work`.
-    fn new(folder: PathBuf, repository_objects: &Path, work: &OwnerFolderWork) -> io::Result<Self> {
+    fn new(
+        folder: PathBuf,
+        repository_objects: Option<&Path>,
+        work: &OwnerFolderWork,
+    ) -> io::Result<Self> {
         let objects = folder.join(OBJECTS_SEGMENT);
         Ok(Self {
             objects_alternate: quote_alternate(&objects)?,
-            repository_objects: quote_alternate(repository_objects)?,
+            repository_objects: repository_objects.map(quote_alternate).transpose()?,
             objects,
             folder,
             is_made_in_this_run: false,
@@ -256,17 +289,22 @@ impl CaptureFolder {
 
     /// The variables of a call in this folder that must see the repository's history, a write or a
     /// read: its objects go to this folder's object folder and the repository's is attached.
-    pub(crate) fn write_environment(&self) -> [(&'static str, &OsStr); 2] {
-        [
-            (OBJECT_FOLDER_VARIABLE, self.objects.as_os_str()),
-            (ALTERNATE_OBJECT_FOLDERS_VARIABLE, &self.repository_objects),
-        ]
+    pub(crate) fn write_environment(&self) -> impl Iterator<Item = (&'static str, &OsStr)> {
+        std::iter::once((OBJECT_FOLDER_VARIABLE, self.objects.as_os_str())).chain(
+            self.repository_objects
+                .as_deref()
+                .map(|objects| (ALTERNATE_OBJECT_FOLDERS_VARIABLE, objects)),
+        )
     }
 
     /// The variable of a call run in the repository that must see the captures: this folder's
     /// object folder attached.
     pub(crate) fn read_environment(&self) -> [(&'static str, &OsStr); 1] {
-        [(ALTERNATE_OBJECT_FOLDERS_VARIABLE, &self.objects_alternate)]
+        if self.is_plain() {
+            [("GIT_DIR", self.folder.as_os_str())]
+        } else {
+            [(ALTERNATE_OBJECT_FOLDERS_VARIABLE, &self.objects_alternate)]
+        }
     }
 
     // Makes the folder beside its place under a name no other maker draws, then renames it in, so
@@ -337,13 +375,17 @@ impl CaptureFolder {
         repository: &Path,
         partial: &Path,
     ) -> Result<(), CaptureFolderError> {
-        let format_read = GitCall::read([
-            git_folder_argument(repository),
-            "rev-parse".into(),
-            "--show-object-format".into(),
-        ]);
-        let output = git.run(place, format_read).await?;
-        let format = ObjectFormat::from_show_object_format(&output.stdout)?;
+        let format = if self.is_plain() {
+            ObjectFormat::Sha1
+        } else {
+            let format_read = GitCall::read([
+                git_folder_argument(repository),
+                "rev-parse".into(),
+                "--show-object-format".into(),
+            ]);
+            let output = git.run(place, format_read).await?;
+            ObjectFormat::from_show_object_format(&output.stdout)?
+        };
         // An empty template, so the person's template folder adds no hooks or settings here.
         let init = GitCall::read([
             OsString::from("init"),
@@ -357,6 +399,22 @@ impl CaptureFolder {
         // outranks the person's settings, and a git before 2.44 knows only the files format.
         .with_environment("GIT_DEFAULT_REF_FORMAT", "files");
         git.run(place, init).await?;
+        if self.is_plain() {
+            // Store the original bytes even when the folder contains a .gitattributes file.
+            let info = partial.join("info");
+            joined(
+                self.work
+                    .run_blocking(move || {
+                        create_private_folder(&info)?;
+                        std::fs::write(
+                            info.join("attributes"),
+                            b"* -text -filter -ident -working-tree-encoding -eol -crlf\n",
+                        )
+                    })
+                    .await,
+            )
+            .map_err(CaptureFolderError::Io)?;
+        }
         for [key, value] in [
             ["gc.auto", "0"],
             ["maintenance.auto", "false"],

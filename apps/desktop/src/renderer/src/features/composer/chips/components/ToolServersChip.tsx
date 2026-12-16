@@ -1,19 +1,10 @@
-// The composer's tool-servers chip: `MCP N` for the session's servers switched on, `MCP` with none,
-// opening the list above it: the working servers by name, a faint rule, then the dimmed ones
-// needing a sign-in or failed with that word and its reason in the word's hover title, each row
-// with its switch, and `Manage in Settings` last. Where the switch is the project's, an off row
-// reads `Off in <project>`, in a chat `Off in this chat`, and a switch that fails reads `Couldn't
-// switch off` or `Couldn't switch on` on its row, with ` · <cause>` where the provider gave its own
-// words, until the list closes or shows the row switched; where it is the session's own, a refusal
-// shows under the list. A list that could not be read says so in the quiet look while the app
-// reads it again by itself, and `Try again` joins it once those retries are spent.
-
 import { Popover } from "@base-ui/react/popover";
 import { useState } from "react";
 
 import type { SessionMcpServer } from "@ai-sidekicks/contracts/session/controls/methods";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 
+import { ComposerChip } from "#renderer/components/ComposerChip/ComposerChip.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { LoadingNotice } from "#renderer/components/LoadingNotice/LoadingNotice.js";
@@ -127,8 +118,12 @@ export function ToolServersChip(props: ToolServersChipProps): React.JSX.Element 
         }
       }}
     >
-      <Popover.Trigger className="meridian-composer-chip">{chip.label}</Popover.Trigger>
-      <OverlayPopoverPopup className="meridian-composer-tool-servers" sideOffset={4}>
+      <ComposerChip name="Tool servers" value={chip.label}>
+        {(content) => (
+          <Popover.Trigger className="meridian-composer-chip">{content}</Popover.Trigger>
+        )}
+      </ComposerChip>
+      <OverlayPopoverPopup className="meridian-composer-tool-servers" side="top" sideOffset={4}>
         {frame === undefined ? (
           <LoadingNotice title="Loading…" placement="block" clock={clock} />
         ) : frame.kind === "lost" ? (

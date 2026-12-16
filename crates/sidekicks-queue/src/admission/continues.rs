@@ -74,7 +74,7 @@ impl QueueAdmission {
         let execution_posture = self
             .deps
             .provider_sessions
-            .read_execution_posture(session_id, provider_account_id.clone())
+            .read_execution_posture(session_id, provider_account_id.clone(), None)
             .await?;
         // A compaction first among the waiting items, `Send now`'s among them, runs before the
         // continue; one refused for now waits, first, until what it waits on changes, and one
@@ -145,7 +145,7 @@ impl QueueAdmission {
                     &driver,
                     DriverOpening::of_message(opening.id, &message),
                     execution_posture,
-                    true,
+                    None,
                 ),
                 // None for a message of files alone, whose row already recorded what it carries.
                 opening_words: read_message_words(&message.content),

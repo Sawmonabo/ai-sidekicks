@@ -1,11 +1,7 @@
-// The service's provider list, read off `provider.list` and kept current by `provider.subscribe`,
-// whose every message is one provider's whole section. The stream opens before the list is read,
-// so no change falls between the two; a section the stream delivers before the list moves nothing,
-// since the list sent after it holds it. A refused list and a stream the daemon refuses are handed
-// on as the list being lost. A stream that opens again reads the list again,
-// since the gap may have hidden a change.
-
-import type { ProviderSettingsResponse } from "@ai-sidekicks/contracts/provider/settings";
+import type {
+  ProviderSection,
+  ProviderSettingsResponse,
+} from "@ai-sidekicks/contracts/provider/settings";
 
 import { PROVIDER_NOTICE_STREAM } from "#shared/daemon/streams.js";
 import type {
@@ -49,6 +45,8 @@ class ProviderSectionsFollower {
   readonly #onFrame: (frame: ProviderSectionsFrame) => void;
   // The list read in flight, aborted when a newer read replaces it or the feed is released.
   #listRead: AbortController | undefined;
+  // The stream can deliver a change after the list was captured but before its reply arrives.
+  readonly #updates = new Map<ProviderSection["provider"], ProviderSection>();
 
   public constructor(bridge: PlatformBridge, onFrame: (frame: ProviderSectionsFrame) => void) {
     this.#bridge = bridge;
@@ -62,47 +60,59 @@ class ProviderSectionsFollower {
       signal: bridge.transportReconnect,
       subject: PROVIDER_NOTICE_STREAM,
       firstOpenFailure: "refuseAndRetry",
-      open: (deliver, onEnded) =>
-        bridge.daemon.subscribe(PROVIDER_NOTICE_STREAM, {}, deliver, onEnded),
-      onFrame: (payload) => {
-        this.#takeSection(payload);
+      open: (deliver, onEnded) => {
+        this.#stopRead();
+        const read = new AbortController();
+        this.#listRead = read;
+        const release = bridge.daemon.subscribe(PROVIDER_NOTICE_STREAM, {}, deliver, onEnded);
+        if (!read.signal.aborted) {
+          void this.#readList(read.signal);
+        }
+        return release;
       },
-      onReopened: () => {
-        this.#readList();
+      onFrame: (payload) => {
+        const { settings } = payload as ProviderSettingsResponse;
+        if (this.#listRead !== undefined) {
+          this.#updates.set(settings.provider, settings);
+        } else {
+          this.#onFrame({ kind: "section", section: settings });
+        }
       },
       onReopenRefusal: (refusal) => {
         if (refusal !== undefined) {
+          this.#stopRead();
           this.#onFrame({ kind: "lost" });
         }
       },
     });
-    this.#readList();
     return () => {
-      this.#listRead?.abort();
-      this.#listRead = undefined;
+      this.#stopRead();
       releaseStream();
     };
   }
 
-  #readList(): void {
+  #stopRead(): void {
     this.#listRead?.abort();
-    const listRead = new AbortController();
-    this.#listRead = listRead;
-    void callDaemon(this.#bridge, "provider.list", {}, { signal: listRead.signal }).then(
-      (reply) => {
-        if (listRead.signal.aborted) {
-          return;
-        }
-        this.#onFrame(
-          reply.status === "served"
-            ? { kind: "list", sections: reply.value.providers }
-            : { kind: "lost" },
-        );
-      },
-    );
+    this.#listRead = undefined;
+    this.#updates.clear();
   }
 
-  #takeSection(payload: unknown): void {
-    this.#onFrame({ kind: "section", section: (payload as ProviderSettingsResponse).settings });
+  async #readList(signal: AbortSignal): Promise<void> {
+    const reply = await callDaemon(this.#bridge, "provider.list", {}, { signal });
+    if (signal.aborted) {
+      return;
+    }
+    this.#listRead = undefined;
+    if (reply.status === "refused") {
+      this.#updates.clear();
+      this.#onFrame({ kind: "lost" });
+      return;
+    }
+    const sections = new Map(reply.value.providers.map((section) => [section.provider, section]));
+    for (const [provider, section] of this.#updates) {
+      sections.set(provider, section);
+    }
+    this.#updates.clear();
+    this.#onFrame({ kind: "list", sections: [...sections.values()] });
   }
 }

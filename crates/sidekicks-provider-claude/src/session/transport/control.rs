@@ -801,6 +801,15 @@ impl ClaudeSettingsReply {
             .unwrap_or_default()
     }
 
+    /// The merged value of a text setting, where the provider names one.
+    pub(crate) fn effective_text(&self, key: &str) -> Option<&str> {
+        self.effective
+            .as_ref()?
+            .get(key)?
+            .as_str()
+            .filter(|value| !value.is_empty())
+    }
+
     /// The effort level the reply says Claude Code applies; `None` where it names none or no
     /// word, as on a model with no effort.
     pub(crate) fn applied_effort(&self) -> Option<String> {

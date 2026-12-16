@@ -1,76 +1,44 @@
-/* One session's row in the list. */
-
 .meridian-session-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  gap: var(--meridian-space-3);
-  padding: var(--meridian-space-2) var(--meridian-space-3);
-  border: 1px solid var(--meridian-edge);
-  border-radius: var(--meridian-radius-sm);
-  background: var(--meridian-surface);
-}
-
-.meridian-session-row--deleting {
-  background: var(--meridian-surface-sunken);
-  color: var(--meridian-text-faint);
-}
-
-/* The identity column takes what the row's controls leave, and its text must shrink with it.
-   `anywhere`, not `break-word`: only `anywhere` lowers the min-content width, and a UUID's
-   longest hyphen-free group (12 characters) measured 94 px against the 85 px the column has at
-   the 320 px floor. The rule sits on the column so every figure inherits it.
-   It wraps rather than ellipsizes because sessions differ by the tail of their id. */
-.meridian-session-row__identity {
-  display: grid;
-  grid-template-columns: minmax(0, 1fr);
-  gap: var(--meridian-space-1) var(--meridian-space-2);
+  width: 100%;
   min-width: 0;
-  overflow-wrap: anywhere;
-}
-
-/* The dot leads the first line; the name and the facts share the second column, so the facts sit
-   under the title and not under the dot. A row with no dot keeps one column and no gap. */
-.meridian-session-row__identity:has(> .meridian-session-row__dot) {
-  grid-template-columns: auto minmax(0, 1fr);
-}
-
-.meridian-session-row__dot {
-  display: flex;
-  align-items: center;
-  grid-column: 1;
-  grid-row: 1;
-}
-
-.meridian-session-row__identity:has(> .meridian-session-row__dot) > .meridian-session-row__name,
-.meridian-session-row__identity:has(> .meridian-session-row__dot) > .meridian-session-row__facts {
-  grid-column: 2;
-}
-
-.meridian-session-row__name {
-  margin: 0;
-  padding: 0;
-  border: 0;
-  background: none;
-  color: inherit;
+  gap: var(--meridian-space-2);
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  border: none;
+  border-radius: var(--meridian-radius-sm);
+  background: transparent;
+  color: var(--meridian-text-muted);
   font: inherit;
   text-align: start;
+  white-space: nowrap;
 }
 
-.meridian-session-row__name--open {
-  cursor: pointer;
+.meridian-session-row:hover {
+  background: var(--meridian-hover);
 }
 
-.meridian-session-row__facts,
-.meridian-session-row__users {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--meridian-space-2);
+.meridian-session-row[aria-current="page"] {
+  background: color-mix(in oklch, var(--meridian-accent) 18%, transparent);
 }
 
-/* An untitled session's words, faint and italic, never mistaken for a name. */
-.meridian-session-row__untitled {
+.meridian-session-row__title {
+  flex: 1;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--meridian-text);
+}
+
+.meridian-session-row__title[data-untitled="true"],
+.meridian-session-row:disabled .meridian-session-row__title {
   color: var(--meridian-text-faint);
+}
+
+.meridian-session-row__title[data-untitled="true"] {
   font-style: italic;
+  font-weight: 500;
+}
+
+.meridian-session-row__muted {
+  display: inline-flex;
 }

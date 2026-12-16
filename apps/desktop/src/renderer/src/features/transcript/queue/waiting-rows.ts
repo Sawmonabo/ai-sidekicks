@@ -13,6 +13,7 @@ import { readCompactionNotApplied } from "#renderer/lib/compaction.js";
 import { Emitter } from "#renderer/lib/emitter.js";
 import type { ReorderDrag } from "#renderer/lib/reorder-drag.js";
 import type { ExtendedRefusal } from "#renderer/lib/refusal/extensions.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
 import type { ComposerRequests } from "#renderer/store/session/composer-requests.js";
 import type { WaitingRow } from "./placement.js";
 import type { QueueFeed } from "./reading.js";
@@ -29,6 +30,7 @@ export interface WaitingRowRefusal {
 
 /** The feed's waiting rows, the acts on them, and whether the service can be reached. */
 export interface WaitingRows {
+  readonly sessionStore: SessionStore;
   /** Each waiting row by its key, in the order drawn. */
   readonly waitingRowByKey: ReadonlyMap<string, WaitingRow>;
   /** The session's queue reading, whose cancel, retry and reorder a waiting row offers. */
@@ -76,6 +78,11 @@ export class WaitingRowsChannel {
   /** The waiting rows when the row under `rowKey` is one of them, else `undefined`. */
   public waitingRowsOf = (rowKey: string): WaitingRows | undefined =>
     this.#waitingRows?.waitingRowByKey.has(rowKey) === true ? this.#waitingRows : undefined;
+
+  /** The session that owns a failed send, including a row kept outside the queue. */
+  public get sessionStore(): SessionStore | undefined {
+    return this.#waitingRows?.sessionStore;
+  }
 
   /** Holds `waitingRows` as the value rows read from now on, telling no watcher yet. */
   public adopt(waitingRows: WaitingRows): void {

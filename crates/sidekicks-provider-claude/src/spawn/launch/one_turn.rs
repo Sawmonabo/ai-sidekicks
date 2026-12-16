@@ -1,7 +1,6 @@
 //! The one-turn process: a session's process brought up over a copy of its conversation that
 //! Claude Code keeps no file of, sent one message, and read until its lead `result`. No one watches
-//! it, so every tool ask is denied and the daemon's hooks pass, but for the helper limit: a copy of
-//! a session counts its helpers with the session's, under the session's limit. Its in-process tool
+//! it, so every tool ask is denied. Messages still respect the session's stops and pauses. Tool
 //! servers answer as on the session's own process, and a stop ends it at once. A process given a
 //! channel apart from the session's, a staged review's, makes each of its commands a row under its
 //! run, any left open ending with the process.
@@ -31,8 +30,7 @@ use crate::delivery::streamed_blocks::{
 use crate::delivery::system::read_claude_refusal_without_fallback;
 use crate::event_normalizer::is_claude_result_frame_kind;
 use crate::hooks::callbacks::answer_claude_request;
-use crate::hooks::helper_limit::ClaudeHelperLimit;
-use crate::hooks::helper_limit::copy::{ClaudeCopyHelpers, ClaudeSessionHelperCount};
+use crate::hooks::callbacks::helper_calls::ClaudeMessageChecks;
 use crate::session::process::account::ClaudeProcessAccount;
 use crate::session::process::{ClaudeCodeProcess, ClaudeStreamFrame};
 use crate::session::tool_server_calls::{ClaudeToolServerCallContext, ClaudeToolServerCalls};
@@ -75,9 +73,8 @@ pub(crate) struct ClaudeOneTurnRequest<'a> {
     pub(crate) text: OutboundText,
     /// Ends the turn and its process at once when canceled.
     pub(crate) stop: CancellationToken,
-    /// The session's helper limit a copy of the session counts its helpers under; `None` for a
-    /// process that starts no helper.
-    pub(crate) helper_count: Option<ClaudeSessionHelperCount>,
+    /// The session's stops and pauses for messages from a copy.
+    pub(crate) message_checks: Option<ClaudeMessageChecks>,
 }
 
 // What the lead frames so far say about the turn's reply.
@@ -159,7 +156,6 @@ pub(crate) async fn run_claude_one_turn(
     let apart_run = command_channel
         .as_deref()
         .and_then(ClaudeCommandChannel::apart_run);
-    let helper_limit = ClaudeHelperLimit::limit_of(request.spawn.legs.subagent_policy.as_ref());
     let (listener, mut arrivals) = ForwardedArrivals::open();
     let provider_session_id = mint_uuid_v7().to_string();
     let account = ClaudeProcessAccount::new(Some(provider_account_id.clone()));
@@ -169,7 +165,7 @@ pub(crate) async fn run_claude_one_turn(
         ClaudeBringUpRequest {
             spawn: request.spawn,
             provider_session_id: provider_session_id.clone(),
-            account: account.clone(),
+            account,
             conversation: ClaudeConversationStart::Unkept {
                 resume_handle: request.resume_handle,
             },
@@ -199,21 +195,6 @@ pub(crate) async fn run_claude_one_turn(
     if let Some(apart_run) = apart_run {
         apart_run.serve(Arc::clone(&process) as Arc<dyn ClaudeProcessChannel>);
     }
-    // Counted only where the session limits its helpers, the one case its hook is registered.
-    let mut helpers = request
-        .helper_count
-        .zip(helper_limit)
-        .map(|(count, limit)| {
-            let channel = Arc::clone(&process) as Arc<dyn ClaudeProcessChannel>;
-            ClaudeCopyHelpers::count(
-                count,
-                session_id,
-                limit,
-                channel,
-                account,
-                provider_session_id.clone(),
-            )
-        });
     let calls = ClaudeToolServerCalls::default();
     let mut spend = ClaudeOneTurnSpend {
         thread_id: provider_session_id,
@@ -229,10 +210,6 @@ pub(crate) async fn run_claude_one_turn(
         while let Some(arrival) = arrivals.recv().await {
             match arrival {
                 ClaudeShortProcessArrival::Frame(frame) => {
-                    let frame = match &mut helpers {
-                        Some(helpers) => helpers.take_frame(*frame),
-                        None => *frame,
-                    };
                     spend.read_frame(&frame.observation);
                     // A helper's commands are rows under the run too.
                     if let Some(apart_run) = apart_run {
@@ -247,13 +224,19 @@ pub(crate) async fn run_claude_one_turn(
                     read_lead_frame(&frame, &mut reading);
                 }
                 ClaudeShortProcessArrival::Request(ClaudeInboundRequestEvent::Request(asked)) => {
-                    let asked = match &helpers {
-                        Some(helpers) => helpers.take_request(asked).await,
-                        None => Some(asked),
-                    };
-                    let Some(asked) = asked else {
+                    if let Some(checks) = &request.message_checks
+                        && let Some(denial) = checks.copy_denial(&session_id, &asked.body).await
+                    {
+                        answer_claude_request(
+                            &*process,
+                            &session_id,
+                            &provider_account_id,
+                            asked.request_id,
+                            &denial,
+                        )
+                        .await;
                         continue;
-                    };
+                    }
                     let context = ClaudeToolServerCallContext {
                         session_id,
                         provider_account_id: provider_account_id.clone(),
@@ -266,9 +249,6 @@ pub(crate) async fn run_claude_one_turn(
                     request_id,
                 }) => {
                     calls.cancel(&request_id);
-                    if let Some(helpers) = &helpers {
-                        helpers.withdraw(&request_id);
-                    }
                 }
                 ClaudeShortProcessArrival::Exit => break,
             }
@@ -283,10 +263,6 @@ pub(crate) async fn run_claude_one_turn(
     };
     calls.cancel_all();
     end_process(&process, request.stop.is_cancelled()).await;
-    // Its helpers ended with it, whichever way it ended.
-    if let Some(helpers) = helpers {
-        helpers.release().await;
-    }
     if let Some(apart_run) = apart_run {
         apart_run.end();
     }
@@ -296,9 +272,8 @@ pub(crate) async fn run_claude_one_turn(
     }
 }
 
-/// Answers `asked` on a process no one watches: a tool ask is denied and every other request the
-/// helper limit left passes, and a message for an in-process tool server goes to its server as on
-/// the session's own process, held in `calls`.
+/// Routes a request on a process no one watches. Messages for an in-process tool server go to
+/// that server and tool asks are denied.
 pub(crate) async fn answer_unwatched(
     calls: &ClaudeToolServerCalls,
     context: ClaudeToolServerCallContext,
@@ -319,10 +294,7 @@ pub(crate) async fn answer_unwatched(
     .await;
 }
 
-/// The answer of a process no one watches to a request it holds: a tool ask is denied and a tool
-/// server's form declined, since no one can answer them, and every other request passes, a
-/// helper-limit callback where no session's limit counts the process; a process that names no tool
-/// server sends no message for one.
+/// Declines an unattended process's asks and forms. Other requests pass.
 pub(crate) fn compose_unwatched_answer(body: &ClaudeInboundRequestBody) -> Value {
     match body {
         ClaudeInboundRequestBody::CanUseTool(_) => {

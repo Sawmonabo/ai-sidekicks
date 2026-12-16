@@ -7,7 +7,6 @@ use sidekicks_provider::driver::test_registry::fixed_session_id;
 use sidekicks_std::mutex_lock::lock;
 
 use super::{ClaudeRequestRoute, route_claude_request};
-use crate::hooks::helper_limit::ClaudeHelperLimit;
 use crate::hooks::helper_steers::ClaudeHelperSteers;
 use crate::hooks::pause::{ClaudeHookAnswer, ClaudeRunPauses};
 use crate::hooks::registration::ClaudeHookCallback as RegisteredHook;
@@ -21,7 +20,6 @@ mod edit_copies;
 fn route_hook_input(
     hook: RegisteredHook,
     pauses: &Mutex<ClaudeRunPauses>,
-    helpers: &Mutex<ClaudeHelperLimit>,
     input: &Value,
     request_id: &str,
 ) -> ClaudeRequestRoute {
@@ -30,7 +28,6 @@ fn route_hook_input(
         &fixed_session_id(),
         Some(PermissionLevel::Sandboxed),
         &mut lock(pauses),
-        &mut lock(helpers),
         &mut ClaudeHelperSteers::default(),
     )
     .0
@@ -61,7 +58,6 @@ fn a_helpers_own_hook_reports_the_level_it_runs_at_and_the_leads_reports_none() 
             &fixed_session_id(),
             Some(PermissionLevel::Sandboxed),
             &mut ClaudeRunPauses::default(),
-            &mut ClaudeHelperLimit::default(),
             &mut ClaudeHelperSteers::default(),
         )
     };

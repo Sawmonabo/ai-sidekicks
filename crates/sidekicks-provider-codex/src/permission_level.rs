@@ -1,18 +1,18 @@
 //! What each permission level sends Codex: the permission profile a conversation runs under, who
 //! reviews its asks, when it asks at all, and how connector tools ask by default. Below YOLO every
-//! profile is the daemon's own, defined inline in each conversation's `config` under a name unique
-//! to the repository; YOLO is Codex's own full access, never the legacy sandbox member, which
-//! leaves the conversation with no active profile.
+//! profile is the daemon's own, defined inline under a fresh name so the project's files cannot
+//! add permissions by name. YOLO selects Codex's own full access profile.
 
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
 use serde::{Serialize, Serializer};
-use sha2::{Digest, Sha256};
+use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ProviderMode;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::command::channel::REQUESTS_FOLDER;
+use sidekicks_std::random_hex::random_hex;
 use sidekicks_workspace::git::GIT_ENTRY_NAME;
 use sidekicks_workspace::git::worktree::reads::{
     RECORD_COMMONDIR_FILE_NAME, RECORD_GITDIR_FILE_NAME,
@@ -23,10 +23,7 @@ use crate::config_read::permission_profiles::{
     CODEX_FULL_ACCESS_PROFILE, CODEX_READ_ONLY_PROFILE, CODEX_WORKSPACE_PROFILE,
     SCOPED_ROOT_SUBPATH,
 };
-
-/// Hex digits of the repository root's SHA-256 a profile name keeps: enough that two repositories
-/// the person works in never share a name.
-const REPOSITORY_HASH_LENGTH: usize = 16;
+use crate::session::errors::CodexError;
 
 /// The settings file in a linked worktree's own record, which git reads for that worktree alone.
 const WORKTREE_CONFIG_FILE_NAME: &str = "config.worktree";
@@ -121,12 +118,19 @@ pub(crate) enum CodexProfileBase {
     Workspace,
 }
 
-impl Serialize for CodexProfileBase {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        serializer.serialize_str(match self {
+impl CodexProfileBase {
+    /// The built-in profile's name in Codex's permission tables.
+    pub(crate) const fn as_str(self) -> &'static str {
+        match self {
             Self::ReadOnly => CODEX_READ_ONLY_PROFILE,
             Self::Workspace => CODEX_WORKSPACE_PROFILE,
-        })
+        }
+    }
+}
+
+impl Serialize for CodexProfileBase {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(self.as_str())
     }
 }
 
@@ -140,9 +144,27 @@ pub(crate) struct CodexDaemonProfile {
     pub(crate) filesystem: BTreeMap<String, CodexFilesystemPermission>,
 }
 
-/// The folders and denies one conversation's profiles are built from.
+/// The random suffix shared by one conversation's permission profiles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct CodexProfileId(String);
+
+impl CodexProfileId {
+    /// Draws a fresh suffix for a start, resume or fork. Fails if the system cannot supply it.
+    pub(crate) fn new() -> Result<Self, CodexError> {
+        random_hex(8)
+            .map(Self)
+            .map_err(|error| CodexError::Transport {
+                detail: "Could not create a Codex permission profile name.".to_owned(),
+                cause: Some(Box::new(error)),
+            })
+    }
+}
+
+/// The name, folders and denies one conversation's profiles are built from.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexProfileFolders {
+    /// Shared by this conversation and its sandboxed servers until the next resume or fork.
+    pub(crate) profile_id: CodexProfileId,
     /// The conversation's working folder: its worktree, absolute.
     pub(crate) working_directory: PathBuf,
     /// The repository's git folder, absolute: the common one for a linked worktree. `None`
@@ -156,6 +178,8 @@ pub(crate) struct CodexProfileFolders {
     /// The denies of the profile the person's own Codex settings select, which every level below
     /// YOLO keeps, as Codex does outside the app.
     pub(crate) personal_denies: Vec<CodexPersonalDeny>,
+    /// The extra folders the person made writable in their own Codex home.
+    pub(crate) additional_writable_folders: Vec<FilesystemPath>,
     /// The session's command channel folder, absolute, which the commands' wrapper and askpass
     /// write their records in at every level.
     pub(crate) command_channel_folder: PathBuf,
@@ -205,9 +229,7 @@ pub(crate) fn codex_repository_root(folders: &CodexProfileFolders) -> &Path {
         })
 }
 
-/// The profile id a level selects for one repository: `sidekicks-<level>-<hash of the repository
-/// root>` below YOLO, so a profile the person defined never collides with it, and Codex's full
-/// access at YOLO.
+/// The selected conversation profile, or Codex's built-in full access at YOLO.
 pub(crate) fn compose_codex_profile_name(
     level: PermissionLevel,
     folders: &CodexProfileFolders,
@@ -218,13 +240,8 @@ pub(crate) fn compose_codex_profile_name(
         | PermissionLevel::Ask
         | PermissionLevel::Reviewed
         | PermissionLevel::Sandboxed => {
-            // Every worktree of one repository shares its profiles.
-            let repository_root = codex_repository_root(folders);
-            let mut hash = base16ct::lower::encode_string(&Sha256::digest(
-                repository_root.to_string_lossy().as_bytes(),
-            ));
-            hash.truncate(REPOSITORY_HASH_LENGTH);
-            format!("sidekicks-{}-{hash}", <&'static str>::from(level))
+            let suffix = &folders.profile_id.0;
+            format!("sidekicks-{}-{suffix}", <&'static str>::from(level))
         }
     }
 }
@@ -241,23 +258,38 @@ pub(crate) fn compose_codex_approvals_reviewer(level: PermissionLevel) -> CodexA
     }
 }
 
-/// The members a level sends on a thread for one repository.
-pub(crate) fn compose_codex_level_settings(
-    level: PermissionLevel,
-    folders: &CodexProfileFolders,
-) -> CodexLevelSettings {
+/// When the level allows Codex to ask.
+pub(crate) fn compose_codex_approval_policy(level: PermissionLevel) -> CodexApprovalPolicy {
     // Sandboxed never asks: a command the profile refuses fails with Codex's own sentence. YOLO
     // asks on request so Codex's own forced-removal check still reaches the person.
-    let approval_policy = match level {
+    match level {
         PermissionLevel::Sandboxed => CodexApprovalPolicy::Never,
         PermissionLevel::Readonly
         | PermissionLevel::Ask
         | PermissionLevel::Reviewed
         | PermissionLevel::Yolo => CodexApprovalPolicy::OnRequest,
-    };
+    }
+}
+
+/// The built-in root of a daemon profile. YOLO selects full access directly.
+pub(crate) fn codex_profile_base(level: PermissionLevel) -> Option<CodexProfileBase> {
+    match level {
+        PermissionLevel::Readonly => Some(CodexProfileBase::ReadOnly),
+        PermissionLevel::Ask | PermissionLevel::Reviewed | PermissionLevel::Sandboxed => {
+            Some(CodexProfileBase::Workspace)
+        }
+        PermissionLevel::Yolo => None,
+    }
+}
+
+/// The members a level sends for one conversation.
+pub(crate) fn compose_codex_level_settings(
+    level: PermissionLevel,
+    folders: &CodexProfileFolders,
+) -> CodexLevelSettings {
     CodexLevelSettings {
         permissions: compose_codex_profile_name(level, folders),
-        approval_policy,
+        approval_policy: compose_codex_approval_policy(level),
         approvals_reviewer: compose_codex_approvals_reviewer(level),
     }
 }
@@ -301,7 +333,7 @@ pub(crate) fn compose_codex_permission_config(
 }
 
 /// The levels a Codex session can run at, each named by the profile it selects: Codex's full
-/// access at YOLO, and below it the daemon's profile name, which each repository's hash completes.
+/// access at YOLO, and below it the daemon's profile name without its random suffix.
 pub(crate) fn list_codex_modes() -> Vec<ProviderMode> {
     PermissionLevel::VARIANTS
         .iter()
@@ -332,25 +364,28 @@ fn compose_codex_daemon_profile(
     level: PermissionLevel,
     folders: &CodexProfileFolders,
 ) -> Option<CodexDaemonProfile> {
-    // `:workspace` makes both temporary folders writable by itself; they stay readable only, so
-    // nothing outside the worktree is written where the daemon's own data could stand.
+    // `:workspace` makes both temporary folders writable by default. Only folders the person
+    // named in their own settings join the writable workspace.
     let workspace_base = [
         (":tmpdir".to_owned(), CodexPathAccess::Read),
         (":slash_tmp".to_owned(), CodexPathAccess::Read),
     ];
-    let (extends, entries) = match level {
-        PermissionLevel::Readonly => (CodexProfileBase::ReadOnly, Vec::new()),
-        PermissionLevel::Ask | PermissionLevel::Reviewed => {
-            (CodexProfileBase::Workspace, workspace_base.to_vec())
-        }
-        // The one root a posture names, the git folder, is the repository entries' own.
-        PermissionLevel::Sandboxed => {
-            let mut entries = workspace_base.to_vec();
-            entries.extend(compose_repository_entries(folders));
-            (CodexProfileBase::Workspace, entries)
-        }
-        PermissionLevel::Yolo => return None,
+    let extends = codex_profile_base(level)?;
+    let mut entries = match extends {
+        CodexProfileBase::ReadOnly => Vec::new(),
+        CodexProfileBase::Workspace => workspace_base
+            .into_iter()
+            .chain(
+                folders
+                    .additional_writable_folders
+                    .iter()
+                    .map(|folder| (folder.as_str().to_owned(), CodexPathAccess::Write)),
+            )
+            .collect(),
     };
+    if level == PermissionLevel::Sandboxed {
+        entries.extend(compose_repository_entries(folders));
+    }
     // The daemon alone writes its requests, so no command forges one to another party.
     let channel = [
         (
@@ -465,12 +500,13 @@ mod tests {
     use std::collections::BTreeMap;
     use std::path::{Path, PathBuf};
 
+    use sidekicks_contracts::free_form_string::FilesystemPath;
     use sidekicks_contracts::session::controls::methods::PermissionLevel;
     use sidekicks_provider::command::channel::REQUESTS_FOLDER;
 
     use super::{
         CodexFilesystemPermission, CodexPathAccess, CodexPersonalDeny, CodexProfileFolders,
-        compose_codex_permission_config, compose_codex_profile_name,
+        CodexProfileId, compose_codex_permission_config, compose_codex_profile_name,
     };
 
     const COMMAND_CHANNEL_FOLDER: &str = "/data/command-channels/session";
@@ -490,11 +526,13 @@ mod tests {
 
     fn folders(working_directory: &Path, deny_paths: Vec<PathBuf>) -> CodexProfileFolders {
         CodexProfileFolders {
+            profile_id: CodexProfileId::new().expect("the test can draw a profile id"),
             working_directory: working_directory.to_path_buf(),
             git_common_folder: Some(PathBuf::from("/work/repo/.git")),
             worktree_record: Some(PathBuf::from(WORKTREE_RECORD)),
             deny_paths,
             personal_denies: Vec::new(),
+            additional_writable_folders: Vec::new(),
             command_channel_folder: PathBuf::from(COMMAND_CHANNEL_FOLDER),
         }
     }
@@ -516,14 +554,27 @@ mod tests {
             requests_folder.clone(),
             denied_inside_channel,
         ];
-        let worktree = folders(Path::new("/work/worktrees/feature"), deny_paths.clone());
+        let mut worktree = folders(Path::new("/work/worktrees/feature"), deny_paths.clone());
+        let extra = "/work/shared";
+        worktree.additional_writable_folders = [extra, "/home/person/.ssh"]
+            .map(|path| FilesystemPath::new(path.to_owned()).expect("an absolute folder"))
+            .to_vec();
+        let next = folders(&worktree.working_directory, deny_paths.clone());
 
         let config = compose_codex_permission_config(PermissionLevel::Yolo, &worktree);
 
         assert_eq!(config.permissions.len(), DAEMON_PROFILE_LEVELS.len());
         for level in DAEMON_PROFILE_LEVELS {
+            let next_name = compose_codex_profile_name(level, &next);
+            assert!(!config.permissions.contains_key(&next_name));
             let filesystem =
                 &config.permissions[&compose_codex_profile_name(level, &worktree)].filesystem;
+            assert_eq!(
+                filesystem.get(extra),
+                (level != PermissionLevel::Readonly)
+                    .then_some(plain(CodexPathAccess::Write))
+                    .as_ref(),
+            );
             assert_eq!(
                 filesystem[&key(&channel_folder)],
                 plain(CodexPathAccess::Write),

@@ -10,6 +10,7 @@
 //! its reading with `is_compacting: false`, which the intake replaces. The compacting state is
 //! never kept.
 
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::inspector::SessionContextReading;
 
@@ -19,13 +20,13 @@ use sidekicks_contracts::session::inspector::SessionContextReading;
 pub trait ContextReadingPublisher: Send + Sync {
     /// The session's newest context reading, replacing the one held; its `is_compacting` is
     /// replaced by the state the intake holds.
-    fn publish_context_reading(&self, reading: SessionContextReading);
+    fn publish_context_reading(&self, provider: ProviderId, reading: SessionContextReading);
 
     /// The session's window and stops with no usage, sent as its provider's process opens it and
     /// as what they are composed from changes: the intake keeps the usage of the reading it holds,
     /// else of the one kept, where that reading's window is the same, and holds it fresh where
     /// there is none or the window changed.
-    fn publish_settings_reading(&self, reading: SessionContextReading);
+    fn publish_settings_reading(&self, provider: ProviderId, reading: SessionContextReading);
 
     /// Sets whether a compaction of the session's conversation runs now.
     fn publish_compacting(&self, session_id: SessionId, is_compacting: bool);

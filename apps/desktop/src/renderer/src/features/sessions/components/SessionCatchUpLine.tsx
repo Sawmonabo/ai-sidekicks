@@ -1,4 +1,4 @@
-// The one line under the session header that says the window is catching up, or that it could
+// The one line above the message box that says the window is catching up, or that it could
 // not: a read failed (the session's own or one its screen depends on, such as the repo mounts
 // read), or the window is behind for a cause a replay raises again, so no read is coming. Before
 // the session's first read has landed a failure says the session could not load instead. It
@@ -63,7 +63,7 @@ export function SessionCatchUpLine(props: SessionCatchUpLineProps): React.JSX.El
     // `Try again` beside the failure is not read out.
     <AnnouncedLine
       element="div"
-      className="meridian-session-screen__catch-up"
+      className="meridian-session-screen__status"
       words={failureWords ?? "Catching up…"}
       politeness={isFailed ? "assertive" : "polite"}
       // A `Try again` that fails again leaves these words standing; each failure is said, a read

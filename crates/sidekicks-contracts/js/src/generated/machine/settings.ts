@@ -451,6 +451,10 @@ export interface LastLeadModel {
    * The effort, or `null` for the driver's default.
    */
   effort: string | null;
+  /**
+   * The picked larger window in tokens, absent for the model's default window.
+   */
+  largerWindow?: number;
 }
 /**
  * The provider and model Generate writes its commit and pull-request text with.
@@ -464,6 +468,10 @@ export interface CommitTextModel {
    * The model.
    */
   modelId: string;
+  /**
+   * Whether this is the larger of two catalog windows sharing the model id.
+   */
+  largerWindow: boolean;
 }
 /**
  * One place's command path the person set in place of auto-detect. A computer without a WSL 2
@@ -480,9 +488,8 @@ export interface ProviderCommandPath {
   path: string;
 }
 /**
- * The knobs every provider offers, each absent until set: availability absent reads on, the
- * helper limit absent or `null` reads no limit and `0` none, and the compaction threshold absent
- * follows the provider's own setting.
+ * The provider's knobs, each absent until set. Availability starts on. Helper limits and the
+ * compaction threshold follow the provider's own settings until overridden.
  */
 export interface ProviderKnobs {
   /**
@@ -490,9 +497,13 @@ export interface ProviderKnobs {
    */
   availableForNewSessions?: boolean;
   /**
-   * How many helpers run at once: absent or `null` for no limit, `0` for none.
+   * How many helpers run at once. Absent or `null` follows the provider, `0` runs none.
    */
   helpersAtOnce?: number | null;
+  /**
+   * Layers of helpers below the lead. Absent or `null` follows the provider, `1` allows no nesting.
+   */
+  helperDepth?: number | null;
   /**
    * The compaction threshold in percent full.
    */

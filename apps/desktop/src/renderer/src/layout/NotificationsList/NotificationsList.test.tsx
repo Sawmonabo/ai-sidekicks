@@ -1,26 +1,18 @@
-// The notifications list draws the new answer once an open session's store moves, says a failed
-// read failed until `Try again` reads again, and draws a provider's new build under `Earlier`,
-// uncounted, landing on that provider's settings section.
-
 import { act, fireEvent, render, within } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 import { PlatformBridgeProvider } from "#renderer/services/platform/PlatformBridgeProvider.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 import type { AttentionItem } from "@ai-sidekicks/contracts/attention";
-import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import { bridgeOnClock } from "#test/helpers/fixture/bridge.js";
-import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { ManualClock } from "#renderer/lib/clock.js";
-import { REFRESH_DEBOUNCE_MS } from "#renderer/lib/reads/refresh/caps.js";
+import { refuse } from "#renderer/lib/refusal/contract.js";
 import { settle } from "#test/helpers/settle.js";
-import { SessionStoreRegistry } from "#renderer/store/session/registry.js";
 import { NotificationsList } from "./NotificationsList.js";
 import {
   useAttentionProjection,
-  type AttentionProjectionReadCall,
+  type AttentionFeed,
 } from "#renderer/store/attention/hooks/useAttentionProjection.js";
-import { openingPageLimit, offScreenRowLimit } from "#test/helpers/session/store/fixtures.js";
 import { AttentionSummary } from "#renderer/store/attention/summary.js";
 import {
   providerBuildItem,
@@ -47,126 +39,52 @@ function item(): AttentionItem {
   };
 }
 
-describe("what makes the attention read run again", () => {
-  // The read goes through the one refresh scheduler, so time is frozen and a case releases a
-  // coalesced read by moving the clock past its window.
-
-  function registryOn(clock: ManualClock): SessionStoreRegistry {
-    return new SessionStoreRegistry({
-      openingPageLimit,
-      offScreenRowLimit,
-      read: () => Promise.resolve(undefined),
-      clock,
-    });
+describe("the live notification list", () => {
+  function ReadThroughCenter(props: { readonly feed: AttentionFeed }): React.JSX.Element {
+    return <NotificationsList reading={useAttentionProjection(props.feed)} />;
   }
 
-  /** Open one session whose store has a base state, so a settled event projects. */
-  function openInitializedSession(registry: SessionStoreRegistry): string {
-    registry.open(SESSION_A).initialize({ shape: "project", cursor: 0, entities: [] });
-    return SESSION_A;
-  }
-
-  /** Settle one event into an open session's store, which is what moves its projection. */
-  function settleEvent(registry: SessionStoreRegistry, sessionId: string): void {
-    registry.enqueue(sessionId, [
-      {
-        id: "event-1",
-        sessionId,
-        sequence: 1,
-        cursor: "cursor-at-1",
-        kind: "agent.run.queued" satisfies SessionEventType,
-        occurredAt: "2026-01-01T10:06:00.000Z",
-      },
-    ]);
-    registry.flush(sessionId);
-  }
-
-  function ReadThroughCenter(props: {
-    readonly read: AttentionProjectionReadCall;
-    readonly registry: SessionStoreRegistry;
-  }): React.JSX.Element {
-    const clock = useClock();
-    return (
-      <NotificationsList reading={useAttentionProjection(props.read, props.registry, clock)} />
-    );
-  }
-
-  function mount(
-    clock: ManualClock,
-    read: AttentionProjectionReadCall,
-    registry: SessionStoreRegistry,
-  ): ReturnType<typeof render> {
-    return render(
+  it("holds one feed across updates and opens it again on Try again", () => {
+    const clock = new ManualClock(0);
+    const readers: Parameters<AttentionFeed>[0][] = [];
+    const release = vi.fn();
+    const feed: AttentionFeed = (deliver) => {
+      readers.push(deliver);
+      return release;
+    };
+    const view = render(
       <PlatformBridgeProvider bridge={bridgeOnClock("attention", clock).bridge} clock={clock}>
-        {/* A failed read's line speaks through the window's announcer. */}
         <LiveAnnouncerProvider clock={clock}>
-          <ReadThroughCenter read={read} registry={registry} />
+          <ReadThroughCenter feed={feed} />
         </LiveAnnouncerProvider>
       </PlatformBridgeProvider>,
     );
-  }
-
-  /** A call serving whatever `served.items` holds when it runs. */
-  function callServing(served: { items: readonly AttentionItem[] }): AttentionProjectionReadCall {
-    return vi.fn(() =>
-      Promise.resolve({
-        items: served.items,
-        droppedCount: 0,
-        refusedSessions: [],
-        addressedSessionIds: [SESSION_A],
-      }),
-    );
-  }
-
-  async function releaseCoalescedRead(clock: ManualClock): Promise<void> {
-    await act(async () => {
-      clock.advance(REFRESH_DEBOUNCE_MS + 1);
-    });
-    await settle();
-  }
-
-  it("re-reads and renders the new answer when an open session's store moves", async () => {
-    const clock = new ManualClock(0);
-    const registry = registryOn(clock);
-    const sessionId = openInitializedSession(registry);
-    const served = { items: [] as readonly AttentionItem[] };
-    const read = callServing(served);
-    const { container } = mount(clock, read, registry);
-    await releaseCoalescedRead(clock);
-    expect(read).toHaveBeenCalledTimes(1);
-    expect(container.textContent ?? "").not.toContain("Fix the login flow");
-
-    served.items = [item()];
+    const list = view.getByRole("region", { name: "Notifications" });
     act(() => {
-      settleEvent(registry, sessionId);
+      readers[0]!({ items: [item()] });
     });
-    await releaseCoalescedRead(clock);
-
-    expect(read).toHaveBeenCalledTimes(2);
-    expect(container.textContent ?? "").toContain("Fix the login flow");
-  });
-
-  it("says a failed read failed and reads again on Try again", async () => {
-    const clock = new ManualClock(0);
-    const registry = registryOn(clock);
-    const served = callServing({ items: [item()] });
-    const read = vi
-      .fn<AttentionProjectionReadCall>()
-      .mockRejectedValueOnce(new Error("the projection read failed"))
-      .mockImplementation(served);
-    const view = mount(clock, read, registry);
-    // The list alone: the announcer's own region keeps the last sentence it said.
-    const list = (): string =>
-      view.getByRole("region", { name: "Notifications" }).textContent ?? "";
-    await releaseCoalescedRead(clock);
-    expect(list()).toContain("Couldn't load notifications");
-
+    expect(list.textContent).toContain("Fix the login flow");
+    act(() => {
+      readers[0]!({ items: [] });
+    });
+    expect(list.textContent).not.toContain("Fix the login flow");
+    expect(readers).toHaveLength(1);
+    act(() => {
+      readers[0]!({
+        refusal: refuse("attention", "read-failed", "Lost connection"),
+        retryStanding: "spent",
+      });
+    });
+    expect(list.textContent).toContain("Couldn't load notifications");
     fireEvent.click(view.getByRole("button", { name: "Try again" }));
-    await releaseCoalescedRead(clock);
-
-    expect(read).toHaveBeenCalledTimes(2);
-    expect(list()).not.toContain("Couldn't load notifications");
-    expect(list()).toContain("Fix the login flow");
+    expect(release).toHaveBeenCalledOnce();
+    act(() => {
+      readers[1]!({ items: [item()] });
+    });
+    expect(list.textContent).not.toContain("Couldn't load notifications");
+    expect(list.textContent).toContain("Fix the login flow");
+    view.unmount();
+    expect(release).toHaveBeenCalledTimes(2);
   });
 });
 
@@ -179,16 +97,15 @@ describe("a provider's new build in the list", () => {
     const bridgeOpeningLinks = { ...bridge, native: { ...bridge.native, openExternal } };
     const view = render(
       <PlatformBridgeProvider bridge={bridgeOpeningLinks} clock={clock}>
-        <NotificationsList
-          reading={{
-            phase: "read",
-            summary: new AttentionSummary([item(), providerBuildItem()]),
-            droppedCount: 0,
-            refusedSessions: [],
-            addressedSessionIds: [SESSION_A],
-          }}
-          onOpen={onOpen}
-        />
+        <LiveAnnouncerProvider clock={clock}>
+          <NotificationsList
+            reading={{
+              phase: "read",
+              summary: new AttentionSummary([item(), providerBuildItem()]),
+            }}
+            onOpen={onOpen}
+          />
+        </LiveAnnouncerProvider>
       </PlatformBridgeProvider>,
     );
 

@@ -310,11 +310,8 @@ pub(crate) static SELECT_WAITING_FOR_RUN_SQL: LazyLock<String> = LazyLock::new(|
     )
 });
 
-/// What a queued item carries, as its payload stores it under its `kind`: a person's message, a
-/// review of the session's changes, the person's compaction held behind a running turn, or a
-/// message the daemon sends for a plan's verdict. None but a message is ever handed into a running
-/// or continued turn: a review and a plan message each open a run of their own, and a compaction
-/// runs once no turn runs, opening none.
+/// Only a person's message can join a running or continued turn. Reviews and plan messages open
+/// their own runs, while compaction waits for the turn to end and opens no run.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(
     tag = "kind",
@@ -338,6 +335,8 @@ pub enum QueueItemBody {
         plan_message: PlanMessage,
         /// The words it opens its run with.
         text: MessageContent,
+        /// Only a retry takes its key from the client sending into this session.
+        is_retry: bool,
     },
 }
 
@@ -428,7 +427,7 @@ pub struct QueueItemRecord {
     pub child_handle: Option<ChildHandle>,
     /// Its place in its queue's order, lowest first.
     pub position: SafeInt<0>,
-    /// The send's own key; absent on the system's own items.
+    /// The deduplication key. Use `QueueItemBody::client_send_key` to expose it to a client.
     pub client_idempotency_key: Option<ClientUuid>,
     /// When it was queued.
     pub created_at: WireInstant,
@@ -454,7 +453,7 @@ pub struct NewQueueItem {
     /// The device that sent it, or whose verdict a plan message carries out; absent on a review
     /// the daemon queues.
     pub device_id: Option<DeviceId>,
-    /// The send's own key, which every send writes, a review the daemon queues among them.
+    /// The deduplication key. Use `QueueItemBody::client_send_key` to expose it to a client.
     pub client_idempotency_key: Option<ClientUuid>,
     /// The waiting item an edit replaces.
     pub replaces_queue_item_id: Option<QueueItemId>,

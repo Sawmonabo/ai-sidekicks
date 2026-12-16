@@ -5,10 +5,11 @@
 
 use futures::future::BoxFuture;
 use serde_json::value::RawValue;
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_platforms::PinnedProcess;
 
 use crate::session::errors::ClaudeSessionError;
-use crate::session::transport::control::ClaudeControlRequest;
+use crate::session::transport::control::{ClaudeControlRequest, ClaudeControlSubtype};
 use crate::session::transport::inbound::ClaudeControlAnswer;
 use crate::session::transport::user_message::{ClaudeUserFrame, ClaudeWriteAttempt};
 
@@ -49,4 +50,29 @@ pub(crate) trait ClaudeProcessChannel: Send + Sync {
     /// Closes the process as a session closes: its input ends, so Claude Code finishes writing its
     /// conversation, and it is stopped once the request deadline passes; settles once it exited.
     fn close(&self) -> BoxFuture<'_, ()>;
+}
+
+/// Asks Claude Code to move to `model`. A refusal names the model and the agent it was for.
+pub(crate) async fn set_claude_model(
+    channel: &dyn ClaudeProcessChannel,
+    agent_id: AgentId,
+    model: &str,
+) -> Result<(), ClaudeSessionError> {
+    match channel
+        .send_control_request(ClaudeControlRequest::SetModel {
+            model: model.to_owned(),
+        })
+        .await
+    {
+        Ok(_) => Ok(()),
+        Err(ClaudeSessionError::ControlRequestRefused {
+            subtype: ClaudeControlSubtype::SetModel,
+            provider_error,
+        }) => Err(ClaudeSessionError::ModelNotOffered {
+            agent_id,
+            model: model.to_owned(),
+            provider_error,
+        }),
+        Err(error) => Err(error),
+    }
 }

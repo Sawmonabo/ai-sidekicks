@@ -2,7 +2,7 @@
 // its chord pressed inside a text field is the field's own and answers nothing, and the same chord
 // pressed anywhere else, with the step panel closed, opens the waiting step and approves it once
 // its answer is offered. On a run waiting on a form, a press made while the form is still being
-// read submits it once it has been read. Where an act cannot be taken its command says why and
+// read submits it once it has been read. Where an act cannot be taken the palette omits it and
 // its chord does nothing, leaving the key unclaimed and raising no refusal.
 
 import { act, cleanup, fireEvent, screen } from "@testing-library/react";
@@ -120,12 +120,9 @@ describe("the workflows screen's chords", () => {
     });
   });
 
-  it("says why an act cannot be taken, and leaves its chord unclaimed with no refusal", async () => {
+  it("omits an unavailable act and leaves its chord unclaimed", async () => {
     const registry = installWorkflowChords(createWorkflowCommandTargets());
-    expect(registry.get("workflows.nextWaiting")?.unavailable).toBe("Workflows is not open.");
-    expect(registry.get("workflows.answerThisRun")?.unavailable).toBe(
-      "No run waiting on you is open.",
-    );
+    expect(registry.commandsFor({ onWorkflows: true })).toStrictEqual([]);
     // No refusal sink is published, so a press that raised one would throw here.
     expect((await pressChordOf("workflows.nextWaiting", document.body)).defaultPrevented).toBe(
       false,
@@ -142,8 +139,8 @@ describe("the workflows screen's chords", () => {
     await advanceScenarioUntil(mounted.engine, () => {
       expect(screen.getByRole("heading", { level: 2 })).toBeDefined();
     });
-    expect(onScreen.get("workflows.answerThisRun")?.unavailable).toBe(
-      "This run is not waiting on you.",
+    expect(onScreen.commandsFor({ onWorkflows: true }).map((command) => command.id)).not.toContain(
+      "workflows.answerThisRun",
     );
     expect((await pressChordOf("workflows.answerThisRun", document.body)).defaultPrevented).toBe(
       false,

@@ -7,13 +7,11 @@
 // whatever rows its window holds; where they do not say, the target says nothing rather than guess.
 
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
-import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 
 import {
-  readAgentDriverNames,
+  readLeadProviderId,
   readLeadAgentId,
 } from "#renderer/services/daemon/session/event/agents.js";
-import { providerNameOf } from "#renderer/store/providers/name.js";
 import {
   type StoredEntity,
   type ProjectedSessionEvent,
@@ -88,26 +86,4 @@ export function readComposerTarget(sessionStore: SessionStore): ComposerTarget {
     standingEvents: selectStandingEvents(state),
     runs: selectPartition(state, "run"),
   });
-}
-
-/** The lead's current provider as the session's standing events say, `undefined` until they do. */
-export function readLeadProviderId(
-  standingEvents: readonly ProjectedSessionEvent[],
-): ProviderId | undefined {
-  const leadAgentId = readLeadAgentId(standingEvents);
-  return leadAgentId === undefined
-    ? undefined
-    : readAgentDriverNames(standingEvents).get(leadAgentId);
-}
-
-/**
- * The name a person reads for the lead's provider, from the service's provider list, `undefined`
- * until the session's standing events name the provider.
- */
-export function readLeadProviderName(
-  standingEvents: readonly ProjectedSessionEvent[],
-  sections: readonly ProviderSection[],
-): string | undefined {
-  const providerId = readLeadProviderId(standingEvents);
-  return providerId === undefined ? undefined : providerNameOf(sections, providerId);
 }

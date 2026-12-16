@@ -153,6 +153,23 @@ impl CodexExecutor {
         }
     }
 
+    /// Forgets an unsent file request. Only an open reserved a new handle. A canceled
+    /// close still needs the connection's detach to close its live handle on the executor.
+    pub(in crate::exec_relay) fn cancel_file_request(&self, line: &str) {
+        let Some(id) = MessageHead::read(line).and_then(|message| message.id) else {
+            return;
+        };
+        let request = lock(&self.client_requests).remove(id.get());
+        if let Some(ClientRequest {
+            method: ClientMethod::FileOpen,
+            relay_id: Some(handle),
+            ..
+        }) = request
+        {
+            lock(&self.file_handles).forget(&handle);
+        }
+    }
+
     /// Answers the client's request whose relay id is `id`, as compact JSON, with `message` as the
     /// executor answers a start it refuses, routed as its own refusal would be, so the request is
     /// never sent on: its connection gets it under its own id and its watcher hears it refused.

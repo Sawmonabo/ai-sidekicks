@@ -78,11 +78,11 @@ impl ClaudeSessionEstablishment {
             }
         };
         let settings = lock(&predecessor.settings).clone();
-        // The predecessor's own legs, at the level, model, advisor and style it runs with now, with
-        // the session's switch as it stands.
+        // A fork uses the predecessor's current settings, including changes made after its start.
         let legs = ClaudeSpawnBoundLegs {
             execution_posture: settings.execution_posture.clone(),
             model: settings.running_model.clone(),
+            effort: settings.effort,
             advisor: settings.advisor.clone(),
             output_style: settings.output_style.clone(),
             on_mcp_server_status: fork_legs.on_mcp_server_status,

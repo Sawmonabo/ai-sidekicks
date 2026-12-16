@@ -19,7 +19,7 @@ use crate::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_codex_service,
 };
 use crate::session::test_fixture::messages::{
-    answer_loaded_servers_reads, answer_personal_denies_reads, fork_reply, no_turns,
+    answer_loaded_servers_reads, answer_personal_permissions_reads, fork_reply, no_turns,
 };
 use crate::session::test_fixture::{TEST_THREAD, TestCodexSession, create_session_params};
 
@@ -50,6 +50,7 @@ async fn a_start_codex_runs_under_another_profile_holds_the_level_that_profile_g
     let folder = tempfile::tempdir().expect("the test makes a folder");
     let establishment = session.establishment(folder.path());
     let session_id = SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
+    session.scripted.add_session_environments(session_id);
     let params = create_session_params(session_id);
 
     let created = tokio::spawn(async move {
@@ -61,7 +62,7 @@ async fn a_start_codex_runs_under_another_profile_holds_the_level_that_profile_g
         })
     });
     let script = &mut session.scripted.script;
-    answer_personal_denies_reads(script).await;
+    answer_personal_permissions_reads(script).await;
     answer_loaded_servers_reads(script).await;
     let started = script.next_sent().await;
     assert_eq!(started["method"], "thread/start");
@@ -120,6 +121,7 @@ async fn a_start_whose_hook_rows_codex_does_not_list_lets_its_conversation_go() 
             .is_ok()
     );
     let session_id = SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
+    session.scripted.add_session_environments(session_id);
     let params = create_session_params(session_id);
 
     let created = tokio::spawn(async move { establishment.create(&params).await.map(|_| ()) });
@@ -132,6 +134,7 @@ async fn a_start_whose_hook_rows_codex_does_not_list_lets_its_conversation_go() 
             "config/read" => {
                 script.answer(&sent, &json!({"config": {}, "origins": {}, "layers": []}))
             }
+            "configRequirements/read" => script.answer(&sent, &json!({"requirements": null})),
             "thread/start" => script.answer(
                 &sent,
                 &json!({
@@ -157,7 +160,9 @@ async fn a_start_whose_hook_rows_codex_does_not_list_lets_its_conversation_go() 
         methods,
         [
             "config/read",
+            "configRequirements/read",
             "config/read",
+            "configRequirements/read",
             "config/read",
             "config/read",
             "thread/start",
@@ -264,11 +269,11 @@ async fn resume_on_second_service(
     let mut second = start_scripted_codex_service();
     second.report_version("codex-cli 0.163.0");
     second.report_process(process_id);
+    second.add_session_environments(session.task.record.session_id);
     // Attached first, as a move to a new service attaches the session before it resumes there.
     second
         .service
         .attach_session(session.task.record.inbound.clone());
-    let settings = session.task.record.thread_settings.clone();
     let script = &mut second.script;
     let mut resume_table = None;
     let service_side = async {
@@ -290,7 +295,7 @@ async fn resume_on_second_service(
                 Some("thread/resume") => {
                     assert!(has_read, "the resume is sent after its own read");
                     resume_table = Some(sent["params"]["config"]["mcp_servers"].clone());
-                    script.answer(&sent, &fork_reply(TEST_THREAD, &settings));
+                    script.answer(&sent, &fork_reply(TEST_THREAD, &sent));
                 }
                 Some("thread/turns/list") => script.answer(&sent, &no_turns()),
                 Some("thread/settings/update") if mode_answer.get("error").is_some() => {
@@ -300,6 +305,10 @@ async fn resume_on_second_service(
                     script.send(&refusal);
                 }
                 Some("thread/settings/update") => script.answer(&sent, &mode_answer),
+                Some("thread/unsubscribe") => {
+                    assert_eq!(sent["params"]["threadId"], TEST_THREAD);
+                    script.answer(&sent, &json!({"status": "unsubscribed"}));
+                }
                 Some("account/read") => script.answer(&sent, &json!({"account": null})),
                 method => panic!("the service was not asked {method:?}"),
             }
@@ -311,12 +320,13 @@ async fn resume_on_second_service(
         Arc::clone(&second.service),
         mint_runtime_binding_id(),
         function_legs,
+        false,
         || async { false },
     );
     // The registry holds the first service, so the reads of the person's denies reach its script.
     let first_script = &mut session.scripted.script;
     let resume = async {
-        let (resumed, ()) = tokio::join!(resume, answer_personal_denies_reads(first_script));
+        let (resumed, ()) = tokio::join!(resume, answer_personal_permissions_reads(first_script));
         resumed
     };
     let resumed = tokio::select! {

@@ -38,9 +38,12 @@ use sidekicks_session::run::stored_leg::read_agent_leg;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 
 /// The goal service, one for the daemon; see the module doc.
 pub(crate) struct SessionGoals {
+    /// The first unreadable sequence of each damaged session.
+    pub(crate) read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
     /// The daemon's read connections, which read the session, the agent, the lead and the leg.
     pub(crate) pool: Arc<DatabaseReadPool>,
     /// The drivers, whose capability snapshot gates a goal and whose legs carry it.
@@ -134,7 +137,14 @@ impl SessionGoals {
             return Err(not_the_lead(&row).into());
         }
         let provider = &row.binding.provider_name;
-        let leg = read_agent_leg(&self.pool, session_id, agent_id, provider.clone()).await?;
+        let leg = read_agent_leg(
+            &self.pool,
+            &*self.read_damaged_from_sequence,
+            session_id,
+            agent_id,
+            provider.clone(),
+        )
+        .await?;
         self.providers
             .check_capability(provider, DriverCapabilityFlag::SessionGoals)?;
         Ok((row, leg))
@@ -385,6 +395,7 @@ mod tests {
                 )
                 .expect("the first provider is registered");
             SessionGoals {
+                read_damaged_from_sequence: Arc::new(|_| None),
                 // The statements it prepares: the session, the agent, the lead, the run ids and
                 // the leg.
                 pool: Arc::new(DatabaseReadPool::new(self.database.path(), 8)),
@@ -521,12 +532,21 @@ mod tests {
         assert_eq!(refusal_code(cleared), RefusalCode::SessionGoalNotApplied);
     }
 
-    // A set wakes the session before the provider is asked, with the session and the goal as
-    // typed, and echoes the goal. Killed by the wake dropped or moved after the dispatch, and by
-    // the params built on another session or text.
+    #[rstest]
+    #[case::own_leg(true, None, &["wake", "set"])]
+    #[case::no_leg(false, None, &["set"])]
+    #[case::unreadable_leg(true, Some(1), &["set"])]
     #[tokio::test]
-    async fn a_goal_set_wakes_the_session_before_the_leg_carries_it() {
-        let fixture = Fixture::new();
+    async fn a_goal_set_wakes_only_a_readable_conversation_before_sending_the_goal(
+        #[case] has_leg: bool,
+        #[case] damaged_from: Option<i64>,
+        #[case] expected_calls: &[&str],
+    ) {
+        let fixture = if has_leg {
+            Fixture::new()
+        } else {
+            Fixture::never_ran()
+        };
         let expected = SetSessionGoalParams::new(fixture.session_id, GOAL.to_owned());
         let calls = Arc::clone(&fixture.calls);
         let mut driver = MockProviderDriver::new();
@@ -538,8 +558,8 @@ mod tests {
                 lock(&calls).push("set");
                 async { Ok(DriverGoalResult::Applied {}) }.boxed()
             });
-        let goals = fixture.goals(driver, true);
-
+        let mut goals = fixture.goals(driver, true);
+        goals.read_damaged_from_sequence = Arc::new(move |_| damaged_from);
         let updated = goals
             .update(SessionGoalUpdateRequest {
                 session_id: fixture.session_id,
@@ -556,37 +576,6 @@ mod tests {
                 goal: goal(),
             }
         );
-        assert_eq!(fixture.calls(), ["wake", "set"]);
-    }
-
-    // A set on a session that never ran goes once to the lead's own provider, with nothing woken,
-    // since that provider opens the session's process for it. Killed by refusing a session with no
-    // leg, and by a wake on that path.
-    #[tokio::test]
-    async fn a_goal_set_on_a_session_that_never_ran_reaches_the_leads_provider_unwoken() {
-        let fixture = Fixture::never_ran();
-        let expected = SetSessionGoalParams::new(fixture.session_id, GOAL.to_owned());
-        let calls = Arc::clone(&fixture.calls);
-        let mut driver = MockProviderDriver::new();
-        driver
-            .expect_set_session_goal()
-            .withf(move |params| *params == expected)
-            .times(1)
-            .returning(move |_| {
-                lock(&calls).push("set");
-                async { Ok(DriverGoalResult::Applied {}) }.boxed()
-            });
-        let goals = fixture.goals(driver, true);
-
-        goals
-            .update(SessionGoalUpdateRequest {
-                session_id: fixture.session_id,
-                agent_id: fixture.lead,
-                goal: goal(),
-            })
-            .await
-            .expect("the provider takes the goal");
-
-        assert_eq!(fixture.calls(), ["set"]);
+        assert_eq!(fixture.calls(), expected_calls);
     }
 }

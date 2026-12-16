@@ -49,7 +49,8 @@ interface AgentProviderBinding {
   providerName: ProviderId;
   modelId: string;
   providerAccountId: ProviderAccountId | null; // null = follow the provider's current account — the one marked `Default`, which `provider.account.current.update` moves — resolved AT THE MOMENT THE RUN STARTS and followed when the mark moves. Deliberately not a foreign key: a definition may name an account that is later removed, and that must surface as a typed resolution refusal the person can act on, not as a delete-time cascade that silently rewrites the definition
-  effort: string | null; // null = the driver's default. Validated at RESOLUTION against the target model's driver-reported `effortLevels` — never against a hardcoded list, and never at save, because the vocabulary belongs to the model a run actually binds
+  // Pass a saved level through unchanged. The provider reports the level it applies.
+  effort: string | null; // null leaves the choice to the driver
   outputSpeed?: string; // set on a running agent's binding through agent.config.update; a saved definition's bindings leave it absent, because the editor authors no speed
   // The values of the session options the binding's driver declares, at most one per option id; an
   // option left out keeps the provider's own value. Set on a running agent's binding through

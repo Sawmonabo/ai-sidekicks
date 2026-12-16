@@ -1,8 +1,8 @@
 //! The machine's settings file, read and written by the daemon, its only writer. Every read goes to
 //! disk, so the daemon holds no copy that could drift from the file, and a file broken while the
-//! daemon runs is found at its next read. Every write also writes the same bytes to the file's last
-//! good copy beside it. A missing file reads as the defaults and is written with them, with nothing
-//! for the window to say. A broken file, one that is not JSON or that the schema refuses, is kept
+//! daemon runs is found at its next read. Each save also writes the same bytes to the file's last
+//! good copy beside it. A missing file gets the defaults without touching that copy or announcing
+//! a repair. A broken file, one that is not JSON or that the schema refuses, is kept
 //! beside it with `.bad` after its name, and the last good copy is put back in its place, or the
 //! defaults when the copy is missing or broken too; the repair, naming which, is carried on every
 //! reading until the next change is written, so the window can say it happened. The file is
@@ -42,7 +42,7 @@ use tokio::sync::watch;
 // Readable and writable by the person alone: an environment row's value can carry a proxy's
 // credentials.
 const SETTINGS_FILE_MODE: u32 = 0o600;
-// Added to the file's name: the copy of the file every successful write leaves beside it.
+// Added to the file's name for the copy each save leaves beside it.
 const LAST_GOOD_COPY_EXTENSION: &str = "last-good";
 // Added to the file's name: the broken file a repair keeps beside it, replacing an older one.
 const BROKEN_FILE_EXTENSION: &str = "bad";
@@ -67,7 +67,7 @@ pub(crate) enum MachineSettingsFileError {
 /// The settings file with its read, write and repair rules.
 pub(crate) struct MachineSettingsFile {
     file_path: PathBuf,
-    /// The copy each successful write leaves beside the file, which a repair puts back.
+    /// The copy each save leaves beside the file, which a repair puts back.
     last_good_copy_path: PathBuf,
     /// Where a repair keeps the broken file.
     broken_file_path: PathBuf,
@@ -259,8 +259,13 @@ impl MachineSettingsFile {
             Ok(file_text) => file_text,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
                 let settings = MachineSettings::default();
-                let reading = match self.write_repair(None, &settings, true).await {
-                    RepairWrite::Written => reading_of(settings, repair.as_ref()),
+                let reading = match self.write_repair(None, &settings, false).await {
+                    RepairWrite::Written => {
+                        *repair = None;
+                        let reading = reading_of(settings, None);
+                        self.announce(&reading);
+                        reading
+                    }
                     RepairWrite::Failed { is_first } => {
                         self.unwritten_repair(settings, repair, is_first)
                     }
@@ -571,8 +576,8 @@ mod tests {
 
     use rstest::rstest;
     use sidekicks_contracts::machine::settings::{
-        MachineSettings, MachineSettingsChange, ProviderKnobs, SettingsFileRepairCause,
-        SettingsFileRepairSource,
+        CommitTextModel, MachineSettings, MachineSettingsChange, ProviderKnobs,
+        SettingsFileRepairCause, SettingsFileRepairSource,
     };
     use sidekicks_contracts::provider::id::ProviderId;
     use sidekicks_contracts::wire::integer::SafeInt;
@@ -624,6 +629,13 @@ mod tests {
         file.update(MachineSettingsChange::UpdatesAutomatic(false))
             .await
             .expect("the change is written");
+        let mut watched = file.watch().await.expect("the saved file reads");
+        std::fs::remove_file(&file_path).expect("the saved file is removed");
+        let missing = file.read().await.expect("the missing file reads");
+        assert_eq!(missing.settings, MachineSettings::default());
+        assert_eq!(missing.repair, None);
+        assert_eq!(*watched.borrow_and_update(), missing.settings);
+        // Breaking the defaults written for a missing file still recovers the person's last save.
         std::fs::write(&file_path, "{ not json").expect("the broken file is written");
         if is_copy_broken {
             std::fs::write(&copy_path, "{ not json either").expect("the broken copy is written");
@@ -650,7 +662,6 @@ mod tests {
 
         let second = file.read().await.expect("the repaired file reads");
         assert_eq!(second.repair, Some(repair));
-        let mut watched = file.watch().await.expect("the repaired file reads");
         assert_eq!(*watched.borrow_and_update(), kept);
 
         let settings = file
@@ -691,6 +702,13 @@ mod tests {
         });
         std::fs::write(&file_path, held.to_string()).expect("the file is written");
         let file = MachineSettingsFile::new(file_path.clone());
+        let pick: CommitTextModel = serde_json::from_value(serde_json::json!({
+            "provider": "listed-provider", "modelId": "paired", "largerWindow": true
+        }))
+        .expect("a larger window choice");
+        file.update(MachineSettingsChange::CommitTextModel(Some(pick.clone())))
+            .await
+            .expect("the choice is saved");
         let before = file.read().await.expect("the file reads");
         assert_eq!(before.repair, None);
         let before = serde_json::to_value(before.settings).expect("settings serialize");
@@ -732,5 +750,22 @@ mod tests {
                 );
             }
         }
+
+        let reopened = MachineSettingsFile::new(file_path);
+        let reading = reopened
+            .read()
+            .await
+            .expect("the new reader opens the file");
+        assert_eq!(reading.settings.commit_text_model, Some(pick));
+        reopened
+            .update(MachineSettingsChange::CommitTextModel(None))
+            .await
+            .expect("Automatic is saved");
+        let automatic = file
+            .read()
+            .await
+            .expect("the original reader sees the change");
+        assert_eq!(automatic.repair, None);
+        assert_eq!(automatic.settings.commit_text_model, None);
     }
 }

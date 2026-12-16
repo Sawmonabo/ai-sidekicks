@@ -5,12 +5,12 @@
 use rstest::rstest;
 use serde_json::{Value, json};
 use sidekicks_contracts::run::state::RunState;
-use sidekicks_provider::driver::session_control::ProviderTurnAnswer;
+use sidekicks_provider::driver::session_control::{DriverResumeResult, ProviderTurnAnswer};
 use sidekicks_provider::driver::test_registry::new_run_id;
 
 use super::adoption::{
-    ADOPTED_THREAD, AdoptionScript, CONTINUATION_TURN, CUT_TURN, ROOT_TURN, adopt, cut_turn_end,
-    lead_run, turn_ends,
+    ADOPTED_THREAD, AdoptionScript, CONTINUATION_TURN, CUT_TURN, REFRESHED_THREAD, ROOT_TURN,
+    adopt, cut_turn_end, lead_run, turn_ends,
 };
 use crate::session::test_fixture::TestCodexSession;
 
@@ -24,13 +24,15 @@ use crate::session::test_fixture::TestCodexSession;
 #[rstest]
 #[case::listed_interrupted(
     json!([{"id": CUT_TURN, "items": [], "status": "interrupted", "rootTurnId": ROOT_TURN}]),
-    Some(ROOT_TURN)
+    Some(ROOT_TURN),
+    false
 )]
-#[case::not_listed(json!([]), None)]
+#[case::unlisted_on_loaded_thread(json!([]), None, true)]
 #[tokio::test(start_paused = true)]
 async fn a_lead_run_its_services_end_cut_continues_in_one_turn_of_codexs_words(
     #[case] listed_turns: Value,
     #[case] root_turn_id: Option<&str>,
+    #[case] is_loaded: bool,
 ) {
     let mut session = TestCodexSession::start().await;
     let run_id = new_run_id();
@@ -38,10 +40,13 @@ async fn a_lead_run_its_services_end_cut_continues_in_one_turn_of_codexs_words(
     let adoption = adopt(
         &mut session,
         vec![lead_run(run_id, RunState::Running)],
-        AdoptionScript::unloaded(
-            listed_turns,
-            json!({"turn": {"id": CONTINUATION_TURN, "items": [], "status": "inProgress"}}),
-        ),
+        AdoptionScript {
+            is_loaded,
+            ..AdoptionScript::unloaded(
+                listed_turns,
+                json!({"turn": {"id": CONTINUATION_TURN, "items": [], "status": "inProgress"}}),
+            )
+        },
     )
     .await;
 
@@ -49,7 +54,16 @@ async fn a_lead_run_its_services_end_cut_continues_in_one_turn_of_codexs_words(
         panic!("one turn is sent: {:?}", adoption.turn_starts);
     };
     let params = &turn_start["params"];
-    assert_eq!(params["threadId"], ADOPTED_THREAD);
+    let expected = if is_loaded {
+        REFRESHED_THREAD
+    } else {
+        ADOPTED_THREAD
+    };
+    assert_eq!(params["threadId"], expected);
+    let DriverResumeResult::Resumed { resume_handle, .. } = &adoption.result else {
+        panic!("the continuation has a resume handle");
+    };
+    assert_eq!(resume_handle.as_str(), expected);
     assert_eq!(
         params["input"][0]["text"],
         "The server restarted and interrupted the previous turn. Continue the unfinished work \

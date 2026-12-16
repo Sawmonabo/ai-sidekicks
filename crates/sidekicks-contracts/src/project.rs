@@ -14,7 +14,8 @@ use crate::free_form_string::FilesystemPath;
 use crate::internal::branded::branded_uuid_id;
 use crate::machine::settings::{BranchNamePattern, BranchNamePatternChange, EnvironmentRow};
 use crate::place::Place;
-use crate::repo::mount::RepoMountId;
+use crate::release_manifest::Sha256Hex;
+use crate::repo::mount::{RepoMountId, VcsType};
 use crate::session::id::SessionId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::integer::{BoundedInt, SafeInt};
@@ -108,6 +109,14 @@ pub struct ProjectListEntry {
     #[serde(deserialize_with = "nullable")]
     #[schemars(with = "NullableSchema<RepoMountId>")]
     pub repo_mount_id: Option<RepoMountId>,
+    /// The attached folder's version control, absent until the clone attaches.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "VcsType")]
+    pub vcs_type: Option<VcsType>,
     /// Its name.
     pub name: ProjectName,
     /// Its folder, in its place's own form.
@@ -120,6 +129,14 @@ pub struct ProjectListEntry {
     #[serde(deserialize_with = "nullable")]
     #[schemars(with = "NullableSchema<SessionId>")]
     pub running_session_id: Option<SessionId>,
+    /// Identifies the runs holding the project's folders, absent while none is held.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Sha256Hex")]
+    pub active_runs_digest: Option<Sha256Hex>,
     /// How many of its sessions are running, waiting on the person and done.
     pub session_tally: ProjectSessionTally,
     /// Its setup steps.

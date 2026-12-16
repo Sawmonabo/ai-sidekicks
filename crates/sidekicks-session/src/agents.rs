@@ -3,5 +3,6 @@
 //! own write and rebuilt from the log; and the one switch each agent has pending, the daemon's own
 //! column, which a rebuild keeps.
 
+pub mod entry;
 pub mod projection;
 pub mod schema;

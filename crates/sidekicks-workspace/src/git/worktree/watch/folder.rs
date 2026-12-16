@@ -23,6 +23,8 @@ use sidekicks_std::missing_entry::is_missing_entry;
 use sidekicks_std::scheduler::{JobCondition, ScheduledJobHandle};
 use tokio::sync::{Notify, watch};
 
+use sidekicks_contracts::repo::mount::VcsType;
+
 use super::branch_write_back::BranchWriteBack;
 use super::held_tree::{HeldTree, TreeWhereabouts, follow_tree, hold_tree};
 use super::ignored_paths::{
@@ -162,6 +164,7 @@ struct SlowTick {
 enum FolderEvent {
     Tree(Option<FileWatchNotice>),
     GitFolder(Option<FileWatchNotice>),
+    GitAdded,
     Raise,
     Rearm,
     Tick,
@@ -182,6 +185,23 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
     // changed while nothing watched; answers the tree when it reads clean, `ready` or `merged`,
     // whose merged check waits until the start is answered.
     async fn start(&mut self) -> Result<Option<CleanTree>, FolderStartError> {
+        if self.target.vcs_type == VcsType::None {
+            self.coverage = Some((IgnoredPaths::default(), TreeCoverage::plain()));
+            self.start_tree_watch().await;
+            self.branch
+                .check(&self.shared, &self.folder.key, &self.target)
+                .await;
+            // Close the gap between the mount read and the watch's first notice.
+            match tokio::fs::try_exists(self.folder.key.join(GIT_ENTRY_NAME)).await {
+                Ok(false) => {}
+                Ok(true) => self.announce_repository_change(),
+                Err(error) => {
+                    tracing::warn!(%error, "a plain project's .git entry could not be checked");
+                    self.announce_repository_change();
+                }
+            }
+            return Ok(None);
+        }
         let git = &self.shared.deps.git;
         let place = self.target.place.as_ref();
         let key = self.folder.key.clone();
@@ -244,6 +264,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                 biased;
                 notice = next_notice(self.tree_watch.watch_mut()) => FolderEvent::Tree(notice),
                 notice = next_notice(self.git_watch.as_mut()) => FolderEvent::GitFolder(notice),
+                () = self.signals.git_added.notified(), if self.target.vcs_type == VcsType::None => FolderEvent::GitAdded,
                 () = self.signals.raise.notified() => FolderEvent::Raise,
                 () = self.signals.rearm.notified() => FolderEvent::Rearm,
                 // A pending change goes out before the next tick is taken; its wake-up waits.
@@ -254,6 +275,11 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
             match event {
                 FolderEvent::Tree(notice) => self.take_tree_notice(notice).await,
                 FolderEvent::GitFolder(notice) => self.take_git_folder_notice(notice).await,
+                FolderEvent::GitAdded => {
+                    self.target.vcs_type = VcsType::Git;
+                    self.stop_tree_watch();
+                    self.rearm().await;
+                }
                 FolderEvent::Raise => self.is_raise_pending = true,
                 FolderEvent::Rearm => self.rearm().await,
                 FolderEvent::Tick => self.take_tick().await,
@@ -324,7 +350,10 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
             let Ok(relative_path) = path.strip_prefix(&root) else {
                 continue;
             };
-            if is_git_pointer(relative_path) {
+            if is_git_pointer(relative_path)
+                || self.target.vcs_type == VcsType::None
+                    && relative_path.starts_with(GIT_ENTRY_NAME)
+            {
                 self.announce_repository_change();
                 continue;
             }
@@ -335,6 +364,9 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
             return;
         }
         self.is_raise_pending = true;
+        if self.target.vcs_type == VcsType::None {
+            return;
+        }
         if !is_ignore_read_due {
             is_ignore_read_due = has_a_folder(changed).await;
         }
@@ -388,6 +420,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
     // the first sets the baseline only, and a failed read keeps it.
     async fn take_tick(&mut self) {
         let digest = read_status_digest(
+            self.target.vcs_type,
             &self.shared.deps.git,
             self.target.place.as_ref(),
             &self.folder.key,
@@ -395,6 +428,15 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         .await;
         match digest {
             Ok(digest) => {
+                if self.target.vcs_type == VcsType::None {
+                    let entry = self.folder.key.join(GIT_ENTRY_NAME);
+                    if digest
+                        .binary_search_by(|(path, _)| path.cmp(&entry))
+                        .is_ok()
+                    {
+                        self.announce_repository_change();
+                    }
+                }
                 let tick = self
                     .tick
                     .as_mut()
@@ -714,6 +756,9 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
 
     // Takes the folder exclusively, since what it keeps is not shared across threads.
     async fn check_uncommitted_work(&mut self) -> Option<CleanTree> {
+        if self.target.vcs_type == VcsType::None {
+            return None;
+        }
         check_uncommitted_work(&self.shared, &self.folder.key, &self.target).await
     }
 

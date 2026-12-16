@@ -20,11 +20,12 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
 use tokio_tungstenite::tungstenite::http::{HeaderValue, header};
 use tokio_tungstenite::{MaybeTlsStream, WebSocketStream};
+use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
 use super::endpoint::RelayEndpoint;
-use super::executor::CodexExecutor;
-use super::session_environments::SessionEnvironment;
+use super::executor::{CodexExecutor, RelayConnectionId};
+use super::session_environments::{SessionEnvironment, SessionEnvironmentKind};
 use super::{CodexExecRelay, CodexExecRelayDependencies, CodexThreadSessions, RelayedThread};
 
 mod acts;
@@ -69,6 +70,21 @@ struct ListeningRelay {
     url: String,
     // The authorization header that presents the relay's token.
     presented: String,
+}
+
+impl CodexExecRelay {
+    /// Records the environments a scripted service already added for a live session.
+    pub(crate) fn record_test_environments(&self, session_id: SessionId) {
+        let mut environments = lock(&self.session_environments);
+        for kind in [
+            super::SessionEnvironmentKind::Conversation,
+            super::SessionEnvironmentKind::Copy,
+        ] {
+            environments
+                .entry(SessionEnvironment { session_id, kind })
+                .or_insert_with(|| Arc::new(tokio::sync::OnceCell::new_with(Some(()))));
+        }
+    }
 }
 
 impl FakeExecutor {
@@ -163,15 +179,41 @@ fn relay_reporting_to(
     CodexExecRelay::new(dependencies, thread_sessions, Arc::new(|| {}))
 }
 
+// The dispatch side of an admitted conversation, without a real-time socket.
+async fn conversation(
+    relay: &CodexExecRelay,
+    session_id: SessionId,
+) -> (
+    Arc<CodexExecutor>,
+    RelayConnectionId,
+    mpsc::Receiver<String>,
+    FakeExecutor,
+) {
+    let (executor, fake) = initialized_executor().await;
+    relay.take_executor(executor);
+    let conversation = SessionEnvironment {
+        session_id,
+        kind: SessionEnvironmentKind::Conversation,
+    };
+    let (client, received) = mpsc::channel(16);
+    let (executor, connection) = relay
+        .attach_client(
+            client,
+            CancellationToken::new(),
+            conversation.environment_id().into(),
+            Some(conversation),
+        )
+        .expect("an executor runs");
+    (executor, connection, received, fake)
+}
+
 // A relay for `session_id` in `folder` over an initialized fake executor, listening with the
 // service's own environment admitted by a fresh token.
 async fn listening_relay(session_id: SessionId, folder: &Path) -> ListeningRelay {
     let relay = relay_for(session_id, folder);
     let (executor, fake) = initialized_executor().await;
     relay.take_executor(executor);
-    let endpoint = RelayEndpoint::listen(Arc::downgrade(&relay))
-        .await
-        .expect("the relay listens");
+    let endpoint = RelayEndpoint::listen(Arc::downgrade(&relay)).expect("the relay listens");
     *lock(&relay.endpoint) = Some(endpoint);
     let (url, presented) = admitted_environment(&relay, None);
     ListeningRelay {

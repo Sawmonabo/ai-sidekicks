@@ -12,7 +12,6 @@ use std::time::Duration;
 use futures::FutureExt;
 use serde_json::Value;
 use sidekicks_contracts::command::ExitCode;
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::run::control::{ProcessExit, ProcessExitWithCode};
@@ -148,10 +147,7 @@ pub(crate) fn binding_id(name: &str) -> RuntimeBindingId {
 /// The posture every scripted session runs at, Ask: its create's, its live session's and a daemon
 /// turn's admission's.
 pub(crate) fn scripted_posture() -> ExecutionPosture {
-    compose_execution_posture(
-        PermissionLevel::Ask,
-        FilesystemPath::new("/".to_owned()).expect("the root is a path"),
-    )
+    compose_execution_posture(PermissionLevel::Ask, None)
 }
 
 /// The shared services [`test_driver_services`] gives, with Claude Code's own reserved names and
@@ -491,7 +487,7 @@ pub(crate) async fn settle() {
 
 /// Awaits `wait` for at most `bound` of real time, `None` once that passes first. A paused clock
 /// is no bound on work outside the runtime: it jumps to its next timer while a thread outside the
-/// runtime works, the spawner's among them, where a session's start checks its command sandbox.
+/// runtime works.
 pub(crate) async fn await_within_wall_clock<Answer>(
     bound: Duration,
     wait: impl Future<Output = Answer>,

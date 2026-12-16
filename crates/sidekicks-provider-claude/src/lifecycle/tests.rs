@@ -8,6 +8,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
     RunOpening, RunOpeningItem, StartRunParams,
 };
 use sidekicks_provider::driver::test_registry::new_agent_id;
+use sidekicks_provider::outbound_text::OutboundTextOrigin;
 
 use crate::session::scripted::binding_id;
 
@@ -45,6 +46,10 @@ fn start_params(session_id: SessionId, run_id: RunId) -> StartRunParams {
                 skills: Vec::new(),
             },
         },
+        origin: OutboundTextOrigin::HumanText,
+        model: None,
+        larger_window: None,
+        effort: None,
         conversation_history: None,
         output_speed: None,
         options: Vec::new(),

@@ -180,22 +180,20 @@ pub trait StoredSessionPosture: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<ExecutionPosture>, Box<dyn Error + Send + Sync>>>;
 }
 
-/// The posture a session's process runs at at `level` in the repository whose git folder, the
-/// common one for a linked worktree, is `git_folder`: at Sandboxed that folder is writable, its
-/// `hooks` and `config` aside, so a commit from a linked worktree lands; no other level names a
-/// writable root.
+/// Composes a session's posture at `level`. Sandboxed adds the common git folder for
+/// commits when present, while a plain project needs no extra writable root.
 pub fn compose_execution_posture(
     level: PermissionLevel,
-    git_folder: FilesystemPath,
+    git_folder: Option<FilesystemPath>,
 ) -> ExecutionPosture {
     compose_folderless_posture(level).unwrap_or_else(|| ExecutionPosture::Sandboxed {
         credential_policy_ref: curated_policy_ref(),
-        writable_roots: vec![git_folder],
+        writable_roots: git_folder.into_iter().collect(),
     })
 }
 
-/// The posture a session's process runs at at `level` where that posture names no folder; `None`
-/// at Sandboxed, whose posture [`compose_execution_posture`] builds on the repository's git folder.
+/// Returns the posture for a level that needs no workspace lookup. Sandboxed must first
+/// distinguish a plain project from a Git mount with an unavailable repository.
 pub fn compose_folderless_posture(level: PermissionLevel) -> Option<ExecutionPosture> {
     let credential_policy_ref = curated_policy_ref();
     match level {

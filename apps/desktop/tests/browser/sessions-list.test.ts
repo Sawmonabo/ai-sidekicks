@@ -64,7 +64,9 @@ describe("the sessions list", () => {
     expect(button.getAttribute("aria-expanded")).toBe("false");
 
     await pressSessionsListChord(mounted.ownerWindow);
-    expect(trackListName(mounted)).toBe("Sessions list");
+    const ownerDocument = mounted.ownerWindow.document;
+    expect(trackListName(mounted)).toBe("Sessions");
+    expect(ownerDocument.activeElement?.getAttribute("aria-label")).toBe("Search sessions");
     expect(button.getAttribute("aria-expanded")).toBe("true");
     expect(button.getAttribute("aria-controls")).toBe(
       mounted.ownerWindow.document.querySelector(".meridian-frame__sessions-track section")?.id,
@@ -76,6 +78,7 @@ describe("the sessions list", () => {
       await crossMacrotaskBoundary();
     });
     expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(ownerDocument.activeElement).toBe(button);
     expect(mounted.ownerWindow.location.hash).toBe(WORKFLOWS_HASH);
 
     await act(async () => {
@@ -85,6 +88,14 @@ describe("the sessions list", () => {
     expect(button.getAttribute("aria-expanded")).toBe("true");
     await pressSessionsListChord(mounted.ownerWindow);
     expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(ownerDocument.activeElement).toBe(button);
     expect(mounted.ownerWindow.location.hash).toBe(WORKFLOWS_HASH);
+
+    const isMac = HOST_KEYBOARD_CONVENTION.applicationModifier === "Meta";
+    fireEvent.keyDown(button, { key: "n", code: "KeyN", metaKey: isMac, ctrlKey: !isMac });
+    expect(ownerDocument.activeElement?.textContent).toContain("Just chat");
+    fireEvent.keyDown(ownerDocument.activeElement!, { key: "Escape" });
+    expect(button.getAttribute("aria-expanded")).toBe("false");
+    expect(ownerDocument.activeElement).toBe(button);
   });
 });

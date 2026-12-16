@@ -90,7 +90,13 @@ async fn hold_with_a_running_command(scripted: &mut ScriptedCodexService) {
     let service = Arc::clone(&scripted.service);
     let held = tokio::spawn(async move {
         release
-            .let_go(&service, THREAD.to_owned(), session_id, None)
+            .let_go(
+                &service,
+                THREAD.to_owned(),
+                session_id,
+                test_provider_account_id(),
+                crate::session::test_fixture::test_thread_settings(),
+            )
             .await;
     });
     let list = scripted

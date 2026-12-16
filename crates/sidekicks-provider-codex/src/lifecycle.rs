@@ -95,6 +95,7 @@ mod effects;
 mod inspector;
 pub(super) mod intake;
 pub(crate) mod kept_turns;
+mod lead;
 pub(super) mod naming;
 mod runs;
 mod service_events;
@@ -293,7 +294,14 @@ impl CodexDriver {
             .take_drain()
             .expect("a new register's drain is untaken");
         export_tasks.spawn(drain.run(export_tasks.clone()));
+        let compaction_limits = Arc::new(CodexCompactionLimits::new(
+            Arc::clone(&services.pool),
+            Arc::clone(&services.ports.database_writer),
+            tasks.clone(),
+        ));
+        let model_windows = Arc::new(CodexModelWindowCache::new(Arc::clone(&compaction_limits)));
         let dependencies = Arc::new(CodexServiceDependencies {
+            model_windows: Arc::clone(&model_windows),
             spawner: services.spawner.clone(),
             provider_services: Arc::clone(&services.provider_services),
             processes: Arc::clone(&services.processes),
@@ -340,7 +348,9 @@ impl CodexDriver {
         );
         let slots = Arc::new(CodexSessionSlots::new());
         let config_forks = Arc::new(CodexConfigForks::new(Arc::clone(&slots), tasks.clone()));
-        let views = Arc::new(CodexSessionViews::default());
+        let views = Arc::new(CodexSessionViews::new(Arc::clone(
+            &services.ports.binding_reports,
+        )));
         let source_views = Arc::clone(&views);
         let provider_commands = CodexProviderCommandCache::new(
             Arc::clone(&services.ports.server_prompts),
@@ -370,11 +380,6 @@ impl CodexDriver {
             &stopped_helpers,
             &call_checks,
         )));
-        let compaction_limits = Arc::new(CodexCompactionLimits::new(
-            Arc::clone(&services.pool),
-            Arc::clone(&services.ports.database_writer),
-            tasks.clone(),
-        ));
         Self {
             base_environment: Arc::clone(&services.base_environment),
             reserved_names: Arc::clone(&services.reserved_names),
@@ -411,7 +416,7 @@ impl CodexDriver {
             run_routes,
             provider_commands,
             views,
-            model_windows: Arc::new(CodexModelWindowCache::new(Arc::clone(&compaction_limits))),
+            model_windows,
             compaction_limits,
             rate_limits_read: Mutex::default(),
             rate_limits,

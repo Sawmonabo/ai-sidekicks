@@ -19,6 +19,10 @@ use crate::session::transport::declarations::{
 #[derive(Default, Deserialize)]
 struct InitializeReply {
     #[serde(default, deserialize_with = "read_lenient")]
+    sandbox_enabled: Option<bool>,
+    #[serde(default, deserialize_with = "read_lenient")]
+    current_permission_mode: Option<String>,
+    #[serde(default, deserialize_with = "read_lenient")]
     models: Option<LenientList<ModelRow>>,
     #[serde(default, deserialize_with = "read_lenient")]
     available_output_styles: Option<LenientList<String>>,
@@ -122,6 +126,10 @@ pub(crate) fn read_claude_initialize_declaration(
         });
     }
     ClaudeInitializeDeclaration {
+        sandbox_enabled: reply.sandbox_enabled,
+        current_permission_mode: reply
+            .current_permission_mode
+            .and_then(|mode| mode.parse().ok()),
         fast_mode: ClaudeFastModeDeclaration {
             fast_mode_state: filter_non_empty(reply.fast_mode_state),
             fast_mode_disabled_reason: filter_non_empty(reply.fast_mode_disabled_reason),
@@ -189,13 +197,5 @@ fn listed_command_rows(commands: Option<LenientList<CommandRow>>) -> Vec<ClaudeL
                 argument_hint: filter_non_empty(command.argument_hint),
             })
         })
-        .collect()
-}
-
-/// The names of the commands `reply` lists.
-pub(crate) fn read_claude_listed_commands(reply: Option<&RawValue>) -> HashSet<String> {
-    read_claude_listed_command_rows(reply)
-        .into_iter()
-        .map(|command| command.name)
         .collect()
 }

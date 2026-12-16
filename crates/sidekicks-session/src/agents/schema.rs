@@ -49,8 +49,8 @@ CREATE TABLE agents (
   options                     TEXT,  -- the session options set, a JSON list of {id, value}
   output_speed                TEXT,  -- the output speed picked; NULL for the provider's default
   larger_window               INTEGER, -- the larger window in tokens; NULL for the model's default
-  instructions                TEXT,  -- the instructions as applied, from its saved definition
-  resolved_from_definition_id TEXT,  -- the saved definition it was resolved from, never a key
+  resolved_configuration      TEXT,  -- the saved definition as resolved at birth, in JSON
+  ancestry                    TEXT NOT NULL DEFAULT '[]',  -- the chain from lead to parent
   -- NULL, or the JSON of the switch accepted and not applied, with its device and its interrupt's
   -- dispatch.
   pending_switch              TEXT,

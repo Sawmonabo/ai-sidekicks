@@ -7,15 +7,18 @@ use serde::{Deserialize, Serialize};
 use super::hand_back::QueueItemHandBackReason;
 use super::{
     MessageText, PlanMessage, QueueItemId, QueueItemNotDeliveredReason, QueueItemState,
-    queue_item_by_state,
+    QueuedSkillPick, queue_item_by_state,
 };
+use crate::agent::definition::binding::ProviderToken;
 use crate::agent::tree::ChildHandle;
 use crate::artifacts::attachment_reference::MessageAttachmentSummary;
 use crate::jsonrpc::streaming::stream_frame;
+use crate::repo::mount::WorkspaceId;
 use crate::session::controls::methods::SessionReviewTarget;
 use crate::session::event_cursor::EventCursor;
 use crate::session::id::SessionId;
 use crate::wire::Never;
+use crate::wire::id::ClientUuid;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 
@@ -56,6 +59,14 @@ macro_rules! queue_item_summary_by_state {
             $name {
                 /// The item.
                 id: QueueItemId,
+                /// The client's send key in this session, absent on daemon sends.
+                #[serde(
+                    default,
+                    skip_serializing_if = "Option::is_none",
+                    deserialize_with = "crate::wire::present"
+                )]
+                #[schemars(with = "ClientUuid")]
+                client_idempotency_key: Option<ClientUuid>,
                 /// Its place in its queue's order, lowest first.
                 position: SafeInt<0>,
                 $($members)*
@@ -80,6 +91,30 @@ queue_item_summary_by_state! {
     QueueMessageSummary {
         /// The words; blank on a message of files alone.
         content: MessageText,
+        /// The person's original skill picks, in composer order.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Vec<QueuedSkillPick>")]
+        skills: Option<Vec<QueuedSkillPick>>,
+        /// The speed selected for this message alone.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "ProviderToken")]
+        output_speed_for_turn: Option<ProviderToken>,
+        /// The workspace selected for the turn.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WorkspaceId")]
+        workspace_id: Option<WorkspaceId>,
         /// Each of the message's files in staging order as the daemon holds it, or marked where its
         /// stored copy no longer reads.
         #[serde(

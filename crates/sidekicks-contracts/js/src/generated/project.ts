@@ -5,7 +5,8 @@
 
 import type { BranchNamePattern, EnvironmentRow } from "./machine/settings.js";
 import type { Place } from "./place.js";
-import type { RepoMountId } from "./repo/mount.js";
+import type { Sha256Hex } from "./release-manifest.js";
+import type { RepoMountId, VcsType } from "./repo/mount.js";
 import type { SessionId } from "./session/id.js";
 
 /** The longest project name the daemon keeps. */
@@ -79,6 +80,10 @@ export interface ProjectListEntry {
    */
   repoMountId: RepoMountId | null;
   /**
+   * The attached folder's version control, absent until the clone attaches.
+   */
+  vcsType?: VcsType;
+  /**
    * Its name.
    */
   name: string;
@@ -98,6 +103,10 @@ export interface ProjectListEntry {
    * A session with an agent running anywhere in the project, or `null`.
    */
   runningSessionId: SessionId | null;
+  /**
+   * Identifies the runs holding the project's folders, absent while none is held.
+   */
+  activeRunsDigest?: Sha256Hex;
   /**
    * How many of its sessions are running, waiting on the person and done.
    */

@@ -31,7 +31,8 @@ import { ComposerHeldDraft } from "../../held-draft/holder.js";
 import { useComposerCommandLineHandlers } from "../../command-list/hooks/useComposerCommandLineHandlers.js";
 import { useFollowedSessionContext } from "../../hooks/useFollowedSessionContext.js";
 import { useServeComposerRequests } from "../../hooks/useServeComposerRequests.js";
-import { useComposerSendController } from "../hooks/useComposerSendController.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { draftLineCaretIn, useComposerSendController } from "../hooks/useComposerSendController.js";
 import { composerDraftKey } from "../draft-key.js";
 import type { ComposerSendCalls } from "../send/dispatch.js";
 import type { WorkflowStartOperations } from "../../command-list/workflow/start-from-line.js";
@@ -129,14 +130,15 @@ function LineAndSend(props: {
   const [heldDraft] = useState(
     () => new ComposerHeldDraft({ draftStore, draftKey: composerDraftKey(sessionStore.sessionId) }),
   );
+  const lineCaret = draftLineCaretIn(region, useClock());
   const controller = useComposerSendController({
     ...props.composerProps,
     calls: props.calls,
     commandLineHandlers,
     heldDraft,
-    region,
+    lineCaret,
   });
-  useServeComposerRequests(sessionStore, draftStore, heldDraft, async () => undefined);
+  useServeComposerRequests(sessionStore, draftStore, heldDraft, async () => undefined, lineCaret);
   return (
     <section ref={region}>
       <DraftLine

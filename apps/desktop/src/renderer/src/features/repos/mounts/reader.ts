@@ -4,8 +4,8 @@
 // interval. The order is forced by the wire: `repo.mountList` lists every folder the service can
 // reach, not one session's, and carries no `health`, so a session's mounts are learned from its
 // listed workspaces, then read once per distinct mount (the only read carrying `health`), then
-// worktree status once per distinct project those mounts belong to; a chat's managed mount belongs
-// to no project and has no worktrees. A rejected call ends the pass: its cause goes to the window's
+// worktree status once per distinct Git project. Chats and plain projects have no worktrees.
+// A rejected call ends the pass: its cause goes to the window's
 // diagnostic capture, the reading returns to where it stood before the pass, and the session's
 // failed dependent reads hold this reader until a pass succeeds, so the line under the session
 // header says the window could not catch up. The state is not in the session store because a mount
@@ -198,8 +198,8 @@ export class RepoMountsReader implements ReadTriggerTarget {
 
   /**
    * The section's whole reading: the listed workspaces, one mount read per distinct mount and one
-   * worktree read per distinct project. The round's signal reaches
-   * each read, so an abandoned pass costs only the pre-send check per remaining call.
+   * worktree read per distinct Git project. The round's signal reaches each read, so an
+   * abandoned pass costs only the pre-send check per remaining call.
    */
   async #readSection(round: ReadRound): Promise<void> {
     const { workspaces } = await this.#operations.listWorkspaces(this.#sessionId, round.signal);
@@ -224,7 +224,11 @@ export class RepoMountsReader implements ReadTriggerTarget {
     const worktrees: WorktreeStatusRecord[] = [];
     const seenProjectIds = new Set<ProjectId>();
     for (const mount of mounts) {
-      if (mount.origin.kind === "managed" || seenProjectIds.has(mount.origin.projectId)) {
+      if (
+        mount.vcsType !== "git" ||
+        mount.origin.kind === "managed" ||
+        seenProjectIds.has(mount.origin.projectId)
+      ) {
         continue;
       }
       seenProjectIds.add(mount.origin.projectId);

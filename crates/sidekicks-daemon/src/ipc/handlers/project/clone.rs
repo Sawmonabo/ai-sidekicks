@@ -9,7 +9,8 @@ use futures::FutureExt as _;
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::repo::clone::{
-    ProjectCloneAnswerRequest, ProjectCloneRequest, ProjectCloneStartRequest, ProjectCloneStatus,
+    ProjectCloneAnswerRequest, ProjectCloneFolderReadRequest, ProjectCloneRequest,
+    ProjectCloneStartRequest, ProjectCloneStatus,
 };
 use sidekicks_contracts::repo::methods::{
     ProjectCloneAnswer, ProjectCloneCancel, ProjectCloneFolderRead, ProjectCloneStart,
@@ -35,9 +36,9 @@ pub(crate) fn register_project_clone_methods(
     let clones: CloneServiceStart = Arc::new(clones);
     let reading = Arc::clone(&clones);
     registry.register::<ProjectCloneFolderRead, _>(
-        move |_request: EmptyPayload, _context: HandlerContext| {
+        move |request: ProjectCloneFolderReadRequest, _context: HandlerContext| {
             let clones = Arc::clone(&reading);
-            async move { Ok(running(&clones)?.read_clone_folder().await?) }.boxed()
+            async move { Ok(running(&clones)?.read_clone_folder(&request).await?) }.boxed()
         },
     )?;
     let starting = Arc::clone(&clones);

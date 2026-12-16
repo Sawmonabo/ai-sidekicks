@@ -50,7 +50,10 @@ const DECLARATION_REFUSED = {
   data: {
     type: MCP_SERVER_CONFIG_INVALID_CODE,
     category: "invalidArgument",
-    fields: { issues: [{ path: ["config", "env", "NOTES_TOKEN"], message: "not taken" }] },
+    fields: {
+      providerFailureDetail: "Invalid name notes. Choose another name.\nTry again.",
+      issues: [{ path: ["config", "env", "NOTES_TOKEN"], message: "not taken" }],
+    },
   },
 };
 
@@ -107,7 +110,9 @@ describe("AddServerForm", () => {
         // A server the service took draws no line; its new row shows it.
         expect(container.querySelector(".meridian-mcp__outcome")?.textContent ?? "").toBe("");
       } else {
-        expect(container.textContent).toContain("MCP server config invalid");
+        expect(container.querySelector("form [data-refusal-code]")?.textContent).toBe(
+          "Couldn't add notes · Invalid name notes · Choose another name · Try again",
+        );
       }
       const fieldValues = [...container.querySelectorAll("input, textarea")].map(
         (field) => (field as HTMLInputElement | HTMLTextAreaElement).value,

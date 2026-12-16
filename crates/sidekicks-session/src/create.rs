@@ -20,14 +20,12 @@ use std::error::Error;
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use rusqlite::types::Value;
-use rusqlite::{Connection, OptionalExtension, named_params};
+use rusqlite::{OptionalExtension, named_params};
 use serde_json::json;
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
-use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::event::session::SessionEvent;
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::place::Place;
@@ -35,13 +33,14 @@ use sidekicks_contracts::project::{ProjectId, ProjectState};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::repo::mount::{ExecutionMode, RepoMountState};
+use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_contracts::session::directory::{
     SessionCreateRequest, SessionCreateResponse, SessionLead,
 };
 use sidekicks_contracts::session::events::{SessionCreatedPayload, SessionRenameOrigin};
 use sidekicks_contracts::session::groups::SessionGroupId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::session::methods::{SessionShape, SessionState};
+use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::session::name::SESSION_NAME_MAX_LEN;
 use sidekicks_contracts::wire::id::{ClientUuid, UuidText, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -66,9 +65,7 @@ use sidekicks_store::database::connection::read_pool::{
 use sidekicks_store::database::statement::{
     StatementBindings, WriteStatement, nullable_text_binding, text_binding,
 };
-use sidekicks_store::database::stored_column::{
-    closed_word, optional_text_column, place_column, text_column,
-};
+use sidekicks_store::database::stored_column::place_column;
 use sidekicks_store::events::session::appender::{
     SessionEventAppendError, SessionEventAppender, SessionEventDraft, SessionEventDraftError,
     SessionEventLinkage,
@@ -85,8 +82,11 @@ use crate::console_state::INSERT_CONSOLE_STATE_SQL;
 use crate::create::hand_off::HandOffSeeding;
 use crate::create::provisioning::{SessionFinishFailure, SessionToFinish};
 
+use crate::create::record::RECORD_CREATE_REQUEST_SQL;
+
 pub mod hand_off;
 mod provisioning;
+mod record;
 
 /// The statements the creation's reads keep prepared on each read connection: a recorded create,
 /// the current account, a project's target, the sessions left provisioning, a session's mount,
@@ -102,29 +102,6 @@ const ACCOUNT_GUARD_INDEX: usize = 1;
 const PROJECT_GUARD_INDEX: usize = 2;
 const FOLDER_GUARD_INDEX: usize = 3;
 const GROUP_GUARD_INDEX: usize = 4;
-
-const RECORD_CREATE_REQUEST_SQL: &str = "INSERT INTO session_create_requests
-  (client_idempotency_key, session_id, project_id, execution_mode, group_id, provider_account_id,
-   directory)
-  VALUES (@key, @sessionId, @projectId, @executionMode, @groupId, @providerAccountId, @directory)";
-
-// A create's record joined with the session it made as it reads now, the lead it was born on, the
-// account the record keeps it was born on and where in the mount it works.
-static SELECT_RECORDED_CREATE_SQL: LazyLock<String> = LazyLock::new(|| {
-    let session_created = SessionEventType::SessionCreated.as_str();
-    format!(
-        "SELECT request.session_id, request.project_id, request.execution_mode, request.group_id,
-        session.shape, session.state, session.place,
-        json_extract(created.payload, '$.mainAgent.binding'),
-        json_extract(created.payload, '$.mainAgent.agentId'),
-        request.provider_account_id, request.directory
-   FROM session_create_requests AS request
-   JOIN sessions AS session ON session.id = request.session_id
-   JOIN session_events AS created
-     ON created.session_id = request.session_id AND created.type = '{session_created}'
-  WHERE request.client_idempotency_key = @key"
-    )
-});
 
 // The project a session is made in: whether it clones, whether a folder of it is attached, and
 // where it is, by its attached folder's place, else its own.
@@ -299,6 +276,8 @@ struct ResolvedAccount {
 struct CreateTarget<'request> {
     key: &'request ClientUuid,
     lead: &'request SessionLead,
+    permission_level: Option<PermissionLevel>,
+    session_mode: Option<SessionMode>,
     shape: SessionShape,
     project_id: Option<ProjectId>,
     execution_mode: ExecutionMode,
@@ -321,15 +300,6 @@ struct NewSession<'request> {
     advisor_pick: Option<Option<String>>,
     // The name its birth gives it, written in the same write; `None` leaves it unnamed.
     name: Option<FreeFormText<SESSION_NAME_MAX_LEN>>,
-}
-
-/// A create's record with the session it made, as that session reads now.
-pub(crate) struct RecordedCreate {
-    /// What its finish needs.
-    pub(crate) session: SessionToFinish,
-    shape: SessionShape,
-    state: SessionState,
-    place: Option<Place>,
 }
 
 impl SessionCreation {
@@ -416,18 +386,14 @@ impl SessionCreation {
             execution_mode: new_session.target.execution_mode,
             group_id: new_session.target.group_id,
             agent_id,
-            lead: lead_binding.clone(),
+            lead: lead_binding,
+            permission_level: new_session.target.permission_level,
+            session_mode: new_session.target.session_mode,
             provider_account_id,
             directory: None,
         };
-        let state = self.finish(&session).await?;
-        Ok(SessionCreateResponse {
-            session_id,
-            shape: new_session.target.shape,
-            state,
-            place: new_session.place,
-            lead: lead_binding,
-        })
+        self.finish(&session).await?;
+        self.read_create_response(session, false).await
     }
 
     // What a session's birth reads and checks before its `session.created`, for `target` under
@@ -457,8 +423,6 @@ impl SessionCreation {
         }
         driver.check_lead_binding(LeadBindingCheckParams {
             agent_id,
-            model_id: lead.model_id.clone(),
-            effort: lead.effort.clone(),
             options: lead.options.clone(),
         })?;
         let agent_name = self.providers.descriptor(&lead.provider_name)?.name;
@@ -554,6 +518,7 @@ impl SessionCreation {
                     name: FreeFormText::new(new_session.agent_name.to_owned())
                         .expect("a provider's name is short, visible text"),
                     binding: lead_binding.clone(),
+                    observed_effort: None,
                     observed_output_speed: None,
                     observed_options: None,
                     pending_switch: None,
@@ -629,25 +594,6 @@ impl SessionCreation {
         }
     }
 
-    // The session a recorded create made, finished first when it was left provisioning.
-    async fn answer_recorded(
-        &self,
-        recorded: RecordedCreate,
-    ) -> Result<SessionCreateResponse, SessionCreateError> {
-        let state = if recorded.state == SessionState::Provisioning {
-            self.finish(&recorded.session).await?
-        } else {
-            recorded.state
-        };
-        Ok(SessionCreateResponse {
-            session_id: recorded.session.session_id,
-            shape: recorded.shape,
-            state,
-            place: recorded.place,
-            lead: recorded.session.lead,
-        })
-    }
-
     // The lead's provider's current account with its guard. Refuses
     // `provider.account.notRegistered` where the provider has no account.
     async fn resolve_account(
@@ -667,18 +613,6 @@ impl SessionCreation {
                     })
                 },
             )
-            .await
-    }
-
-    /// The create `key` recorded, joined with the session it made; `None` before one landed.
-    pub(crate) async fn read_recorded(
-        &self,
-        key: ClientUuid,
-    ) -> Result<Option<RecordedCreate>, SessionCreateError> {
-        self.reads
-            .read(ReadLength::Short, move |connection| {
-                read_recorded_create(connection, &key)
-            })
             .await
     }
 
@@ -740,6 +674,8 @@ fn target_of(request: &SessionCreateRequest) -> CreateTarget<'_> {
         SessionCreateRequest::Project(project) => CreateTarget {
             key: &project.client_idempotency_key,
             lead: &project.lead,
+            permission_level: project.permission_level,
+            session_mode: project.session_mode,
             shape: SessionShape::Project,
             project_id: Some(project.binding.project_id),
             execution_mode: project.binding.execution_mode,
@@ -749,6 +685,8 @@ fn target_of(request: &SessionCreateRequest) -> CreateTarget<'_> {
         SessionCreateRequest::Chat(chat) => CreateTarget {
             key: &chat.client_idempotency_key,
             lead: &chat.lead,
+            permission_level: chat.permission_level,
+            session_mode: chat.session_mode,
             shape: SessionShape::Chat,
             project_id: None,
             execution_mode: ExecutionMode::BoundRoot,
@@ -776,19 +714,19 @@ fn created_prelude(
             bindings: StatementBindings::Named(vec![
                 text_binding("@key", target.key.as_str()),
                 text_binding("@sessionId", session_id.text().as_str()),
-                (
-                    Cow::Borrowed("@projectId"),
-                    project.map_or(Value::Null, |project| Value::Text(project.to_owned())),
-                ),
+                nullable_text_binding("@projectId", project),
                 text_binding("@executionMode", target.execution_mode.into()),
-                (
-                    Cow::Borrowed("@groupId"),
-                    group_text
-                        .as_ref()
-                        .map_or(Value::Null, |group| Value::Text(group.as_str().to_owned())),
-                ),
+                nullable_text_binding("@groupId", group_text.as_ref().map(UuidText::as_str)),
                 text_binding("@providerAccountId", account.provider_account_id.as_str()),
                 nullable_text_binding("@directory", target.directory.as_deref()),
+                nullable_text_binding(
+                    "@permissionLevel",
+                    target.permission_level.map(<&'static str>::from),
+                ),
+                nullable_text_binding(
+                    "@sessionMode",
+                    target.session_mode.map(<&'static str>::from),
+                ),
             ]),
             expected_row_count: None,
         },
@@ -850,34 +788,6 @@ fn provider_turned_off(provider: &ProviderId) -> DomainError {
         RefusalCode::ProviderUnavailable,
     )
     .with_detail(json!({ "providerId": provider }))
-}
-
-fn read_recorded_create(
-    connection: &Connection,
-    key: &ClientUuid,
-) -> Result<Option<RecordedCreate>, SessionCreateError> {
-    Ok(connection
-        .prepare_cached(&SELECT_RECORDED_CREATE_SQL)?
-        .query_row(named_params! { "@key": key.as_str() }, |row| {
-            Ok(RecordedCreate {
-                session: SessionToFinish {
-                    session_id: text_column(row, 0, |text| SessionId::new(&text))?,
-                    project_id: optional_text_column(row, 1, |text| ProjectId::new(&text))?,
-                    execution_mode: text_column(row, 2, closed_word)?,
-                    group_id: optional_text_column(row, 3, |text| SessionGroupId::new(&text))?,
-                    agent_id: text_column(row, 8, |text| AgentId::new(&text))?,
-                    lead: text_column(row, 7, |text| {
-                        serde_json::from_str::<AgentProviderBinding>(&text)
-                    })?,
-                    provider_account_id: text_column(row, 9, closed_word::<ProviderAccountId>)?,
-                    directory: optional_text_column(row, 10, FilesystemPath::new)?,
-                },
-                shape: text_column(row, 4, closed_word)?,
-                state: text_column(row, 5, closed_word)?,
-                place: place_column(row, 6)?,
-            })
-        })
-        .optional()?)
 }
 
 #[cfg(test)]

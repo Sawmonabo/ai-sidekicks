@@ -221,6 +221,7 @@ impl RepoMountService {
             Ok(results) => results,
             Err(error) => return self.outcome_of_refused_detach(repo_mount_id, error).await,
         };
+        self.attach_notice.raise();
         let archived = archived_workspaces(&results[ARCHIVABLE_DEPENDENTS_STATEMENT].rows)
             .map_err(|source| RepoMountServiceError::DetachArchivalsUnread {
                 repo_mount_id,

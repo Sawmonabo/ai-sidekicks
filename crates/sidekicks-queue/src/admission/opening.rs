@@ -19,8 +19,9 @@ use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::repo::mount::WorkspaceId;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::QueueItemId;
+use sidekicks_contracts::run::queue::{MessageText, QueueItemId};
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::contract::ProviderDriver;
@@ -32,11 +33,16 @@ use sidekicks_provider::driver::run_control::{
     DaemonTurnAdmission, DaemonTurnBinding, DaemonTurnBindingError, DaemonTurnBindingResolver,
     DaemonTurnProcess, InterruptRunRequest,
 };
+use sidekicks_provider::driver::session_control::RequestedEffort;
+use sidekicks_provider::hand_over::brief::frame::ComposedBrief;
+use sidekicks_provider::outbound_text::OutboundTextOrigin;
+use sidekicks_provider::port::run_host::RunHost;
+use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
 use sidekicks_session::console_state::read_session_max_steps_per_turn;
 use sidekicks_session::queue_store::{
     QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
 };
-use sidekicks_session::run::agent::read_lead_agent_through;
+use sidekicks_session::run::agent::{RunAgentReader, SessionLead, read_lead_agent_through};
 use sidekicks_session::run::read::read_turn_taken_through;
 use sidekicks_session::run::start_request::RunTurnStart;
 use sidekicks_std::keyed_lock::KeyHold;
@@ -44,6 +50,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use super::{Placed, QueueAdmission};
+use crate::agent_switch::{RunTarget, SettledRunBinding, deliver_brief};
 use crate::changes::{QueueChangeSignals, QueueKey};
 use crate::delivery::OpeningMessages;
 use crate::error::QueueError;
@@ -293,6 +300,127 @@ impl QueueAdmission {
         }
     }
 
+    /// Reads the agent and the admitted account together. Only a pending move needs the daemon.
+    pub(super) async fn settle_before_run(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> Result<SettledRunBinding, QueueError> {
+        let (agent, account) = self
+            .deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let runs = RunAgentReader::new(reader);
+                Ok::<_, QueueError>((
+                    runs.read_agent_binding(&session_id, &run_id)?,
+                    runs.read_admitted_account(&session_id, &run_id)?,
+                ))
+            })
+            .await?;
+        let target = RunTarget {
+            lead: SessionLead {
+                agent_id: agent.agent_id,
+                binding: agent.binding,
+            },
+            account,
+        };
+        if let Some(pending) = agent.pending_switch {
+            return Arc::clone(self.switches.require_port()?)
+                .settle_before_run(agent.agent_id, pending.switch.switch_id, target)
+                .await
+                .map_err(QueueError::Switch);
+        }
+        Ok(SettledRunBinding {
+            target,
+            hand_over: None,
+        })
+    }
+
+    /// Starts a daemon turn carrying just the brief on the target provider. Failure to admit,
+    /// open or deliver the turn fails the pending move.
+    pub async fn send_hand_over(
+        self: &Arc<Self>,
+        session_id: SessionId,
+        target: RunTarget,
+        brief: Arc<ComposedBrief>,
+    ) -> Result<(), Box<dyn Error + Send + Sync>> {
+        let provider = target.lead.binding.provider_name.clone();
+        let driver = self.deps.providers.lookup(&provider)?;
+        let execution_posture = self
+            .deps
+            .provider_sessions
+            .read_execution_posture(session_id, target.account.clone(), Some(&target))
+            .await?;
+        let opening = DriverOpening::for_brief();
+        let start_driver = Arc::clone(&driver);
+        let admission = Arc::clone(self);
+        let posture = execution_posture.clone();
+        RunHost::start_daemon_turn(
+            self.deps.engine.as_ref(),
+            DaemonTurnStartRequest {
+                session_id,
+                provider,
+                admitted_provider_account_id: target.account.clone(),
+                execution_posture,
+                is_provider_started: false,
+                start_turn: Box::new(move |run_id| {
+                    let admission = Arc::clone(&admission);
+                    let driver = Arc::clone(&start_driver);
+                    let target = target.clone();
+                    let brief = Arc::clone(&brief);
+                    let posture = posture.clone();
+                    let opening = opening.clone();
+                    async move {
+                        match admission
+                            .take_place(
+                                &target.lead.binding.provider_name,
+                                target.account.clone(),
+                                driver.as_ref(),
+                                session_id,
+                                run_id,
+                            )
+                            .await?
+                        {
+                            Placed::Admitted => {}
+                            Placed::Released | Placed::TimedOut => {
+                                return Err(
+                                    Box::new(NotPlaced { run_id }) as Box<dyn Error + Send + Sync>
+                                );
+                            }
+                        }
+                        admission
+                            .start_driver(
+                                session_id,
+                                run_id,
+                                driver,
+                                opening,
+                                posture,
+                                Some((&target, Some(&brief))),
+                            )
+                            .await
+                            .map_err(box_start_failure)
+                    }
+                    .boxed()
+                }),
+                interrupt_turn: Box::new(move |run_id| {
+                    let driver = Arc::clone(&driver);
+                    async move {
+                        driver
+                            .interrupt_run(InterruptRunRequest {
+                                run_id,
+                                reason: None,
+                            })
+                            .await?;
+                        Ok(())
+                    }
+                    .boxed()
+                }),
+            },
+        )
+        .await?;
+        Ok(())
+    }
+
     /// The turn start of `run_id` opening with `opening`: the driver's start of it once the run's
     /// setup gates pass, and its interrupt. The start is given up before the driver is asked when
     /// a newer lead run took the session's turn, or a continue's opening, refused as the driver
@@ -304,7 +432,7 @@ impl QueueAdmission {
         driver: &Arc<dyn ProviderDriver>,
         opening: DriverOpening,
         execution_posture: ExecutionPosture,
-        is_continue: bool,
+        binding: Option<Arc<SettledRunBinding>>,
     ) -> RunTurnStart {
         let workspace_id = opening.workspace_id;
         let start_driver = {
@@ -314,18 +442,33 @@ impl QueueAdmission {
                 let admission = Arc::clone(&admission);
                 let driver = Arc::clone(&driver);
                 let opening = opening.clone();
+                let binding = binding.clone();
                 async move {
-                    admission
+                    let started = admission
                         .start_driver(
                             session_id,
                             run_id,
-                            driver.as_ref(),
+                            driver,
                             opening,
                             resolved_posture,
-                            is_continue,
+                            binding.as_deref().map(|binding| {
+                                (
+                                    &binding.target,
+                                    binding
+                                        .hand_over
+                                        .as_ref()
+                                        .map(|hand_over| hand_over.brief.as_ref()),
+                                )
+                            }),
                         )
-                        .await
-                        .map_err(box_start_failure)
+                        .await;
+                    if let Some(hand_over) = binding
+                        .as_ref()
+                        .and_then(|binding| binding.hand_over.as_ref())
+                    {
+                        hand_over.settle(started.is_ok()).await?;
+                    }
+                    started.map_err(box_start_failure)
                 }
                 .boxed()
             }
@@ -364,10 +507,10 @@ impl QueueAdmission {
         &self,
         session_id: SessionId,
         run_id: RunId,
-        driver: &dyn ProviderDriver,
+        driver: Arc<dyn ProviderDriver>,
         opening: DriverOpening,
         execution_posture: ExecutionPosture,
-        is_continue: bool,
+        binding: Option<(&RunTarget, Option<&ComposedBrief>)>,
     ) -> Result<(), QueueError> {
         let DriverOpening {
             id: opening_id,
@@ -376,7 +519,7 @@ impl QueueAdmission {
             ..
         } = opening;
         let turn_in_flight = || QueueError::from(DriverError::SessionTurnInFlight { session_id });
-        if is_continue {
+        if binding.is_none() {
             let current = self
                 .deps
                 .pool
@@ -391,42 +534,72 @@ impl QueueAdmission {
         if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
             return Err(turn_in_flight());
         }
+        let target = binding.map(|(target, _)| target);
         self.deps
             .provider_sessions
-            .open(session_id, run_id, None)
+            .open(session_id, run_id, target)
             .await?;
-        self.settle_session(session_id, driver).await?;
+        self.settle_session(session_id, driver.as_ref()).await?;
         let binding_id = self
             .deps
             .provider_sessions
             .open_run_binding(run_id, session_id)
             .await?;
-        let agent_id = read_lead_agent_through::<QueueError>(&self.deps.pool, session_id).await?;
+        let agent_id = match target {
+            Some(target) => target.lead.agent_id,
+            None => read_lead_agent_through::<QueueError>(&self.deps.pool, session_id).await?,
+        };
         let step_bound = read_step_bound(&self.deps.pool, session_id).await?;
-        driver
-            .start_run(StartRunParams {
-                run_id,
-                opening: RunOpening {
-                    session_id,
-                    binding_id,
-                    agent_id,
-                    message_id: opening_id,
-                    item,
-                },
-                conversation_history: None,
-                output_speed: None,
-                options: Vec::new(),
-                output_speed_for_turn,
-                execution_posture: Some(execution_posture),
-                output_schema: None,
-                step_bound,
-            })
-            .await?;
-        Ok(())
+        let selection = target.map(|target| &target.lead.binding);
+        let params = StartRunParams {
+            run_id,
+            opening: RunOpening {
+                session_id,
+                binding_id,
+                agent_id,
+                message_id: opening_id,
+                item,
+            },
+            conversation_history: None,
+            origin: OutboundTextOrigin::HumanText,
+            model: selection.map(|binding| binding.model_id.clone()),
+            larger_window: selection.and_then(|binding| binding.larger_window),
+            effort: selection
+                .and_then(|binding| binding.effort.clone())
+                .map(RequestedEffort::from_token),
+            output_speed: selection.and_then(|binding| binding.output_speed.clone()),
+            options: selection
+                .and_then(|binding| binding.options.as_ref())
+                .map_or_else(Vec::new, |options| options.as_slice().to_vec()),
+            output_speed_for_turn,
+            execution_posture: Some(execution_posture),
+            output_schema: None,
+            step_bound,
+        };
+        if let Some((_, Some(brief))) = binding {
+            deliver_brief(brief, driver, params).await
+        } else {
+            driver.start_run(params).await?;
+            Ok(())
+        }
     }
 }
 
 impl DriverOpening {
+    /// A brief sent alone has the daemon's own message id and no words from the person.
+    pub(super) fn for_brief() -> Self {
+        Self {
+            id: QueueItemId::try_from(mint_uuid_v7()).expect("a minted UUID is a queue item id"),
+            item: RunOpeningItem::Message {
+                content: MessageText::new(String::new()).expect("an empty message has no NUL"),
+                attachments: Vec::new(),
+                skills: Vec::new(),
+            },
+            output_speed_for_turn: None,
+            workspace_id: None,
+        }
+    }
+
     /// `opening` as the driver is handed it; `None` for a compaction, which runs before any turn
     /// opens.
     pub(super) fn of(opening: &QueueItemRecord) -> Option<Self> {
@@ -552,7 +725,7 @@ impl DaemonTurnBindingResolver for QueueAdmission {
             let execution_posture = self
                 .deps
                 .provider_sessions
-                .read_execution_posture(session_id, admitted_provider_account_id.clone())
+                .read_execution_posture(session_id, admitted_provider_account_id.clone(), None)
                 .await
                 .map_err(|error| not_admitted(session_id, error))?;
             Ok(DaemonTurnAdmission {

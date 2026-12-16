@@ -91,6 +91,13 @@ export class SessionAgentLists {
 /** The app's session agent lists. */
 export const sessionAgentLists: SessionAgentLists = new SessionAgentLists();
 
+/** The session's lead: the one agent with no ancestry, or `undefined` until the list is served. */
+export function findSessionLead(agents: SessionAgentListState): AgentSubscribeEntry | undefined {
+  return agents.status === "served"
+    ? agents.agents.find((agent) => agent.ancestry.length === 0)
+    : undefined;
+}
+
 /** The name the list gives `agentId`, or `undefined` until the list holds that agent. */
 export function agentNameOf(
   state: SessionAgentListState,

@@ -51,7 +51,7 @@ impl From<WorkflowRunId> for RunContextKey {
 pub(crate) struct RunContextRow {
     /// The repository's common git folder, recorded when the run's context was made, which outlives
     /// the run's execution root.
-    pub(crate) git_common_dir: PathBuf,
+    pub(crate) git_common_dir: Option<PathBuf>,
     /// When the run ended; `None` while it has not, which keeps its refs.
     pub(crate) released_at: Option<WireInstant>,
     /// The lineage of the run's workspace's mount, which its capture folder is named for.
@@ -78,6 +78,15 @@ pub(crate) fn parse_snapshot_ref_listing(
         .split('\n')
         .filter_map(|line| parse_snapshot_ref_line(line, expected_prefix))
         .collect()
+}
+
+impl RunContextRow {
+    /// A plain run borrows no repository objects. Its own store is its common folder.
+    pub(crate) fn common_folder(&self, owner: &Path) -> PathBuf {
+        self.git_common_dir
+            .clone()
+            .unwrap_or_else(|| super::capture_folder::plain_capture_folder(owner, self.lineage_id))
+    }
 }
 
 /// One `<object id> <ref name>` line of a snapshot ref listing, `None` when it is malformed or the

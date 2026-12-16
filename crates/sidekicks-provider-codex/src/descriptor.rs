@@ -1,4 +1,4 @@
-//! Codex's fixed facts: its command and how it is installed and updated, folders, sandbox,
+//! Codex's fixed facts: its command and how it is installed and updated, folders,
 //! environment, tool servers and the names it writes.
 
 use serde::Deserialize;
@@ -8,13 +8,11 @@ use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::run::children::ChildStoppedState;
 use sidekicks_contracts::voice::VoiceKind;
 use sidekicks_platforms::{
-    LinuxSystemFolder, MacosSystemFolder, PerSystem, SystemFolder, SystemFolders,
-    WindowsSystemFolder,
+    LinuxSystemFolder, MacosSystemFolder, SystemFolder, SystemFolders, WindowsSystemFolder,
 };
 use sidekicks_provider::driver::agent_tools::{
     AgentToolInstructions, AgentToolLoading, AgentToolLongCall, AgentToolWait,
 };
-use sidekicks_provider::driver::command_sandbox::CommandSandboxNeeds;
 use sidekicks_provider::driver::install_table::{
     InstallFolder, InstallFolderBase, InstallKindUpdate, LatestVersionAddress, LatestVersionMarker,
     LatestVersionReadError, ProviderCommand, ProviderCommandLookup, ProviderInstallKind,
@@ -152,29 +150,6 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
             components: &["OpenAI", "Codex"],
         }),
     },
-    // It sandboxes its commands on every system with helpers of its own, its own bubblewrap among
-    // them, which on Linux makes a user namespace.
-    command_sandbox: PerSystem {
-        macos: true,
-        linux: true,
-        windows: true,
-    },
-    command_sandbox_needs: PerSystem {
-        macos: CommandSandboxNeeds::NOTHING,
-        linux: CommandSandboxNeeds {
-            programs: &[],
-            user_namespace: true,
-            service_readiness: false,
-        },
-        // On Windows its sandbox needs a setup the service reports: the driver asks the service's
-        // `windowsSandbox/readiness` over its connection, and offers the sandbox only on `Ready`,
-        // never on `NotConfigured` or `UpdateRequired`.
-        windows: CommandSandboxNeeds {
-            programs: &[],
-            user_namespace: false,
-            service_readiness: true,
-        },
-    },
     // The whole service measured at 53 to 61 MB, and each conversation on a running service at
     // 1.8 to 3.0 MB more.
     memory: ProviderMemoryEstimates {
@@ -250,6 +225,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     // It cuts a call at its entry's `tool_timeout_sec`, so the daemon answers a long one with a
     // task handle.
     agent_tool_long_call: AgentToolLongCall::DaemonHandle,
+    offers_helper_depth: false,
     // It has no wake-up tool of its own.
     own_wake_up_tool: None,
     // Its login runs its own loopback listener for the browser's return.

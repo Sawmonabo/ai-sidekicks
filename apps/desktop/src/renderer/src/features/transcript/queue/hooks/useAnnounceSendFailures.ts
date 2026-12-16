@@ -27,12 +27,19 @@ export function useAnnounceSendFailures(sessionStore: SessionStore, queue: Queue
     const held = (lineWords.current ??= new Map<string, string>());
     for (const entry of entries) {
       const replacing = held.get(entry.key);
-      if (entry.kind !== "failed" || replacing === entry.label) {
-        continue;
-      }
-      held.set(entry.key, entry.label);
-      if (!isFirstRead) {
-        announce(entry.label, "assertive", { replacing });
+      const label =
+        entry.kind === "failed"
+          ? entry.label
+          : entry.failedCopy === undefined
+            ? undefined
+            : [NOT_DELIVERED_WORDS, ...entry.failedCopy.reasons].join(". ");
+      if (label === undefined) {
+        held.delete(entry.key);
+      } else if (label !== replacing) {
+        held.set(entry.key, label);
+        if (!isFirstRead) {
+          announce(label, "assertive", { replacing });
+        }
       }
     }
   }, [entries, announce]);

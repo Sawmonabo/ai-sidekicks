@@ -174,16 +174,6 @@
   font-weight: 640;
 }
 
-/*
- * Why a listed row cannot be run. Faint and no attention hue: the banner over the frame carries
- * the attention. The title stays at full contrast so the reason is not harder to read than the row.
- */
-.command-palette__item-unavailable {
-  flex: 0 0 auto;
-  color: var(--meridian-text-faint);
-  font-size: var(--meridian-text-xs);
-}
-
 /* Where the chord sits; the keycap itself is `ChordHint`, so this sets layout only. */
 .command-palette__chord {
   display: flex;
@@ -215,10 +205,4 @@
   background: var(--meridian-surface);
   color: var(--meridian-text-faint);
   font-size: var(--meridian-text-xs);
-}
-
-/* The refused press, below the rows. */
-.command-palette__refusal {
-  padding: var(--meridian-space-2) var(--meridian-space-4);
-  border-top: 1px solid var(--meridian-edge);
 }

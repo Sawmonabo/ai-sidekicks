@@ -1,10 +1,7 @@
-//! The folder verbs: `repoMount.attach` (a folder attached as a project, or the project already
-//! holding its repository), `repoMount.read` (one mount with a freshly probed health and what uses
-//! it), `repoMount.list` (every folder the service can reach), `repoMount.detach` (a project's
-//! `Delete`), `repoMount.reattach` (the lost folder's `Re-attach`) and `repoMount.move` (the lost
-//! folder's `Open folder…` on a folder holding the same repository).
+//! The folder verbs attach, inspect, initialize Git, move or detach a project's folder.
 
 use std::error::Error;
+use std::path::Path;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
@@ -15,16 +12,16 @@ use sidekicks_contracts::repo::folders::{
     RepoMountRequest,
 };
 use sidekicks_contracts::repo::methods::{
-    RepoMountAttach, RepoMountDetach, RepoMountList, RepoMountMove, RepoMountRead,
-    RepoMountReattach,
+    RepoMountAttach, RepoMountDetach, RepoMountGitInitialize, RepoMountList, RepoMountMove,
+    RepoMountRead, RepoMountReattach,
 };
-use sidekicks_contracts::repo::mount::RepoMountId;
+use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, VcsType};
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
 use sidekicks_workspace::folder::usage::{RepoFolderUsage, RepoFolderUsageError};
 
 use crate::daemon::process::workspace_services::RepoMountMethods;
 
-/// Registers the six folder verbs over `methods`. A detach, whatever it answers, then asks for
+/// Registers the folder verbs over `methods`. A detach, whatever it answers, then asks for
 /// the worktree cleanup and lets go the held carry of a mount no longer attached that no move
 /// takes forward, since a detach can fail after its write committed; a re-attach or a move,
 /// whatever it answers, forgets the setup cards of the trees it retired and reads its project into
@@ -37,6 +34,7 @@ pub(crate) fn register_repo_mounts(
     let RepoMountMethods {
         projects,
         mounts,
+        health,
         packing,
         usage,
         reattach,
@@ -44,11 +42,48 @@ pub(crate) fn register_repo_mounts(
         list_feed,
         cleanup,
     } = methods;
+    {
+        let usage = Arc::clone(&usage);
+        let mounts = Arc::clone(&mounts);
+        let packing = Arc::clone(&packing);
+        let health = Arc::clone(&health);
+        registry.register::<RepoMountGitInitialize, _>(
+            move |request: RepoMountRequest, _context: HandlerContext| {
+                let usage = Arc::clone(&usage);
+                let mounts = Arc::clone(&mounts);
+                let packing = Arc::clone(&packing);
+                let health = Arc::clone(&health);
+                async move {
+                    health.initialize_git(request.repo_mount_id).await?;
+                    Ok(usage
+                        .read_mount(&mounts, &packing, &request.repo_mount_id)
+                        .await?)
+                }
+                .boxed()
+            },
+        )?;
+    }
     let attaching = Arc::clone(&projects);
+    let attached_health = Arc::clone(&health);
     registry.register::<RepoMountAttach, _>(
         move |request: RepoMountAttachRequest, _context: HandlerContext| {
             let projects = Arc::clone(&attaching);
-            async move { Ok(projects.attach_or_find(&request).await?.mount) }.boxed()
+            let health = Arc::clone(&attached_health);
+            async move {
+                let mut mount = projects.attach_or_find(&request).await?.mount;
+                if mount.vcs_type == VcsType::None
+                    && health
+                        .detect_git(
+                            mount.repo_mount_id,
+                            Path::new(mount.canonical_root.as_str()),
+                        )
+                        .await?
+                {
+                    mount.vcs_type = VcsType::Git;
+                }
+                Ok(mount)
+            }
+            .boxed()
         },
     )?;
     let reading = Arc::clone(&usage);
@@ -57,10 +92,22 @@ pub(crate) fn register_repo_mounts(
             let usage = Arc::clone(&reading);
             let mounts = Arc::clone(&mounts);
             let packing = Arc::clone(&packing);
+            let health = Arc::clone(&health);
             async move {
-                Ok(usage
+                let mount = usage
                     .read_mount(&mounts, &packing, &request.repo_mount_id)
-                    .await?)
+                    .await?;
+                if mount.state == RepoMountState::Attached
+                    && mount.vcs_type == VcsType::None
+                    && health
+                        .detect_git(mount.id, Path::new(mount.canonical_root.as_str()))
+                        .await?
+                {
+                    return Ok(usage
+                        .read_mount(&mounts, &packing, &request.repo_mount_id)
+                        .await?);
+                }
+                Ok(mount)
             }
             .boxed()
         },

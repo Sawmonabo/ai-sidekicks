@@ -2,22 +2,37 @@
 //! paged turn history read back, and the resume's result once the steps that can fail are done.
 
 use serde_json::value::RawValue;
+use serde_json::{Map, Value};
 use sidekicks_contracts::provider::driver::output_speed::ProviderOutputSpeedState;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumedRunAnswer};
 use sidekicks_provider::spawned_version::to_binding_version_carriers;
 
-use crate::app_server_protocol::{THREAD_RESUME_METHOD, ThreadResumeParams};
+use super::mcp_read::{CodexServerRead, compose_codex_call_table, send_with_stale_name_resend};
+use crate::app_server_protocol::{THREAD_RESUME_METHOD, ThreadResumeParams, TurnItemsView};
+use crate::mcp::session_table::CodexLoadedServers;
 use crate::output_speed::read_codex_declared_tier;
+use crate::permission_level::{CodexProfileFolders, compose_codex_level_settings};
+use crate::service::registry::CodexServiceRegistry;
 use crate::service::supervisor::CodexService;
 use crate::session::controls::update_codex_session_mode;
 use crate::session::errors::CodexError;
-use crate::session::history::{CodexListedTurn, read_codex_resumed_newest_turn, read_codex_turns};
+use crate::session::fork::CodexRecoveryFork;
+use crate::session::history::{
+    CodexListedTurn, compose_codex_newest_turn_page, read_codex_resumed_newest_turn,
+    read_codex_turns,
+};
 use crate::session::level_fallback::CodexProfileFallback;
 use crate::session::state::CodexSessionRecord;
-use crate::thread::settings::choose_codex_mode_effort;
+use crate::thread::settings::memories::compose_codex_memory_config;
+use crate::thread::settings::tool_servers::CodexDaemonToolServers;
+use crate::thread::settings::{
+    CodexThreadSettings, MCP_SERVERS_KEY, choose_codex_mode_effort,
+    compose_codex_bare_thread_resume_params, compose_codex_level_config, set_codex_project_config,
+};
 use crate::thread::view::{
     CodexThreadPaths, CodexThreadStatus, read_thread, read_thread_paths,
     read_thread_reasoning_effort,
@@ -47,9 +62,103 @@ pub(super) struct CodexResumedThread {
     pub(super) profile_fallback: Option<CodexProfileFallback>,
 }
 
+/// Resumes an existing conversation without changing its model, role or instructions.
+/// A reconnect that only observes old commands passes read-only with every server disabled.
+pub(crate) async fn compose_reopen_params(
+    thread_id: &str,
+    folders: &CodexProfileFolders,
+    level: PermissionLevel,
+    auto_memory: Option<bool>,
+    loaded: &CodexLoadedServers,
+    servers: Map<String, Value>,
+) -> ThreadResumeParams {
+    let posture = compose_codex_level_settings(level, folders);
+    let mut config = compose_codex_level_config(level, folders);
+    config.extend(compose_codex_memory_config(
+        auto_memory,
+        loaded.is_legacy_memories_key_set(),
+    ));
+    config.insert(MCP_SERVERS_KEY.to_owned(), servers.into());
+    let mut params = compose_codex_bare_thread_resume_params(thread_id.to_owned());
+    params.cwd = Some(folders.working_directory.to_string_lossy().into_owned());
+    params.permissions = Some(posture.permissions);
+    params.approval_policy = Some(posture.approval_policy.into());
+    params.approvals_reviewer = Some(posture.approvals_reviewer.into());
+    params.config = Some(config);
+    set_codex_project_config(
+        &mut params.config,
+        &folders.working_directory,
+        true,
+        loaded,
+        level,
+    )
+    .await;
+    params
+}
+
+impl CodexSessionRecord {
+    /// Reopens a helper or a conversation needed for an approval or a turn lookup. A helper's
+    /// pending asks can follow the reply immediately, so its registration precedes the request.
+    /// A failed reopen releases only the registration this call made.
+    pub(crate) async fn reopen_thread(
+        &self,
+        services: &CodexServiceRegistry,
+        connection: &CodexAppServerConnection,
+        thread_id: &str,
+        items_view: TurnItemsView,
+        register_helper: bool,
+    ) -> Result<Box<RawValue>, CodexError> {
+        let settings = self.fresh_thread_settings(services).await?;
+        let route = self
+            .daemon_tool_servers
+            .as_ref()
+            .map(CodexDaemonToolServers::route);
+        let service = &*self.service;
+        let page = compose_codex_newest_turn_page(items_view);
+        let settings = &settings;
+        let registers = register_helper
+            && !service
+                .threads_of(&self.session_id)
+                .iter()
+                .any(|held| held == thread_id);
+        if registers {
+            service.register_thread(thread_id.to_owned(), self.session_id);
+        }
+        let resumed = send_with_stale_name_resend(
+            connection,
+            &settings.working_directory,
+            CodexServerRead::Session,
+            |loaded| {
+                let page = page.clone();
+                async move {
+                    let table =
+                        compose_codex_call_table(services, service, settings, route, &loaded)
+                            .await?;
+                    let mut params = compose_reopen_params(
+                        thread_id,
+                        &settings.profile_folders,
+                        settings.level,
+                        settings.auto_memory,
+                        &loaded,
+                        table,
+                    )
+                    .await;
+                    params.initial_turns_page = Some(page);
+                    request_thread_resume(connection, thread_id, &params).await
+                }
+            },
+        )
+        .await;
+        if resumed.is_err() && registers {
+            service.release_thread(thread_id);
+        }
+        resumed
+    }
+}
+
 /// `thread/resume` of `thread_id` with `params`, and the reply. Fails as the request does, and
 /// when the reply names another conversation: Codex started a replacement.
-pub(super) async fn request_thread_resume(
+pub(crate) async fn request_thread_resume(
     connection: &CodexAppServerConnection,
     thread_id: &str,
     params: &ThreadResumeParams,
@@ -100,18 +209,26 @@ pub(super) async fn read_resumed_thread(
     })
 }
 
-/// The steps of an adoption that can fail, run before the record changes: the binding's version
-/// read, and the session's mode sent on `service`'s connection at the effort the session asked
-/// for, or the resumed one where it asked for none. Answers the result under `binding_id`, with
-/// `runs`, what Codex holds of each run's turns. Fails with `CodexError::Transport` when the
-/// service reported no version, and as the mode's update fails.
+/// The resume's settings for a continuation that may need a fork before its turn can start.
+pub(super) struct ContinuationSettings<'a> {
+    /// Settings prepared for this resume.
+    pub(super) settings: &'a CodexThreadSettings,
+    /// The services used to compose the fork's tool table.
+    pub(super) services: &'a CodexServiceRegistry,
+    /// The daemon servers already open for the binding being resumed.
+    pub(super) tool_servers: Option<&'a CodexDaemonToolServers>,
+}
+
+/// Confirms the session's mode before binding it. If an idle thread ignored fresh settings, a
+/// recovery turn starts on a checked fork whose handle goes into the relaunch write.
 pub(super) async fn prepare_adoption(
     record: &CodexSessionRecord,
     service: &CodexService,
     resumed: &CodexResumedThread,
     binding_id: &RuntimeBindingId,
     runs: Vec<ResumedRunAnswer>,
-) -> Result<DriverResumeResult, CodexError> {
+    continuation: Option<ContinuationSettings<'_>>,
+) -> Result<(DriverResumeResult, Option<CodexRecoveryFork>), CodexError> {
     let Some(version) = service.version_reading() else {
         return Err(CodexError::Transport {
             detail: "The Codex service reported no version for the resumed session's binding."
@@ -120,23 +237,46 @@ pub(super) async fn prepare_adoption(
         });
     };
     let connection = service.connection()?;
-    update_codex_session_mode(
-        &connection,
-        &record.thread_id,
-        record.session_mode,
-        &record.thread_settings.model,
-        choose_codex_mode_effort(
-            record.thread_settings.effort.as_ref(),
-            resumed.reasoning_effort.as_deref(),
-        ),
-    )
-    .await?;
-    Ok(DriverResumeResult::Resumed {
+    let fork = if let Some(continuation) = continuation
+        && resumed.status == Some(CodexThreadStatus::Idle)
+        && resumed.profile_fallback.is_some()
+    {
+        Some(
+            CodexRecoveryFork::prepare(
+                record,
+                continuation.settings,
+                continuation.services,
+                continuation.tool_servers,
+                service,
+                &connection,
+            )
+            .await?,
+        )
+    } else {
+        update_codex_session_mode(
+            &connection,
+            &record.thread_id,
+            record.session_mode,
+            &record.thread_settings.model,
+            choose_codex_mode_effort(
+                record.thread_settings.effort.as_ref(),
+                resumed.reasoning_effort.as_deref(),
+            ),
+        )
+        .await?;
+        None
+    };
+    let (thread_id, position) = fork.as_ref().map_or(
+        (record.thread_id.as_str(), resumed.listed_turns.len()),
+        CodexRecoveryFork::binding,
+    );
+    let result = DriverResumeResult::Resumed {
         binding_id: binding_id.clone(),
-        session_position: SafeInt::from_usize(resumed.listed_turns.len()),
-        resume_handle: NonEmptyText::new(record.thread_id.clone())
+        session_position: SafeInt::from_usize(position),
+        resume_handle: NonEmptyText::new(thread_id.to_owned())
             .expect("a resumed conversation's id is never empty"),
         spawned_version: to_binding_version_carriers(&version),
         runs,
-    })
+    };
+    Ok((result, fork))
 }

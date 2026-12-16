@@ -7,9 +7,9 @@ Part of [API Payload Contracts](./api-payload-contracts.md), which holds the sha
 ```ts
 // Plan-006 shared shapes (D-006-2 / D-006-4) — the Rust types live in
 // crates/sidekicks-contracts/src/repo/mount.rs; Plan-007 imports these per Plan-006 CP-006-1.
-// A project is a git repository: `repoMount.attach` refuses a folder that is not one, and a chat's
-// own workspace is git-initialized from its first byte, so there is no non-git kind.
-type VcsType = "git";
+// A plain folder has no common directory. Adding Git changes the type on the same mount.
+// The project list carries `vcsType?: VcsType`, absent while a clone has no mount.
+type VcsType = "git" | "none";
 // Derived projection, never persisted — Spec-007 §Repo Mount Health (V1 Definition).
 // "identityMismatch": root reachable but the re-derived common directory no longer equals the
 // attach-persisted anchor (repo_mounts.metadata.commonDir); "unreachable" takes precedence;
@@ -67,8 +67,8 @@ interface RepoMountHealthChangedPayload {
 // RepoMountAttach — a mount belongs to the machine, not to one session: attach makes the project's
 // one mount and no workspace. A session reaches the mount by binding to it — in the same step as
 // `session.create` for a new session, through `workspace.bind` for a converted chat. The mount's
-// machine is the daemon's own, stamped by the daemon and never taken from a caller. A folder that
-// is not a git repository is refused; the repository is keyed by its git common folder, so
+// machine is the daemon's own, stamped by the daemon and never taken from a caller. A plain folder
+// is keyed by its canonical root. A Git repository is keyed by its common folder, so
 // attaching a linked worktree's folder finds the repository already attached. `Place` and
 // `WslPlace` are `@ai-sidekicks/contracts/place`'s `"windows" | { distro: string }` and `{ distro:
 // string }`.
@@ -89,7 +89,11 @@ interface RepoMountAttachResponse {
   place?: Place; // where the root is, fixed for the mount's life; absent on macOS and Linux
 }
 
-// RepoMountRequest — the mount repoMount.read, repoMount.detach and repoMount.reattach act on.
+// RepoMountRequest names the mount to read, detach, re-attach or initialize.
+// repoMount.git.initialize runs git init and returns RepoMountReadResponse with vcsType "git".
+// An attached Git mount refuses repoMount.git.alreadyInitialized. A failure of git init returns
+// repoMount.git.initializeFailed with Git's cleaned terminal message. A missing mount refuses
+// repoMount.notFound and a root that no longer resolves refuses repoMount.rootResolutionFailed.
 interface RepoMountRequest {
   repoMountId: RepoMountId;
 }
@@ -143,9 +147,9 @@ interface RepoMountReattachResponse {
 // attach recorded (repo_mounts.metadata.rootCommit), it commits as a re-attach does with the new
 // row at the picked root: git's `worktree repair` points the daemon's worktrees at the moved
 // repository, and the project's folder and every workspace path inside the old root follow the new
-// root. Refused with repoMount.repositoryDiffers when the folder holds another repository (the
-// screen then attaches it as its own project), repoMount.repositoryUnknown when the mount recorded
-// no first commit, repoMount.reattachRefused (reason identityMatches) on a healthy mount,
+// root. With no recorded first commit the project follows the picked folder, including a plain
+// one. A folder missing a recorded first commit refuses repoMount.repositoryDiffers and the
+// screen attaches it as its own project. Other refusals include repoMount.reattachRefused on a healthy mount,
 // repoMount.rootResolutionFailed (also when git's worktree repair does not finish),
 // repoMount.distributionNotFound,
 // repoMount.alreadyAttached when another mount holds the repository or the folder, or

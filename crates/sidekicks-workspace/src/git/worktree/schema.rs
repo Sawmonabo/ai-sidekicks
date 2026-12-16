@@ -54,7 +54,9 @@ fn execution_mode_clauses() -> String {
             let worktree_clause = match mode {
                 // The mount's own checkout has no worktree row.
                 ExecutionMode::BoundRoot => "worktree_id IS NULL",
-                ExecutionMode::ProvisionedWorktree => "worktree_id IS NOT NULL",
+                ExecutionMode::ProvisionedWorktree => {
+                    "worktree_id IS NOT NULL AND git_common_dir IS NOT NULL"
+                }
             };
             format!(
                 "(execution_mode = '{}' AND {worktree_clause} AND branch_context_id IS NOT NULL)",
@@ -171,11 +173,14 @@ CREATE TABLE branch_contexts (
   id            TEXT PRIMARY KEY,
   workspace_id  TEXT NOT NULL REFERENCES workspaces(id),
   worktree_id   TEXT REFERENCES worktrees(id),
-  base_branch   TEXT NOT NULL,
-  head_branch   TEXT NOT NULL,
+  base_branch   TEXT,
+  head_branch   TEXT,
   upstream_ref  TEXT,
   created_at    TEXT NOT NULL,
-  updated_at    TEXT NOT NULL
+  updated_at    TEXT NOT NULL,
+  -- A plain project has no branches. A worktree always records both.
+  CHECK ((base_branch IS NULL) = (head_branch IS NULL)),
+  CHECK (worktree_id IS NULL OR head_branch IS NOT NULL)
 ) STRICT;
 
 CREATE INDEX idx_branch_contexts_workspace ON branch_contexts(workspace_id);
@@ -196,7 +201,7 @@ CREATE TABLE run_execution_contexts (
   checkout_root      TEXT NOT NULL,
   -- git rev-parse --git-common-dir (absolute) at creation: the git dir that
   -- outlives a retired worktree, so snapshot refs can still be pruned.
-  git_common_dir     TEXT NOT NULL,
+  git_common_dir     TEXT, -- NULL on a plain project
   worktree_id        TEXT REFERENCES worktrees(id),
   branch_context_id  TEXT REFERENCES branch_contexts(id),
   created_at         TEXT NOT NULL,
@@ -270,6 +275,8 @@ mod tests {
                 ..bound_root
             },
             RunContextRow {
+                execution_mode: "provisionedWorktree",
+                worktree_id: Some(PARENT_WORKTREE_ID),
                 git_common_dir: None,
                 ..bound_root
             },

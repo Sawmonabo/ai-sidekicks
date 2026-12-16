@@ -349,17 +349,28 @@ pub struct SessionAttachmentRefusal {
     pub cause: SessionAttachmentRefusalCause,
 }
 
-/// The whole staged set after the add, so a client draws what the daemon holds rather than merging
-/// its own add, and each item it did not stage with the cause.
+/// One file staged for a requested item. A resource can yield several files under the same id.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct StagedSessionAttachment {
+    /// The client's id for the item.
+    pub client_staging_id: ClientUuid,
+    /// The artifact holding this file.
+    pub artifact_id: ArtifactId,
+}
+
+/// The session's staged set after the add and the outcome of this request alone.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct SessionAttachmentAddResponse {
     /// The session.
     pub session_id: SessionId,
-    /// The staged set.
+    /// All files currently staged in the session.
     pub attachments: Vec<SessionAttachmentSummary>,
-    /// The items not staged.
+    /// This request's files, including earlier copies on retry, in item and resource content order.
+    pub staged: Vec<StagedSessionAttachment>,
+    /// This request's refused items or resource contents.
     pub refused: Vec<SessionAttachmentRefusal>,
 }
 
@@ -484,6 +495,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<SessionAttachmentLimitReason>(),
         Definition::read::<SessionAttachmentRefusalCause>(),
         Definition::read::<SessionAttachmentRefusal>(),
+        Definition::read::<StagedSessionAttachment>(),
         Definition::read::<SessionAttachmentAddResponse>(),
         Definition::read::<SessionAttachmentRemoveRequest>(),
         Definition::read::<SessionAttachmentRemoveResponse>(),

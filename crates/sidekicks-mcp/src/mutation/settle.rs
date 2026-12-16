@@ -14,7 +14,7 @@ use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::wire::id::ClientUuid;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::ProviderDriver;
-use sidekicks_provider::driver::mcp_server::write::McpServerObservedEntry;
+use sidekicks_provider::driver::mcp_server::write::{McpServerObservedEntry, McpWriteFailureWords};
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::statement::WriteStatement;
 use tokio_util::task::TaskTracker;
@@ -196,7 +196,7 @@ where
                 .map_err(store_unavailable)?;
             Err(McpRefusal::ProviderRefusedWrite {
                 binding,
-                words: UNLANDED_WORDS.to_owned(),
+                words: McpWriteFailureWords::service(UNLANDED_WORDS),
             }
             .into())
         }
@@ -216,7 +216,7 @@ where
         McpIntentSettlement::Unsettled | McpIntentSettlement::NoDriver => {
             Err(McpRefusal::ProviderRefusedWrite {
                 binding: rebuilt_binding(intent)?,
-                words: UNSETTLED_WORDS.to_owned(),
+                words: McpWriteFailureWords::service(UNSETTLED_WORDS),
             }
             .into())
         }

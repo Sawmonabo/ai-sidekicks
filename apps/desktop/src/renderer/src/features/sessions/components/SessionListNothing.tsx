@@ -1,11 +1,6 @@
-// The sessions destination's empty state, chosen by what the directory read did rather than by
-// the row count. `rows/session-directory-rows.ts` owns `sessionListNothingKindFor`, so the
-// merge and this component agree. A served directory with no rows is `empty`; a read still
-// in flight is `not-loaded`, and the two must not be conflated. A read that failed says so in the
-// quiet look while the app reads the list again by itself, and `Try again` joins it once those
-// retries are spent.
+// A list still loading, an empty directory and a refused read each get their own line.
 
-import { useState, type ReactNode } from "react";
+import { useState } from "react";
 
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
@@ -41,12 +36,11 @@ export function SessionListNothing(props: SessionListNothingProps): React.JSX.El
       />
     );
   }
-  return <Nothing kind="empty" placement="block" title="No sessions yet" action={props.action} />;
+  return <Nothing kind="empty" placement="block" title="No sessions yet" />;
 }
 
 interface SessionListNothingProps {
   readonly directory: SessionDirectoryState;
-  readonly action: ReactNode;
   /** Reads the list again after a failed first read, once the app's own retries are spent. */
   readonly onReadAgain: () => void;
 }

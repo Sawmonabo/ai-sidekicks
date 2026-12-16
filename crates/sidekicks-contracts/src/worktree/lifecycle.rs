@@ -363,12 +363,8 @@ macro_rules! worktree_status_record {
                 )]
                 #[schemars(with = "SafeInt<0>")]
                 behind: Option<SafeInt<0>>,
-                /// Uncommitted files.
-                uncommitted_file_count: SafeInt<0>,
-                /// Commits no remote-tracking branch reaches.
-                unpushed_commit_count: SafeInt<0>,
-                /// The sessions standing in it.
-                occupying_session_ids: Vec<SessionId>,
+                /// The figures for the row and its removal confirmation.
+                risks: WorktreeRemovalRisks,
                 /// The session whose agent runs in it, which locks its removal, or `null`.
                 #[serde(deserialize_with = "nullable")]
                 #[schemars(with = "NullableSchema<SessionId>")]
@@ -456,6 +452,8 @@ pub struct RepoRootStatus {
     pub path: FilesystemPath,
     /// Its branch.
     pub branch_name: GitRefName,
+    /// Whether a session here can bring changes to a new tree.
+    pub has_uncommitted_work: bool,
 }
 
 /// The `worktree.status.read` result: the project's own checkout and its standing trees from one

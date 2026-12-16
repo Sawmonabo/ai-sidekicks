@@ -17,6 +17,7 @@ import { type ScreenContext } from "./context.js";
  */
 export const SCREEN_NAMES = [
   "sessions",
+  "draft",
   "session",
   "sidekicks",
   "skills",
@@ -135,6 +136,8 @@ export function findScreenNameForRoute(route: AppRoute): ScreenName | undefined 
   switch (route.kind) {
     case "sessions":
       return "sessions";
+    case "draft":
+      return "draft";
     case "session":
       return "session";
     case "sidekicks":

@@ -138,8 +138,8 @@ pub enum DriverDiagnosticKind {
     /// A provider's model catalog, or one row of it, could not be run or read; those picker rows
     /// carry no window.
     ModelWindowReadFailed,
-    /// An optional member of a model catalog row could not be read, so the row reads it as
-    /// absent; the row and the rest of the catalog stand.
+    /// An unreadable member, malformed row or pagination fault left a partial model catalog.
+    /// The driver keeps the models it could read.
     ModelCatalogMemberUnreadable,
     /// A message's final text did not begin with the text already streamed as its pieces, which
     /// stand.

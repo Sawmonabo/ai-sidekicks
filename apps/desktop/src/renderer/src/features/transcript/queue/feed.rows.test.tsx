@@ -237,6 +237,7 @@ describe("one row per message", () => {
     sentMessages.press({ key: sendKey, content: "Also run the linter", sentAt: AT });
     const sent = loggedEvent("e1", 1, USER_MESSAGE_EVENT_TYPE, {
       queueItemId: QUEUE_ITEM_ID,
+      clientIdempotencyKey: sendKey,
       message: "Also run the linter",
     });
     const placed = placement.place([sent], sentMessages.snapshot(), queueOf([QUEUED_ROW]), true);

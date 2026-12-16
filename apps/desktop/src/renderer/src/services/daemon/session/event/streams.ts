@@ -6,25 +6,17 @@
 // would; a second copy would let them drift and deliver nothing to a subscriber, indistinguishable
 // from a quiet session.
 //
-// The kind lists for narrowed streams are composed from `stream-kinds.ts`. Rows:
-// `session.event.subscribe` (the whole session log), `agent.run.subscribe` and
-// `agent.queueItem.subscribe` (narrowed projections), `presence.subscribe` (the connected devices),
-// and `mcp.subscribe`, `provider.account.subscribe`, `provider.subscribe`, `workflow.subscribe`,
-// `session.subscribe` and `project.subscribe` (the machine's notices), `terminal.subscribe` and
-// `terminal.output.subscribe` (a session's shells), `agent.subscribe` (a session's agents),
-// `session.draft.subscribe` (a session's unsent draft), `skill.subscribe`,
-// `agent.command.subscribe` and `session.mcpServer.subscribe` (the skills, a session's running
-// commands and its tool servers), and `session.context.subscribe` (a session's context reading).
-// Only the session log and its two narrowed projections are session-event streams; every other row
-// is still a `daemon.subscribe` name. The machine settings feed has no row: the settings page reads
-// it through the bridge's own `machineSettings` member. The table and each row are frozen because a
+// Only the session log and its two projections carry session events. The machine settings feed
+// uses the bridge's own `machineSettings` member. The table and each row are frozen because a
 // mutation would re-route every subscription in the renderer.
 
 import { readFrozenRecord } from "#renderer/lib/frozen-record.js";
 import {
   AGENT_LIST_STREAM,
+  ATTENTION_STREAM,
   MCP_NOTICE_STREAM,
   PRESENCE_EVENT_STREAM,
+  PROJECT_CLONE_STREAM,
   PROJECT_LIST_STREAM,
   PROVIDER_ACCOUNT_NOTICE_STREAM,
   PROVIDER_NOTICE_STREAM,
@@ -140,7 +132,9 @@ export type MachineNoticeStreamName =
   | typeof PROVIDER_NOTICE_STREAM
   | typeof WORKFLOW_NOTICE_STREAM
   | typeof SESSION_LIST_STREAM
-  | typeof PROJECT_LIST_STREAM;
+  | typeof ATTENTION_STREAM
+  | typeof PROJECT_LIST_STREAM
+  | typeof PROJECT_CLONE_STREAM;
 
 /** One stream this table routes: every daemon stream the app opens but the settings feed. */
 export type SessionEventStreamName = Exclude<DaemonStream, typeof MACHINE_SETTINGS_STREAM>;
@@ -180,7 +174,13 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
     [SESSION_LIST_STREAM]: Object.freeze({
       scope: "machine-notices",
     } satisfies SessionEventStream),
+    [ATTENTION_STREAM]: Object.freeze({
+      scope: "machine-notices",
+    } satisfies SessionEventStream),
     [PROJECT_LIST_STREAM]: Object.freeze({
+      scope: "machine-notices",
+    } satisfies SessionEventStream),
+    [PROJECT_CLONE_STREAM]: Object.freeze({
       scope: "machine-notices",
     } satisfies SessionEventStream),
     [TERMINAL_LIST_STREAM]: Object.freeze({

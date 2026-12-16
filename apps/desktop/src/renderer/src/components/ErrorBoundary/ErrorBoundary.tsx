@@ -3,20 +3,25 @@
 
 import "./ErrorBoundary.css";
 
-import { Component, type ErrorInfo, type ReactNode } from "react";
+import { Component, type ErrorInfo, Fragment, type ReactNode } from "react";
 
-import { InlineRefusal } from "../Refusal/InlineRefusal.js";
 import { LoadingNotice } from "../LoadingNotice/LoadingNotice.js";
 import { RenderFailureCard } from "./RenderFailureCard.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { RereadableRefusalError } from "#renderer/lib/refusal/contract.js";
 import { reportTripwire } from "#renderer/lib/tripwires/registry.js";
-import { wireRejectionToError } from "#renderer/lib/wire/errors.js";
+import {
+  readGuardedProperty,
+  UNREPRESENTABLE_VALUE_TEXT,
+  wireRejectionToError,
+} from "#renderer/lib/wire/errors.js";
 
 /** What a boundary wraps, what to call it when it fails, and the chrome its failure line wears. */
 export interface ErrorBoundaryProps {
-  /** What failed, in the person's words: "The transcript", "The inspector". */
+  /** The lower-case name a person uses for this part of the window. */
   readonly regionName: string;
+  /** Show a single item's failure in place or let its list replace the item's rows with one. */
+  readonly itemFailure?: "inline" | (() => void) | undefined;
   readonly children: ReactNode;
   /**
    * Draws the region's own chrome around the line that stands in for it, so a pane that failed
@@ -30,12 +35,12 @@ export interface ErrorBoundaryProps {
    * is dropped when it changes, so it never outlives the subject that threw, and a region drawing
    * well is not remounted by the change.
    */
-  readonly subjectKey?: string;
+  readonly subjectKey?: string | object;
 }
 
 /**
- * Catches a render failure in its subtree, reports it, and offers a retry in place; a read that
- * failed draws its own line with `Try again`, and its loading line while it is asked again.
+ * Retries a failed render or read once before showing a failure in place. An explicit retry
+ * starts a fresh attempt, including its own automatic redraw.
  */
 export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundaryState> {
   /** Stops waiting on the read asked again, while one is out. */
@@ -46,6 +51,7 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     this.state = {
       error: undefined,
       attempt: 0,
+      hasRetried: false,
       isReadingAgain: false,
       subjectKey: props.subjectKey,
     };
@@ -63,14 +69,13 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
       return null;
     }
     // A new subject draws afresh: the failure line, and any read asked again, were the last one's.
-    return state.error === undefined
-      ? { subjectKey: props.subjectKey }
-      : {
-          subjectKey: props.subjectKey,
-          error: undefined,
-          attempt: state.attempt + 1,
-          isReadingAgain: false,
-        };
+    return {
+      subjectKey: props.subjectKey,
+      error: undefined,
+      attempt: state.error === undefined ? state.attempt : state.attempt + 1,
+      hasRetried: false,
+      isReadingAgain: false,
+    };
   }
 
   public override componentDidUpdate(previousProps: ErrorBoundaryProps): void {
@@ -80,14 +85,22 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
     }
   }
 
-  public override componentDidCatch(error: Error, errorInfo: ErrorInfo): void {
+  public override componentDidCatch(error: unknown, errorInfo: ErrorInfo): void {
+    const failure = this.state.error ?? wireRejectionToError(error);
+    const message = readGuardedProperty(failure, "message");
+    const detail = typeof message === "string" ? message : UNREPRESENTABLE_VALUE_TEXT;
     // Its own tripwire kind: a render throw mutated no store, so it must not count as a
     // store write outside `apply`.
     reportTripwire(
       "region-render-failure",
       `ErrorBoundary(${this.props.regionName})`,
-      `${error.message}${describeComponentStack(errorInfo)}`,
+      `${detail}${describeComponentStack(errorInfo)}`,
     );
+    if (!this.state.hasRetried) {
+      this.#retry(failure, true);
+    } else if (typeof this.props.itemFailure === "function") {
+      this.props.itemFailure();
+    }
   }
 
   public override componentWillUnmount(): void {
@@ -98,59 +111,51 @@ export class ErrorBoundary extends Component<ErrorBoundaryProps, ErrorBoundarySt
   public override render(): ReactNode {
     const { error, attempt } = this.state;
     if (error === undefined) {
-      // The div only carries the remount `key`; `display: contents` keeps it from breaking
-      // percentage-height chains through the region.
-      return (
-        <div key={attempt} className="meridian-render-region">
-          {this.props.children}
-        </div>
-      );
+      return <Fragment key={attempt}>{this.props.children}</Fragment>;
     }
-    const line = this.#lineFor(error);
+    if (this.state.hasRetried && typeof this.props.itemFailure === "function") {
+      return null;
+    }
+    if (!this.state.hasRetried && !this.state.isReadingAgain) {
+      return null;
+    }
+    const line = this.state.isReadingAgain ? (
+      <LoadingNotice clock={this.props.clock} title={READING_AGAIN_WORDS} />
+    ) : (
+      <RenderFailureCard
+        regionName={this.props.regionName}
+        onRetry={this.props.itemFailure === "inline" ? undefined : () => this.#retry(error, false)}
+      />
+    );
     return this.props.frame === undefined ? line : this.props.frame(line);
   }
 
-  // A read that failed is asked again, and the region drawn again once it has answered; any other
-  // throw reads as the region's failure line with its `Retry`.
-  #lineFor(error: Error): ReactNode {
-    if (error instanceof RereadableRefusalError) {
-      if (this.state.isReadingAgain) {
-        return <LoadingNotice clock={this.props.clock} title={READING_AGAIN_WORDS} />;
-      }
-      return (
-        <InlineRefusal
-          code={error.refusal.code}
-          detail={error.refusal.detail}
-          onTryAgain={() => {
-            this.#readAgain(error);
-          }}
-        />
-      );
-    }
-    return (
-      <RenderFailureCard
-        regionName={this.props.regionName}
-        onRetry={() => {
-          this.setState((previous) => ({ error: undefined, attempt: previous.attempt + 1 }));
-        }}
-      />
-    );
-  }
-
-  // One read asked again at a time; its answer draws the region again.
-  #readAgain(error: RereadableRefusalError): void {
+  #retry(error: Error, automatic: boolean): void {
     if (this.#stopReadingAgain !== undefined) {
       return;
     }
-    this.setState({ isReadingAgain: true });
-    this.#stopReadingAgain = error.readAgain(() => {
-      this.#stopReadingAgain = undefined;
+    const redraw = (): void => {
       this.setState((previous) => ({
         error: undefined,
         attempt: previous.attempt + 1,
+        hasRetried: automatic,
         isReadingAgain: false,
       }));
+    };
+    if (!(error instanceof RereadableRefusalError)) {
+      redraw();
+      return;
+    }
+    this.setState({ isReadingAgain: true });
+    let answered = false;
+    const stop = error.readAgain(() => {
+      answered = true;
+      this.#stopReadingAgain = undefined;
+      redraw();
     });
+    if (!answered) {
+      this.#stopReadingAgain = stop;
+    }
   }
 }
 
@@ -161,10 +166,12 @@ interface ErrorBoundaryState {
   readonly error: Error | undefined;
   /** Bumped by `retry`, remounting the subtree so a transient failure can clear. */
   readonly attempt: number;
+  /** Kept while a suspended redraw is still loading its body. */
+  readonly hasRetried: boolean;
   /** Whether a failed read was asked again and has not answered yet. */
   readonly isReadingAgain: boolean;
   /** The subject the state was derived for, from `subjectKey`. */
-  readonly subjectKey: string | undefined;
+  readonly subjectKey: ErrorBoundaryProps["subjectKey"];
 }
 
 /** The innermost component from React's stack, or nothing; the report is read in a list. */

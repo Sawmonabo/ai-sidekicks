@@ -56,9 +56,10 @@ pub(crate) async fn read_codex_profile_fallback(
     if profile.as_deref() == Some(asked.as_str()) {
         return Ok(None);
     }
+    let sandbox_type = read_thread_sandbox_type(reply);
     let posture = CodexSettingsPosture {
-        profile,
-        sandbox_type: read_thread_sandbox_type(reply),
+        profile: profile.as_deref(),
+        sandbox_type: sandbox_type.as_deref(),
     };
     let approvals = read_codex_object::<ApprovalsReply>(reply.get());
     let read = read_codex_config::<CodexPermissionConfig>(
@@ -77,7 +78,7 @@ pub(crate) async fn read_codex_profile_fallback(
             .and_then(|approvals| approvals.approvals_reviewer.as_deref()),
     )?;
     Ok(Some(CodexProfileFallback {
-        profile: posture.profile.unwrap_or_else(|| "none".to_owned()),
+        profile: profile.unwrap_or_else(|| "none".to_owned()),
         level: (level != settings.level).then_some(level),
     }))
 }

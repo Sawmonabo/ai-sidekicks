@@ -320,6 +320,7 @@ impl QuestionsService {
             UserMessageSentPayload {
                 session_id,
                 queue_item_id: None,
+                client_idempotency_key: None,
                 run_id: Some(run_id),
                 actor: FreeFormText::new(device_id.as_str().to_owned())
                     .expect("a device id is a short, printable actor"),

@@ -67,7 +67,7 @@ use sidekicks_session::run::start_request::{DaemonStopRefusal, RunStartRequest};
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::keyed_lock::KeyHold;
 use sidekicks_std::mutex_lock::lock;
-use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_std::port_registration::{PortRegistration, PortRegistrationError};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 use tokio::sync::watch;
@@ -79,6 +79,7 @@ use self::gate::{Placed, provider_work};
 use self::opening::DriverOpening;
 use self::refused_turn_cut::RefusedTurnCuts;
 use self::run_changes::SessionRunChanges;
+use crate::agent_switch::AgentSwitchBoundary;
 use crate::changes::QueueChangeSignals;
 use crate::delivery::QueueDelivery;
 use crate::delivery::run_end::failed_delivery_reason;
@@ -179,6 +180,7 @@ struct AdmissionState {
 /// start's failure is written to the run and its messages, and to the service log.
 pub struct QueueAdmission {
     deps: QueueAdmissionDeps,
+    switches: PortRegistration<Arc<dyn AgentSwitchBoundary>>,
     state: Mutex<AdmissionState>,
     tasks: TaskTracker,
     // Each session's run and process changes, which a held compaction refused for now waits on.
@@ -195,6 +197,7 @@ impl QueueAdmission {
     pub(crate) fn new(deps: QueueAdmissionDeps) -> Self {
         Self {
             deps,
+            switches: PortRegistration::new("agent switches"),
             state: Mutex::new(AdmissionState::default()),
             tasks: TaskTracker::new(),
             run_changes: SessionRunChanges::default(),
@@ -202,6 +205,14 @@ impl QueueAdmission {
             #[cfg(test)]
             head_read_pause: sidekicks_std::pause_point::PausePoint::default(),
         }
+    }
+
+    /// Registers the agent switch settlement once. A second registration fails.
+    pub fn register_switches(
+        &self,
+        switches: Arc<dyn AgentSwitchBoundary>,
+    ) -> Result<(), PortRegistrationError> {
+        self.switches.register(switches)
     }
 
     /// Starts the queued run `run_id` on a task of its own, once the memory gate admits it. A start
@@ -438,8 +449,10 @@ impl QueueAdmission {
             let hold = self.deps.session_lock.hold_session(session_id).await;
             return self.yield_queued_run(&hold, run_id).await;
         }
-        let (provider, provider_account_id, driver) =
-            self.read_run_driver(session_id, run_id).await?;
+        let binding = self.settle_before_run(session_id, run_id).await?;
+        let provider = binding.target.lead.binding.provider_name.clone();
+        let provider_account_id = binding.target.account.clone();
+        let driver = self.deps.providers.lookup(&provider)?;
         match self
             .take_place(
                 &provider,
@@ -480,7 +493,7 @@ impl QueueAdmission {
         let execution_posture = self
             .deps
             .provider_sessions
-            .read_execution_posture(session_id, provider_account_id)
+            .read_execution_posture(session_id, provider_account_id, Some(&binding.target))
             .await?;
         let mut has_ended_compaction = false;
         let (opening, driver_opening) = loop {
@@ -515,8 +528,16 @@ impl QueueAdmission {
                     pending = self.pending_reservation(run_id);
                 }
                 Some(opening) => {
+                    if binding.hand_over.is_some()
+                        && matches!(opening.body, QueueItemBody::Review { .. })
+                    {
+                        // Reviews use a separate provider request. Leave it queued behind the
+                        // daemon's brief, so the review still runs as the provider's own next turn.
+                        self.deps.openings.remove(run_id);
+                        break (None, DriverOpening::for_brief());
+                    }
                     if let Some(driver_opening) = DriverOpening::of(&opening) {
-                        break (opening, driver_opening);
+                        break (Some(opening), driver_opening);
                     }
                     // A compaction that came first meanwhile runs before the run opens.
                     self.deps.openings.remove(run_id);
@@ -531,6 +552,7 @@ impl QueueAdmission {
                 None => return Ok(()),
             }
         };
+        let hand_over = binding.hand_over.clone();
         let started = self
             .deps
             .engine
@@ -541,13 +563,13 @@ impl QueueAdmission {
                     &driver,
                     driver_opening,
                     execution_posture,
-                    false,
+                    Some(Arc::new(binding)),
                 ),
-                opening_words: opening_words(&opening.body),
+                opening_words: opening.as_ref().and_then(|item| opening_words(&item.body)),
                 provider,
                 output_speed: opening
-                    .body
-                    .as_message()
+                    .as_ref()
+                    .and_then(|item| item.body.as_message())
                     .and_then(|message| message.output_speed_for_turn.clone()),
                 running_statements: None,
             })
@@ -567,24 +589,36 @@ impl QueueAdmission {
                 .map(|run| run.state);
             let is_unended = state == Some(RunState::Starting)
                 && matches!(start_error, RunEngineError::Several(_));
-            if (state == Some(RunState::Failed) || is_unended)
+            if let Some(opening) = opening
+                && (state == Some(RunState::Failed) || is_unended)
                 && self
                     .read_item(&opening)
                     .await?
                     .as_ref()
                     .is_some_and(is_waiting)
             {
-                self.record_failed_opening(
-                    &opening,
-                    &start_error,
-                    QueueItemDeliveryFailureCause::StartFailed,
-                )
-                .await?;
+                if let Some(hand_over) = hand_over.filter(|pending| !pending.was_delivered()) {
+                    hand_over.settle(false).await?;
+                    self.deps
+                        .recorder
+                        .return_to_draft(std::slice::from_ref(&opening))
+                        .await?;
+                    self.deps.delivery.forget(&[opening.id]);
+                } else {
+                    self.record_failed_opening(
+                        &opening,
+                        &start_error,
+                        QueueItemDeliveryFailureCause::StartFailed,
+                    )
+                    .await?;
+                }
             }
             return Err(start_error.into());
         }
         // Kept as the opening until this write lands, so a failed write never hands it again.
-        self.record_admitted(&opening, run_id).await?;
+        if let Some(opening) = opening {
+            self.record_admitted(&opening, run_id).await?;
+        }
         self.deps.openings.remove(run_id);
         Ok(())
     }

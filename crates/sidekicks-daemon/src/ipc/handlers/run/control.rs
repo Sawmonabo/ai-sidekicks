@@ -13,6 +13,7 @@ use sidekicks_contracts::run::control::{
     AgentRunIntervene, AgentRunPause, AgentRunRefusalChoiceResolve, AgentRunResume,
     AgentRunUsageCreditsChoiceResolve,
 };
+use sidekicks_contracts::run::events::InterventionActor;
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
 use sidekicks_provider::port::run_pause::ContinuedMessages;
 use sidekicks_session::interventions::service::InterventionService;
@@ -45,7 +46,9 @@ pub(crate) fn register_run_control(
         let interventions = Arc::clone(&interventions);
         async move {
             let actor = calling_person(&context, AgentRunIntervene::DESCRIPTOR.method)?;
-            Ok(interventions.apply_intervention(request, actor).await?)
+            Ok(interventions
+                .apply_intervention(request, InterventionActor::Device(actor))
+                .await?)
         }
         .boxed()
     })?;

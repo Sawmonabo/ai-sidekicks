@@ -15,7 +15,7 @@ import { useProviderSections } from "#renderer/store/providers/hooks/useProvider
 import type { SessionDirectoryState } from "#renderer/store/session/directory/state.js";
 import { takeWriteOnlyValue } from "#renderer/features/settings/write-only-field.js";
 import { HeldPairValues } from "../held-pair-values.js";
-import type { McpMutationOutcome } from "../mutation.js";
+import { addServerRefusalLine, type McpMutationOutcome } from "../mutation.js";
 import {
   MCP_SCOPE_WORDS,
   NO_ATTACHED_PROJECT_WORDS,
@@ -392,7 +392,12 @@ export function AddServerForm(props: {
           Cancel
         </button>
       </span>
-      <MutationOutcomeLine outcome={outcome} sessionDirectory={sessionDirectory} clock={clock} />
+      <MutationOutcomeLine
+        outcome={outcome}
+        sessionDirectory={sessionDirectory}
+        clock={clock}
+        refusalLineFor={addServerRefusalLine}
+      />
     </form>
   );
 }

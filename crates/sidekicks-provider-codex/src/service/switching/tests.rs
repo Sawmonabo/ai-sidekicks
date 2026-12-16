@@ -9,11 +9,15 @@ use secrecy::SecretString;
 use serde_json::{Value, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_provider::driver::test_registry::{new_run_id, new_session_id};
+use sidekicks_provider::port::hook_tool_server::{HookToolAnswer, HookToolCall};
 use sidekicks_provider::runtime_binding::test_store::test_provider_account_id;
 use tempfile::TempDir;
 use tokio::sync::oneshot;
+use tokio_util::sync::CancellationToken;
 
 use crate::app_server_protocol::ACCOUNT_LOGIN_START_METHOD;
+use crate::hooks::server::CodexHook;
+use crate::hooks::tools::CodexHookTools;
 use crate::run::routes::CodexRunBinding;
 use crate::run::start::CODEX_TURN_START_TIMEOUT;
 use crate::run::start::record::CodexTurnRequest;
@@ -188,15 +192,51 @@ async fn a_resupplied_key_reaches_the_switching_service_only_while_it_carries_th
     assert_eq!(on_another.unread_requests(), Vec::<Value>::new());
 }
 
-// Killed by a second switch held beside the first rather than in its place (two logins, the
-// first onto the account the person moved off again), and by the held switch keeping the first
-// account asked.
+// Codex fills the model hook's template and sends the owning thread again in its metadata.
+fn request_hook(hook: CodexHook, thread: &str, attempt: u32) -> HookToolCall {
+    HookToolCall {
+        tool_name: hook.hook_tool().name.to_owned(),
+        arguments: json!({
+            "hook_event_name": hook.config_name(),
+            "thread_id": thread,
+            "turn_id": "turn-1",
+            "request_id": "request",
+            "attempt_number": attempt,
+            "kind": "sampling",
+        })
+        .as_object()
+        .expect("a model request's arguments are an object")
+        .clone(),
+        meta: serde_json::Map::from_iter([("threadId".to_owned(), Value::from(thread))]),
+    }
+}
+
 #[tokio::test]
-async fn two_switches_asked_mid_turn_land_as_one_login_onto_the_newest() {
+async fn two_switches_mid_turn_share_one_login_between_model_requests() {
     let mut fixture = TurnFixture::new().await;
     fixture.run_a_turn("turn-1").await;
     let switching = Arc::clone(&fixture.session.scripted.dependencies.switching);
     let service = Arc::clone(&fixture.session.scripted.service);
+    let other = new_session_id();
+    let other_thread = "other-thread";
+    service.register_thread(other_thread.to_owned(), other);
+    let hooks = Arc::new(CodexHookTools::new(Vec::new()));
+    let lead = hooks.for_session(fixture.session.task.record.session_id, &service);
+    let neighbor = hooks.for_session(other, &service);
+    let token = CancellationToken::new();
+    let pass = HookToolAnswer::Answered(String::new());
+    let pre = CodexHook::PreModelRequest;
+    let post = CodexHook::PostModelRequest;
+    assert_eq!(
+        lead.answer(request_hook(pre, TEST_THREAD, 1), &token).await,
+        pass
+    );
+    assert_eq!(
+        neighbor
+            .answer(request_hook(pre, other_thread, 2), &token)
+            .await,
+        pass
+    );
     let [first, second] = fixture.to.clone();
     let first_switch = switching.hand_switch(
         &service,
@@ -217,22 +257,58 @@ async fn two_switches_asked_mid_turn_land_as_one_login_onto_the_newest() {
     let mut second_switch = std::pin::pin!(second_switch);
     assert!(futures::poll!(second_switch.as_mut()).is_pending());
 
+    assert_eq!(
+        lead.answer(request_hook(post, TEST_THREAD, 1), &token)
+            .await,
+        pass
+    );
+    // Neither another session nor a late completion of an earlier retry releases the answer.
+    assert_eq!(
+        lead.answer(request_hook(post, other_thread, 2), &token)
+            .await,
+        HookToolAnswer::NoSuchTool
+    );
+    assert_eq!(
+        neighbor
+            .answer(request_hook(post, other_thread, 1), &token)
+            .await,
+        pass
+    );
+    let mut next = std::pin::pin!(lead.answer(request_hook(pre, TEST_THREAD, 2), &token));
+    assert!(futures::poll!(next.as_mut()).is_pending());
+
     let script = &mut fixture.session.scripted.script;
     let flow = async {
         tokio::join!(first_switch, second_switch, async {
+            assert_eq!(script.next_sent_within(NOTHING_SENT_WAIT).await, None);
+            assert_eq!(
+                neighbor
+                    .answer(request_hook(post, other_thread, 2), &token)
+                    .await,
+                pass
+            );
+            let login = script.next_sent().await;
+            assert_eq!(login["method"], ACCOUNT_LOGIN_START_METHOD);
+            assert!(futures::poll!(next.as_mut()).is_pending());
+            script.answer(&login, &json!({"type": "chatgptAuthTokens"}));
+            assert_eq!(next.await, pass);
+            assert_eq!(
+                lead.answer(request_hook(post, TEST_THREAD, 2), &token)
+                    .await,
+                pass
+            );
             script.send(&turn_completed(TEST_THREAD, "turn-1", "completed"));
-            let sent = answer_until(script, &[ACCOUNT_LOGIN_START_METHOD, "account/read"]).await;
-            (sent, script.next_sent_within(NOTHING_SENT_WAIT).await)
+            answer_until(script, &["account/read"]).await;
+            (login, script.next_sent_within(NOTHING_SENT_WAIT).await)
         })
     };
-    let (switched_first, switched_second, (sent, sent_after)) =
+    let (switched_first, switched_second, (login, sent_after)) =
         drive(&mut fixture.session.task, flow).await;
 
     switched_first.expect("the first switch lands with the one that took its place");
     switched_second.expect("the newest switch lands");
-    let login_at = position_of(&sent, ACCOUNT_LOGIN_START_METHOD).expect("a login was sent");
     assert_eq!(
-        sent[login_at]["params"]["accessToken"],
+        login["params"]["accessToken"],
         compose_access_token(WORKSPACES_TO[1])
     );
     assert_eq!(sent_after, None, "a second login followed");
@@ -426,6 +502,8 @@ impl TurnFixture {
             }],
             client_message_ids: vec!["message-1".to_owned()],
             model: None,
+            larger_window: None,
+            effort: None,
             output_speed: None,
             output_speed_for_turn: None,
             output_schema: None,
@@ -445,15 +523,17 @@ impl TurnFixture {
         let start = self.start_a_turn().await;
         let script = &mut self.session.scripted.script;
         let flow = async {
-            tokio::join!(start, async {
+            tokio::try_join!(start, async {
                 let sent = script.next_sent().await;
                 assert_eq!(sent["method"], "turn/start", "{sent}");
                 script.answer(&sent, &turn_reply(turn_id));
                 script.send(&turn_started(turn_id));
+                Ok(())
             })
         };
-        let (started, ()) = drive(&mut self.session.task, flow).await;
-        started.expect("the turn starts");
+        drive(&mut self.session.task, flow)
+            .await
+            .expect("the turn starts");
         while self.session.task.record.active_turn_run(turn_id).is_none() {
             self.session.task.handle_next().await;
         }

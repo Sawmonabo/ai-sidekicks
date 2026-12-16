@@ -129,7 +129,7 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
     [openWindows],
   );
 
-  const commandRevision = useAppCommands({
+  useAppCommands({
     windowStoreUsedLast,
     documentUsedLast,
     keyboardMap: bridge.keyboardMap,
@@ -160,7 +160,6 @@ export function AppWindows(props: AppWindowsProps): React.JSX.Element {
               bridge={bridge}
               appStores={appStores}
               appearance={appearance}
-              commandRevision={commandRevision}
               appTitle={consoleDocument.title}
               hasServiceAnswered={hasAppAnswered}
             />

@@ -41,6 +41,7 @@ use crate::git::process::test_repository::{git_in, make_test_repository};
 use crate::git::process::{GitRunner, test_git_runner};
 use crate::git::turn_snapshot::capture::GitFloorReports;
 use crate::git::turn_snapshot::repack::CapturePacking;
+use crate::git::turn_snapshot::service::TurnSnapshotService;
 use crate::git::worktree::creation::test_sources::{FixedNaming, NoSetupSteps, ScriptedLiveRuns};
 use crate::git::worktree::creation::{WorktreeCreator, WorktreeCreatorDeps};
 use crate::git::worktree::event_emitter::WorktreeEventEmitter;
@@ -157,6 +158,7 @@ impl ExecutionRootFixture {
             Arc::clone(&events),
             Arc::new(NoSetupSteps),
         ));
+        let checkout_lock = Arc::new(KeyedLock::new());
         let creator = Arc::new(WorktreeCreator::new(WorktreeCreatorDeps {
             git: git.clone(),
             reads: Arc::clone(&reads),
@@ -166,7 +168,7 @@ impl ExecutionRootFixture {
             worktrees: Arc::clone(&worktrees),
             setup: Arc::clone(&setup),
             live_run_folders: Arc::new(ScriptedLiveRuns::default()),
-            checkout_lock: Arc::new(KeyedLock::new()),
+            checkout_lock: Arc::clone(&checkout_lock),
         }));
         let packing = Arc::new(CapturePacking::new(
             test_git_runner(),
@@ -187,7 +189,13 @@ impl ExecutionRootFixture {
             worktrees,
             creator,
             setup,
-            packing: Arc::clone(&packing),
+            snapshots: Arc::new(TurnSnapshotService::new(
+                git.clone(),
+                Arc::clone(&reads),
+                checkout_lock,
+                Arc::clone(&packing),
+                Arc::default(),
+            )),
             data_folder: data_folder.clone(),
             folder_watch: Arc::clone(&folder_watch),
             preparation_lock: Arc::new(KeyedLock::new()),

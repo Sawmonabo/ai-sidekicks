@@ -17,9 +17,14 @@
 
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import type { AgentRunFailedPayload } from "@ai-sidekicks/contracts/run/events";
-import type { QueueItemSummary } from "@ai-sidekicks/contracts/run/queue";
+import type {
+  AgentQueueItemHandedBackPayload,
+  QueueItemHandBackReason,
+  QueueItemSummary,
+} from "@ai-sidekicks/contracts/run/queue";
 import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
 
+import { formatCount } from "#renderer/lib/wire/figures.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { type ProjectedSessionEvent } from "#renderer/store/session/entities/vocabulary.js";
 import {
@@ -36,10 +41,12 @@ export interface WaitingRow {
   readonly queueItemId: string | undefined;
   /** The item as the queue reading last read it; `undefined` before it has. */
   readonly item: QueueItemSummary | undefined;
+  readonly sent?: SentMessage;
 }
 
 /** What the queue reading reports that the placement reads. */
 export interface PlacedQueue {
+  readonly leadProvider?: string | undefined;
   /** The items, in queue order. */
   readonly items: readonly QueueItemSummary[];
   /** Each item a retry queued, to the item it sent again. */
@@ -57,7 +64,7 @@ export interface PlacedLog {
   /** The key each log event drawn under a send's key is drawn under, by the event's id. */
   readonly rowKeyByEventId: ReadonlyMap<string, string>;
   /** The sends the service has now reported, by their item or their logged message. */
-  readonly reportedKeys: ReadonlySet<string>;
+  readonly reportedKeys: ReadonlyMap<string, string>;
   /** The keys of sent messages no row reads any longer. */
   readonly releasableKeys: ReadonlySet<string>;
 }
@@ -96,6 +103,7 @@ export class SentMessagePlacement {
     if (
       last !== undefined &&
       last.entries === entries &&
+      last.leadProvider === queue.leadProvider &&
       last.items === items &&
       last.retriedItemFrom === retriedItemFrom &&
       last.isTailLive === isTailLive
@@ -109,15 +117,31 @@ export class SentMessagePlacement {
                 ...last.placed,
                 events:
                   last.placed.events === last.events ? events : [...last.placed.events, ...stretch],
-                reportedKeys: NO_KEYS,
+                reportedKeys: NO_ROW_KEYS,
                 releasableKeys: NO_KEYS,
               };
-        this.#last = { events, entries, items, retriedItemFrom, isTailLive, placed };
+        this.#last = {
+          events,
+          entries,
+          items,
+          retriedItemFrom,
+          isTailLive,
+          placed,
+          leadProvider: queue.leadProvider,
+        };
         return placed;
       }
     }
     const placed = this.#placeWhole(events, entries, queue, isTailLive);
-    this.#last = { events, entries, items, retriedItemFrom, isTailLive, placed };
+    this.#last = {
+      events,
+      entries,
+      items,
+      retriedItemFrom,
+      isTailLive,
+      placed,
+      leadProvider: queue.leadProvider,
+    };
     return placed;
   }
 
@@ -128,7 +152,7 @@ export class SentMessagePlacement {
     isTailLive: boolean,
   ): PlacedLog {
     const { items, retriedItemFrom } = queue;
-    const handedBack = handedBackLinesOf(events);
+    const handedBack = handedBackLinesOf(events, queue.leadProvider);
     if (entries.length === 0 && items.length === 0 && handedBack.size === 0) {
       this.#madeEvents = new Map();
       return nothingPlacedIn(events);
@@ -138,7 +162,9 @@ export class SentMessagePlacement {
     const sends = tieUnansweredSends(entries, events, items).map((send) => {
       const queueItemId =
         send.queueItemId === undefined ? undefined : retries.newest(send.queueItemId);
-      return queueItemId === send.queueItemId ? send : { ...send, queueItemId };
+      return queueItemId === undefined || queueItemId === send.queueItemId
+        ? send
+        : { ...send, queueItemId };
     });
     const sendKeyByItemId = new Map<string, string>();
     for (const send of sends) {
@@ -221,6 +247,7 @@ export class SentMessagePlacement {
         // A message the window no longer holds leaves its line where the turn ended.
         if (line !== undefined && !handedBackDrawn.has(handedBackItemId)) {
           placed.push(this.#copied(line.event, undefined, line.label));
+          handedBackDrawn.add(handedBackItemId);
         }
       } else {
         const taken = admittedItemId === undefined ? undefined : takenAt.get(admittedItemId);
@@ -235,7 +262,7 @@ export class SentMessagePlacement {
       }
     }
 
-    const reportedKeys = new Set<string>();
+    const reportedKeys = new Map<string, string>();
     const releasableKeys = new Set<string>();
     const tail: WaitingTailRow[] = [];
     const sentItemIds = new Set<string>();
@@ -249,7 +276,7 @@ export class SentMessagePlacement {
         sentItemIds.add(queueItemId);
         const isReportedNow = itemById.has(queueItemId) || loggedItemIds.has(queueItemId);
         if (isReportedNow && send.isReported !== true) {
-          reportedKeys.add(send.key);
+          reportedKeys.set(send.key, queueItemId);
         }
         const isWaiting = isSendWaiting({
           state: itemById.get(queueItemId)?.state,
@@ -286,7 +313,7 @@ export class SentMessagePlacement {
         event,
         position: (item ?? edited)?.position,
         pressOrder,
-        waitingRow: { queueItemId, item },
+        waitingRow: { queueItemId, item, ...(send.files === undefined ? {} : { sent: send }) },
       });
     });
     if (isTailLive) {
@@ -323,7 +350,8 @@ export class SentMessagePlacement {
         key,
         held !== undefined &&
           held.queueItemId === waiting.waitingRow.queueItemId &&
-          held.item === waiting.waitingRow.item
+          held.item === waiting.waitingRow.item &&
+          held.sent === waiting.waitingRow.sent
           ? held
           : waiting.waitingRow,
       );
@@ -345,7 +373,7 @@ export class SentMessagePlacement {
         last !== undefined && sameEntries(last.rowKeyByEventId, rowKeyByEventId)
           ? last.rowKeyByEventId
           : rowKeyByEventId,
-      reportedKeys: reportedKeys.size === 0 ? NO_KEYS : reportedKeys,
+      reportedKeys: reportedKeys.size === 0 ? NO_ROW_KEYS : reportedKeys,
       releasableKeys: releasableKeys.size === 0 ? NO_KEYS : releasableKeys,
     };
   }
@@ -363,7 +391,11 @@ export class SentMessagePlacement {
       return event;
     }
     const held = this.#copies.get(event);
-    if (held !== undefined && held.id === (key ?? event.id)) {
+    if (
+      held !== undefined &&
+      held.id === (key ?? event.id) &&
+      (label === undefined || label === held.payload?.["label"])
+    ) {
       return held;
     }
     const copy =
@@ -391,7 +423,10 @@ export class SentMessagePlacement {
 }
 
 /** The item a failed run hands back as too long for the context window, or `undefined`. */
-export function handedBackItemIdOf(event: ProjectedSessionEvent): string | undefined {
+function handedBackItemIdOf(event: ProjectedSessionEvent): string | undefined {
+  if (event.kind === HANDED_BACK_EVENT_TYPE) {
+    return queueItemIdOf(event, HANDED_BACK_EVENT_TYPE);
+  }
   if (event.kind !== RUN_FAILED_EVENT_TYPE) {
     return undefined;
   }
@@ -402,6 +437,7 @@ export function handedBackItemIdOf(event: ProjectedSessionEvent): string | undef
 
 /** What one pass was handed, and what it answered. */
 interface PlacementPass {
+  readonly leadProvider: string | undefined;
   readonly events: readonly ProjectedSessionEvent[];
   readonly entries: readonly SentMessageEntry[];
   readonly items: readonly QueueItemSummary[];
@@ -484,12 +520,21 @@ interface HandedBackLine {
 }
 
 /** Each message the service handed back, by its item, with the event that handed it back. */
-function handedBackLinesOf(events: readonly ProjectedSessionEvent[]): Map<string, HandedBackLine> {
+function handedBackLinesOf(
+  events: readonly ProjectedSessionEvent[],
+  provider: string | undefined,
+): Map<string, HandedBackLine> {
   const lines = new Map<string, HandedBackLine>();
   for (const event of events) {
     const queueItemId = handedBackItemIdOf(event);
     if (queueItemId !== undefined) {
-      lines.set(queueItemId, { event, label: HANDED_BACK_LABEL });
+      if (event.kind === HANDED_BACK_EVENT_TYPE) {
+        const reason = (event.payload as Partial<AgentQueueItemHandedBackPayload> | undefined)
+          ?.handedBackReason;
+        lines.set(queueItemId, { event, label: handBackLabel(reason, provider) });
+      } else if (!lines.has(queueItemId)) {
+        lines.set(queueItemId, { event, label: HANDED_BACK_LABEL });
+      }
     }
   }
   return lines;
@@ -506,61 +551,34 @@ interface WaitingTailRow {
   readonly waitingRow: WaitingRow;
 }
 
-/**
- * This window's sends, each one the service has not answered tied to the item the log or the
- * reading already shows for it. The log's message and the reading's item carry no send key, so a
- * send is tied to the first item not yet tied that holds its words, in press order; a send whose
- * words no such item holds stays untied until the service answers.
- */
+// Identical words, including two file-only messages, are distinct presses.
 function tieUnansweredSends(
   entries: readonly SentMessageEntry[],
   events: readonly ProjectedSessionEvent[],
   items: readonly QueueItemSummary[],
 ): readonly SentMessage[] {
   const sends = entries.filter((entry): entry is SentMessage => entry.kind === "sent");
-  const unanswered = sends.filter((send) => send.queueItemId === undefined);
-  if (unanswered.length === 0) {
+  if (sends.every((send) => send.queueItemId !== undefined)) {
     return sends;
   }
-  const tiedItemIds = new Set<string>();
-  for (const send of sends) {
-    if (send.queueItemId !== undefined) {
-      tiedItemIds.add(send.queueItemId);
-    }
-    if (send.editOf !== undefined) {
-      tiedItemIds.add(send.editOf);
-    }
-  }
-  const keysByContent = new Map<string, string[]>();
-  for (const send of unanswered) {
-    keysByContent.set(send.content, [...(keysByContent.get(send.content) ?? []), send.key]);
-  }
-  const itemIdByKey = new Map<string, string>();
-  const tie = (queueItemId: string, content: unknown): void => {
-    const keys = typeof content === "string" ? keysByContent.get(content) : undefined;
-    const key = keys?.shift();
-    if (key !== undefined && !tiedItemIds.has(queueItemId)) {
-      itemIdByKey.set(key, queueItemId);
-      tiedItemIds.add(queueItemId);
-    }
-  };
+  const byKey = new Map<string, string>();
   for (const event of events) {
-    const queueItemId = queueItemIdOf(event, USER_MESSAGE_EVENT_TYPE);
-    if (queueItemId !== undefined && !tiedItemIds.has(queueItemId)) {
-      tie(queueItemId, event.payload?.["message"]);
+    const id = queueItemIdOf(event, USER_MESSAGE_EVENT_TYPE);
+    const key = event.payload?.["clientIdempotencyKey"];
+    if (id !== undefined && typeof key === "string") {
+      byKey.set(key, id);
     }
   }
   for (const item of items) {
-    if (item.kind === "message" && item.state !== "superseded" && !tiedItemIds.has(item.id)) {
-      tie(item.id, item.content);
+    if (item.kind === "message" && item.clientIdempotencyKey !== undefined) {
+      byKey.set(item.clientIdempotencyKey, item.id);
     }
   }
-  if (itemIdByKey.size === 0) {
-    return sends;
-  }
   return sends.map((send) => {
-    const queueItemId = itemIdByKey.get(send.key);
-    return queueItemId === undefined ? send : { ...send, queueItemId };
+    const queueItemId = byKey.get(send.clientIdempotencyKey ?? send.key);
+    return send.queueItemId !== undefined || queueItemId === undefined
+      ? send
+      : { ...send, queueItemId };
   });
 }
 
@@ -584,7 +602,8 @@ function saysTheSame(held: ProjectedSessionEvent, made: ProjectedSessionEvent): 
     held.sequence === made.sequence &&
     held.cursor === made.cursor &&
     held.payload?.["message"] === made.payload?.["message"] &&
-    held.payload?.["label"] === made.payload?.["label"]
+    held.payload?.["label"] === made.payload?.["label"] &&
+    held.payload?.["folder"] === made.payload?.["folder"]
   );
 }
 
@@ -615,13 +634,26 @@ function nothingPlacedIn(events: readonly ProjectedSessionEvent[]): PlacedLog {
     waitingEvents: NO_EVENTS,
     waitingRowByKey: NO_WAITING_ROWS,
     rowKeyByEventId: NO_ROW_KEYS,
-    reportedKeys: NO_KEYS,
+    reportedKeys: NO_ROW_KEYS,
     releasableKeys: NO_KEYS,
   };
 }
 
 /** The line a message the service hands back leaves where it stood. */
-export const HANDED_BACK_LABEL = "Send failed · Too long for this session's context window";
+const HANDED_BACK_EVENT_TYPE = "agent.queueItem.handedBack" satisfies SessionEventType;
+const HANDED_BACK_LABEL = "Send failed · Too long for this session's context window";
+
+/** The provider's own limit belongs to a single-message refusal only. */
+export function handBackLabel(
+  reason: QueueItemHandBackReason | undefined,
+  provider: string | undefined,
+): string {
+  if (reason?.kind !== "messageTooLarge") {
+    return HANDED_BACK_LABEL;
+  }
+  const name = provider === undefined ? "" : ` ${provider}`;
+  return `Send failed · Too long for one${name} message · ${formatCount(reason.length.limit)} characters at most`;
+}
 
 /**
  * Where a waiting row stands in the log's order: after every event, so a reader that orders rows
@@ -689,6 +721,9 @@ function failedLineEvent(
     cursor: anchor?.cursor ?? "",
     kind: SEND_FAILED_ROW_TYPE,
     occurredAt: failed.failedAt,
-    payload: { label: failed.label },
+    payload: {
+      label: failed.label,
+      ...(failed.folder === undefined ? {} : { folder: failed.folder }),
+    },
   };
 }

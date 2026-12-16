@@ -35,12 +35,14 @@ use crate::git::turn_snapshot::capture::{
     CheckoutCaptureInput, EXCLUDE_PER_DIRECTORY_GITIGNORE, GitFloorReports, SparseListingPartition,
     TURN_SNAPSHOT_SUBJECT, WORKFLOW_RUN_SNAPSHOT_SUBJECT,
 };
+use crate::git::turn_snapshot::capture_folder::plain_capture_folder;
 use crate::git::turn_snapshot::capture_steps::{
     CaptureStepError, SnapshotCheckout, at, index_lock_path, joined,
 };
+use crate::git::turn_snapshot::command_capture::capture_checkout;
 use crate::git::turn_snapshot::diagnostics::{CaptureDiagnostic, CaptureStep};
 use crate::git::turn_snapshot::held_checkout::{CaptureStartFailure, HeldCheckout, hold_checkout};
-use crate::git::turn_snapshot::refs::{RunSnapshotPoint, build_snapshot_ref};
+use crate::git::turn_snapshot::refs::{RunSnapshotPoint, SNAPSHOT_REFS_PREFIX, build_snapshot_ref};
 use crate::git::turn_snapshot::repack::{CapturePacking, CapturedCommit};
 use crate::git::turn_snapshot::retention::RunContextKey;
 
@@ -164,7 +166,7 @@ struct CommittedCheckout {
 
 impl CommittedCheckout {
     // Logs the embedded repositories the capture left unrecorded, if any, with the ref it wrote.
-    fn warn_skipped(&self, run_key: RunContextKey, snapshot_ref: Option<&str>) {
+    fn warn_skipped(&self, run_key: Option<RunContextKey>, snapshot_ref: Option<&str>) {
         if self.skipped_embedded_repositories.is_empty() {
             return;
         }
@@ -227,7 +229,34 @@ impl TurnSnapshotService {
         place: Option<&Place>,
         input: &TurnSnapshotCaptureInput,
     ) -> TurnSnapshotCaptureOutcome {
-        let WrittenTurnSnapshot { outcome, pack } = self.write_turn_snapshot(place, input).await;
+        self.pack_written(self.write_turn_snapshot(place, input).await)
+    }
+
+    /// Records the first files of this session and lineage before any copy or provider run.
+    /// Its create-only ref is outside every run's own prefix, so deleting a run keeps it.
+    pub(crate) async fn capture_plain_start(
+        &self,
+        place: Option<&Place>,
+        checkout: &CheckoutCaptureInput,
+    ) -> std::io::Result<()> {
+        let snapshot_ref = format!("{SNAPSHOT_REFS_PREFIX}session-start");
+        let folder = plain_capture_folder(&checkout.owner_folder, checkout.lineage_id);
+        // The private store uses file refs. A packed ref still wins the create-only write.
+        if tokio::fs::try_exists(folder.join(&snapshot_ref)).await? {
+            return Ok(());
+        }
+        let written = self
+            .write_snapshot(place, checkout, None, snapshot_ref, TURN_SNAPSHOT_SUBJECT)
+            .await;
+        match self.pack_written(written) {
+            TurnSnapshotCaptureOutcome::Captured { .. }
+            | TurnSnapshotCaptureOutcome::AlreadyCaptured { .. } => Ok(()),
+            TurnSnapshotCaptureOutcome::Failed { cause, .. } => Err(std::io::Error::other(cause)),
+        }
+    }
+
+    fn pack_written(&self, written: WrittenTurnSnapshot) -> TurnSnapshotCaptureOutcome {
+        let WrittenTurnSnapshot { outcome, pack } = written;
         if let Some(pack) = pack {
             self.packing.folder_work().spawn(pack.run());
         }
@@ -246,17 +275,26 @@ impl TurnSnapshotService {
         place: Option<&Place>,
         input: &TurnSnapshotCaptureInput,
     ) -> WrittenTurnSnapshot {
-        let snapshot_ref = build_snapshot_ref(&input.point);
-        let run_key = input.point.run_key();
-        let subject = snapshot_subject(&input.point);
+        self.write_snapshot(
+            place,
+            &input.checkout,
+            Some(input.point.run_key()),
+            build_snapshot_ref(&input.point),
+            snapshot_subject(&input.point),
+        )
+        .await
+    }
+
+    async fn write_snapshot(
+        &self,
+        place: Option<&Place>,
+        checkout: &CheckoutCaptureInput,
+        run_key: Option<RunContextKey>,
+        snapshot_ref: String,
+        subject: &'static str,
+    ) -> WrittenTurnSnapshot {
         let committed = self
-            .hold_and_commit(
-                place,
-                run_key,
-                Some(&snapshot_ref),
-                subject,
-                &input.checkout,
-            )
+            .hold_and_commit(place, run_key, Some(&snapshot_ref), subject, checkout)
             .await;
         let (held, committed) = match committed {
             Ok(held_and_committed) => held_and_committed,
@@ -336,7 +374,7 @@ impl TurnSnapshotService {
         workflow_run_id: WorkflowRunId,
         checkout: &CheckoutCaptureInput,
     ) -> CheckoutTreeOutcome {
-        let run_key = RunContextKey::from(workflow_run_id);
+        let run_key = Some(RunContextKey::from(workflow_run_id));
         let committed = self
             .hold_and_commit(
                 place,
@@ -379,7 +417,7 @@ impl TurnSnapshotService {
     async fn hold_and_commit(
         &self,
         place: Option<&Place>,
-        run_key: RunContextKey,
+        run_key: Option<RunContextKey>,
         snapshot_ref: Option<&str>,
         subject: &'static str,
         checkout: &CheckoutCaptureInput,
@@ -420,11 +458,20 @@ impl TurnSnapshotService {
         &self,
         held: &HeldCheckout<'_>,
         place: Option<&Place>,
-        run_key: RunContextKey,
+        run_key: Option<RunContextKey>,
         subject: &'static str,
         captured_at: Timestamp,
     ) -> Result<CommittedCheckout, (CaptureStep, CaptureStepError)> {
         let checkout = &held.checkout(&self.git, place);
+        if checkout.capture_folder.is_plain() {
+            let captured = capture_checkout(checkout, false, captured_at, true, subject).await?;
+            return Ok(CommittedCheckout {
+                tree: captured.tree,
+                snapshot_commit: captured.commit,
+                base_commit: captured.head,
+                skipped_embedded_repositories: captured.skipped_embedded_repositories,
+            });
+        }
         // A name that meets no other, removed in the same call; no row or event stores it. In the
         // capture folder, outside every worktree, so it never shows in `ls-files -o` or
         // `git status`.
@@ -617,7 +664,7 @@ fn snapshot_subject(point: &RunSnapshotPoint) -> &'static str {
 // The one place a run's capture failure is reported: the log, with the ref the capture would have
 // written (`None` for a checkout read), then the step and its cause for the caller's outcome.
 fn fail_capture(
-    run_key: RunContextKey,
+    run_key: Option<RunContextKey>,
     snapshot_ref: Option<&str>,
     failed_step: CaptureStep,
     failure: CaptureStepError,

@@ -11,24 +11,18 @@
 //! - A read of some projects starts from those projects, so a change to one project reads only
 //!   that project's sessions.
 
-use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, LazyLock};
 
 use rusqlite::{Connection, OptionalExtension, named_params};
 use serde::de::DeserializeOwned;
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::machine::settings::{BranchNamePattern, EnvironmentRow};
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::project::{
-    ProjectId, ProjectListEntry, ProjectName, ProjectSessionTally, ProjectSetup, ProjectState,
-};
-use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState};
+use sidekicks_contracts::project::{ProjectId, ProjectListEntry, ProjectSetup};
+use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, VcsType};
 use sidekicks_contracts::session::directory::SessionActivity;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::{SessionShape, SessionState};
-use sidekicks_contracts::wire::True;
-use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_store::database::connection::read_pool::{
@@ -44,37 +38,23 @@ use crate::git::worktree::naming::WorktreeProjectNaming;
 use crate::project::folder_health::ProjectFolderHealth;
 use crate::schema::{CloneOutcome, MountOrigin};
 
+use self::list::read_listed;
+
 pub(crate) mod cut_short_clones;
+mod list;
 
 /// The distinct statements the records keep prepared on each read connection; the session
 /// activity port counts its own.
 pub const PROJECT_RECORDS_STATEMENT_CAPACITY: usize = 15;
 
-// Each project with its attached mount; `@project_ids` NULL reads every project.
-static PROJECT_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
+// A clone has no mount until it attaches. The mount owns the project's version control.
+static PROJECTS_WITH_MOUNTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT project.id, project.name, project.folder_path, project.state, project.setup,
-       project.environment_rows, project.branch_pattern, project.place, project.created_at,
-       (SELECT mount.id FROM repo_mounts AS mount
-         WHERE mount.project_id = project.id AND mount.state = '{}') AS repo_mount_id
-  FROM projects AS project
- WHERE @project_ids IS NULL OR project.id IN (SELECT value FROM json_each(@project_ids))
- ORDER BY project.created_at ASC, project.id ASC",
+        "FROM projects AS project
+  LEFT JOIN repo_mounts AS mount ON mount.project_id = project.id AND mount.state = '{}'",
         <&'static str>::from(RepoMountState::Attached)
     )
 });
-
-// Each run whose execution root is unreleased, with the project of its workspace's mount, oldest
-// first; `run_id` breaks ties between runs started in the same tick.
-const RUNNING_SESSIONS_SQL: &str = "SELECT mount.project_id, run_context.session_id
-  FROM run_execution_contexts AS run_context
-  JOIN workspaces AS workspace ON workspace.id = run_context.workspace_id
-  JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
- WHERE run_context.released_at IS NULL
-   AND mount.project_id IS NOT NULL
-   AND (@project_ids IS NULL
-        OR mount.project_id IN (SELECT value FROM json_each(@project_ids)))
- ORDER BY run_context.created_at ASC, run_context.run_id ASC";
 
 // The project each named session sits in now.
 static SESSION_PROJECTS_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -95,16 +75,26 @@ const SESSION_RUN_PROJECTS_SQL: &str = "SELECT DISTINCT mount.project_id
    AND mount.project_id IS NOT NULL";
 
 // One project's row.
-const PROJECT_ROW_SQL: &str =
-    "SELECT state, folder_path, place, branch_pattern, clone_outcome, clone_failure
-  FROM projects
- WHERE id = @project_id";
+static PROJECT_ROW_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT mount.vcs_type, project.folder_path, project.place,
+        project.branch_pattern, project.clone_outcome, project.clone_failure, project.clone_url
+  {}
+ WHERE project.id = @project_id",
+        *PROJECTS_WITH_MOUNTS_SQL
+    )
+});
 
 // Every project as a check of the machine's branch pattern reads it, oldest first.
-const PATTERN_PROJECTS_SQL: &str =
-    "SELECT id, folder_path, place, state, branch_pattern IS NOT NULL
-  FROM projects
- ORDER BY created_at ASC, id ASC";
+static PATTERN_PROJECTS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT project.id, project.folder_path, project.place,
+        mount.vcs_type, project.branch_pattern IS NOT NULL
+  {}
+ ORDER BY project.created_at ASC, project.id ASC",
+        *PROJECTS_WITH_MOUNTS_SQL
+    )
+});
 
 const NAMING_OF_MOUNT_SQL: &str = "SELECT project.slug, project.branch_pattern
   FROM repo_mounts AS mount JOIN projects AS project ON project.id = mount.project_id
@@ -147,7 +137,7 @@ const SLUG_TAKEN_SQL: &str = "SELECT 1 FROM projects WHERE slug = @slug";
 // one.
 static ATTACHED_ROOTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT mount.project_id, mount.id, mount.canonical_root, mount.place
+        "SELECT mount.project_id, mount.id, mount.canonical_root, mount.place, mount.vcs_type
   FROM repo_mounts AS mount
  WHERE mount.state = '{}' AND mount.origin = '{}'
    AND (@project_id IS NULL OR mount.project_id = @project_id)
@@ -204,6 +194,8 @@ pub struct AttachedProjectRoot {
     pub project_id: ProjectId,
     /// Its attached mount.
     pub repo_mount_id: RepoMountId,
+    /// Whether Git can be asked about this folder.
+    pub vcs_type: VcsType,
     /// The mount's resolved root, as stored.
     pub canonical_root: PathBuf,
     /// Where the root is; `None` on macOS and Linux.
@@ -282,6 +274,8 @@ pub(crate) struct ProjectChanges {
 /// Where a project's clone stands, while the project is cloning.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CloneRecord {
+    /// The address with credentials removed, held until attachment for retries.
+    pub(crate) url: String,
     /// Where the clone stands.
     pub(crate) outcome: CloneOutcome,
     /// Git's last error line, held only while the outcome is `failed`.
@@ -291,8 +285,8 @@ pub(crate) struct CloneRecord {
 /// One project's own row, as the project writer and a clone's card read it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct ProjectRow {
-    /// Its life.
-    pub(crate) state: ProjectState,
+    /// Its mount's version control, absent while cloning.
+    pub(crate) vcs_type: Option<VcsType>,
     /// Its repository's root, or the clone's destination while cloning, as stored.
     pub(crate) folder_path: PathBuf,
     /// Where the folder is; `None` on macOS and Linux.
@@ -437,7 +431,7 @@ impl ProjectRecords {
         self.reads
             .read(ReadLength::Short, move |connection| {
                 Ok(connection
-                    .prepare_cached(PROJECT_ROW_SQL)?
+                    .prepare_cached(&PROJECT_ROW_SQL)?
                     .query_row(
                         named_params! { "@project_id": project_id.text().as_str() },
                         project_row,
@@ -455,13 +449,13 @@ impl ProjectRecords {
         self.reads
             .read(ReadLength::Short, move |connection| {
                 Ok(connection
-                    .prepare_cached(PATTERN_PROJECTS_SQL)?
+                    .prepare_cached(&PATTERN_PROJECTS_SQL)?
                     .query_map([], |row| {
                         Ok(BranchPatternProject {
                             id: text_column(row, 0, |text| ProjectId::new(&text))?,
                             folder: PathBuf::from(row.get::<_, String>(1)?),
                             place: optional_text_column(row, 2, stored_json)?,
-                            state: text_column(row, 3, closed_word)?,
+                            vcs_type: optional_text_column(row, 3, closed_word)?,
                             has_own_pattern: row.get(4)?,
                         })
                     })?
@@ -596,15 +590,7 @@ impl ProjectRecords {
     pub async fn read_detached_roots(&self) -> Result<Vec<DetachedProjectRoot>, ProjectReadError> {
         self.reads
             .read(ReadLength::Short, |connection| {
-                Ok(connection
-                    .prepare_cached(&DETACHED_ROOTS_SQL)?
-                    .query_map([], |row| {
-                        Ok(DetachedProjectRoot {
-                            canonical_root: PathBuf::from(row.get::<_, String>(0)?),
-                            place: optional_text_column(row, 1, stored_json)?,
-                        })
-                    })?
-                    .collect::<rusqlite::Result<Vec<_>>>()?)
+                Ok(read_detached_roots_on(connection)?)
             })
             .await
     }
@@ -688,9 +674,24 @@ pub fn read_project_root_on(
         .next())
 }
 
-// The attached folders of `project_id`, or of every project when `None`, the most recently
-// attached first.
-fn read_roots_on(
+/// Detached roots that no attached project holds. Fails if SQLite refuses the read.
+pub fn read_detached_roots_on(
+    connection: &Connection,
+) -> rusqlite::Result<Vec<DetachedProjectRoot>> {
+    connection
+        .prepare_cached(&DETACHED_ROOTS_SQL)?
+        .query_map([], |row| {
+            Ok(DetachedProjectRoot {
+                canonical_root: PathBuf::from(row.get::<_, String>(0)?),
+                place: optional_text_column(row, 1, stored_json)?,
+            })
+        })?
+        .collect()
+}
+
+/// The attached folders of `project_id`, or of every project when `None`, most recently attached
+/// first. Fails if SQLite refuses the read.
+pub fn read_roots_on(
     connection: &Connection,
     project_id: Option<&ProjectId>,
 ) -> rusqlite::Result<Vec<AttachedProjectRoot>> {
@@ -703,81 +704,10 @@ fn read_roots_on(
                 repo_mount_id: text_column(row, 1, |text| RepoMountId::new(&text))?,
                 canonical_root: PathBuf::from(row.get::<_, String>(2)?),
                 place: optional_text_column(row, 3, stored_json)?,
+                vcs_type: text_column(row, 4, closed_word)?,
             })
         })?
         .collect()
-}
-
-// The projects of `project_ids`, or every project when `None`, with their sessions' activity, the
-// session an agent runs in and whether their folder is there, oldest first.
-fn read_listed(
-    connection: &Connection,
-    activity: &dyn ProjectSessionActivity,
-    folder_health: &dyn ProjectFolderHealth,
-    project_ids: Option<&[ProjectId]>,
-) -> rusqlite::Result<ListedProjects> {
-    let project_ids_json = project_ids.map(|project_ids| {
-        serde_json::to_string(project_ids).expect("a list of ids serializes to JSON")
-    });
-    let sessions = activity.read_session_facts(connection, project_ids)?;
-    let mut facts_by_project: HashMap<ProjectId, Vec<SessionActivity>> = HashMap::new();
-    for facts in &sessions {
-        facts_by_project
-            .entry(facts.project_id)
-            .or_default()
-            .push(facts.activity);
-    }
-    let running = connection
-        .prepare_cached(RUNNING_SESSIONS_SQL)?
-        .query_map(named_params! { "@project_ids": project_ids_json }, |row| {
-            Ok((
-                text_column(row, 0, |text| ProjectId::new(&text))?,
-                text_column(row, 1, |text| SessionId::new(&text))?,
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    // The oldest run comes first, so the first seen per project is the one named.
-    let mut running_sessions: HashMap<ProjectId, SessionId> = HashMap::new();
-    for &(project_id, session_id) in &running {
-        running_sessions.entry(project_id).or_insert(session_id);
-    }
-    let projects = connection
-        .prepare_cached(&PROJECT_ROWS_SQL)?
-        .query_map(named_params! { "@project_ids": project_ids_json }, |row| {
-            let project_id = text_column(row, 0, |text| ProjectId::new(&text))?;
-            let activities = facts_by_project
-                .get(&project_id)
-                .map_or(&[][..], Vec::as_slice);
-            let repo_mount_id = optional_text_column(row, 9, |text| RepoMountId::new(&text))?;
-            Ok(ListedProject {
-                created_at: row.get(8)?,
-                entry: ProjectListEntry {
-                    project_id,
-                    repo_mount_id,
-                    name: text_column(row, 1, ProjectName::new)?,
-                    folder_path: text_column(row, 2, FilesystemPath::new)?,
-                    state: text_column(row, 3, closed_word)?,
-                    session_count: SafeInt::from_usize(activities.len()),
-                    running_session_id: running_sessions.get(&project_id).copied(),
-                    session_tally: tally_of(activities),
-                    setup: text_column(row, 4, stored_json)?,
-                    environment_rows: text_column(row, 5, stored_json)?,
-                    branch_pattern: optional_text_column(row, 6, stored_json_text)?,
-                    place: optional_text_column(row, 7, stored_json)?,
-                    // No distribution can be removed where no WSL place exists.
-                    is_distribution_removed: None,
-                    is_folder_gone: repo_mount_id
-                        .is_some_and(|repo_mount_id| folder_health.is_folder_gone(repo_mount_id))
-                        .then(True::default),
-                },
-            })
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    Ok(ListedProjects {
-        projects,
-        sessions,
-        running,
-    })
 }
 
 // The projects `sql`, over the JSON list `@session_ids`, reads for `session_ids`: those they sit
@@ -804,35 +734,22 @@ fn read_session_projects(
 
 fn project_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<ProjectRow> {
     let outcome = optional_text_column(row, 4, stored_clone_outcome)?;
-    let failure: Option<String> = row.get(5)?;
+    let clone = match outcome {
+        Some(outcome) => Some(CloneRecord {
+            outcome,
+            failure: row.get(5)?,
+            url: row.get(6)?,
+        }),
+        None => None,
+    };
     Ok(ProjectRow {
-        state: text_column(row, 0, closed_word)?,
+        vcs_type: optional_text_column(row, 0, closed_word)?,
         folder_path: PathBuf::from(row.get::<_, String>(1)?),
         place: optional_text_column(row, 2, stored_json)?,
         branch_pattern: optional_text_column(row, 3, stored_json_text)?,
         // The row's checks set the outcome exactly while it is cloning.
-        clone: outcome.map(|outcome| CloneRecord { outcome, failure }),
+        clone,
     })
-}
-
-// How many of the sessions read running, waiting on the person and done.
-fn tally_of(activities: &[SessionActivity]) -> ProjectSessionTally {
-    let mut running = 0;
-    let mut waiting = 0;
-    let mut done = 0;
-    for activity in activities {
-        match activity {
-            SessionActivity::Running => running += 1,
-            SessionActivity::Waiting => waiting += 1,
-            SessionActivity::Done => done += 1,
-            SessionActivity::Failed | SessionActivity::Idle => {}
-        }
-    }
-    ProjectSessionTally {
-        running: SafeInt::from_usize(running),
-        waiting: SafeInt::from_usize(waiting),
-        done: SafeInt::from_usize(done),
-    }
 }
 
 // A stored JSON column, its fault kept without the stored text.

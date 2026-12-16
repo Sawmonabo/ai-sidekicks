@@ -11,7 +11,7 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rstest::rstest;
 use rusqlite::params;
-use serde_json::Map;
+use serde_json::{Map, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
@@ -19,18 +19,23 @@ use sidekicks_provider::account::sign_in::{AccountsInFlight, InFlightGuard};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::idle_sleep::SessionSleepState;
+use sidekicks_provider::driver::registry::test_token;
 use sidekicks_provider::driver::session_control::ProviderSessionHandle;
+use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::driver::test_registry::{first_provider, new_run_id, second_provider};
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
 use sidekicks_provider::runtime_binding::test_store::{spawned_build, test_provider_account_id};
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter as _;
 use sidekicks_session::idle_sleep::openings::SessionProcessWaker;
+use sidekicks_session::run::agent::SessionLead;
 use sidekicks_session::run::engine::test_fixture::insert_run;
+use sidekicks_std::keyed_lock::read_write::KeyedReadWriteLock;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
 use tokio::time::timeout;
 
 use super::{Opening, WAIT, queue_on_test_account, take_row, unresolvable_provider};
+use crate::agent_switch::RunTarget;
 use crate::provider_session::account_starts::SessionAccountStarts;
 use crate::provider_session::errors::ProviderSessionError;
 use crate::provider_session::test_opening::read_provider_missing_notices;
@@ -46,17 +51,25 @@ async fn a_resume_or_a_restart_records_its_binding_under_its_own_hold(
     #[case] is_restart: bool,
     #[case] is_stopping: bool,
 ) {
+    let switch = Arc::new(SigningIn::default());
     let target = ProviderAccountId::new("account-2".to_owned()).expect("a second account");
     let opening = Opening::new(
         Box::new({
             let target = target.clone();
-            move |params| assert_eq!(params.provider_account_id, target)
+            let switch = Arc::clone(&switch);
+            move |params| {
+                assert_eq!(params.provider_account_id, target);
+                assert!(
+                    switch.locks.try_write(first_provider()).is_none(),
+                    "an account move cannot change the predecessor before the relaunch commits",
+                );
+            }
         }),
         Box::new(|| {}),
         |_, _| {},
     )
     .await;
-    let switch = SigningIn::register(&opening);
+    switch.register(&opening);
     let first = switch
         .accounts
         .begin(test_provider_account_id())
@@ -116,6 +129,7 @@ async fn a_resume_or_a_restart_records_its_binding_under_its_own_hold(
         return;
     }
     started.expect("the conversation resumes");
+    assert!(switch.locks.try_write(first_provider()).is_some());
 
     let bindings: Vec<(String, String)> = opening
         .database
@@ -203,6 +217,25 @@ async fn a_process_whose_binding_row_fails_is_closed(#[case] is_create: bool) {
     assert_eq!(opening.closes.load(Ordering::SeqCst), 1);
 }
 
+fn hand_over_target(opening: &Opening, provider: ProviderId) -> RunTarget {
+    RunTarget {
+        lead: SessionLead {
+            agent_id: opening.lead_id,
+            binding: serde_json::from_value(json!({
+                "providerName": provider,
+                "providerAccountId": null,
+                "modelId": "target-model",
+                "effort": "low",
+                "outputSpeed": "fast",
+                "largerWindow": 200000,
+                "options": [{"id": "targetOption", "value": true}]
+            }))
+            .expect("the destination binding reads"),
+        },
+        account: test_provider_account_id(),
+    }
+}
+
 // A session with a conversation on the first provider, then a newer one on the second, whose lead
 // is bound to the first again, waits on the first account and resumes its own conversation.
 #[rstest]
@@ -210,7 +243,27 @@ async fn a_process_whose_binding_row_fails_is_closed(#[case] is_create: bool) {
 #[case::wake(true)]
 #[tokio::test]
 async fn a_switch_back_resumes_that_providers_own_conversation(#[case] is_wake: bool) {
-    let opening = Opening::new(Box::new(|_| {}), Box::new(|| {}), |_, _| {}).await;
+    let opening = Opening::new(
+        Box::new(move |params| {
+            assert_eq!(params.provider_account_id, test_provider_account_id());
+            if !is_wake {
+                assert_eq!(params.model.as_str(), "target-model");
+                assert_eq!(
+                    params.output_speed.as_ref().expect("speed").as_str(),
+                    "fast"
+                );
+                assert_eq!(params.options[0].id.as_str(), "targetOption");
+                assert_eq!(
+                    params.effort,
+                    Some(RequestedEffort::Level(test_token("low")))
+                );
+                assert_eq!(params.larger_window.expect("window").get(), 200000);
+            }
+        }),
+        Box::new(|| {}),
+        |_, _| {},
+    )
+    .await;
     let second_run_id = new_run_id();
     insert_run(
         &opening.database,
@@ -266,11 +319,13 @@ async fn a_switch_back_resumes_that_providers_own_conversation(#[case] is_wake: 
         .expect("the switch back wakes");
         assert_eq!(state, SessionSleepState::Awake);
     } else {
+        let mut target = hand_over_target(&opening, first_provider());
+        target.account = ProviderAccountId::new("account-4".to_owned()).expect("a new default");
         after_sign_in(
             &opening,
             opening
                 .sessions
-                .open(opening.session_id, opening.run_id, None),
+                .open(opening.session_id, opening.run_id, Some(&target)),
         )
         .await
         .expect("the switch back resumes");
@@ -295,31 +350,48 @@ async fn a_switch_back_resumes_that_providers_own_conversation(#[case] is_wake: 
     );
 }
 
-// The current process goes down while the hand-over waits for the admitted account. It still
-// creates on the target provider before the lead's binding moves.
+// The old process may exit during sign-in. Only a surviving process needs a close when
+// the hand-over starts on the new provider, before the lead's binding moves.
+#[rstest]
+#[case::survived(SessionProcessState::Live, 1)]
+#[case::exited(SessionProcessState::Down, 0)]
 #[tokio::test]
-async fn an_opening_handed_a_provider_opens_on_it_before_the_binding_moves() {
+async fn an_opening_handed_a_provider_opens_on_it_before_the_binding_moves(
+    #[case] state: SessionProcessState,
+    #[case] old_closes: usize,
+) {
     let opening = Opening::new(Box::new(|_| {}), Box::new(|| {}), |driver, _| {
         driver
             .expect_session_process_state()
-            .return_const(SessionProcessState::Down);
-        driver
-            .expect_create_session()
             .times(1)
-            .returning(|_params| {
-                async {
-                    Ok(ProviderSessionHandle {
-                        provider_session_id: "provider-session".to_owned(),
-                        resume_handle: "conversation-2".to_owned(),
-                        spawned_version: spawned_build("2.0.0", "/opt/provider/bin"),
-                        runtime_metadata: Map::new(),
-                    })
-                }
-                .boxed()
-            });
+            .return_const(state);
+        driver.expect_create_session().times(1).returning(|params| {
+            assert_eq!(params.provider_account_id, test_provider_account_id());
+            assert_eq!(params.model.as_str(), "target-model");
+            assert_eq!(
+                params.output_speed.as_ref().expect("speed").as_str(),
+                "fast"
+            );
+            assert_eq!(params.options[0].id.as_str(), "targetOption");
+            assert_eq!(
+                params.effort,
+                Some(RequestedEffort::Level(test_token("low")))
+            );
+            assert_eq!(params.larger_window.expect("window").get(), 200000);
+            async {
+                Ok(ProviderSessionHandle {
+                    provider_session_id: "provider-session".to_owned(),
+                    resume_handle: "conversation-2".to_owned(),
+                    spawned_version: spawned_build("2.0.0", "/opt/provider/bin"),
+                    runtime_metadata: Map::new(),
+                })
+            }
+            .boxed()
+        });
     })
     .await;
 
+    let _sweep = opening.attach_sweep();
     opening.sessions.record_test_opening(opening.session_id);
     opening
         .database
@@ -330,11 +402,17 @@ async fn an_opening_handed_a_provider_opens_on_it_before_the_binding_moves() {
             [],
         )
         .expect("the old provider runs on a different account");
+    opening.database.reader().execute(
+        "UPDATE session_events SET payload = json_set(payload, '$.admittedProviderAccountId', 'account-3')
+          WHERE run_id = ?1",
+        [opening.run_id.text().as_str()],
+    ).expect("the old admission names a different account");
+    let target = hand_over_target(&opening, second_provider());
     after_sign_in(
         &opening,
         opening
             .sessions
-            .open(opening.session_id, opening.run_id, Some(second_provider())),
+            .open(opening.session_id, opening.run_id, Some(&target)),
     )
     .await
     .expect("the session opens on the handed provider");
@@ -350,6 +428,30 @@ async fn an_opening_handed_a_provider_opens_on_it_before_the_binding_moves() {
         .expect("the run's binding reads");
     assert_eq!(provider, second_provider().as_str());
     assert_eq!(opening.resumed_runs.taken().len(), 0, "nothing is resumed");
+    assert_eq!(
+        opening.closes.load(Ordering::SeqCst),
+        old_closes,
+        "only a surviving process needs a close"
+    );
+    opening
+        .sessions
+        .close_failed_hand_over(opening.session_id, &second_provider())
+        .await
+        .expect("the target refused its first turn");
+    assert_eq!(
+        opening.closes.load(Ordering::SeqCst),
+        old_closes + 1,
+        "the failed target stopped"
+    );
+    assert!(!opening.sessions.is_opened(opening.session_id));
+    let stored = opening
+        .sessions
+        .read_stored_resume(opening.session_id)
+        .await
+        .expect("the old binding is readable")
+        .expect("the old conversation remains");
+    assert_eq!(stored.binding_id, opening.predecessor_id);
+    assert_eq!(stored.resume.provider_account_id.as_str(), "account-2");
 }
 
 // A create whose provider is not installed, on a session whose history refuses the
@@ -395,17 +497,16 @@ async fn a_refused_provider_missing_notice_keeps_the_starts_own_failure() {
 #[derive(Default)]
 struct SigningIn {
     accounts: Arc<AccountsInFlight>,
+    locks: KeyedReadWriteLock<ProviderId>,
     waiting: Notify,
 }
 
 impl SigningIn {
-    fn register(opening: &Opening) -> Arc<Self> {
-        let switch = Arc::new(Self::default());
+    fn register(self: &Arc<Self>, opening: &Opening) {
         opening
             .sessions
-            .register_account_starts(Arc::clone(&switch) as Arc<_>)
+            .register_account_starts(Arc::clone(self) as Arc<_>)
             .expect("the account switch is registered once");
-        switch
     }
 
     async fn wait_for_start(&self, start: impl Future) {
@@ -417,6 +518,10 @@ impl SigningIn {
 }
 
 impl SessionAccountStarts for SigningIn {
+    fn provider_locks(&self) -> &KeyedReadWriteLock<ProviderId> {
+        &self.locks
+    }
+
     fn hold_account_free(
         &self,
         account: ProviderAccountId,
@@ -444,7 +549,8 @@ impl SessionAccountStarts for SigningIn {
 
 // A start may wait for the target account but must not block a process exit during the wait.
 async fn after_sign_in<Answer>(opening: &Opening, start: impl Future<Output = Answer>) -> Answer {
-    let switch = SigningIn::register(opening);
+    let switch = Arc::new(SigningIn::default());
+    switch.register(opening);
     let sign_in = switch
         .accounts
         .begin(test_provider_account_id())

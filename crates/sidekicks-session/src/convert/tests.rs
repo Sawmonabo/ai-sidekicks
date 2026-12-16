@@ -301,6 +301,7 @@ impl Fixture {
             mounts,
             projects,
             workspaces: Arc::clone(&roots.workspaces),
+            captures: Arc::clone(&roots.service) as _,
         });
         Self {
             roots,

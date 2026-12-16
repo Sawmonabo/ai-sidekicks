@@ -1,16 +1,13 @@
 // The transcript's commands for the command registry, built from the acts of whichever
 // transcript is mounted when one is pressed. They are contributed at composition so they and
-// their chords exist from the first frame; with no transcript mounted an act states its refusal
-// on the frame's banner. Each command closes over a supplied act, so invoking `run` is the test.
+// their chords exist from the first frame. A closed transcript takes no press.
 
-import { raiseCommandRefusal } from "#renderer/registries/commands/refusal.js";
 import { readCommandWindow } from "#renderer/registries/commands/command-window.js";
 import { type CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { type CommandContributionRegistry } from "#renderer/registries/commands/contributions.js";
 import {
   forwardActs,
   mountedTranscript,
-  type TranscriptActName,
   type TranscriptActs,
   type MountedTranscript,
 } from "#renderer/registries/transcript/registry.js";
@@ -47,7 +44,7 @@ export function createTranscriptCommands(acts: TranscriptActs): readonly Command
     {
       id: "transcript.findNext",
       title: "Next match",
-      isTitleVerbPhrase: false,
+      name: "Find next match",
       group: TRANSCRIPT_COMMAND_GROUP,
       when: WHEN_SESSION_ACTIVE,
       run: acts.stepFindNext,
@@ -55,7 +52,7 @@ export function createTranscriptCommands(acts: TranscriptActs): readonly Command
     {
       id: "transcript.findPrevious",
       title: "Previous match",
-      isTitleVerbPhrase: false,
+      name: "Find previous match",
       group: TRANSCRIPT_COMMAND_GROUP,
       when: WHEN_SESSION_ACTIVE,
       run: acts.stepFindPrevious,
@@ -102,20 +99,9 @@ export function registerTranscriptCommands(
     owner: TRANSCRIPT_OWNER,
     commands: createTranscriptCommands(
       forwardActs((act) => {
-        performOnMountedTranscript(transcript, act);
+        transcript.perform(act, readCommandWindow());
       }),
     ),
     keyBindings: TRANSCRIPT_KEY_BINDINGS,
   });
-}
-
-/**
- * Perform one act, and state a refusal on the frame's banner: the only place a window with no
- * transcript can show it.
- */
-function performOnMountedTranscript(transcript: MountedTranscript, act: TranscriptActName): void {
-  const outcome = transcript.perform(act, readCommandWindow());
-  if (outcome.status === "refused") {
-    raiseCommandRefusal(outcome.refusal);
-  }
 }

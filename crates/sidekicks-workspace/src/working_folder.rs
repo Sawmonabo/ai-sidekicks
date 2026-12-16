@@ -9,7 +9,7 @@ use std::sync::LazyLock;
 use rusqlite::{Connection, OptionalExtension};
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::place::Place;
-use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, WorkspaceState};
+use sidekicks_contracts::repo::mount::{RepoMountId, RepoMountState, VcsType, WorkspaceState};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_ipc::domain_error::DomainError;
@@ -42,7 +42,7 @@ static WORKING_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
     let attached = <&'static str>::from(RepoMountState::Attached);
     format!(
         "SELECT sessions.shape, workspace.fs_root, sessions.place,
-         mount.id, mount.canonical_root, mount.origin, mount.lineage_id
+         mount.id, mount.canonical_root, mount.origin, mount.lineage_id, mount.vcs_type
     FROM sessions
     LEFT JOIN workspaces AS workspace
       ON workspace.id = (SELECT id FROM workspaces
@@ -84,6 +84,8 @@ pub struct WorkingFolderRepository {
     pub is_project: bool,
     /// The mount's lineage, which the folder's capture folder is named for.
     pub lineage_id: RepoMountId,
+    /// Whether Git owns this folder or it is a plain project.
+    pub vcs_type: VcsType,
 }
 
 /// Why a session's working folder could not be read.
@@ -118,6 +120,7 @@ pub fn read_working_folder(
                         is_project: text_column(row, 5, closed_word::<MountOrigin>)?
                             == MountOrigin::Attached,
                         lineage_id: text_column(row, 6, |text| RepoMountId::new(&text))?,
+                        vcs_type: text_column(row, 7, closed_word)?,
                     }),
                     None => None,
                 },

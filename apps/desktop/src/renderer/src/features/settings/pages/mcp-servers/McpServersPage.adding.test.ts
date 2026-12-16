@@ -9,7 +9,7 @@ import type {
 } from "@ai-sidekicks/contracts/mcp/server";
 import { settleScheduledRead } from "#test/helpers/scheduled-read.js";
 import { crossMacrotaskBoundary } from "#test/helpers/macrotask-boundary.js";
-import { refuse, RefusalError } from "#renderer/lib/refusal/contract.js";
+import { CONNECTION_UNAVAILABLE_CODE } from "@ai-sidekicks/contracts/jsonrpc/message";
 import {
   FILESYSTEM,
   operationsServing,
@@ -97,14 +97,24 @@ describe("McpServersPage — Add a server", () => {
     expect(sendControl()).toHaveProperty("disabled", true);
 
     await act(async () => {
-      heldSends[1]?.reject(
-        new RefusalError(refuse("mcp-test", "mcp.server.configInvalid", "The second send failed.")),
-      );
+      heldSends[1]?.reject({
+        message: "The second send failed.",
+        data: { type: CONNECTION_UNAVAILABLE_CODE, fields: { reason: "notConnected" } },
+      });
       await crossMacrotaskBoundary();
     });
     expect(form()?.querySelector("[data-refusal-code]")).toBeNull();
-    expect(form()?.textContent).not.toContain("The second send failed.");
+    expect(adding()?.textContent).not.toContain("The second send failed.");
+    const refusal = (): string | undefined | null =>
+      adding()?.querySelector("[data-refusal-code]")?.textContent;
+    expect(refusal()).toBe("Couldn't add drafts · Not connected");
     expect(sendControl()).toHaveProperty("disabled", false);
+    press("Browse servers");
+    expect(refusal()).toBe("Couldn't add drafts · Not connected");
+    press("Cancel");
+    expect(refusal()).toBe("Couldn't add drafts · Not connected");
+    press("Add a server");
+    expect(refusal()).toBeUndefined();
     expect(sendUpsert).toHaveBeenCalledTimes(2);
   });
 });

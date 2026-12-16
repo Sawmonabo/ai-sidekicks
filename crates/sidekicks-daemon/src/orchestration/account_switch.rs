@@ -78,7 +78,7 @@ use sidekicks_provider::driver::{CurrentProviderAccount, ProviderAccountReader};
 use sidekicks_queue::provider_session::ProviderSessions;
 use sidekicks_session::permission_level::read_session_permission_level;
 use sidekicks_session::run::agent::{SessionLead, read_provider_session_leads};
-use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
+use sidekicks_std::keyed_lock::read_write::{KeyWriteHold, KeyedReadWriteLock};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -135,7 +135,9 @@ pub(crate) struct AccountSwitchDeps {
 /// The current-account switch, one for the daemon; see the module doc.
 pub(crate) struct AccountSwitch {
     deps: AccountSwitchDeps,
-    locks: KeyedLock<ProviderId>,
+    // Starts share a read hold through the binding write. A switch takes the writer before
+    // reading those bindings and keeps it until every move has landed or reached a live driver.
+    locks: Arc<KeyedReadWriteLock<ProviderId>>,
     // The in-flight hold of each account a switch moves onto or a session starts on, shared by
     // every switch and start on it until the last one's moves land or start ends.
     in_flight_holds: Mutex<HashMap<ProviderAccountId, Weak<InFlightGuard>>>,
@@ -233,7 +235,7 @@ impl AccountSwitch {
     pub(crate) fn new(deps: AccountSwitchDeps) -> Self {
         Self {
             deps,
-            locks: KeyedLock::new(),
+            locks: Arc::default(),
             in_flight_holds: Mutex::default(),
             held_moves: Mutex::default(),
             follows_owed: Mutex::default(),
@@ -260,7 +262,7 @@ impl AccountSwitch {
         let switch = Arc::clone(self);
         // A switch once begun lands whole, whether or not its caller still waits.
         let settled = tokio::spawn(async move {
-            let hold = switch.locks.acquire(provider.clone()).await;
+            let hold = switch.locks.write(provider.clone()).await;
             match switch.begin(provider.clone(), account_id.clone()).await {
                 Err(refusal) => {
                     let _unheard = answer.send(Err(refusal));
@@ -309,7 +311,7 @@ impl AccountSwitch {
         actor: &DeviceId,
     ) -> Result<(), Box<dyn Error + Send + Sync>> {
         let followed = join_all(self.deps.switch_legs.keys().map(|provider| async move {
-            let hold = self.locks.acquire(provider.clone()).await;
+            let hold = self.locks.write(provider.clone()).await;
             if let Some(plan) = self.plan_follow(provider.clone()).await? {
                 let first_requests = self.carry_out(plan, actor.clone(), None, hold, true).await;
                 // The watch settles on its own; the start goes on.
@@ -473,7 +475,7 @@ impl AccountSwitch {
             .accounts_in_flight
             .take_when_free(|| self.hold_in_flight(&to))
             .await;
-        let hold = self.locks.acquire(provider.clone()).await;
+        let hold = self.locks.write(provider.clone()).await;
         let Some(leads) = self
             .read_current_leads(provider.clone(), to.clone(), is_following_current)
             .await
@@ -608,7 +610,7 @@ impl AccountSwitch {
         plan: SwitchPlan,
         actor: DeviceId,
         in_flight_guard: Option<Arc<InFlightGuard>>,
-        hold: KeyHold<'_, ProviderId>,
+        hold: KeyWriteHold<'_, ProviderId>,
         is_following: bool,
     ) -> BoxFuture<'static, ()> {
         let SwitchPlan {
