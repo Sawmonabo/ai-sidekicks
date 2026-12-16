@@ -55,6 +55,7 @@ use crate::session::level_fallback::{CodexProfileFallback, read_codex_profile_fa
 use crate::session::slots::let_go_codex_thread;
 use crate::session::state::CodexSessionRecord;
 use crate::thread::settings::hook_rows::sends_codex_daemon_hook_rows;
+use crate::thread::settings::memories::CodexMemorySwitch;
 use crate::thread::settings::tool_servers::CodexDaemonToolServers;
 use crate::thread::settings::{
     CodexServiceTierChange, CodexThreadSettings, choose_codex_mode_effort,
@@ -563,10 +564,15 @@ async fn move_record_to_fork(
         );
     }
     service.register_thread(forked.thread_id.clone(), session_id);
-    let auto_memory = task.record.thread_settings.auto_memory;
+    let settings = &task.record.thread_settings;
     dependencies
         .release
-        .let_go(&service, pre_fork_thread_id, session_id, auto_memory)
+        .let_go(
+            &service,
+            pre_fork_thread_id,
+            session_id,
+            CodexMemorySwitch::of(settings.auto_memory, &settings.working_directory),
+        )
         .await;
     Ok(routed)
 }

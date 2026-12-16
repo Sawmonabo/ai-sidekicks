@@ -1,3 +1,4 @@
+use std::path::Path;
 use std::sync::Arc;
 
 use rstest::rstest;
@@ -9,6 +10,8 @@ use crate::service::supervisor::test_service::{
     ScriptedCodexService, start_scripted_codex_service,
 };
 use crate::session::inbound::{CodexSessionInboundReceiver, codex_session_inbound};
+
+use crate::thread::settings::memories::CodexMemorySwitch;
 
 const THREAD: &str = "thread-1";
 
@@ -71,6 +74,13 @@ async fn a_held_conversations_resume_carries_the_sessions_memory_switch(
     let release = Arc::clone(&scripted.dependencies.release);
     let service = Arc::clone(&scripted.service);
     let resubscribing = tokio::spawn(async move { release.resubscribe_service(&service).await });
+    if auto_memory == Some(true) {
+        let read = scripted.next_request("config/read").await;
+        assert_eq!(read["params"]["cwd"], "/project");
+        scripted
+            .script
+            .answer(&read, &json!({"config": {}, "origins": {}}));
+    }
     let resume = next_thread_request(&mut scripted, "thread/resume").await;
     resubscribing.abort();
 
@@ -101,7 +111,12 @@ async fn hold_with_a_running_command(
     let service = Arc::clone(&scripted.service);
     let held = tokio::spawn(async move {
         release
-            .let_go(&service, THREAD.to_owned(), session_id, auto_memory)
+            .let_go(
+                &service,
+                THREAD.to_owned(),
+                session_id,
+                CodexMemorySwitch::of(auto_memory, Path::new("/project")),
+            )
             .await;
     });
     let list = next_thread_request(scripted, "thread/backgroundTerminals/list").await;
