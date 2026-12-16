@@ -11,7 +11,7 @@ use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::place::Place;
 
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::folder_key;
 use crate::git::process::{GitError, GitRunner};
 use crate::git::worktree::reads::{
     BRANCH_REF_PREFIX, LinkedTreeRecordError, UpstreamDistanceRead, read_ref_heads,
@@ -92,10 +92,10 @@ pub(crate) async fn read_branch_standing(
     // No record read from the folder: the repository's own checkout, or a folder git cannot enter
     // since it is gone, whose record holding the branch is stale.
     if id.is_none() {
-        let own = canonical_folder_path(tree.folder)
+        let own = folder_key(git, place, tree.folder)
             .await
             .map_err(BranchStandingError::Folder)?;
-        let held = canonical_folder_path(&holder)
+        let held = folder_key(git, place, &holder)
             .await
             .map_err(BranchStandingError::Folder)?;
         if own == held {

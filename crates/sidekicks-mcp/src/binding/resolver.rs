@@ -392,9 +392,8 @@ fn placed_root_path(canonical_root: &Path, place: Option<&Place>) -> Result<Plac
     })
 }
 
-// Whether a declaration's own `enabled` is off, as the user entry of an emulated `local` binding is
-// written.
-fn is_off_by_default(config: &McpServerConfigView) -> bool {
+/// Whether the declaration starts switched off, including an emulated local entry.
+pub(crate) fn is_off_by_default(config: &McpServerConfigView) -> bool {
     match config {
         McpServerConfigView::Stdio { enabled, .. }
         | McpServerConfigView::Http { enabled, .. }

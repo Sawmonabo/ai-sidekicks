@@ -73,7 +73,7 @@ interface ProviderDriver {
   // whether to try again.
   overrideDenial(params: OverrideDenialParams): Promise<void>;
   setSessionGoal(params: SetSessionGoalParams): Promise<DriverGoalResult>;
-  clearSessionGoal(params: ClearSessionGoalParams): Promise<DriverGoalResult>;
+  clearSessionGoal(params: SessionGoalTarget): Promise<DriverGoalResult>;
   closeSession(params: CloseSessionParams): Promise<void>;
   // The provider's catalog for a session's model control, read against the account the params
   // name, or the provider's default account where they name none.
@@ -741,16 +741,16 @@ type MoveSessionToForkResult =
 // `session.goal.cleared`, never a status (Spec-005; [Spec-014 §Session
 // Goals](../../specs/014-multi-agent-orchestration.md#session-goals)). Durable truth is those
 // events; driver-held state is never the recovery source.
-// Addressing is the session alone: the goal goes to the session's lead conversation, and the
-// driver reaches the agent's live binding itself, opening the session when no process runs it, so
-// a session that has never run (no binding, no run) takes a goal too.
-interface SetSessionGoalParams {
+// A lead may open its first conversation for the command. An independent agent receives the
+// command only on its own live conversation. Losing it never redirects a command to the lead.
+interface SessionGoalTarget {
   sessionId: SessionId;
-  goalText: string; // the condition as typed
+  independentAgent?: AgentId;
 }
 
-interface ClearSessionGoalParams {
-  sessionId: SessionId;
+interface SetSessionGoalParams {
+  target: SessionGoalTarget;
+  goalText: string;
 }
 
 type DriverGoalResult =

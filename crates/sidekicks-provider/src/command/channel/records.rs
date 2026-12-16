@@ -31,9 +31,9 @@ use sidekicks_workspace::askpass_prompt::is_masked_prompt;
 use tokio::sync::{mpsc, watch};
 use tokio::task::JoinHandle;
 
-use crate::command::channel::{
-    CommandChannel, DaemonRequest, PartyId, PartyRecord, ReceivedRecord,
-};
+use super::endpoint::{CommandEndpoint, CommandWatch, Watch};
+use super::guest::{Event, Operation};
+use crate::command::channel::{DaemonRequest, PartyId, PartyRecord, ReceivedRecord};
 use crate::command::running_set::{PromptAnswer, RunningCommandSets, WrapperCommand};
 use crate::command::waiting_checks::{InputWaitReader, WaitingChecks, WaitingState};
 use crate::port::command_capture::{
@@ -103,7 +103,7 @@ struct RecordFollower {
     session_id: SessionId,
     /// The run the channel's process runs alone; `None` for the session's own process.
     apart_run: Option<RunId>,
-    channel: Arc<CommandChannel>,
+    channel: Arc<CommandEndpoint>,
     set: Arc<RunningCommandSets>,
     waits: Arc<dyn InputWaitReader>,
     /// How each line is paired and captured.
@@ -123,12 +123,13 @@ struct RecordFollower {
 pub async fn follow_channel_records(
     session_id: SessionId,
     apart_run: Option<RunId>,
-    channel: Arc<CommandChannel>,
-    mut watch: FolderArrivalWatch,
+    endpoint: impl Into<CommandEndpoint>,
+    watch: impl Into<CommandWatch>,
     set: Arc<RunningCommandSets>,
     waits: Arc<dyn InputWaitReader>,
     line_capture: LineCapture,
 ) -> io::Result<()> {
+    let channel = Arc::new(endpoint.into());
     set.channel_followed(session_id, apart_run, &channel);
     // Bounded by the parties followed: each sends its end once, and its watch is stopped when an
     // `Exited` lets it go first.
@@ -145,10 +146,37 @@ pub async fn follow_channel_records(
         process_ended,
         followings: 0,
     };
+    let mut watch = match watch.into().0 {
+        Watch::Guest(mut stream) => loop {
+            match stream.read_reply::<Event>().await? {
+                Event::Record(record) => follower.take_record(record).await,
+                Event::End(party) => {
+                    if follower.wrappers.contains_key(&party) {
+                        follower.release(party).await;
+                    } else if follower.askpasses.contains_key(&party) {
+                        follower.askpass_ended(party).await;
+                    }
+                }
+                Event::Waiting(party, is_waiting, is_echo_off) => {
+                    if follower.wrappers.contains_key(&party) {
+                        follower.set.waiting_read(
+                            session_id,
+                            party,
+                            WaitingState {
+                                is_waiting,
+                                is_echo_off,
+                            },
+                        );
+                    }
+                }
+            }
+        },
+        Watch::Local(watch) => watch,
+    };
     loop {
         tokio::select! {
             arrivals = watch.next_arrivals() => {
-                for received in follower.channel.take_records(arrivals?).await {
+                for received in follower.channel.local().expect("native watch").take_records(arrivals?).await {
                     follower.take_record(received).await;
                 }
             }
@@ -209,10 +237,20 @@ impl RecordFollower {
                 });
                 let (exited, ended) = watch::channel(false);
                 // A system with no append watch cannot follow the output file, so no tail starts.
-                let stdout_path = stdout_path.filter(|_| WATCHES_ARRIVALS_AND_APPENDS);
+                let stdout_path = stdout_path
+                    .filter(|_| WATCHES_ARRIVALS_AND_APPENDS || self.channel.guest().is_some());
                 let tail = paired.zip(stdout_path).map(|(paired, path)| {
                     let set = Arc::clone(&self.set);
-                    tokio::spawn(tail_output(path, set, session_id, party, paired, ended))
+                    if self.channel.guest().is_some() {
+                        let channel = Arc::clone(&self.channel);
+                        tokio::spawn(async move {
+                            if let Err(error) = tail_guest_output(channel,set,session_id,party,paired,ended).await {
+                                tracing::warn!(%error, "a guest command's output could not be read");
+                            }
+                        })
+                    } else {
+                        tokio::spawn(tail_output(path, set, session_id, party, paired, ended))
+                    }
                 });
                 let (following, process_end) = self.watch_process_end(party);
                 self.wrappers.insert(
@@ -363,7 +401,13 @@ impl RecordFollower {
         party: PartyId,
         following: u64,
     ) -> io::Result<()> {
-        for received in self.channel.take_records(watch.arrivals_now().await?).await {
+        for received in self
+            .channel
+            .local()
+            .expect("native watch")
+            .take_records(watch.arrivals_now().await?)
+            .await
+        {
             self.take_record(received).await;
         }
         // A party its `Exited` let go is no longer followed, and its id may be another's.
@@ -388,7 +432,11 @@ impl RecordFollower {
     fn watch_process_end(&mut self, party: PartyId) -> (u64, Option<JoinHandle<()>>) {
         self.followings += 1;
         let following = self.followings;
-        let Some(process) = self.channel.party_process(party) else {
+        let Some(process) = self
+            .channel
+            .local()
+            .and_then(|channel| channel.party_process(party))
+        else {
             return (following, None);
         };
         let process_ended = self.process_ended.clone();
@@ -456,7 +504,7 @@ fn open_window(
     capture: Arc<dyn CommandCapture>,
     start: CommandWindowStart,
     party: PartyId,
-    channel: Arc<CommandChannel>,
+    channel: Arc<CommandEndpoint>,
 ) -> mpsc::UnboundedSender<WindowCall> {
     let (calls, mut waiting_calls) = mpsc::unbounded_channel();
     tokio::spawn(async move {
@@ -496,13 +544,57 @@ fn open_window(
 
 // Sends `request` to `party`, logging a failure: a wrapper never sent its `go` runs uncovered once
 // its own wait ends, which after an acknowledgment is when its requests can no longer be read.
-async fn send_request(channel: &CommandChannel, party: PartyId, request: &DaemonRequest) {
+async fn send_request(channel: &CommandEndpoint, party: PartyId, request: &DaemonRequest) {
     if let Err(error) = channel.send_request(party, request).await {
         tracing::warn!(
             error = &error as &(dyn std::error::Error + 'static),
             "a command channel's request could not be written"
         );
     }
+}
+
+// The guest holds the file open until pairing. Finish by requesting its final drain and
+// consuming all remaining bytes on the same stream.
+async fn tail_guest_output(
+    channel: Arc<CommandEndpoint>,
+    set: Arc<RunningCommandSets>,
+    session_id: SessionId,
+    party: PartyId,
+    mut paired: watch::Receiver<bool>,
+    mut ended: watch::Receiver<bool>,
+) -> io::Result<()> {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    let mut stream = channel
+        .guest()
+        .expect("guest channel")
+        .open(Operation::Tail(party))
+        .await?;
+    stream.read_reply::<()>().await?;
+    tokio::select! {
+        biased;
+        result = paired.wait_for(|state| *state) => if result.is_err() {return Ok(());},
+        _ = ended.wait_for(|state| *state) => return Ok(()),
+    }
+    stream.reply(&()).await?;
+    let mut decoder = Utf8StreamDecoder::default();
+    let mut bytes = vec![0; sidekicks_std::output_tail::OUTPUT_CHUNK_BYTES];
+    let mut finishing = false;
+    loop {
+        tokio::select! {
+            has_exited = async { ended.wait_for(|state| *state).await.is_ok() }, if !finishing => {
+                if !has_exited {return Ok(());}
+                finishing = true;
+                stream.write_u8(1).await?;
+            }
+            result = stream.read(&mut bytes) => {
+                let count = result?;
+                if count == 0 { break; }
+                decoder.push(&bytes[..count], |text| set.wrapper_output(session_id,party,text));
+            }
+        }
+    }
+    decoder.finish(|text| set.wrapper_output(session_id, party, text));
+    Ok(())
 }
 
 // Tails the file at `path` as the wrapper `party`'s output, from its first byte once the wrapper

@@ -5,6 +5,11 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
+use std::sync::{Arc, Mutex, Weak};
+
+use crate::telemetry::completed_response::CodexCompletedResponse;
+use crate::telemetry::exports::CodexExecResponses;
+use sidekicks_std::mutex_lock::lock;
 
 use crate::session::side_questions::copy_turn::SessionUsageFiling;
 
@@ -15,6 +20,14 @@ const COPY_THREADS_KEPT: usize = 64;
 #[derive(Default)]
 pub(crate) struct CodexCopyThreads {
     copies: VecDeque<CodexCopyThread>,
+    windows: VecDeque<WindowThread>,
+}
+
+// Remember the id after the caller took its spend. A later export of the same request
+// must not also reach the account's general spend outside a session.
+struct WindowThread {
+    thread_id: String,
+    responses: Weak<Mutex<Vec<CodexCompletedResponse>>>,
 }
 
 /// Where one copy's spend is filed: the session's filing and the folder its region is read for.
@@ -29,6 +42,32 @@ pub(crate) struct CodexCopyThread {
 }
 
 impl CodexCopyThreads {
+    /// Reserves a window turn's exports for the account operation that started it.
+    pub(super) fn register_window(&mut self, thread_id: &str, responses: &CodexExecResponses) {
+        if self.windows.len() == COPY_THREADS_KEPT {
+            self.windows.pop_front();
+        }
+        self.windows.push_back(WindowThread {
+            thread_id: thread_id.to_owned(),
+            responses: Arc::downgrade(responses),
+        });
+    }
+
+    /// A window turn is charged directly from the operation's answer, once per request.
+    pub(super) fn collect_window(&self, response: &CodexCompletedResponse) -> bool {
+        let Some(window) = self
+            .windows
+            .iter()
+            .find(|entry| entry.thread_id == response.conversation_id)
+        else {
+            return false;
+        };
+        if let Some(responses) = window.responses.upgrade() {
+            lock(&responses).push(response.clone());
+        }
+        true
+    }
+
     /// Registers the copy on `thread_id`, its spend filed through `filing` for `folder`.
     pub(crate) fn register(
         &mut self,

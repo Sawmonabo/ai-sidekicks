@@ -1,4 +1,5 @@
 import type { AgentDefinitionListEntry } from "@ai-sidekicks/contracts/agent/definition";
+import type { Place } from "@ai-sidekicks/contracts/place";
 import type { ProviderId } from "@ai-sidekicks/contracts/provider/id";
 import type { QueuedSkillPick } from "@ai-sidekicks/contracts/run/queue";
 import type {
@@ -7,6 +8,7 @@ import type {
 } from "@ai-sidekicks/contracts/session/controls/methods";
 import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
 
+import { isAvailableInPlace } from "#renderer/store/catalog-origin.js";
 import type { CommandDefinition } from "#renderer/registries/commands/definition.js";
 import { aliasesOf, consoleWord } from "./console/words.js";
 
@@ -43,6 +45,7 @@ export interface CommandSources {
   readonly skills: readonly SkillListEntry[];
   readonly definitions: readonly AgentDefinitionListEntry[];
   readonly projectId: string | undefined;
+  readonly place: Place | undefined;
   readonly providerName: ProviderId | undefined;
 }
 
@@ -92,7 +95,7 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
   for (const skill of input.skills) {
     if (
       skill.orphaned ||
-      skill.place !== undefined ||
+      !isAvailableInPlace(skill, input.place) ||
       (skill.scope === "project" && skill.projectId !== projectId)
     )
       continue;
@@ -115,7 +118,11 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
       skill,
       callForm: form?.callForm ?? "",
       hint: form?.hint,
-      pick: { name: skill.name, folderPath: skill.folderPath },
+      pick: {
+        name: skill.name,
+        folderPath: skill.folderPath,
+        ...(skill.place === undefined ? {} : { place: skill.place }),
+      },
       loadError,
     });
   }
@@ -148,7 +155,7 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
           entry.projectId === projectId &&
           !entry.orphaned &&
           !entry.disabledInProvider &&
-          entry.place === undefined,
+          isAvailableInPlace(entry, input.place),
       )
       .map((entry) => entry.callForms[providerName]?.text),
   );
@@ -156,7 +163,7 @@ export function composeCommandList(input: CommandSources): readonly CommandListE
     if (
       agent.orphaned ||
       agent.disabledInProvider ||
-      agent.place !== undefined ||
+      !isAvailableInPlace(agent, input.place) ||
       (agent.scope === "project" && agent.projectId !== projectId)
     )
       continue;

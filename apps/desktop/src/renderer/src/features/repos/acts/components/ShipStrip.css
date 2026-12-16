@@ -1,0 +1,65 @@
+.meridian-ship,
+.meridian-ship__form {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+}
+.meridian-ship {
+  flex: 0 0 auto;
+  max-block-size: 65%;
+  overflow: auto;
+  margin-block-start: auto;
+  padding: var(--meridian-space-3) var(--meridian-space-4);
+  border-block-start: 1px solid var(--meridian-edge);
+  background: var(--meridian-surface);
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text-muted);
+  overflow-wrap: anywhere;
+}
+.meridian-ship__buttons,
+.meridian-ship__line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--meridian-space-2);
+}
+.meridian-ship__line {
+  justify-content: space-between;
+}
+.meridian-ship .meridian-form__field {
+  min-inline-size: 0;
+  flex: 1;
+}
+.meridian-ship textarea {
+  resize: vertical;
+  min-block-size: 5lh;
+}
+.meridian-ship [data-over-guide="true"] {
+  color: var(--meridian-amber-text);
+}
+.meridian-ship [data-state="failed"] {
+  color: var(--meridian-red-text);
+  --meridian-clickable-word-color: var(--meridian-red-text);
+}
+.meridian-ship [role="option"] {
+  display: block;
+  inline-size: 100%;
+  text-align: start;
+}
+.meridian-ship [aria-selected="true"] {
+  background: var(--meridian-surface-raised);
+  color: var(--meridian-accent-text);
+}
+.meridian-ship__commands {
+  flex: 0 0 100%;
+  order: 1;
+}
+.meridian-ship__commands summary {
+  cursor: pointer;
+}
+.meridian-ship__commands code {
+  display: block;
+  white-space: pre-wrap;
+  font-family: var(--meridian-font-mono);
+  padding-block: var(--meridian-space-1);
+}

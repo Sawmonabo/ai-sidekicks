@@ -42,7 +42,6 @@ use sidekicks_contracts::repo::mount::{RepoMountId, WorkspaceId, WorkspaceState}
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
-use sidekicks_std::file::real_location::resolve_real_path;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
@@ -55,7 +54,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::execution_root::{ExecutionRootService, WorkspacePreparationHold};
 use crate::folder::absence::is_folder_gone;
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::folder_key;
 use crate::folder::moved_path::rebased_path;
 use crate::git::process::GitRunner;
 use crate::git::worktree::branch_standing::{BranchStanding, DaemonTree, read_branch_standing};
@@ -124,6 +123,7 @@ pub trait PendingFolderMoves: Send + Sync {
     /// with the event saying so.
     fn follow_tree_move<'a>(
         &'a self,
+        place: Option<&'a Place>,
         old_root: &'a Path,
         new_root: &'a Path,
     ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>>;
@@ -246,7 +246,11 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
     /// every failure is logged, so the run's setup goes on as it would have.
     pub(crate) async fn follow_gone_tree(&self, gone: &GoneTree) {
         let follow_hold = self.follow_lock.acquire(gone.old_root.clone()).await;
-        let held = match self.folder_watch.locate_held_tree(&gone.old_root).await {
+        let held = match self
+            .folder_watch
+            .locate_held_tree(gone.place.as_ref(), &gone.old_root)
+            .await
+        {
             Ok(held) => held,
             Err(error) => {
                 tracing::warn!(
@@ -326,7 +330,7 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
         };
         // A folder gone since git named it does not stand; any other failure to resolve it is
         // logged.
-        let new_root = match resolve_real_path(&holder).await {
+        let new_root = match crate::wsl::real_path(&self.git, gone.place.as_ref(), &holder).await {
             Ok(new_root) => new_root,
             Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
             Err(error) => {
@@ -339,8 +343,8 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
             }
         };
         let (old_key, new_key) = (
-            canonical_folder_path(&gone.old_root).await,
-            canonical_folder_path(&new_root).await,
+            folder_key(&self.git, gone.place.as_ref(), &gone.old_root).await,
+            folder_key(&self.git, gone.place.as_ref(), &new_root).await,
         );
         match (old_key, new_key) {
             (Ok(old_key), Ok(new_key)) if old_key != new_key => Some(MovedTree {
@@ -395,7 +399,7 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
         }
         // One standing there again was rebuilt before the holds were taken, so the moved copy is
         // left apart, as is everything when the folder cannot be read within the read ceiling.
-        match is_folder_gone(&moved.old_root).await {
+        match is_folder_gone(&self.git, moved.place.as_ref(), &moved.old_root).await {
             Ok(true) => {}
             Ok(false) => {
                 tracing::info!(
@@ -451,7 +455,7 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
         }
         if let Err(error) = self
             .pending_moves
-            .follow_tree_move(&moved.old_root, &moved.new_root)
+            .follow_tree_move(moved.place.as_ref(), &moved.old_root, &moved.new_root)
             .await
         {
             tracing::warn!(
@@ -467,7 +471,11 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
     // Arms the watch of the tree's old folder again: a tree standing there is watched, and one that
     // is gone goes on as a root that went.
     async fn rearm_old_folder(&self, moved: &MovedTree) {
-        if let Err(error) = self.folder_watch.rearm_folder(&moved.old_root).await {
+        if let Err(error) = self
+            .folder_watch
+            .rearm_folder(moved.place.as_ref(), &moved.old_root)
+            .await
+        {
             tracing::warn!(
                 worktree_id = %moved.worktree_id,
                 error = &error as &(dyn Error + 'static),
@@ -518,6 +526,7 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
     ) -> Result<Vec<WorkspaceId>, MovedTreeReadError> {
         let repo_mount_id = moved.repo_mount_id;
         let old_root = moved.old_root.clone();
+        let place = moved.place.clone();
         self.reads
             .read(ReadLength::Short, move |connection| {
                 let mut statement = connection.prepare_cached(&SELECT_REPOSITORY_WORKSPACES_SQL)?;
@@ -532,7 +541,13 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
                     },
                 )?;
                 let is_in_tree = |folder: Option<&String>| {
-                    folder.is_some_and(|folder| is_contained_within(Path::new(folder), &old_root))
+                    folder.is_some_and(|folder| match place.as_ref() {
+                        Some(Place::Wsl(_)) => {
+                            crate::trust_envelope::linux_suffix(folder, &old_root.to_string_lossy())
+                                .is_some()
+                        }
+                        _ => is_contained_within(Path::new(folder), &old_root),
+                    })
                 };
                 let mut workspaces = Vec::new();
                 for row in rows {
@@ -549,7 +564,14 @@ impl<W: Watcher + Send + 'static> MovedTreeFollower<W> {
     // Carries each run's folders into the new folder, then tells the projects list of the
     // sessions whose run moved.
     async fn move_runs(&self, moved: &MovedTree, runs: Vec<LiveTreeRun>) {
-        let rebase = |path: &str| rebased_path(Path::new(path), &moved.old_root, &moved.new_root);
+        let rebase = |path: &str| {
+            rebased_path(
+                moved.place.as_ref(),
+                Path::new(path),
+                &moved.old_root,
+                &moved.new_root,
+            )
+        };
         let mut statements = Vec::with_capacity(runs.len());
         let mut sessions = Vec::with_capacity(runs.len());
         for run in runs {

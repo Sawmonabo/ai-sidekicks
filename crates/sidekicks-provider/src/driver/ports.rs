@@ -248,12 +248,12 @@ pub trait RequestHeldListener: Send + Sync {
 }
 
 /// One place the daemon runs sessions in, as its start found it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct SessionPlace {
     /// The place; `None` is the computer's own system.
     pub place: Option<Place>,
-    /// The place's login-shell environment captured at the daemon's start.
-    pub login_shell: Vec<(String, String)>,
+    /// The place's login environment, refreshed after a successful install.
+    pub login_shell: sidekicks_platforms::LoginEnvironment,
     /// The person's user id in that place, read on macOS, Linux and a WSL distribution; `None` on
     /// native Windows, whose inbox is a pipe that needs none.
     pub user_id: Option<u32>,

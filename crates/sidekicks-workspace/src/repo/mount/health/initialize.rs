@@ -23,7 +23,7 @@ use crate::repo::mount::SELECT_IDENTITY_HOLDER_SQL;
 use crate::repo::root_resolver::{has_visible_git_entry, require_unicode_path};
 use crate::row_guards::{COMMON_DIR_METADATA_PATH, ROOT_COMMIT_METADATA_PATH};
 use crate::service::root_mismatch;
-use crate::trust_envelope::components_equal;
+use crate::trust_envelope::same_location;
 
 // The first commit of an attached mount that recorded none, written only while it has none.
 static RECORD_ROOT_COMMIT_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -134,8 +134,11 @@ impl RepoMountHealthReprobe {
         // Re-resolve before writing. A replaced symlink or a new parent repository cannot
         // redirect the person's request, and Git must not reinitialize an existing repository.
         let root = &mount.canonical_root;
-        let resolved = self.resolver.resolve_project_root(root).await?;
-        if !components_equal(root, &resolved.canonical_root) {
+        let resolved = self
+            .resolver
+            .resolve_project_root(mount.place.as_ref(), root)
+            .await?;
+        if !same_location(mount.place.as_ref(), root, &resolved.canonical_root) {
             return Err(root_mismatch().into());
         }
         if let Some(common) = resolved.common_folder {
@@ -167,22 +170,34 @@ impl RepoMountHealthReprobe {
         repo_mount_id: RepoMountId,
         root: &Path,
     ) -> Result<bool, GitInitializationError> {
-        if !has_visible_git_entry(root).await? {
-            return Ok(false);
-        }
         let _hold = self.passes.acquire(repo_mount_id).await;
         let mount = self.read_for_git(repo_mount_id).await?;
+        if !self.git_entry(&mount, root).await? {
+            return Ok(false);
+        }
         if mount.vcs_type == VcsType::None {
             self.adopt_git(&mount).await?;
         }
         Ok(true)
     }
 
+    async fn git_entry(&self, mount: &AttachedMount, root: &Path) -> Result<bool, RepoRefusal> {
+        if let Some(sidekicks_contracts::place::Place::Wsl(place)) = &mount.place {
+            return crate::wsl::repository(
+                &self.resolver.git,
+                place,
+                crate::wsl::Work::GitEntry(root.to_owned()),
+            )
+            .await;
+        }
+        has_visible_git_entry(root).await
+    }
+
     pub(super) async fn adopt_git_if_present(
         &self,
         mount: &AttachedMount,
     ) -> Result<(), GitInitializationError> {
-        if has_visible_git_entry(&mount.canonical_root).await? {
+        if self.git_entry(mount, &mount.canonical_root).await? {
             self.adopt_git(mount).await?;
         }
         Ok(())
@@ -191,9 +206,13 @@ impl RepoMountHealthReprobe {
     async fn adopt_git(&self, mount: &AttachedMount) -> Result<(), GitInitializationError> {
         let resolved = self
             .resolver
-            .resolve_canonical_root(&mount.canonical_root)
+            .resolve_canonical_root(mount.place.as_ref(), &mount.canonical_root)
             .await?;
-        if !components_equal(&mount.canonical_root, &resolved.canonical_root) {
+        if !same_location(
+            mount.place.as_ref(),
+            &mount.canonical_root,
+            &resolved.canonical_root,
+        ) {
             return Err(root_mismatch().into());
         }
         self.record_git(mount, &resolved.common_folder).await

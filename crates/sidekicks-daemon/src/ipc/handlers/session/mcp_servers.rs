@@ -735,7 +735,12 @@ async fn read_tool_server_folder(
         return Ok(None);
     };
     Ok(Some(match folder.shape {
-        SessionShape::Project => SessionToolServerFolder::Project(working_folder),
+        SessionShape::Project => {
+            SessionToolServerFolder::Project(sidekicks_platforms::wsl::host_path(
+                sidekicks_workspace::wsl::distribution_place(folder.place.as_ref()),
+                &working_folder,
+            ))
+        }
         SessionShape::Chat => SessionToolServerFolder::Chat(
             read_session_switch_offs(&methods.sources.pool, session_id)
                 .await

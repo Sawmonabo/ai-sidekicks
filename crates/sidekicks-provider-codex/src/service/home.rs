@@ -11,7 +11,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{LoginEnvironment, PathRules};
 use sidekicks_provider::driver::ProviderAccountReader;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::session_control::SessionAccountPin;
@@ -22,7 +22,7 @@ use crate::DESCRIPTOR;
 use crate::service::registry::CodexHomeResolver;
 
 /// The person's own Codex folder under their home, where `CODEX_HOME` names none.
-const CODEX_PERSONAL_HOME_FOLDER_NAME: &str = ".codex";
+pub(crate) const CODEX_PERSONAL_HOME_FOLDER_NAME: &str = ".codex";
 
 /// The key of a binding's recovery data that names the home holding its conversation.
 const CONVERSATION_HOME_KEY: &str = "conversationHome";
@@ -104,9 +104,8 @@ pub(crate) enum CodexServiceKind {
 /// the person's own Codex folder is terminal reach's alone.
 pub(crate) struct CodexHomes {
     provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
-    personal_home: PathBuf,
-    // Whether the person's own folder is Codex's default, no `CODEX_HOME` naming one.
-    is_personal_home_default: bool,
+    base_environment: LoginEnvironment,
+    home_folder: PathBuf,
 }
 
 impl CodexServiceHome {
@@ -213,15 +212,13 @@ impl CodexHomes {
     /// `base_environment`'s `CODEX_HOME`, else `.codex` under `home_folder`.
     pub(crate) fn new(
         provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
-        base_environment: &[(String, String)],
+        base_environment: LoginEnvironment,
         home_folder: &Path,
     ) -> Self {
-        let named_home = read_codex_home_variable(base_environment);
         Self {
             provider_accounts,
-            is_personal_home_default: named_home.is_none(),
-            personal_home: named_home
-                .unwrap_or_else(|| home_folder.join(CODEX_PERSONAL_HOME_FOLDER_NAME)),
+            base_environment,
+            home_folder: home_folder.to_owned(),
         }
     }
 }
@@ -234,15 +231,16 @@ impl CodexHomeResolver for CodexHomes {
         resolve_codex_account_home(&self.provider_accounts, provider_account_id).boxed()
     }
 
-    fn terminal_reach_home(&self) -> CodexServiceHome {
-        CodexServiceHome {
-            codex_home: self.personal_home.clone(),
-            kind: CodexHomeKind::PersonalFolder,
-        }
-    }
-
-    fn may_make_terminal_reach_home(&self) -> bool {
-        self.is_personal_home_default
+    fn terminal_folder(&self) -> (CodexServiceHome, bool) {
+        let (codex_home, default) =
+            personal_home(&self.base_environment.snapshot(), &self.home_folder);
+        (
+            CodexServiceHome {
+                codex_home,
+                kind: CodexHomeKind::PersonalFolder,
+            },
+            default,
+        )
     }
 }
 
@@ -280,6 +278,16 @@ pub(crate) fn codex_account_home_kind(
     } else {
         CodexHomeKind::Account(provider_account_id)
     }
+}
+
+/// The person's own Codex home and whether it is the default.
+pub(crate) fn personal_home(environment: &[(String, String)], home: &Path) -> (PathBuf, bool) {
+    let named = read_codex_home_variable(environment);
+    let default = named.is_none();
+    (
+        named.unwrap_or_else(|| home.join(CODEX_PERSONAL_HOME_FOLDER_NAME)),
+        default,
+    )
 }
 
 // The folder the login shell's `CODEX_HOME` names, where it names one.

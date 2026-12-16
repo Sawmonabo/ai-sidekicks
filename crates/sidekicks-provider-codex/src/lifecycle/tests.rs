@@ -318,14 +318,18 @@ pub(super) fn driver_on_codex_folder(folder: &Path) -> (CodexDriver, DriverServi
     let mut services = codex_test_driver_services();
     services.data_folder = folder.join("data");
     services.home_folder = folder.join("home");
-    services.base_environment = Arc::from([
+    let login = sidekicks_platforms::LoginEnvironmentSender::new(Arc::from([]));
+    services.base_environment = sidekicks_platforms::LoginEnvironment::new(&login);
+    let driver = CodexDriver::new(&services);
+    // Both the command and the person's own home become available after construction.
+    drop(login.send_replace(Arc::from([
         (
             DESCRIPTOR.credential_home_environment_names[0].to_owned(),
             codex_home.display().to_string(),
         ),
         ("PATH".to_owned(), programs.display().to_string()),
-    ]);
-    (CodexDriver::new(&services), services)
+    ])));
+    (driver, services)
 }
 
 /// Listens on the home socket of the Codex folder of [`driver_on_codex_folder`] under `folder`

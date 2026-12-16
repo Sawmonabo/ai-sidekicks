@@ -166,8 +166,7 @@ pub struct AskpassBroker {
 impl AskpassBroker {
     /// Opens the broker's socket in `folder`, a folder only this account opens, for the askpass
     /// program at `program_path`, which git and ssh run. Runs inside a tokio runtime; fails when
-    /// the socket cannot be opened, `Unsupported` where the system has no private askpass socket
-    /// yet.
+    /// the account's private listener cannot be opened.
     pub fn start(folder: &Path, program_path: PathBuf) -> Result<Self, AskpassBrokerError> {
         let (listener, socket_path) =
             askpass_listener(folder).map_err(AskpassBrokerError::Listen)?;

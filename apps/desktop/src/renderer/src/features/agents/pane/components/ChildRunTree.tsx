@@ -155,6 +155,10 @@ export function ChildRunTree(props: ChildRunTreeProps): React.JSX.Element {
         parentStore={props.models.subject.sessionStore}
         disclosure={disclosure}
         row={shown}
+        isLatestRun={
+          state.value.children.findLast((link) => link.childHandle === shown.link.childHandle) ===
+          shown.link
+        }
         rows={rows}
         definition={markOf(shown.link)}
         hueTokenName={hueTokenNameOf(props.models, shown.link)}

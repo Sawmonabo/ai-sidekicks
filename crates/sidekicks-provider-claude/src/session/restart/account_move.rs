@@ -293,7 +293,11 @@ impl ClaudeSessionRestarts {
         let relaunched = moved.and(relaunched);
         self.record_relaunch(session_id, answer).await?;
         if is_resumed && let Some(change) = &build_change {
-            self.post_build_update(session_id, change).await;
+            self.post_notice(
+                session_id,
+                crate::DESCRIPTOR.update_notice(session_id, change),
+            )
+            .await;
         }
         relaunched
     }

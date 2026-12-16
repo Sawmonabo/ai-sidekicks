@@ -34,6 +34,7 @@ const HELPER: &str = "helper/";
 /// grant in its own right. Only a node with callable targets gets the invocation tool.
 pub(super) async fn prepare(
     pool: &DatabaseReadPool,
+    session_id: SessionId,
     agent: &AgentSubscribeEntry,
     callbacks: &mut Option<Vec<SessionCallbackTool>>,
     opening: &WorkflowAgentOpening,
@@ -68,7 +69,7 @@ pub(super) async fn prepare(
         });
     }
     for (index, helper) in opening.helpers.iter().enumerate() {
-        let (name, description) = helper_description(pool, helper.definition)
+        let (name, description) = helper_description(pool, session_id, helper.definition)
             .await
             .map_err(|error| AgentStepRefusal(error.into_step_error()))?;
         let key = format!("{HELPER}{index}");
@@ -195,6 +196,7 @@ impl RunQueue {
             .run(
                 request,
                 AgentStepScope {
+                    processes: Arc::clone(&turn.scope.processes),
                     redaction: Arc::clone(&turn.scope.redaction),
                     caller: Some(turn.run_id),
                     tools,

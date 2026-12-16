@@ -10,6 +10,7 @@ pub mod capture_folder;
 pub(crate) mod capture_steps;
 pub mod command_capture;
 pub mod diagnostics;
+pub(crate) mod distribution;
 pub mod folder_work;
 pub(crate) mod held_checkout;
 pub(crate) mod kept_index;

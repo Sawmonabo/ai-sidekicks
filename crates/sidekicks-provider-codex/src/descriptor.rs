@@ -86,6 +86,7 @@ const CODEX_WINDOWS_KINDS: &[InstallKindUpdate] = &[
 
 /// Codex's fixed facts, which the daemon's table of providers lists.
 pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+    guest_calibration: Some(crate::calibration::serve_endpoint),
     id: "codex",
     name: "Codex",
     // Its own word for `config.toml`, as its loader's messages and its app-server protocol say it.
@@ -112,6 +113,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     ],
     built_in_tools: &CODEX_BUILT_IN_TOOLS,
     command: ProviderCommand {
+        read_update: Some(crate::self_update::read_update),
         windows: Some(ProviderCommandLookup {
             names: &["codex"],
             install_folders: &[InstallFolder {

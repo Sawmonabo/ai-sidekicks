@@ -17,3 +17,4 @@ mod subscription;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_rows;
 pub mod triggers;
+pub mod wsl;

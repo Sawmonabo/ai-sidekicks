@@ -5,6 +5,7 @@ use sidekicks_provider::driver::contract::account::{ProviderSignInEnd, ProviderS
 use tokio::io::{AsyncReadExt as _, BufReader};
 use tokio::sync::{mpsc, oneshot};
 
+use crate::account::sign_in::process::{Output, SignInChild};
 use crate::account::sign_in::{
     ClaudeSignInInput, ERROR_LINE_CAP, Flow, INPUT_CAPACITY, OutputScan, PROMPT_CAPACITY,
     STOP_GRACE, prompt_channel,
@@ -29,10 +30,10 @@ async fn a_cancel_ends_the_flow_where_its_stop_fails() {
     let (inputs, received) = mpsc::channel(INPUT_CAPACITY);
     let (end, completion) = oneshot::channel();
     let flow = Flow {
-        child: Box::new(child),
-        input,
-        output,
-        errors: BufReader::new(errors).take(ERROR_LINE_CAP),
+        child: SignInChild::Native(Box::new(child)),
+        input: Box::new(input),
+        output: Box::new(output),
+        errors: BufReader::new(Box::new(errors) as Output).take(ERROR_LINE_CAP),
         ending: ChildEnding::new(STOP_GRACE),
         scan: OutputScan::default(),
         prompts,

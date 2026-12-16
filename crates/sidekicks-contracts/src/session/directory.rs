@@ -16,6 +16,7 @@ use crate::jsonrpc::page::{PAGE_MAX_BYTES, fits_one_page};
 use crate::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
 use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
+use crate::place::Place;
 use crate::project::ProjectId;
 use crate::provider::driver::length_limits::PROVIDER_TOOL_NAME_MAX_LEN;
 use crate::provider::id::ProviderId;
@@ -129,6 +130,10 @@ macro_rules! session_list_entry_arm {
         pub struct $name {
             /// The session.
             pub session_id: SessionId,
+            /// The session's disk, used when selecting local commands and helpers.
+            #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
+            #[schemars(with = "Place")]
+            pub place: Option<Place>,
             /// The workflow whose unattended runs this session holds.
             #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::wire::present")]
             #[schemars(with = "WorkflowDefinitionId")]

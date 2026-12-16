@@ -15,7 +15,7 @@ use sidekicks_store::database::stored_column::text_column;
 use super::write::RebasedWorkspace;
 use super::{ReattachTarget, RepoMountReattachError, RepoMountReattachService};
 use crate::folder::moved_path::rebased_path;
-use crate::repo::errors::{RepoRefusal, refuse_distribution};
+use crate::repo::errors::RepoRefusal;
 use crate::repo::mount::service::wire_root;
 use crate::row_guards::{
     BOUND_ROOT_METADATA_PATH, CHECKOUT_ROOT_METADATA_PATH, ROOT_COMMIT_METADATA_PATH,
@@ -57,7 +57,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
     /// the new mount; the project, its sessions and every workspace keep their ids. Refuses,
     /// writing nothing: `repoMount.notFound` for a mount that is not attached, `repoMount.managed`
     /// for a chat's managed workspace, `repoMount.reattachRefused` when the mount reads `healthy`,
-    /// `repoMount.distributionNotFound` for a folder in a WSL distribution,
+    /// the distribution refusal for a missing or unsupported distribution,
     /// `repoMount.rootResolutionFailed` for a folder attach would refuse,
     /// `repoMount.repositoryDiffers` when the folder lacks a recorded first commit,
     /// `repoMount.reattachConflict` while a run is live in the project,
@@ -76,10 +76,18 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
                 return Err(RepoRefusal::ReattachRefused { repo_mount_id }.into());
             }
         }
-        refuse_distribution(request.place.as_ref())?;
+        let (local_path, place) = crate::wsl::locate(
+            self.resolver.git.spawner(),
+            &request.local_path,
+            request.place.as_ref(),
+        )
+        .await?;
+        if mount.place != place {
+            return Err(RepoRefusal::RepositoryDiffers { repo_mount_id }.into());
+        }
         let resolution = self
             .resolver
-            .resolve_project_root(Path::new(request.local_path.as_str()))
+            .resolve_project_root(place.as_ref(), Path::new(local_path.as_str()))
             .await?;
         wire_root(&resolution.canonical_root)?;
 
@@ -114,11 +122,16 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             .into_iter()
             .filter(|_| resolution.common_folder.is_some())
             .filter_map(|paths| {
-                rebase_workspace(paths, &mount.canonical_root, &resolution.canonical_root)
+                rebase_workspace(
+                    paths,
+                    mount.place.as_ref(),
+                    &mount.canonical_root,
+                    &resolution.canonical_root,
+                )
             })
             .collect();
         let target = ReattachTarget {
-            local_path: PathBuf::from(request.local_path.as_str()),
+            local_path: PathBuf::from(local_path.as_str()),
             canonical_root: resolution.canonical_root,
             common_folder: resolution.common_folder,
             root_commit,
@@ -131,11 +144,12 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
 // The workspace's paths that sit inside `old_root`, carried into `new_root`; `None` when none does.
 fn rebase_workspace(
     paths: WorkspacePaths,
+    place: Option<&sidekicks_contracts::place::Place>,
     old_root: &Path,
     new_root: &Path,
 ) -> Option<RebasedWorkspace> {
     let rebase = |path: Option<&str>| {
-        path.and_then(|path| rebased_path(Path::new(path), old_root, new_root))
+        path.and_then(|path| rebased_path(place, Path::new(path), old_root, new_root))
     };
     let fs_root = rebase(paths.fs_root.as_deref());
     let mut metadata_patch = Map::new();

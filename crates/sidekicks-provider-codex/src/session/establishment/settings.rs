@@ -21,6 +21,7 @@ use sidekicks_provider::driver::session_control::{
 use sidekicks_provider::spawn_environment::{
     ProviderEnvironmentRequest, SessionEnvironment, build_conversation_command_environment,
 };
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_workspace::git::GIT_ENTRY_NAME;
 use sidekicks_workspace::git::worktree::reads::read_record_named_by;
 
@@ -59,6 +60,7 @@ pub(super) struct CodexSettingsRequest<'params> {
 /// A conversation's settings, and the session's own bound on the steps one turn may take, both
 /// read from one resolve of where the session runs.
 pub(super) struct CodexComposedSettings {
+    pub(super) guest: Option<Arc<GuestHome>>,
     pub(super) thread_settings: CodexThreadSettings,
     pub(super) step_bound: Option<SafeInt<1>>,
 }
@@ -81,6 +83,7 @@ impl CodexSessionEstablishment {
                 provider_account_id.clone(),
                 agent.working_folder.clone(),
                 agent.git_common_folder.clone(),
+                agent.workspace.clone(),
             ),
             None => resolver.resolve_spawn_context(session_id, provider_account_id.clone()),
         }
@@ -105,14 +108,19 @@ impl CodexSessionEstablishment {
         let context = self
             .resolve_spawn_context(request.session_id, request.provider_account_id)
             .await?;
-        let credential_policy = dependencies
+        let mut credential_policy = dependencies
             .execution_postures
             .resolve_credential_policy(posture.credential_policy_ref().as_str())
             .await
             .map_err(|error| config_error("credentialPolicy", "the credential list", error))?;
+        let guest = context.guest.as_ref();
+        if let Some(guest) = guest {
+            credential_policy.deny_paths.clone_from(&guest.deny_paths);
+        }
         let permissions = read_codex_personal_permissions(
             &dependencies.services,
             request.provider_account_id,
+            guest,
             &context.working_directory,
             Some(CodexCompactionRequest {
                 model: request.model,
@@ -124,17 +132,34 @@ impl CodexSessionEstablishment {
         )
         .await?;
         let worktree_record = if context.git_common_folder.is_some() {
-            let git_entry = context.working_directory.join(GIT_ENTRY_NAME);
-            read_record_named_by(&git_entry).await.map_err(|error| {
-                config_error("workingDirectory", "the worktree's own git folder", error)
-            })?
+            let git_entry = guest
+                .map_or_else(
+                    || context.working_directory.clone(),
+                    |guest| guest.host_path(&context.working_directory),
+                )
+                .join(GIT_ENTRY_NAME);
+            read_record_named_by(&git_entry)
+                .await
+                .map_err(|error| {
+                    config_error("workingDirectory", "the worktree's own git folder", error)
+                })?
+                .map(|path| {
+                    if guest.is_some()
+                        && let Some(location) = sidekicks_platforms::distribution_of(&path)
+                    {
+                        return std::path::PathBuf::from(location.linux_path);
+                    }
+                    path
+                })
         } else {
             None
         };
         // The account's own Codex home is the commands' too.
-        let codex_home = context
-            .account_folders
-            .configuration_folder
+        let codex_home = guest
+            .and_then(|guest| guest.account.as_ref())
+            .map_or(&context.account_folders.configuration_folder, |account| {
+                &account.local
+            })
             .to_string_lossy()
             .into_owned();
         let credential_homes: Vec<(String, String)> = DESCRIPTOR
@@ -145,50 +170,36 @@ impl CodexSessionEstablishment {
         let command_environment =
             build_conversation_command_environment(&ProviderEnvironmentRequest {
                 session: SessionEnvironment {
-                    base: &dependencies.base_environment,
+                    base: guest.map_or(&dependencies.base_environment.snapshot()[..], |guest| {
+                        guest.environment.as_slice()
+                    }),
                     every_project_rows: &context.every_project_rows,
                     project_rows: &context.project_rows,
                     reserved_names: &dependencies.reserved_names,
-                    rules: PathRules::NATIVE,
+                    rules: if guest.is_some() {
+                        PathRules::Posix
+                    } else {
+                        PathRules::NATIVE
+                    },
                 },
                 descriptor: &DESCRIPTOR,
                 deny_env_vars: credential_policy.deny_env_vars,
                 credential_homes: &credential_homes,
             })
             .map_err(|error| config_error("environment", "the commands' environment", error))?;
-        let enabled = sidekicks_provider::driver::agent_run::memory::agent_memory_enabled(
-            context.auto_memory,
-            &command_environment,
-        );
-        let mut subagent_policy = request.subagent_policy.cloned();
-        if let Some(policy) = &mut subagent_policy {
-            if enabled {
-                policy
-                    .enable_memory()
-                    .await
-                    .map_err(|error| config_error("memory", "the helpers' memory", error))?;
-            } else {
-                policy.disable_memory();
-            }
-        }
-        let definitions = subagent_policy
-            .as_ref()
-            .map_or(&[][..], SubagentPolicy::definitions);
-        let helper_roles = write_codex_helper_roles(
-            &dependencies.helper_roles_folder,
-            request.session_id,
-            definitions,
-        )
-        .await
-        .map_err(CodexError::Driver)?;
-        let mut agent_settings = request.agent_settings.cloned();
-        if let Some(agent) = &mut agent_settings {
-            agent
-                .apply_memory_switch(enabled)
-                .await
-                .map_err(|error| config_error("memory", "the agent's memory", error))?;
-        }
-        let thread_settings = CodexThreadSettings {
+        let command_channel_folder = match guest {
+            Some(guest) => PathRules::NATIVE
+                .posix_form(&compose_codex_command_channel_folder(
+                    &sidekicks_provider::command::channel::command_channel_root(&guest.data),
+                    request.session_id,
+                ))
+                .into(),
+            None => compose_codex_command_channel_folder(
+                &dependencies.command_channel_root,
+                request.session_id,
+            ),
+        };
+        let mut thread_settings = CodexThreadSettings {
             skill_pack: Arc::default(),
             agent: dependencies.agent.clone(),
             agent_hooks: None,
@@ -213,28 +224,83 @@ impl CodexSessionEstablishment {
                     .collect(),
                 personal_denies: permissions.denies,
                 additional_writable_folders: permissions.writable_roots,
-                memory_folders: crate::agent_list::memory_folders(
-                    agent_settings.as_ref(),
-                    definitions,
-                ),
-                command_channel_folder: compose_codex_command_channel_folder(
-                    &dependencies.command_channel_root,
-                    request.session_id,
-                ),
+                memory_folders: Vec::new(),
+                command_channel_folder,
             },
-            agent_settings,
+            agent_settings: request.agent_settings.cloned(),
             command_environment: command_environment.into(),
-            subagent_policy,
-            helper_roles,
+            subagent_policy: request.subagent_policy.cloned(),
+            helper_roles: Vec::new(),
             tool_servers: request.tool_servers.map_or_default(<[_]>::to_vec),
             // The daemon's spawn context carries no instructions for a conversation.
             base_instructions: None,
             auto_memory: context.auto_memory,
         };
+        thread_settings
+            .apply_agent_memory(
+                request.session_id,
+                &dependencies.helper_roles_folder,
+                guest.map(|home| (home.as_ref(), dependencies.services.data_folder())),
+                true,
+            )
+            .await?;
         Ok(CodexComposedSettings {
+            guest: context.guest,
             thread_settings,
             step_bound: context.step_bound,
         })
+    }
+}
+
+impl CodexThreadSettings {
+    /// Stages prompts and writable folders together. Rewrites helper files when a changed
+    /// memory switch affects their notes, or when the caller replaces their definitions.
+    pub(crate) async fn apply_agent_memory(
+        &mut self,
+        session_id: SessionId,
+        roles_folder: &Path,
+        guest: Option<(&sidekicks_provider::wsl::GuestHome, &Path)>,
+        replace_roles: bool,
+    ) -> Result<(), CodexError> {
+        let enabled = sidekicks_provider::driver::agent_run::memory::agent_memory_enabled(
+            self.auto_memory,
+            &self.command_environment,
+        );
+        if let Some(agent) = &mut self.agent_settings {
+            agent
+                .apply_memory_switch(enabled, guest.map(|(home, _)| home))
+                .await
+                .map_err(|error| config_error("memory", "the agent's memory", error))?;
+        }
+        let mut changed = replace_roles;
+        if let Some(policy) = &mut self.subagent_policy {
+            changed |= policy
+                .definitions()
+                .iter()
+                .filter_map(|helper| helper.memory.as_ref())
+                .any(|memory| memory.active_folder().is_some() != enabled);
+            if enabled {
+                policy
+                    .enable_memory(guest.map(|(home, _)| home))
+                    .await
+                    .map_err(|error| config_error("memory", "the helpers' memory", error))?;
+            } else {
+                policy.disable_memory();
+            }
+        }
+        let definitions = self
+            .subagent_policy
+            .as_ref()
+            .map_or(&[][..], SubagentPolicy::definitions);
+        if changed {
+            self.helper_roles =
+                write_codex_helper_roles(roles_folder, guest, session_id, definitions)
+                    .await
+                    .map_err(CodexError::Driver)?;
+        }
+        self.profile_folders.memory_folders =
+            crate::agent_list::memory_folders(self.agent_settings.as_ref(), definitions);
+        Ok(())
     }
 }
 
@@ -258,23 +324,39 @@ enum PermissionsHome<'model> {
 pub(crate) async fn read_codex_personal_permissions(
     services: &CodexServiceRegistry,
     provider_account_id: &ProviderAccountId,
+    guest: Option<&Arc<GuestHome>>,
     working_directory: &Path,
     compaction: Option<CodexCompactionRequest<'_>>,
 ) -> Result<CodexPersonalPermissions, CodexError> {
-    let account = services
-        .read_on_account_home(provider_account_id, |service| {
-            read_selected_permissions_on(
-                service,
-                working_directory,
-                PermissionsHome::Account(compaction),
-            )
-        })
-        .await?;
-    let mut personal = services
-        .read_on_personal_folder(PersonalFolderRead::Config, |service| {
-            read_selected_permissions_on(service, working_directory, PermissionsHome::Personal)
-        })
-        .await?;
+    let read_account = |service| {
+        read_selected_permissions_on(
+            service,
+            working_directory,
+            PermissionsHome::Account(compaction),
+        )
+    };
+    let read_personal = |service| {
+        read_selected_permissions_on(service, working_directory, PermissionsHome::Personal)
+    };
+    let (account, mut personal) = if let Some(guest) = guest {
+        (
+            services
+                .read_in_distribution(guest, Some(provider_account_id), read_account)
+                .await?,
+            services
+                .read_in_distribution(guest, None, read_personal)
+                .await?,
+        )
+    } else {
+        (
+            services
+                .read_on_account_home(provider_account_id, read_account)
+                .await?,
+            services
+                .read_on_personal_folder(PersonalFolderRead::Config, read_personal)
+                .await?,
+        )
+    };
     personal.compaction = account.compaction;
     for deny in account.denies {
         if !personal.denies.contains(&deny) {

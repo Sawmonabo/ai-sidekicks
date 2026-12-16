@@ -18,7 +18,7 @@ use url::Url;
 use crate::app_server_protocol::{
     CONFIG_READ_METHOD, CONFIG_REQUIREMENTS_READ_METHOD, ConfigReadParams,
 };
-use crate::session::errors::CodexError;
+use crate::session::errors::{CODEX_INVALID_REQUEST_CODE, CodexError};
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object, unreadable_reply};
 
 pub(crate) mod permission_profiles;
@@ -27,7 +27,25 @@ pub(crate) mod permission_profiles;
 pub(crate) const CODEX_CONFIG_FILE_NAME: &str = "config.toml";
 
 /// The member of a refused config write's `data` that names why Codex refused it.
-pub(crate) const CONFIG_WRITE_ERROR_CODE_MEMBER: &str = "config_write_error_code";
+const CONFIG_WRITE_ERROR_CODE_MEMBER: &str = "config_write_error_code";
+
+/// An internal error can follow a write that already landed.
+pub(crate) const CODEX_INTERNAL_ERROR_CODE: i64 = -32603;
+
+/// Codex's reason for refusing a config write, absent on transport and internal failures.
+pub(crate) fn config_write_error_code(error: &CodexError) -> Option<&str> {
+    let CodexError::ProviderRequest {
+        code: CODEX_INVALID_REQUEST_CODE,
+        data,
+        ..
+    } = error
+    else {
+        return None;
+    };
+    data.as_deref()?
+        .get(CONFIG_WRITE_ERROR_CODE_MEMBER)?
+        .as_str()
+}
 
 /// Codex's code for a config write after which the config no longer validates.
 pub(crate) const CONFIG_VALIDATION_ERROR_CODE: &str = "configValidationError";

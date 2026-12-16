@@ -46,7 +46,7 @@ const IGNORED_ENTRY_MARK: &[u8] = b"!! ";
 
 /// What git ignores in a tree, each path relative with `/` between parts and a folder ending in
 /// `/`, as git prints them; read at each change, so a fresh read takes effect at once.
-#[derive(Clone, Default)]
+#[derive(Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(super) struct IgnoredPaths {
     paths: Arc<RwLock<HashSet<Vec<u8>>>>,
 }
@@ -120,8 +120,8 @@ pub(super) async fn read_ignored_paths(
 /// The watch keeps registered folders even when Git ignores them. It skips every file in
 /// the git folder. A linked tree's `.git` is a pointer file whose change says the repository may
 /// have moved, so it is kept; a checkout's `.git` folder is the git-folder watch's, refused whole.
-#[derive(Clone)]
-pub(super) struct TreeCoverage {
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
+pub(crate) struct TreeCoverage {
     ignored: IgnoredPaths,
     registry_paths: Arc<[PathBuf]>,
     is_linked_tree: bool,
@@ -156,7 +156,7 @@ impl TreeCoverage {
     }
 
     /// Whether the watch keeps `relative_path`.
-    pub(super) fn keeps(&self, relative_path: &Path) -> bool {
+    pub(crate) fn keeps(&self, relative_path: &Path) -> bool {
         let mut components = relative_path.components();
         if let Some(Component::Normal(first)) = components.next()
             && first == OsStr::new(GIT_ENTRY_NAME)
@@ -177,7 +177,7 @@ impl TreeCoverage {
     }
 
     /// The watch's filter over this coverage.
-    pub(super) fn filter(&self) -> WalkFilter {
+    pub(crate) fn filter(&self) -> WalkFilter {
         let coverage = self.clone();
         WalkFilter::new(move |relative_path| coverage.keeps(relative_path))
     }
@@ -193,7 +193,7 @@ pub(super) fn is_git_pointer(relative_path: &Path) -> bool {
 /// `reftable/`; then a linked tree's common folder, keeping the folder, its config and
 /// `packed-refs`, and everything under `refs/` and `reftable/`. On a system that watches one
 /// folder at a time each takes one watch for the folder and one for each ref folder.
-pub(super) fn git_folder_roots(git_folders: &[PathBuf]) -> Vec<WatchedRoot> {
+pub(crate) fn git_folder_roots(git_folders: &[PathBuf]) -> Vec<WatchedRoot> {
     git_folders
         .iter()
         .enumerate()
@@ -252,7 +252,7 @@ pub(super) fn may_move_head(relative_path: &Path) -> bool {
 
 /// The folders under each of `git_folders` the git-folder watch keeps, each folder among them,
 /// each git folder counted with its own filter. Blocks while it walks.
-pub(super) fn count_git_folder_watches(git_folders: &[PathBuf]) -> u64 {
+pub(crate) fn count_git_folder_watches(git_folders: &[PathBuf]) -> u64 {
     git_folders
         .iter()
         .enumerate()
@@ -263,7 +263,7 @@ pub(super) fn count_git_folder_watches(git_folders: &[PathBuf]) -> u64 {
 /// The folders under `root` that `keeps` answers true for, by their path relative to `root`, the
 /// root among them: what a watch per folder takes. An entry that cannot be read is logged and not
 /// counted. Blocks while it walks.
-pub(super) fn count_kept_folders(
+pub(crate) fn count_kept_folders(
     root: &Path,
     keeps: impl Fn(&Path) -> bool + Send + Sync + 'static,
 ) -> u64 {

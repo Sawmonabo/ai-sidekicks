@@ -23,6 +23,8 @@ use sidekicks_provider::driver::plugin::{
     InstalledPlugins, ProviderPlugins, catalog_entry, plugin_failure, plugin_source, token,
 };
 use sidekicks_provider::driver::session_pack::MARKETPLACE_PREFIX;
+use sidekicks_provider::wsl::GuestHome;
+use std::sync::Arc;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
@@ -323,14 +325,26 @@ impl CodexDriver {
     }
 }
 
+impl CodexDriver {
+    fn plugin_home(&self, guest: Option<&GuestHome>) -> PathBuf {
+        guest.map_or_else(
+            || self.registry.personal_home(),
+            |guest| guest.host_path(&crate::service::registry::personal_folder(guest)),
+        )
+    }
+}
+
 impl ProviderPlugins for CodexDriver {
-    fn watch_paths(&self) -> Vec<PathBuf> {
-        let home = self.registry.personal_home();
+    fn watch_paths(&self, guest: Option<&GuestHome>) -> Vec<PathBuf> {
+        let home = self.plugin_home(guest);
         vec![home.join("config.toml"), home.join(MARKETPLACES)]
     }
 
-    fn revision(&self) -> BoxFuture<'_, Result<Option<u64>, DriverError>> {
-        async move { Ok(accounts::revision(&self.registry.personal_home()).await?) }.boxed()
+    fn revision(
+        &self,
+        guest: Option<Arc<GuestHome>>,
+    ) -> BoxFuture<'_, Result<Option<u64>, DriverError>> {
+        async move { Ok(accounts::revision(&self.plugin_home(guest.as_deref())).await?) }.boxed()
     }
 
     fn catalog(&self) -> BoxFuture<'_, Result<PluginCatalogListResponse, DriverError>> {
@@ -391,16 +405,28 @@ impl ProviderPlugins for CodexDriver {
         .boxed()
     }
 
-    fn installed(&self) -> BoxFuture<'_, Result<InstalledPlugins, DriverError>> {
+    fn installed(
+        &self,
+        guest: Option<Arc<GuestHome>>,
+    ) -> BoxFuture<'_, Result<InstalledPlugins, DriverError>> {
         async move {
-            let home = self.registry.personal_home();
-            let listing: Listing = self
-                .registry
-                .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
-                    let connection = service.connection()?;
-                    request(&connection, PLUGIN_INSTALLED_METHOD, json!({})).await
-                })
-                .await?;
+            let home = self.plugin_home(guest.as_deref());
+            let read = |service: Arc<crate::service::supervisor::CodexService>| async move {
+                let connection = service.connection()?;
+                request(&connection, PLUGIN_INSTALLED_METHOD, json!({})).await
+            };
+            let listing: Listing = match &guest {
+                Some(guest) => {
+                    self.registry
+                        .read_in_distribution(guest, None, read)
+                        .await?
+                }
+                None => {
+                    self.registry
+                        .read_on_personal_folder(PersonalFolderRead::Config, read)
+                        .await?
+                }
+            };
             tokio::task::spawn_blocking(move || {
                 let mut result = InstalledPlugins::default();
                 for entry in listing.selections().filter(|entry| entry.plugin.installed) {

@@ -106,6 +106,7 @@ struct StartMetadata {
 pub(super) struct WrappedStart<'start> {
     /// The command wrapper's link.
     pub(super) wrapper_program: &'start Path,
+    pub(super) guest: bool,
     /// The command askpass's link, which the command's git and ssh prompts run.
     pub(super) askpass_program: &'start Path,
     /// The session's channel folder.
@@ -163,7 +164,7 @@ pub(super) fn wrap_start(params: &mut Map<String, Value>, wrapped: &WrappedStart
                     .filter_map(|word| word.as_str().map(str::to_owned))
                     .collect()
             });
-    if WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN {
+    if wrapped.guest || WRAPS_RELAYED_LOGIN_SHELLS_AS_NON_LOGIN {
         run_login_line_without_login(&mut words);
     }
     let mut rewritten = vec![
@@ -226,7 +227,9 @@ impl CodexExecRelay {
         let window_command = compose_window_command(&read.argv);
         if let Some(Value::Object(params)) = message.get_mut("params") {
             let is_wrapped = match &started {
-                Some((command, false)) if wraps_relayed_command(read.tty) => {
+                Some((command, false))
+                    if executor.runs_in_distribution() || wraps_relayed_command(read.tty) =>
+                {
                     self.wrap_relayed_start(params, &executor, command).await
                 }
                 _ => false,
@@ -504,11 +507,16 @@ impl CodexExecRelay {
                 return false;
             }
         };
+        let (wrapper_program, askpass_program) = channel.channel.programs(
+            &self.dependencies.wrapper_program,
+            &self.dependencies.askpass_program,
+        );
         wrap_start(
             params,
             &WrappedStart {
-                wrapper_program: &self.dependencies.wrapper_program,
-                askpass_program: &self.dependencies.askpass_program,
+                wrapper_program,
+                askpass_program,
+                guest: executor.runs_in_distribution(),
                 channel_folder: channel.channel.folder(),
                 channel_environment: &channel.environment,
                 executor_process_id: &command.executor_process_id,

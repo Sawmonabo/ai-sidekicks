@@ -332,6 +332,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<BrowserSiteDataForgetResponse>(),
         Definition::read::<BrowserSiteDataClearResponse>(),
         Definition::read::<BrowserInstalledChromiumSource>(),
+        Definition::read::<InstalledChromiumReading>(),
         Definition::read::<BrowserChromiumCannotStart>(),
         Definition::read::<BrowserChromiumReadResponse>(),
         Definition::read::<BrowserChromiumFetchResponse>(),

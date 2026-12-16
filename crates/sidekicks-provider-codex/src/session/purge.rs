@@ -70,7 +70,8 @@ pub(crate) async fn purge_codex_conversations(
     }
     for conversation in &params.conversations {
         let service = match services
-            .service_for_conversation(
+            .session_service(
+                params.session_id,
                 &conversation.provider_account_id,
                 CodexConversationHome::read(&conversation.runtime_metadata),
             )

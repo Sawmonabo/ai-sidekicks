@@ -12,7 +12,7 @@
 import { useEffect, useSyncExternalStore } from "react";
 
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
-import { refusalCause } from "#renderer/lib/code-words.js";
+import { refusalCause, refusedActCause } from "#renderer/lib/code-words.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 
 import { RefusalWithRemedy } from "../../components/RefusalWithRemedy/RefusalWithRemedy.js";
@@ -74,7 +74,10 @@ export function SendButton(props: SendButtonProps): React.JSX.Element {
       {lateRefusal === undefined ? null : (
         // Cut to the row, so its whole words are the hover label of the line they draw.
         <HoverLabel
-          text={refusalCause(lateRefusal.code, lateRefusal.reason, lateRefusal.detail)}
+          text={
+            refusedActCause(lateRefusal) ??
+            refusalCause(lateRefusal.code, lateRefusal.reason, lateRefusal.detail)
+          }
           textRole="visible-text"
         >
           <div className="meridian-composer__send-refusal meridian-composer__send-refusal--late">

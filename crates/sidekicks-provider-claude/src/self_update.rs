@@ -1,10 +1,9 @@
 //! Whether the person keeps Claude Code from updating itself, and which release channel its
 //! updates follow, read from their own environment and settings files as Claude Code reads them,
 //! never from the daemon's own process environment.
-#![expect(
-    dead_code,
-    reason = "the driver's update read, which the provider section's refresh calls"
-)]
+use futures::future::BoxFuture;
+use sidekicks_provider::driver::install_table::ProviderInstallKind;
+use sidekicks_provider::installation::{UpdatePolicy, UpdateSource};
 
 use std::path::{Path, PathBuf};
 
@@ -239,4 +238,49 @@ async fn read_settings(file: &Path) -> Result<Option<Map<String, Value>>, Claude
             path: file.to_path_buf(),
             failure,
         })
+}
+/// Identifies the command's installer and reads the person's own update choices.
+pub(crate) fn read_update(
+    source: UpdateSource<'_>,
+) -> BoxFuture<'_, std::io::Result<UpdatePolicy>> {
+    Box::pin(async move {
+        let files = ClaudePersonConfigFiles::resolve(source.login, source.home).await;
+        let folder = crate::descriptor::DESCRIPTOR.managed_settings_folder();
+        let policy = read_claude_self_update(source.login, &files, folder.as_deref())
+            .await
+            .map_err(std::io::Error::other)?;
+        let kind = if source
+            .path
+            .starts_with(source.home.join(".local/share/claude/versions"))
+            || PathRules::NATIVE == PathRules::Windows
+                && source.path == source.home.join(".local/bin/claude.exe")
+        {
+            ProviderInstallKind::Native
+        } else if source
+            .path
+            .ancestors()
+            .any(|dir| dir.ends_with("node_modules/@anthropic-ai/claude-code"))
+        {
+            ProviderInstallKind::GlobalPackage
+        } else if source.path.ancestors().any(|dir| {
+            dir.parent()
+                .is_some_and(|root| root.ends_with("Microsoft/WinGet/Packages"))
+                && dir
+                    .file_name()
+                    .is_some_and(|name| name.to_string_lossy().starts_with("Anthropic.ClaudeCode_"))
+        }) {
+            ProviderInstallKind::WinGet
+        } else {
+            ProviderInstallKind::Unknown
+        };
+        let channel = match policy.channel {
+            ClaudeUpdateChannel::Latest => "latest",
+            ClaudeUpdateChannel::Stable => "stable",
+        };
+        Ok(UpdatePolicy {
+            kind,
+            channel,
+            automatic: policy.kept_from_updating.is_none(),
+        })
+    })
 }

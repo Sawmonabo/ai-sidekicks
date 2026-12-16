@@ -424,7 +424,9 @@ where
             return;
         };
         let bytes = Bytes::copy_from_slice(&self.kept);
-        lock_screen(&self.screen).take_output(&mut self.processor, bytes.clone());
+        if L::KEEPS_SCREEN {
+            lock_screen(&self.screen).take_output(&mut self.processor, bytes.clone());
+        }
         if output.send(OutputChunk { bytes, room }).is_err() {
             self.end_output();
         }

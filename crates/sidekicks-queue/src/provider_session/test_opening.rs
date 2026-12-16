@@ -125,6 +125,7 @@ pub fn test_opening_composer(pool: Arc<DatabaseReadPool>) -> ProviderSessionOpen
             let binding = lead.binding;
             Ok(SessionProviderOpening {
                 provider: binding.provider_name,
+                workspace: None,
                 git_folder: None,
                 create_params: CreateSessionParams {
                     session_id,

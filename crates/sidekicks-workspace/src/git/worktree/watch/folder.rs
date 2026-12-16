@@ -19,7 +19,6 @@ use futures::future::BoxFuture;
 use notify::Watcher;
 use sidekicks_contracts::repo::git_reads::{WorkingTreeChange, WorkingTreeChangeMode};
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_std::missing_entry::is_missing_entry;
 use sidekicks_std::scheduler::{JobCondition, ScheduledJobHandle};
 use tokio::sync::{Notify, watch};
 
@@ -28,8 +27,7 @@ use sidekicks_contracts::repo::mount::VcsType;
 use super::branch_write_back::BranchWriteBack;
 use super::held_tree::{HeldTree, TreeWhereabouts, follow_tree, hold_tree};
 use super::ignored_paths::{
-    IGNORE_FILE_NAME, IgnoredPaths, TreeCoverage, count_git_folder_watches, count_kept_folders,
-    git_folder_roots, is_git_pointer, may_move_head, read_ignored_paths,
+    IGNORE_FILE_NAME, IgnoredPaths, TreeCoverage, is_git_pointer, may_move_head, read_ignored_paths,
 };
 use super::merged::MergedCheck;
 use super::slow_tick::{StatusEntry, read_status_digest};
@@ -38,10 +36,14 @@ use super::{
     FolderKey, FolderSignals, FolderStartError, FolderWatchChangeKind, StartOutcome, WatchTarget,
     WatcherShared, WatcherState,
 };
-use crate::file_watch::{FileWatch, FileWatchError, FileWatchNotice, WatchedRoot};
+use crate::file_watch::{
+    FileWatchError, FileWatchNotice,
+    wsl::{Observe, ObservedFolders},
+};
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::{GitError, read_git_common_folder};
 use crate::git::worktree::reads::read_tree_git_folder;
+use crate::wsl::{EntryKind, entry_kind};
 
 /// Runs the folder `folder` of `target` until `signals.close` is canceled: starts its watches,
 /// answers `started` once they run and the branch was first checked, then reads them.
@@ -105,7 +107,7 @@ struct WatchedFolder<W> {
     signals: Arc<FolderSignals>,
     coverage: Option<(IgnoredPaths, TreeCoverage)>,
     tree_watch: TreeWatch<W>,
-    git_watch: Option<FileWatch<W>>,
+    git_watch: Option<ObservedFolders<W>>,
     // A linked tree can have both a private and a shared git folder.
     git_folders: Vec<PathBuf>,
     tick: Option<SlowTick>,
@@ -127,21 +129,21 @@ struct WatchedFolder<W> {
 enum TreeWatch<W> {
     Off,
     // Watching the tree; boxed, since a watch is far larger than the other states.
-    On(Box<FileWatch<W>>),
+    On(Box<ObservedFolders<W>>),
     // Stopped because the tree's root went, moved or not, so a tree standing here again is
     // watched again.
     RootGone,
 }
 
 impl<W> TreeWatch<W> {
-    fn watch(&self) -> Option<&FileWatch<W>> {
+    fn watch(&self) -> Option<&ObservedFolders<W>> {
         match self {
             Self::On(watch) => Some(&**watch),
             Self::Off | Self::RootGone => None,
         }
     }
 
-    fn watch_mut(&mut self) -> Option<&mut FileWatch<W>> {
+    fn watch_mut(&mut self) -> Option<&mut ObservedFolders<W>> {
         match self {
             Self::On(watch) => Some(&mut **watch),
             Self::Off | Self::RootGone => None,
@@ -186,9 +188,19 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                 .check(&self.shared, &self.folder.key, &self.target)
                 .await;
             // Close the gap between the mount read and the watch's first notice.
-            match tokio::fs::try_exists(self.folder.key.join(GIT_ENTRY_NAME)).await {
-                Ok(false) => {}
-                Ok(true) => self.announce_repository_change(),
+            match entry_kind(
+                &self.shared.deps.git,
+                self.target.place.as_ref(),
+                &crate::wsl::join(
+                    self.target.place.as_ref(),
+                    &self.target.folder,
+                    GIT_ENTRY_NAME,
+                ),
+            )
+            .await
+            {
+                Ok(None) => {}
+                Ok(Some(_)) => self.announce_repository_change(),
                 Err(error) => {
                     tracing::warn!(%error, "a plain project's .git entry could not be checked");
                     self.announce_repository_change();
@@ -198,7 +210,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         }
         let git = &self.shared.deps.git;
         let place = self.target.place.as_ref();
-        let key = self.folder.key.clone();
+        let key = self.target.folder.clone();
         let git_folder = read_tree_git_folder(git, place, &key)
             .await
             .map_err(FolderStartError::GitFolder)?;
@@ -216,10 +228,18 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         // Shared once the reads that borrow the folder's git and place are done, and before a
         // failed read ends the start, so a slow tick can still follow the tree.
         self.share_held(held);
+        let git = &self.shared.deps.git;
+        let place = self.target.place.as_ref();
         let ignored = IgnoredPaths::default();
         ignored.replace(ignored_read.map_err(FolderStartError::IgnoredPaths)?);
-        let is_linked_tree = match tokio::fs::symlink_metadata(key.join(GIT_ENTRY_NAME)).await {
-            Ok(metadata) => metadata.is_file(),
+        let is_linked_tree = match entry_kind(
+            git,
+            place,
+            &crate::wsl::join(place, &key, GIT_ENTRY_NAME),
+        )
+        .await
+        {
+            Ok(kind) => matches!(kind, Some(EntryKind::File)),
             Err(error) => {
                 tracing::warn!(
                     error = &error as &(dyn Error + 'static),
@@ -229,12 +249,13 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
                 false
             }
         };
-        let (git_watch, git_feed) = FileWatch::<W>::start(git_folder_roots(&git_folders))
-            .await
-            .map_err(FolderStartError::GitFolderWatch)?;
+        let (git_watch, git_feed) =
+            ObservedFolders::<W>::start(git.spawner(), place, Observe::Git(git_folders.clone()))
+                .await
+                .map_err(FolderStartError::GitFolderWatch)?;
         self.git_folders = git_folders;
         #[cfg(test)]
-        self.with_entry(|entry| entry.feeds.git_folder = Some(git_feed));
+        self.with_entry(|entry| entry.feeds.git_folder = git_feed);
         #[cfg(not(test))]
         drop(git_feed);
         self.git_watch = Some(git_watch);
@@ -362,7 +383,12 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
             return;
         }
         if !is_ignore_read_due {
-            is_ignore_read_due = has_a_folder(changed).await;
+            is_ignore_read_due = crate::file_watch::wsl::contains_folder(
+                self.shared.deps.git.spawner(),
+                self.target.place.as_ref(),
+                changed,
+            )
+            .await;
         }
         if is_ignore_read_due {
             self.read_ignored_again();
@@ -417,13 +443,17 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
             self.target.vcs_type,
             &self.shared.deps.git,
             self.target.place.as_ref(),
-            &self.folder.key,
+            &self.target.folder,
         )
         .await;
         match digest {
             Ok(digest) => {
                 if self.target.vcs_type == VcsType::None {
-                    let entry = self.folder.key.join(GIT_ENTRY_NAME);
+                    let entry = crate::wsl::join(
+                        self.target.place.as_ref(),
+                        &self.target.folder,
+                        GIT_ENTRY_NAME,
+                    );
                     if digest
                         .binary_search_by(|(path, _)| path.cmp(&entry))
                         .is_ok()
@@ -498,7 +528,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         }
         let git = self.shared.deps.git.clone();
         let place = self.target.place.clone();
-        let folder = self.folder.key.clone();
+        let folder = self.target.folder.clone();
         self.ignored_read =
             Some(async move { read_ignored_paths(&git, place.as_ref(), &folder).await }.boxed());
     }
@@ -508,39 +538,25 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         let Some((_, coverage)) = self.coverage.clone() else {
             return;
         };
-        let read_ceiling = self.shared.deps.read_watch_ceiling;
-        let root = self.folder.key.clone();
-        let counting = coverage.clone();
-        let git_folders = self.git_folders.clone();
-        let counted = tokio::task::spawn_blocking(move || {
-            read_ceiling().map(|ceiling| {
-                ceiling.map(|ceiling| {
-                    (
-                        ceiling,
-                        count_kept_folders(&root, move |path| counting.keeps(path))
-                            + count_git_folder_watches(&git_folders),
-                    )
-                })
-            })
-        })
-        .await;
-        let take = match counted {
-            Ok(Ok(None)) => WatchTake::Taken,
-            Ok(Ok(Some((ceiling, count)))) => self.take_watches(count, ceiling),
-            Ok(Err(error)) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "the machine's watch limit could not be read, so a working folder is checked \
-                     on a slow tick"
-                );
-                WatchTake::OverCeiling
-            }
+        let spawner = self.shared.deps.git.spawner();
+        let place = self.target.place.as_ref();
+        let observation = Observe::Tree {
+            root: self.target.folder.clone(),
+            coverage,
+        };
+        let take = match observation
+            .cost(
+                spawner,
+                place,
+                self.git_folders.clone(),
+                self.shared.deps.read_watch_ceiling,
+            )
+            .await
+        {
+            Ok(None) => WatchTake::Taken,
+            Ok(Some((ceiling, count))) => self.take_watches(count, ceiling),
             Err(error) => {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "a working folder's watches could not be counted, so it is checked on a slow \
-                     tick"
-                );
+                tracing::warn!(%error,"could not count folder watches, using the slow tick");
                 WatchTake::OverCeiling
             }
         };
@@ -553,15 +569,11 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
             }
             WatchTake::Closed => return,
         }
-        let tree_root = WatchedRoot {
-            path: self.folder.key.clone(),
-            filter: coverage.filter(),
-        };
-        match FileWatch::<W>::start(vec![tree_root]).await {
+        match ObservedFolders::<W>::start(spawner, place, observation).await {
             Ok((tree_watch, tree_feed)) => {
                 #[cfg(test)]
                 {
-                    self.with_entry(|entry| entry.feeds.tree = Some(tree_feed));
+                    self.with_entry(|entry| entry.feeds.tree = tree_feed);
                     self.shared.lock_state().tree_watch_starts += 1;
                 }
                 #[cfg(not(test))]
@@ -753,13 +765,13 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
         if self.target.vcs_type == VcsType::None {
             return None;
         }
-        check_uncommitted_work(&self.shared, &self.folder.key, &self.target).await
+        check_uncommitted_work(&self.shared, &self.target.folder, &self.target).await
     }
 
     async fn check_merged_back(&mut self, tree: &StandingTree) {
         check_merged_back(
             &self.shared,
-            &self.folder.key,
+            &self.target.folder,
             &self.target,
             &mut self.merged,
             tree,
@@ -835,7 +847,7 @@ impl<W: Watcher + Send + 'static> WatchedFolder<W> {
 }
 
 async fn next_notice<W: Watcher + Send + 'static>(
-    watch: Option<&mut FileWatch<W>>,
+    watch: Option<&mut ObservedFolders<W>>,
 ) -> Option<FileWatchNotice> {
     match watch {
         Some(watch) => watch.next_notice().await,
@@ -858,37 +870,5 @@ async fn ignored_read_done(read: &mut Option<IgnoredRead>) -> Result<HashSet<Vec
             outcome
         }
         None => std::future::pending().await,
-    }
-}
-
-// Whether any changed path is a folder now, read off the task in one batch; a path that names
-// nothing is no folder, and one that cannot be read is logged and taken as none.
-async fn has_a_folder(paths: Vec<PathBuf>) -> bool {
-    let read = tokio::task::spawn_blocking(move || {
-        paths
-            .iter()
-            .any(|path| match std::fs::symlink_metadata(path) {
-                Ok(metadata) => metadata.is_dir(),
-                Err(error) if is_missing_entry(&error) => false,
-                Err(error) => {
-                    tracing::warn!(
-                        error = &error as &(dyn Error + 'static),
-                        "a new entry in a working folder could not be read"
-                    );
-                    false
-                }
-            })
-    })
-    .await;
-    match read {
-        Ok(has_a_folder) => has_a_folder,
-        Err(error) => {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "a working folder's changed entries could not be read, so what git ignores is not \
-                 read again"
-            );
-            false
-        }
     }
 }

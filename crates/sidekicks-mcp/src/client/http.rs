@@ -19,6 +19,8 @@
 //!   bounded retry. A cut before any id is never resumed, since a resume without an id replays
 //!   nothing, so it is not marked.
 
+mod distribution;
+
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
@@ -122,6 +124,9 @@ pub(crate) enum McpHttpError {
     /// The request failed on the network or was refused by status.
     #[error("the request to the tool server failed")]
     Http(#[from] reqwest::Error),
+    /// A connection to the distribution's own loopback port failed.
+    #[error("the tool server in the distribution could not be reached")]
+    Distribution(#[source] Box<dyn Error + Send + Sync>),
     /// The authorizer made no headers.
     #[error("the request to the tool server could not be authorized")]
     Authorize(#[source] Box<dyn Error + Send + Sync>),
@@ -142,6 +147,10 @@ pub(crate) enum McpHttpError {
 /// The daemon's HTTP client for one tool server.
 #[derive(Clone)]
 pub(super) struct McpHttpClient {
+    distribution: Option<(
+        sidekicks_contracts::place::WslPlace,
+        sidekicks_platforms::Spawner,
+    )>,
     http: reqwest::Client,
     authorizer: Arc<dyn McpRequestAuthorizer>,
     raw: RawReplyCopy,
@@ -220,6 +229,7 @@ impl McpServerConnection {
         let start = McpConnectionStart::http(startup_timeout, digest);
         let raw = RawReplyCopy::default();
         let client = McpHttpClient {
+            distribution: scope.distribution.clone(),
             http: scope.http.clone(),
             authorizer,
             raw: raw.clone(),
@@ -271,7 +281,18 @@ impl McpHttpClient {
             for (name, value) in custom_headers.clone().into_iter().chain(authorized) {
                 builder = builder.header(name, value);
             }
-            let response = finish(builder).send().await.map_err(http_error)?;
+            let request = finish(builder).build().map_err(http_error)?;
+            let response = if let Some((place, spawner)) = &self.distribution
+                && crate::oauth::address::is_loopback_address(request.url())
+            {
+                distribution::send(request, spawner, place)
+                    .await
+                    .map_err(|error| {
+                        StreamableHttpError::Client(McpHttpError::Distribution(error))
+                    })?
+            } else {
+                self.http.execute(request).await.map_err(http_error)?
+            };
             if let Some(nonce) = response
                 .headers()
                 .get(DPOP_NONCE_HEADER_NAME)

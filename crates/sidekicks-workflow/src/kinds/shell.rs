@@ -3,9 +3,7 @@
 use futures::future::BoxFuture;
 use secrecy::SecretString;
 use serde_json::{Value, json};
-use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
-use sidekicks_std::file::real_location::resolve_real_path;
 
 use super::items::{data_item, failed, text};
 use super::{COMMAND_PARAM, NodeExecutor, NodeKind, StepContext, StepFailure, StepOutcome};
@@ -92,21 +90,9 @@ pub(super) async fn run(
     let working_folder = if directory == "." {
         context.working_folder.clone()
     } else {
-        let folder = resolve_real_path(&context.working_folder.join(directory))
+        crate::wsl::command_folder(context, directory)
             .await
-            .map_err(failed)?;
-        if context.permission_level == PermissionLevel::Sandboxed
-            && !folder.starts_with(
-                resolve_real_path(&context.working_folder)
-                    .await
-                    .map_err(failed)?,
-            )
-        {
-            return Err(failed(
-                "The working directory must be inside the run’s folder in Sandboxed mode.",
-            ));
-        }
-        folder
+            .map_err(failed)?
     };
     let mut environment = Vec::new();
     if let Some(rows) = params.get("environment") {

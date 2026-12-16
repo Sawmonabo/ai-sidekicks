@@ -12,4 +12,5 @@ pub(crate) mod progress;
 pub mod requests;
 pub(crate) mod run;
 pub mod service;
+pub(crate) mod storage;
 pub(crate) mod streamed_git;

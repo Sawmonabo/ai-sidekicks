@@ -1,8 +1,5 @@
-//! The session goal service: a goal set on or cleared from one agent is checked against the
-//! session, the agent, the session's lead and the provider's goal capability, the session is woken
-//! where its process sleeps, and the change goes to the provider on the lead's conversation; a set
-//! on a session that never ran goes to the lead's provider, which opens the session's process for
-//! it. It appends nothing: each goal event comes from what the provider writes.
+//! Routes a person's goal command to the addressed provider conversation. Only the provider's
+//! own updates write goal rows. A command to an independent agent never wakes the lead.
 
 use std::error::Error;
 use std::sync::Arc;
@@ -24,12 +21,12 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::registry::{ProviderRegistry, provider_capability_unsupported};
+use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::{
-    ClearSessionGoalParams, DriverGoalResult, SetSessionGoalParams,
+    DriverGoalResult, SessionGoalTarget, SetSessionGoalParams,
 };
 use sidekicks_provider::port::session_wake::SessionWaker;
-use sidekicks_provider::runtime_binding::store::{RuntimeBinding, RuntimeBindingStoreError};
+use sidekicks_provider::runtime_binding::store::RuntimeBindingStoreError;
 use sidekicks_queue::error::{driver_failure_answer, wake_failure_answer};
 use sidekicks_session::agents::projection::{AgentRow, read_agent_row};
 use sidekicks_session::directory::lookups::session_exists;
@@ -40,7 +37,7 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::events::session::read::DamagedFromSequenceReader;
 
-/// The goal service, one for the daemon; see the module doc.
+/// Routes goal changes to their provider, waking a sleeping lead when needed.
 pub(crate) struct SessionGoals {
     /// The first unreadable sequence of each damaged session.
     pub(crate) read_damaged_from_sequence: Arc<DamagedFromSequenceReader>,
@@ -78,12 +75,14 @@ pub(crate) enum SessionGoalError {
     Wake(#[source] Box<dyn Error + Send + Sync>),
 }
 
+struct Destination {
+    target: SessionGoalTarget,
+    driver: Arc<dyn ProviderDriver>,
+    has_conversation: bool,
+}
+
 impl SessionGoals {
-    /// Sets `request`'s goal on its agent and echoes it once the provider took it. Refused
-    /// `session.notFound`, `agent.notFound`, `provider.capability.unsupported` for an agent other
-    /// than the lead or a provider without goals, and `session.goal.notApplied` when the provider
-    /// did not take it. On a session that never ran, the lead's provider opens the session's
-    /// process for the goal, so nothing is woken first.
+    /// Sets the addressed agent's goal and echoes it only once the provider accepts it.
     pub(crate) async fn update(
         &self,
         request: SessionGoalUpdateRequest,
@@ -93,18 +92,16 @@ impl SessionGoals {
             agent_id,
             goal,
         } = request;
-        let (row, leg) = self.reach_lead(session_id, agent_id).await?;
-        let driver = match leg {
-            Some(leg) => self.wake_leg(session_id, &leg).await?,
-            None => self.providers.lookup(&row.binding.provider_name)?,
+        let destination = self.destination(session_id, agent_id).await?;
+        let params = SetSessionGoalParams {
+            target: destination.target,
+            goal_text: goal.text.as_str().to_owned(),
         };
-        let params = SetSessionGoalParams::new(session_id, goal.text.as_str().to_owned());
-        applied(driver.set_session_goal(params).await?)?;
+        applied(destination.driver.set_session_goal(params).await?)?;
         Ok(SessionGoalUpdateResponse { session_id, goal })
     }
 
-    /// Clears `request`'s agent's goal, refused as [`Self::update`] is; a session that never ran
-    /// holds no goal, so its clear succeeds with nothing sent.
+    /// Clears an agent's goal. If its conversation never opened, there is nothing to clear.
     pub(crate) async fn clear(
         &self,
         request: SessionGoalClearRequest,
@@ -113,30 +110,29 @@ impl SessionGoals {
             session_id,
             agent_id,
         } = request;
-        if let (_row, Some(leg)) = self.reach_lead(session_id, agent_id).await? {
-            let driver = self.wake_leg(session_id, &leg).await?;
-            let params = ClearSessionGoalParams::new(session_id);
-            applied(driver.clear_session_goal(params).await?)?;
+        let destination = self.destination(session_id, agent_id).await?;
+        if destination.has_conversation {
+            applied(
+                destination
+                    .driver
+                    .clear_session_goal(destination.target)
+                    .await?,
+            )?;
         }
         Ok(SessionAcknowledgment { session_id })
     }
 
-    // Checks the session, the agent and that it is the lead, reads the lead's own leg on the
-    // provider it is bound to now, `None` for a session that never ran there, then checks that
-    // provider keeps goals. Answers the lead's row and the leg. No lock is held past the reads, as
-    // a goal sent as a turn opens the binding under the session's own hold.
-    async fn reach_lead(
+    async fn destination(
         &self,
         session_id: SessionId,
         agent_id: AgentId,
-    ) -> Result<(AgentRow, Option<RuntimeBinding>), SessionGoalError> {
+    ) -> Result<Destination, SessionGoalError> {
         let row = self.read_agent_of_session(session_id, agent_id).await?;
-        let lead: AgentId =
-            read_lead_agent_through::<SessionGoalError>(&self.pool, session_id).await?;
-        if lead != agent_id {
-            return Err(not_the_lead(&row).into());
-        }
+        let lead = read_lead_agent_through::<SessionGoalError>(&self.pool, session_id).await?;
         let provider = &row.binding.provider_name;
+        self.providers
+            .check_capability(provider, DriverCapabilityFlag::SessionGoals)?;
+        let driver = self.providers.lookup(provider)?;
         let leg = read_agent_leg(
             &self.pool,
             &*self.read_damaged_from_sequence,
@@ -145,22 +141,25 @@ impl SessionGoals {
             provider.clone(),
         )
         .await?;
-        self.providers
-            .check_capability(provider, DriverCapabilityFlag::SessionGoals)?;
-        Ok((row, leg))
-    }
-
-    // Wakes the session where its process sleeps and answers the driver of its leg.
-    async fn wake_leg(
-        &self,
-        session_id: SessionId,
-        leg: &RuntimeBinding,
-    ) -> Result<Arc<dyn ProviderDriver>, SessionGoalError> {
-        self.session_wakes
-            .wake_for_message(session_id)
-            .await
-            .map_err(SessionGoalError::Wake)?;
-        Ok(self.providers.lookup(&leg.provider_name)?)
+        let target = if lead == agent_id {
+            if leg.is_some() {
+                self.session_wakes
+                    .wake_for_message(session_id)
+                    .await
+                    .map_err(SessionGoalError::Wake)?;
+            }
+            SessionGoalTarget::lead(session_id)
+        } else {
+            SessionGoalTarget {
+                session_id,
+                independent_agent: Some(agent_id),
+            }
+        };
+        Ok(Destination {
+            target,
+            driver,
+            has_conversation: leg.is_some(),
+        })
     }
 
     // The row of `agent_id` in `session_id`, refused `session.notFound` for a session with no row
@@ -223,20 +222,6 @@ fn not_applied(
     }
 }
 
-// `provider.capability.unsupported` for an agent other than the session's lead: every provider
-// carries a goal only on the session's own conversation.
-fn not_the_lead(row: &AgentRow) -> DomainError {
-    let mut refusal = provider_capability_unsupported(
-        &row.binding.provider_name,
-        DriverCapabilityFlag::SessionGoals,
-    );
-    refusal
-        .detail
-        .get_or_insert_default()
-        .insert("agentId".to_owned(), json!(row.agent_id));
-    refusal
-}
-
 #[cfg(test)]
 mod tests {
     use std::error::Error;
@@ -258,7 +243,9 @@ mod tests {
         DriverCapabilities, DriverCapabilityFlag, DriverCapabilityFlags,
     };
     use sidekicks_provider::driver::contract::MockProviderDriver;
-    use sidekicks_provider::driver::session_control::{DriverGoalResult, SetSessionGoalParams};
+    use sidekicks_provider::driver::session_control::{
+        DriverGoalResult, SessionGoalTarget, SetSessionGoalParams,
+    };
     use sidekicks_provider::driver::stand_in_providers::STAND_IN_PROVIDERS;
     use sidekicks_provider::driver::test_registry::{
         bind_run_to_first_provider, first_provider, new_agent_id, new_run_id,
@@ -435,16 +422,14 @@ mod tests {
     enum Target {
         UnknownSession,
         OtherSessionsAgent,
-        Helper,
         LeadWithoutGoals,
     }
 
     // Each check refuses before the session is woken or the provider is asked, and appends
-    // nothing. Killed by any of the four checks removed or moved after the dispatch.
+    // nothing.
     #[rstest]
     #[case::unknown_session(Target::UnknownSession, RefusalCode::SessionNotFound)]
     #[case::agent_of_another_session(Target::OtherSessionsAgent, RefusalCode::AgentNotFound)]
-    #[case::helper(Target::Helper, RefusalCode::ProviderCapabilityUnsupported)]
     #[case::provider_without_goals(
         Target::LeadWithoutGoals,
         RefusalCode::ProviderCapabilityUnsupported
@@ -461,7 +446,6 @@ mod tests {
         let (session_id, agent_id) = match target {
             Target::UnknownSession => (test_session_id(), fixture.lead),
             Target::OtherSessionsAgent => (fixture.session_id, fixture.stranger),
-            Target::Helper => (fixture.session_id, fixture.helper),
             Target::LeadWithoutGoals => (fixture.session_id, fixture.lead),
         };
         let goals = fixture.goals(driver, !matches!(target, Target::LeadWithoutGoals));
@@ -533,12 +517,14 @@ mod tests {
     }
 
     #[rstest]
-    #[case::own_leg(true, None, &["wake", "set"])]
-    #[case::no_leg(false, None, &["set"])]
-    #[case::unreadable_leg(true, Some(1), &["set"])]
+    #[case::own_leg(true, false, None, &["wake", "set"])]
+    #[case::no_leg(false, false, None, &["set"])]
+    #[case::unreadable_leg(true, false, Some(1), &["set"])]
+    #[case::independent(true, true, None, &["set"])]
     #[tokio::test]
     async fn a_goal_set_wakes_only_a_readable_conversation_before_sending_the_goal(
         #[case] has_leg: bool,
+        #[case] independent: bool,
         #[case] damaged_from: Option<i64>,
         #[case] expected_calls: &[&str],
     ) {
@@ -547,7 +533,18 @@ mod tests {
         } else {
             Fixture::never_ran()
         };
-        let expected = SetSessionGoalParams::new(fixture.session_id, GOAL.to_owned());
+        let agent_id = if independent {
+            fixture.helper
+        } else {
+            fixture.lead
+        };
+        let expected = SetSessionGoalParams {
+            target: SessionGoalTarget {
+                session_id: fixture.session_id,
+                independent_agent: independent.then_some(fixture.helper),
+            },
+            goal_text: GOAL.to_owned(),
+        };
         let calls = Arc::clone(&fixture.calls);
         let mut driver = MockProviderDriver::new();
         driver
@@ -563,7 +560,7 @@ mod tests {
         let updated = goals
             .update(SessionGoalUpdateRequest {
                 session_id: fixture.session_id,
-                agent_id: fixture.lead,
+                agent_id,
                 goal: goal(),
             })
             .await

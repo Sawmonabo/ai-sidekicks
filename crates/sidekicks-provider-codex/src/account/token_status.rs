@@ -25,21 +25,23 @@ pub(super) async fn read_codex_token_status(
     legs: &CodexAccountLegs,
     token: &SecretString,
 ) -> Result<Option<ProviderAuthMode>, DriverError> {
+    let guest = legs.registry.credential_guest().await?;
     run_in_read_folder(
         &legs.dependencies.data_folder,
+        guest.as_deref(),
         &CODEX_TOKEN_STATUS_FOLDER,
         async |folder| {
-            let service = legs.registry.token_status_service(folder.to_path_buf());
+            let held = legs
+                .registry
+                .hold_token_status_service(folder, guest.as_ref())
+                .await?;
             let read = async {
-                service
-                    .ensure_started(service.dependencies().startup_timeout)
-                    .await?;
-                let connection = service.connection()?;
+                let connection = held.service().connection()?;
                 log_in_with_api_key(&connection, token.clone()).await?;
                 read_signed_in_mode(&connection).await
             }
             .await;
-            service.stop().await;
+            held.release().await;
             Ok(read?.map(|(mode, _is_named)| mode))
         },
     )

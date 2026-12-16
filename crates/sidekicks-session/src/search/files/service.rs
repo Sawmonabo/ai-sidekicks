@@ -28,6 +28,7 @@ use sidekicks_contracts::session::methods::{
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_platforms::wsl::{self, Operation, WslStream};
 use sidekicks_platforms::{is_link_loop, real_path};
 use sidekicks_search::ranking::score_subsequence;
 use sidekicks_std::missing_entry::is_gone;
@@ -36,7 +37,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_workspace::folder::canonical_path::canonical_folder_path;
-use sidekicks_workspace::git::process::{GitError, GitRunner};
+use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::worktree::watch::{
     FolderWatchChange, FolderWatchChangeKind, OpenFolderChangeFeed,
 };
@@ -297,9 +298,6 @@ pub enum FileSearchError {
     /// No read connection could be had.
     #[error(transparent)]
     Pool(#[from] DatabaseReadError),
-    /// The session works in a WSL 2 distribution, where the daemon runs no git.
-    #[error(transparent)]
-    Git(#[from] GitError),
     /// The working folder could not be listed.
     #[error("the session's working folder could not be listed")]
     Listing(#[source] Arc<ListingError>),
@@ -330,7 +328,6 @@ impl From<FileSearchError> for HandlerError {
             FileSearchError::Refused(refusal) => Self::Refused(refusal),
             fault @ (FileSearchError::Read(_)
             | FileSearchError::Pool(_)
-            | FileSearchError::Git(_)
             | FileSearchError::Listing(_)
             | FileSearchError::ListingTask(_)
             | FileSearchError::Resolve(_)
@@ -384,8 +381,7 @@ impl FileSearchService {
 
     /// The best matching files and folders, each path relative to the working folder, at most
     /// 50. Refused `session.notFound` for an unknown session and `session.workingFolder.missing`
-    /// for a working folder that is not in place; fails with `Git` for a session in a WSL 2
-    /// distribution, and as the folder's read, its listing or a path's real location fails.
+    /// for a working folder that is not in place. Listing and resolution run in that folder's place.
     pub async fn search(
         &self,
         request: SessionFileSearchRequest,
@@ -400,11 +396,16 @@ impl FileSearchService {
         let Some(folder) = working_folder.working_folder else {
             return Err(working_folder_missing(&session_id, CANNOT_SEARCH).into());
         };
-        if let Some(Place::Wsl(wsl)) = &working_folder.place {
-            return Err(GitError::WslPlace {
-                distro: wsl.distro.clone(),
-            }
-            .into());
+        if let Some(Place::Wsl(place)) = &working_folder.place {
+            let query = SearchFolder { folder, request };
+            return wsl::request::<Option<SessionFileSearchResponse>>(
+                self.git.spawner(),
+                place,
+                &query,
+            )
+            .await
+            .map_err(FileSearchError::Resolve)?
+            .ok_or_else(|| working_folder_missing(&session_id, CANNOT_SEARCH).into());
         }
         let root_folder = folder.clone();
         let root = match tokio::task::spawn_blocking(move || real_path(&root_folder))
@@ -429,29 +430,7 @@ impl FileSearchService {
                 ListingFailure::Listing(error) => FileSearchError::Listing(error),
                 ListingFailure::Task(error) => FileSearchError::ListingTask(error),
             })?;
-        if candidates.dropped_file_count > 0 {
-            tracing::warn!(
-                session_id = session_id.text().as_str(),
-                dropped_file_count = candidates.dropped_file_count,
-                "the file search left out files whose names no row can carry"
-            );
-        }
-        let searched_file_count = candidates.searched_file_count;
-        let query = request.query;
-        let entries = tokio::task::spawn_blocking(move || {
-            let ranked = ranked_entries(&candidates.entries, query.as_str());
-            contained_entries(&candidates.entries, &ranked, &folder, &root)
-        })
-        .await
-        .map_err(FileSearchError::ResolveTask)?
-        .map_err(FileSearchError::Resolve)?;
-        Ok(SessionFileSearchResponse {
-            entries,
-            searched_file_count: u64::try_from(searched_file_count)
-                .ok()
-                .and_then(SafeInt::new)
-                .expect("a folder lists fewer than 2^53 files"),
-        })
+        display_results(request, folder, root, candidates).await
     }
 
     // The folder's kept listing, else its walk under way when no change came since it began,
@@ -503,6 +482,78 @@ impl FileSearchService {
         listings.next_walk_id += 1;
         listing
     }
+}
+
+/// A query against an already bound folder, ranked where its links can be checked.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub struct SearchFolder {
+    folder: PathBuf,
+    request: SessionFileSearchRequest,
+}
+
+impl Operation for SearchFolder {
+    const SERVICE: &'static str = "file-search";
+}
+
+/// Reads and ranks files in the distribution. Only matching, contained paths cross the channel.
+pub async fn search_in_distribution(
+    git: &GitRunner,
+    arguments: serde_json::Value,
+    mut stream: WslStream,
+) -> io::Result<()> {
+    let SearchFolder { folder, request } = serde_json::from_value(arguments)?;
+    if !folder.is_absolute() {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a search root must be absolute",
+        ));
+    }
+    let root = match sidekicks_std::file::real_location::resolve_real_path(&folder).await {
+        Ok(root) => root,
+        Err(error) if is_gone(&error) => {
+            return stream.reply(&None::<SessionFileSearchResponse>).await;
+        }
+        Err(error) => return Err(error),
+    };
+    let listing = list_working_folder(git, None, &folder)
+        .await
+        .map_err(io::Error::other)?;
+    let response = display_results(request, folder, root, Arc::new(candidates_of(listing)))
+        .await
+        .map_err(io::Error::other)?;
+    stream.reply(&Some(response)).await
+}
+
+async fn display_results(
+    request: SessionFileSearchRequest,
+    folder: PathBuf,
+    root: PathBuf,
+    candidates: Arc<FolderCandidates>,
+) -> Result<SessionFileSearchResponse, FileSearchError> {
+    let session_id = request.session_id;
+    if candidates.dropped_file_count > 0 {
+        tracing::warn!(
+            session_id = session_id.text().as_str(),
+            dropped_file_count = candidates.dropped_file_count,
+            "the file search left out files whose names no row can carry"
+        );
+    }
+    let searched_file_count = candidates.searched_file_count;
+    let query = request.query;
+    let entries = tokio::task::spawn_blocking(move || {
+        let ranked = ranked_entries(&candidates.entries, query.as_str());
+        contained_entries(&candidates.entries, &ranked, &folder, &root)
+    })
+    .await
+    .map_err(FileSearchError::ResolveTask)?
+    .map_err(FileSearchError::Resolve)?;
+    Ok(SessionFileSearchResponse {
+        entries,
+        searched_file_count: u64::try_from(searched_file_count)
+            .ok()
+            .and_then(SafeInt::new)
+            .expect("a folder lists fewer than 2^53 files"),
+    })
 }
 
 // Walks the folder `folder`, keyed `key`, once the walk before it, `previous`, has ended, and keeps

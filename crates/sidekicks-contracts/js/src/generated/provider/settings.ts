@@ -210,6 +210,10 @@ export type ProviderProtectedPath =
   | {
       source: "builtIn";
       /**
+       * Where the credential file is protected on a machine with distributions.
+       */
+      place?: Place;
+      /**
        * The path pattern.
        */
       pattern: string;
@@ -504,6 +508,15 @@ export interface ProviderPlaceRequest {
   place?: Place;
 }
 /**
+ * An ordinary list reads cached results. Opening the Providers page checks running places.
+ */
+export interface ProviderListRequest {
+  /**
+   * Refresh the native commands and running distributions, never starting a stopped one.
+   */
+  checkRunning?: boolean;
+}
+/**
  * Each provider's section, in the order the daemon's provider table lists them.
  */
 export interface ProviderListResponse {
@@ -544,6 +557,31 @@ export interface ProviderTerminalPluginUpdateRequest {
   enabled: boolean;
 }
 /**
+ * A settings file the provider skipped and its own reason, with credential text removed.
+ */
+export interface ProviderIgnoredSettings {
+  /**
+   * The file where the provider named one.
+   */
+  file?: string;
+  /**
+   * The path a local editor can open, including the distribution for a guest file.
+   */
+  openPath?: string;
+  /**
+   * Where the file belongs on a machine with distributions.
+   */
+  place?: Place;
+  /**
+   * The account whose read failed when the provider named no file.
+   */
+  accountId?: ProviderAccountId;
+  /**
+   * The reason the provider gave.
+   */
+  message: string;
+}
+/**
  * The paths one provider refuses.
  */
 export interface ProviderProtectedPathListResponse {
@@ -555,6 +593,14 @@ export interface ProviderProtectedPathListResponse {
    * Its protected paths.
    */
   entries: ProviderProtectedPath[];
+  /**
+   * Which permission levels enforce the paths.
+   */
+  enforcement: string;
+  /**
+   * The files the provider ignored.
+   */
+  ignored: ProviderIgnoredSettings[];
 }
 /**
  * One standing rule in the provider's own words: `decision` is the provider's word for what the
@@ -576,9 +622,13 @@ export interface ProviderStandingRule {
    */
   place?: Place;
   /**
-   * The file the rule sits in.
+   * The file the rule sits in, absent for managed settings without a file.
    */
-  sourcePath: string;
+  sourcePath?: string;
+  /**
+   * How the provider describes the rule.
+   */
+  description?: string;
   /**
    * The provider's word for what the rule does.
    */
@@ -601,9 +651,17 @@ export interface ProviderStandingRuleListResponse {
    * Its rules.
    */
   rules: ProviderStandingRule[];
+  /**
+   * The files the provider ignored.
+   */
+  ignored: ProviderIgnoredSettings[];
+  /**
+   * When the provider follows a revoke.
+   */
+  effect: "nextToolCall" | "newConversations";
 }
 /**
- * Remove one standing rule where the provider keeps it; it applies from the next tool call.
+ * Remove one standing rule where the provider keeps it; the listing says when the change applies.
  */
 export interface ProviderStandingRuleRevokeRequest {
   /**
@@ -675,7 +733,7 @@ export interface ProviderMethodDescriptors {
 /** The params, result and emission types of each method of {@link PROVIDER_METHOD_DESCRIPTORS}. */
 export interface ProviderMethodTypes {
   readonly "provider.list": {
-    readonly params: EmptyPayload;
+    readonly params: ProviderListRequest;
     readonly result: ProviderListResponse;
   };
   readonly "provider.subscribe": {

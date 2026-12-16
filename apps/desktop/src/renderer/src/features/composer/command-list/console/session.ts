@@ -1,4 +1,3 @@
-import type { AgentId } from "@ai-sidekicks/contracts/agent/definition";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { ComposerControls } from "#renderer/hooks/useComposerControls.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
@@ -9,7 +8,6 @@ import {
   inspectorRequests,
   toggleAutoMemory,
 } from "#renderer/services/daemon/session/inspector.js";
-import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
 import { readCanMoveToBackground, requestMoveToBackground } from "../../background-requests.js";
@@ -17,6 +15,7 @@ import type { FollowedSessionContext } from "../../followed-session-context.js";
 import { splitFirstWord } from "../../slash-command-syntax.js";
 import { readComposerTarget } from "../../target.js";
 import type { CommandExecutor, CommandOutcome } from "../../types.js";
+import { goalCommand } from "../goal.js";
 import { readComposerCommands } from "../registry-view.js";
 import type { ConsoleWord } from "./words.js";
 
@@ -35,15 +34,8 @@ export function sessionActions({
 }: SessionActions): Map<string, CommandExecutor> {
   const actions = new Map<string, CommandExecutor>();
   actions.set("goal", async (line) => {
-    const id = lead();
-    const text = splitFirstWord(line.text).rest.trim();
-    if (id === undefined || text === "") return AS_TYPED;
-    const agentId = heldIdAsWireId<AgentId>(id);
-    return text === "clear"
-      ? settled(await callDaemon(bridge, "session.goal.clear", { sessionId, agentId }))
-      : settled(
-          await callDaemon(bridge, "session.goal.update", { sessionId, agentId, goal: { text } }),
-        );
+    const command = goalCommand(bridge, sessionId, lead(), line.text);
+    return command === undefined ? AS_TYPED : settled(await command());
   });
   actions.set("btw", async (line) => {
     const question = splitFirstWord(line.text).rest.trim();

@@ -219,7 +219,7 @@ pub(crate) enum ClaudeProcessHome<'a> {
 /// session's spawn and an account's legs both lend.
 pub(crate) struct ClaudeEnvironmentSources<'a> {
     /// The login shell's environment, every process's base.
-    pub(crate) base_environment: &'a [(String, String)],
+    pub(crate) base_environment: std::sync::Arc<[(String, String)]>,
     /// The names no environment row may set.
     pub(crate) reserved_names: &'a ReservedEnvironmentNames,
     /// The providers' scratch folder, which holds each home's scratch folder.
@@ -279,7 +279,7 @@ impl ClaudeEnvironmentSources<'_> {
         project_rows: &'rows [EnvironmentRow],
     ) -> SessionEnvironment<'rows> {
         SessionEnvironment {
-            base: self.base_environment,
+            base: &self.base_environment,
             every_project_rows,
             project_rows,
             reserved_names: self.reserved_names,
@@ -442,6 +442,11 @@ pub(crate) fn compose_claude_process_environment(
     } else {
         request.deny_env_vars.to_vec()
     };
+    let scratch_folder = if request.session.rules == PathRules::Posix {
+        PathRules::NATIVE.posix_form(Path::new(&scratch_folder))
+    } else {
+        scratch_folder
+    };
     let credential_homes = [
         (CONFIG_FOLDER_VARIABLE.to_owned(), config_folder),
         (
@@ -531,6 +536,15 @@ pub(crate) fn without_interrupted_turn_resume(
         .into_iter()
         .filter(|(name, _)| !CLAUDE_RESUME_INTERRUPTED_TURN_KEYS.contains(&name.as_str()))
         .collect()
+}
+
+impl From<&sidekicks_provider::wsl::GuestAccount> for ClaudeAccountFolders {
+    fn from(account: &sidekicks_provider::wsl::GuestAccount) -> Self {
+        Self {
+            config_folder: account.local.to_string_lossy().into_owned(),
+            credential_store_folder: account.store.to_string_lossy().into_owned(),
+        }
+    }
 }
 
 impl From<&ProviderAccountFolders> for ClaudeAccountFolders {

@@ -3,19 +3,20 @@
 // open, so a change made from another device holds here at once. With no editor chosen, or with the
 // chosen one no longer on this machine, the open lands in the system default rather than failing.
 
+import type { DistributionFile } from "@ai-sidekicks/contracts/repo/folders";
 import * as z from "zod/mini";
 
 import type { MainDaemonClient } from "../../../services/daemon/client/process.js";
 
 import { findEditor } from "#shared/editor-catalog.js";
 import type { InstalledEditors } from "./installed.js";
+import { startDetachedProgram } from "#main/operating-system/detached.js";
 import type { ProgramRunner } from "./program-runner.js";
 
 /** What an open needs: this system's installed editors, a program runner and the system default. */
 export interface EditorOpening {
   /**
-   * Built at the open that names an editor, so an open in the system default never needs this
-   * system's form; throws where that form is not built.
+   * Built at the open that names an editor. System defaults skip discovery.
    */
   readonly installedEditors: () => InstalledEditors;
   readonly runProgram: ProgramRunner;
@@ -26,6 +27,7 @@ export interface EditorOpening {
 /** The path to open, the line where one was asked for, and the editor the setting names. */
 export interface EditorOpenRequest {
   readonly targetPath: string;
+  readonly wsl?: DistributionFile;
   readonly line: number | undefined;
   /** `null` is `System default`. */
   readonly editorId: string | null;
@@ -79,6 +81,16 @@ export async function openInEditor(
     await opening.openWithSystemDefault(request.targetPath);
     return;
   }
-  const launch = await installedEditors.launch(editor, appPath, request.targetPath, request.line);
+  const launch = await installedEditors.launch(
+    editor,
+    appPath,
+    request.targetPath,
+    request.line,
+    request.wsl,
+  );
+  if (launch.detached) {
+    await startDetachedProgram(launch.command, launch.programArguments);
+    return;
+  }
   await opening.runProgram(launch.command, launch.programArguments);
 }

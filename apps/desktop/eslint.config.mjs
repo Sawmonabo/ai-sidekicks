@@ -696,10 +696,8 @@ const desktopConfig = defineConfig(
     rules: { "no-restricted-imports": "off" },
   },
   {
-    // Main's one start of the background service. Its child is meant to outlive the app, so it
-    // starts detached and released; no test or app lifetime owns it, and the supervisor reaches
-    // it only through its socket. A test that starts it kills it by process id in teardown.
-    files: ["src/main/services/daemon/service/start.ts"],
+    // Main owns detached launches for the service and the person's chosen editor.
+    files: ["src/main/operating-system/detached.ts"],
     rules: { "no-restricted-imports": "off" },
   },
   // --- Member order: file and class shapes, mechanical gates 10 and 11 in `apps/desktop/AGENTS.md`

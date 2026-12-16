@@ -4,7 +4,10 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::wsl::{self, Descriptors, Work};
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::agent::definition::{AgentDefinitionOrigin, ProviderLoadErrors};
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::skill::{SkillId, SkillListEntry, SkillListResponse};
@@ -13,75 +16,173 @@ use sidekicks_ipc::registry::HandlerError;
 use sidekicks_provider::account::registry::record::query_registered_account;
 use sidekicks_provider::account::resolver::select_current_account;
 use sidekicks_provider::driver::CurrentProviderAccount;
-use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::statement::WriteStatement;
+
 use sidekicks_workspace::project::records::AttachedProjectRoot;
 
 use super::call_form::assign_call_forms;
 use super::folder::{ENTRY, read_row};
-use super::record::{RECORDS, Record, read_records};
+use super::record::{Record, read_records};
 use super::refusal::internal;
-use super::roots::{AccountHomes, Root, folders};
+use super::roots::{AccountHomes, Locations, Root, folders};
 use super::{Refresh, SkillLibrary};
 use crate::definition::file::load_failure;
 use crate::plugin::PluginRoot;
 
-impl SkillLibrary {
-    /// Rebuilds changed rows under the library lock, then publishes a single complete snapshot.
-    pub(super) async fn reload(
-        &self,
-        roots: &mut Vec<Root>,
-        refresh: Refresh,
-    ) -> Result<(), HandlerError> {
-        let projects = self.attached().await?;
-        let records = read_records(&self.reads).await?;
-        let homes = self.accounts().await?;
-        let home = self.home.clone();
-        let locations = self.locations.clone();
-        let providers = Arc::clone(&self.providers);
-        let previous = roots.clone();
-        let listed = self.list();
-        let plugins = self.plugins.roots();
-        let (new_roots, mut discovery) = tokio::task::spawn_blocking(move || {
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Read {
+    home: PathBuf,
+    place: Option<WslPlace>,
+    projects: Vec<AttachedProjectRoot>,
+    previous: Vec<Root>,
+    records: HashMap<PathBuf, Record>,
+    listed: SkillListResponse,
+    plugins: Vec<PluginRoot>,
+    refresh: Refresh,
+    homes: AccountHomes,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Snapshot {
+    roots: Vec<Root>,
+    entries: Vec<SkillListEntry>,
+    writes: Vec<Record>,
+}
+
+impl Work for Read {
+    const KIND: wsl::Kind = wsl::Kind::Skills;
+    type Output = Snapshot;
+
+    async fn run(self, providers: Descriptors) -> Result<Snapshot, HandlerError> {
+        let Self {
+            home,
+            place,
+            projects,
+            previous,
+            records,
+            listed,
+            plugins,
+            refresh,
+            homes,
+        } = self;
+        tokio::task::spawn_blocking(move || {
             let changed = match &refresh {
                 Refresh::Files(paths) => Some(paths.as_slice()),
                 Refresh::Provider | Refresh::Plugins => None,
             };
-            let next = match changed {
-                Some(paths) => locations.discover(&home, &projects, &previous, paths),
+            let mut roots = match changed {
+                Some(paths) => {
+                    Locations::new(&providers, &home).discover(&home, &projects, &previous, paths)
+                }
                 None => previous,
             };
+            if place.is_some() {
+                roots.retain(|root| root.provider.is_some() || root.project.is_some());
+                for root in &mut roots {
+                    root.place.clone_from(&place);
+                }
+            }
             let mut discovery = Discovery {
                 records,
                 entries: Vec::new(),
                 writes: Vec::new(),
             };
-            discovery.walk(&next, &providers, &listed, changed)?;
+            discovery.walk(&roots, &providers, &listed, changed)?;
             let read_all_plugins =
                 matches!(refresh, Refresh::Plugins) || changed.is_some_and(<[PathBuf]>::is_empty);
             discovery.read_plugins(
                 &plugins,
                 &providers,
-                (!read_all_plugins).then_some(listed.as_ref()),
+                (!read_all_plugins).then_some(&listed),
+                place.as_ref(),
             );
-            apply_settings(&mut discovery.entries, &providers, &homes, &projects)?;
-            Ok::<_, HandlerError>((next, discovery))
+            apply_settings(&mut discovery.entries, &providers, &homes, &projects, &home);
+            Ok::<_, HandlerError>(Snapshot {
+                roots,
+                entries: discovery.entries,
+                writes: discovery.writes,
+            })
         })
         .await
-        .map_err(internal)??;
-        if !discovery.writes.is_empty() {
+        .map_err(internal)?
+    }
+}
+
+impl SkillLibrary {
+    /// Reconciles one disk. No path from another distribution enters its scan.
+    pub(super) async fn reload(
+        &self,
+        roots: &mut Vec<Root>,
+        place: Option<&WslPlace>,
+        refresh: Refresh,
+    ) -> Result<(), HandlerError> {
+        let home = if let Some(place) = place {
+            let guests = self.guests.lock().await;
+            let Some(guest) = guests.get(place) else {
+                return Ok(());
+            };
+            guest.home.clone()
+        } else {
+            self.home.clone()
+        };
+        let listed = self.list();
+        let read = Read {
+            home: home.clone(),
+            place: place.cloned(),
+            projects: self.attached(place).await?,
+            previous: roots
+                .iter()
+                .filter(|root| root.place.as_ref() == place)
+                .cloned()
+                .collect(),
+            records: read_records(&self.reads, place).await?,
+            listed: SkillListResponse {
+                skills: listed
+                    .skills
+                    .iter()
+                    .filter(|row| row.place.as_ref() == place)
+                    .cloned()
+                    .collect(),
+            },
+            plugins: self.plugin_roots(place).await,
+            refresh,
+            homes: self.accounts().await?,
+        };
+        let Snapshot {
+            roots: new_roots,
+            mut entries,
+            writes,
+        } = wsl::execute(&self.spawner, place, self.descriptors.clone(), read).await?;
+        if !writes.is_empty() {
             self.writer
-                .write(discovery.writes)
+                .write(writes.iter().map(Record::save).collect())
                 .await
                 .map_err(internal)?;
         }
-        self.apply_reports(&mut discovery.entries, &new_roots).await;
-        assign_call_forms(&self.providers, &mut discovery.entries);
-        *roots = new_roots;
-        let next = SkillListResponse {
-            skills: discovery.entries,
-        };
+        self.apply_reports(&mut entries, &new_roots, place, &home)
+            .await;
+        roots.retain(|root| root.place.as_ref() != place);
+        roots.extend(new_roots);
+        entries.extend(
+            listed
+                .skills
+                .iter()
+                .filter(|row| row.place.as_ref() != place)
+                .cloned(),
+        );
+        self.publish(entries);
+        Ok(())
+    }
+
+    pub(super) fn publish(&self, mut entries: Vec<SkillListEntry>) {
+        entries.sort_by(|a, b| {
+            let key =
+                |entry: &SkillListEntry| entry.place.as_ref().map(|p| p.distro.as_str().to_owned());
+            key(a).cmp(&key(b))
+        });
+        assign_call_forms(&self.providers, &mut entries);
+        let next = SkillListResponse { skills: entries };
         self.listed.send_if_modified(move |previous| {
             if **previous == next {
                 return false;
@@ -89,7 +190,6 @@ impl SkillLibrary {
             *previous = Arc::new(next);
             true
         });
-        Ok(())
     }
 
     /// The homes whose visibility settings are in effect and need watching.
@@ -103,7 +203,7 @@ impl SkillLibrary {
                         select_current_account(connection, provider)?
                         && let Some(account) = query_registered_account(connection, &id)?
                     {
-                        homes.insert(provider.clone(), account.credential_home.path().to_owned());
+                        homes.insert(provider.clone(), account.account_id);
                     }
                 }
                 Ok::<_, Box<dyn std::error::Error + Send + Sync>>(homes)
@@ -112,7 +212,13 @@ impl SkillLibrary {
             .map_err(internal)
     }
 
-    async fn apply_reports(&self, entries: &mut [SkillListEntry], roots: &[Root]) {
+    async fn apply_reports(
+        &self,
+        entries: &mut [SkillListEntry],
+        roots: &[Root],
+        place: Option<&WslPlace>,
+        home: &Path,
+    ) {
         if entries.iter().all(|entry| entry.orphaned) {
             return;
         }
@@ -120,14 +226,18 @@ impl SkillLibrary {
             .iter()
             .enumerate()
             .filter(|(_, entry)| !entry.orphaned)
-            .map(|(index, entry)| (Self::folder(entry).join(ENTRY), index))
+            .map(|(index, entry)| (wsl::child(place, Self::folder(entry), ENTRY), index))
             .collect();
         for (provider, driver) in self.providers.drivers() {
-            for root in roots.iter().filter(|root| root.provider.is_none()) {
-                let Some(cwd) = root.path.parent().and_then(Path::parent) else {
-                    continue;
-                };
-                let reports = match driver.skill_load_reports(cwd.to_owned()).await {
+            let projects = roots
+                .iter()
+                .filter(|root| root.provider.is_none())
+                .filter_map(|root| Some((Some(root.project?), root.path.parent()?.parent()?)));
+            for (project, cwd) in std::iter::once((None, home)).chain(projects) {
+                let reports = match driver
+                    .skill_load_reports(cwd.to_owned(), place.cloned())
+                    .await
+                {
                     Ok(reports) => reports,
                     Err(error) => {
                         tracing::warn!(%error, provider = provider.as_str(), "Could not read skill load reports");
@@ -139,7 +249,7 @@ impl SkillLibrary {
                         continue;
                     };
                     let entry = &mut entries[index];
-                    if entry.project_id != root.project {
+                    if entry.project_id != project {
                         continue;
                     }
                     if !report.enabled && !entry.disabled_in_provider.contains(provider) {
@@ -172,13 +282,21 @@ impl SkillLibrary {
 struct Discovery {
     records: HashMap<PathBuf, Record>,
     entries: Vec<SkillListEntry>,
-    writes: Vec<WriteStatement>,
+    writes: Vec<Record>,
 }
 
 /// A provider and install-relative path identify a read-only skill across plugin upgrades.
-pub(super) fn plugin_skill_id(plugin: &PluginRoot, folder: &Path) -> Option<SkillId> {
+pub(super) fn plugin_skill_id(
+    plugin: &PluginRoot,
+    folder: &Path,
+    place: Option<&WslPlace>,
+) -> Option<SkillId> {
     let relative = folder.strip_prefix(&plugin.folder).ok()?;
     let mut hash = blake3::Hasher::new();
+    if let Some(place) = place {
+        hash.update(place.distro.as_str().as_bytes());
+        hash.update(&[0]);
+    }
     hash.update(plugin.provider.as_str().as_bytes());
     hash.update(&[0]);
     hash.update(plugin.id.as_str().as_bytes());
@@ -194,8 +312,9 @@ impl Discovery {
     fn read_plugins(
         &mut self,
         plugins: &[PluginRoot],
-        providers: &ProviderRegistry,
+        providers: &[&ProviderDescriptor],
         cached: Option<&SkillListResponse>,
+        place: Option<&WslPlace>,
     ) {
         let existing = cached
             .into_iter()
@@ -209,7 +328,7 @@ impl Discovery {
         let mut seen = HashSet::new();
         for plugin in plugins {
             for folder in &plugin.skills {
-                let Some(id) = plugin_skill_id(plugin, folder) else {
+                let Some(id) = plugin_skill_id(plugin, folder, place) else {
                     tracing::warn!(path=%folder.display(), "A plugin skill is outside its installation");
                     continue;
                 };
@@ -224,7 +343,12 @@ impl Discovery {
                     self.entries.push(entry);
                     continue;
                 }
-                let mut record = Record::new(folder.clone(), Some(plugin.provider.clone()), None);
+                let mut record = Record::new(
+                    folder.clone(),
+                    place.cloned(),
+                    Some(plugin.provider.clone()),
+                    None,
+                );
                 record.id = id;
                 match read_row(&record, providers) {
                     Ok(mut row) => {
@@ -248,7 +372,7 @@ impl Discovery {
     fn walk(
         &mut self,
         roots: &[Root],
-        providers: &ProviderRegistry,
+        providers: &[&ProviderDescriptor],
         listed: &SkillListResponse,
         changed: Option<&[PathBuf]>,
     ) -> Result<(), HandlerError> {
@@ -295,12 +419,18 @@ impl Discovery {
                 if !seen.insert(folder.clone()) {
                     continue;
                 }
-                let mut record = if let Some(existing) = self.records.remove(&folder) {
-                    existing
-                } else {
-                    let fresh = Record::new(folder.clone(), root.provider.clone(), root.project);
-                    self.writes.push(fresh.save());
-                    fresh
+                let mut record = match self.records.remove(&folder) {
+                    Some(existing) => existing,
+                    None => {
+                        let fresh = Record::new(
+                            folder.clone(),
+                            root.place.clone(),
+                            root.provider.clone(),
+                            root.project,
+                        );
+                        self.writes.push(fresh.clone());
+                        fresh
+                    }
                 };
                 if record.orphaned
                     || record.project != root.project
@@ -309,7 +439,7 @@ impl Discovery {
                     record.project = root.project;
                     record.provider.clone_from(&root.provider);
                     record.orphaned = false;
-                    self.writes.push(record.save());
+                    self.writes.push(record.clone());
                 }
                 let cached = old.get(folder.as_path()).filter(|entry| {
                     entry.skill_id == record.id
@@ -356,8 +486,7 @@ impl Discovery {
             }
             if !record.orphaned {
                 record.orphaned = true;
-                self.writes
-                    .push(RECORDS.orphan(record.id.text().as_str(), &record.folder));
+                self.writes.push(record.clone());
             }
             self.entries.push(read_row(record, providers)?);
         }
@@ -367,18 +496,23 @@ impl Discovery {
 
 fn apply_settings(
     entries: &mut [SkillListEntry],
-    providers: &ProviderRegistry,
+    providers: &[&ProviderDescriptor],
     homes: &AccountHomes,
     projects: &[AttachedProjectRoot],
-) -> Result<(), HandlerError> {
-    for (provider, _) in providers.drivers() {
-        let Some(rules) = providers.descriptor(provider)?.skill_files else {
+    personal: &Path,
+) {
+    let data = sidekicks_store::data_folder::data_folder(personal);
+    for descriptor in providers {
+        let provider = &descriptor.provider_id();
+        let Some(rules) = descriptor.skill_files else {
             continue;
         };
         let Some(disabled) = rules.disabled_names else {
             continue;
         };
-        let home = homes.get(provider).map(PathBuf::as_path);
+        let home = homes
+            .get(provider)
+            .map(|id| sidekicks_provider::account::credential_home::home_path(&data, id));
         let mut by_scope = HashMap::<Option<ProjectId>, HashSet<String>>::new();
         for entry in entries
             .iter_mut()
@@ -389,7 +523,7 @@ fn apply_settings(
                     .iter()
                     .find(|project| Some(project.project_id) == entry.project_id);
                 disabled(
-                    home,
+                    home.as_deref(),
                     project.map(|project| project.canonical_root.as_path()),
                 )
                 .into_iter()
@@ -400,5 +534,4 @@ fn apply_settings(
             }
         }
     }
-    Ok(())
 }

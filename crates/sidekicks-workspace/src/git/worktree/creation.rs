@@ -47,7 +47,7 @@ use sidekicks_store::events::session::appender::{
 
 use self::creating_row::CreatingRow;
 use self::free_name::NameWalk;
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::folder_key;
 use crate::git::process::{GitCall, GitRunner, in_folder};
 use crate::git::worktree::carry::{
     CarriedStash, KeptStash, carry_uncommitted_work, drop_carried_stash, kept_stash_failure,
@@ -70,6 +70,7 @@ use crate::git::worktree::tree_records::read_tree_git_id;
 use crate::trust_envelope::is_contained_within;
 
 mod creating_row;
+pub(crate) mod disk;
 pub mod fork;
 mod free_name;
 pub mod interrupted;
@@ -98,6 +99,8 @@ pub const WORKTREE_CREATOR_STATEMENT_CAPACITY: usize = 2;
 /// and the folder as recorded.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LiveRunFolder {
+    /// The place that owns this run's checkout.
+    pub place: Option<Place>,
     /// The session the run belongs to.
     pub session_id: SessionId,
     /// The run.
@@ -313,8 +316,12 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                 base_ref.as_str(),
             )
             .await?;
-            self.refuse_carry_while_another_runs(carry_from, &input.session_id)
-                .await?;
+            self.refuse_carry_while_another_runs(
+                carry_from,
+                &input.session_id,
+                mount.place.as_ref(),
+            )
+            .await?;
         }
 
         let worktree_id = input.worktree_id;
@@ -429,8 +436,9 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         &self,
         folder: &Path,
         session_id: &SessionId,
+        place: Option<&Place>,
     ) -> Result<(), WorktreeCreationError> {
-        let folder_key = canonical_folder_path(folder)
+        let base_key = folder_key(&self.deps.git, place, folder)
             .await
             .map_err(WorktreeCreationError::Folder)?;
         let live_runs = self
@@ -439,11 +447,13 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
             .read_other_sessions_live_runs(session_id)
             .await?;
         for live_run in live_runs {
-            let run_key = canonical_folder_path(&live_run.folder)
+            if live_run.place.as_ref() != place {
+                continue;
+            }
+            let run_key = folder_key(&self.deps.git, place, &live_run.folder)
                 .await
                 .map_err(WorktreeCreationError::Folder)?;
-            if is_contained_within(&run_key, &folder_key)
-                || is_contained_within(&folder_key, &run_key)
+            if is_contained_within(&run_key, &base_key) || is_contained_within(&base_key, &run_key)
             {
                 return Err(refused(WorktreeCreateFailureReason::CarryCheckoutRunning {
                     running_session_id: live_run.session_id,
@@ -514,7 +524,12 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         let base = self
             .deps
             .naming
-            .base_for(&input.repo_mount_id, &input.session_id)
+            .base_for(
+                &self.deps.git,
+                mount.place.as_ref(),
+                &input.repo_mount_id,
+                &input.session_id,
+            )
             .await?;
         let plan = match &input.name {
             WorktreeNameRequest::Tail(tail) => WorktreeNamePlan::for_tail(base, tail.clone()),
@@ -538,11 +553,11 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         tree: &MadeTree,
         worktree_id: &WorktreeId,
     ) -> Result<Option<CarriedStash>, WorktreeCreationError> {
-        let checkout_key = canonical_folder_path(carry_from)
+        let checkout_key = folder_key(&self.deps.git, mount.place.as_ref(), carry_from)
             .await
             .map_err(WorktreeCreationError::Folder)?;
         let _checkout_hold = self.deps.checkout_lock.acquire(checkout_key).await;
-        self.refuse_carry_while_another_runs(carry_from, &input.session_id)
+        self.refuse_carry_while_another_runs(carry_from, &input.session_id, mount.place.as_ref())
             .await?;
         Ok(carry_uncommitted_work(
             &self.deps.git,
@@ -666,7 +681,7 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                     if let Err(record_failure) = self
                         .deps
                         .worktrees
-                        .remove_worktree_record(record_folder.as_deref())
+                        .remove_worktree_record(place, record_folder.as_deref())
                         .await
                     {
                         failures.push(record_failure.into());
@@ -708,7 +723,12 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         let base = self
             .deps
             .naming
-            .base_for(repo_mount_id, session_id)
+            .base_for(
+                &self.deps.git,
+                mount.place.as_ref(),
+                repo_mount_id,
+                session_id,
+            )
             .await
             .map_err(WorktreeCreationError::Naming)?;
         let plan = WorktreeNamePlan::for_tail(base, tail);

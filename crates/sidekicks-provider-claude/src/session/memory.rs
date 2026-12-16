@@ -4,9 +4,7 @@
 
 use serde::Deserialize;
 use serde_json::value::RawValue;
-use sidekicks_contracts::session::inspector::{
-    SessionAutoMemory, SessionAutoMemoryAppliesAt, SessionAutoMemoryReading,
-};
+use sidekicks_contracts::session::inspector::{SessionAutoMemory, SessionAutoMemoryReading};
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_provider::lenient_json::read_lenient;
 
@@ -59,11 +57,7 @@ pub(crate) fn read_claude_memory_dialog(reply: Option<&RawValue>) -> SessionAuto
 
 /// The session's `Auto memory` switch: the answer its last process gave, or `listedAtNextStart`
 /// with no process since the daemon started. The stored switch is the value from the session's
-/// next turn where no process started with it yet and the answer reads otherwise.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the Claude driver's memory read calls it")
-)]
+/// next turn where no process took it yet and the answer reads otherwise.
 pub(crate) fn read_claude_auto_memory(
     kept: Option<&ClaudeKeptMemory>,
     stored_switch: Option<bool>,
@@ -76,7 +70,7 @@ pub(crate) fn read_claude_auto_memory(
                     kept.auto_memory,
                     SessionAutoMemoryReading::Read { enabled, .. } if enabled == *switch
                 );
-                Some(*switch) != kept.started_with_switch && !is_answered
+                Some(*switch) != kept.applied_switch && !is_answered
             }),
         },
         None => SessionAutoMemory {
@@ -89,16 +83,6 @@ pub(crate) fn read_claude_auto_memory(
         },
     }
 }
-
-/// When a press of the switch takes effect: from the session's next turn, running process or
-/// not, since the switch shows Claude Code's own answer, which only a process started after the
-/// press gives.
-#[expect(
-    dead_code,
-    reason = "the press of the Claude driver's memory switch reads it"
-)]
-pub(crate) const CLAUDE_AUTO_MEMORY_APPLIES_AT: SessionAutoMemoryAppliesAt =
-    SessionAutoMemoryAppliesAt::NextTurn;
 
 #[cfg(test)]
 mod tests {
@@ -129,7 +113,7 @@ mod tests {
             files: Vec::new(),
             stores: Vec::new(),
             auto_memory: read_claude_memory_dialog(Some(&*reply)),
-            started_with_switch: Some(true),
+            applied_switch: Some(true),
         };
 
         let switch = read_claude_auto_memory(Some(&kept), Some(true));

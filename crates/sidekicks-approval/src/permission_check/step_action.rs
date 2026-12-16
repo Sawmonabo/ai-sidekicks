@@ -101,11 +101,11 @@ impl StepActionAsk for StepAction {
     fn gate_at(&self, level: PermissionLevel) -> StepGate {
         match self {
             Self::FileWrite {
-                target,
-                checkout_root,
-                git_folder,
+                is_inside,
+                changes_git,
+                ..
             } => {
-                let is_inside = target.starts_with(checkout_root);
+                let is_inside = *is_inside;
                 match level {
                     PermissionLevel::Ask | PermissionLevel::Reviewed if is_inside => StepGate::Free,
                     PermissionLevel::Readonly
@@ -114,14 +114,9 @@ impl StepActionAsk for StepAction {
                     PermissionLevel::Sandboxed if !is_inside => StepGate::Refused {
                         refusal: OUTSIDE_CHECKOUT_REFUSAL,
                     },
-                    PermissionLevel::Sandboxed
-                        if target.starts_with(git_folder.join("hooks"))
-                            || target.starts_with(git_folder.join("config")) =>
-                    {
-                        StepGate::Refused {
-                            refusal: GIT_FOLDER_REFUSAL,
-                        }
-                    }
+                    PermissionLevel::Sandboxed if *changes_git => StepGate::Refused {
+                        refusal: GIT_FOLDER_REFUSAL,
+                    },
                     PermissionLevel::Sandboxed | PermissionLevel::Yolo => StepGate::Free,
                 }
             }

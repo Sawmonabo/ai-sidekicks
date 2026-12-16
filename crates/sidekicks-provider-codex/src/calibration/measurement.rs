@@ -7,25 +7,23 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
 use serde_json::{Value, json};
-use sidekicks_platforms::create_private_folder;
+use sidekicks_platforms::{PathRules, create_private_folder};
 use tokio::io::{AsyncBufReadExt, BufReader};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
 use crate::app_server_protocol::{THREAD_START_METHOD, TURN_START_METHOD};
 use crate::calibration::log_reading::{CodexTurnLimit, read_codex_turn_limit};
+use crate::calibration::process::CalibrationChild;
 use crate::calibration::stand_in::ModelEndpointStandIn;
 use crate::lifecycle::naming::lockdown::write_exec_overrides;
 use crate::model_windows::{CodexCatalogReading, read_codex_service_model_windows};
-use crate::service::command::{
-    read_codex_model_catalog_dump, start_codex_child_tree, stop_codex_child_tree,
-};
+use crate::service::command::read_codex_model_catalog_dump;
 use crate::service::command_line::{CodexServiceCommandLineInput, compose_codex_service_arguments};
 use crate::service::home::CodexServiceKind;
 use crate::service::registry::home_socket_path;
@@ -37,7 +35,7 @@ use crate::session::errors::CodexError;
 use crate::transport::connection::{
     CodexConnectionHandlers, open_codex_connection, read_codex_object,
 };
-use crate::transport::socket::{CodexSocketWait, dial_codex_service_socket};
+use crate::transport::socket::{CodexSocketWait, dial_service};
 use crate::version::CODEX_CLIENT_NAME;
 
 /// The folder under the daemon's data folder that holds the runs' scratch folder.
@@ -201,17 +199,31 @@ pub(super) async fn measure_codex_compaction_limit(
     catalog: &CodexCalibrationCatalog,
     model_id: &str,
 ) -> Result<u64, CodexCalibrationError> {
-    let scratch = service
-        .dependencies()
-        .data_folder
-        .join(CALIBRATION_FOLDER_NAME)
-        .join(SCRATCH_FOLDER_NAME);
-    let limit = run_in_scratch_folder(scratch, async |folder| {
+    let dependencies = service.dependencies();
+    let root = dependencies
+        .guest
+        .as_ref()
+        .map_or(&dependencies.data_folder, |guest| &guest.data);
+    let scratch = root.join(CALIBRATION_FOLDER_NAME).join(SCRATCH_FOLDER_NAME);
+    let (host, local) = if let Some(guest) = &dependencies.guest {
+        let local = PathBuf::from(PathRules::NATIVE.posix_form(&scratch));
+        let host = guest.host_path(&local);
+        // Startup never wakes a distribution to sweep scratch left by a crash.
+        if let Err(error) = tokio::fs::remove_dir_all(&host).await
+            && error.kind() != io::ErrorKind::NotFound
+        {
+            return Err(CodexCalibrationError::FolderRemoval(error));
+        }
+        (host, local)
+    } else {
+        (scratch.clone(), scratch)
+    };
+    let limit = run_in_scratch_folder(host, async |_folder| {
         tokio::time::timeout(
             CALIBRATION_RUN_DEADLINE,
             run_calibration_turn(
                 service,
-                folder,
+                &local,
                 &catalog.dump,
                 model_id,
                 catalog.window_tokens,
@@ -273,16 +285,25 @@ async fn run_calibration_turn(
     model_id: &str,
     window_tokens: u64,
 ) -> Result<u64, CodexCalibrationError> {
-    let home = folder.join("home");
-    create_private_folder(&home).map_err(CodexCalibrationError::Folder)?;
-    let catalog = folder.join("catalog.json");
-    tokio::fs::write(&catalog, dump)
+    let dependencies = service.dependencies();
+    let paths = |name: &str| {
+        let path = folder.join(name);
+        if let Some(guest) = &dependencies.guest {
+            let local = PathBuf::from(PathRules::NATIVE.posix_form(&path));
+            (guest.host_path(&local), local)
+        } else {
+            (path.clone(), path)
+        }
+    };
+    let (host_home, home) = paths("home");
+    create_private_folder(&host_home).map_err(CodexCalibrationError::Folder)?;
+    let (host_catalog, catalog) = paths("catalog.json");
+    tokio::fs::write(&host_catalog, dump)
         .await
         .map_err(CodexCalibrationError::Folder)?;
-    let stand_in = ModelEndpointStandIn::start()
+    let stand_in = ModelEndpointStandIn::for_service(service)
         .await
         .map_err(CodexCalibrationError::StandIn)?;
-    let dependencies = service.dependencies();
     let executable = dependencies
         .program
         .resolve(service.home())
@@ -320,6 +341,9 @@ async fn run_calibration_turn(
     let mut launch = compose_codex_native_launch(&dependencies.data_folder, &executable, arguments)
         .await?
         .launch;
+    launch
+        .environment
+        .retain(|(name, _)| name != "CODEX_SQLITE_HOME");
     for (name, value) in [
         ("CODEX_HOME", home.display().to_string()),
         ("RUST_LOG", LIMIT_TRACE_FILTER.to_owned()),
@@ -329,21 +353,12 @@ async fn run_calibration_turn(
         launch.environment.push((name.to_owned(), value));
     }
     launch.working_folder = folder.to_owned();
-    let mut command = launch.into_command();
-    command
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped());
-    // A tree of its own, so its end, and its drop on an early return, reach what Codex started.
-    let mut child = start_codex_child_tree(&dependencies.spawner, command)
+    let (child, standard_error) = CalibrationChild::start(service, launch)
         .await
         .map_err(CodexCalibrationError::Process)?;
-    let standard_error = child
-        .take_stderr()
-        .expect("the calibration process's standard error is piped");
     let (limit_logged, logged_limit) = oneshot::channel();
     // Read to the end, so Codex never blocks on a full pipe; the first limit line is handed on.
-    let reading = tokio::spawn(async move {
+    let reading = tokio_util::task::AbortOnDropHandle::new(tokio::spawn(async move {
         let mut lines = BufReader::new(standard_error).lines();
         let mut limit_logged = Some(limit_logged);
         while let Some(line) = lines.next_line().await? {
@@ -355,7 +370,7 @@ async fn run_calibration_turn(
             }
         }
         io::Result::Ok(())
-    });
+    }));
     let asked = ask_one_turn(service, &home, model_id, window_tokens, folder).await;
     let measured = match asked {
         Ok(turn_id) => match logged_limit.await {
@@ -367,7 +382,8 @@ async fn run_calibration_turn(
         },
         Err(error) => Err(error),
     };
-    stop_codex_child_tree(&mut child, CALIBRATION_STOP_GRACE)
+    child
+        .stop(CALIBRATION_STOP_GRACE)
         .await
         .map_err(CodexCalibrationError::Process)?;
     reading
@@ -392,10 +408,16 @@ async fn ask_one_turn(
     folder: &Path,
 ) -> Result<String, CodexCalibrationError> {
     let dependencies = service.dependencies();
-    let (sender, receiver) = dial_codex_service_socket(
-        &home_socket_path(home),
+    let socket = home_socket_path(home);
+    let socket = if dependencies.guest.is_some() {
+        PathBuf::from(PathRules::NATIVE.posix_form(&socket))
+    } else {
+        socket
+    };
+    let (sender, receiver) = dial_service(
+        &socket,
         CodexSocketWait::UntilListening,
-        &dependencies.provider_services,
+        dependencies,
         &CancellationToken::new(),
     )
     .await?;

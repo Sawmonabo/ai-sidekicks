@@ -13,7 +13,7 @@ use sidekicks_contracts::provider::settings::rules::{
 /// of the provider's system layer holds under no scope.
 pub fn mint_standing_rule_id(
     place: Option<&Place>,
-    source_path: &FilesystemPath,
+    source_path: Option<&FilesystemPath>,
     scope: Option<&ProviderStandingRuleScope>,
     decision: &str,
     text: &str,
@@ -37,7 +37,7 @@ pub fn mint_standing_rule_id(
     for part in [
         place_kind,
         place_name,
-        source_path.as_str(),
+        source_path.map_or("", FilesystemPath::as_str),
         scope_kind,
         scope_id.as_str(),
         decision,

@@ -261,8 +261,8 @@ impl ClaudePluginPlaceholders {
     /// The placeholders of the plugin installed at `folders`, for a process at `project`.
     pub(crate) fn new(folders: &ClaudePluginFolders, project: Option<String>) -> Self {
         Self {
-            root: folders.root.to_string_lossy().into_owned(),
-            data: folders.data.to_string_lossy().into_owned(),
+            root: sidekicks_platforms::wsl::process_path(&folders.root),
+            data: sidekicks_platforms::wsl::process_path(&folders.data),
             project,
         }
     }

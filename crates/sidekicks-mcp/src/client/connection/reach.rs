@@ -17,19 +17,21 @@ use crate::sign_in::service::SignInService;
 impl McpServerConnection {
     /// A standing connection also registers its stable address digest for task recovery.
     pub(in crate::client) async fn reach(
-        scope: McpConnectionScope,
+        mut scope: McpConnectionScope,
         reach: McpServerReach,
         spawner: &Spawner,
         sign_ins: Option<&SignInService>,
     ) -> Result<Self, Box<dyn Error + Send + Sync>> {
         match reach {
             McpServerReach::Stdio {
+                distribution,
                 program,
                 arguments,
                 process_environment,
                 server_environment,
                 working_folder,
             } => {
+                scope.distribution = distribution.map(|place| (place, spawner.clone()));
                 let server = McpStdioServer {
                     program: PathBuf::from(program),
                     arguments,
@@ -46,14 +48,19 @@ impl McpServerConnection {
                 .await?;
                 Ok(connection)
             }
-            McpServerReach::Address { address, headers } => {
+            McpServerReach::Address {
+                distribution,
+                address,
+                headers,
+            } => {
+                scope.distribution = distribution.map(|place| (place, spawner.clone()));
                 let headers = read_headers(headers)?;
                 let (digest, authorizer): (_, Arc<dyn McpRequestAuthorizer>) = match sign_ins {
                     Some(sign_ins) => {
                         let (digest, authorizer) = sign_ins
                             .connection_authorizer(
                                 &address,
-                                headers.contains_key(reqwest::header::AUTHORIZATION),
+                                headers.contains_key(&reqwest::header::AUTHORIZATION),
                             )
                             .await?;
                         (Some(digest), authorizer)

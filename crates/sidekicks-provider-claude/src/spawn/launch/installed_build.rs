@@ -13,7 +13,7 @@ use futures::FutureExt;
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_platforms::{PathRules, ProgramFolder};
+use sidekicks_platforms::ProgramFolder;
 use sidekicks_provider::capability::probe::CapabilityProbeExchange;
 use sidekicks_provider::command_search::{ProviderCommandSearch, list_command_folders};
 use sidekicks_provider::driver::ReportedVersionReading;
@@ -279,10 +279,7 @@ async fn resolve_claude_build_in_folders(
     environment: Vec<(String, String)>,
     search_folders: Vec<ProgramFolder>,
 ) -> Result<ResolvedProviderExecutable, DriverError> {
-    let command = DESCRIPTOR
-        .command_lookup(PathRules::NATIVE)
-        .and_then(|lookup| lookup.names.first())
-        .map_or_else(String::new, |name| (*name).to_owned());
+    let command = command_search.native_command(&DESCRIPTOR).await?;
     resolve_provider_executable(
         command_search,
         &DESCRIPTOR.provider_id(),
@@ -294,6 +291,29 @@ async fn resolve_claude_build_in_folders(
     .await
 }
 
+impl ClaudeProcessLauncher {
+    /// Resolves the configured build where this process will run.
+    pub(crate) async fn resolve_session_build(
+        &self,
+        search: &ProviderCommandSearch,
+        home: &std::path::Path,
+        guest: Option<&Arc<sidekicks_provider::wsl::GuestHome>>,
+        environment: Vec<(String, String)>,
+    ) -> Result<ResolvedProviderExecutable, DriverError> {
+        if let Some(guest) = guest {
+            return guest
+                .resolve_build(
+                    &self.spawner,
+                    &DESCRIPTOR,
+                    &environment,
+                    compose_claude_subcommand_arguments(&ClaudeSpawnSettings::export_off(), &[]),
+                )
+                .await;
+        }
+        resolve_claude_build(search, home, environment).await
+    }
+}
+
 impl ClaudeProcessStarts for ClaudeInstalledBuild {
     fn start_session<'a>(
         &'a self,
@@ -302,7 +322,14 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
         async move {
             let environment = request.spawn.legs.spawn_environment.clone();
             let executable = self.note_failed_version_read(
-                resolve_claude_build(&self.command_search, &self.home_folder, environment).await,
+                self.launcher
+                    .resolve_session_build(
+                        &self.command_search,
+                        &self.home_folder,
+                        request.spawn.legs.guest.as_ref(),
+                        environment,
+                    )
+                    .await,
             )?;
             let brought_up = bring_up_claude_process(&self.launcher, &executable, request).await?;
             let process = brought_up.process;
@@ -351,8 +378,15 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
             let environment = crate::spawn::environment::without_interrupted_turn_resume(
                 legs.spawn_environment.clone(),
             );
-            let executable =
-                resolve_claude_build(&self.command_search, &self.home_folder, environment).await?;
+            let executable = self
+                .launcher
+                .resolve_session_build(
+                    &self.command_search,
+                    &self.home_folder,
+                    legs.guest.as_ref(),
+                    environment,
+                )
+                .await?;
             let has_managed_mcp_file =
                 has_readable_managed_mcp_file(DESCRIPTOR.managed_settings_folder().as_deref())
                     .await;
@@ -373,12 +407,15 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
         place: ClaudeSessionFolderReadRequest,
     ) -> BoxFuture<'_, Result<ClaudeCommandChoicesReading, ClaudeLaunchError>> {
         async move {
-            let executable = resolve_claude_build(
-                &self.command_search,
-                &self.home_folder,
-                place.spawn_environment.clone(),
-            )
-            .await?;
+            let executable = self
+                .launcher
+                .resolve_session_build(
+                    &self.command_search,
+                    &self.home_folder,
+                    place.guest.as_ref(),
+                    place.spawn_environment.clone(),
+                )
+                .await?;
             read_claude_settings_choices(&self.launcher, &executable, &place).await
         }
         .boxed()
@@ -393,12 +430,14 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
             (Arc::clone(&self.launcher), Arc::clone(&self.command_search));
         let home_folder = self.home_folder.clone();
         async move {
-            let executable = resolve_claude_build(
-                &command_search,
-                &home_folder,
-                place.spawn_environment.clone(),
-            )
-            .await?;
+            let executable = launcher
+                .resolve_session_build(
+                    &command_search,
+                    &home_folder,
+                    place.guest.as_ref(),
+                    place.spawn_environment.clone(),
+                )
+                .await?;
             read_claude_creation_figures(&launcher, &executable, &place, read_models).await
         }
         .boxed()
@@ -412,12 +451,14 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
             (Arc::clone(&self.launcher), Arc::clone(&self.command_search));
         let home_folder = self.home_folder.clone();
         async move {
-            let executable = resolve_claude_build(
-                &command_search,
-                &home_folder,
-                place.spawn_environment.clone(),
-            )
-            .await?;
+            let executable = launcher
+                .resolve_session_build(
+                    &command_search,
+                    &home_folder,
+                    place.guest.as_ref(),
+                    place.spawn_environment.clone(),
+                )
+                .await?;
             read_claude_reply_reserve(&launcher, &executable, &place).await
         }
         .boxed()
@@ -429,7 +470,16 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
     ) -> BoxFuture<'a, ClaudeOneTurnOutcome> {
         async move {
             let environment = request.spawn.legs.spawn_environment.clone();
-            match resolve_claude_build(&self.command_search, &self.home_folder, environment).await {
+            match self
+                .launcher
+                .resolve_session_build(
+                    &self.command_search,
+                    &self.home_folder,
+                    request.spawn.legs.guest.as_ref(),
+                    environment,
+                )
+                .await
+            {
                 Ok(executable) => run_claude_one_turn(&self.launcher, &executable, request).await,
                 Err(error) => ClaudeOneTurnOutcome {
                     reply: Err(error.into()),
@@ -634,12 +684,19 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
         request: ClaudeMcpProbeProcessRequest,
     ) -> BoxFuture<'_, Result<Arc<dyn ClaudeProcessChannel>, ClaudeLaunchError>> {
         async move {
-            let executable =
-                resolve_claude_build(&self.command_search, &self.home_folder, request.environment)
-                    .await?;
-            let working_folder = match request.working_folder {
-                Some(folder) => folder,
-                None => self.launcher.control_only_folder().await?,
+            let executable = self
+                .launcher
+                .resolve_session_build(
+                    &self.command_search,
+                    &self.home_folder,
+                    request.guest.as_ref(),
+                    request.environment,
+                )
+                .await?;
+            let working_folder = match (request.working_folder, &request.guest) {
+                (Some(folder), _) => folder,
+                (None, Some(guest)) => guest.user_home.clone(),
+                (None, None) => self.launcher.control_only_folder().await?,
             };
             let short = self
                 .start_initialized(

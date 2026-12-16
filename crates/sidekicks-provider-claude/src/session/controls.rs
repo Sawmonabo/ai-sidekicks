@@ -46,6 +46,7 @@ use sidekicks_workspace::git::worktree::staged_changes::StagedChangesWorktrees;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::DESCRIPTOR;
 use crate::delivery::commands::{ClaudeCommandChannel, ClaudeCommandChannels};
 use crate::delivery::system::{ClaudeCommandLifecycle, read_claude_command_lifecycle};
 use crate::event_normalizer::{ClaudeWireFrameKind, is_claude_result_frame_kind};
@@ -313,6 +314,7 @@ impl ClaudeSessionControls {
                 live.session_id,
                 SessionNotice::LevelUnavailable {
                     session_id: live.session_id,
+                    provider: DESCRIPTOR.provider_id(),
                     level: PermissionLevel::Sandboxed,
                 },
             )

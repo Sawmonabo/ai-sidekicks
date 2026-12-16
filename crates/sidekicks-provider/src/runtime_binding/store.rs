@@ -90,9 +90,9 @@ const SELECT_NEWEST_RESUMABLE_BINDING_OF_RUNS_SQL: &str = select_bindings!(
      LIMIT 1"
 );
 
-const SELECT_NEWEST_RESUMABLE_BINDING_ON_PROVIDER_SQL: &str = select_bindings!(
-    "WHERE run_id IN (SELECT value FROM json_each(@run_ids)) AND resume_handle IS NOT NULL
-       AND provider_name = @provider_name
+const SELECT_NEWEST_BINDING_ON_PROVIDER_SQL: &str = select_bindings!(
+    "WHERE run_id IN (SELECT value FROM json_each(@run_ids)) AND provider_name = @provider_name
+       AND (@resumable = 0 OR resume_handle IS NOT NULL)
      ORDER BY created_at DESC, id DESC
      LIMIT 1"
 );
@@ -649,19 +649,23 @@ pub fn read_newest_resumable_binding_of_runs(
         .optional()
 }
 
-/// The newest binding of `run_ids` on `provider` with a resume handle, ordered as the read of all
-/// providers orders them; `None` where none ran there. Fails as that read fails.
-pub fn read_newest_resumable_binding_on_provider(
+/// Reads the latest binding on a provider, optionally requiring a resume handle. Fails on a bad row.
+pub fn read_newest_binding_on_provider(
     reader: &Connection,
     run_ids: &[RunId],
     provider: &ProviderId,
+    requires_resume: bool,
 ) -> rusqlite::Result<Option<RuntimeBinding>> {
     let listed = [
         json_list_binding("@run_ids", &run_ids),
+        (
+            Cow::Borrowed("@resumable"),
+            SqlValue::Integer(i64::from(requires_resume)),
+        ),
         text_binding("@provider_name", provider.as_str()),
     ];
     reader
-        .prepare_cached(SELECT_NEWEST_RESUMABLE_BINDING_ON_PROVIDER_SQL)?
+        .prepare_cached(SELECT_NEWEST_BINDING_ON_PROVIDER_SQL)?
         .query_row(named_bindings(&listed).as_slice(), binding_from_row)
         .optional()
 }

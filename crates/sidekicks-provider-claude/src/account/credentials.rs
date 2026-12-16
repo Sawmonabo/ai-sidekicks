@@ -56,13 +56,6 @@ pub(crate) const SECURE_STORAGE_FOLDER_VARIABLE: &str = "CLAUDE_SECURESTORAGE_CO
 /// from, to a custom host.
 pub(crate) const CUSTOM_SIGN_IN_HOST_VARIABLE: &str = "CLAUDE_CODE_CUSTOM_OAUTH_URL";
 
-/// The hosts Claude Code accepts in [`CUSTOM_SIGN_IN_HOST_VARIABLE`], refusing any other.
-const APPROVED_CUSTOM_BASES: [&str; 3] = [
-    "https://beacon.claude-ai.staging.ant.dev",
-    "https://claude.fedstart.com",
-    "https://claude-staging.fedstart.com",
-];
-
 /// The variable whose token Claude Code signs in with ahead of its stored sign-in.
 pub(crate) const OAUTH_TOKEN_VARIABLE: &str = "CLAUDE_CODE_OAUTH_TOKEN";
 
@@ -81,16 +74,6 @@ pub(crate) const OAUTH_SCOPES_VARIABLE: &str = "CLAUDE_CODE_OAUTH_SCOPES";
 
 /// The scopes Claude Code gives the environment's token where the scopes variable names none.
 const ENVIRONMENT_TOKEN_SCOPES: [&str; 1] = ["user:inference"];
-
-/// What an environment says of a custom sign-in host, read as Claude Code reads it.
-pub(crate) enum ClaudeCustomSignInBase {
-    /// It names none.
-    Unset,
-    /// It names one Claude Code accepts, given here without its trailing `/`.
-    Approved(&'static str),
-    /// It names one Claude Code refuses.
-    Refused,
-}
 
 /// Claude Code's stored credentials as the sign-in reads read them: the claude.ai record and
 /// every MCP sign-in Claude Code saved. It derives no `Debug`, since it holds tokens.
@@ -408,24 +391,6 @@ impl ClaudeKeychainItems {
             Err(HeldWorkEnd::Unanswered) => Err(ClaudeCredentialReadError::KeychainUnanswered),
         }
     }
-}
-
-/// Reads [`CUSTOM_SIGN_IN_HOST_VARIABLE`] in `environment`, a trailing `/` dropped, against the
-/// hosts Claude Code accepts. Never fails.
-pub(crate) fn read_custom_sign_in_base(environment: &[(String, String)]) -> ClaudeCustomSignInBase {
-    let Some(custom) =
-        PathRules::NATIVE.environment_value(environment, CUSTOM_SIGN_IN_HOST_VARIABLE)
-    else {
-        return ClaudeCustomSignInBase::Unset;
-    };
-    let custom = custom.strip_suffix('/').unwrap_or(custom);
-    APPROVED_CUSTOM_BASES
-        .into_iter()
-        .find(|approved| *approved == custom)
-        .map_or(
-            ClaudeCustomSignInBase::Refused,
-            ClaudeCustomSignInBase::Approved,
-        )
 }
 
 /// The part `Stored` reads of the credentials in the file Claude Code started in `environment`

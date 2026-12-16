@@ -69,7 +69,7 @@ pub struct Launch {
     /// The daemon's lasting spawner thread.
     pub spawner: Spawner,
     /// Captured login environment.
-    pub environment: Arc<[(String, String)]>,
+    pub environment: sidekicks_platforms::LoginEnvironment,
     /// The current browser settings.
     pub settings: watch::Receiver<MachineSettings>,
     /// Closes both browsers as the daemon stops.
@@ -419,6 +419,7 @@ impl Browsers {
         let environment = self
             .launch
             .environment
+            .snapshot()
             .iter()
             .filter(|(name, _)| {
                 matches!(

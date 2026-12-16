@@ -13,7 +13,7 @@ use sidekicks_store::database::connection::read_pool::DatabaseReadError;
 use sidekicks_store::database::stored_column::optional_text_column;
 
 use crate::git::process::{GitCall, GitError};
-use crate::git::turn_snapshot::capture_folder::{CaptureFolder, git_folder_argument};
+use crate::git::turn_snapshot::capture_folder::git_folder_argument;
 use crate::git::turn_snapshot::diagnostics::{CaptureDiagnostic, TurnSnapshotRetentionSkipReason};
 use crate::git::turn_snapshot::refs::build_run_snapshot_ref_prefix;
 use crate::git::turn_snapshot::retention::{
@@ -159,7 +159,9 @@ impl TurnSnapshotService {
     ) -> TurnSnapshotPruneOutcome {
         // Opened, never made: a folder no capture made holds no ref.
         let opening =
-            CaptureFolder::open_existing(&self.packing, owner_folder, git_common_dir, lineage_id);
+            self.recorder
+                .packing
+                .existing(place, owner_folder, git_common_dir, lineage_id);
         let capture_folder = match opening.await {
             Ok(Some(capture_folder)) => capture_folder,
             Ok(None) => return skipped(TurnSnapshotRetentionSkipReason::GitDirAbsent, None),
@@ -179,16 +181,19 @@ impl TurnSnapshotService {
             "--format=%(objectname) %(refname)".into(),
             ref_prefix.as_str().into(),
         ]);
-        let listing = match self.git.run(place, listing_call).await {
+        let listing = match self.recorder.git.run(place, listing_call).await {
             Ok(listing) => listing,
             // A folder removed since it was opened fails the same way as a fault (no permission, no
             // git); one stat on this failure path decides, never git's message.
             Err(failure) => {
-                let reason = if is_path_provably_absent(capture_folder.folder()).await {
-                    TurnSnapshotRetentionSkipReason::GitDirAbsent
-                } else {
-                    TurnSnapshotRetentionSkipReason::GitDirUnusable
-                };
+                let reason =
+                    if is_path_provably_absent(&self.recorder.git, place, capture_folder.folder())
+                        .await
+                    {
+                        TurnSnapshotRetentionSkipReason::GitDirAbsent
+                    } else {
+                        TurnSnapshotRetentionSkipReason::GitDirUnusable
+                    };
                 return skipped(reason, Some(TurnSnapshotPruneFailure::Git(failure)));
             }
         };
@@ -201,8 +206,9 @@ impl TurnSnapshotService {
         // Before the delete, so a stop between the two leaves a mark whose run still has refs,
         // which the sweep holds until they go, never refs deleted with no mark.
         if let Err(failure) = self
+            .recorder
             .packing
-            .mark_reclaim_due(owner_folder, git_common_dir, lineage_id, run_key)
+            .mark_run(place, owner_folder, git_common_dir, lineage_id, run_key)
             .await
         {
             return skipped(
@@ -231,7 +237,7 @@ impl TurnSnapshotService {
             "--stdin".into(),
         ])
         .with_input(deletions.into_bytes());
-        match self.git.run(place, delete_call).await {
+        match self.recorder.git.run(place, delete_call).await {
             Ok(_) => TurnSnapshotPruneOutcome::Pruned {
                 deleted_refs: entries
                     .into_iter()

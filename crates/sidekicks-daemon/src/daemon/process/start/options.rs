@@ -1,18 +1,20 @@
 //! What a start takes from the machine it runs on, each given so a test can start the daemon on a
 //! temporary home; every other part of the start is the real one.
 
-use std::path::PathBuf;
+use std::io;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
-use sidekicks_platforms::{DaemonRunFolder, TakenInOrphans};
+use sidekicks_platforms::{DaemonRunFolder, LoginEnvironmentSender, Spawner, TakenInOrphans};
 use sidekicks_provider::driver::ProviderRegistration;
 use sidekicks_store::credential_store::os::CredentialStoreAccess;
 use sidekicks_store::data_folder::lock::DataFolderLock;
 use tokio_util::sync::CancellationToken;
 
+use crate::daemon::login_shell_environment::capture_provider_base_environment;
 use crate::daemon::service_log::ServiceLogFiles;
 
 /// What the daemon's start runs with.
@@ -57,8 +59,26 @@ pub(crate) struct DaemonStartOptions {
 /// Where the providers' base environment comes from: the real login-shell capture, or, for a start
 /// on a temporary home, the environment given (the capture would run the account's login shell).
 pub(crate) enum ProviderBaseEnvironment {
-    /// The login shell's environment, captured once at the start.
+    /// Capture the account's login environment at startup.
     Capture,
     /// These name-value pairs, as they are.
     Given(Arc<[(String, String)]>),
+}
+
+impl ProviderBaseEnvironment {
+    /// Starts the shared environment, keeping temporary homes off the account's login shell.
+    pub(super) async fn start(
+        self,
+        spawner: &Spawner,
+        home: &Path,
+        stop: &CancellationToken,
+    ) -> io::Result<LoginEnvironmentSender> {
+        let pairs = match self {
+            Self::Capture => capture_provider_base_environment(spawner, home, stop)
+                .await?
+                .into(),
+            Self::Given(pairs) => pairs,
+        };
+        Ok(LoginEnvironmentSender::new(pairs))
+    }
 }

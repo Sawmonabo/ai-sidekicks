@@ -2,8 +2,11 @@
 //! mount's last pass read it `unreachable`, and each pass that finds a project's folder gone or
 //! back tells the list, so the change rides the re-probe and nothing polls.
 
+use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::repo::mount::{RepoMountHealth, RepoMountId};
+use sidekicks_std::mutex_lock::lock;
+use std::collections::HashSet;
 use tokio::sync::broadcast;
 
 use super::verdict::RootVerdict;
@@ -11,6 +14,36 @@ use super::{AttachedMount, RepoMountHealthReprobe};
 use crate::project::folder_health::ProjectFolderHealth;
 
 impl RepoMountHealthReprobe {
+    pub(super) async fn read_distributions(&self, mounts: &[AttachedMount]) {
+        if !mounts
+            .iter()
+            .any(|mount| matches!(&mount.place, Some(Place::Wsl(_))))
+        {
+            return;
+        }
+        let list = match sidekicks_platforms::wsl::distributions(self.resolver.git.spawner()).await
+        {
+            Ok(list) => list,
+            Err(error) => {
+                tracing::warn!(%error,"retaining the last distribution inventory");
+                return;
+            }
+        };
+        let present: HashSet<_> = list.into_iter().map(|row| row.place).collect();
+        let mut reading = lock(&self.distributions);
+        for mount in mounts {
+            let (Some(project), Some(Place::Wsl(place))) = (mount.project_id, &mount.place) else {
+                continue;
+            };
+            let was_present = reading.as_ref().is_none_or(|old| old.contains(place));
+            if was_present != present.contains(place) && self.folder_changes.send(project).is_err()
+            {
+                tracing::debug!(%project,"a distribution changed with no projects list open");
+            }
+        }
+        *reading = Some(present);
+    }
+
     // Tells the projects list of the mount's project when `health` finds its folder gone where
     // `earlier`, the health the mount's last pass read, did not, or back where it was gone.
     pub(super) fn tell_folder_change(
@@ -40,6 +73,12 @@ impl ProjectFolderHealth for RepoMountHealthReprobe {
             .get(&repo_mount_id)
             .and_then(|memory| memory.health.as_ref())
             .is_some_and(is_out_of_reach)
+    }
+
+    fn is_distribution_removed(&self, place: &WslPlace) -> bool {
+        lock(&self.distributions)
+            .as_ref()
+            .is_some_and(|known| !known.contains(place))
     }
 
     fn on_folder_change(&self) -> broadcast::Receiver<ProjectId> {

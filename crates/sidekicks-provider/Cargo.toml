@@ -25,6 +25,7 @@ jiff.workspace = true
 lru.workspace = true
 memchr.workspace = true
 mockall = { workspace = true, optional = true }
+notify.workspace = true
 opentelemetry-proto.workspace = true
 process-wrap.workspace = true
 # Decodes the providers' OTLP exports and encodes the receiver's answers.

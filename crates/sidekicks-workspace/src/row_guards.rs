@@ -18,8 +18,10 @@ use sidekicks_store::events::session::appender::SessionEventEmitError;
 use crate::errors::{
     WorkspaceRefusal, WorkspaceServiceInvariantError, WorkspaceServiceInvariantKind,
 };
+use crate::git::process::GitRunner;
 use crate::projector::FilesystemPathProbe;
 use crate::service::{AttachedMount, WorkspaceServiceError};
+use crate::wsl::{Request, Work};
 
 /// The JSON path in `repo_mounts.metadata` of the mount's identity anchor: the git common folder,
 /// each link resolved, that its attach recorded.
@@ -56,22 +58,33 @@ const LAST_ERROR_METADATA_KEY: &str = LAST_ERROR_METADATA_PATH.split_at(2).1;
 /// stamps. The probe names `path` exactly as given, since the projector refuses a probe of any
 /// other spelling.
 pub(crate) async fn probe_filesystem_path(
+    git: &GitRunner,
     path: &Path,
     place: Option<&Place>,
 ) -> FilesystemPathProbe {
     let checked_at = WireInstant::now();
-    let is_reachable =
-        match read_within_ceiling(path, |path| std::fs::read_dir(path).map(drop)).await {
-            Ok(()) => true,
-            // The failure is the verdict; its cause stays in the log for whoever looks into it.
-            Err(error) => {
-                tracing::debug!(
-                    error = &error as &(dyn Error + 'static),
-                    "a probed root could not be opened"
-                );
-                false
-            }
-        };
+    let checked = match place {
+        Some(Place::Wsl(place)) => {
+            sidekicks_platforms::wsl::request(
+                git.spawner(),
+                place,
+                &Request(Work::Check(path.to_owned())),
+            )
+            .await
+        }
+        _ => read_within_ceiling(path, |path| std::fs::read_dir(path).map(drop)).await,
+    };
+    let is_reachable = match checked {
+        Ok(()) => true,
+        // The failure is the verdict; its cause stays in the log for whoever looks into it.
+        Err(error) => {
+            tracing::debug!(
+                error = &error as &(dyn Error + 'static),
+                "a probed root could not be opened"
+            );
+            false
+        }
+    };
     FilesystemPathProbe {
         probed_path: path.to_path_buf(),
         probed_place: place.cloned(),
@@ -87,8 +100,13 @@ pub(crate) async fn probe_filesystem_path(
 pub(crate) fn assert_absolute_execution_root(
     candidate: &Path,
     workspace_id: WorkspaceId,
+    place: Option<&Place>,
 ) -> Result<(), WorkspaceServiceInvariantError> {
-    if PathRules::NATIVE.names_complete_location(&candidate.to_string_lossy()) {
+    let rules = match place {
+        Some(Place::Wsl(_)) => PathRules::Posix,
+        _ => PathRules::NATIVE,
+    };
+    if rules.names_complete_location(&candidate.to_string_lossy()) {
         return Ok(());
     }
     Err(WorkspaceServiceInvariantError {

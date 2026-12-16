@@ -171,6 +171,18 @@ pub(crate) enum CodexError {
         /// The run.
         run_id: RunId,
     },
+    /// A conversation rejected its new memory mode.
+    #[error("Codex could not set the conversation's memory mode")]
+    MemoryModeNotSet(#[source] Box<DriverError>),
+    /// At least one conversation also failed to restore the old mode.
+    #[error("The memory change failed ({change}) and Codex could not restore the old mode")]
+    MemoryModeNotMovedBack {
+        /// The first failure.
+        change: Box<DriverError>,
+        /// The first failed restoration.
+        #[source]
+        moved_back: Box<DriverError>,
+    },
     /// A port the daemon wired, which the driver reads or hands work to, failed.
     #[error("the {port} port failed")]
     PortFailed {
@@ -328,6 +340,12 @@ impl CodexError {
         self.is_invalid_request_saying(CODEX_THREAD_NOT_FOUND_MESSAGE)
     }
 
+    /// An archived or deleted thread refuses a metadata update by naming that thread.
+    pub(crate) fn is_missing_thread(&self, thread_id: &str) -> bool {
+        matches!(self, Self::ProviderRequest { code: CODEX_INVALID_REQUEST_CODE, message, .. }
+            if message == &format!("{CODEX_THREAD_NOT_FOUND_MESSAGE}: {thread_id}"))
+    }
+
     /// Whether this history must be cut by forking before the turn.
     pub(crate) fn needs_fork_for_revert(&self) -> bool {
         self.is_invalid_request_saying("thread/revert only supports paginated threads")
@@ -475,6 +493,21 @@ impl From<CodexError> for DriverError {
             return error;
         }
         match &error {
+            CodexError::MemoryModeNotSet(_) | CodexError::MemoryModeNotMovedBack { .. } => {
+                let words = read_codex_failure_words(&error);
+                let message = if matches!(error, CodexError::MemoryModeNotMovedBack { .. }) {
+                    "Codex could not change memory or restore the previous setting."
+                } else {
+                    "Codex could not change memory."
+                };
+                Self::from(provider_failure_refusal(
+                    &DESCRIPTOR.provider_id(),
+                    message,
+                    RefusalCode::SessionChangeRefused,
+                    words.as_ref().map(FreeFormText::as_str),
+                    error,
+                ))
+            }
             CodexError::Transport { .. } => Self::from(provider_failure_refusal(
                 &DESCRIPTOR.provider_id(),
                 "The Codex service failed",

@@ -74,6 +74,7 @@ async fn an_owed_folder_goes_once_its_volume_is_back_and_one_on_an_absent_volume
         folder
     });
     let row = |folder: &Path, volume_id: String| VolumeFolder {
+        place: None,
         volume_id: volume_id.parse().expect("a volume id"),
         folder: FilesystemPath::new(utf8(folder).to_owned()).expect("a test path"),
     };

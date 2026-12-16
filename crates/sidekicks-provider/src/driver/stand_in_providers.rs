@@ -52,6 +52,7 @@ const STAND_IN_UNKNOWN_INSTALL: InstallKindUpdate = InstallKindUpdate {
 // A provider that runs every shell command through the wrapper's link, keeps background work, and
 // keeps its agents' memory and its sign-in in folders of each account home.
 const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
+    guest_calibration: None,
     id: "stand-in-a",
     name: "Stand-in A",
     settings_file_word: "settings",
@@ -59,6 +60,7 @@ const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
     plan_words: &[],
     built_in_tools: &[],
     command: ProviderCommand {
+        read_update: None,
         windows: Some(ProviderCommandLookup {
             names: &["stand-in-a"],
             install_folders: &[],
@@ -140,6 +142,7 @@ const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
 // A provider that runs one switching service in a home of its own, starts its commands through
 // the daemon's relay, keeps no background work, and keeps its sign-in in the home itself.
 const SECOND_STAND_IN: ProviderDescriptor = ProviderDescriptor {
+    guest_calibration: None,
     id: "stand-in-b",
     name: "Stand-in B",
     settings_file_word: "config file",
@@ -147,6 +150,7 @@ const SECOND_STAND_IN: ProviderDescriptor = ProviderDescriptor {
     plan_words: &[],
     built_in_tools: &[],
     command: ProviderCommand {
+        read_update: None,
         windows: Some(ProviderCommandLookup {
             names: &["stand-in-b"],
             install_folders: &[],
@@ -253,9 +257,11 @@ pub fn stand_in_registration(
     build: fn(&DriverServices) -> Arc<dyn ProviderDriver>,
 ) -> ProviderRegistration {
     ProviderRegistration {
+        guest_steps: |_| panic!("stand-in providers have no WSL server"),
         descriptor,
         build,
         helper_mode_account_legs: stand_in_helper_mode_account_legs,
+        rule_files: |_, _| Box::pin(async { Err(std::io::Error::other("no guest files")) }),
         recorded_services: None,
     }
 }

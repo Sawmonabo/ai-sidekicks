@@ -4,6 +4,7 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use super::installation::Installations;
 use futures::FutureExt as _;
 use futures::future::{BoxFuture, try_join_all};
 use sidekicks_contracts::jsonrpc::streaming::{SubscribeAcknowledgmentResponse, SubscriptionId};
@@ -14,7 +15,7 @@ use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::provider::account::record::ProviderAccountNotification;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::settings::{
-    ProviderBuiltInTool, ProviderList, ProviderListResponse, ProviderPlaceReading, ProviderSection,
+    ProviderBuiltInTool, ProviderList, ProviderListRequest, ProviderListResponse, ProviderSection,
     ProviderSettingsResponse, ProviderSubscribe,
 };
 use sidekicks_contracts::wire::integer::SafeInt;
@@ -25,13 +26,14 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_ipc::stream::feed::{Feed, SendGate};
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
-use sidekicks_provider::installation::read_native_installation;
+mod changes;
+mod plugin;
 use sidekicks_session::readings::context::{ContextReadings, ProviderCompactionStops};
-use sidekicks_store::database::connection::read_pool::ReadLength;
+
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{OnceCell, broadcast, watch};
 
-use super::{DriverMethodReadError, DriverMethodSources, declaration_text};
+use super::{DriverMethodSources, declaration_text};
 use crate::daemon::machine_settings::file::MachineSettingsFile;
 use crate::ipc::handlers::provider_account::notifications::ProviderAccountNotifications;
 
@@ -59,7 +61,9 @@ struct SectionFeed {
     accounts: broadcast::Receiver<ProviderAccountNotification>,
     stops: watch::Receiver<ProviderCompactionStops>,
     inputs: SectionSettings,
-    sent: Vec<ProviderSection>,
+    installations: Arc<Installations>,
+    checks: watch::Receiver<()>,
+    sent: Vec<ProviderSettingsResponse>,
     next: usize,
 }
 
@@ -68,36 +72,52 @@ pub(crate) fn register_provider_settings(
     registry: &mut MethodRegistryBuilder,
     sources: &Arc<DriverMethodSources>,
     file: &Arc<MachineSettingsFile>,
+    installations: &Arc<Installations>,
     publisher: &Arc<ProviderAccountNotifications>,
     readings: &ContextReadings,
 ) -> Result<(), RegistrationError> {
+    changes::register(
+        registry,
+        sources,
+        installations,
+        readings.watch_provider_stops(),
+    )?;
+    installations.register(registry)?;
+    let checks = Arc::clone(installations);
     let listing = Arc::clone(sources);
     let reading = Arc::clone(file);
     let bounds = readings.watch_provider_stops();
-    registry.register::<ProviderList, _>(move |_: EmptyPayload, _context: HandlerContext| {
-        let sources = Arc::clone(&listing);
-        let file = Arc::clone(&reading);
-        let stops = bounds.clone();
-        async move {
-            let inputs = SectionSettings::from(&file.read().await?.settings);
-            let providers = try_join_all(
-                sources
-                    .providers
-                    .drivers()
-                    .map(|(id, _)| read_section(&sources, &inputs, &stops, id)),
-            )
-            .await?;
-            Ok(ProviderListResponse {
-                providers,
-                stopped_distributions: None,
-            })
-        }
-        .boxed()
-    })?;
+    registry.register::<ProviderList, _>(
+        move |request: ProviderListRequest, _context: HandlerContext| {
+            let sources = Arc::clone(&listing);
+            let checks = Arc::clone(&checks);
+            let file = Arc::clone(&reading);
+            let stops = bounds.clone();
+            async move {
+                if request.check_running.unwrap_or_default() {
+                    checks.refresh_running().await?;
+                }
+                let inputs = SectionSettings::from(&file.read().await?.settings);
+                let providers = try_join_all(
+                    sources
+                        .providers
+                        .drivers()
+                        .map(|(id, _)| read_section(&sources, &inputs, &stops, &checks, id)),
+                )
+                .await?;
+                Ok(ProviderListResponse {
+                    providers,
+                    stopped_distributions: checks.stopped(),
+                })
+            }
+            .boxed()
+        },
+    )?;
 
     let sources = Arc::clone(sources);
     let file = Arc::clone(file);
     let publisher = Arc::clone(publisher);
+    let installations = Arc::clone(installations);
     let stops = readings.watch_provider_stops();
     // One file watcher for all clients, including clients that reconnect.
     let watcher = Arc::new(OnceCell::new());
@@ -108,6 +128,7 @@ pub(crate) fn register_provider_settings(
             let watcher = Arc::clone(&watcher);
             let capabilities = sources.providers.watch_capabilities();
             let accounts = publisher.subscribe();
+            let installations = Arc::clone(&installations);
             let mut stops = stops.clone();
             stops.mark_unchanged();
             async move {
@@ -118,6 +139,8 @@ pub(crate) fn register_provider_settings(
                         sources,
                         settings,
                         capabilities,
+                        checks: installations.changes.subscribe(),
+                        installations,
                         accounts,
                         stops,
                         inputs,
@@ -144,8 +167,17 @@ impl Feed for SectionFeed {
             }
             loop {
                 while let Some((id, _)) = self.sources.providers.drivers().nth(self.next) {
-                    let section =
-                        read_section(&self.sources, &self.inputs, &self.stops, id).await?;
+                    let section = ProviderSettingsResponse {
+                        settings: read_section(
+                            &self.sources,
+                            &self.inputs,
+                            &self.stops,
+                            &self.installations,
+                            id,
+                        )
+                        .await?,
+                        stopped_distributions: self.installations.stopped(),
+                    };
                     let index = self.next;
                     self.next += 1;
                     if self.sent.get(index) == Some(&section) {
@@ -156,10 +188,7 @@ impl Feed for SectionFeed {
                     } else {
                         self.sent[index] = section.clone();
                     }
-                    return Ok(Some(ProviderSettingsResponse {
-                        settings: section,
-                        stopped_distributions: None,
-                    }));
+                    return Ok(Some(section));
                 }
                 tokio::select! {
                     change = self.settings.changed() => {
@@ -172,6 +201,7 @@ impl Feed for SectionFeed {
                         }
                         self.inputs = inputs;
                     }
+                    change = self.checks.changed()=>{if change.is_err(){return Ok(None);}}
                     change = self.capabilities.changed() => {
                         if change.is_err() {
                             return Ok(None);
@@ -201,36 +231,16 @@ async fn read_section(
     sources: &DriverMethodSources,
     inputs: &SectionSettings,
     stops: &watch::Receiver<ProviderCompactionStops>,
+    installations: &Installations,
     id: &ProviderId,
 ) -> Result<ProviderSection, HandlerError> {
     let driver = sources.providers.lookup(id)?;
     let descriptor = sources.providers.descriptor(id)?;
-    let provider = id.clone();
-    let installation = sources
-        .pool
-        .read(
-            ReadLength::Short,
-            move |reader| -> Result<_, DriverMethodReadError> {
-                Ok(read_native_installation(reader, &provider)?)
-            },
-        )
-        .await?;
-    let (installation, checked_at) = installation.unzip();
-    let command_path = inputs
-        .paths
-        .as_map()
-        .get(id)
-        .and_then(|paths| paths.as_slice().iter().find(|path| path.place.is_none()))
-        .map(|path| path.path.clone());
-    let place = ProviderPlaceReading {
-        place: None,
-        installation,
-        command_path,
-        checked_at,
-    };
+    let places = installations.readings(id, &inputs.paths).await?;
     let knobs = inputs.knobs.knobs_of(id);
     let values = inputs.rows.as_map().get(id).cloned().unwrap_or_default();
-    let (rows, options) = tokio::try_join!(driver.read_rows(values), driver.session_options())?;
+    let (rows, options) =
+        tokio::try_join!(driver.read_rows(values, &places), driver.session_options())?;
     let supports = |flag| {
         sources
             .providers
@@ -267,7 +277,7 @@ async fn read_section(
             .expect("the driver declares distinct voice kinds"),
         output_speed_levels: descriptor
             .static_output_speed_levels(supports(DriverCapabilityFlag::OutputSpeed)?),
-        places: UniqueList::new(vec![place]).expect("one native place"),
+        places: UniqueList::new(places).expect("each system place appears once"),
         available_for_new_sessions: knobs.is_available_for_new_sessions(),
         helpers_at_once: knobs.helpers_at_once_limit(),
         helper_depth: descriptor.offers_helper_depth.then(|| knobs.helper_depth()),

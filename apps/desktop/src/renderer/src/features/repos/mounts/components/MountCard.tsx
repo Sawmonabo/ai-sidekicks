@@ -2,6 +2,7 @@
 // verbatim (the stylesheet truncates it; the hover label and copy control recover it) and never
 // resolved or compared here, because containment and symlink rules belong to the daemon.
 
+import { placedPath } from "#renderer/lib/place.js";
 import "./MountCard.css";
 
 import { useId } from "react";
@@ -66,7 +67,11 @@ export function MountCard(props: MountCardProps): React.JSX.Element {
       <header className="meridian-mount-card__head">
         <Glyph name={mount.vcsType === "git" ? "repo" : "workspace"} size={GLYPH_SIZE_CHROME} />
         {/* The hover label carries the whole string the stylesheet truncates. */}
-        <WireFigure value={mount.canonicalRoot} hoverLabel={mount.canonicalRoot} truncate />
+        <WireFigure
+          value={placedPath(mount.canonicalRoot, mount.place)}
+          hoverLabel={placedPath(mount.canonicalRoot, mount.place)}
+          truncate
+        />
         <button
           type="button"
           className="meridian-mount-card__copy"
@@ -112,7 +117,7 @@ export function MountCard(props: MountCardProps): React.JSX.Element {
         <dl className="meridian-mount-card__provenance-list">
           <dt>Entered path</dt>
           <dd>
-            <WireFigure value={mount.localPath} />
+            <WireFigure value={placedPath(mount.localPath, mount.place)} />
           </dd>
           <dt>Attached</dt>
           <dd>

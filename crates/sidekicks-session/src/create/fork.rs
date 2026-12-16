@@ -178,7 +178,7 @@ impl SessionForks {
                     None => self
                         .creation
                         .managed_workspaces
-                        .delete(session_id)
+                        .delete(session_id, source.session.place.as_ref())
                         .await
                         .err()
                         .into_iter()
@@ -221,7 +221,11 @@ impl SessionForks {
         session_id: SessionId,
     ) -> Result<Destination, ForkError> {
         let Some(project) = &source.project else {
-            let chat = self.creation.managed_workspaces.create(session_id).await?;
+            let chat = self
+                .creation
+                .managed_workspaces
+                .create(session_id, source.session.place.as_ref())
+                .await?;
             return Ok(Destination {
                 session_id,
                 folder: chat.path,

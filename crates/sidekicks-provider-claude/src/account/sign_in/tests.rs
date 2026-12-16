@@ -1,5 +1,5 @@
 use std::path::Path;
-use std::sync::{Arc, Weak};
+use std::sync::Weak;
 use std::time::Duration;
 
 use futures::StreamExt as _;
@@ -52,7 +52,7 @@ fn login_stand_in(folder: &Path, address: &str, refuses_first: bool) -> String {
 }
 
 // The legs over a `claude` stand-in running `script`, in an environment holding the person's
-// own browser, a display, every variable that signs in ahead of a home and a refused custom host.
+// own browser, a display, every variable that signs in ahead of a home and a custom host.
 async fn legs_running(root: &Path, script: String) -> ClaudeAccountLegs {
     let programs = root.join("programs");
     tokio::fs::create_dir_all(&programs)
@@ -89,8 +89,12 @@ async fn legs_running(root: &Path, script: String) -> ClaudeAccountLegs {
             "https://sign-in.example.test".to_owned(),
         ),
     ];
-    services.base_environment = Arc::from(base_environment);
-    test_account_legs(&services, Weak::new())
+    // The command appears on PATH after the driver starts, as it does after an install.
+    let login = sidekicks_platforms::LoginEnvironmentSender::new([].into());
+    services.base_environment = sidekicks_platforms::LoginEnvironment::new(&login);
+    let legs = test_account_legs(&services, Weak::new());
+    drop(login.send_replace(base_environment.into()));
+    legs
 }
 
 fn home(root: &Path) -> CredentialHome {
@@ -153,11 +157,15 @@ async fn device_sign_in_prompts_again_without_exposing_credentials() {
             .any(|line| line == format!("BROWSER={NO_BROWSER_OPENER}")),
         "the opener is the no-op browser: {environment}"
     );
+    assert!(
+        environment
+            .lines()
+            .any(|line| { line == "CLAUDE_CODE_CUSTOM_OAUTH_URL=https://sign-in.example.test" })
+    );
     for removed in [
         "CLAUDE_CODE_OAUTH_TOKEN=",
         "ANTHROPIC_API_KEY=",
         "CLAUDE_CODE_OAUTH_REFRESH_TOKEN=",
-        "CLAUDE_CODE_CUSTOM_OAUTH_URL=",
     ] {
         assert!(
             !environment.lines().any(|line| line.starts_with(removed)),

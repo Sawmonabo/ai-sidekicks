@@ -280,6 +280,7 @@ fn folder_read_of(
     provider_account_id: &ProviderAccountId,
 ) -> ClaudeSessionFolderReadRequest {
     ClaudeSessionFolderReadRequest {
+        guest: legs.guest.clone(),
         spawn_environment: legs.spawn_environment.clone(),
         working_directory: legs.working_directory.clone(),
         model: model.to_owned(),

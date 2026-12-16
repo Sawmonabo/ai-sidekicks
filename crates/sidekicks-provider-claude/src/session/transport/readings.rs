@@ -26,6 +26,8 @@ pub(crate) struct ClaudeDraftRead {
 /// and its context reads describe that model, at the session's endpoint.
 #[derive(Clone, Debug)]
 pub(crate) struct ClaudeSessionFolderReadRequest {
+    /// The distribution where this process and its files live.
+    pub(crate) guest: Option<std::sync::Arc<sidekicks_provider::wsl::GuestHome>>,
     /// The process's whole environment.
     pub(crate) spawn_environment: Vec<(String, String)>,
     /// The session's working folder, absolute.

@@ -267,6 +267,8 @@ pub(crate) struct StepContext {
     pub(crate) permission_level: PermissionLevel,
     /// The folder the run works in.
     pub(crate) working_folder: PathBuf,
+    /// Where this step runs and resolves local paths.
+    pub(crate) place: Option<sidekicks_contracts::place::Place>,
     /// The attached project whose server bindings this step may use.
     pub(crate) project: Option<sidekicks_contracts::project::ProjectId>,
     /// The workflow's provider as the run started, whose sandbox and shell its command steps use;
@@ -339,6 +341,8 @@ pub(crate) struct StepContextParts {
     pub(crate) permission_level: PermissionLevel,
     /// The folder the run works in.
     pub(crate) working_folder: PathBuf,
+    /// Where this step runs and resolves local paths.
+    pub(crate) place: Option<sidekicks_contracts::place::Place>,
     /// The attached project whose server bindings this step may use.
     pub(crate) project: Option<sidekicks_contracts::project::ProjectId>,
     /// The workflow's provider as the run started, whose sandbox and shell its command steps use;
@@ -414,6 +418,7 @@ impl StepContext {
             loop_batch,
             permission_level,
             working_folder,
+            place,
             project,
             provider,
             environment_rows,
@@ -449,6 +454,7 @@ impl StepContext {
             loop_batch,
             permission_level,
             working_folder,
+            place,
             project,
             provider,
             environment_rows,
@@ -662,6 +668,7 @@ impl StepContext {
                 provider: self.provider.clone(),
                 permission_level: self.permission_level,
                 working_folder,
+                place: self.place.clone(),
                 cancel: cancel.clone(),
                 redaction: Arc::clone(&self.redaction),
                 environment_rows: Arc::clone(&self.environment_rows),
@@ -672,8 +679,10 @@ impl StepContext {
             .await
             .map_err(process_failure)?;
         self.mark_progress();
-        let observation = if let Some(ticket) = &self.admission {
-            ticket.observe_process_peak(process.process_id()).await
+        let observation = if let (Some(ticket), Some(process_id)) =
+            (&self.admission, process.local_process_id())
+        {
+            ticket.observe_process_peak(process_id).await
         } else {
             Ok(())
         };
@@ -811,6 +820,7 @@ pub(crate) fn test_step_context(
         loop_batch: None,
         permission_level: PermissionLevel::Ask,
         working_folder: PathBuf::from("/workspace"),
+        place: None,
         project: None,
         environment_rows: Arc::from([]),
         provider: Some(

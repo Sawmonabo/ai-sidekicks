@@ -212,7 +212,15 @@ pub(super) async fn start_codex_service(
         }
     }?;
     if started.process.is_none() {
-        service.set_native_command(resolve_joined_native_command(&executable).await);
+        let command = if executable.guest.is_some() {
+            Some(CodexNativeCommand::of(
+                executable.start.program.clone(),
+                &executable.start,
+            ))
+        } else {
+            resolve_joined_native_command(&executable).await
+        };
+        service.set_native_command(command);
     }
     Ok(started)
 }
@@ -252,17 +260,34 @@ async fn start_relayed_service(
     let executor_launch = compose_codex_native_launch(
         &service.dependencies().data_folder,
         executable,
-        compose_codex_executor_arguments(&service.home().kind),
+        compose_codex_executor_arguments(if executable.guest.is_some() {
+            &CodexHomeKind::Switching
+        } else {
+            &service.home().kind
+        }),
     )
     .await?
     .launch;
-    let environment_add = relay.start(executor_launch.into_command()).await?;
-    let started = start_account_home_service(service, launch, cancel, executable).await?;
+    let environment_add = relay
+        .start(executor_launch, executable.guest.as_deref())
+        .await?;
+    let started = if executable.guest.is_some() {
+        start_own_child_service(service, launch, cancel, executable).await?
+    } else {
+        start_account_home_service(service, launch, cancel, executable).await?
+    };
     let readied = async {
         started
             .connection
             .request(ENVIRONMENT_ADD_METHOD, &environment_add)
             .await?;
+        if executable.guest.is_some() {
+            return service
+                .dependencies()
+                .switching
+                .hand_at_start(service, &started.connection)
+                .await;
+        }
         match &service.home().kind {
             CodexHomeKind::Switching => {
                 service
@@ -346,22 +371,33 @@ async fn start_own_child_service(
     cancel: &CancellationToken,
     executable: &ResolvedProviderExecutable,
 ) -> Result<StartedService, StartFailure> {
-    // Its home exports nothing, so the launch carries no token.
-    let (process_launch, _no_bearer) = compose_launch(
-        service,
-        executable,
-        service.launch_config_overrides(),
-        service.socket_path(),
-    )
-    .await?;
+    let mut overrides = service.launch_config_overrides();
+    let hooks = service.hook_commands();
+    if let Some(commands) = &hooks {
+        overrides.extend(commands.config_overrides());
+    }
+    let (process_launch, telemetry) =
+        compose_launch(service, executable, overrides, service.socket_path()).await?;
     let dependencies = service.dependencies();
-    let managed = start_managed_codex_service(
-        &dependencies.spawner,
-        &dependencies.child_records,
-        process_launch,
-    )
-    .await
-    .map_err(|error| start_failed("The Codex service could not be started.", error))?;
+    let managed = if let Some(guest) = &executable.guest {
+        let child = sidekicks_provider::wsl::launch(
+            &dependencies.spawner,
+            &guest.place,
+            process_launch.into_guest(),
+            None,
+        )
+        .await
+        .map_err(|error| start_failed("The Codex service could not be started.", error))?;
+        crate::service::process::ManagedCodexService::from_guest(child, telemetry)
+    } else {
+        start_managed_codex_service(
+            &dependencies.spawner,
+            &dependencies.child_records,
+            process_launch,
+        )
+        .await
+        .map_err(|error| start_failed("The Codex service could not be started.", error))?
+    };
     let opened = connect(
         service,
         service.socket_path(),
@@ -375,8 +411,27 @@ async fn start_own_child_service(
     let started = async {
         let (connection, reply) = opened?;
         let version = read_service_version(&reply, executable)?;
-        let physical_socket = read_physical_socket(service.socket_path()).await?;
-        if let CodexHomeKind::ApiKeyAccount(provider_account_id) = &service.home().kind {
+        if let Some(commands) = &hooks {
+            crate::service::trust::trust_codex_daemon_hooks(&connection, commands).await?;
+        }
+        let physical_socket = if executable.guest.is_some() {
+            service.socket_path().to_owned()
+        } else {
+            read_physical_socket(service.socket_path()).await?
+        };
+        if executable.guest.is_some()
+            && service.kind() == CodexServiceKind::Transient
+            && !service.uses_mounted_home()
+            && matches!(service.home().kind, CodexHomeKind::Account(_))
+        {
+            dependencies
+                .switching
+                .hand_at_start(service, &connection)
+                .await?;
+        }
+        if (executable.guest.is_none() || service.kind() == CodexServiceKind::Transient)
+            && let CodexHomeKind::ApiKeyAccount(provider_account_id) = &service.home().kind
+        {
             hand_api_key(service, &connection, provider_account_id).await?;
         }
         Ok::<_, CodexError>((connection, version, physical_socket))
@@ -461,7 +516,7 @@ pub(super) async fn join_former_service(
         CodexServiceKind::Terminal => Some(
             read_terminal_service_hooks(
                 dependencies.dispatches_hook_mode,
-                dependencies.session_shell_kind,
+                (dependencies.session_shell_kind)(),
             )
             .map_err(|error| {
                 start_failed("The daemon's hook commands could not be composed.", error)
@@ -637,12 +692,39 @@ async fn compose_launch(
         .telemetry_target
         .port()
         .map(Arc::as_ref);
-    let switches = compose_telemetry_switches(service, target).map_err(|error| {
-        start_failed(
-            "The Codex service's telemetry token could not be minted.",
-            error,
+    let listener = if let (Some(guest), Some(target)) = (&executable.guest, target)
+        && service.kind() == CodexServiceKind::Account
+    {
+        Some(
+            sidekicks_provider::wsl::ProviderLoopback::open(
+                &service.dependencies().spawner,
+                &guest.place,
+                target.port(),
+            )
+            .await
+            .map_err(|error| {
+                start_failed("The Codex telemetry listener could not start.", error)
+            })?,
         )
-    })?;
+    } else {
+        None
+    };
+    let forwarded = listener.as_ref().zip(target).map(|(listener, target)| {
+        sidekicks_provider::pricing::receiver::TelemetryTarget::new(
+            listener.port(),
+            Arc::clone(target.bearers()),
+        )
+    });
+    let mut switches =
+        compose_telemetry_switches(service, forwarded.as_ref().or(target)).map_err(|error| {
+            start_failed(
+                "The Codex service's telemetry token could not be minted.",
+                error,
+            )
+        })?;
+    if let Some(export) = switches.launch.as_mut() {
+        export.listener = listener;
+    }
     crate::plugins::accounts::prepare(service).await?;
     let privacy = read_codex_privacy(&service.dependencies().personal_home).await;
     let mut config_overrides = switches.config_overrides;
@@ -672,6 +754,29 @@ pub(crate) async fn compose_codex_native_launch(
     executable: &ResolvedProviderExecutable,
     arguments: Vec<String>,
 ) -> Result<CodexNativeLaunch, CodexError> {
+    if let Some(guest) = &executable.guest {
+        let program = executable.start.program.clone();
+        let working_folder = PathBuf::from(
+            sidekicks_platforms::PathRules::NATIVE
+                .posix_form(&guest.data.join(CODEX_SERVICE_WORKING_FOLDER)),
+        );
+        tokio::fs::create_dir_all(guest.host_path(&working_folder))
+            .await
+            .map_err(|error| CodexError::Transport {
+                detail: "The Codex service's folder could not be made.".to_owned(),
+                cause: Some(Box::new(error)),
+            })?;
+        return Ok(CodexNativeLaunch {
+            command: CodexNativeCommand::of(program.clone(), &executable.start),
+            launch: CodexProcessLaunch {
+                distribution: Some(guest.place.clone()),
+                program,
+                arguments,
+                environment: executable.environment.clone(),
+                working_folder,
+            },
+        });
+    }
     let native = resolve_native_program_off_thread(executable)
         .await
         .map_err(|error| CodexError::Transport {
@@ -690,6 +795,7 @@ pub(crate) async fn compose_codex_native_launch(
     })?;
     Ok(CodexNativeLaunch {
         launch: CodexProcessLaunch {
+            distribution: None,
             program: native.program,
             arguments: launch_arguments,
             environment,

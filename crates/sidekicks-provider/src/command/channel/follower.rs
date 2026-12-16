@@ -1,16 +1,15 @@
 //! The lifetime of a command channel's follower and the folder it watches.
 
 use std::io::{self, ErrorKind};
-use std::sync::Arc;
 
 use tokio::sync::Mutex;
 use tokio::task::JoinHandle;
 
-use super::CommandChannel;
+use super::endpoint::CommandEndpoint;
 
 /// Owns a running channel follower and closes its folder once the watch has stopped.
 pub struct CommandChannelFollower {
-    channel: Arc<CommandChannel>,
+    channel: CommandEndpoint,
     shutdown: Mutex<Shutdown>,
 }
 
@@ -21,7 +20,7 @@ struct Shutdown {
 
 impl CommandChannelFollower {
     /// Takes ownership of the channel's folder shutdown and its follower, if one has started.
-    pub fn new(channel: Arc<CommandChannel>, follower: Option<JoinHandle<()>>) -> Self {
+    pub fn new(channel: CommandEndpoint, follower: Option<JoinHandle<()>>) -> Self {
         Self {
             channel,
             shutdown: Mutex::new(Shutdown {

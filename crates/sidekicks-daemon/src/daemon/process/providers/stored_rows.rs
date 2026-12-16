@@ -62,7 +62,14 @@ async fn apply_row_values(registry: &ProviderRegistry, stored: &ProviderSettingV
             let mut values = defaults.remove(&row_id).map_or_default(placed_values);
             let stored_row = stored_rows.get(&row_id).cloned();
             for (place, value) in stored_row.map_or_default(placed_values) {
-                match values.iter_mut().find(|(placed, _)| *placed == place) {
+                // A distribution applies its rows only once its own command is checked.
+                // Starting the native daemon must leave a stopped distribution asleep.
+                if matches!(place, Some(Place::Wsl(_))) {
+                    continue;
+                }
+                match values.iter_mut().find(|(placed, _)| {
+                    sidekicks_provider::installation::same_place(placed.as_ref(), place.as_ref())
+                }) {
                     Some(placed) => placed.1 = value,
                     None => values.push((place, value)),
                 }

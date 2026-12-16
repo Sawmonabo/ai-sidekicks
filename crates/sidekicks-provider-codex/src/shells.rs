@@ -5,11 +5,13 @@
 //! ultimate fallback. Codex never reads `SHELL` for it.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
+
+use sidekicks_std::mutex_lock::lock;
 
 use sidekicks_platforms::{
-    FALLBACK_LINE_SHELLS, LINE_SHELL_PROGRAMS, ULTIMATE_FALLBACK_LINE_SHELL, find_executables,
-    login_shell,
+    FALLBACK_LINE_SHELLS, LINE_SHELL_PROGRAMS, LoginEnvironment, ULTIMATE_FALLBACK_LINE_SHELL,
+    find_executables, login_shell,
 };
 
 /// A kind of shell Codex runs lines in, which decides how it hands the shell a line.
@@ -27,7 +29,46 @@ pub(crate) enum CodexShellKind {
     Cmd,
 }
 
-/// The shells Codex runs a session's lines and hooks with, read once per driver.
+/// Shells available for new commands and sessions, resolved once per login environment.
+pub(crate) struct CodexShellLookup {
+    environment: LoginEnvironment,
+    last: Mutex<Option<ShellSelection>>,
+}
+
+struct ShellSelection {
+    login: Weak<[(String, String)]>,
+    shells: Arc<CodexShells>,
+}
+
+impl CodexShellLookup {
+    /// Defers the filesystem search until the first command needs a shell.
+    pub(crate) fn new(environment: LoginEnvironment) -> Self {
+        Self {
+            environment,
+            last: Mutex::new(None),
+        }
+    }
+
+    /// Keeps a running session's shell paths intact when a later launch sees a new PATH.
+    pub(crate) fn snapshot(&self) -> Arc<CodexShells> {
+        let mut last = lock(&self.last);
+        let environment = self.environment.snapshot();
+        let login = Arc::downgrade(&environment);
+        if let Some(selection) = last.as_ref()
+            && selection.login.ptr_eq(&login)
+        {
+            return Arc::clone(&selection.shells);
+        }
+        let shells = Arc::new(read_codex_shells(&environment));
+        *last = Some(ShellSelection {
+            login,
+            shells: Arc::clone(&shells),
+        });
+        shells
+    }
+}
+
+/// The shells Codex runs a session's lines and hooks with.
 #[derive(Clone, Debug)]
 pub(crate) struct CodexShells {
     /// The kind of the session's shell, which runs the session's hook commands.

@@ -269,6 +269,12 @@ impl RunInboundDispatch {
             reroute_leg,
             piece_of,
         } = append;
+        if let SessionEvent::SessionGoalUpdated(goal) = event {
+            let receipt = self.engine.append_goal_update(goal).await?;
+            return Ok(InboundOutcome::Appended {
+                event_id: receipt.id,
+            });
+        }
         let piece_run_id = piece_of
             .as_ref()
             .map(|piece| piece.absorbed.run_id.unwrap_or(piece.binding.run_id));

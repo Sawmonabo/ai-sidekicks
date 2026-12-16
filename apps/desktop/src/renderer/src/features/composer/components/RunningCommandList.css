@@ -70,3 +70,14 @@
 .meridian-working-line__mark[data-state="inProgress"] {
   color: var(--meridian-accent-text);
 }
+
+.meridian-working-line__warning {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+
+.meridian-working-line__update {
+  font-size: var(--meridian-text-xs);
+  color: var(--meridian-text-faint);
+  overflow-wrap: anywhere;
+}

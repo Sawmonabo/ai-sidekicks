@@ -453,6 +453,12 @@ impl ClaudeDriver {
     /// and leaves each session's runs for the stop's own settle. A session still coming up or
     /// going down at the deadline is left to the process stop, which ends its process too.
     pub(crate) async fn shutdown(&self, intent: DaemonStopIntent, deadline: Instant) {
+        if timeout_at(deadline, self.terminal_plugin.shutdown())
+            .await
+            .is_err()
+        {
+            tracing::warn!("a Claude Code plugin command was still ending at shutdown");
+        }
         // No exported request is filed from here on, as no stream prices one either.
         if timeout_at(deadline, self.exports.stop()).await.is_err() {
             tracing::warn!(

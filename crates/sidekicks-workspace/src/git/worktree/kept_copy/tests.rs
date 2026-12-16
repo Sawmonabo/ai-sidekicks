@@ -76,7 +76,7 @@ async fn a_tree_on_a_branch_is_kept_at_the_commit_its_branch_names_as_the_record
         trace.to_str().expect("the scratch folder's path is text"),
     )]);
     let removed_worktree_id = new_removed_worktree_id();
-    let kept_folder = kept_folder_for(&tree, &removed_worktree_id);
+    let kept_folder = kept_folder_for(&tree, None, &removed_worktree_id);
     let copy = WorktreeCopy::Removing {
         worktree_id: tree.id,
         project_id: ProjectId::new(&fixture.mount).expect("the project's id"),

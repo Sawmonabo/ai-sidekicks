@@ -26,7 +26,7 @@ use crate::transport::connection::CodexAppServerConnection;
 const RULE_EVALUATION_WAIT_MARGIN: Duration = Duration::from_secs(1);
 
 /// One folder whose `rules/` Codex reads rule files from, as one enabled config layer names it.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) struct CodexRuleFolder {
     /// The layer's folder: a system or user layer's file's folder, a project layer's `.codex`.
     pub(super) folder: PathBuf,
@@ -36,7 +36,7 @@ pub(crate) struct CodexRuleFolder {
 
 /// Which of Codex's config layers a rule folder is in: the system's, which Codex reads for every
 /// home, a Codex home's, or a project's.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(super) enum RuleFileOrigin {
     /// The system layer's.
     System,

@@ -5,18 +5,18 @@ import { recordRejectedRequest } from "#renderer/lib/diagnostic-capture/rejected
 import { refuse, type Refusal } from "#renderer/lib/refusal/contract.js";
 import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
 
-/**
- * `What's new`: hands a provider's release notes address to the system browser, with the refusal
- * beside it when the browser could not be reached.
- */
-export function ReleaseNotesButton(props: { readonly address: string }): React.JSX.Element {
+/** Opens the provider's release notes in the system browser, with any refusal beside the link. */
+export function ReleaseNotesButton(props: {
+  readonly address: string;
+  readonly className?: string;
+}): React.JSX.Element {
   const bridge = usePlatformBridge();
   const [refusal, setRefusal] = useState<Refusal | undefined>(undefined);
   return (
     <>
       <button
         type="button"
-        className="meridian-attention__link"
+        className={props.className ?? "meridian-clickable-word"}
         onClick={() => {
           setRefusal(undefined);
           // The rejection's own message crosses IPC with the channel's name in it, so it goes to

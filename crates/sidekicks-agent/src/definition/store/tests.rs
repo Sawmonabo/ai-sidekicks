@@ -61,6 +61,7 @@ impl StoreHarness {
 
 fn global(origin: DefinitionOrigin) -> DefinitionPlace {
     DefinitionPlace {
+        distribution: None,
         origin,
         project_id: None,
     }
@@ -363,7 +364,11 @@ async fn a_moved_provider_file_reattaches_once_and_only_its_current_path_is_dele
     ));
     harness
         .store
-        .delete(created.definition_id)
+        .delete(
+            &sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+                .expect("test spawner"),
+            created.definition_id,
+        )
         .await
         .expect("the definition is deleted");
 

@@ -1,0 +1,281 @@
+//! Provider work carried by the distribution's server. Only the native daemon opens the store.
+//! A child sees the distribution's environment and home and the mounted sign-in folder.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_platforms::wsl::{self, Operation, WslStream};
+use sidekicks_platforms::{PathRules, Spawner};
+
+use crate::driver::{ProviderDescriptor, ProviderDescriptorLookup};
+
+mod command;
+mod home;
+mod loopback;
+mod process;
+mod socket;
+mod watch;
+pub use watch::wait_for_change;
+
+pub use command::{executable, inspect, run_installer};
+pub use home::{
+    DistributionHomes, GuestAccount, GuestHome, account_guest, prepare_home, session_distribution,
+    session_guest,
+};
+pub use loopback::ProviderLoopback;
+pub use process::{GuestChild, GuestCommand, GuestFile, launch};
+
+/// Starts a driver-owned loopback endpoint for a local measurement. It lives until the
+/// caller finishes or the private stream closes.
+pub type GuestCalibration = fn(WslStream) -> futures::future::BoxFuture<'static, io::Result<()>>;
+
+/// One operation on the provider channel. Secrets travel only on the open child stream.
+#[derive(Serialize, Deserialize)]
+pub enum Request {
+    /// Read the provider's actual build and version through the distribution's search path.
+    Inspect {
+        /// The provider's registered descriptor.
+        provider: ProviderId,
+        /// The override on this distribution's own row.
+        command: Option<String>,
+    },
+    /// Observe the command only while its guest is already up.
+    Watch {
+        /// The driver whose command to watch.
+        provider: ProviderId,
+        /// The person's override.
+        command: Option<String>,
+        /// The last resolved target in the distribution.
+        target: Option<PathBuf>,
+    },
+    /// Run an installer or update command as the signed-in user.
+    Install {
+        /// The provider whose credential variables must stay out of the installer.
+        provider: ProviderId,
+        /// The provider's installer.
+        program: String,
+        /// Its literal arguments.
+        arguments: Vec<String>,
+        /// The provider's non-interactive overrides.
+        environment: Vec<(String, String)>,
+    },
+    /// Resolve an account's local home or a short-lived provider read.
+    Prepare {
+        /// The server's distribution, retained by the launch.
+        place: WslPlace,
+        /// The provider whose home conventions apply.
+        provider: ProviderId,
+        /// An account running in this place, absent for an unauthenticated probe.
+        account: Option<ProviderAccountId>,
+    },
+    /// Resolve the actual executable after the driver applied its launch policy.
+    Resolve {
+        /// The provider whose installer paths are searched.
+        provider: ProviderId,
+        /// The command override, when one is set.
+        command: Option<String>,
+        /// The provider's switches for an update-free version check.
+        version_arguments: Vec<String>,
+    },
+    /// Spawn a provider child whose input, output and lifetime travel on this stream.
+    Launch,
+    /// Measure a provider against its own test endpoint in the guest.
+    Calibration {
+        /// The driver supplying the endpoint.
+        provider: ProviderId,
+    },
+    /// A local command channel or a request to a wrapper it has admitted.
+    Commands,
+    /// Read the service socket while holding its provider's optional start lock.
+    ServiceSocket {
+        /// The guest socket to inspect.
+        socket: PathBuf,
+        /// The whole-file lock and maximum acquisition time for a start, absent on a redial.
+        lock: Option<(PathBuf, std::time::Duration)>,
+    },
+    /// Own a local listener for a single authenticated provider endpoint.
+    Listen,
+    /// Carry one local connection to that endpoint.
+    Accept {
+        /// A listener created and still held by this server.
+        port: u16,
+    },
+    /// Dial the service on the same distribution's Unix socket.
+    Connect {
+        /// The provider served on the authenticated channel.
+        provider: ProviderId,
+        /// The service's socket path inside the distribution.
+        socket: PathBuf,
+        /// Wait only when the caller just launched this service.
+        wait_for_listener: bool,
+    },
+}
+
+impl Operation for Request {
+    const SERVICE: &'static str = "provider";
+}
+
+/// Handles a request on the distribution's side. A failed request returns the local error.
+pub async fn serve(
+    spawner: &Spawner,
+    arguments: Value,
+    mut stream: WslStream,
+    descriptors: ProviderDescriptorLookup,
+    refresh: impl Future<Output = io::Result<()>> + Send,
+) -> io::Result<()> {
+    let descriptor = |provider: &ProviderId| {
+        descriptors(provider.as_str())
+            .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "unknown provider"))
+    };
+    match serde_json::from_value(arguments)? {
+        Request::Inspect { provider, command } => {
+            let reading = command::read_build(spawner, descriptor(&provider)?, command).await?;
+            stream.reply(&reading).await
+        }
+        Request::Watch {
+            provider,
+            command,
+            target,
+        } => watch::observe(spawner, stream, descriptor(&provider)?, command, target).await,
+        Request::Install {
+            provider,
+            program,
+            arguments,
+            environment,
+        } => {
+            command::execute(
+                spawner,
+                stream,
+                descriptor(&provider)?,
+                &program,
+                &arguments,
+                environment,
+                refresh,
+            )
+            .await
+        }
+        Request::Prepare {
+            place,
+            provider,
+            account,
+        } => {
+            let home = home::resolve(spawner, place, descriptor(&provider)?, account).await?;
+            stream.reply(&home).await
+        }
+        Request::Resolve {
+            provider,
+            command,
+            version_arguments,
+        } => {
+            let environment = stream.read_reply().await?;
+            let resolved = command::executable(
+                spawner,
+                descriptor(&provider)?,
+                command,
+                environment,
+                &version_arguments,
+            )
+            .await?;
+            stream
+                .reply(&resolved.map(|build| {
+                    (
+                        build.requested_command,
+                        build.resolved_executable_path,
+                        build.environment,
+                    )
+                }))
+                .await
+        }
+        Request::Launch => process::serve(spawner, stream).await,
+        Request::Calibration { provider } => {
+            let serve = descriptor(&provider)?
+                .guest_calibration
+                .ok_or(io::ErrorKind::Unsupported)?;
+            serve(stream).await
+        }
+        Request::Commands => crate::command::channel::guest::serve(spawner, stream).await,
+        Request::ServiceSocket { socket, lock } => socket::inspect(&socket, lock, stream).await,
+        Request::Listen => loopback::listen(stream).await,
+        Request::Accept { port } => loopback::accept(stream, port).await,
+        Request::Connect {
+            socket,
+            provider,
+            wait_for_listener,
+        } => {
+            let provider = descriptor(&provider)?;
+            let service = if wait_for_listener {
+                socket::dial_when_listening(&socket, &mut stream).await?
+            } else {
+                sidekicks_platforms::connect_unix_domain_socket(&socket).await?
+            };
+            let (mut service, _hold) =
+                sidekicks_ipc::caller_process::provider_services::guest_services()
+                    .hold_serving(provider.id, service)
+                    .await
+                    .map_err(io::Error::other)?;
+            stream.reply(&()).await?;
+            tokio::io::copy_bidirectional(&mut stream, &mut service).await?;
+            Ok(())
+        }
+    }
+}
+
+/// Checks for a listener without waiting for it to appear. Where requested, the stream holds
+/// the provider's lock across the check and the subsequent start until the caller drops it.
+pub async fn inspect_socket(
+    spawner: &Spawner,
+    place: &WslPlace,
+    socket: &Path,
+    lock: Option<(PathBuf, std::time::Duration)>,
+) -> io::Result<(bool, WslStream)> {
+    let mut stream = wsl::open(
+        spawner,
+        place,
+        &Request::ServiceSocket {
+            socket: socket.to_owned(),
+            lock,
+        },
+    )
+    .await?;
+    Ok((stream.read_reply().await?, stream))
+}
+
+/// Dials a Linux provider service through its local Unix socket. No TCP port is exposed.
+pub async fn connect(
+    spawner: &Spawner,
+    place: &WslPlace,
+    provider: &ProviderDescriptor,
+    socket: &Path,
+    wait_for_listener: bool,
+) -> io::Result<WslStream> {
+    let mut stream = wsl::open(
+        spawner,
+        place,
+        &Request::Connect {
+            provider: provider.provider_id(),
+            socket: socket.to_owned(),
+            wait_for_listener,
+        },
+    )
+    .await?;
+    stream.read_reply::<()>().await?;
+    Ok(stream)
+}
+
+fn user_home(environment: &[(String, String)]) -> io::Result<&Path> {
+    PathRules::Posix
+        .environment_value(environment, "HOME")
+        .map(Path::new)
+        .filter(|path| path.is_absolute())
+        .ok_or_else(|| {
+            io::Error::new(
+                io::ErrorKind::InvalidData,
+                "no home in the login environment",
+            )
+        })
+}

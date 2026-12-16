@@ -2,12 +2,19 @@
 //! session's live process and what its processes showed, never starting one.
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::inspector::{
-    SessionHookListResponse, SessionMemoryEntry, SessionMemoryEntryKind, SessionMemoryHomeScope,
-    SessionMemoryReadResponse,
+    SessionAutoMemoryAppliesAt, SessionAutoMemoryUpdateResponse, SessionHookListResponse,
+    SessionMemoryEntry, SessionMemoryEntryKind, SessionMemoryHomeScope, SessionMemoryReadResponse,
 };
+use sidekicks_platforms::PathRules;
+use sidekicks_provider::driver::agent_run::memory::DISABLE_AGENT_MEMORY;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::driver::session_inspector::InspectedSession;
+use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
+use sidekicks_provider::driver::session_inspector::{InspectedSession, UpdateAutoMemoryParams};
+use sidekicks_std::mutex_lock::lock;
+
+use crate::session::transport::control::{ClaudeControlRequest, ClaudeFlagSettings};
 
 use super::{ClaudeDriver, internal};
 use crate::DESCRIPTOR;
@@ -21,7 +28,6 @@ impl ClaudeDriver {
     /// memory` switch as Claude Code answered it. A live process's context is read again first,
     /// joining a read under way. Fails as the account's folders or the config folder's path cannot
     /// be read.
-    #[expect(dead_code, reason = "the driver interface's memory read calls it")]
     pub(crate) async fn read_session_memory(
         &self,
         session: &InspectedSession,
@@ -31,12 +37,14 @@ impl ClaudeDriver {
         if let Some(parts) = parts
             && let Some(live) = parts.slots().live_session(session_id)
         {
-            parts
-                .establishment
-                .task_services
-                .context_readings
-                .read_for_opening(&live)
-                .await;
+            let establishment = &parts.establishment;
+            tokio::join!(
+                establishment
+                    .task_services
+                    .context_readings
+                    .read_for_opening(&live),
+                establishment.inspector_reads.retry_unread_memory(&live),
+            );
         }
         let kept = match parts {
             Some(parts) => {
@@ -91,10 +99,83 @@ impl ClaudeDriver {
         })
     }
 
+    /// Applies a switch through Claude Code's live settings and reads its own answer back.
+    /// Fails if the process refuses the update or cannot be reached during a restart.
+    pub(crate) async fn update_auto_memory(
+        &self,
+        params: &UpdateAutoMemoryParams,
+    ) -> Result<SessionAutoMemoryUpdateResponse, DriverError> {
+        let session_id = params.session.session_id;
+        let switch = if params.is_rollback {
+            params.session.auto_memory
+        } else {
+            Some(params.is_enabled)
+        };
+        let mut response = SessionAutoMemoryUpdateResponse {
+            session_id,
+            enabled: switch.unwrap_or_default(),
+            applies_at: SessionAutoMemoryAppliesAt::Now,
+        };
+        match self.session_process_state(session_id) {
+            SessionProcessState::Down | SessionProcessState::StoppedAfterCrashLoop => {
+                return Ok(response);
+            }
+            SessionProcessState::Live | SessionProcessState::Restarting => {
+                response.applies_at = SessionAutoMemoryAppliesAt::NextTurn;
+            }
+        }
+        let parts = self.parts()?;
+        let reads = &parts.establishment.inspector_reads;
+        parts.restarts.settle(session_id).await?;
+        while let Some(live) = parts.slots().live_session(session_id) {
+            // Finish startup's dialog first, so its reply cannot replace the changed value.
+            drop(reads.kept_memory(session_id).await);
+            if let Some(enabled) = switch.or_else(|| reads.initial_memory(&live)) {
+                live.channel
+                    .send_control_request(ClaudeControlRequest::ApplyFlagSettings {
+                        settings: ClaudeFlagSettings {
+                            auto_memory_enabled: Some(enabled),
+                            ..ClaudeFlagSettings::default()
+                        },
+                    })
+                    .await?;
+            }
+            let legs = &live.spawn_bound_legs;
+            let inherits_switch = PathRules::NATIVE
+                .environment_value(&legs.spawn_environment, DISABLE_AGENT_MEMORY)
+                .is_some();
+            let sandboxed = lock(&live.settings)
+                .execution_posture
+                .as_ref()
+                .is_some_and(|posture| posture.permission_level() == PermissionLevel::Sandboxed);
+            // A live setting cannot replace startup prompts, restore inherited defaults or
+            // revoke the launch-time sandbox grants.
+            let needs_relaunch = switch.is_none()
+                || (switch != legs.auto_memory
+                    && (legs.uses_agent_memory()
+                        || inherits_switch
+                        || (sandboxed
+                            && (switch == Some(false)) != legs.memory_folders.is_empty())));
+            reads.ask_auto_memory(&live, switch, needs_relaunch).await;
+            if parts
+                .slots()
+                .live_session(session_id)
+                .is_some_and(|current| std::sync::Arc::ptr_eq(&current, &live))
+            {
+                parts
+                    .establishment
+                    .task_services
+                    .ignored_settings
+                    .read_again(session_id);
+                break;
+            }
+        }
+        Ok(response)
+    }
+
     /// The session's Hooks section: the listing its last process gave after its start, waiting
     /// only while that listing is under way; never a listing of its own. Fails when that process
     /// listed nothing the daemon could read.
-    #[expect(dead_code, reason = "the driver interface's hooks read calls it")]
     pub(crate) async fn list_session_hooks(
         &self,
         session: &InspectedSession,

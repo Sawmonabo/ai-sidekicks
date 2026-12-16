@@ -16,6 +16,7 @@ use reqwest::header::{
 };
 use secrecy::SecretString;
 use serde::Deserialize;
+use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::mcp_server::address::{ServerAddressIdentity, read_server_address};
 use sidekicks_provider::lenient_json::{LenientList, read_lenient};
 use sidekicks_provider::lenient_object;
@@ -25,8 +26,8 @@ use tokio::time::Instant;
 use zeroize::Zeroizing;
 
 use crate::account::credentials::{
-    ClaudeAiSignIn, ClaudeCustomSignInBase, ClaudeSignInReader, ClaudeSignInReading,
-    is_claude_api_key_approved, read_custom_sign_in_base,
+    CUSTOM_SIGN_IN_HOST_VARIABLE, ClaudeAiSignIn, ClaudeSignInReader, ClaudeSignInReading,
+    is_claude_api_key_approved,
 };
 use crate::mcp::connectors::list_fetch::{
     ClaudeConnectorFetchSettings, does_api_key_need_approval, skips_connector_fetch,
@@ -169,8 +170,8 @@ impl ClaudeOrganizationMarks {
     /// the build `build_version` reads it. Not fetched, and not
     /// read, where Claude Code skips its own fetch for the environment, the settings, an approved
     /// API key, an absent sign-in or its scopes; unread, with the reason logged at debug, where
-    /// its sign-in cannot be read, the build reported no version, the account names a host Claude
-    /// Code refuses, or the list cannot be read.
+    /// its sign-in cannot be read, the build reported no version, the destination cannot be
+    /// trusted with the account token, or the list cannot be read.
     pub(crate) async fn read(
         &self,
         environment: &[(String, String)],
@@ -204,7 +205,7 @@ impl ClaudeOrganizationMarks {
         let Some(base) = claude_api_base(environment) else {
             return ClaudeConnectorListReading::Unread;
         };
-        self.read_list(&base, &sign_in, build_version).await.map_or(
+        self.read_list(base, &sign_in, build_version).await.map_or(
             ClaudeConnectorListReading::Unread,
             ClaudeConnectorListReading::Read,
         )
@@ -292,17 +293,22 @@ async fn build_http_client() -> Result<reqwest::Client, reqwest::Error> {
     outbound_client_builder(IDLE_CONNECTIONS_PER_HOST).build()
 }
 
-/// The API host the account's Claude Code reads its connector list from: its approved custom host,
-/// its trailing `/` dropped, else the default. `None`, logged, where it names a host Claude Code
-/// refuses.
-pub(crate) fn claude_api_base(environment: &[(String, String)]) -> Option<String> {
-    match read_custom_sign_in_base(environment) {
-        ClaudeCustomSignInBase::Unset => Some(CLAUDE_API_BASE.to_owned()),
-        ClaudeCustomSignInBase::Approved(base) => Some(base.to_owned()),
-        ClaudeCustomSignInBase::Refused => {
-            tracing::debug!(
-                "no connector marks read: the account names an API host Claude Code refuses"
-            );
+// A token can predate an environment change or have been pasted. This HTTP client sends it
+// only to trusted service origins, independently of the provider's interactive sign-in.
+fn claude_api_base(environment: &[(String, String)]) -> Option<&str> {
+    let Some(custom) =
+        PathRules::NATIVE.environment_value(environment, CUSTOM_SIGN_IN_HOST_VARIABLE)
+    else {
+        return Some(CLAUDE_API_BASE);
+    };
+    let base = custom.strip_suffix('/').unwrap_or(custom);
+    match base {
+        CLAUDE_API_BASE
+        | "https://beacon.claude-ai.staging.ant.dev"
+        | "https://claude.fedstart.com"
+        | "https://claude-staging.fedstart.com" => Some(base),
+        _ => {
+            tracing::debug!("no connector marks read for an untrusted service origin");
             None
         }
     }

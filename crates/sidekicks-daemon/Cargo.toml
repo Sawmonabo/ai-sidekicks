@@ -13,9 +13,6 @@ ignored = [
   "hkdf",
   # The statements the machine's identity key signs.
   "ed25519-dalek",
-  # The channel to each WSL 2 distribution's WSL server, the daemon the client and the WSL server
-  # the server.
-  "h2",
   # Sealing a push notice to a linked device's push key.
   "web-push-native",
   "x-wing",
@@ -61,7 +58,6 @@ flate2.workspace = true
 flexi_logger.workspace = true
 futures.workspace = true
 getrandom.workspace = true
-h2.workspace = true
 hkdf.workspace = true
 hyper-util.workspace = true
 interprocess.workspace = true

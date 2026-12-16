@@ -29,6 +29,39 @@ pub(crate) async fn read_uncommitted_paths(
     folder: &Path,
     ignored: IgnoredFiles,
 ) -> Result<Vec<PathBuf>, GitError> {
+    let mut paths = Vec::new();
+    visit_changes(git, place, folder, ignored, |path, _| {
+        paths.push(path_from_program_output(path.to_vec()).map_err(GitError::PathText)?);
+        Ok(())
+    })
+    .await?;
+    Ok(paths)
+}
+
+/// Counts each changed file once even when a rename carries both its names.
+pub(crate) async fn count_changes(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+) -> Result<usize, GitError> {
+    let mut count = 0;
+    visit_changes(git, place, folder, IgnoredFiles::LeftOut, |_, original| {
+        if !original {
+            count += 1;
+        }
+        Ok(())
+    })
+    .await?;
+    Ok(count)
+}
+
+async fn visit_changes(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+    ignored: IgnoredFiles,
+    mut visit: impl FnMut(&[u8], bool) -> Result<(), GitError>,
+) -> Result<(), GitError> {
     let ignored = match ignored {
         IgnoredFiles::LeftOut => "--ignored=no",
         IgnoredFiles::Listed => "--ignored=matching",
@@ -48,7 +81,6 @@ pub(crate) async fn read_uncommitted_paths(
             ),
         )
         .await?;
-    let mut paths = Vec::new();
     let mut fields = output.stdout.split(|byte| *byte == 0);
     while let Some(field) = fields.next() {
         // `1` ordinary, `2` renamed or copied (its original path follows in the next field),
@@ -60,8 +92,7 @@ pub(crate) async fn read_uncommitted_paths(
                 let original = fields
                     .next()
                     .ok_or_else(|| malformed("git listed a rename without its original path"))?;
-                paths
-                    .push(path_from_program_output(original.to_vec()).map_err(GitError::PathText)?);
+                visit(original, true)?;
                 last_part(field, 10)?
             }
             Some(b'u') => last_part(field, 11)?,
@@ -70,9 +101,9 @@ pub(crate) async fn read_uncommitted_paths(
             })?,
             Some(_) | None => continue,
         };
-        paths.push(path_from_program_output(path.to_vec()).map_err(GitError::PathText)?);
+        visit(path, false)?;
     }
-    Ok(paths)
+    Ok(())
 }
 
 /// Whether `git status` lists anything in `folder`: a changed, staged or unmerged file, or an

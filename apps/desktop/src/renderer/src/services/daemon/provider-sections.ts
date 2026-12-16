@@ -46,6 +46,7 @@ class ProviderSectionsFollower {
   // The list read in flight, aborted when a newer read replaces it or the feed is released.
   #listRead: AbortController | undefined;
   // The stream can deliver a change after the list was captured but before its reply arrives.
+  #stopped: ProviderSettingsResponse["stoppedDistributions"];
   readonly #updates = new Map<ProviderSection["provider"], ProviderSection>();
 
   public constructor(bridge: PlatformBridge, onFrame: (frame: ProviderSectionsFrame) => void) {
@@ -71,11 +72,16 @@ class ProviderSectionsFollower {
         return release;
       },
       onFrame: (payload) => {
-        const { settings } = payload as ProviderSettingsResponse;
+        const { settings, stoppedDistributions } = payload as ProviderSettingsResponse;
         if (this.#listRead !== undefined) {
           this.#updates.set(settings.provider, settings);
+          this.#stopped = stoppedDistributions;
         } else {
-          this.#onFrame({ kind: "section", section: settings });
+          this.#onFrame({
+            kind: "section",
+            section: settings,
+            ...(stoppedDistributions === undefined ? {} : { stoppedDistributions }),
+          });
         }
       },
       onReopenRefusal: (refusal) => {
@@ -112,7 +118,13 @@ class ProviderSectionsFollower {
     for (const [provider, section] of this.#updates) {
       sections.set(provider, section);
     }
+    const stoppedDistributions =
+      this.#updates.size === 0 ? reply.value.stoppedDistributions : this.#stopped;
     this.#updates.clear();
-    this.#onFrame({ kind: "list", sections: [...sections.values()] });
+    this.#onFrame({
+      kind: "list",
+      sections: [...sections.values()],
+      ...(stoppedDistributions === undefined ? {} : { stoppedDistributions }),
+    });
   }
 }

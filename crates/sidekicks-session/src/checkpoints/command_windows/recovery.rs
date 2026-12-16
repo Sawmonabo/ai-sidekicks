@@ -23,7 +23,7 @@ use sidekicks_workspace::working_folder::read_working_folder;
 
 use super::CommandWindows;
 use super::close::kept_content;
-use super::versions::{WindowChanges, read_window_changes};
+use super::inspection::Inspection;
 use crate::checkpoints::copies::mark_unnamed_keep_session;
 use crate::checkpoints::put_back::PutBackError;
 use crate::checkpoints::schema::{CheckpointVersionContent, CheckpointVersionLeg, NotKeptReason};
@@ -54,6 +54,7 @@ impl CommandWindows {
             })
             .await?;
         let mut plan = FilePlan {
+            place: working.place,
             session_id,
             checkout: working.working_folder,
             checkout_root: working.repository.and_then(|mount| mount.checkout_root),
@@ -94,29 +95,25 @@ impl CommandWindows {
         let compared = snapshots
             .read_turn_changes(place, &input, point.boundary == CheckpointBoundary::Start)
             .await?;
-        let mut reading = read_window_changes(&WindowChanges {
-            checkout_real_path: &compared.root,
-            changes: &compared.changes,
-            linked_shadows: &[],
-            absent_before: &HashSet::new(),
-            after_left_out: &[],
-            recorded: &HashSet::new(),
-        });
+        let mut reading = recorder
+            .inspect(
+                place,
+                Inspection {
+                    checkout: compared.root.clone(),
+                    execution_root: Some(checkout.execution_root),
+                    changes: compared.changes,
+                    ..Inspection::default()
+                },
+            )
+            .await?
+            .reading;
         if !reading.unnamable.is_empty() {
             return Err(PutBackError::Checkout(std::io::Error::other(
                 "The turn contains a path this machine cannot name",
             )));
         }
-        let working = recorder
-            .packing
-            .folder_work()
-            .run_blocking(move || sidekicks_platforms::real_path(&checkout.execution_root))
-            .await??;
-        reading.versions.retain_mut(|version| {
+        for version in &mut reading.versions {
             let path = Path::new(version.path.as_str());
-            if !path.starts_with(&working) {
-                return false;
-            }
             if compared.branch_moved {
                 plan.branch_moved.insert(version.path.clone());
             }
@@ -127,8 +124,7 @@ impl CommandWindows {
             {
                 version.content = super::versions::PlannedContent::NotKept(NotKeptReason::TooLarge);
             }
-            true
-        });
+        }
         let kept = recorder
             .keep_before_images(
                 point.checkpoint_id.as_str(),

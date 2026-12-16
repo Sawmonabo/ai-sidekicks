@@ -12,15 +12,16 @@ use std::time::Duration;
 use rusqlite::types::{Type, Value as SqlValue};
 use rusqlite::{Connection, Row, named_params};
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::{IdError, UuidText, UuidTextForm, mint_uuid_v7};
 use sidekicks_platforms::{EntryIdentity, FileFacts, VolumeId};
 use sidekicks_store::database::statement::{
-    StatementBindings, WriteStatement, nullable_text_binding, text_binding,
+    StatementBindings, WriteStatement, nullable_text_binding, place_value, text_binding,
 };
 use sidekicks_store::database::stored_column::{
-    closed_word, optional_text_column, text_column, unsigned_integer_column,
+    closed_word, optional_text_column, place_column, text_column, unsigned_integer_column,
 };
 
 use crate::checkpoints::schema::NotKeptReason;
@@ -66,10 +67,10 @@ const INSERT_VOLUME_FOLDER_SQL: &str =
   VALUES (@sessionId, @folder, @volumeId)
   ON CONFLICT DO NOTHING";
 
-const INSERT_OWED_FOLDER_SQL: &str =
-    "INSERT INTO checkpoint_owed_folders (folder, volume_id) VALUES (@folder, @volumeId)";
+const INSERT_OWED_FOLDER_SQL: &str = "INSERT INTO checkpoint_owed_folders (folder, volume_id, place) VALUES (@folder, @volumeId, @place)";
 
-const DELETE_OWED_FOLDER_SQL: &str = "DELETE FROM checkpoint_owed_folders WHERE folder = @folder";
+const DELETE_OWED_FOLDER_SQL: &str =
+    "DELETE FROM checkpoint_owed_folders WHERE folder = @folder AND place IS @place";
 
 /// A select of the shadow columns [`shadow_of`] reads, in its order, with `$tail` joined on.
 macro_rules! select_shadows {
@@ -117,18 +118,21 @@ static SESSIONS_WITH_UNUSED_SHADOWS_SQL: LazyLock<String> = LazyLock::new(|| {
 const CLONED_SHADOW_IDS_SQL: &str = "SELECT shadow_id FROM checkpoint_shadows
   WHERE session_id = @sessionId AND clone_path IS NOT NULL";
 
-const VOLUME_FOLDERS_SQL: &str = "SELECT folder, volume_id FROM checkpoint_volume_folders
-  WHERE session_id = @sessionId ORDER BY folder";
+const VOLUME_FOLDERS_SQL: &str = "SELECT volumes.folder, volumes.volume_id, sessions.place
+  FROM checkpoint_volume_folders AS volumes LEFT JOIN sessions ON sessions.id = volumes.session_id
+  WHERE volumes.session_id = @sessionId ORDER BY volumes.folder";
 
-const EVERY_VOLUME_FOLDER_SQL: &str = "SELECT folder, volume_id, session_id
-  FROM checkpoint_volume_folders ORDER BY session_id, folder";
+const EVERY_VOLUME_FOLDER_SQL: &str =
+    "SELECT volumes.folder, volumes.volume_id, sessions.place, volumes.session_id
+  FROM checkpoint_volume_folders AS volumes LEFT JOIN sessions ON sessions.id = volumes.session_id
+  ORDER BY volumes.session_id, volumes.folder";
 
 const OWED_FOLDERS_SQL: &str =
-    "SELECT folder, volume_id FROM checkpoint_owed_folders ORDER BY folder";
+    "SELECT folder, volume_id, place FROM checkpoint_owed_folders ORDER BY folder";
 
 /// The daemon-minted id of one shadow, which its row, the versions and windows naming it, and its
 /// clone's file name carry.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct ShadowId(UuidTextForm);
 
 impl ShadowId {
@@ -149,7 +153,7 @@ impl ShadowId {
 }
 
 /// What a shadow kept of its file: a clone, or why none was kept.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum ShadowContent {
     /// A copy-on-write clone of the file.
     Cloned {
@@ -167,7 +171,7 @@ pub enum ShadowContent {
 
 /// One shadow of a file over 10 MiB, taken at a capture: what it kept and the facts a later
 /// capture compares to tell whether the file changed.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct Shadow {
     /// The shadow.
     pub shadow_id: ShadowId,
@@ -189,8 +193,10 @@ pub struct Shadow {
 
 /// The session's own folder on a volume other than its capture folder's, which holds its clones
 /// there.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct VolumeFolder {
+    /// The session's place, kept even after the session itself has been purged.
+    pub place: Option<Place>,
     /// The volume.
     pub volume_id: VolumeId,
     /// The folder, `<user folder>/<session id>`.
@@ -330,6 +336,7 @@ pub fn insert_owed_folder_statement(folder: &VolumeFolder) -> WriteStatement {
         bindings: StatementBindings::Named(vec![
             text_binding("@folder", folder.folder.as_str()),
             text_binding("@volumeId", &volume_id),
+            (Cow::Borrowed("@place"), place_value(folder.place.as_ref())),
         ]),
         expected_row_count: Some(1),
     }
@@ -337,10 +344,13 @@ pub fn insert_owed_folder_statement(folder: &VolumeFolder) -> WriteStatement {
 
 /// The delete of the owed row of `folder`, once the folder is gone; writes nothing for a folder
 /// owed by no row.
-pub fn delete_owed_folder_statement(folder: &FilesystemPath) -> WriteStatement {
+pub fn delete_owed_folder_statement(folder: &VolumeFolder) -> WriteStatement {
     WriteStatement {
         sql: Cow::Borrowed(DELETE_OWED_FOLDER_SQL),
-        bindings: StatementBindings::Named(vec![text_binding("@folder", folder.as_str())]),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@folder", folder.folder.as_str()),
+            (Cow::Borrowed("@place"), place_value(folder.place.as_ref())),
+        ]),
         expected_row_count: None,
     }
 }
@@ -458,7 +468,7 @@ pub fn every_volume_folder(
         .prepare_cached(EVERY_VOLUME_FOLDER_SQL)?
         .query_map([], |row| {
             Ok((
-                text_column(row, 2, |text| SessionId::new(&text))?,
+                text_column(row, 3, |text| SessionId::new(&text))?,
                 volume_folder_of(row)?,
             ))
         })?
@@ -489,9 +499,10 @@ where
         .unwrap_or(if is_negative { i64::MIN } else { i64::MAX })
 }
 
-// Reads a folder and its volume id, in that order.
+// Reads a folder, its volume id and the session’s place.
 fn volume_folder_of(row: &Row<'_>) -> rusqlite::Result<VolumeFolder> {
     Ok(VolumeFolder {
+        place: place_column(row, 2)?,
         folder: text_column(row, 0, FilesystemPath::new)?,
         volume_id: text_column(row, 1, |text| text.parse::<VolumeId>())?,
     })

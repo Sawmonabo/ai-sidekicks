@@ -13,6 +13,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::account::read_folder::ReadFolder;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::hook_command::{HookModelRequest, hook_decision_schema};
 use sidekicks_provider::driver::session_control::{
@@ -37,7 +38,7 @@ use crate::output_speed::read_codex_declared_tier;
 use crate::pricing::CodexRecorderPricing;
 use crate::service::command::run_codex_command;
 use crate::service::command_line::compose_own_thread_unload;
-use crate::service::home::{CodexHomeKind, CodexServiceKind};
+use crate::service::home::{CodexConversationHome, CodexHomeKind, CodexServiceKind};
 use crate::service::registry::home_exec_switches;
 use crate::service::supervisor::start::compose_codex_native_launch;
 use crate::service::supervisor::{CodexService, CodexServiceDependencies};
@@ -46,7 +47,9 @@ use crate::session::detached_conversation::{
     stop_detached_turn,
 };
 use crate::session::errors::CodexError;
-use crate::session::side_questions::copy_turn::{CopyTurnMeter, SessionUsageFiling};
+use crate::session::side_questions::copy_turn::{
+    CopyTurn, CopyTurnFailure, CopyTurnMeter, SessionUsageFiling,
+};
 use crate::thread::settings::CodexTurnStartParams;
 use crate::thread::view::{
     read_thread, read_thread_sandbox_type, read_turn_id, request_thread_reading,
@@ -99,11 +102,23 @@ struct TitleAnswer {
 }
 
 /// The output and read access of an isolated turn.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Pass {
+#[derive(PartialEq, Eq)]
+pub(crate) enum Pass {
+    /// A session name.
     Title,
+    /// A decision without tools.
     Prompt,
+    /// A decision with read access.
     Agent,
+    /// The account's first request in a usage window.
+    Window,
+    /// Structured text outside the project, using the selected model's own window and effort.
+    Generate {
+        /// The output the caller expects.
+        schema: Map<String, Value>,
+        /// Model settings for this pass alone.
+        overrides: Map<String, Value>,
+    },
 }
 
 /// One short-lived turn on the session's provider service.
@@ -165,7 +180,7 @@ impl CodexDriver {
         let service = tokio::select! {
             () = request.cancel.cancelled() => return Err(DriverError::Internal("The hook was canceled.".into())),
             started = async {
-                let service = self.registry.service_for(&request.account).await?;
+                let service = self.registry.session_service(request.session_id,&request.account,CodexConversationHome::Account).await?;
                 service.ensure_started(service.dependencies().startup_timeout).await?;
                 Ok::<_, DriverError>(service)
             } => started?,
@@ -258,7 +273,7 @@ impl CodexDriver {
             let service = tokio::select! {
                 () = cancel.cancelled() => return Ok(None),
                 () = tokio::time::sleep_until(deadline) => return Ok(None),
-                service = self.registry.service_for(&account) => service?,
+                service = self.registry.session_service(session_id,&account,CodexConversationHome::read(&leg.runtime_metadata)) => service?,
             };
             // Started now, as the rename that follows would start it.
             let started = tokio::select! {
@@ -273,7 +288,14 @@ impl CodexDriver {
                     let (service, prompt) = (Arc::clone(&service), prompt.clone());
                     let (filing, cancel) = (filing(&account), cancel.clone());
                     let pass = async move {
-                        let scratch = make_pass_folder()?;
+                        let dependencies = service.dependencies();
+                        let scratch = ReadFolder::create(
+                            &dependencies.data_folder,
+                            dependencies.guest.as_deref(),
+                            &[crate::DESCRIPTOR.id, "naming"],
+                        )
+                        .await
+                        .map_err(CodexError::Driver)?;
                         let request = PassRequest {
                             purpose: Pass::Title,
                             session_id,
@@ -283,7 +305,9 @@ impl CodexDriver {
                             session_model: None,
                             prompt,
                         };
-                        run_on_service(request, filing, cancel, deadline).await
+                        let result = run_on_service(request, filing, cancel, deadline).await;
+                        scratch.remove().await;
+                        result
                     };
                     if let Some(name) = self.draw_on_service(session_id, pass).await {
                         return Ok(Some(name));
@@ -296,6 +320,20 @@ impl CodexDriver {
                 ),
             }
             (service, None, account)
+        };
+        // A guest service keeps its login in memory. Running codex exec there would have no
+        // sign-in, and a credential read on the mounted home must never run a turn.
+        let service = if service.dependencies().guest.is_some() {
+            let selected =
+                self.registry
+                    .session_service(session_id, &account, CodexConversationHome::Account);
+            tokio::select! {
+                ()=cancel.cancelled()=>return Ok(None),
+                ()=tokio::time::sleep_until(deadline)=>return Ok(None),
+                service=selected=>service?,
+            }
+        } else {
+            service
         };
         let one_shot_filing = filing(&account);
         let one_shot = self.tasks.spawn(async move {
@@ -334,7 +372,11 @@ impl CodexDriver {
             };
             let service = self
                 .registry
-                .service_for(&leg.spawn_config.provider_account_id)
+                .session_service(
+                    session_id,
+                    &leg.spawn_config.provider_account_id,
+                    CodexConversationHome::read(&leg.runtime_metadata),
+                )
                 .await?;
             service
                 .ensure_started(service.dependencies().startup_timeout)
@@ -547,28 +589,17 @@ async fn run_pass_until_stopped(
         .dependencies()
         .exports
         .copy_thread(service.id(), &title_thread_id, filing, folder);
-    let turn = CodexTurnStartParams {
-        cyber_access_program: None,
-        skill_pack: Arc::default(),
-        thread_id: title_thread_id.clone(),
-        input: vec![compose_codex_text_input(request.prompt.clone())],
-        approvals_reviewer: None,
-        collaboration_mode: None,
-        model: None,
-        client_user_message_id: None,
-        turn_trigger: None,
-        root_turn_id: None,
-        output_schema: Some(if request.purpose == Pass::Title {
-            title_schema()
-        } else {
-            Value::Object(hook_decision_schema())
-        }),
-        effort: effort.map(|effort| effort.parse().expect("the title effort is an effort")),
-        service_tier: None,
-        service_tier_for_turn: None,
-        // The turn keeps the thread's original environment.
-        environments: None,
-    };
+    let turn = compose_quiet_turn(
+        title_thread_id.clone(),
+        request.prompt.clone(),
+        effort,
+        match &request.purpose {
+            Pass::Title => Some(title_schema()),
+            Pass::Generate { schema, .. } => Some(Value::Object(schema.clone())),
+            Pass::Prompt | Pass::Agent => Some(Value::Object(hook_decision_schema())),
+            Pass::Window => None,
+        },
+    );
     let start = connection.request(TURN_START_METHOD, &turn);
     tokio::pin!(start);
     let reply = tokio::select! {
@@ -597,6 +628,15 @@ async fn run_pass_until_stopped(
         file_received_usage(frames, &mut meter, filing, service, folder).await;
         return Ok(None);
     };
+    if matches!(request.purpose, Pass::Generate { .. })
+        && !CopyTurn::is_completed(read.turn.as_ref())
+    {
+        let failure = CopyTurnFailure::of(read.turn.as_ref().and_then(|turn| turn.error.as_ref()));
+        return Err(CodexError::Transport {
+            detail: failure.to_string(),
+            cause: Some(Box::new(failure)),
+        });
+    }
     Ok(if request.purpose == Pass::Title {
         read.answer.as_deref().and_then(read_title)
     } else {
@@ -633,14 +673,6 @@ async fn start_pass_thread(
         return Ok(TitleThread::Named(given));
     }
     let folder = &request.working_directory;
-    let mut config = compose_quiet_thread_config(connection, folder).await?;
-    let agent = request.purpose == Pass::Agent;
-    if agent {
-        config.insert(
-            crate::thread::settings::SHELL_TOOL_FEATURE_KEY.to_owned(),
-            Value::Bool(true),
-        );
-    }
     let title_model = if request.purpose == Pass::Title {
         choose_title_model(Some(connection), request.session_model.as_deref()).await
     } else {
@@ -649,13 +681,55 @@ async fn start_pass_thread(
             effort: None,
         }
     };
+    let (thread_id, reply) = start_quiet_thread(
+        connection,
+        &request.service,
+        folder,
+        title_model.model.clone(),
+        &request.purpose,
+    )
+    .await?;
+    // Codex resolves the model from the conversation's config, so its start names what it runs.
+    let model = read_codex_object::<StartedTitleThread>(reply.get())
+        .and_then(|started| started.model)
+        .or(title_model.model);
+    let declared_tier = read_codex_declared_tier(request.session_id, &reply);
+    Ok(TitleThread::Started {
+        meter: Box::new(CopyTurnMeter::new(
+            thread_id,
+            model.as_deref(),
+            declared_tier.as_ref(),
+        )),
+        effort: title_model.effort,
+    })
+}
+
+/// Starts an isolated ephemeral conversation and checks Codex's sandbox choice before any input.
+pub(crate) async fn start_quiet_thread(
+    connection: &CodexAppServerConnection,
+    service: &CodexService,
+    folder: &Path,
+    model: Option<String>,
+    purpose: &Pass,
+) -> Result<(String, Box<serde_json::value::RawValue>), CodexError> {
+    let mut config = compose_quiet_thread_config(connection, folder).await?;
+    if let Pass::Generate { overrides, .. } = purpose {
+        config.extend(overrides.clone());
+    }
+    let agent = *purpose == Pass::Agent;
+    if agent {
+        config.insert(
+            crate::thread::settings::SHELL_TOOL_FEATURE_KEY.to_owned(),
+            Value::Bool(true),
+        );
+    }
     // Its frames reach the service's own connection too, held until it is marked.
-    let claim = request.service.begin_thread_claim();
+    let claim = service.begin_thread_claim();
     let reply = connection
         .request(
             THREAD_START_METHOD,
             &ThreadStartParams {
-                model: title_model.model.clone(),
+                model,
                 cwd: Some(folder.to_string_lossy().into_owned()),
                 ephemeral: Some(true),
                 sandbox: Some(SandboxMode::ReadOnly),
@@ -664,7 +738,7 @@ async fn start_pass_thread(
                 environments: (!agent).then(Vec::new),
                 dynamic_tools: Some(Vec::new()),
                 selected_capability_roots: Some(Vec::new()),
-                thread_source: (request.purpose == Pass::Title)
+                thread_source: (*purpose == Pass::Title)
                     .then(|| ThreadSource(TITLE_THREAD_SOURCE.to_owned())),
                 config: Some(config),
                 ..ThreadStartParams::default()
@@ -679,19 +753,34 @@ async fn start_pass_thread(
             cause: None,
         });
     }
-    // Codex resolves the model from the conversation's config, so its start names what it runs.
-    let model = read_codex_object::<StartedTitleThread>(reply.get())
-        .and_then(|started| started.model)
-        .or(title_model.model);
-    let declared_tier = read_codex_declared_tier(request.session_id, &reply);
-    Ok(TitleThread::Started {
-        meter: Box::new(CopyTurnMeter::new(
-            thread_id,
-            model.as_deref(),
-            declared_tier.as_ref(),
-        )),
-        effort: title_model.effort,
-    })
+    Ok((thread_id, reply))
+}
+
+/// A single text turn under the temporary thread's lockdown.
+pub(crate) fn compose_quiet_turn(
+    thread_id: String,
+    prompt: String,
+    effort: Option<&str>,
+    output_schema: Option<Value>,
+) -> CodexTurnStartParams {
+    CodexTurnStartParams {
+        cyber_access_program: None,
+        skill_pack: Arc::default(),
+        thread_id,
+        input: vec![compose_codex_text_input(prompt)],
+        approvals_reviewer: None,
+        collaboration_mode: None,
+        model: None,
+        client_user_message_id: None,
+        turn_trigger: None,
+        root_turn_id: None,
+        output_schema,
+        effort: effort.map(|effort| effort.parse().expect("a built-in effort")),
+        service_tier: None,
+        service_tier_for_turn: None,
+        // The turn keeps the thread's original environment.
+        environments: None,
+    }
 }
 
 // The daemon's pick for its title call: the small model at low effort where the catalog

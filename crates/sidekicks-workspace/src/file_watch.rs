@@ -54,6 +54,7 @@ use walk::{WalkOutput, WalkRequest, arm_roots, walk};
 mod ceiling;
 mod root_watchers;
 mod walk;
+pub mod wsl;
 
 /// How many of the system's events wait for the reader; past it the feed is marked lost and one
 /// rescan of every root replaces what was dropped, so a burst costs a walk, never memory.

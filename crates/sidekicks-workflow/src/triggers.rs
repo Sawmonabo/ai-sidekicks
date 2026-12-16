@@ -54,6 +54,8 @@ pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 9;
 
 /// Services a trigger uses after recovery, shared with the workflow engine.
 pub struct TriggerServices {
+    /// The daemon's one set of channels to the distributions that own watched paths.
+    pub spawner: sidekicks_platforms::Spawner,
     /// The engine owning this daemon's run admission and start policy.
     pub engine: Arc<WorkflowEngine>,
     /// The durable definitions, cursors and event log.
@@ -314,7 +316,7 @@ impl Worker {
                 },
                 () = self.chains.notified()=>self.resume_chains().await,
                 () = self.events.notified() => self.deliver_events().await,
-                Some(change) = paths.recv() => self.observe(change),
+                Some(change) = paths.recv() => self.observe(change).await,
                 () = files::debounce(self.file_deadline()) => self.compare_paths(&mut comparisons),
                 Some(result) = comparisons.join_next_with_id(), if !comparisons.is_empty() => {
                     self.deliver_paths(result).await;
@@ -459,6 +461,7 @@ impl Worker {
             return Err(unarmable("This workflow has no trigger that can arm."));
         }
         let options = delivery::Options::read(&node.params).map_err(unarmable)?;
+        let mut session = None;
         let mut schedule = None;
         let mut watch = None;
         let mut filter = None;
@@ -483,8 +486,10 @@ impl Worker {
                 schedule = Some(clock);
             }
             WorkflowTriggerKind::FileWatch => {
+                let target = (self.sessions)(id, definition.name.clone()).await?;
+                session = Some(target);
                 watch = Some(
-                    files::Watch::start(&definition, self.changes.clone())
+                    files::Watch::start(&definition, self.changes.clone(), &self.services, target)
                         .await
                         .map_err(unarmable)?,
                 );
@@ -497,7 +502,10 @@ impl Worker {
             | WorkflowTriggerKind::Webhook
             | WorkflowTriggerKind::SubWorkflow => {}
         }
-        let session = (self.sessions)(id, definition.name.clone()).await?;
+        let session = match session {
+            Some(session) => session,
+            None => (self.sessions)(id, definition.name.clone()).await?,
+        };
         self.services
             .save_arm(&definition, session)
             .await

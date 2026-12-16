@@ -376,6 +376,7 @@ async fn a_purge_removes_a_sessions_other_volume_folders_and_owes_an_absent_one(
         folder
     });
     let row = |folder: &Path, volume_id: &str| VolumeFolder {
+        place: None,
         volume_id: volume_id.parse().expect("a volume id"),
         folder: FilesystemPath::new(folder.to_str().expect("a test path is text").to_owned())
             .expect("a test path"),

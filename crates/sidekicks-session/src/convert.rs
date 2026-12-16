@@ -65,6 +65,7 @@ use crate::convert::copy::{ConversionFolders, copy_workspace_files, remove_stopp
 use crate::directory::lookups::ENDED_SESSION_STATES_SQL;
 
 mod copy;
+pub mod distribution;
 mod skipped_files;
 
 /// The statements the conversion's reads keep prepared on each read connection: the session's
@@ -99,8 +100,9 @@ const SELECT_CONVERSION_SQL: &str = "SELECT repo_mount_id, working_tree
 // Every chat's conversion that has not landed its `session.converted`, with its working tree.
 static SELECT_STOPPED_CONVERSIONS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT request.session_id, request.working_tree
+        "SELECT request.session_id, request.working_tree, session.place
    FROM session_convert_requests AS request
+   JOIN sessions AS session ON session.id=request.session_id
   WHERE NOT EXISTS (SELECT 1 FROM session_events AS event
                      WHERE event.session_id = request.session_id AND event.type = '{converted}')
   ORDER BY request.session_id",
@@ -392,10 +394,23 @@ impl SessionConversion {
         };
         let attach = RepoMountAttachRequest {
             local_path,
-            place: None,
+            place: match &facts.place {
+                Some(Place::Wsl(place)) => Some(place.clone()),
+                _ => None,
+            },
         };
         // Copy and bind to the same resolved folder, including a linked checkout or plain folder.
         let resolved = self.mounts.resolve_folder(&attach).await?;
+        if resolved.place != facts.place {
+            return Err(conversion_refused(
+                "The chat's project folder must be in the chat's own place.",
+                SessionConversionRefusedDetails {
+                    place: facts.place,
+                    ..refused_for(SessionConversionRefusedReason::FolderInAnotherPlace)
+                },
+            )
+            .into());
+        }
         let working_tree = resolved.working_tree_root.clone();
         let stopped = self.read_conversion(session_id).await?;
         if let Some(stopped) = &stopped
@@ -467,7 +482,19 @@ impl SessionConversion {
             )
             .await
             .map_err(SessionConversionError::Capture)?;
-        copy_workspace_files(&folders, &dealt_with, &self.writer).await?;
+        if let Some(Place::Wsl(place)) = &mount.place {
+            distribution::run(
+                self.mounts.spawner(),
+                place,
+                &folders,
+                &dealt_with,
+                Some(&self.writer),
+            )
+            .await?;
+        } else {
+            copy_workspace_files(&folders, &dealt_with, copy::Recorder::Native(&self.writer))
+                .await?;
+        }
         self.workspaces
             .bind(&WorkspaceBindRequest {
                 session_id,
@@ -528,9 +555,11 @@ impl SessionConversion {
     /// every conversion whose copy could not be removed.
     pub async fn remove_stopped_copies(&self) -> Result<(), SessionConversionError> {
         let mut outcomes = Vec::new();
-        for (session_id, working_tree) in self.read_stopped_conversions().await? {
+        for (session_id, working_tree, place) in self.read_stopped_conversions().await? {
             let _session_hold = self.changes.transition_lock().acquire(session_id).await;
-            let removed = self.remove_stopped_copy_of(session_id, working_tree).await;
+            let removed = self
+                .remove_stopped_copy_of(session_id, working_tree, place.as_ref())
+                .await;
             outcomes.push(removed.map_err(|failure| StoppedCopyFailure {
                 session_id,
                 failure: Box::new(failure),
@@ -544,6 +573,7 @@ impl SessionConversion {
         &self,
         session_id: SessionId,
         working_tree: PathBuf,
+        place: Option<&Place>,
     ) -> Result<(), SessionConversionError> {
         let Some(workspace_root) = self.mounts.read_managed_root(session_id).await? else {
             return Ok(());
@@ -554,6 +584,10 @@ impl SessionConversion {
             working_tree,
         };
         let dealt_with = self.read_files_dealt_with(session_id).await?;
+        if let Some(Place::Wsl(place)) = place {
+            return distribution::run(self.mounts.spawner(), place, &folders, &dealt_with, None)
+                .await;
+        }
         remove_stopped_copy(&folders, &dealt_with).await
     }
 
@@ -639,7 +673,7 @@ impl SessionConversion {
 
     async fn read_stopped_conversions(
         &self,
-    ) -> Result<Vec<(SessionId, PathBuf)>, SessionConversionError> {
+    ) -> Result<Vec<(SessionId, PathBuf, Option<Place>)>, SessionConversionError> {
         self.reads
             .read(ReadLength::Short, move |connection| {
                 Ok(connection
@@ -648,6 +682,7 @@ impl SessionConversion {
                         Ok((
                             text_column(row, 0, |text| SessionId::new(&text))?,
                             PathBuf::from(row.get::<_, String>(1)?),
+                            place_column(row, 2)?,
                         ))
                     })?
                     .collect::<rusqlite::Result<Vec<_>>>()?)

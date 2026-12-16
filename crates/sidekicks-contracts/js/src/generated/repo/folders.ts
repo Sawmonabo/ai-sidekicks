@@ -5,7 +5,7 @@
 
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { MachineId } from "../machine/id.js";
-import type { Place, WslPlace } from "../place.js";
+import type { DistroName, Place, WslPlace } from "../place.js";
 import type { ProjectId } from "../project.js";
 import type { SessionId } from "../session/id.js";
 import type { RunningHolder, WorktreeId } from "../worktree/lifecycle.js";
@@ -249,6 +249,53 @@ export interface MachineFolderListEntry {
    * Whether it is a git repository.
    */
   isRepository: boolean;
+}
+/**
+ * A file token's session and path, resolved by the service for opening a native application.
+ */
+export interface MachineFolderNativePathRequest {
+  /**
+   * The session that named the file.
+   */
+  sessionId: SessionId;
+  /**
+   * The file in the session's place.
+   */
+  path: string;
+}
+/**
+ * An editor's target inside a distribution.
+ */
+export interface DistributionFile {
+  /**
+   * The installed name of the distribution.
+   */
+  distro: DistroName;
+  /**
+   * Its login name.
+   */
+  user: string;
+  /**
+   * The Linux path to open.
+   */
+  path: string;
+}
+/**
+ * The desktop application's native path and, for distribution-aware editors, its Linux target.
+ */
+export interface MachineFolderNativePathResponse {
+  /**
+   * The path a native application opens.
+   */
+  path: string;
+  /**
+   * The target for an editor with WSL support.
+   */
+  wsl?: DistributionFile;
+  /**
+   * Reveal the parent when a name has characters Explorer cannot select.
+   */
+  revealParent?: true;
 }
 /**
  * `repoMount.attach`: a path on the machine the service runs on, the folder the platform's chooser

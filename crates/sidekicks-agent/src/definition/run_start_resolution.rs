@@ -4,6 +4,7 @@
 use std::error::Error;
 use std::path::Path;
 
+use crate::session_pack::session_scope;
 use serde_json::{Map, Value};
 use sidekicks_contracts::agent::definition::refusal::AgentDefinitionResolutionRefusedCode;
 use sidekicks_contracts::agent::definition::{
@@ -12,7 +13,9 @@ use sidekicks_contracts::agent::definition::{
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::place::PlacedPath;
+use sidekicks_contracts::place::{Place, PlacedPath};
+use sidekicks_contracts::project::ProjectId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::NonEmptyText;
@@ -26,6 +29,7 @@ use sidekicks_provider::driver::mcp_server::read::{McpProbeScope, McpServersRead
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::driver::session_control::{CreateSessionParams, SessionAccountPin};
 use sidekicks_store::database::connection::read_pool::{DatabaseReadError, DatabaseReadPool};
+use sidekicks_workspace::wsl::native_place;
 
 use super::resolver::resolve_binding;
 use super::store::{AgentDefinitionStore, AgentDefinitionStoreError};
@@ -126,21 +130,23 @@ pub enum AgentResolutionTarget {
     /// The saved definition leading a new conversation.
     Lead(AgentDefinitionId),
     /// An independent helper or workflow step, including General.
-    Run(Option<AgentDefinitionId>),
+    Run(SessionId, Option<AgentDefinitionId>),
 }
 
 /// The name and description the lead reads when choosing a saved helper for a task.
 pub async fn helper_description(
     pool: &DatabaseReadPool,
+    session_id: SessionId,
     definition_id: AgentDefinitionId,
 ) -> Result<(ToolName, String), AgentResolutionError> {
-    let saved = read_available(pool, definition_id).await?;
+    let saved = read_available(pool, definition_id, Some(session_id)).await?;
     Ok((saved.fields.name, saved.fields.description))
 }
 
 async fn read_available(
     pool: &DatabaseReadPool,
     definition_id: AgentDefinitionId,
+    session_id: Option<SessionId>,
 ) -> Result<super::store::StoredDefinition, AgentResolutionError> {
     let stored = AgentDefinitionStore::read_existing(pool, definition_id)
         .await
@@ -154,6 +160,18 @@ async fn read_available(
                 AgentResolutionError::Unreadable(Box::new(failure))
             }
         })?;
+    if let Some(session_id) = session_id
+        && !is_shared(&stored.place)
+    {
+        let (project, distribution) = session_scope(pool, session_id)
+            .await
+            .map_err(AgentResolutionError::Unreadable)?;
+        if stored.place.distribution != distribution
+            || stored.place.project_id.is_some() && stored.place.project_id != project
+        {
+            return Err(AgentDefinitionRefusal::NotFound { definition_id }.into());
+        }
+    }
     if stored.is_orphaned {
         return Err(AgentDefinitionRefusal::NotFound { definition_id }.into());
     }
@@ -163,6 +181,20 @@ async fn read_available(
     Ok(stored)
 }
 
+fn is_shared(place: &super::store::DefinitionPlace) -> bool {
+    place.project_id.is_none() && matches!(place.origin, super::store::DefinitionOrigin::Ours)
+}
+
+/// The snapshot and any location required by the saved definition.
+pub struct ResolvedAgent {
+    /// The agent to record in the session.
+    pub agent: AgentSubscribeEntry,
+    /// Shared definitions can start anywhere the chosen provider is installed.
+    pub place: Option<Place>,
+    /// A project definition is local to its project.
+    pub project_id: Option<ProjectId>,
+}
+
 /// Resolves the provider, model and paying account and snapshots the instructions, goal and tool
 /// list. Check the list against the composed opening with [`prepare_agent_tools`] before writing.
 pub async fn resolve_agent(
@@ -170,21 +202,33 @@ pub async fn resolve_agent(
     providers: &ProviderRegistry,
     start: AgentResolutionTarget,
     binding: Option<Map<String, Value>>,
-) -> Result<AgentSubscribeEntry, AgentResolutionError> {
-    let definition = match start {
-        AgentResolutionTarget::Lead(id) => Some(id),
-        AgentResolutionTarget::Run(id) => id,
+) -> Result<ResolvedAgent, AgentResolutionError> {
+    let (definition, session_id) = match start {
+        AgentResolutionTarget::Lead(id) => (Some(id), None),
+        AgentResolutionTarget::Run(session, id) => (id, Some(session)),
     };
     let agent_id = AgentId::try_from(mint_uuid_v7()).expect("a minted UUID is an agent id");
     let saved = match definition {
         Some(definition_id) => {
-            let stored = read_available(pool, definition_id).await?;
+            let stored = read_available(pool, definition_id, session_id).await?;
             Some(stored)
         }
         None => None,
     };
     let (mut binding, pin) =
         resolve_binding(pool, providers, agent_id, saved.as_ref(), binding).await?;
+    let place = saved
+        .as_ref()
+        .filter(|stored| !is_shared(&stored.place))
+        .and_then(|stored| {
+            stored
+                .place
+                .distribution
+                .clone()
+                .map(Place::Wsl)
+                .or_else(native_place)
+        });
+    let project_id = saved.as_ref().and_then(|stored| stored.place.project_id);
     let (name, resolved_configuration) = match saved {
         Some(stored) => (
             stored.fields.name.clone(),
@@ -212,7 +256,7 @@ pub async fn resolve_agent(
     if matches!(start, AgentResolutionTarget::Lead(_)) && pin == SessionAccountPin::FollowsCurrent {
         binding.provider_account_id = None;
     }
-    Ok(AgentSubscribeEntry {
+    let agent = AgentSubscribeEntry {
         agent_id,
         name,
         binding,
@@ -223,18 +267,24 @@ pub async fn resolve_agent(
         resolved_configuration,
         ancestry: Vec::new(),
         created_at: WireInstant::now(),
+    };
+    Ok(ResolvedAgent {
+        agent,
+        place,
+        project_id,
     })
 }
 
 /// Checks the saved list against the complete catalog before restricting callback tools.
 /// Fails when a tool is missing or the driver cannot read the catalog.
 pub async fn prepare_agent_tools(
+    pool: &DatabaseReadPool,
     providers: &ProviderRegistry,
     agent: &AgentSubscribeEntry,
     opening: &mut CreateSessionParams,
     working_directory: &Path,
 ) -> Result<(), AgentResolutionError> {
-    check_agent_tools(providers, agent, opening, working_directory).await?;
+    check_agent_tools(pool, providers, agent, opening, working_directory).await?;
     if let Some(allowed) = agent
         .resolved_configuration
         .as_ref()
@@ -249,6 +299,7 @@ pub async fn prepare_agent_tools(
 /// Checks the saved tool list against the complete opening. Workflow callers apply their
 /// pinned tool connections separately, after the definition passes this check.
 pub async fn check_agent_tools(
+    pool: &DatabaseReadPool,
     providers: &ProviderRegistry,
     agent: &AgentSubscribeEntry,
     opening: &CreateSessionParams,
@@ -282,11 +333,14 @@ pub async fn check_agent_tools(
         // Providers that load servers themselves have no composed table. Ask for declarations
         // only if the list contains a name outside the built-in and callback tool sets.
         let driver = providers.lookup(provider).map_err(DriverError::from)?;
+        let (_, place) = session_scope(pool, opening.session_id)
+            .await
+            .map_err(AgentResolutionError::Unreadable)?;
         let reading = driver
             .read_mcp_servers(McpServersReadRequest {
                 attached_roots: vec![PlacedPath {
                     path: FilesystemPath::new(working_directory.to_string_lossy().into_owned())?,
-                    place: None,
+                    place,
                 }],
                 provider_account_ids: vec![opening.provider_account_id.clone()],
                 is_refresh: false,

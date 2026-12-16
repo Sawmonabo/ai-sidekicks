@@ -78,7 +78,7 @@ impl CodexExecRelay {
         command: &RelayedCommand,
         wait: Duration,
     ) -> (WrapperStop, StoppedCommandParties) {
-        if EXECUTOR_STOPS_RELAYED_COMMAND_TREE {
+        if EXECUTOR_STOPS_RELAYED_COMMAND_TREE && !executor.runs_in_distribution() {
             return (WrapperStop::UseExecutor, StoppedCommandParties::default());
         }
         let wrapper = self
@@ -86,18 +86,16 @@ impl CodexExecRelay {
             .command_output
             .port()
             .zip(CommandId::new(call.to_owned()))
-            .and_then(|(sets, command_id)| sets.command_wrapper(command.session_id, &command_id))
-            .and_then(|(channel, party)| {
-                Some((party, channel.read_command_parties(party)?, channel))
-            });
-        let Some((party, parties, channel)) = wrapper else {
+            .and_then(|(sets, command_id)| sets.command_wrapper(command.session_id, &command_id));
+        let Some((channel, party)) = wrapper else {
             return (WrapperStop::UseExecutor, StoppedCommandParties::default());
         };
         let mut exited = executor.watch_exit(&command.executor_process_id);
         let stopping = tokio::spawn(async move {
-            channel
-                .stop_command_parties(parties, COMMAND_STOP_WAIT)
-                .await
+            match channel.prepare_stop(party).await? {
+                Some(parties) => parties.stop(COMMAND_STOP_WAIT).await,
+                None => Ok(StoppedCommandParties::default()),
+            }
         });
         let stopped = tokio::time::timeout(wait, async {
             let parties = stopping.await.map_err(std::io::Error::other)??;

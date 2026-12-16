@@ -355,6 +355,14 @@ impl ClaudeSessionEstablishment {
             self.end_unadopted_live(&started, &live).await;
             return Err(error);
         }
+        if live.spawn_bound_legs.guest.is_some()
+            && let Some(channel) = &live.spawn_bound_legs.command_channel
+            && let Some(key) = live.channel.guest_key()
+            && let Err(error) = channel.follow_guest(key).await
+        {
+            self.end_unadopted_live(&started, &live).await;
+            return Err(ClaudeEstablishmentError::CommandChannel(error));
+        }
         // Bound while the claim holds the slot, so a close waits for it and releases the inbox
         // after, and a message meanwhile waits for the process, never waking a closed session.
         if sources.agent.is_none() {
@@ -378,7 +386,7 @@ impl ClaudeSessionEstablishment {
                 Arc::clone(&live.channel),
                 settings,
                 started.executable,
-                live.spawn_bound_legs.auto_memory,
+                Arc::clone(&self.inspector_reads),
             ),
             started.settings_readback.settings_report,
         );

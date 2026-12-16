@@ -23,3 +23,4 @@ pub mod table;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_table;
 pub mod write;
+pub mod wsl;

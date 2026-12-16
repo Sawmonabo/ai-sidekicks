@@ -10,6 +10,7 @@
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
+use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
@@ -28,7 +29,9 @@ use crate::service::supervisor::CodexService;
 
 mod log_reading;
 mod measurement;
+mod process;
 mod stand_in;
+pub(crate) use stand_in::serve_endpoint;
 pub(crate) mod store;
 
 /// One catalog's key in memory: the Codex build that printed it and whose catalog it is, so two
@@ -213,13 +216,13 @@ impl CodexCompactionLimits {
         }
     }
 
-    /// Drops the catalogs and limits kept for `owner`, whose account was removed. A settle under
+    /// Drops the catalogs and limits for a removed account in every place. A settle under
     /// way for it then may still keep the catalog and the limit it reads before its service stops.
-    pub(crate) fn forget_owner(&self, owner: &CodexCatalogOwner) {
+    pub(crate) fn forget_account(&self, account: &ProviderAccountId) {
         // `limits` before `catalogs`, as wherever both are held.
         let mut limits = lock(&self.limits);
-        limits.retain(|key, _state| key.catalog.owner != *owner);
-        lock(&self.catalogs).retain(|key, _catalog| key.owner != *owner);
+        limits.retain(|key, _state| !key.catalog.owner.belongs_to(account));
+        lock(&self.catalogs).retain(|key, _catalog| !key.owner.belongs_to(account));
     }
 
     // Reads or measures `key`'s limit in the background on its catalog's newest read and keeps

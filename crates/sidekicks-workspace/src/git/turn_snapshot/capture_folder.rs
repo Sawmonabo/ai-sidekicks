@@ -85,21 +85,22 @@ pub(crate) enum CaptureFolderError {
 /// named for its mount lineage and the repository's common git folder by its real path, so two
 /// checkouts of one repository share one folder, a symlinked spelling of it opens the same one, and
 /// two lineages at one folder never share one.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub(crate) struct CaptureFolder {
     /// The git folder the snapshot refs are written in.
     folder: PathBuf,
     /// Its object folder, where every capture write lands.
     objects: PathBuf,
     /// The object folder as one quoted entry of git's alternate list.
-    objects_alternate: OsString,
+    objects_alternate: PathBuf,
     /// The repository's common object folder, which a write reads the history it builds on from,
     /// as one quoted entry of git's alternate list.
-    repository_objects: Option<OsString>,
+    repository_objects: Option<PathBuf>,
     /// Whether this open made the folder, so it holds nothing an earlier daemon run left.
     is_made_in_this_run: bool,
     /// The file work in owners' folders the stop waits for, which every blocking write in this
     /// folder runs as.
+    #[serde(skip)]
     work: OwnerFolderWork,
 }
 
@@ -285,6 +286,7 @@ impl CaptureFolder {
         std::iter::once((OBJECT_FOLDER_VARIABLE, self.objects.as_os_str())).chain(
             self.repository_objects
                 .as_deref()
+                .map(Path::as_os_str)
                 .map(|objects| (ALTERNATE_OBJECT_FOLDERS_VARIABLE, objects)),
         )
     }
@@ -295,7 +297,10 @@ impl CaptureFolder {
         if self.is_plain() {
             [("GIT_DIR", self.folder.as_os_str())]
         } else {
-            [(ALTERNATE_OBJECT_FOLDERS_VARIABLE, &self.objects_alternate)]
+            [(
+                ALTERNATE_OBJECT_FOLDERS_VARIABLE,
+                self.objects_alternate.as_os_str(),
+            )]
         }
     }
 
@@ -530,7 +535,7 @@ pub(crate) fn in_git_folder(
 // `objects` as one entry of git's alternate list, in the C-style quotes git reads there, so a path
 // holding the list's separator or a quote stays one entry. Fails for a path this system cannot
 // give as bytes.
-fn quote_alternate(objects: &Path) -> io::Result<OsString> {
+fn quote_alternate(objects: &Path) -> io::Result<PathBuf> {
     let bytes = os_text_bytes(objects.as_os_str())?;
     let mut quoted = Vec::with_capacity(bytes.len() + 2);
     quoted.push(b'"');
@@ -541,7 +546,7 @@ fn quote_alternate(objects: &Path) -> io::Result<OsString> {
         quoted.push(byte);
     }
     quoted.push(b'"');
-    path_from_program_output(quoted).map(PathBuf::into_os_string)
+    path_from_program_output(quoted)
 }
 
 #[cfg(test)]

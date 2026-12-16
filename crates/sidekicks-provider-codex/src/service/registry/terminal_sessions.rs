@@ -32,40 +32,47 @@ impl CodexServiceRegistry {
     pub(crate) async fn list_terminal_sessions(
         &self,
     ) -> Result<Vec<TerminalProviderSession>, CodexError> {
-        let Some(service) = self.terminal_home_service() else {
-            return Ok(Vec::new());
-        };
-        let conversations = service.terminal_conversations();
-        if let Some(away) = service.away_for() {
-            // A service coming back with nothing remembered names no terminal yet.
-            return Ok(conversations.recall(away).unwrap_or_default());
+        let listings = join_all(self.terminal_services().into_iter().map(list_on_service)).await;
+        let mut sessions = Vec::new();
+        for listing in listings {
+            sessions.extend(listing?);
         }
-        if !service.is_serving() {
-            return Ok(Vec::new());
-        }
-        let thread_ids = service.terminal_sessions().await?;
-        let connection = service.connection()?;
-        let readings = join_all(thread_ids.into_iter().map(|thread_id| {
-            let connection = &connection;
-            async move {
-                let reading =
-                    request_thread_reading(connection, &thread_id, TERMINAL_SESSION_READ_TIMEOUT)
-                        .await;
-                (thread_id, reading)
-            }
-        }))
-        .await;
-        let listed: Vec<TerminalProviderSession> = readings
-            .into_iter()
-            .filter_map(|(thread_id, reading)| compose_terminal_session(thread_id, reading))
-            .collect();
-        // A listing the service went away during reads every conversation as unreachable, which
-        // says nothing of where they stand.
-        if service.away_for().is_some() {
-            return Ok(listed);
-        }
-        Ok(conversations.remember(listed))
+        Ok(sessions)
     }
+}
+
+async fn list_on_service(
+    service: std::sync::Arc<crate::service::supervisor::CodexService>,
+) -> Result<Vec<TerminalProviderSession>, CodexError> {
+    let conversations = service.terminal_conversations();
+    if let Some(away) = service.away_for() {
+        // A service coming back with nothing remembered names no terminal yet.
+        return Ok(conversations.recall(away).unwrap_or_default());
+    }
+    if !service.is_serving() {
+        return Ok(Vec::new());
+    }
+    let thread_ids = service.terminal_sessions().await?;
+    let connection = service.connection()?;
+    let readings = join_all(thread_ids.into_iter().map(|thread_id| {
+        let connection = &connection;
+        async move {
+            let reading =
+                request_thread_reading(connection, &thread_id, TERMINAL_SESSION_READ_TIMEOUT).await;
+            (thread_id, reading)
+        }
+    }))
+    .await;
+    let listed: Vec<TerminalProviderSession> = readings
+        .into_iter()
+        .filter_map(|(thread_id, reading)| compose_terminal_session(thread_id, reading))
+        .collect();
+    // A listing the service went away during reads every conversation as unreachable, which
+    // says nothing of where they stand.
+    if service.away_for().is_some() {
+        return Ok(listed);
+    }
+    Ok(conversations.remember(listed))
 }
 
 // The listed session `thread_id`'s read `reading` names: `None` for a thread no person typed in a

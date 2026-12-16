@@ -21,6 +21,7 @@ use crate::git::turn_snapshot::refs::{
 use crate::git::turn_snapshot::repack::CapturedCommit;
 
 /// File changes after a turn, with the object store holding their original bytes.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct TurnChanges {
     /// The checkout's real root for resolving tree paths.
     pub root: PathBuf,
@@ -69,6 +70,33 @@ impl TurnSnapshotService {
     /// Compares the checkout to the saved turn at `input.point`. Both sets of exclusions
     /// are retained so a path lacking either side's evidence cannot be removed.
     pub async fn read_turn_changes(
+        &self,
+        place: Option<&Place>,
+        input: &TurnSnapshotCaptureInput,
+        from_session_start: bool,
+    ) -> Result<TurnChanges, TurnChangesError> {
+        if let Some(distribution) = crate::wsl::distribution_place(place) {
+            return Ok(self
+                .recorder
+                .request_capture(
+                    distribution,
+                    &input.checkout,
+                    crate::git::turn_snapshot::distribution::Capture::Compare(
+                        input.point,
+                        from_session_start,
+                    ),
+                )
+                .await?);
+        }
+        self.recorder
+            .read_turn_changes(place, input, from_session_start)
+            .await
+    }
+}
+
+impl super::CommandCaptureService {
+    /// Compares the current checkout on the filesystem where its snapshots were written.
+    pub(in crate::git::turn_snapshot) async fn read_turn_changes(
         &self,
         place: Option<&Place>,
         input: &TurnSnapshotCaptureInput,

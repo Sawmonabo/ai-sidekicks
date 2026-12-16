@@ -14,7 +14,7 @@ use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::declaration::{ProviderRow, ProviderSessionOption};
+use sidekicks_contracts::provider::declaration::ProviderSessionOption;
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
@@ -23,6 +23,9 @@ use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_contracts::session::controls::methods::TerminalProviderSession;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::inspector::{
+    SessionAutoMemoryUpdateResponse, SessionHookListResponse, SessionMemoryReadResponse,
+};
 use sidekicks_contracts::wire::text::FreeFormText;
 use tokio::time::Instant;
 
@@ -35,8 +38,8 @@ use crate::driver::contract::account::ProviderAccountLegs;
 use crate::driver::contract::error::DriverError;
 use crate::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
 use crate::driver::contract::params_and_results::{
-    ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, LeadBindingCheckParams,
-    LeadReadParams, ListModelsParams, ListModesParams, ListProviderCommandsParams, ObservedBinding,
+    CompactContextParams, GetCapabilitiesResult, LeadBindingCheckParams, LeadReadParams,
+    ListModelsParams, ListModesParams, ListProviderCommandsParams, ObservedBinding,
     ProviderCommandsSubscription, ProviderReportedLevel, RespondToRequestParams,
     SessionProcessState, StandaloneTerminalSession, StartRunParams,
 };
@@ -69,15 +72,16 @@ use crate::driver::run_control::{
     ResumeRunParams, TakenMessages, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
 };
 use crate::driver::session_control::{
-    AnswerSessionCommandParams, AskSideQuestionParams, ClearSessionGoalParams, CloseSessionParams,
-    CreateSessionParams, DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult,
-    EndKeptTurnsParams, ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding,
-    MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildChange,
-    ProviderCommandsListener, ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams,
-    RevokeRuleParams, SetSessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
+    AnswerSessionCommandParams, AskSideQuestionParams, CloseSessionParams, CreateSessionParams,
+    DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult, EndKeptTurnsParams,
+    ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding, MoveSessionToForkParams,
+    MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
+    ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
+    SessionGoalTarget, SetSessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
     StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
     UpdateSessionModeParams,
 };
+use crate::driver::session_inspector::{InspectedSession, UpdateAutoMemoryParams};
 use crate::driver::session_messages::{
     SessionMessageDelivery, SessionMessageSent, SessionWaitWording,
 };
@@ -91,15 +95,17 @@ use crate::pricing::rule::RequestPricer;
 
 pub mod account;
 pub mod error;
+pub mod generation;
 pub mod hook_command;
 pub mod known_names;
 pub mod params_and_results;
 pub mod plan_verdict;
+pub mod rules;
+pub mod settings;
 pub mod sign_in;
 
-/// The operations every provider driver carries out for the daemon. Each refusal comes back as
-/// [`DriverError::Refused`]; an operation gated on a capability flag the driver does not declare
-/// is refused as `provider.capability.unsupported` before it reaches the driver.
+/// The provider operations, with [`DriverError::Refused`] for refusals. The daemon checks
+/// required capability flags before dispatch.
 #[cfg_attr(any(test, feature = "test-support"), mockall::automock)]
 pub trait ProviderDriver:
     hook_command::HookCommandAnswering
@@ -108,13 +114,45 @@ pub trait ProviderDriver:
     + super::agent_run::AgentRunDriver
     + super::plugin::ProviderPluginAccess
     + super::import::ProviderConversationAccess
+    + rules::ProviderRules
+    + settings::ProviderSettings
     + super::skill::SkillInventory
     + crate::voice::VoiceProvider
     + Send
     + Sync
 {
+    /// Measures the model and message limits of an isolated generation pass.
+    fn generation_limits(
+        &self,
+        target: generation::GenerationTarget,
+    ) -> BoxFuture<'_, Result<generation::GenerationLimits, DriverError>>;
+
+    /// Runs one fresh, tool-free pass, charging its usage to the supplied session.
+    fn generate_text(
+        &self,
+        request: generation::GenerationRequest,
+    ) -> BoxFuture<'_, Result<generation::GenerationReply, DriverError>>;
+
     /// The provider's own cloud actions, absent when it offers none.
     fn cloud_tasks(&self) -> Option<crate::cloud::ProviderCloudTasks>;
+
+    /// Reads the session's memory without opening it. Fails on a provider or home read error.
+    fn read_session_memory(
+        &self,
+        session: InspectedSession,
+    ) -> BoxFuture<'_, Result<SessionMemoryReadResponse, DriverError>>;
+
+    /// Lists the provider's hooks without opening a session. Fails if the list is unreadable.
+    fn list_session_hooks(
+        &self,
+        session: InspectedSession,
+    ) -> BoxFuture<'_, Result<SessionHookListResponse, DriverError>>;
+
+    /// Applies or restores auto memory. Fails if the provider cannot complete the change.
+    fn update_auto_memory(
+        &self,
+        params: UpdateAutoMemoryParams,
+    ) -> BoxFuture<'_, Result<SessionAutoMemoryUpdateResponse, DriverError>>;
 
     /// Opens a provider session and binds its spawn-time legs.
     fn create_session(
@@ -122,23 +160,20 @@ pub trait ProviderDriver:
         params: CreateSessionParams,
     ) -> BoxFuture<'_, Result<ProviderSessionHandle, DriverError>>;
 
-    /// Resumes a session in a fresh process; a resume that fails answers the `Failed` arm, never
-    /// a replacement session.
+    /// Resumes a session in a fresh process. A failed resume returns `Failed` without replacement.
     fn resume_session(
         &self,
         params: ResumeSessionParams,
     ) -> BoxFuture<'_, Result<DriverResumeResult, DriverError>>;
 
-    /// Ends kept turns the daemon will not resume. The returned handle settles when the
-    /// driver's cleanup under `params.stop` finishes.
+    /// Ends kept turns. The returned handle settles after cleanup under `params.stop`.
     fn end_kept_turns(
         &self,
         params: EndKeptTurnsParams,
     ) -> BoxFuture<'_, Result<KeptTurnsEnding, DriverError>>;
 
-    /// Waits until the session's process no longer comes back on its own, so a run's binding is
-    /// opened on the leg it settles on: answers once the process is live, and fails
-    /// `provider.unavailable` once it reads down. Has no bound of its own; the caller bounds it.
+    /// Waits for a stable process before opening a run binding. The caller bounds the wait.
+    /// Refuses `provider.unavailable` once the process reads down.
     fn settle_session(&self, session_id: SessionId) -> BoxFuture<'_, Result<(), DriverError>>;
 
     /// Starts one run's turn.
@@ -147,9 +182,8 @@ pub trait ProviderDriver:
     /// Interrupts one run.
     fn interrupt_run(&self, params: InterruptRunRequest) -> BoxFuture<'_, Result<(), DriverError>>;
 
-    /// Delivers a steer or carries out an interrupt on a live run; `degraded` answers a kind the
-    /// driver cannot deliver at all. An interrupt that finds no turn in flight answers `Ok` with
-    /// status `applied`, which the service records as applied and ends the run.
+    /// Steers or interrupts a live run. An unsupported kind answers `degraded`, and an
+    /// interrupt with no turn in flight answers `applied` so the service can end the run.
     fn apply_intervention(
         &self,
         params: ApplyInterventionParams,
@@ -390,7 +424,7 @@ pub trait ProviderDriver:
     /// not clear it answers `Degraded`.
     fn clear_session_goal(
         &self,
-        params: ClearSessionGoalParams,
+        params: SessionGoalTarget,
     ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>>;
 
     /// Closes one session.
@@ -670,27 +704,6 @@ pub trait ProviderDriver:
     /// own move caused. A read of state the driver holds, never a request.
     fn reported_level(&self, session_id: &SessionId) -> Option<ProviderReportedLevel>;
 
-    /// The rows the driver declares on its provider's settings, each with its live value in every
-    /// place, as `provider.list` serves them, `app_values` being the values the app stored for
-    /// them; read again after each change.
-    fn read_rows(
-        &self,
-        app_values: ProviderRowValues,
-    ) -> BoxFuture<'_, Result<Vec<ProviderRow>, DriverError>>;
-
-    /// The values the driver's Settings rows take where the app stored none, each in the shape a
-    /// stored value takes; the daemon's start applies each through [`Self::apply_row_value`],
-    /// a stored value in its place. Empty for a driver whose rows follow the provider's own values.
-    fn row_defaults(&self) -> ProviderRowValues;
-
-    /// Applies a value the daemon checked against the row's declaration and stored: a setting
-    /// reaches sessions started later, and a per-place switch that runs something starts or stops
-    /// it in that place.
-    fn apply_row_value(
-        &self,
-        params: ApplyRowValueParams,
-    ) -> BoxFuture<'_, Result<(), DriverError>>;
-
     /// The session options the driver declares for its installed build, each drawn where its
     /// placement says; the composer and `agent.config.update` check a value against them.
     fn session_options(&self) -> BoxFuture<'_, Result<Vec<ProviderSessionOption>, DriverError>>;
@@ -721,19 +734,13 @@ pub trait ProviderDriver:
         params: AnswerSessionCommandParams,
     ) -> BoxFuture<'_, Result<SessionCommandAnswer, DriverError>>;
 
-    /// Asks a side question on a throwaway copy of the conversation; resolves to the copy's answer
-    /// once it is answered, or `None` once a close or the daemon's stop let the copy go first. Is
-    /// refused `session.sideQuestion.refused` when the model refuses it, and fails as the
-    /// question's turn fails.
+    /// Asks on a copy. A closed session drops the answer and a failed turn fails the call.
     fn ask_side_question(
         &self,
         params: AskSideQuestionParams,
     ) -> BoxFuture<'_, Result<Option<FreeFormText<{ usize::MAX }>>, DriverError>>;
 
-    /// Takes the session's summary for a hand-over brief on a throwaway copy of its conversation,
-    /// the session's own conversation left as it was and starting no turn; the copy's one turn is
-    /// metered on the session's binding. Answers the provider's own summary, or where it cannot be
-    /// read the copy's answer to the fixed template, saying which; fails as the copy's turn fails.
+    /// Summarizes a metered copy for hand-over, failing if the copy fails.
     fn export_handover_brief(
         &self,
         params: ExportHandoverBriefParams,
@@ -748,30 +755,20 @@ pub trait ProviderDriver:
         listener: ProviderCommandsListener,
     ) -> ProviderCommandsSubscription;
 
-    /// Stops every provider process this driver started; under `Restart` a service that outlives
-    /// the daemon is only disconnected. The daemon calls it once while it stops; a service the
-    /// person runs themselves is never stopped. Every wait inside ends by `deadline`, the one
-    /// instant the whole stop shares.
+    /// Stops managed processes by the shared deadline. Restart disconnects surviving services.
     fn shutdown(&self, intent: DaemonStopIntent, deadline: Instant) -> BoxFuture<'_, ()>;
 
     /// The inbox addresses the daemon holds for every session, where this provider's sessions
     /// must answer them; `None` for a provider whose sessions answer no inbox.
     fn session_inbox_addresser(&self) -> Option<Arc<dyn SessionInboxAddresser>>;
 
-    /// Delivers another session's message, a wait's wake-up or a reminder into the delivery's
-    /// target, the way the provider takes one: answers `Sent` once it is with the provider or held
-    /// by the daemon for the receiver's next chance, and `Refused` with the provider's words where
-    /// the receiver's reach refused it. What becomes of it afterwards reaches the session message
-    /// readings, keyed by its id. Fails when the target is no session the driver can reach, for a
-    /// kind its provider is never sent, and as the provider's requests fail.
+    /// Delivers to a session inbox. Fails on an unreachable target or unsupported message.
     fn deliver_session_message(
         &self,
         delivery: SessionMessageDelivery,
     ) -> BoxFuture<'_, Result<SessionMessageSent, DriverError>>;
 
-    /// The words the wait tool answers with in `wording`'s case, worded by how the provider waits
-    /// on another session; `None` for a case the provider's wait never meets, such as a held call's
-    /// end on a provider that answers the call at once.
+    /// Provider wording for a wait result, where the provider supports it.
     fn compose_session_wait_text(&self, wording: SessionWaitWording) -> Option<String>;
 
     /// The provider's own acts on one account's home, one object built with the driver, which
@@ -822,11 +819,8 @@ pub trait ProviderDriver:
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    /// Signs in to an MCP server through the provider's own client, in a folder of the daemon's
-    /// own deleted after, and answers the credentials the provider saved there. Fails with
-    /// [`DriverError::NoPersonServerEntry`] for a binding with no entry of the person's at the
-    /// request's server address, and when the flow fails or ends unfinished, or no saved sign-in
-    /// reads back.
+    /// Signs in with the provider in a temporary folder. Fails for missing entries, an
+    /// incomplete sign-in, or unreadable credentials.
     fn sign_in_with_own_client(
         &self,
         request: ProviderSignInTakeoverRequest,
@@ -835,9 +829,7 @@ pub trait ProviderDriver:
     /// Removes the folders of MCP sign-ins a stopped daemon left. Fails as a removal fails.
     fn remove_left_sign_in_folders(&self) -> BoxFuture<'_, Result<(), DriverError>>;
 
-    /// The folders of the daemon's own where the provider's processes keep files no agent may read,
-    /// such as a process's telemetry token, which every provider's sessions are denied; empty for
-    /// a provider that keeps none.
+    /// Folders that hold process secrets and must stay private across providers.
     fn private_file_folders(&self) -> Vec<PathBuf> {
         Vec::new()
     }
@@ -863,18 +855,16 @@ pub trait ProviderDriver:
         request: McpServerAddressRead,
     ) -> BoxFuture<'_, Result<Option<SecretString>, DriverError>>;
 
-    /// Reads the address, any provider-specified redirect and, when requested, the owner client
-    /// secret from the server's sign-in entry in one pass. Fails as the address or secret read
-    /// does, including `NoPersonServerEntry`.
+    /// Reads the address, redirect and requested owner secret together. Fails if any
+    /// requested field cannot be read or the entry is missing.
     fn read_mcp_sign_in_entry(
         &self,
         request: McpServerAddressRead,
         is_owner_client_secret_read: bool,
     ) -> BoxFuture<'_, Result<McpSignInEntryReading, DriverError>>;
 
-    /// The run behind a call of the daemon's tools on `session_id`, read from the call's `_meta` as
-    /// the provider sends it: the lead's running run, or the child run of the helper that made the
-    /// call. `None` when the `_meta` names no run the session holds, which the tool server refuses.
+    /// Resolves tool call metadata to the lead or helper that made the call. A missing
+    /// run leaves the call unauthorized.
     fn calling_run(
         &self,
         session_id: SessionId,

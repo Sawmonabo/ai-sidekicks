@@ -59,6 +59,7 @@ pub trait SkillInventory {
     fn skill_load_reports(
         &self,
         _folder: PathBuf,
+        _place: Option<sidekicks_contracts::place::WslPlace>,
     ) -> BoxFuture<'_, Result<Vec<SkillLoadReport>, DriverError>> {
         Box::pin(std::future::ready(Ok(Vec::new())))
     }

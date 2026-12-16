@@ -17,6 +17,9 @@ use crate::definition::file::{AgentFileRecord, load_failure};
 use crate::definition::store::{
     AgentDefinitionStore, DefinitionOrigin, DefinitionPlace, StoredDefinition,
 };
+use crate::wsl::{self, Descriptors, Work};
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::place::WslPlace;
 
 const DUPLICATE_NAME: &str = "Another sidekick in this folder has the same name.";
 
@@ -29,15 +32,19 @@ struct Revision {
 }
 
 /// Files of one format at one origin and scope.
+#[derive(Clone, Serialize, Deserialize)]
 pub(super) struct Root {
     pub(super) folder: PathBuf,
     pub(super) place: DefinitionPlace,
-    extension: &'static str,
+    extension: String,
 }
 
 impl Root {
     pub(super) fn contains(&self, path: &Path) -> bool {
-        path.starts_with(&self.folder) && path.extension().is_some_and(|ext| ext == self.extension)
+        path.starts_with(&self.folder)
+            && path
+                .extension()
+                .is_some_and(|ext| ext == self.extension.as_str())
     }
 
     async fn collect(&self, changed: &[PathBuf]) -> Result<Vec<PathBuf>, HandlerError> {
@@ -73,50 +80,120 @@ impl Root {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Collect {
+    root: Root,
+    changed: Vec<PathBuf>,
+}
+
+impl Work for Collect {
+    const KIND: wsl::Kind = wsl::Kind::Definitions;
+    type Output = Vec<PathBuf>;
+
+    async fn run(self, _: Descriptors) -> Result<Self::Output, HandlerError> {
+        self.root.collect(&self.changed).await
+    }
+}
+
 impl DefinitionRegistry {
     pub(super) async fn roots(&self) -> Result<Vec<Root>, HandlerError> {
         let mut roots = Vec::new();
-        let mut add = |base: &Path, project_id: Option<ProjectId>| -> Result<(), HandlerError> {
-            roots.push(Root {
-                folder: own_agent_folder(base),
-                place: DefinitionPlace {
-                    origin: DefinitionOrigin::Ours,
-                    project_id,
-                },
-                extension: "md",
-            });
+        let mut add = |base: &Path,
+                       project_id: Option<ProjectId>,
+                       distribution: Option<&WslPlace>|
+         -> Result<(), HandlerError> {
+            if project_id.is_some() || distribution.is_none() {
+                let folder = if distribution.is_some() {
+                    wsl::child(
+                        distribution,
+                        base,
+                        &own_agent_folder(Path::new(""))
+                            .to_string_lossy()
+                            .replace('\\', "/"),
+                    )
+                } else {
+                    own_agent_folder(base)
+                };
+                roots.push(Root {
+                    folder,
+                    place: DefinitionPlace {
+                        distribution: distribution.cloned(),
+                        origin: DefinitionOrigin::Ours,
+                        project_id,
+                    },
+                    extension: "md".to_owned(),
+                });
+            }
             for (provider, _) in self.library.providers().drivers() {
                 let descriptor = self.library.providers().descriptor(provider)?;
                 for relative in descriptor.agent_roots {
                     roots.push(Root {
-                        folder: base.join(relative),
+                        folder: wsl::child(distribution, base, relative),
                         place: DefinitionPlace {
+                            distribution: distribution.cloned(),
                             origin: DefinitionOrigin::Provider(provider.clone()),
                             project_id,
                         },
-                        extension: descriptor.agent_file_extension,
+                        extension: descriptor.agent_file_extension.to_owned(),
                     });
                 }
             }
             Ok(())
         };
-        add(self.library.home(), None)?;
+        add(self.library.home(), None, None)?;
+        let guests = self.library.guest_homes().await;
+        for (place, home) in &guests {
+            add(home, None, Some(place))?;
+        }
         let projects = self.library.projects();
         for project in projects.read_attached_roots().await.map_err(internal)? {
-            if project.place.is_none()
+            let distribution = sidekicks_workspace::wsl::distribution_place(project.place.as_ref());
+            if distribution.is_none_or(|place| guests.iter().any(|(p, _)| p == place))
                 && !projects
                     .folder_health()
                     .is_folder_gone(project.repo_mount_id)
             {
-                add(&project.canonical_root, Some(project.project_id))?;
+                add(
+                    &project.canonical_root,
+                    Some(project.project_id),
+                    distribution,
+                )?;
             }
         }
         Ok(roots)
     }
 
-    pub(super) async fn refresh(&self, changed: &[PathBuf]) -> Result<(), HandlerError> {
+    pub(crate) async fn refresh(
+        &self,
+        distribution: Option<&WslPlace>,
+        changed: &[PathBuf],
+    ) -> Result<(), HandlerError> {
         let _guard = self.writes.lock().await;
         let roots = self.roots().await?;
+        self.refresh_at(distribution, changed, &roots).await?;
+        if distribution.is_none() && changed.is_empty() {
+            for (place, _) in self.library.guest_homes().await {
+                if let Err(error) = self.refresh_at(Some(&place), &[], &roots).await {
+                    tracing::warn!(%error,distro=place.distro.as_str(),"Failed to refresh saved agents");
+                }
+            }
+        }
+        self.publish().await
+    }
+
+    async fn refresh_at(
+        &self,
+        distribution: Option<&WslPlace>,
+        changed: &[PathBuf],
+        roots: &[Root],
+    ) -> Result<(), HandlerError> {
+        if distribution.is_some()
+            && !roots
+                .iter()
+                .any(|r| r.place.distribution.as_ref() == distribution)
+        {
+            return Ok(());
+        }
         let rows = AgentDefinitionStore::list(&self.store.pool, None)
             .await
             .map_err(store_error)?;
@@ -124,7 +201,7 @@ impl DefinitionRegistry {
         let mut occupied = HashSet::new();
         let mut revisions = Vec::new();
         for row in rows {
-            if row.is_orphaned {
+            if row.is_orphaned || row.place.distribution.as_ref() != distribution {
                 continue;
             }
             let plugin = matches!(row.place.origin, DefinitionOrigin::Plugin(_));
@@ -152,19 +229,34 @@ impl DefinitionRegistry {
                 });
             }
         }
-        for root in roots {
-            for path in root.collect(changed).await? {
+        for root in roots
+            .iter()
+            .filter(|root| root.place.distribution.as_ref() == distribution)
+        {
+            if !changed.is_empty()
+                && !changed
+                    .iter()
+                    .any(|path| path.starts_with(&root.folder) || root.folder.starts_with(path))
+            {
+                continue;
+            }
+            let collect = Collect {
+                root: root.clone(),
+                changed: changed.to_owned(),
+            };
+            for path in wsl::execute(&self.library.spawner, distribution, vec![], collect).await? {
                 let old = attached.remove(&path);
                 revisions.push(self.revise(root.place.clone(), path, old, None).await?);
             }
         }
-        for plugin in self.library.plugins().roots().iter() {
+        for plugin in self.library.plugin_roots(distribution).await.iter() {
             for path in &plugin.agents {
                 if !changed.is_empty() && !changed.iter().any(|prefix| path.starts_with(prefix)) {
                     continue;
                 }
                 let old = attached.remove(path);
                 let place = DefinitionPlace {
+                    distribution: distribution.cloned(),
                     origin: DefinitionOrigin::Plugin(plugin.name.clone()),
                     project_id: None,
                 };
@@ -236,10 +328,19 @@ impl DefinitionRegistry {
             }
         }
         changes.extend(writes);
+        if let Some(place) = distribution
+            && !sidekicks_platforms::wsl::running_distributions(&self.library.spawner)
+                .borrow()
+                .contains(place)
+        {
+            return Err(internal(
+                "The distribution stopped before the scan completed.",
+            ));
+        }
         if !changes.is_empty() {
             self.store.writer.write(changes).await.map_err(internal)?;
         }
-        self.publish().await
+        Ok(())
     }
 
     async fn revise(

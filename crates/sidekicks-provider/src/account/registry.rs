@@ -230,6 +230,8 @@ pub struct RegisteredAccount {
     pub provider: ProviderId,
     /// Its credential home.
     pub credential_home: CredentialHome,
+    /// Distributions with a local configuration folder, in order of first use.
+    pub distribution_homes: Vec<sidekicks_contracts::place::WslPlace>,
     /// Its credential generation.
     pub credential_generation: CredentialGeneration,
     /// How it is charged.

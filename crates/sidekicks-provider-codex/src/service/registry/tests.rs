@@ -128,7 +128,7 @@ async fn let_the_hold_go(scripted: &mut ScriptedCodexService) {
 // the folder at once, and its retirement's task is answered.
 fn switch_off(registry: &CodexServiceRegistry) -> JoinHandle<()> {
     let retiring = registry
-        .stop_terminal_service()
+        .stop_terminal_service(None)
         .expect("the folder's terminal service is retired");
     assert!(
         registry.services().is_empty(),

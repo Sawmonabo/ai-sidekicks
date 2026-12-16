@@ -64,9 +64,7 @@ impl NodeExecutor for Git {
     ) -> BoxFuture<'step, Result<StepOutcome, StepFailure>> {
         Box::pin(async move {
             let params = context.item_params(0).await.map_err(failed)?;
-            let folder = context
-                .working_folder
-                .join(required_text(&params, "path", ".")?);
+            let folder = crate::wsl::join(context, required_text(&params, "path", ".")?);
             let operation = text(&params, "operation", "commit")?;
             let write_args = arguments(&params, operation)?;
             let path = folder

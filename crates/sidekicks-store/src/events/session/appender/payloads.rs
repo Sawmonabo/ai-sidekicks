@@ -10,6 +10,7 @@ use sidekicks_contracts::approval::events::{
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::repo::mount::{LifecycleActor, WorkspaceLifecyclePayload};
 use sidekicks_contracts::run::queue::UserMessageSentPayload;
+use sidekicks_contracts::session::controls::events::SessionSpendLimitReachedPayload;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::worktree::events::{
@@ -115,4 +116,5 @@ daemon_recorded_payloads!(
     ApprovalRuleRevokedPayload,
     ApprovalReviewerDeniedPayload,
     ApprovalDenialOverriddenPayload,
+    SessionSpendLimitReachedPayload,
 );

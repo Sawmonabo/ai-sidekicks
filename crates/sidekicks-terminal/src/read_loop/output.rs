@@ -43,6 +43,22 @@ pub struct TerminalOutput {
 }
 
 impl TerminalOutput {
+    /// Combine what accumulated while the distribution stream waited for capacity.
+    pub(crate) fn coalesce(&mut self, first: Bytes) -> Bytes {
+        let queued = self.chunks.len();
+        if queued == 0 {
+            return first;
+        }
+        let mut batch = first.to_vec();
+        for _ in 0..queued {
+            if let Ok(chunk) = self.chunks.try_recv() {
+                batch.extend_from_slice(&chunk.bytes);
+            }
+        }
+        self.control.waker.wake();
+        batch.into()
+    }
+
     /// The next chunk of output, then the exit once, then `None`; `None` at once when the close
     /// began, which reports no exit.
     pub async fn next(&mut self) -> Option<TerminalEvent> {

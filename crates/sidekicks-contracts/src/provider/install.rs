@@ -163,6 +163,7 @@ methods! {
                 ProviderPlaceNotOffered,
                 ProviderDistributionNotFound,
                 ProviderDistributionNeedsWsl2,
+                ProviderNotInstalled,
                 ProviderNoBuildForSystem,
             ],
         },

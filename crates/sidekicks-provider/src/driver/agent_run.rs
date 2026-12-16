@@ -19,7 +19,7 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::error_causes::session_process_unavailable;
 use crate::driver::session_control::{
     CreateSessionParams, DriverGoalResult, DriverResumeResult, ProviderSessionHandle,
-    ResumeSessionParams,
+    ResumeSessionParams, SessionGoalTarget,
 };
 
 pub mod memory;
@@ -94,6 +94,24 @@ pub struct AgentSettings {
     pub instructions: String,
 }
 
+/// The checkout's own placement and environment when a workflow runs in a named project.
+#[derive(Clone)]
+pub struct AgentWorkspace {
+    /// The mount that determines which process server to use.
+    pub place: Option<sidekicks_contracts::place::Place>,
+    /// The workflow project's environment, empty for a run with no project.
+    pub project_rows: Vec<sidekicks_contracts::machine::settings::EnvironmentRow>,
+}
+
+impl std::fmt::Debug for AgentWorkspace {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgentWorkspace")
+            .field("place", &self.place)
+            .finish_non_exhaustive()
+    }
+}
+
 /// The admitted run and its fixed settings. The caller stores the returned handle before starting
 /// the turn and closes the run even if the binding write or turn start fails.
 pub struct OpenAgentRunParams {
@@ -105,6 +123,8 @@ pub struct OpenAgentRunParams {
     pub binding_id: RuntimeBindingId,
     /// The root prepared for this run.
     pub working_folder: PathBuf,
+    /// Present when a workflow binds a workspace independently of the session.
+    pub workspace: Option<Arc<AgentWorkspace>>,
     /// The run's common git folder, absent for a run outside git.
     pub git_common_folder: Option<PathBuf>,
     /// The goal to set on the first turn of a new conversation.
@@ -120,6 +140,8 @@ pub struct AgentRunSettings {
     pub agent_id: AgentId,
     /// The prepared root that remains fixed even if the parent session moves.
     pub working_folder: PathBuf,
+    /// Present when a workflow binds a workspace independently of the session.
+    pub workspace: Option<Arc<AgentWorkspace>>,
     /// The prepared root's repository, absent outside git.
     pub git_common_folder: Option<PathBuf>,
     /// Settings captured when the agent started.
@@ -155,10 +177,16 @@ impl AgentSettings {
 
     /// Aligns a relaunched conversation with the latest memory switch. Reads a missing head
     /// only when enabling notes and propagates any failure to read it.
-    pub async fn apply_memory_switch(&mut self, enabled: bool) -> std::io::Result<()> {
+    pub async fn apply_memory_switch(
+        &mut self,
+        enabled: bool,
+        guest: Option<&crate::wsl::GuestHome>,
+    ) -> std::io::Result<()> {
         if let Some(memory) = &mut self.memory {
             if enabled {
-                memory.enable().await?;
+                memory
+                    .enable(guest.map(|home| (&home.place, home.mounted_data.as_path())))
+                    .await?;
             } else {
                 memory.disable();
             }
@@ -278,6 +306,7 @@ impl<Parts> AgentRuns<Parts> {
             binding_id,
             goal,
             working_folder,
+            workspace,
             git_common_folder,
             resume,
         } = params;
@@ -299,6 +328,7 @@ impl<Parts> AgentRuns<Parts> {
         let settings = Arc::new(AgentRunSettings {
             agent_id,
             working_folder,
+            workspace,
             git_common_folder,
             agent_settings: session.agent_settings.clone(),
         });
@@ -389,6 +419,21 @@ impl<Parts> AgentRuns<Parts> {
         let routes = lock(&self.routes);
         let live = routes.agents.get(&agent_id)?;
         Some((live.session_id, Arc::clone(&live.parts)))
+    }
+
+    /// Resolves an addressed goal without ever falling back to the lead if a helper ended.
+    pub fn goal_conversation(
+        &self,
+        target: SessionGoalTarget,
+        lead: &Arc<Parts>,
+    ) -> Result<Arc<Parts>, DriverError> {
+        let Some(agent) = target.independent_agent else {
+            return Ok(Arc::clone(lead));
+        };
+        self.live(agent)
+            .filter(|(session, _)| *session == target.session_id)
+            .map(|(_, parts)| parts)
+            .ok_or_else(|| session_process_unavailable(target.session_id).into())
     }
 
     /// The conversation bound to this run, absent on the session's own provider leg.

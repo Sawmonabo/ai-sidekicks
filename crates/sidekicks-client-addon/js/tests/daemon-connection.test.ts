@@ -13,11 +13,14 @@ import { fileURLToPath } from "node:url";
 import { DAEMON_READY_LINE } from "@ai-sidekicks/contracts/daemon/lifecycle";
 import { expect, it } from "vitest";
 
-import { connect, type DaemonClient, type StreamEvent } from "../index.js";
+import { DaemonInstance, type DaemonClient, type StreamEvent } from "../index.js";
 
 /** The workspace's development build of the daemon's program. */
 const DAEMON_PROGRAM = fileURLToPath(
-  new URL("../../../../target/debug/sidekicks-daemon", import.meta.url),
+  new URL(
+    "../../../../target/debug/sidekicks-daemon" + (process.platform === "win32" ? ".exe" : ""),
+    import.meta.url,
+  ),
 );
 
 /** The longest the daemon may take to start, as the daemon's own tests allow it. */
@@ -28,11 +31,8 @@ const DAEMON_START_BOUND_MS = 60_000;
  * Rejects with what it wrote when it exits first.
  */
 async function startDaemon(home: string): Promise<ChildProcess> {
-  const environment: NodeJS.ProcessEnv = { ...process.env, HOME: home };
-  // Linux puts the run folder under the runtime folder when one is set, outside the test's home.
-  delete environment["XDG_RUNTIME_DIR"];
-  const daemon = spawn(DAEMON_PROGRAM, [], {
-    env: environment,
+  const daemon = spawn(DAEMON_PROGRAM, ["isolated-service", home], {
+    windowsHide: true,
     stdio: ["ignore", "ignore", "pipe"],
   });
   const written: string[] = [];
@@ -51,27 +51,7 @@ async function startDaemon(home: string): Promise<ChildProcess> {
   return daemon;
 }
 
-/** Connects to the daemon on `home` through the addon, presenting the token file's token. */
-async function connectOn(home: string): Promise<DaemonClient> {
-  const ownHome = process.env["HOME"];
-  const ownRuntimeFolder = process.env["XDG_RUNTIME_DIR"];
-  process.env["HOME"] = home;
-  delete process.env["XDG_RUNTIME_DIR"];
-  try {
-    const connected = await connect(true, () => {});
-    expect(connected.error).toBeUndefined();
-    return connected.client!;
-  } finally {
-    process.env["HOME"] = ownHome;
-    if (ownRuntimeFolder !== undefined) {
-      process.env["XDG_RUNTIME_DIR"] = ownRuntimeFolder;
-    }
-  }
-}
-
-// On Windows the run folder is the account's local application data folder, which no home the test
-// chooses moves, so the test would reach the person's own daemon.
-it.skipIf(process.platform === "win32")(
+it(
   "calls, subscribes and refuses params that break their contract in the wire's error shape",
   { timeout: DAEMON_START_BOUND_MS * 2 },
   async () => {
@@ -80,7 +60,11 @@ it.skipIf(process.platform === "win32")(
     let client: DaemonClient | undefined;
     try {
       daemon = await startDaemon(home);
-      client = await connectOn(home);
+      const instance = new DaemonInstance(home);
+      expect(instance.daemonStatusFilePath()).toContain(path.basename(home));
+      const connected = await instance.connect(true, () => {});
+      expect(connected.error).toBeUndefined();
+      client = connected.client!;
 
       const status = await client.call(1, "daemon.status.read", "{}", []);
       expect(status.error).toBeUndefined();

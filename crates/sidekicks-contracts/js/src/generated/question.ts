@@ -1,11 +1,14 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// A question record and the one call that answers it.
+// Open questions, their answers and the last workflow receipt in a session.
 
+import type { WireInstant } from "./internal/wire-scalars.js";
 import type { RunId } from "./run/id.js";
 import type { SessionId } from "./session/id.js";
 import type { DeviceId } from "./trust-statement.js";
+import type { WorkflowRunId } from "./workflow/run/id.js";
+import type { WorkflowStepKey } from "./workflow/run/step/record.js";
 
 /**
  * The daemon-minted id of one question record.
@@ -113,6 +116,10 @@ export type QuestionAskedPayload =
       formSchema?: {
         [k: string]: unknown | undefined;
       };
+      /**
+       * The form's execution, for the same draft, folder picks and submission in either view.
+       */
+      formStep?: WorkflowStepKey;
       /**
        * Only a run's question is a tool server's form.
        */
@@ -249,6 +256,28 @@ export type QuestionResolveRequest =
  * reply kept for the tool server's next ask.
  */
 export type QuestionResolveState = "answered" | "canceled" | "kept";
+/**
+ * The latest workflow receipt, cleared by another card or the person's next message.
+ */
+export type QuestionReceipt =
+  | {
+      kind: "wait";
+      /**
+       * How the wait ended.
+       */
+      outcome: QuestionWaitOutcome;
+      /**
+       * When the wait ended.
+       */
+      at: WireInstant;
+    }
+  | {
+      kind: "chain";
+      /**
+       * The first run.
+       */
+      workflowRunId: WorkflowRunId;
+    };
 
 /**
  * One option row; `preview` is present only where the provider attached one to the option.
@@ -413,6 +442,28 @@ export interface QuestionResolveResponse {
    */
   state: QuestionResolveState;
 }
+/**
+ * The session whose questions are shown above its message box.
+ */
+export interface QuestionListRequest {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+}
+/**
+ * The session's active asks in arrival order. Each run question carries its current state.
+ */
+export interface QuestionListResponse {
+  /**
+   * The pages of each ask, whether the agent waits or keeps working.
+   */
+  questions: QuestionAskedPayload[];
+  /**
+   * A workflow answer still visible in the place of its question.
+   */
+  receipt?: QuestionReceipt;
+}
 
 export {
   validateQuestionAskedPayload,
@@ -431,6 +482,11 @@ export {
 
 /** The methods of {@link QUESTION_METHOD_DESCRIPTORS}, each with its kind. */
 export interface QuestionMethodDescriptors {
+  readonly "question.list": {
+    readonly method: "question.list";
+    readonly procedureType: "query";
+    readonly mutating: false;
+  };
   readonly "question.resolve": {
     readonly method: "question.resolve";
     readonly procedureType: "mutation";
@@ -439,6 +495,10 @@ export interface QuestionMethodDescriptors {
 }
 /** The params, result and emission types of each method of {@link QUESTION_METHOD_DESCRIPTORS}. */
 export interface QuestionMethodTypes {
+  readonly "question.list": {
+    readonly params: QuestionListRequest;
+    readonly result: QuestionListResponse;
+  };
   readonly "question.resolve": {
     readonly params: QuestionResolveRequest;
     readonly result: QuestionResolveResponse;
@@ -447,6 +507,11 @@ export interface QuestionMethodTypes {
 /** The `question.*` methods a client calls. */
 export const QUESTION_METHOD_DESCRIPTORS: QuestionMethodDescriptors = /* @__PURE__ */ Object.freeze(
   {
+    "question.list": /* @__PURE__ */ Object.freeze({
+      method: "question.list",
+      procedureType: "query",
+      mutating: false,
+    }),
     "question.resolve": /* @__PURE__ */ Object.freeze({
       method: "question.resolve",
       procedureType: "mutation",

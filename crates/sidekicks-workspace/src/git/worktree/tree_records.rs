@@ -65,12 +65,31 @@ pub(crate) async fn hold_records(
     Ok(RECORD_WRITES.acquire(key).await)
 }
 
+/// A host-side reservation that distinguishes identical Linux paths in separate distributions.
+pub(crate) async fn hold_records_in(
+    git: &GitRunner,
+    place: Option<&Place>,
+    common: &Path,
+) -> io::Result<KeyHold<'static, PathBuf>> {
+    if let Some(Place::Wsl(_)) = place {
+        let key = crate::folder::canonical_path::folder_key(git, place, common).await?;
+        return Ok(RECORD_WRITES.acquire(key).await);
+    }
+    hold_records(common).await
+}
+
 /// Holds the records as [`hold_records`] does, at once: `None` while another holds or waits on
 /// them. Fails when the folder cannot be resolved.
-pub(crate) async fn try_hold_records(
+pub(crate) async fn try_hold_records_in(
+    git: &GitRunner,
+    place: Option<&Place>,
     common_git_folder: &Path,
 ) -> io::Result<Option<KeyHold<'static, PathBuf>>> {
-    let key = resolve_real_location(common_git_folder).await?;
+    let key = if let Some(Place::Wsl(_)) = place {
+        crate::folder::canonical_path::folder_key(git, place, common_git_folder).await?
+    } else {
+        resolve_real_location(common_git_folder).await?
+    };
     Ok(RECORD_WRITES.try_acquire(key).ok())
 }
 
@@ -189,7 +208,7 @@ pub(crate) async fn has_record_naming(
 }
 
 /// What a look for the record a `worktree add` of a folder left before it named its tree found.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub(crate) enum RecordBeingAdded {
     /// No such record.
     Absent,

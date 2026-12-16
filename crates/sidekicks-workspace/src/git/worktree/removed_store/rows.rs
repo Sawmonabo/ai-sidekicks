@@ -173,7 +173,8 @@ static SELECT_LIVE_TREE_SQL: LazyLock<String> = LazyLock::new(|| {
 // A retired tree's folder the cleanup still owns: a put-back there would be taken for it.
 static SELECT_UNCLEANED_RETIRED_AT_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT 1 FROM worktrees WHERE fs_root = ? AND state = '{}' AND cleaned_at IS NULL LIMIT 1",
+        "SELECT 1 FROM worktrees AS tree JOIN repo_mounts AS mount ON tree.repo_mount_id = mount.id
+ WHERE mount.place IS ? AND tree.fs_root = ? AND tree.state = '{}' AND cleaned_at IS NULL LIMIT 1",
         <&'static str>::from(WorktreeState::Retired)
     )
 });
@@ -190,7 +191,7 @@ pub(crate) struct KeptWorktreeRecord {
 }
 
 /// A listed kept copy's row, with the place of the mount it was made on.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub(crate) struct RemovedWorktreeRow {
     /// The kept copy.
     pub(crate) removed_worktree_id: RemovedWorktreeId,
@@ -231,7 +232,7 @@ pub(crate) struct RemovedWorktreeRow {
 }
 
 /// A repository mount as the store reads it.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub(crate) struct KeptCopyMount {
     /// The mount.
     pub(crate) id: RepoMountId,
@@ -518,11 +519,15 @@ pub(crate) fn query_live_tree(
 /// stored. Fails with SQLite's error.
 pub(crate) fn query_is_uncleaned_retired_at(
     connection: &Connection,
+    place: Option<&Place>,
     folder: &str,
 ) -> rusqlite::Result<bool> {
     connection
         .prepare_cached(&SELECT_UNCLEANED_RETIRED_AT_FOLDER_SQL)?
-        .exists(params![folder])
+        .exists(params![
+            sidekicks_store::database::statement::place_value(place),
+            folder
+        ])
 }
 
 fn removed_worktree_of(row: &Row<'_>) -> rusqlite::Result<RemovedWorktreeRow> {

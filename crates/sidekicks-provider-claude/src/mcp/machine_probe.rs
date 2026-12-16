@@ -82,6 +82,8 @@ const MANAGED_MCP_FILE_TEXT: &str = concat!(
 /// How the probe's process starts: its environment, its whole command line, the folder it runs in
 /// (the daemon's empty folder where `None`) and the account it runs under.
 pub(crate) struct ClaudeMcpProbeProcessRequest {
+    /// The distribution whose configuration this probe is verifying.
+    pub(crate) guest: Option<std::sync::Arc<sidekicks_provider::wsl::GuestHome>>,
     /// The environment of a process on the account's home.
     pub(crate) environment: Vec<(String, String)>,
     /// The command line.
@@ -94,6 +96,8 @@ pub(crate) struct ClaudeMcpProbeProcessRequest {
 
 /// What the probe starts its processes from and re-reads each declaration from.
 pub(crate) struct ClaudeMcpProbeSources<'sources> {
+    /// The distribution whose configuration and command search path the probe uses.
+    pub(crate) guest: Option<std::sync::Arc<sidekicks_provider::wsl::GuestHome>>,
     /// Every process the driver starts.
     pub(crate) starts: &'sources dyn ClaudeProcessStarts,
     /// The environment of a process on the account's home.
@@ -367,7 +371,7 @@ pub(crate) async fn probe_claude_mcp_servers(
         }
         for folder in plugin_folders {
             arguments.push("--plugin-dir-no-mcp".to_owned());
-            arguments.push(folder.to_string_lossy().into_owned());
+            arguments.push(sidekicks_platforms::wsl::process_path(folder));
         }
         let names: Vec<&str> = asked.iter().map(|(_target, name)| name.as_str()).collect();
         let mut statuses = run_probe_process(
@@ -402,6 +406,7 @@ async fn run_probe_process(
     let probe = sources
         .starts
         .start_mcp_probe(ClaudeMcpProbeProcessRequest {
+            guest: sources.guest.clone(),
             environment: sources.environment.clone(),
             arguments: process.arguments,
             working_folder: process.working_folder,

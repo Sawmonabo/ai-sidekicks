@@ -36,6 +36,7 @@ pub mod raw;
 mod read_loop;
 mod screen;
 mod scrollback;
+pub mod wsl;
 
 pub use exit::TerminalExit;
 pub use input::answers::{ANSWER_BYTES_LIMIT, TerminalAnswers};
@@ -157,6 +158,11 @@ impl Terminals {
         }
     }
 
+    /// The shared spawner that owns this daemon's distribution channels.
+    pub fn spawner(&self) -> &Spawner {
+        &self.spawner
+    }
+
     /// Starts a shell's `shell` mode on the spawner thread, writes it the shell's launch from a
     /// task on the current runtime and starts its read loop there. `listen` makes, from the
     /// shell's answers, the listener that hears the screen copy under its lock and must not block;
@@ -207,6 +213,14 @@ impl Terminals {
             filter,
         )
         .map_err(TerminalError::Spawn)?;
+        self.track(handle, started)
+    }
+
+    fn track<L: ScreenListener>(
+        &self,
+        handle: TerminalHandle,
+        started: read_loop::StartedLoop<L>,
+    ) -> Result<SpawnedTerminal<L>, TerminalError> {
         let entry = Arc::new(TerminalEntry {
             control: started.control,
             escalation: Escalation::new(),
@@ -231,8 +245,7 @@ impl Terminals {
         }
         entry.control.begin_close();
         tokio::spawn(async move {
-            let kill = terminal_signal_route(TerminalSignal::Kill);
-            if let Err(error) = kill::deliver_signal(&entry, &entry.escalation, kill).await {
+            if let Err(error) = entry.signal(TerminalSignal::Kill).await {
                 tracing::warn!(
                     %handle,
                     error = &error as &(dyn Error + 'static),
@@ -326,7 +339,7 @@ impl Terminals {
         signal: TerminalSignal,
     ) -> Result<(), TerminalError> {
         let entry = self.entry(handle)?;
-        kill::deliver_signal(&entry, &entry.escalation, terminal_signal_route(signal)).await?;
+        entry.signal(signal).await?;
         Ok(())
     }
 
@@ -341,7 +354,12 @@ impl Terminals {
         entry.control.begin_close();
         let live = Arc::clone(&self.live);
         let closing = tokio::spawn(async move {
-            kill::end_through_endings(&*entry, &entry.escalation, terminal_ending_route).await?;
+            if let Some(remote) = &entry.control.remote {
+                remote.close(&entry.control).await?;
+            } else {
+                kill::end_through_endings(&*entry, &entry.escalation, terminal_ending_route)
+                    .await?;
+            }
             let mut live = lock_live(&live);
             if live
                 .get(&handle)
@@ -469,6 +487,19 @@ impl fmt::Display for TerminalHandle {
     }
 }
 
+impl TerminalEntry {
+    async fn signal(self: &Arc<Self>, signal: TerminalSignal) -> Result<(), KillError> {
+        if let Some(remote) = &self.control.remote {
+            if self.control.has_child_exited() {
+                return Ok(());
+            }
+            remote.signal(signal).await
+        } else {
+            kill::deliver_signal(self, &self.escalation, terminal_signal_route(signal)).await
+        }
+    }
+}
+
 impl ChildEnding for TerminalEntry {
     fn process_id(&self) -> Option<u32> {
         self.control.process_id()
@@ -538,8 +569,7 @@ fn lock_live(
 /// bound covers the stop's delivery too.
 async fn drain_terminal(entry: Arc<TerminalEntry>, bound: Duration) -> DrainOutcome {
     let stopped = tokio::time::timeout(bound, async {
-        let stop = terminal_signal_route(TerminalSignal::Terminate);
-        if let Err(error) = kill::deliver_signal(&entry, &entry.escalation, stop).await {
+        if let Err(error) = entry.signal(TerminalSignal::Terminate).await {
             tracing::warn!(
                 error = &error as &(dyn Error + 'static),
                 "the graceful stop did not reach a terminal at the drain"
@@ -555,8 +585,7 @@ async fn drain_terminal(entry: Arc<TerminalEntry>, bound: Duration) -> DrainOutc
             DrainOutcome::Drained
         };
     }
-    let kill = terminal_signal_route(TerminalSignal::Kill);
-    if let Err(error) = kill::deliver_signal(&entry, &entry.escalation, kill).await {
+    if let Err(error) = entry.signal(TerminalSignal::Kill).await {
         tracing::warn!(
             error = &error as &(dyn Error + 'static),
             "the kill did not reach a terminal at the drain"

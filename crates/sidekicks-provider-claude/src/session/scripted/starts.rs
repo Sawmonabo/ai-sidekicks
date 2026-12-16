@@ -351,6 +351,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
                 spawned_version: spawned_build(SCRIPTED_BUILD_VERSION, "/scripted/claude"),
                 // A program that prints nothing, so the session's doctor run reports nothing.
                 executable: ResolvedProviderExecutable {
+                    guest: None,
                     requested_command: "claude".to_owned(),
                     resolved_executable_path: PathBuf::from(SILENT_PROGRAM),
                     start: ProgramStart {

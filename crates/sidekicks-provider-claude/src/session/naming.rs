@@ -9,18 +9,27 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use crate::ClaudeDriver;
+use crate::session::context_reading::read_claude_draft_context;
+use crate::session::transport::readings::ClaudeDraftRead;
 use sidekicks_contracts::agent::definition::ToolName;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::run::failure_cause::RunFailureCause;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::agent_run::AgentSettings;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::generation::{
+    GenerationLimits, GenerationReply, GenerationRequest, GenerationTarget,
+};
 use sidekicks_provider::driver::contract::hook_command::{HookModelRequest, hook_decision_schema};
 use sidekicks_provider::driver::ports::DriverPorts;
+use sidekicks_provider::driver::session_control::RequestedEffort;
 use sidekicks_provider::driver::session_control::{
     NameSessionParams, NamingFirstMessage, SessionToolServer, SubagentPolicy, run_naming_pass_until,
 };
@@ -62,13 +71,133 @@ const CLAUDE_RESTING_PROCESS_MODEL: &str = "haiku";
 const CLAUDE_NAMING_DEADLINE: Duration = CLAUDE_REQUEST_DEADLINE;
 
 impl ClaudeDriver {
+    /// A non-default model may still need its own context reading.
+    pub(crate) async fn read_generation_limits(
+        &self,
+        target: GenerationTarget,
+    ) -> Result<GenerationLimits, DriverError> {
+        let window = if let Some(window) = target.model.context_window {
+            window
+        } else {
+            let environment = self.sources.account_environment(&target.account).await?;
+            let model = target.model.id;
+            let catalog = self
+                .starts
+                .read_model_catalog(
+                    environment,
+                    target.account,
+                    Some(ClaudeDraftRead {
+                        folder: None,
+                        model: Some(model),
+                    }),
+                )
+                .await?;
+            read_claude_draft_context(catalog.context_usage.as_deref(), None)
+                .and_then(|context| context.window)
+                .ok_or_else(|| {
+                    DriverError::Internal(
+                        "Claude Code did not report the selected context window.".into(),
+                    )
+                })?
+        };
+        Ok(GenerationLimits {
+            window,
+            message_characters: None,
+        })
+    }
+
+    /// Starts the pass in the same empty folder as a catalog read, with no project or memory.
+    pub(crate) async fn run_generation(
+        &self,
+        request: GenerationRequest,
+    ) -> Result<GenerationReply, DriverError> {
+        let target = request.target;
+        let effort = target
+            .lowest_effort()
+            .cloned()
+            .map(RequestedEffort::from_token);
+        let mut legs = compose_resting_legs(
+            &self.sources,
+            target.session_id,
+            target.account.clone(),
+            Some(self.launcher.control_only_folder().await?),
+            None,
+            Some(Vec::new()),
+            compose_folderless_posture(PermissionLevel::Readonly),
+        )
+        .await?;
+        legs.model = target.model.id.as_str().to_owned();
+        legs.effort = effort;
+        legs.auto_memory = Some(false);
+        legs.spawn_environment
+            .retain(|(key, _)| key != "MAX_THINKING_TOKENS");
+        legs.spawn_environment
+            .push(("MAX_THINKING_TOKENS".to_owned(), "0".to_owned()));
+        legs.output_schema = Some(request.output_schema);
+        let charge = ClaudeOneTurnCharge {
+            session_id: target.session_id,
+            binding_id: target.binding_id,
+            owner: MeteredUsageOwner::Session,
+            provider_account_id: target.account,
+        };
+        let deadline = Instant::now() + CLAUDE_REQUEST_DEADLINE;
+        let reply = self
+            .run_structured_turn(
+                legs,
+                charge,
+                request.prompt,
+                false,
+                &request.cancel,
+                deadline,
+            )
+            .await?;
+        if let Some(RunFailureCause::Refused {
+            sentence,
+            explanation,
+            ..
+        }) = reply.refusal
+        {
+            return Ok(GenerationReply::Refused(
+                explanation
+                    .or(sentence)
+                    .map_or(reply.text, |words| words.as_str().to_owned()),
+            ));
+        }
+        Ok(GenerationReply::Answer(reply.text))
+    }
+
+    fn structured_error(error: ClaudeLaunchError) -> DriverError {
+        match error {
+            ClaudeLaunchError::TurnStopped | ClaudeLaunchError::Unanswered { .. } => {
+                DomainError::new(
+                    "Claude Code did not answer in time.",
+                    RefusalCode::ProviderTimeout,
+                )
+                .into()
+            }
+            ClaudeLaunchError::TurnErrored {
+                text,
+                account_error: Some(code),
+            } => {
+                let words = sidekicks_provider::driver::contract::error::read_provider_words(&text);
+                DomainError::new("Claude Code could not use this account.", code)
+                    .with_detail(serde_json::json!({"providerFailureDetail":words}))
+                    .into()
+            }
+            ClaudeLaunchError::TurnErrored {
+                text,
+                account_error: None,
+            } => DriverError::Internal(text.into()),
+            error => error.into(),
+        }
+    }
+
     /// Runs a hook check without resuming the working conversation or loading its hooks.
     /// Only an agent check can inspect files.
     pub(crate) async fn run_hook_model(
         &self,
         request: HookModelRequest,
     ) -> Result<String, DriverError> {
-        let parts = self.parts()?;
         let mut legs = compose_resting_legs(
             &self.sources,
             request.session_id,
@@ -81,7 +210,36 @@ impl ClaudeDriver {
         .await?;
         legs.model = request.model;
         legs.output_schema = Some(hook_decision_schema());
-        let tools = if request.is_agent {
+        let charge = ClaudeOneTurnCharge {
+            session_id: request.session_id,
+            binding_id: request.binding_id,
+            owner: MeteredUsageOwner::Session,
+            provider_account_id: request.account,
+        };
+        let reply = self
+            .run_structured_turn(
+                legs,
+                charge,
+                request.prompt,
+                request.is_agent,
+                &request.cancel,
+                request.deadline,
+            )
+            .await?;
+        Ok(reply.text)
+    }
+
+    async fn run_structured_turn(
+        &self,
+        mut legs: ClaudeSpawnBoundLegs,
+        charge: ClaudeOneTurnCharge,
+        prompt: String,
+        offers_tools: bool,
+        cancel: &CancellationToken,
+        deadline: Instant,
+    ) -> Result<crate::spawn::launch::one_turn::ClaudeOneTurnReply, DriverError> {
+        let parts = self.parts()?;
+        let tools = if offers_tools {
             ["Read", "Grep", "Glob"]
                 .into_iter()
                 .map(|name| ToolName::new(name.to_owned()).expect("a built-in tool"))
@@ -96,33 +254,20 @@ impl ClaudeDriver {
             instructions: String::new(),
             turn_cap: None,
         });
-        let charge = ClaudeOneTurnCharge {
-            session_id: request.session_id,
-            binding_id: request.binding_id,
-            owner: MeteredUsageOwner::Session,
-            provider_account_id: request.account.clone(),
-        };
+        let account = charge.provider_account_id.clone();
         let text = OutboundText {
-            text: request.prompt,
+            text: prompt,
             origin: OutboundTextOrigin::DriverCommand,
         };
         let starts = Arc::clone(&self.starts);
-        let reply = run_naming_pass_until(&request.cancel, request.deadline, |stop| {
+        run_naming_pass_until(cancel, deadline, |stop| {
             let turn = async move {
-                run_hidden_turn(
-                    &*starts,
-                    &legs,
-                    request.account,
-                    text,
-                    &stop,
-                    request.is_agent,
-                )
-                .await
+                run_hidden_turn(&*starts, &legs, account, text, &stop, offers_tools).await
             };
             parts.session_controls.run_recorded_turn(turn, charge)
         })
-        .await?;
-        Ok(reply.text)
+        .await
+        .map_err(Self::structured_error)
     }
 }
 

@@ -20,7 +20,9 @@ use crate::app_server_protocol::{
     CONFIG_BATCH_WRITE_METHOD, CONFIG_MCP_SERVER_RELOAD_METHOD, ConfigBatchWriteParams, ConfigEdit,
     MergeStrategy,
 };
-use crate::config_read::{CONFIG_VALIDATION_ERROR_CODE, CONFIG_WRITE_ERROR_CODE_MEMBER};
+use crate::config_read::{
+    CODEX_INTERNAL_ERROR_CODE, CONFIG_VALIDATION_ERROR_CODE, config_write_error_code,
+};
 use crate::lifecycle::CodexDriver;
 use crate::mcp::config::compose::before_members;
 use crate::mcp::config::observe::{codex_binding_folder, observe_codex_mcp_server};
@@ -28,15 +30,12 @@ use crate::mcp::config::project_file::{
     CodexProjectFile, CodexProjectFileEdit, CodexProjectFileError, CodexProjectServerEdit,
 };
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
-use crate::session::errors::{CODEX_INVALID_REQUEST_CODE, CodexError};
+use crate::session::errors::CodexError;
 use crate::thread::settings::MCP_SERVERS_KEY;
 use crate::transport::connection::{CodexAppServerConnection, read_codex_object};
 
 /// Codex's code for a write whose expected version is no longer the config's.
 const CONFIG_VERSION_CONFLICT_CODE: &str = "configVersionConflict";
-
-/// The JSON-RPC code Codex answers an internal failure with, which may follow a write that landed.
-const CODEX_INTERNAL_ERROR_CODE: i64 = -32603;
 
 /// The batch write's statuses for a write that landed.
 const LANDED_WRITE_STATUSES: [&str; 2] = ["ok", "okOverridden"];
@@ -64,8 +63,13 @@ impl CodexDriver {
     ) -> Result<McpServerObserved, CodexError> {
         let cwd = codex_binding_folder(binding, &self.project_rules.home_folder);
         let cwd = cwd.as_path();
+        let guest =
+            match sidekicks_provider::driver::mcp_server::read::binding_distribution(binding) {
+                Some(place) => Some(self.registry.mcp_home(place).await?),
+                None => None,
+            };
         self.registry
-            .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
+            .read_personal_config(guest.as_ref(), |service| async move {
                 observe_codex_mcp_server(&*service.connection()?, binding, cwd).await
             })
             .await
@@ -86,12 +90,28 @@ impl CodexDriver {
         };
         let cwd = codex_binding_folder(&binding, &self.project_rules.home_folder);
         let cwd = cwd.as_path();
-        self.registry
-            .read_on_personal_folder(PersonalFolderRead::Write, |service| async move {
-                Ok(write_codex_mcp_server(&*service.connection()?, write, before, cwd).await)
-            })
-            .await
-            .unwrap_or_else(|error| McpServerWriteOutcome::refused_in_words(&error.to_string()))
+        let execute = |service: std::sync::Arc<crate::service::supervisor::CodexService>| async move {
+            Ok::<_, CodexError>(
+                write_codex_mcp_server(&*service.connection()?, write, before, cwd).await,
+            )
+        };
+        let executed =
+            match sidekicks_provider::driver::mcp_server::read::binding_distribution(&binding) {
+                Some(place) => match self.registry.mcp_home(place).await {
+                    Ok(guest) => {
+                        self.registry
+                            .read_in_distribution(&guest, None, execute)
+                            .await
+                    }
+                    Err(error) => Err(error),
+                },
+                None => {
+                    self.registry
+                        .read_on_personal_folder(PersonalFolderRead::Write, execute)
+                        .await
+                }
+            };
+        executed.unwrap_or_else(|error| McpServerWriteOutcome::refused_in_words(&error.to_string()))
     }
 }
 
@@ -111,9 +131,15 @@ pub(super) async fn write_codex_mcp_server(
             let before_entry = before_members(&before.entry);
             let differences = member_differences(&before_entry, entry.members());
             match binding {
-                McpWritableBindingRef::Project { server_name, .. } => {
-                    write_project_file(cwd, server_name, CodexProjectServerEdit::Set(differences))
-                        .await
+                McpWritableBindingRef::Project {
+                    server_name, place, ..
+                } => {
+                    write_project_file(
+                        &sidekicks_platforms::wsl::host_path(place.as_ref(), cwd),
+                        server_name,
+                        CodexProjectServerEdit::Set(differences),
+                    )
+                    .await
                 }
                 McpWritableBindingRef::User { server_name, .. }
                 | McpWritableBindingRef::Local { server_name, .. } => {
@@ -139,8 +165,15 @@ pub(super) async fn write_codex_mcp_server(
             }
         }
         McpServerWrite::Remove { binding } => match binding {
-            McpWritableBindingRef::Project { server_name, .. } => {
-                write_project_file(cwd, server_name, CodexProjectServerEdit::Remove).await
+            McpWritableBindingRef::Project {
+                server_name, place, ..
+            } => {
+                write_project_file(
+                    &sidekicks_platforms::wsl::host_path(place.as_ref(), cwd),
+                    server_name,
+                    CodexProjectServerEdit::Remove,
+                )
+                .await
             }
             McpWritableBindingRef::User { server_name, .. }
             | McpWritableBindingRef::Local { server_name, .. } => {
@@ -153,12 +186,19 @@ pub(super) async fn write_codex_mcp_server(
             binding,
             is_enabled,
         } => match binding {
-            McpServerBindingRef::Project { server_name, .. } => {
+            McpServerBindingRef::Project {
+                server_name, place, ..
+            } => {
                 let edit = vec![(
                     ENTRY_SWITCH_MEMBER.to_owned(),
                     Some(Value::Bool(*is_enabled)),
                 )];
-                write_project_file(cwd, server_name, CodexProjectServerEdit::Set(edit)).await
+                write_project_file(
+                    &sidekicks_platforms::wsl::host_path(place.as_ref(), cwd),
+                    server_name,
+                    CodexProjectServerEdit::Set(edit),
+                )
+                .await
             }
             McpServerBindingRef::User { server_name, .. } => {
                 let edits = vec![(
@@ -290,23 +330,13 @@ async fn batch_write_failure(
     if matches!(error, CodexError::Unanswered { .. }) {
         return McpServerWriteOutcome::Unknown;
     }
-    let CodexError::ProviderRequest {
-        code,
-        message,
-        data,
-        ..
-    } = &error
-    else {
+    let CodexError::ProviderRequest { code, message, .. } = &error else {
         return McpServerWriteOutcome::refused_in_words(&error.to_string());
     };
     if *code == CODEX_INTERNAL_ERROR_CODE {
         return McpServerWriteOutcome::Unknown;
     }
-    let write_error_code = data
-        .as_deref()
-        .and_then(|data| data.get(CONFIG_WRITE_ERROR_CODE_MEMBER))
-        .and_then(Value::as_str)
-        .filter(|_code| *code == CODEX_INVALID_REQUEST_CODE);
+    let write_error_code = config_write_error_code(&error);
     let words = McpWriteFailureWords::provider(message);
     match write_error_code {
         Some(CONFIG_VERSION_CONFLICT_CODE) => {

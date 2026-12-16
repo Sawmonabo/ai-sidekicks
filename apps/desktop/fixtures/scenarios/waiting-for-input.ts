@@ -105,6 +105,7 @@ const WAITING_FOR_INPUT_SCRIPT: readonly ScriptEntry[] = [
     payload: {
       sessionId: SESSION_ID,
       agentId: AGENT_IMPLEMENTER,
+      replaced: false,
       goal: {
         text:
           "Land the rate-limit wiring behind the enforcement " +

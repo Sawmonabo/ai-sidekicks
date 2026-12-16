@@ -21,7 +21,9 @@ use crate::checkpoints::store::shadows::ShadowId;
 
 /// Which leg recorded a version, as the `checkpoint_versions.leg` column holds it: a file tool's
 /// edit, a command's change or a cloud task's changes applied locally.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, VariantArray, IntoStaticStr)]
+#[derive(
+    serde::Serialize, Clone, Copy, Debug, PartialEq, Eq, Deserialize, VariantArray, IntoStaticStr,
+)]
 #[serde(rename_all = "camelCase")]
 #[strum(serialize_all = "camelCase")]
 pub enum CheckpointVersionLeg {
@@ -36,7 +38,9 @@ pub enum CheckpointVersionLeg {
 /// Why no copy of a path's content was kept, as the `not_kept_reason` columns hold it: a file over
 /// 10 MiB no clone could hold, a path that was no regular file before the change, or a failed read
 /// or clone.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, VariantArray, IntoStaticStr)]
+#[derive(
+    serde::Serialize, Clone, Copy, Debug, PartialEq, Eq, Deserialize, VariantArray, IntoStaticStr,
+)]
 #[serde(rename_all = "camelCase")]
 #[strum(serialize_all = "camelCase")]
 pub enum NotKeptReason {
@@ -93,7 +97,7 @@ pub enum UncapturedTurnCause {
 /// What a version kept of its path's content before the change: a copy by its hash, the fact the
 /// path was absent, a large file's shadow, or no copy and why. Its kind is the word the
 /// `checkpoint_versions.kind` column holds.
-#[derive(Clone, Debug, PartialEq, Eq, EnumDiscriminants)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, EnumDiscriminants)]
 #[strum_discriminants(
     name(CheckpointVersionKind),
     doc = "Which content a version kept, as the `checkpoint_versions.kind` column holds it.",
@@ -132,7 +136,7 @@ pub enum CheckpointVersionContent {
 /// The mode a copy is put back with: the executable bit alone, all a command's capture tree holds,
 /// or the permission bits (`mode & 0o7777`) an edit's copy reads from the file. An undo puts either
 /// back with the bytes.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CopyMode {
     /// Whether the file was executable, as git keeps it.
     Executable(bool),
@@ -305,7 +309,8 @@ CREATE TABLE checkpoint_volume_folders (
 -- and its row deleted, once that volume is back.
 CREATE TABLE checkpoint_owed_folders (
   folder     TEXT PRIMARY KEY,   -- `<user folder>/<session id>`, as the session's row held it
-  volume_id  TEXT NOT NULL
+  volume_id  TEXT NOT NULL,
+  place      TEXT
 ) STRICT;
 
 -- One row per change a turn recorded to a path, in the order recorded. Per path an undo puts back

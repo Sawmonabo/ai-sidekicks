@@ -58,7 +58,7 @@ struct CopyEntry {
 pub(crate) struct WorktreeCopyReport {
     state: Arc<CopiesState>,
     entry_id: u64,
-    ticking: AbortHandle,
+    ticking: Option<AbortHandle>,
 }
 
 /// One follower of the copies under way in a project, or in every project.
@@ -95,6 +95,19 @@ impl WorktreeCopiesUnderWay {
         Read: FnMut() -> Reading + Send + 'static,
         Reading: Future<Output = io::Result<u64>> + Send + 'static,
     {
+        let mut report = self.register(copy);
+        report.ticking = Some(
+            tokio::spawn(tick_until_ended(
+                Arc::clone(&self.state),
+                report.entry_id,
+                read_bytes_in_flight,
+            ))
+            .abort_handle(),
+        );
+        report
+    }
+
+    fn register(&self, copy: WorktreeCopy) -> WorktreeCopyReport {
         let entry_id = {
             let mut entries = self.state.lock_entries();
             let entry_id = entries.next_id;
@@ -108,17 +121,34 @@ impl WorktreeCopiesUnderWay {
             self.state.publish(&entries);
             entry_id
         };
-        let ticking = tokio::spawn(tick_until_ended(
-            Arc::clone(&self.state),
-            entry_id,
-            read_bytes_in_flight,
-        ))
-        .abort_handle();
         WorktreeCopyReport {
             state: Arc::clone(&self.state),
             entry_id,
-            ticking,
+            ticking: None,
         }
+    }
+
+    /// Relays the distribution's own byte counts without starting a second timer.
+    pub(crate) fn report_progress(
+        &self,
+        report: &mut Option<WorktreeCopyReport>,
+        copy: Option<WorktreeCopy>,
+    ) {
+        let Some(copy) = copy else {
+            *report = None;
+            return;
+        };
+        let progress = report.get_or_insert_with(|| self.register(copy.clone()));
+        let mut entries = self.state.lock_entries();
+        let entry = entries
+            .find_mut(progress.entry_id)
+            .expect("the copy stays listed until dropped");
+        entry.finished_bytes = match &copy {
+            WorktreeCopy::Removing { copied_bytes, .. }
+            | WorktreeCopy::PuttingBack { copied_bytes, .. } => copied_bytes.get(),
+        };
+        entry.copy = copy;
+        self.state.publish(&entries);
     }
 
     /// Follows the copies under way in `project_id`, or in every project when it is `None`: the
@@ -146,7 +176,9 @@ impl WorktreeCopyReport {
 
 impl Drop for WorktreeCopyReport {
     fn drop(&mut self) {
-        self.ticking.abort();
+        if let Some(ticking) = &self.ticking {
+            ticking.abort();
+        }
         let mut entries = self.state.lock_entries();
         entries.entries.retain(|entry| entry.id != self.entry_id);
         self.state.publish(&entries);

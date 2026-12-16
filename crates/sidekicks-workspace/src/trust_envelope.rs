@@ -43,7 +43,7 @@ pub(crate) struct WorkspaceExecutionRootCandidate<'a> {
 
 /// A folder the envelope admitted, both paths with every link resolved, the only paths safe to
 /// keep or run in.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct AdmittedExecutionRoot {
     /// The picked folder itself.
     pub(crate) execution_root: PathBuf,
@@ -87,7 +87,7 @@ pub(crate) async fn validate_execution_root(
         }
         resolved.clone()
     } else {
-        let working_tree = resolver.read_working_tree_root(&resolved).await?;
+        let working_tree = resolver.read_working_tree_root(None, &resolved).await?;
         let provenance_checkout = admit_by_provenance(
             &resolved,
             working_tree.as_deref(),
@@ -121,9 +121,34 @@ pub(crate) async fn validate_execution_root(
 /// running system's comparable form, so `/repo-evil` is not inside `/repo`. Both are compared as
 /// given: a caller resolves links first.
 pub fn is_contained_within(candidate: &Path, anchor: &Path) -> bool {
+    if PathRules::NATIVE.has_drive_letters()
+        && let Some(root) = sidekicks_platforms::distribution_of(anchor)
+    {
+        return sidekicks_platforms::distribution_of(candidate).is_some_and(|path| {
+            path.distro == root.distro && linux_suffix(&path.linux_path, &root.linux_path).is_some()
+        });
+    }
     PathRules::NATIVE
         .comparable_components(candidate)
         .starts_with(&PathRules::NATIVE.comparable_components(anchor))
+}
+
+/// The portion of a resolved Linux path below a resolved root, before any host conversion.
+pub(crate) fn linux_suffix<'a>(path: &'a str, root: &str) -> Option<&'a str> {
+    path.strip_prefix(root.trim_end_matches('/'))
+        .filter(|rest| rest.is_empty() || rest.starts_with('/'))
+}
+
+/// A distribution's resolved paths compare exactly, even on a Windows host.
+pub(crate) fn same_location(
+    place: Option<&sidekicks_contracts::place::Place>,
+    left: &Path,
+    right: &Path,
+) -> bool {
+    match place {
+        Some(sidekicks_contracts::place::Place::Wsl(_)) => left.as_os_str() == right.as_os_str(),
+        _ => components_equal(left, right),
+    }
 }
 
 /// Whether `left` and `right` name one location, compared component by component in the running
@@ -204,7 +229,7 @@ async fn admit_by_working_tree(
         return Ok(working_tree);
     }
     let is_listed = resolver
-        .list_working_trees(anchor)
+        .list_working_trees(None, anchor)
         .await?
         .iter()
         .any(|listed| components_equal(listed, &working_tree));

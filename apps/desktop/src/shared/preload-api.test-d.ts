@@ -7,6 +7,7 @@
 // `AssertNever<T extends never>` is the guard rather than `const _: Offenders = null as never`,
 // because `never` is assignable to any type and that assignment would typecheck regardless.
 
+import type { QuestionPrompt } from "@ai-sidekicks/contracts/question";
 import type {
   DaemonResult,
   DaemonStreamEmission,
@@ -21,6 +22,17 @@ import type { DaemonWire, PreloadApi, ServedDaemonCall, Unsubscribe } from "./pr
  * deeper than this is not checked.
  */
 type WalkDepthLimit = 12;
+
+/** A prompt's mask flag contains no answer. A secret value still trips the guard. */
+type VisibleKey<T, K extends keyof T> = string extends K
+  ? never
+  : K extends "secret"
+    ? T extends QuestionPrompt
+      ? T[K] extends boolean
+        ? never
+        : K
+      : K
+    : K;
 
 /**
  * Every string property name reachable from `T`: an object's keys and their values' keys, an
@@ -42,7 +54,7 @@ type AllKeys<T, Depth extends readonly unknown[] = []> = Depth["length"] extends
         : T extends object
           ? {
               [K in keyof T]-?: K extends string
-                ? (string extends K ? never : K) | AllKeys<T[K], [...Depth, unknown]>
+                ? VisibleKey<T, K> | AllKeys<T[K], [...Depth, unknown]>
                 : never;
             }[keyof T]
           : never;

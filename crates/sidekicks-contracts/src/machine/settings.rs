@@ -828,6 +828,7 @@ methods! {
             refusals: [
                 ProjectEnvironmentNameRefused,
                 ProjectBranchPatternRefused,
+                RepoMountDistributionNeedsWsl2,
                 RepoMountDistributionNotFound,
                 RepoMountRootResolutionFailed,
             ],

@@ -2,5 +2,185 @@
 //! on runs on a read's transient service on the folder, which holds the folder until it has
 //! stopped, so at most one such service runs on the folder at a time, whatever it reads.
 
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use sidekicks_contracts::place::{Place, WslPlace};
+use sidekicks_platforms::PathRules;
+use sidekicks_provider::account::credential_home::is_account_home;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::wsl::prepare_home;
+use tokio::task::JoinHandle;
+
+use super::distribution::personal_folder;
+use super::{CodexServiceRegistry, home_socket_path, is_terminal_reach_home, switching_home};
+use crate::DESCRIPTOR;
+use crate::service::home::{CodexHomeKind, CodexServiceHome};
+use crate::service::supervisor::CodexService;
+
 pub(crate) mod read;
 pub(crate) mod stored_turns;
+
+impl CodexServiceRegistry {
+    /// Every distribution's terminal service and the native one, including any reconnecting.
+    pub(crate) fn terminal_services(&self) -> Vec<Arc<CodexService>> {
+        self.lock()
+            .by_home
+            .values()
+            .filter(|service| is_terminal_reach_home(service.home()))
+            .cloned()
+            .collect()
+    }
+
+    fn terminal_home_service(&self, place: Option<&WslPlace>) -> Option<Arc<CodexService>> {
+        self.lock()
+            .by_home
+            .values()
+            .find(|service| {
+                is_terminal_reach_home(service.home())
+                    && service
+                        .dependencies()
+                        .guest
+                        .as_ref()
+                        .map(|guest| &guest.place)
+                        == place
+            })
+            .cloned()
+    }
+
+    /// The switch is on only while the service is up or returning after a disconnect.
+    pub(crate) fn terminal_reach_service(
+        &self,
+        place: Option<&WslPlace>,
+    ) -> Option<Arc<CodexService>> {
+        self.terminal_home_service(place)
+            .filter(|service| service.is_serving())
+    }
+
+    /// Applies a switch to the person's folder in one place. A stopped guest needs no launch.
+    pub(crate) async fn set_terminal_reach(
+        &self,
+        place: Option<Place>,
+        checked_command: Option<Option<String>>,
+        enabled: bool,
+    ) -> Result<(), DriverError> {
+        let distribution = match place {
+            Some(Place::Wsl(place)) => Some(place),
+            _ => None,
+        };
+        let _hold = self.terminal_changes.acquire(distribution.clone()).await;
+        if !enabled {
+            let joined = if distribution.is_none() && self.terminal_home_service(None).is_none() {
+                self.join_kept_terminal_service().await
+            } else {
+                Ok(())
+            };
+            drop(self.stop_terminal_service(distribution.as_ref()));
+            return joined;
+        }
+
+        let (home, socket, dependencies, make_default) = if let Some(place) = &distribution {
+            let mut guest = prepare_home(&self.dependencies.spawner, place, &DESCRIPTOR, None)
+                .await
+                .map_err(internal)?;
+            guest.command = match checked_command {
+                Some(command) => command,
+                None => {
+                    self.dependencies
+                        .command_search
+                        .override_for(&DESCRIPTOR.provider_id(), Some(&Place::Wsl(place.clone())))
+                        .await?
+                }
+            };
+            let folder = personal_folder(&guest);
+            check_personal_folder(&guest.data, &folder)?;
+            check_personal_folder(&guest.mounted_data, &folder)?;
+            let socket = PathBuf::from(PathRules::NATIVE.posix_form(&home_socket_path(&folder)));
+            let home = CodexServiceHome {
+                codex_home: guest.host_path(&folder),
+                kind: CodexHomeKind::PersonalFolder,
+            };
+            let make_default = PathRules::Posix
+                .environment_value(&guest.environment, "CODEX_HOME")
+                .is_none_or(str::is_empty);
+            let dependencies = self.distribution_dependencies(Arc::new(guest), folder, None);
+            (home, socket, dependencies, make_default)
+        } else {
+            let (home, make_default) = self.homes.terminal_folder();
+            check_personal_folder(&self.dependencies.data_folder, &home.codex_home)?;
+            let socket = home_socket_path(&home.codex_home);
+            let mut dependencies = (*self.dependencies).clone();
+            dependencies.personal_home = home.codex_home.clone();
+            (home, socket, Arc::new(dependencies), make_default)
+        };
+        if let Some(previous) = self.terminal_home_service(distribution.as_ref()) {
+            if previous.home() == &home && previous.is_serving() {
+                return Ok(());
+            }
+            drop(self.stop_terminal_service(distribution.as_ref()));
+        }
+        // Only Codex's default folder may be created. An override must already exist.
+        if make_default {
+            tokio::fs::create_dir_all(&home.codex_home)
+                .await
+                .map_err(internal)?;
+        } else if !tokio::fs::metadata(&home.codex_home)
+            .await
+            .map_err(internal)?
+            .is_dir()
+        {
+            return Err(internal(io::ErrorKind::NotADirectory.into()));
+        }
+        let service = self.register_home(home, socket, dependencies);
+        if !is_terminal_reach_home(service.home()) {
+            return Err(internal(io::Error::other(
+                "An account is using the terminal folder.",
+            )));
+        }
+        let Err(error) = service
+            .ensure_started(self.dependencies.startup_timeout)
+            .await
+        else {
+            return Ok(());
+        };
+        let removed = {
+            let mut services = self.lock();
+            let key = &service.home().codex_home;
+            if services
+                .by_home
+                .get(key)
+                .is_some_and(|current| Arc::ptr_eq(current, &service))
+            {
+                services.by_home.remove(key)
+            } else {
+                None
+            }
+        };
+        if let Some(removed) = removed {
+            removed.stop().await;
+        }
+        Err(error.into())
+    }
+
+    /// Retires only this place's service when its last terminal and command leave it.
+    pub(crate) fn stop_terminal_service(&self, place: Option<&WslPlace>) -> Option<JoinHandle<()>> {
+        let service = self.terminal_home_service(place)?;
+        self.leave_home(&service.home().codex_home)
+            .map(|service| self.retire_once_free(service))
+    }
+}
+
+/// Prevents a personal command or join from operating on an app account.
+pub(super) fn check_personal_folder(data: &Path, folder: &Path) -> Result<(), DriverError> {
+    if is_account_home(data, folder) || folder == switching_home(data) {
+        return Err(internal(io::Error::other(
+            "CODEX_HOME points to an app account.",
+        )));
+    }
+    Ok(())
+}
+
+fn internal(error: io::Error) -> DriverError {
+    DriverError::Internal(Box::new(error))
+}

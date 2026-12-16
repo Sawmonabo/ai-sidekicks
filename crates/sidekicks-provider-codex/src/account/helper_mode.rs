@@ -31,7 +31,7 @@ impl CodexHelperModeLegs {
             program: CodexInstalledProgram::new(
                 Arc::clone(&services.command_search),
                 services.home_folder.clone(),
-                Arc::clone(&services.base_environment),
+                services.base_environment.clone(),
                 Arc::clone(&services.reserved_names),
             ),
             spawner: services.spawner.clone(),

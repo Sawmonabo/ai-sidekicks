@@ -1,13 +1,17 @@
+import { OpenSettingsFile } from "#renderer/components/OpenSettingsFile/OpenSettingsFile.js";
+import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
+import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
+import { useSessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { useContext, useId, useState } from "react";
-import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
-import { refusedActWords } from "#renderer/lib/code-words.js";
-import { coerceToRefusal } from "#renderer/lib/coerce-to-refusal.js";
-import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
+import { useClipboardCopy } from "#renderer/services/platform/hooks/useClipboardCopy.js";
 
 import type { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { WaitingRowsContext } from "../../queue/waiting-rows.js";
 import { LimitAction } from "./LimitAction.js";
+import { ForkPrompt } from "../../rows/ForkPrompt.js";
 import { ForkedFrom } from "./ForkedFrom.js";
+import { GitCommitReference } from "./GitCommitReference.js";
 import { FolderRecovery } from "./FolderRecovery.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import { useVisibleFlowHeight } from "#renderer/components/TranscriptBodyViewport/hooks/useVisibleFlowHeight.js";
@@ -84,6 +88,12 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
         {systemMessage.limit === undefined ? null : (
           <LimitAction limit={systemMessage.limit} session={sessionStore} />
         )}
+        {systemMessage.commit === undefined ? null : (
+          <GitCommitReference commit={systemMessage.commit} />
+        )}
+        {systemMessage.command === undefined ? null : (
+          <OpenProviderCommand request={systemMessage.command} />
+        )}
         {systemMessage.file === undefined ? null : <OpenSettingsFile file={systemMessage.file} />}
         {failure?.kind === "failed" && failure.folder !== undefined && messages !== undefined ? (
           <FolderRecovery
@@ -94,7 +104,10 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
           />
         ) : null}
       </div>
-      {systemMessage.detail === undefined ? null : <div>{systemMessage.detail}</div>}
+      {systemMessage.aside === undefined ? null : <SideQuestion {...systemMessage.aside} />}
+      {systemMessage.detail === undefined ? null : (
+        <div className="meridian-system-message__detail">{systemMessage.detail}</div>
+      )}
       {systemMessage.lastLines === undefined ? null : (
         <pre className="meridian-system-message__last-lines">{systemMessage.lastLines}</pre>
       )}
@@ -105,40 +118,33 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
   );
 }
 
-function OpenSettingsFile({
-  file,
-}: {
-  readonly file: NonNullable<SystemMessageReading["file"]>;
-}): React.JSX.Element {
-  const bridge = usePlatformBridge();
-  const [isOpening, setIsOpening] = useState(false);
-  const [failure, setFailure] = useState<string>();
-  async function openFile(): Promise<void> {
-    setIsOpening(true);
-    setFailure(undefined);
-    try {
-      await bridge.native.openInEditor(file.ref, file.line);
-    } catch (error) {
-      const refusal = coerceToRefusal(error, "transcript", "file-not-opened");
-      setFailure(refusedActWords("open the file", refusal));
-    } finally {
-      setIsOpening(false);
-    }
-  }
+function SideQuestion({
+  sessionId,
+  anchorCursor,
+  question,
+  answer,
+}: NonNullable<SystemMessageReading["aside"]>): React.JSX.Element {
+  const copy = useClipboardCopy({ text: answer });
+  const [fork, setFork] = useState(false);
   return (
     <>
-      {" · "}
-      <button
-        type="button"
-        className="meridian-clickable-word"
-        disabled={isOpening}
-        onClick={() => void openFile()}
-      >
-        Open the file
-      </button>
-      {failure === undefined ? null : (
-        <AnnouncedLine element="span" words={failure} politeness="assertive" />
-      )}
+      <div className="meridian-system-message__aside">
+        <div>{question}</div>
+        <div>{answer}</div>
+        <div className="meridian-system-message__actions">
+          <CopyButton label="Copy" clipboardCopy={copy} />
+          <button type="button" className="meridian-clickable-word" onClick={() => setFork(true)}>
+            Fork
+          </button>
+        </div>
+      </div>
+      {fork ? (
+        <ForkPrompt
+          sessionId={sessionId}
+          anchorCursor={anchorCursor}
+          onCancel={() => setFork(false)}
+        />
+      ) : null}
     </>
   );
 }
@@ -184,4 +190,27 @@ function summaryHeightOf(flowHeightPx: number): SummaryHeight {
   return {
     "--meridian-system-message-summary-height": `${String(flowCutHeightPx(flowHeightPx))}px`,
   };
+}
+
+function OpenProviderCommand({
+  request,
+}: {
+  readonly request: ProviderPlaceRequest;
+}): React.JSX.Element {
+  const owner = useOwnerWindow();
+  const destinations = useSessionDestinations();
+  const { place } = request;
+  return (
+    <button
+      className="meridian-clickable-word"
+      type="button"
+      onClick={() => destinations.openProviderCommand(owner, request)}
+    >
+      {place === undefined
+        ? "Install"
+        : place === "windows"
+          ? "Install on Windows"
+          : `Install in ${place.distro}`}
+    </button>
+  );
 }

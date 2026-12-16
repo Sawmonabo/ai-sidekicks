@@ -20,15 +20,16 @@ gix-config.workspace = true
 icu_collator.workspace = true
 ignore.workspace = true
 interprocess.workspace = true
-jiff.workspace = true
+jiff = { workspace = true, features = ["serde"] }
 lru.workspace = true
 memchr.workspace = true
-notify.workspace = true
+notify = { workspace = true, features = ["serde"] }
 regex.workspace = true
 rusqlite.workspace = true
-serde.workspace = true
+serde = { workspace = true, features = ["rc"] }
 serde_json.workspace = true
 sha2.workspace = true
+shlex.workspace = true
 sidekicks-contracts.workspace = true
 sidekicks-ipc.workspace = true
 sidekicks-platforms.workspace = true
@@ -39,11 +40,11 @@ strum.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
-tokio-util.workspace = true
+tokio-util = { workspace = true, features = ["io-util"] }
 tracing.workspace = true
 unicode-normalization.workspace = true
 url.workspace = true
-uuid.workspace = true
+uuid = { workspace = true, features = ["serde"] }
 
 [dev-dependencies]
 rstest.workspace = true

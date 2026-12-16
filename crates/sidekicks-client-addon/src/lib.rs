@@ -8,8 +8,6 @@
 //! `data.type` whether the daemon or this addon refused.
 
 use std::collections::HashMap;
-use std::convert::Infallible;
-use std::future::pending;
 use std::io;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Arc, Mutex};
@@ -23,19 +21,15 @@ use napi::threadsafe_function::{ThreadsafeFunction, ThreadsafeFunctionCallMode};
 use napi_derive::napi;
 use serde_json::Value;
 use sidekicks_client::DAEMON_FLUSH_WAIT;
-use sidekicks_client::daemon_connection::handshake_wait::{HandshakeWaitEnd, wait_for_handshake};
-use sidekicks_client::daemon_connection::{
-    ConnectionState, DaemonConnection, DaemonEndpoint, HANDSHAKE_DEADLINE,
-};
+use sidekicks_client::daemon_connection::{ConnectionState, DaemonConnection, HANDSHAKE_DEADLINE};
 use sidekicks_client::daemon_ending::{
-    self, DaemonEnd, DaemonEndingError, DaemonEndingTerms, DaemonEndingVerb, end_unanswered_process,
+    DaemonEndingError, DaemonEndingTerms, end_unanswered_process,
 };
 use sidekicks_client::error::ClientError;
 use sidekicks_client::terminal_write::{PaneWrite, ShellInput, ShellTarget, WriteNotice};
 use sidekicks_client::transport::json_rpc::{JsonRpcClient, RawReply, RawRequest};
 use sidekicks_client::transport::subscription::Subscription;
 use sidekicks_client::untyped_call;
-use sidekicks_contracts::daemon::recovery::DaemonRepairingDetails;
 use sidekicks_contracts::daemon::service_status::DaemonCannotStart;
 use sidekicks_contracts::jsonrpc::message::JsonRpcError;
 use sidekicks_contracts::jsonrpc::streaming::SubscriptionId;
@@ -43,13 +37,16 @@ use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::terminal::TerminalId;
 use sidekicks_contracts::wire::id::ClientUuid;
-use sidekicks_platforms::{ChildEnd, daemon_run_folder, pin_identified_process, process_identity};
+use sidekicks_platforms::{ChildEnd, pin_identified_process, process_identity};
 use sidekicks_std::mutex_lock::lock;
 use tokio_util::sync::CancellationToken;
 
 use self::daemon_requests::DaemonRequestOutcome;
 
 mod daemon_requests;
+mod instance;
+
+pub use instance::DaemonInstance;
 
 /// How long a connect waits for the daemon's answer to its handshake, in milliseconds; a start
 /// waits this long for a daemon it started.
@@ -200,61 +197,6 @@ pub struct DaemonEndingOutcome {
     pub end: Option<DaemonEnded>,
     /// The error, when it failed.
     pub error: Option<Value>,
-}
-
-/// Connects to the daemon on this machine and completes its handshake, presenting the token file's
-/// token when `presents_token` holds and none otherwise; `on_state` hears `open`, `quiet`,
-/// `reconnecting`, `silent` (reconnecting after a daemon that stopped answering) and `down` as the
-/// connection changes, until it no longer takes them. Answers the error in the wire's shape when
-/// the daemon cannot be reached or refuses the handshake.
-#[napi]
-pub async fn connect(
-    presents_token: bool,
-    on_state: ThreadsafeFunction<String, (), String, napi::Status, false>,
-) -> ConnectOutcome {
-    let endpoint = match this_machine(presents_token) {
-        Ok(endpoint) => endpoint,
-        Err(error) => return connect_refused(error),
-    };
-    match DaemonConnection::connect(endpoint).await {
-        Ok(connection) => connected(connection, on_state),
-        Err(error) => connect_failed(&error),
-    }
-}
-
-/// Connects to a daemon that is starting: the handshake is tried again, at pauses that double from
-/// 50 ms to 1 s, while no socket answers or no token is written yet, until it is answered or the
-/// handshake deadline passes. Each answer that the daemon is repairing its database file goes to
-/// `on_repairing` as its `DaemonRepairingDetails` and moves the deadline on. Otherwise as
-/// [`connect`]; the error at the deadline is the last attempt's.
-#[napi]
-pub async fn wait_for_daemon(
-    presents_token: bool,
-    on_state: ThreadsafeFunction<String, (), String, napi::Status, false>,
-    on_repairing: ThreadsafeFunction<Value, (), Value, napi::Status, false>,
-) -> ConnectOutcome {
-    let endpoint = match this_machine(presents_token) {
-        Ok(endpoint) => endpoint,
-        Err(error) => return connect_refused(error),
-    };
-    let repairing = move |details: DaemonRepairingDetails| {
-        let details = serde_json::to_value(details).expect("a repair's count writes as JSON");
-        // A count the helper no longer takes has no one left to tell; the wait goes on for the
-        // connect's own answer.
-        let _status = on_repairing.call(details, ThreadsafeFunctionCallMode::NonBlocking);
-    };
-    match wait_for_handshake(
-        endpoint,
-        HANDSHAKE_DEADLINE,
-        repairing,
-        pending::<Infallible>(),
-    )
-    .await
-    {
-        Ok(HandshakeWaitEnd::Connected(connection)) => connected(connection, on_state),
-        Ok(HandshakeWaitEnd::Ended(never)) => match never {},
-        Err(error) => connect_failed(&error),
-    }
 }
 
 #[expect(
@@ -537,31 +479,6 @@ impl ShellInputHandle {
     }
 }
 
-/// Ends the daemon on this machine through the client's one ending: a flush, then `request`, then
-/// the daemon's own drain bound, then the terminate signal, and the kill once its grace passes;
-/// the handshake presents the token as `connect` does. Answers which end took effect, or the
-/// error in the wire's shape.
-#[napi]
-pub async fn end_daemon(request: DaemonEndingRequest, presents_token: bool) -> DaemonEndingOutcome {
-    let verb = match request {
-        DaemonEndingRequest::Stop => DaemonEndingVerb::Stop,
-        DaemonEndingRequest::Restart => DaemonEndingVerb::Restart,
-    };
-    let ended = match this_machine(presents_token) {
-        Ok(endpoint) => daemon_ending::end_daemon(endpoint, verb, &DaemonEndingTerms::default())
-            .await
-            .map_err(|error| ending_error(&error)),
-        Err(error) => Err(error),
-    };
-    ending_outcome(ended.map(|end| match end {
-        DaemonEnd::NotRunning => DaemonEnded::NotRunning,
-        DaemonEnd::StoppedWhileRepairing => DaemonEnded::StoppedWhileRepairing,
-        DaemonEnd::Exited => DaemonEnded::Exited,
-        DaemonEnd::Ended(end) => child_ended(end),
-        DaemonEnd::ProcessNotFound => DaemonEnded::ProcessNotFound,
-    }))
-}
-
 /// Ends the daemon's process `process_identity_json` names, for a link that died: the terminate
 /// signal at once, and the kill once the drain bound and the grace have passed. A process that
 /// is not running, or holds the id but is another, is never signaled. Answers which end took
@@ -594,18 +511,6 @@ pub fn read_process_identity(process_id: u32) -> napi::Result<Option<String>> {
     Ok(identity.map(|identity| {
         serde_json::to_string(&identity).expect("a process identity writes as JSON")
     }))
-}
-
-/// The path of the service's status file in this machine's run folder, which the daemon writes
-/// for its clients to read while it is not answering. Fails when this system has no run folder.
-#[napi(catch_unwind)]
-pub fn daemon_status_file_path() -> napi::Result<String> {
-    let run_folder = daemon_run_folder().map_err(|error| {
-        napi::Error::from_reason(format!(
-            "This system has no run folder for the service: {error}"
-        ))
-    })?;
-    Ok(run_folder.status_path.to_string_lossy().into_owned())
 }
 
 /// A write the client's queue handed back, as JavaScript holds it.
@@ -703,18 +608,6 @@ fn connect_failed(error: &ClientError) -> ConnectOutcome {
         }),
         ..connect_refused(wire_error(error))
     }
-}
-
-/// The endpoint of the daemon on this machine, presenting the token when `presents_token` holds,
-/// or its failure in the wire's shape.
-fn this_machine(presents_token: bool) -> Result<DaemonEndpoint, Value> {
-    DaemonEndpoint::this_machine()
-        .map(|endpoint| endpoint.presenting_token(presents_token))
-        .map_err(|error| {
-            wire_value(&JsonRpcError::internal(format!(
-                "This system has no run folder for the service: {error}"
-            )))
-        })
 }
 
 /// How the system ended a process, as JavaScript reads it.

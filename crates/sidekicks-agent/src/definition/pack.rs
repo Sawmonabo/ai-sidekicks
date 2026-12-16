@@ -125,6 +125,10 @@ pub async fn other_agents(
 
 /// Names and launch settings for native helpers. A project's definition wins over a global
 /// definition of the same name. Propagates provider, registry and memory read failures.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "Memory follows the session's working folder and distribution."
+)]
 pub async fn native_agents(
     pool: &DatabaseReadPool,
     session_id: SessionId,
@@ -133,6 +137,7 @@ pub async fn native_agents(
     data_folder: &Path,
     working_folder: &Path,
     auto_memory: bool,
+    guest: Option<(&sidekicks_contracts::place::WslPlace, &Path)>,
 ) -> Result<Vec<SubagentDefinition>, Box<dyn Error + Send + Sync>> {
     let driver = providers.lookup(provider)?;
     let definitions = AgentDefinitionStore::list(pool, Some(session_id)).await?;
@@ -158,7 +163,7 @@ pub async fn native_agents(
             AgentMemory::new(fields.name.clone(), folder, scope, native)
         });
         if auto_memory && let Some(memory) = &mut memory {
-            memory.enable().await?;
+            memory.enable(guest).await?;
         }
         let tools = fields.tool_allowlist.map(|tools| {
             tools

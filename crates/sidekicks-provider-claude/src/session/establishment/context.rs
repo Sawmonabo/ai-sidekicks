@@ -83,6 +83,10 @@ pub(crate) async fn resolve_claude_spawn_context(
                 provider_account_id,
                 working_folder,
                 git_common_folder,
+                sources
+                    .agent
+                    .as_ref()
+                    .and_then(|agent| agent.workspace.clone()),
             )
             .await
             .map_err(ClaudeSpawnContextError::Place)?,
@@ -96,12 +100,22 @@ pub(crate) async fn resolve_claude_spawn_context(
             read_stored_output_style(reader, &session_id)
         })
         .await?;
+    let account_folders = if let Some(account) = context
+        .guest
+        .as_ref()
+        .and_then(|guest| guest.account.as_ref())
+    {
+        ClaudeAccountFolders::from(account)
+    } else {
+        ClaudeAccountFolders::from(&context.account_folders)
+    };
     Ok(ClaudeSpawnContext {
+        guest: context.guest,
         working_directory: context.working_directory,
         git_common_folder: context.git_common_folder,
         every_project_rows: context.every_project_rows,
         project_rows: context.project_rows,
-        account_folders: ClaudeAccountFolders::from(&context.account_folders),
+        account_folders,
         // The session's own advisor and style, else the ones the app keeps for new sessions.
         advisor: context.advisor_model.map_or_else(
             || {

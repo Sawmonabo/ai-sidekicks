@@ -136,7 +136,7 @@ pub(crate) async fn read_driver_registry_homes(
         .provider_account_registry
         .require_port()
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    read_claude_registry_homes(&sources.base_environment, accounts)
+    read_claude_registry_homes(&sources.base_environment.snapshot(), accounts)
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))
 }

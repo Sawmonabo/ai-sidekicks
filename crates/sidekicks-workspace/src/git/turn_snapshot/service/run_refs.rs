@@ -86,7 +86,7 @@ impl TurnSnapshotService {
         to: WorkflowRunSnapshotPoint,
     ) -> Result<WorkflowDiff, RunDiffError> {
         let folder = self
-            .run_folder(RunContextKey::from(workflow_run_id), owner_folder)
+            .run_folder(place, RunContextKey::from(workflow_run_id), owner_folder)
             .await?
             .ok_or(RunDiffError::Missing)?;
         let point_ref = |point| {
@@ -112,6 +112,7 @@ impl TurnSnapshotService {
             ],
         );
         let messages = self
+            .recorder
             .git
             .run(place, GitCall::read(read))
             .await
@@ -138,7 +139,12 @@ impl TurnSnapshotService {
         for (key, value) in folder.write_environment() {
             call = call.with_environment(key, value);
         }
-        let result = self.git.run(place, call).await.map_err(DiffError::from)?;
+        let result = self
+            .recorder
+            .git
+            .run(place, call)
+            .await
+            .map_err(DiffError::from)?;
         Ok(WorkflowDiff {
             from,
             through,
@@ -148,6 +154,7 @@ impl TurnSnapshotService {
     /// The capture folder of a run, accounting for a move since its context was written.
     pub(super) async fn run_folder(
         &self,
+        place: Option<&Place>,
         run_key: RunContextKey,
         owner_folder: &Path,
     ) -> Result<Option<CaptureFolder>, RunSnapshotRefsError> {
@@ -160,14 +167,16 @@ impl TurnSnapshotService {
         let Some(row) = row else {
             return Ok(None);
         };
-        CaptureFolder::open_existing(
-            &self.packing,
-            owner_folder,
-            &row.common_folder(owner_folder),
-            row.lineage_id,
-        )
-        .await
-        .map_err(RunSnapshotRefsError::CaptureFolder)
+        self.recorder
+            .packing
+            .existing(
+                place,
+                owner_folder,
+                &row.common_folder(owner_folder),
+                row.lineage_id,
+            )
+            .await
+            .map_err(RunSnapshotRefsError::CaptureFolder)
     }
 
     /// The snapshot refs the run `run_key` has in the capture folder of the owner whose folder is
@@ -182,7 +191,7 @@ impl TurnSnapshotService {
         owner_folder: &Path,
     ) -> Result<RunSnapshotRefs, RunSnapshotRefsError> {
         let none = || RunSnapshotRefs(HashSet::new());
-        let Some(capture_folder) = self.run_folder(run_key, owner_folder).await? else {
+        let Some(capture_folder) = self.run_folder(place, run_key, owner_folder).await? else {
             return Ok(none());
         };
         let ref_prefix = build_run_snapshot_ref_prefix(run_key);
@@ -192,12 +201,13 @@ impl TurnSnapshotService {
             "--format=%(objectname) %(refname)".into(),
             ref_prefix.as_str().into(),
         ]);
-        let listing = match self.git.run(place, listing_call).await {
+        let listing = match self.recorder.git.run(place, listing_call).await {
             Ok(listing) => listing,
             // A folder removed since it was opened holds no ref; one stat on this failure path
             // decides, never git's message.
             Err(failure) => {
-                if is_path_provably_absent(capture_folder.folder()).await {
+                if is_path_provably_absent(&self.recorder.git, place, capture_folder.folder()).await
+                {
                     return Ok(none());
                 }
                 return Err(failure.into());

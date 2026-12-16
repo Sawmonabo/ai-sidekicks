@@ -4,7 +4,6 @@
 
 use secrecy::SecretString;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
-use sidekicks_provider::account::read_folder::run_in_read_folder;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::error::DriverError;
 
@@ -24,17 +23,13 @@ pub(super) async fn read_claude_token_status(
     folders: &ProviderAccountFolders,
     token: &SecretString,
 ) -> Result<Option<ProviderAuthMode>, DriverError> {
-    run_in_read_folder(
-        &legs.sources.0.data_folder,
+    legs.read_on_account_store(
+        folders,
         &CLAUDE_TOKEN_STATUS_FOLDER,
-        async |folder| {
-            let executable = legs
-                .sources
-                .resolve_build_on_account_store(folder, folders)
-                .await?;
+        async |executable, _folder| {
             let sources = probe_claude_sign_in(
                 &legs.launcher,
-                &executable,
+                executable,
                 Some(provider_account_id.clone()),
                 Some(token.clone()),
             )

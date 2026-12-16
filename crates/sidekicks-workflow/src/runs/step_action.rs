@@ -25,10 +25,10 @@ pub enum StepAction {
     FileWrite {
         /// The file written.
         target: PathBuf,
-        /// The step's checkout.
-        checkout_root: PathBuf,
-        /// The checkout's git folder.
-        git_folder: PathBuf,
+        /// Whether the resolved file is inside the checkout on its own filesystem.
+        is_inside: bool,
+        /// Whether writing here changes Git hooks or configuration.
+        changes_git: bool,
     },
     /// Calls one tool of a tool server.
     McpCall {

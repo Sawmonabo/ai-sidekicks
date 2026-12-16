@@ -6,9 +6,12 @@ use std::future::IntoFuture;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 
+use crate::service::supervisor::CodexService;
 use axum::Router;
 use axum::http::header::CONTENT_TYPE;
 use axum::routing::post;
+use sidekicks_platforms::wsl::{self, WslStream};
+use sidekicks_provider::wsl::Request;
 use tokio::net::TcpListener;
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
@@ -43,9 +46,52 @@ pub(super) struct ModelEndpointStandIn {
     serving: JoinHandle<io::Result<()>>,
 }
 
+/// Owns the fixed local reply endpoint for as long as the private stream is held.
+/// The stand-in has no credentials, upstream connection or caller-supplied address.
+pub(crate) fn serve_endpoint(
+    mut stream: WslStream,
+) -> futures::future::BoxFuture<'static, io::Result<()>> {
+    Box::pin(async move {
+        let endpoint = ModelEndpointStandIn::start().await?;
+        stream.reply(&endpoint.base_url).await?;
+        stream.read_reply::<()>().await?;
+        endpoint.stop().await?;
+        stream.reply(&()).await
+    })
+}
+
 impl ModelEndpointStandIn {
+    /// Opens the reply endpoint in the same network namespace as the measured build.
+    pub(super) async fn for_service(service: &CodexService) -> io::Result<Self> {
+        let dependencies = service.dependencies();
+        let Some(guest) = &dependencies.guest else {
+            return Self::start().await;
+        };
+        let mut stream = wsl::open(
+            &dependencies.spawner,
+            &guest.place,
+            &Request::Calibration {
+                provider: crate::DESCRIPTOR.provider_id(),
+            },
+        )
+        .await?;
+        let base_url = stream.read_reply().await?;
+        let stop = CancellationToken::new();
+        let stopped = stop.clone().cancelled_owned();
+        let serving = tokio::spawn(async move {
+            stopped.await;
+            stream.reply(&()).await?;
+            stream.read_reply::<()>().await
+        });
+        Ok(Self {
+            base_url,
+            stop: stop.drop_guard(),
+            serving,
+        })
+    }
+
     /// Starts the stand-in on a free loopback port. Fails when no port could be bound.
-    pub(super) async fn start() -> io::Result<Self> {
+    async fn start() -> io::Result<Self> {
         let listener = TcpListener::bind(SocketAddr::from((Ipv4Addr::LOCALHOST, 0))).await?;
         let port = listener.local_addr()?.port();
         let stop = CancellationToken::new();

@@ -35,3 +35,69 @@ pub async fn read_spawn_subagent_definitions(
         )
         .await
 }
+
+impl super::SessionDirectoryProviderPort {
+    /// A workflow's tools and process environment use the same mount as its command steps.
+    pub(super) async fn opening_project(
+        &self,
+        session_id: SessionId,
+        workflow: Option<sidekicks_contracts::workflow::run::id::WorkflowRunId>,
+    ) -> Result<
+        (
+            Option<sidekicks_workspace::project::records::AttachedProjectRoot>,
+            Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentWorkspace>>,
+        ),
+        super::SessionDirectoryProviderPortError,
+    > {
+        use rusqlite::OptionalExtension as _;
+        use sidekicks_contracts::project::ProjectId;
+        use sidekicks_store::database::stored_column::optional_text_column;
+        use sidekicks_workspace::project::records::read_project_root_on;
+        use sidekicks_workspace::working_folder::read_mount_environment_rows;
+        let Some(workflow) = workflow else {
+            return Ok((
+                self.deps
+                    .project_records
+                    .read_project_root_of_session(session_id)
+                    .await?,
+                None,
+            ));
+        };
+        self.deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let project = reader
+                    .query_row(
+                        "SELECT mount.project_id FROM run_execution_contexts context
+                 JOIN workspaces workspace ON workspace.id=context.workspace_id
+                 JOIN repo_mounts mount ON mount.id=workspace.repo_mount_id
+                 WHERE context.run_id=?1 AND context.session_id=?2 AND context.released_at IS NULL",
+                        [workflow.text().as_str(), session_id.text().as_str()],
+                        |row| optional_text_column(row, 0, |value| ProjectId::new(&value)),
+                    )
+                    .optional()?
+                    .flatten();
+                let root = project
+                    .map(|id| read_project_root_on(reader, &id))
+                    .transpose()?
+                    .flatten();
+                let (place, project_rows) = if let Some(root) = &root {
+                    (
+                        root.place.clone(),
+                        read_mount_environment_rows(reader, root.repo_mount_id)?,
+                    )
+                } else {
+                    (read_working_folder(reader, &session_id)?.place, Vec::new())
+                };
+                let workspace = sidekicks_provider::driver::agent_run::AgentWorkspace {
+                    place,
+                    project_rows,
+                };
+                Ok::<_, super::SessionDirectoryProviderPortError>((
+                    root,
+                    Some(std::sync::Arc::new(workspace)),
+                ))
+            })
+            .await
+    }
+}

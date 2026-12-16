@@ -336,9 +336,23 @@ fn started_probe_servers(params: &Value) -> Vec<Value> {
 /// The daemon's hook rows as Codex lists them, trusted, for a conversation whose config carries
 /// them.
 pub(crate) fn listed_daemon_hook_rows() -> impl Iterator<Item = Value> {
-    codex_hook_row_keys(&codex_daemon_hook_rows())
+    let rows = codex_daemon_hook_rows();
+    codex_hook_row_keys(&rows)
         .into_iter()
-        .map(|key| json!({"source": "sessionFlags", "key": key, "trustStatus": "trusted"}))
+        .zip(rows)
+        .map(|(key, mut row)| {
+            row.event[..1].make_ascii_lowercase();
+            json!({
+                "source": "sessionFlags",
+                "key": key,
+                "eventName": row.event,
+                "handlerType": "mcpTool",
+                "server": row.handler["server"],
+                "tool": row.handler["tool"],
+                "trustStatus": "trusted",
+                "enabled": true,
+            })
+        })
 }
 
 fn listed_hook(event_name: &str, command: &str) -> Value {

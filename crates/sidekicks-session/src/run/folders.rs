@@ -35,7 +35,8 @@ static OTHER_SESSIONS_LIVE_RUN_FOLDERS_SQL: LazyLock<String> = LazyLock::new(|| 
     let starting = <&'static str>::from(RunState::Starting);
     let archived = <&'static str>::from(WorkspaceState::Archived);
     format!(
-        "SELECT session_id, run_id, is_agent_run, folder FROM (
+        "SELECT session_id, run_id, is_agent_run, folder,
+           (SELECT place FROM sessions WHERE sessions.id = source.session_id) FROM (
     SELECT run.session_id AS session_id, run.run_id AS run_id,
            EXISTS (SELECT 1 FROM runs WHERE runs.run_id = run.run_id) AS is_agent_run,
            run.checkout_root AS folder
@@ -51,7 +52,7 @@ static OTHER_SESSIONS_LIVE_RUN_FOLDERS_SQL: LazyLock<String> = LazyLock::new(|| 
        AND standing.state <> '{archived}'
        AND standing.workflow_run_id IS NULL
        AND standing.fs_root IS NOT NULL
-  )
+  ) AS source
   WHERE session_id <> @session_id"
     )
 });
@@ -176,14 +177,16 @@ fn read_live_run_folders(
                     text_column(row, 0, |text| SessionId::new(&text))?,
                     live_run(row, 1, 2)?,
                     PathBuf::from(row.get::<_, String>(3)?),
+                    sidekicks_store::database::stored_column::place_column(row, 4)?,
                 ))
             },
         )?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let agents = RunAgentReader::new(connection);
     runs.into_iter()
-        .map(|(run_session_id, run, folder)| {
+        .map(|(run_session_id, run, folder, place)| {
             Ok(LiveRunFolder {
+                place,
                 session_id: run_session_id,
                 holder: holder_of(&agents, &run_session_id, run)?,
                 folder,

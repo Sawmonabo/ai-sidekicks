@@ -1,5 +1,8 @@
 //! Whole-folder saves. Every path, name and revision is decided before the journal is opened.
 
+use crate::wsl::{self, Descriptors, Work};
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::place::WslPlace;
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -15,7 +18,7 @@ use sidekicks_std::yaml::{FrontMatterEdit, edit_front_matter};
 
 use super::folder::{ENTRY, body_start, entry_text, inventory};
 use super::name::{destination, folder_name};
-use super::record::{Record, read_records};
+use super::record::{Record, read_creation};
 use super::refusal::{internal, missing, path_refused, unreadable, write_refused};
 use super::{Refresh, SkillLibrary};
 
@@ -23,12 +26,15 @@ mod apply;
 mod paths;
 
 pub(super) use apply::is_temporary;
+pub(crate) use apply::{Apply, Finish};
 
+#[derive(Serialize, Deserialize)]
 struct Original {
     record: Record,
     revision: NonEmptyText,
 }
 
+#[derive(Serialize, Deserialize)]
 struct Change {
     source: Option<PathBuf>,
     destination: Option<PathBuf>,
@@ -42,15 +48,12 @@ impl SkillLibrary {
         &self,
         request: SkillCreateRequest,
     ) -> Result<SkillEntryResponse, HandlerError> {
+        let place = self.project_place(request.project_id).await?;
         let mut roots = self.roots.lock().await;
         let key = request.client_idempotency_key.as_str().to_owned();
         let hash = request_hash(&request)?;
-        let records = read_records(&self.reads).await?;
-        if let Some(prior) = records
-            .values()
-            .find(|record| record.key.as_ref() == Some(&key))
-        {
-            if prior.hash.as_ref() != Some(&hash) {
+        if let Some((id, previous)) = read_creation(&self.reads, key.clone()).await? {
+            if previous != hash {
                 return Err(DomainError::new(
                     "This request already created a different skill.",
                     RefusalCode::SkillIdempotencyConflict,
@@ -58,10 +61,11 @@ impl SkillLibrary {
                 .into());
             }
             return Ok(SkillEntryResponse {
-                skill: self.entry(prior.id)?,
+                skill: self.entry(id)?,
             });
         }
         let folder = destination(
+            self,
             &roots,
             request.project_id,
             request.name.as_str(),
@@ -70,7 +74,7 @@ impl SkillLibrary {
         )
         .await?;
         if let Some(id) = request.project_id
-            && !self.attached().await?.iter().any(|project| {
+            && !self.attached(place.as_ref()).await?.iter().any(|project| {
                 project.project_id == id && folder.starts_with(&project.canonical_root)
             })
         {
@@ -80,9 +84,9 @@ impl SkillLibrary {
             )
             .into());
         }
-        let mut record = Record::new(folder.clone(), None, request.project_id);
+        let mut record = Record::new(folder.clone(), place.clone(), None, request.project_id);
         let name = folder_name(&folder);
-        self.check_name(name, &record.availability(&self.providers))?;
+        self.check_name(name, &record.availability(&self.descriptors))?;
         record.key = Some(key);
         record.hash = Some(hash);
         record.icon = request.icon.flatten();
@@ -92,31 +96,16 @@ impl SkillLibrary {
             serde_json::to_string(request.description.as_str()).map_err(internal)?,
             request.body
         );
-        let checked = folder.clone();
-        let changes = tokio::task::spawn_blocking(move || {
-            let files = request
-                .files
-                .unwrap_or_default()
-                .into_iter()
-                .map(SkillFileChange::Write)
-                .collect();
-            paths::ensure_contained(&checked).map_err(|_error| {
-                path_refused(folder_name(&checked), SkillPathRefusedReason::EscapesFolder)
-            })?;
-            let mut changes = paths::check(&checked, &[], files, vec![])?;
-            changes.push(Change {
-                source: None,
-                destination: Some(ENTRY.into()),
-                text: Some(source),
-                keep_body_at: None,
-            });
-            Ok::<_, HandlerError>(changes)
-        })
-        .await
-        .map_err(internal)??;
         let id = record.id;
-        self.apply(None, record, changes).await?;
-        self.reload(&mut roots, Refresh::Files(vec![folder]))
+        let prepare = Prepare {
+            record,
+            edit: Edit::Create {
+                files: request.files.unwrap_or_default(),
+                source,
+            },
+        };
+        self.save(prepare).await?;
+        self.reload(&mut roots, place.as_ref(), Refresh::Files(vec![folder]))
             .await?;
         Ok(SkillEntryResponse {
             skill: self.entry(id)?,
@@ -129,13 +118,14 @@ impl SkillLibrary {
         request: SkillUpdateRequest,
     ) -> Result<SkillEntryResponse, HandlerError> {
         let mut roots = self.roots.lock().await;
-        let (entry, mut record) = self.editable(request.skill_id).await?;
+        let (entry, record) = self.editable(request.skill_id).await?;
+        let place = record.place.clone();
         if record.orphaned {
             return Err(missing());
         }
         let old = record.folder.clone();
         if record.project.is_some()
-            && !self.attached().await?.iter().any(|project| {
+            && !self.attached(place.as_ref()).await?.iter().any(|project| {
                 Some(project.project_id) == record.project
                     && old.starts_with(&project.canonical_root)
             })
@@ -148,71 +138,136 @@ impl SkillLibrary {
             if record.provider.is_some() {
                 return Err(write_refused(SkillWriteRefusedReason::NameReadOnly));
             }
-            let folder = destination(&roots, record.project, name.as_str(), false, &[]).await?;
+            let folder =
+                destination(self, &roots, record.project, name.as_str(), false, &[]).await?;
             if folder != old {
-                if tokio::fs::try_exists(&folder).await.map_err(internal)?
+                if wsl::execute(
+                    &self.spawner,
+                    place.as_ref(),
+                    vec![],
+                    wsl::Exists(folder.clone()),
+                )
+                .await?
                     || self
                         .list()
                         .skills
                         .iter()
-                        .any(|row| Self::folder(row) == folder)
+                        .any(|row| row.place == place && Self::folder(row) == folder)
                 {
-                    return Err(name_taken(&folder));
+                    return Err(name_taken(&folder, place));
                 }
-                self.check_name(folder_name(&folder), &record.availability(&self.providers))?;
+                self.check_name(
+                    folder_name(&folder),
+                    &record.availability(&self.descriptors),
+                )?;
             }
             folder
         } else {
             old.clone()
         };
-        let destination = target.clone();
-        let edit_hash = request_hash(&request)?;
         let id = record.id;
-        let prepared = tokio::task::spawn_blocking(move || {
-            if paths::ensure_contained(&record.folder).is_err() {
-                return Err(write_refused(SkillWriteRefusedReason::FolderChanged));
-            }
-            let (files, revision) = inventory(&record)?;
-            if record.last_update.as_deref()
-                == Some(format!("{}:{}", edit_hash, revision.as_str()).as_str())
-            {
-                return Ok(None);
-            }
-            if revision != request.expected_revision {
-                return Err(write_refused(SkillWriteRefusedReason::FolderChanged));
-            }
-            let mut changes =
-                paths::check(&record.folder, &files, request.files, request.removed_paths)?;
-            let new_name = (destination != record.folder).then(|| folder_name(&destination));
-            let description = (entry.description.as_deref().unwrap_or_default()
-                != request.description)
-                .then_some(request.description.as_str());
-            if new_name.is_some() || description.is_some() || request.body.is_some() {
-                changes.push(entry_change(&entry, new_name, description, request.body)?);
-            }
-            let original = Original {
-                record: record.clone(),
-                revision,
-            };
-            record.icon = request.icon;
-            record.last_update = Some(edit_hash);
-            Ok::<_, HandlerError>(Some((original, changes, record)))
-        })
-        .await
-        .map_err(internal)??;
-        let Some((original, changes, mut record)) = prepared else {
-            self.reload(&mut roots, Refresh::Files(vec![old])).await?;
-            return Ok(SkillEntryResponse {
-                skill: self.entry(id)?,
-            });
+        let prepare = Prepare {
+            record,
+            edit: Edit::Update(Box::new((entry, request, target.clone()))),
         };
-        record.folder = target.clone();
-        self.apply(Some(original), record, changes).await?;
-        self.reload(&mut roots, Refresh::Files(vec![old, target]))
-            .await?;
+        self.save(prepare).await?;
+        self.reload(
+            &mut roots,
+            place.as_ref(),
+            Refresh::Files(vec![old, target]),
+        )
+        .await?;
         Ok(SkillEntryResponse {
             skill: self.entry(id)?,
         })
+    }
+    async fn save(&self, request: Prepare) -> Result<(), HandlerError> {
+        let place = request.record.place.clone();
+        if let Some(plan) = wsl::execute(&self.spawner, place.as_ref(), vec![], request).await? {
+            self.apply(plan).await?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Prepare {
+    record: Record,
+    edit: Edit,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Edit {
+    Create {
+        files: Vec<sidekicks_contracts::skill::SkillFileWrite>,
+        source: String,
+    },
+    Update(Box<(SkillListEntry, SkillUpdateRequest, PathBuf)>),
+}
+
+impl Work for Prepare {
+    const KIND: wsl::Kind = wsl::Kind::Prepare;
+    type Output = Option<Apply>;
+    async fn run(self, _: Descriptors) -> Result<Self::Output, HandlerError> {
+        tokio::task::spawn_blocking(move || {
+            let Self { mut record, edit } = self;
+            let (before, changes) = match edit {
+                Edit::Create { files, source } => {
+                    let checked = &record.folder;
+                    let files = files.into_iter().map(SkillFileChange::Write).collect();
+                    paths::ensure_contained(checked).map_err(|_error| {
+                        path_refused(folder_name(checked), SkillPathRefusedReason::EscapesFolder)
+                    })?;
+                    let mut changes = paths::check(checked, &[], files, vec![])?;
+                    changes.push(Change {
+                        source: None,
+                        destination: Some(ENTRY.into()),
+                        text: Some(source),
+                        keep_body_at: None,
+                    });
+
+                    (None, changes)
+                }
+                Edit::Update(input) => {
+                    let (entry, request, destination) = *input;
+                    let edit_hash = request_hash(&request)?;
+                    if paths::ensure_contained(&record.folder).is_err() {
+                        return Err(write_refused(SkillWriteRefusedReason::FolderChanged));
+                    }
+                    let (files, revision) = inventory(&record)?;
+                    if record.last_update.as_deref()
+                        == Some(format!("{}:{}", edit_hash, revision.as_str()).as_str())
+                    {
+                        return Ok(None);
+                    }
+                    if revision != request.expected_revision {
+                        return Err(write_refused(SkillWriteRefusedReason::FolderChanged));
+                    }
+                    let mut changes =
+                        paths::check(&record.folder, &files, request.files, request.removed_paths)?;
+                    let new_name =
+                        (destination != record.folder).then(|| folder_name(&destination));
+                    let description = (entry.description.as_deref().unwrap_or_default()
+                        != request.description)
+                        .then_some(request.description.as_str());
+                    if new_name.is_some() || description.is_some() || request.body.is_some() {
+                        changes.push(entry_change(&entry, new_name, description, request.body)?);
+                    }
+                    let original = Original {
+                        record: record.clone(),
+                        revision,
+                    };
+                    record.icon = request.icon;
+                    record.last_update = Some(edit_hash);
+
+                    record.folder = destination;
+                    (Some(original), changes)
+                }
+            };
+            Apply::plan(before, record, changes).map(Some)
+        })
+        .await
+        .map_err(internal)?
     }
 }
 
@@ -222,7 +277,7 @@ fn request_hash(request: &impl serde::Serialize) -> Result<String, HandlerError>
     Ok(hasher.finalize().to_hex().to_string())
 }
 
-fn name_taken(path: &Path) -> HandlerError {
+fn name_taken(path: &Path, place: Option<WslPlace>) -> HandlerError {
     let Ok(folder_path) = FilesystemPath::new(path.to_string_lossy().into_owned()) else {
         return path_refused(folder_name(path), SkillPathRefusedReason::EscapesFolder);
     };
@@ -230,10 +285,7 @@ fn name_taken(path: &Path) -> HandlerError {
         format!("A skill already uses {}.", path.display()),
         RefusalCode::SkillNameTaken,
     )
-    .with_detail(SkillNameTakenDetails {
-        folder_path,
-        place: None,
-    })
+    .with_detail(SkillNameTakenDetails { folder_path, place })
     .into()
 }
 

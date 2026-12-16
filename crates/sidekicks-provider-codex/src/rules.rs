@@ -48,6 +48,9 @@ mod language;
 mod listing;
 mod loading;
 mod protected_paths;
+pub(crate) mod settings;
+
+pub use settings::serve_rule_files;
 mod removal;
 
 pub(crate) use crate::rules::loading::read_codex_rule_folders;

@@ -15,13 +15,15 @@
 //! running.
 
 use std::collections::HashMap;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, Mutex, Weak};
 use std::time::Duration;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_platforms::create_private_folder;
+use sidekicks_platforms::{PathRules, create_private_folder};
+use sidekicks_provider::account::read_folder::ReadFolder;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
@@ -29,7 +31,7 @@ use tokio::sync::{Notify, watch};
 use tokio_util::task::TaskTracker;
 
 use crate::service::command_line::compose_thread_unload_override;
-use crate::service::home::{CodexServiceHome, CodexServiceKind};
+use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
 use crate::service::registry::{
     CodexServiceRegistry, RegisteredServices, home_config_overrides, home_socket_path,
     own_socket_path,
@@ -47,6 +49,8 @@ pub(super) static TRANSIENT_HOLDS: LazyLock<KeyedLock<CodexServiceHome>> =
 /// retires the service, so a holder that settles and one whose caller dropped it both stop it once.
 pub(super) struct HeldTransientService {
     service: Arc<CodexService>,
+    // Kept until the last user of a mounted sign-in stops its service.
+    sqlite_home: Option<ReadFolder>,
     // Taken only by the drop, which hands it to the retirement.
     hold: Option<KeyHold<'static, CodexServiceHome>>,
     // Set once it is withdrawn from a removed account's home, after which no holder starts it.
@@ -76,21 +80,44 @@ impl CodexServiceRegistry {
     pub(super) fn transient_service(
         &self,
         hold: KeyHold<'static, CodexServiceHome>,
+        guest: Option<(&Arc<GuestHome>, &Path)>,
+        sqlite_home: Option<ReadFolder>,
     ) -> Result<HeldTransientService, CodexError> {
         let CodexServiceHome { codex_home, kind } = hold.key().clone();
-        let mut config_overrides = home_config_overrides(&kind);
-        // After the shared delay, so a probe's conversation unloads as its connection drops.
+        // Only a credential operation uses the mounted home and its file store.
+        let mut config_overrides = match guest {
+            Some((guest, linux_home))
+                if !linux_home.starts_with(&guest.mounted_data)
+                    && matches!(kind, CodexHomeKind::Account(_)) =>
+            {
+                home_config_overrides(&CodexHomeKind::Switching)
+            }
+            _ => home_config_overrides(&kind),
+        };
         config_overrides.push(compose_thread_unload_override(Duration::ZERO));
-        let path = own_socket_path(&codex_home).map_err(|error| CodexError::Transport {
+        // The alias must live on the Linux disk even when the credential store is mounted.
+        let socket_folder = guest.map_or(codex_home.as_path(), |(guest, _)| &guest.data);
+        let path = own_socket_path(socket_folder).map_err(|error| CodexError::Transport {
             detail: "The socket of a Codex transient service could not be named.".to_owned(),
             cause: Some(Box::new(error)),
         })?;
+        let (path, dependencies) = match guest {
+            Some((guest, linux_home)) => (
+                PathBuf::from(PathRules::NATIVE.posix_form(&path)),
+                self.distribution_dependencies(
+                    Arc::clone(guest),
+                    linux_home.to_owned(),
+                    sqlite_home.as_ref().map(|folder| folder.path().to_owned()),
+                ),
+            ),
+            None => (path, Arc::clone(&self.dependencies)),
+        };
         let home_socket = home_socket_path(&codex_home);
         let service = CodexService::new(
             CodexServiceHome { codex_home, kind },
             CodexServiceSocket { path, home_socket },
             CodexServiceKind::Transient,
-            Arc::clone(&self.dependencies),
+            dependencies,
             config_overrides,
         );
         let mut services = self.lock();
@@ -100,6 +127,7 @@ impl CodexServiceRegistry {
         services.transient.push(Arc::clone(&service));
         Ok(HeldTransientService {
             service,
+            sqlite_home,
             hold: Some(hold),
             is_withdrawn: AtomicBool::new(false),
             is_own_folder: false,
@@ -117,8 +145,19 @@ impl CodexServiceRegistry {
         &self,
         hold: KeyHold<'static, CodexServiceHome>,
         is_own_folder: bool,
+        guest: Option<(&Arc<GuestHome>, ReadFolder)>,
     ) -> Result<Arc<HeldTransientService>, CodexError> {
-        let mut made = self.transient_service(hold)?;
+        let mut made = if let Some((guest, sqlite)) = guest {
+            let home = guest
+                .mounted_path(&self.dependencies.data_folder, &hold.key().codex_home)
+                .map_err(|error| CodexError::Transport {
+                    detail: "The Codex sign-in folder could not be reached.".to_owned(),
+                    cause: Some(Box::new(error)),
+                })?;
+            self.transient_service(hold, Some((guest, &home)), Some(sqlite))?
+        } else {
+            self.transient_service(hold, None, None)?
+        };
         made.is_own_folder = is_own_folder;
         let shared = Arc::new(made);
         let mut services = self.lock();
@@ -151,7 +190,9 @@ impl CodexServiceRegistry {
     // Starts `service`, a transient one held by a read or an account act, its socket's folder made
     // first. Fails as the folder cannot be made and as the start fails.
     pub(super) async fn start_transient(&self, service: &CodexService) -> Result<(), CodexError> {
-        make_socket_folder(service)?;
+        if service.dependencies().guest.is_none() {
+            make_socket_folder(service)?;
+        }
         service
             .ensure_started(self.dependencies.startup_timeout)
             .await
@@ -244,6 +285,7 @@ impl Drop for HeldTransientService {
     fn drop(&mut self) {
         let service = Arc::clone(&self.service);
         let is_own_folder = self.is_own_folder;
+        let sqlite_home = self.sqlite_home.take();
         let hold = self.hold.take().expect("the hold is taken only here");
         let services = Arc::clone(&self.services);
         let retired = Arc::clone(&self.retired);
@@ -284,6 +326,9 @@ impl Drop for HeldTransientService {
                     error = &error as &(dyn std::error::Error + 'static),
                     "the empty codex folder a read ran in could not be removed"
                 );
+            }
+            if let Some(sqlite) = sqlite_home {
+                sqlite.remove().await;
             }
             retired.send_replace(true);
             drop(hold);

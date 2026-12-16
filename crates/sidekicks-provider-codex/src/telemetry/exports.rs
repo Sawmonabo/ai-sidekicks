@@ -94,7 +94,7 @@ pub(crate) struct CodexExports {
 }
 
 /// The responses one exec's exports stated, which its caller takes once the exec ended.
-pub(super) type CodexExecResponses = Arc<Mutex<Vec<CodexCompletedResponse>>>;
+pub(crate) type CodexExecResponses = Arc<Mutex<Vec<CodexCompletedResponse>>>;
 
 // Each registered launch and exec by its number, each launch whose service is gone while its tag
 // lives, and the next number to mint, which all share.
@@ -402,6 +402,22 @@ impl CodexExports {
                 .joins()
                 .turn_ended(session_id, turn_id, ended_at_ms);
         }
+    }
+
+    /// Collects a guest window turn's responses if this service exports them. A transient
+    /// service reports usage only through its turn frames.
+    pub(crate) fn window_thread(
+        &self,
+        service_id: CodexServiceId,
+        thread_id: &str,
+    ) -> CodexExecResponses {
+        let responses = CodexExecResponses::default();
+        if let Some(placement) = self.launch_placement(service_id) {
+            lock(&placement)
+                .copies()
+                .register_window(thread_id, &responses);
+        }
+        responses
     }
 
     /// Registers the copy on `thread_id` of `service_id`'s newest launch, a clone of `filing`

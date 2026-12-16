@@ -206,6 +206,15 @@ pub(super) fn read_metered_target(
     kept_helper_run: Option<RunId>,
     ran_on: Option<ProviderAccountId>,
 ) -> Result<MeteredTarget, UsageRecordError> {
+    // An isolated pass may run on another provider or before the first session turn.
+    // Its usage has an explicit account and no run binding to look up.
+    if let (MeteredUsageOwner::Session, Some(account)) = (owner, &ran_on) {
+        return Ok(MeteredTarget {
+            run_id: None,
+            provider_account_id: account.clone(),
+            credential_generation: read_credential_generation(reader, account.clone())?,
+        });
+    }
     let binding =
         read_binding(reader, binding_id)?.ok_or_else(|| UsageRecordError::BindingNotFound {
             binding_id: binding_id.clone(),

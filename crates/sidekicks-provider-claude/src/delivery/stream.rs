@@ -40,7 +40,7 @@ use tokio::time::Instant;
 use self::body::{ClaudeFrameBody, read_frame_members};
 use self::compaction::ClaudeCompactionFrame;
 use self::dependencies::ClaudeStreamDependencies;
-use self::session::CLAUDE_LOGIN_REFUSAL;
+pub(crate) use self::session::CLAUDE_LOGIN_REFUSAL;
 use self::tasks::ClaudeExitHolds;
 use crate::DESCRIPTOR;
 use crate::capabilities::without_larger_window_mark;

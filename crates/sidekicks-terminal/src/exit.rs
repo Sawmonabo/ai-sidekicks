@@ -5,7 +5,7 @@ use std::process::ExitStatus;
 use sidekicks_platforms::read_child_exit;
 
 /// How a shell's program ended, reported once per terminal and after its last output.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct TerminalExit {
     /// The program's exit code; a Windows code reads as its unsigned 32-bit value, so a crash reads
     /// 3221225477.

@@ -16,7 +16,13 @@ use crate::daemon::process::providers::Providers;
 use crate::daemon::process::repo_services::RepoServices;
 
 /// Opens the records and joins the shared project watch before registering the provider port.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "The registries share the daemon services."
+)]
 pub(super) async fn start(
+    spawner: sidekicks_platforms::Spawner,
+    settings: Arc<dyn sidekicks_workspace::machine_settings::MachineSettingsReader>,
     database: &DatabaseFile,
     providers: &Providers,
     projects: Arc<ProjectRecords>,
@@ -26,6 +32,8 @@ pub(super) async fn start(
     stop: CancellationToken,
 ) -> Result<Arc<SkillLibrary>, MethodInputsError> {
     let skills = SkillLibrary::start(SkillLibraryStart {
+        spawner,
+        settings,
         home: home.to_owned(),
         providers: Arc::clone(&providers.registry),
         reads: Arc::clone(&database.pool),

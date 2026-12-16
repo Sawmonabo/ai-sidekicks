@@ -31,11 +31,15 @@ use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::byte_length::json_utf8_byte_length;
 use sidekicks_contracts::jsonrpc::page::{PAGE_MAX_BYTES, count_entries_fitting_one_frame};
 use sidekicks_contracts::name_fold::fold_name;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::folders::{
-    MachineFolderListEntry, MachineFolderListFolderResponse, MachineFolderListRequest,
-    MachineFolderListResponse, MachineFolderPathSegment, RepoMountRootResolutionReason,
+    DistributionFile, MachineFolderListEntry, MachineFolderListFolderRequest,
+    MachineFolderListFolderResponse, MachineFolderListRequest, MachineFolderListResponse,
+    MachineFolderListTopResponse, MachineFolderNativePathResponse, MachineFolderPathSegment,
+    MachineFolderTopEntry, RepoMountRootResolutionReason,
 };
-use sidekicks_contracts::wire::list::BoundedVec;
+use sidekicks_contracts::wire::True;
+use sidekicks_contracts::wire::list::{BoundedVec, UniqueList};
 use sidekicks_contracts::wire::text::TextError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{
@@ -50,8 +54,10 @@ use sidekicks_std::settle_all::SettleFailures;
 
 use crate::folder::canonical_path::canonical_folder_path;
 use crate::git::process::{GitCall, GitError, GitRunner, background_read, strip_line_end};
-use crate::repo::errors::{RepoRefusal, refuse_distribution};
+use crate::repo::errors::RepoRefusal;
 use crate::repo::root_resolver::{ROOT_RESOLUTION_GIT_TIMEOUT, refusal_of_filesystem_failure};
+use crate::wsl::{self, Request, Work, native_place};
+use sidekicks_platforms::wsl::{distributions, drive_roots};
 
 /// Why a folder listing failed.
 #[derive(Debug, thiserror::Error)]
@@ -93,22 +99,110 @@ impl FolderListService {
         Self { home_folder, git }
     }
 
-    /// The folder `request` names (the home folder when it names none) and its folders matching
-    /// its filter, folded for case, in name order. Fails with [`FolderListError::Refused`]:
-    /// `machine.folder.topLevel.notOffered` for the top level, `repoMount.distributionNotFound`
-    /// for a WSL place, and `repoMount.rootResolutionFailed` with `notAbsolute` for a path naming
-    /// no complete location or with `pathNotFound` or `notReadable` and the system's reason for a
-    /// folder that cannot be read after one retry or in time; and with the other variants when
-    /// the path cannot be sent or git cannot check a folder.
+    /// Resolve the native path for a local editor or file manager in the session's place.
+    pub async fn native_path(
+        &self,
+        place: Option<&Place>,
+        path: FilesystemPath,
+    ) -> Result<MachineFolderNativePathResponse, RepoRefusal> {
+        let Some(Place::Wsl(place)) = place else {
+            return Ok(MachineFolderNativePathResponse {
+                path,
+                wsl: None,
+                reveal_parent: None,
+            });
+        };
+        let (windows, user): (String, String) = sidekicks_platforms::wsl::request(
+            self.git.spawner(),
+            place,
+            &Request(Work::NativePath(path.as_str().into())),
+        )
+        .await
+        .map_err(|error| refusal_of_filesystem_failure(&error))?;
+        let reveal_parent = windows
+            .chars()
+            .any(|ch| ('\u{f001}'..='\u{f07f}').contains(&ch))
+            .then(True::default);
+        let wsl =
+            sidekicks_platforms::distribution_of(Path::new(&windows)).map(|_| DistributionFile {
+                distro: place.distro.clone(),
+                user,
+                path,
+            });
+        let path = FilesystemPath::new(windows).map_err(|_| RepoRefusal::RootResolutionFailed {
+            reason: RepoMountRootResolutionReason::PathTooLong,
+            detail: None,
+        })?;
+        Ok(MachineFolderNativePathResponse {
+            path,
+            wsl,
+            reveal_parent,
+        })
+    }
+
+    /// Lists drives and distributions at the top, then opens folders in their own place.
     pub async fn list(
         &self,
         request: MachineFolderListRequest,
     ) -> Result<MachineFolderListResponse, FolderListError> {
-        let request = match request {
-            MachineFolderListRequest::Top(_) => return Err(RepoRefusal::TopLevelNotOffered.into()),
-            MachineFolderListRequest::Folder(request) => request,
+        let MachineFolderListRequest::Folder(mut request) = request else {
+            if native_place().is_none() {
+                return Err(RepoRefusal::TopLevelNotOffered.into());
+            }
+            let mut entries = Vec::new();
+            for root in drive_roots().map_err(|error| refused(&error))? {
+                let path = wire_path(root.as_os_str()).map_err(FolderListError::PathNotSendable)?;
+                entries.push(MachineFolderTopEntry::Drive { path });
+            }
+            let distributions = distributions(self.git.spawner())
+                .await
+                .map_err(|error| refused(&error))?;
+            entries.extend(
+                distributions
+                    .into_iter()
+                    .filter(|row| row.version == 2)
+                    .map(|row| MachineFolderTopEntry::Distribution { place: row.place }),
+            );
+            return Ok(MachineFolderListResponse::Top(
+                MachineFolderListTopResponse {
+                    top: True::default(),
+                    entries: UniqueList::new(entries)
+                        .expect("drives and distributions have distinct names"),
+                },
+            ));
         };
-        refuse_distribution(request.place.as_ref())?;
+        let place = if let Some(path) = request.path.as_ref() {
+            let (path, place) =
+                wsl::locate(self.git.spawner(), path, request.place.as_ref()).await?;
+            request.path = Some(path);
+            place
+        } else if let Some(place) = request.place.as_ref() {
+            Some(Place::Wsl(
+                wsl::distribution(self.git.spawner(), place).await?,
+            ))
+        } else {
+            native_place()
+        };
+        request.place = None;
+        let mut listing = match &place {
+            Some(Place::Wsl(place)) => {
+                wsl::repository(&self.git, place, Work::List(request)).await?
+            }
+            _ => self.local_listing(request).await?,
+        };
+        if place.is_some() {
+            let mut segments = listing.segments.into_vec();
+            segments.insert(0, MachineFolderPathSegment::Top {});
+            listing.segments = BoundedVec::new(segments).expect("a folder has a root");
+        }
+        listing.place = place;
+        Ok(MachineFolderListResponse::Folder(listing))
+    }
+
+    pub(crate) async fn local_listing(
+        &self,
+        request: MachineFolderListFolderRequest,
+    ) -> Result<MachineFolderListFolderResponse, FolderListError> {
         let folder = self.folder_in_view(request.path.as_ref())?;
         let filter = request
             .filter
@@ -139,16 +233,14 @@ impl FolderListService {
         )
         .await?;
 
-        Ok(MachineFolderListResponse::Folder(
-            MachineFolderListFolderResponse {
-                top: None,
-                place: None,
-                path: wire_path(folder.as_os_str()).map_err(FolderListError::PathNotSendable)?,
-                segments: segments_of(&folder)?,
-                entries,
-                more,
-            },
-        ))
+        Ok(MachineFolderListFolderResponse {
+            top: None,
+            place: None,
+            path: wire_path(folder.as_os_str()).map_err(FolderListError::PathNotSendable)?,
+            segments: segments_of(&folder)?,
+            entries,
+            more,
+        })
     }
 
     // The folder the request names, `.` and `..` folded as typed and no link followed, so the
@@ -204,7 +296,6 @@ impl FolderListService {
             }
             Err(
                 failure @ (GitError::Exited { code: None, .. }
-                | GitError::WslPlace { .. }
                 | GitError::NotFound
                 | GitError::Start(_)
                 | GitError::OutputTooLarge { .. }
@@ -495,9 +586,13 @@ mod tests {
     use std::ffi::OsStr;
 
     use rstest::rstest;
+    use sidekicks_contracts::place::Place;
     use sidekicks_contracts::repo::folders::{
-        MachineFolderListFolderRequest, MachineFolderListRequest, MachineFolderListResponse,
+        DistributionFile, MachineFolderListFolderRequest, MachineFolderListRequest,
+        MachineFolderListResponse, MachineFolderListTopResponse, MachineFolderNativePathResponse,
+        MachineFolderTopEntry,
     };
+    use sidekicks_contracts::wire::True;
     use sidekicks_platforms::real_path;
     use sidekicks_std::file::bounded_read::stall_reads_of;
 

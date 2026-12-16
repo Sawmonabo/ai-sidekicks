@@ -39,6 +39,10 @@ impl ProjectFolderHealth for FoldersThere {
         false
     }
 
+    fn is_distribution_removed(&self, _place: &sidekicks_contracts::place::WslPlace) -> bool {
+        false
+    }
+
     fn on_folder_change(&self) -> broadcast::Receiver<ProjectId> {
         // No sender is kept, so the receiver reads closed: no change ever comes.
         broadcast::channel(1).1

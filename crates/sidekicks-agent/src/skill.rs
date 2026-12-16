@@ -5,15 +5,17 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::provider::account::record::ProviderAccountNotification;
 use sidekicks_contracts::skill::{SkillId, SkillListEntry, SkillListResponse};
 use sidekicks_ipc::registry::HandlerError;
+use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_workspace::git::worktree::watch::{WatchHold, WatchTarget, WorkingFolderWatcher};
 use sidekicks_workspace::project::records::{AttachedProjectRoot, ProjectRecords};
-use tokio::sync::{Mutex, broadcast, watch};
+use tokio::sync::{Mutex, broadcast, watch as snapshots};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
@@ -24,19 +26,21 @@ use roots::{AccountHomes, Locations, Root};
 
 mod availability;
 pub mod call_form;
-mod folder;
+pub(crate) mod folder;
 mod name;
 pub mod pack;
 pub mod picks;
-mod record;
+pub(crate) mod record;
 pub mod refresh;
 mod refusal;
-mod registry;
+pub(crate) mod registry;
 mod roots;
-mod save;
-mod scan;
+pub(crate) mod save;
+pub(crate) mod scan;
 pub mod schema;
+pub(crate) mod watch;
 
+#[derive(serde::Serialize, serde::Deserialize)]
 enum Refresh {
     Files(Vec<PathBuf>),
     Plugins,
@@ -45,6 +49,10 @@ enum Refresh {
 
 /// The daemon's services and notifications used by the file library.
 pub struct SkillLibraryStart {
+    /// Distribution connections for registries on other disks.
+    pub spawner: Spawner,
+    /// The distribution command overrides for plugin reads.
+    pub settings: Arc<dyn sidekicks_workspace::machine_settings::MachineSettingsReader>,
     /// The person's home folder.
     pub home: PathBuf,
     /// Plugin installations supplying read-only skills and agents.
@@ -60,7 +68,7 @@ pub struct SkillLibraryStart {
     /// The existing shared tree watches.
     pub folders: Arc<WorkingFolderWatcher>,
     /// Changes to the set of attached projects.
-    pub attachments: watch::Receiver<()>,
+    pub attachments: snapshots::Receiver<()>,
     /// Changes to the selected account.
     pub accounts: broadcast::Receiver<ProviderAccountNotification>,
     /// Stops file watching and releases every hold.
@@ -69,6 +77,13 @@ pub struct SkillLibraryStart {
 
 /// The snapshot used by the skills screen, queue admission and session packs.
 pub struct SkillLibrary {
+    pub(crate) spawner: Spawner,
+    pub(crate) settings: Arc<dyn sidekicks_workspace::machine_settings::MachineSettingsReader>,
+    pub(crate) agents:
+        std::sync::OnceLock<std::sync::Weak<crate::definition::registry::DefinitionRegistry>>,
+    descriptors: crate::wsl::Descriptors,
+    guests: Mutex<HashMap<WslPlace, watch::Guest>>,
+    changes: tokio::sync::mpsc::Sender<(WslPlace, Vec<PathBuf>)>,
     home: PathBuf,
     plugins: Arc<PluginLibrary>,
     projects: Arc<ProjectRecords>,
@@ -77,14 +92,16 @@ pub struct SkillLibrary {
     writer: Arc<DatabaseWriter>,
     locations: Locations,
     roots: Mutex<Vec<Root>>,
-    definitions: broadcast::Sender<Vec<PathBuf>>,
-    listed: watch::Sender<Arc<SkillListResponse>>,
+    definitions: broadcast::Sender<(Option<WslPlace>, Vec<PathBuf>)>,
+    listed: snapshots::Sender<Arc<SkillListResponse>>,
 }
 
 impl SkillLibrary {
     /// Restores interrupted writes and starts discovery before the daemon accepts an edit.
     pub async fn start(start: SkillLibraryStart) -> Result<Arc<Self>, HandlerError> {
         let SkillLibraryStart {
+            spawner,
+            settings,
             home,
             plugins,
             providers,
@@ -96,11 +113,23 @@ impl SkillLibrary {
             mut accounts,
             stop,
         } = start;
-        let locations = Locations::new(&providers, &home)?;
+        let descriptors = providers
+            .drivers()
+            .map(|(id, _)| providers.descriptor(id))
+            .collect::<Result<Vec<_>, _>>()?;
+        let locations = Locations::new(&descriptors, &home);
+        let mut running = sidekicks_platforms::wsl::running_distributions(&spawner);
+        let (changes, mut guest_changes) = tokio::sync::mpsc::channel(32);
         let mut project_changes = folders.changed_paths(locations.project_paths());
         let mut plugin_changes = plugins.watch();
         let mut health = projects.folder_health().on_folder_change();
         let library = Arc::new(Self {
+            spawner,
+            settings,
+            agents: std::sync::OnceLock::new(),
+            descriptors,
+            changes,
+            guests: Mutex::default(),
             home,
             plugins,
             projects,
@@ -110,29 +139,43 @@ impl SkillLibrary {
             locations,
             roots: Mutex::default(),
             definitions: broadcast::channel(32).0,
-            listed: watch::channel(Arc::new(SkillListResponse { skills: vec![] })).0,
+            listed: snapshots::channel(Arc::new(SkillListResponse { skills: vec![] })).0,
         });
         let mut homes = library.accounts().await?;
         let (mut routing, mut home_changes) = library.home_watch(&homes).await?;
-        library.recover_writes().await?;
+        library.recover_writes(None).await?;
         let mut holds = HashMap::new();
         library.hold_projects(&folders, &mut holds).await?;
         {
             let mut roots = library.roots.lock().await;
             library
-                .reload(&mut roots, Refresh::Files(Vec::new()))
+                .reload(&mut roots, None, Refresh::Files(Vec::new()))
                 .await?;
         }
+        let places = running.borrow_and_update().clone();
+        library.follow_guests(&places, false).await;
         let weak = Arc::downgrade(&library);
         tokio::spawn(async move {
             loop {
+                let mut distribution = None;
                 let mut projects_changed = false;
                 let mut accounts_changed = false;
                 let mut home_changed = false;
                 let mut plugins_changed = false;
-                let paths = tokio::select! {
+                let mut paths = tokio::select! {
                     biased;
                     () = stop.cancelled() => break,
+                    result = running.changed() => {
+                        if result.is_err() {break;}
+                        let Some(library) = weak.upgrade() else { break };
+                        let places = running.borrow_and_update().clone();
+                        library.follow_guests(&places, false).await;
+                        continue;
+                    }
+                    Some((place,paths)) = guest_changes.recv() => {
+                        distribution = Some(place);
+                        paths
+                    }
                     result = attachments.changed() => {
                         if result.is_err() { break; }
                         projects_changed = true; Vec::new()
@@ -170,7 +213,8 @@ impl SkillLibrary {
                         }
                     },
                     result = project_changes.recv() => match result {
-                        Ok(paths) => paths.to_vec(),
+                        Ok(paths) if paths.iter().all(|path| path.is_absolute()) => paths.to_vec(),
+                        Ok(_) => continue,
                         Err(broadcast::error::RecvError::Lagged(_)) => Vec::new(),
                         Err(broadcast::error::RecvError::Closed) => break,
                     },
@@ -203,14 +247,34 @@ impl SkillLibrary {
                 {
                     tracing::error!(%error, "Could not follow new project skill folders");
                 }
+                if projects_changed || accounts_changed {
+                    let places = running.borrow().clone();
+                    library.follow_guests(&places, true).await;
+                }
+                if let Some(place) = &distribution {
+                    match library.refresh_installations(place, &paths).await {
+                        Ok(true) => {
+                            paths.clear();
+                            plugins_changed = true;
+                        }
+                        Ok(false) => {}
+                        Err(error) => {
+                            tracing::warn!(%error,"Cannot read the distribution's plugin settings")
+                        }
+                    }
+                }
                 if library.locations.definitions_changed(&paths)
-                    && library.definitions.send(paths.clone()).is_err()
+                    && library
+                        .definitions
+                        .send((distribution.clone(), paths.clone()))
+                        .is_err()
                 {
                     tracing::debug!("No saved agent registry is listening for file changes");
                 }
                 let memory_changed = library.locations.memory_changed(&paths);
                 let mut roots = library.roots.lock().await;
-                if !home_changed
+                if distribution.is_none()
+                    && !home_changed
                     && !paths.is_empty()
                     && !paths
                         .iter()
@@ -230,7 +294,10 @@ impl SkillLibrary {
                 } else {
                     Refresh::Files(paths)
                 };
-                if let Err(error) = library.reload(&mut roots, refresh).await {
+                if let Err(error) = library
+                    .reload(&mut roots, distribution.as_ref(), refresh)
+                    .await
+                {
                     tracing::error!(%error, "Could not refresh the skill library");
                 } else if (plugins_changed || memory_changed)
                     && Arc::ptr_eq(&before, &library.list())
@@ -252,21 +319,26 @@ impl SkillLibrary {
         ),
         HandlerError,
     > {
-        let mut roots = self.locations.home_watch(&self.home);
-        for (provider, folder) in homes {
-            if let Some(rules) = self.providers.descriptor(provider)?.skill_files
-                && let Some(name) = rules
-                    .settings
-                    .first()
-                    .and_then(|setting| Path::new(setting).file_name())
-                && tokio::fs::try_exists(folder).await.map_err(internal)?
-            {
-                roots.push(crate::definition::watch::RegistryRoot {
-                    path: folder.join(name),
-                    is_created_when_missing: false,
-                });
-            }
-        }
+        watch::start(
+            &self.locations,
+            &self.home,
+            &self.descriptors,
+            homes,
+            None,
+            &[],
+        )
+        .await
+    }
+
+    async fn watch_files(
+        mut roots: Vec<crate::definition::watch::RegistryRoot>,
+    ) -> Result<
+        (
+            AbortOnDropHandle<()>,
+            tokio::sync::mpsc::Receiver<RegistryNotice>,
+        ),
+        HandlerError,
+    > {
         let mut watch = RegistryFileWatch::default();
         let changes = loop {
             match watch.register(roots.clone()).await {
@@ -290,12 +362,14 @@ impl SkillLibrary {
     }
 
     /// One live list. A slow reader sees the most recent whole snapshot.
-    pub fn watch(&self) -> watch::Receiver<Arc<SkillListResponse>> {
+    pub fn watch(&self) -> snapshots::Receiver<Arc<SkillListResponse>> {
         self.listed.subscribe()
     }
 
     /// Paths touched in saved agent roots. A lag or an empty batch calls for a full read.
-    pub fn observe_definitions(&self) -> broadcast::Receiver<Vec<PathBuf>> {
+    pub(crate) fn observe_definitions(
+        &self,
+    ) -> broadcast::Receiver<(Option<WslPlace>, Vec<PathBuf>)> {
         self.definitions.subscribe()
     }
 
@@ -327,7 +401,13 @@ impl SkillLibrary {
     /// Rereads provider evidence against the latest filesystem snapshot.
     pub async fn refresh(&self) -> Result<(), HandlerError> {
         let mut roots = self.roots.lock().await;
-        self.reload(&mut roots, Refresh::Provider).await
+        self.reload(&mut roots, None, Refresh::Provider).await?;
+        let guests = self.guest_homes().await;
+        for (place, _) in guests {
+            self.reload(&mut roots, Some(&place), Refresh::Provider)
+                .await?;
+        }
+        Ok(())
     }
 
     fn entry(&self, id: SkillId) -> Result<SkillListEntry, HandlerError> {
@@ -339,14 +419,17 @@ impl SkillLibrary {
             .ok_or_else(missing)
     }
 
-    async fn attached(&self) -> Result<Vec<AttachedProjectRoot>, HandlerError> {
+    async fn attached(
+        &self,
+        place: Option<&WslPlace>,
+    ) -> Result<Vec<AttachedProjectRoot>, HandlerError> {
         let mut projects = self
             .projects
             .read_attached_roots()
             .await
             .map_err(internal)?;
         projects.retain(|project| {
-            project.place.is_none()
+            sidekicks_workspace::wsl::distribution_place(project.place.as_ref()) == place
                 && !self
                     .projects
                     .folder_health()
@@ -360,7 +443,7 @@ impl SkillLibrary {
         folders: &WorkingFolderWatcher,
         holds: &mut HashMap<PathBuf, WatchHold>,
     ) -> Result<(), HandlerError> {
-        let projects = self.attached().await?;
+        let projects = self.attached(None).await?;
         holds.retain(|path, _| {
             projects
                 .iter()

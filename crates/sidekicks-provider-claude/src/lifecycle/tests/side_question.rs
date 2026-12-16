@@ -218,6 +218,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         home.to_string_lossy().into_owned(),
     ));
     let executable = ResolvedProviderExecutable {
+        guest: None,
         requested_command: "claude".to_owned(),
         resolved_executable_path: program.clone(),
         start: ProgramStart {
@@ -227,6 +228,7 @@ async fn a_real_session_asks_copy_refuses_a_pre_approved_write_and_leaves_no_fil
         environment,
     };
     let legs = ClaudeSpawnBoundLegs {
+        guest: None,
         skill_pack: Arc::default(),
         agent: None,
         agent_settings: None,

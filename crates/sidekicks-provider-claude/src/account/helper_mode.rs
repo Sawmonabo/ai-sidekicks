@@ -14,6 +14,7 @@ use crate::account::ClaudeAccountProcessSources;
 use crate::account::sign_in_move::claude_keychain_sign_in;
 use crate::account::sign_out::sign_out_claude_home;
 use crate::spawn::environment::{ClaudeAccountFolders, ClaudeProcessHome};
+use crate::spawn::launch::installed_build::resolve_claude_build;
 
 /// Claude Code's helper-mode account legs, over the sources a session's process on an account's
 /// home starts from, so each name they answer is the one a Claude Code process on that home files
@@ -55,6 +56,21 @@ impl HelperModeAccountLegs for ClaudeHelperModeLegs {
         _provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        sign_out_claude_home(&self.sources, folders).boxed()
+        async move {
+            let environment = self.sources.environment_sources().compose_on(
+                ClaudeProcessHome::Account {
+                    folders: &ClaudeAccountFolders::from(&folders),
+                },
+                &[],
+                &[],
+                &[],
+            )?;
+            let sources = &self.sources.0;
+            let executable =
+                resolve_claude_build(&sources.command_search, &sources.home_folder, environment)
+                    .await?;
+            sign_out_claude_home(&self.sources, &executable, &folders).await
+        }
+        .boxed()
     }
 }

@@ -301,6 +301,8 @@ pub enum ProviderRow {
         )]
         #[schemars(with = "ProviderDeclarationText")]
         line: Option<ProviderDeclarationText>,
+        /// Whether this action starts through the terminal plugin method.
+        is_terminal_plugin: bool,
         /// The words its runs and failures read in.
         words: ProviderActionWords,
         /// Each place's state.

@@ -11,16 +11,16 @@ use sidekicks_contracts::machine::settings::{
     MachineSettingsSubscribe, MachineSettingsUpdate, MachineSettingsUpdateRequest,
     MachineSettingsUpdateResponse, ProjectBranchPatternRefusedDetails,
 };
-use sidekicks_contracts::place::PlacedPath;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
 use sidekicks_ipc::stream::feed::Feed;
 use sidekicks_ipc::stream::latest_value::LatestValueFeed;
+use sidekicks_platforms::Spawner;
 use sidekicks_workspace::project::refusals::{refuse_branch_pattern, refuse_environment_rows};
 use sidekicks_workspace::project::service::ProjectService;
-use sidekicks_workspace::repo::errors::{refuse_distribution, refuse_relative_clone_folder};
+use sidekicks_workspace::wsl;
 
 use crate::daemon::machine_settings::file::{MachineSettingsFile, MachineSettingsFileError};
 
@@ -37,6 +37,8 @@ pub(crate) type FindBranchPatternRefusal = Arc<
 
 /// What the machine-settings methods need.
 pub(crate) struct MachineSettingsMethodsDeps {
+    /// Resolves a clone folder in its distribution.
+    pub(crate) spawner: Spawner,
     /// The settings file.
     pub(crate) settings_file: Arc<MachineSettingsFile>,
     /// The names a registered provider's driver sets, which no environment row may name.
@@ -63,12 +65,13 @@ pub(crate) fn register_machine_settings_methods(
     let driver_set_names: Arc<[&'static str]> = deps.driver_set_names.into();
     let find_branch_pattern_refusal = deps.find_branch_pattern_refusal;
     registry.register::<MachineSettingsUpdate, _>(
-        move |request: MachineSettingsUpdateRequest, _context: HandlerContext| {
+        move |mut request: MachineSettingsUpdateRequest, _context: HandlerContext| {
             let file = Arc::clone(&updating_file);
+            let spawner = deps.spawner.clone();
             let driver_set_names = Arc::clone(&driver_set_names);
             let find_branch_pattern_refusal = Arc::clone(&find_branch_pattern_refusal);
             async move {
-                match &request.change {
+                match &mut request.change {
                     MachineSettingsChange::EnvironmentRows(rows) => {
                         refuse_environment_rows(rows, &driver_set_names)?;
                     }
@@ -80,7 +83,14 @@ pub(crate) fn register_machine_settings_methods(
                         refuse_branch_pattern(refusal)?;
                     }
                     MachineSettingsChange::CloneFolder(folder) => {
-                        refuse_clone_folder(folder.as_ref())?;
+                        if let Some(folder) = folder {
+                            let (path, place) =
+                                wsl::locate(&spawner, &folder.path, folder.place.as_ref())
+                                    .await
+                                    .map_err(DomainError::from)?;
+                            folder.path = path;
+                            folder.place = wsl::distribution_place(place.as_ref()).cloned();
+                        }
                     }
                     MachineSettingsChange::UpdatesAutomatic(_)
                     | MachineSettingsChange::KeepCrashReports(_)
@@ -147,18 +157,6 @@ impl From<MachineSettingsFileError> for HandlerError {
     }
 }
 
-// Refuses a clone folder as a clone start refuses its own: one in a WSL distribution, which this
-// daemon reaches none of, or one naming no complete location, `repoMount.rootResolutionFailed`
-// with reason `notAbsolute`; a cleared folder passes.
-fn refuse_clone_folder(folder: Option<&PlacedPath>) -> Result<(), DomainError> {
-    let Some(folder) = folder else {
-        return Ok(());
-    };
-    refuse_distribution(folder.place.as_ref())?;
-    refuse_relative_clone_folder(folder.path.as_str())?;
-    Ok(())
-}
-
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -192,6 +190,8 @@ mod tests {
         register_machine_settings_methods(
             &mut builder,
             MachineSettingsMethodsDeps {
+                spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+                    .expect("the spawner starts"),
                 settings_file: Arc::new(MachineSettingsFile::new(file_path.clone())),
                 driver_set_names: Vec::new(),
                 find_branch_pattern_refusal: Arc::new(|_pattern| async { Ok(None) }.boxed()),

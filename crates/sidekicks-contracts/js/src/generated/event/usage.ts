@@ -56,6 +56,19 @@ export type ModelRerouteScope = "turn" | "session" | "local";
 export type ModelRerouteCause = "safety" | "modelUnavailable" | "modelBlocked" | "outOfCredits";
 
 /**
+ * A provider that reports a whole turn's cost names the conversation and turn together.
+ */
+export interface UsageBillingTurn {
+  /**
+   * The conversation this turn belongs to.
+   */
+  threadId: string;
+  /**
+   * The turn whose charge covers the readings.
+   */
+  turnId: string;
+}
+/**
  * The `usage.tokenCount.recorded` payload: one turn's own token figures, never a running total, so
  * a run's or a session's total is the sum of its rows. A count is absent when the provider
  * reported none, never zero. The account is the one the turn was charged to: the account its
@@ -99,6 +112,14 @@ export interface UsageTokenCountRecordedPayload {
    * Whether `input_tokens` has the cache's read and written tokens taken out.
    */
   containment: UsageContainment;
+  /**
+   * The provider the reading came from, kept even if the account is later removed.
+   */
+  providerName: ProviderId;
+  /**
+   * Set while the provider prices a whole turn. The stored identity survives a restart.
+   */
+  billingTurn?: UsageBillingTurn;
   /**
    * The account the turn was charged to: its binding's account when the reading was recorded.
    */
@@ -506,6 +527,7 @@ export {
   validateModelRerouteScope,
   validateSessionContextCompactedPayload,
   validateUsageApiRequestRetriedPayload,
+  validateUsageBillingTurn,
   validateUsageContainment,
   validateUsageContextWindowUpdatedPayload,
   validateUsageCostSource,

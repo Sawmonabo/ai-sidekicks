@@ -222,7 +222,7 @@ impl RunQueue {
             return Ok(None);
         }
         let bound = session_read_bound(&*self.read_damaged_from_sequence, &session_id, None);
-        let expected = request.expected_run_version.get();
+        let expected = i64::from(request.expected_run_version);
         let key = self
             .pool
             .read(ReadLength::Short, move |reader| {
@@ -248,7 +248,7 @@ impl RunQueue {
                             "@reached": SessionEventType::AgentRunStepLimitReached.as_str(),
                             "@read_bound": bound,
                         },
-                        |row| Ok((text_column(row, 0, ClientUuid::new)?, row.get::<_, u64>(1)?)),
+                        |row| Ok((text_column(row, 0, ClientUuid::new)?, row.get::<_, i64>(1)?)),
                     )
                     .optional()?
                     .and_then(|(key, version)| (expected == version).then_some(key)))

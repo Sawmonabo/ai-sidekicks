@@ -537,8 +537,14 @@ impl ClaudeRunControls {
             .command_channels
             .command_output
             .port()
-            .and_then(|sets| sets.command_wrapper(command.session_id, &command.command_id))
-            .and_then(|(channel, party)| Some((channel.read_command_parties(party)?, channel)));
+            .and_then(|sets| sets.command_wrapper(command.session_id, &command.command_id));
+        let wrapper = match wrapper {
+            Some((channel, party)) => channel
+                .prepare_stop(party)
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))?,
+            None => None,
+        };
         let apart = self
             .command_channels
             .apart_command(command.session_id, task_id);
@@ -563,8 +569,8 @@ impl ClaudeRunControls {
         };
         // After the stop Claude Code answered, so the task is marked stopped before its shell ends.
         let parties = match wrapper {
-            Some((parties, channel)) => channel
-                .stop_command_parties(parties, COMMAND_STOP_WAIT)
+            Some(parties) => parties
+                .stop(COMMAND_STOP_WAIT)
                 .await
                 .map_err(|error| DriverError::Internal(Box::new(error)))?,
             None => StoppedCommandParties::default(),

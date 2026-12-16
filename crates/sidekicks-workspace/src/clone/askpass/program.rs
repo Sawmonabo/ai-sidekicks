@@ -5,12 +5,12 @@
 //! when the daemon refuses or is gone, so git gives up on the question.
 
 use std::env::{self, consts::EXE_SUFFIX};
-use std::io::{self, BufRead, BufReader, Write};
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use interprocess::local_socket::traits::Stream as _;
-use interprocess::local_socket::{GenericFilePath, Stream, ToFsName};
+use sidekicks_platforms::connect_socket;
+use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
 use super::broker::AskpassRequest;
 
@@ -71,16 +71,21 @@ fn ask_broker(socket_path: &Path, owner: &str, prompt: &str, output: &mut impl W
 
 // The broker's answer line without its break, or `None` when it closes without one.
 fn read_answer(socket_path: &Path, owner: &str, prompt: &str) -> io::Result<Option<String>> {
-    let stream = Stream::connect(socket_path.to_fs_name::<GenericFilePath>()?)?;
-    let mut request = serde_json::to_vec(&AskpassRequest {
-        owner: owner.to_owned(),
-        prompt: prompt.to_owned(),
-    })?;
-    request.push(b'\n');
-    (&stream).write_all(&request)?;
-    let mut answer = String::new();
-    BufReader::new(&stream).read_line(&mut answer)?;
-    Ok(answer.strip_suffix('\n').map(str::to_owned))
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?
+        .block_on(async {
+            let mut stream = connect_socket(socket_path).await?;
+            let mut request = serde_json::to_vec(&AskpassRequest {
+                owner: owner.to_owned(),
+                prompt: prompt.to_owned(),
+            })?;
+            request.push(b'\n');
+            stream.write_all(&request).await?;
+            let mut answer = String::new();
+            BufReader::new(stream).read_line(&mut answer).await?;
+            Ok(answer.strip_suffix('\n').map(str::to_owned))
+        })
 }
 
 #[cfg(test)]

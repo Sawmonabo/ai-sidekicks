@@ -17,8 +17,11 @@ path = "src/bin/wake_helper.rs"
 alacritty_terminal.workspace = true
 base16ct.workspace = true
 base64.workspace = true
+bytes.workspace = true
 futures-util = { workspace = true, features = ["alloc"] }
 getrandom.workspace = true
+h2.workspace = true
+http.workspace = true
 icu_locale_core.workspace = true
 interprocess.workspace = true
 keepawake.workspace = true
@@ -35,7 +38,8 @@ sidekicks-contracts.workspace = true
 sysinfo.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["io-std"] }
+tokio-util.workspace = true
 tracing.workspace = true
 typed-path.workspace = true
 
@@ -52,7 +56,6 @@ tree-sitter.workspace = true
 # Maps the background browser's pipe to descriptors 3 and 4 on Linux.
 command-fds.workspace = true
 notify.workspace = true
-tokio-util.workspace = true
 zbus.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]

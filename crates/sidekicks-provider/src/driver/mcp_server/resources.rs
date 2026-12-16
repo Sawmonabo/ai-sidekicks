@@ -13,6 +13,7 @@ use serde_with::serde_as;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::session::controls::methods::SessionMcpResource;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::ComposedText;
@@ -82,6 +83,8 @@ pub enum McpResourceReadSource {
 /// The context for a driver to resolve one granted server, including its provider environment.
 /// The environment stays in memory, never in the inventory, command receipt or logs.
 pub struct McpServerLaunch {
+    /// The Linux home and placement for a session or workflow running in a distribution.
+    pub guest: Option<std::sync::Arc<crate::wsl::GuestHome>>,
     /// The exact provider, scope and name selected for this call.
     pub binding: McpServerBindingRef,
     /// Where the binding is declared, for a server declared in a project.
@@ -98,6 +101,8 @@ pub struct McpServerLaunch {
 pub enum McpServerReach {
     /// A program the daemon starts and talks to over its standard input and output.
     Stdio {
+        /// The distribution that owns the child's paths and process group, if any.
+        distribution: Option<WslPlace>,
         /// The program, as the server's entry names it.
         program: String,
         /// Its arguments.
@@ -111,6 +116,8 @@ pub enum McpServerReach {
     },
     /// A server at an address.
     Address {
+        /// The distribution whose loopback this address refers to, if any.
+        distribution: Option<WslPlace>,
         /// The address.
         address: McpServerAddress,
         /// The headers each request carries, values included.

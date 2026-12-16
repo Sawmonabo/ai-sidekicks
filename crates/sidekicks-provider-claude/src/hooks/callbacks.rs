@@ -319,11 +319,12 @@ pub(crate) fn route_claude_request(
     event: ClaudeInboundRequestEvent,
     session_id: &SessionId,
     level: Option<PermissionLevel>,
-    agent_tools: Option<ClaudeAgentTools<'_>>,
+    legs: Option<&crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs>,
     pauses: &mut ClaudeRunPauses,
     helper_steers: &mut ClaudeHelperSteers,
     is_at_cap: impl FnOnce(Option<&str>) -> bool,
 ) -> (ClaudeRequestRoute, Option<ClaudeHelperEffort>) {
+    let agent_tools = legs.and_then(ClaudeAgentTools::of);
     let request = match event {
         ClaudeInboundRequestEvent::Cancel { request_id } => {
             pauses.withdraw_callback(session_id, &request_id);
@@ -416,6 +417,7 @@ pub(crate) fn route_claude_request(
                     call_id.as_deref(),
                     input.as_ref(),
                     agent_id.as_deref(),
+                    legs.is_some_and(|legs| legs.command_channel.is_some()),
                 );
                 route_before_tool(pauses, session_id, request.request_id, agent_id, capture)
             }
@@ -739,6 +741,7 @@ fn read_hooked_capture(
     tool_use_id: Option<&str>,
     input: Option<&HookInput>,
     agent_id: Option<&str>,
+    wrapped: bool,
 ) -> Option<ClaudeToolCapture> {
     let input = input?;
     let tool_name = input.tool_name.as_deref()?;
@@ -760,6 +763,7 @@ fn read_hooked_capture(
         tool_use_id,
         agent_id,
         tool_input.and_then(|tool_input| tool_input.run_in_background),
+        wrapped,
     )
     .map(ClaudeToolCapture::Command)
 }

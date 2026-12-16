@@ -4,6 +4,9 @@
 // installed apps and never through a command path: an app started from the Dock has no command
 // path of the person's to search.
 
+import { access } from "node:fs/promises";
+import { isMissingPath } from "#main/services/missing-path.js";
+import type { DistributionFile } from "@ai-sidekicks/contracts/repo/folders";
 import type { EditorEntry } from "#shared/preload-api.js";
 import { EDITOR_CATALOG, editorEntriesOf, type EditorDefinition } from "#shared/editor-catalog.js";
 
@@ -12,6 +15,8 @@ export type InstalledEditorLocations = ReadonlyMap<string, string>;
 
 /** One program run that opens a file in an editor. */
 export interface EditorLaunch {
+  /** A desktop application stays open after the handoff. Only its startup is awaited. */
+  readonly detached?: true;
   readonly command: string;
   readonly programArguments: readonly string[];
 }
@@ -26,6 +31,7 @@ export interface InstalledEditors {
     appPath: string,
     targetPath: string,
     line: number | undefined,
+    wsl?: DistributionFile,
   ): Promise<EditorLaunch>;
 }
 
@@ -33,4 +39,22 @@ export interface InstalledEditors {
 export async function listEditors(installedEditors: InstalledEditors): Promise<EditorEntry[]> {
   const locations = await installedEditors.locate(EDITOR_CATALOG);
   return editorEntriesOf((editorId) => locations.has(editorId));
+}
+
+/** Return the first launcher present. Errors reading the installation reach the picker. */
+export async function firstExisting(
+  candidates: readonly string[],
+  mode?: number,
+): Promise<string | undefined> {
+  for (const candidate of candidates) {
+    try {
+      await access(candidate, mode);
+      return candidate;
+    } catch (failure) {
+      if (!isMissingPath(failure)) {
+        throw failure;
+      }
+    }
+  }
+  return undefined;
 }

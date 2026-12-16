@@ -14,15 +14,17 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_platforms::PathRules;
 
+use super::{CodexMemorySwitchConfig, MemoryRequirements, held_setting};
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
     CONFIG_VALUE_WRITE_METHOD, ConfigValueWriteParams, MergeStrategy,
 };
 use crate::config_read::{
-    CONFIG_REQUIREMENT_READONLY_CODE, CONFIG_VALIDATION_ERROR_CODE, CONFIG_WRITE_ERROR_CODE_MEMBER,
-    CodexConfigLayerSource, CodexConfigRead, read_codex_config,
+    CODEX_INTERNAL_ERROR_CODE, CONFIG_REQUIREMENT_READONLY_CODE, CONFIG_VALIDATION_ERROR_CODE,
+    CodexConfigLayerSource, CodexConfigRead, config_write_error_code, read_codex_config,
+    read_codex_requirements,
 };
-use crate::session::errors::{CODEX_INVALID_REQUEST_CODE, CodexError};
+use crate::session::errors::CodexError;
 use crate::thread::settings::memories::{
     CODEX_GENERATE_MEMORIES_KEY, CODEX_MEMORIES_FEATURE_KEY, CODEX_USE_MEMORIES_KEY,
 };
@@ -38,26 +40,32 @@ pub(crate) struct OutrankedMemorySetting {
     pub(crate) file: Option<String>,
 }
 
-/// Applies a press of the switch to `is_enabled` in the home `connection`'s service runs: an On
-/// press whose home's config for `folder` lacks `features.memories = true` writes it into that
-/// home's own config, never false; then every memory setting that keeps the switch from holding is
-/// named. A write Codex refuses as invalid or held by a requirement is named, and the press goes
-/// on. Fails as a read fails or the write fails otherwise, so the caller moves its sends back.
-#[cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the session's memory switch press calls it after its sends"
-    )
-)]
-pub(crate) async fn apply_codex_memory_home_flag(
+/// Writes the home flag only on a first On the home can take. A managed refusal names the
+/// setting instead. Other failures let the caller put each conversation back.
+pub(super) async fn apply_codex_memory_home_flag(
     connection: &CodexAppServerConnection,
     folder: &Path,
     is_enabled: bool,
 ) -> Result<Vec<OutrankedMemorySetting>, CodexError> {
-    let read = read_codex_config::<Value>(connection, Some(folder), false).await?;
-    if !is_enabled || is_feature_on(&read.config) {
-        return Ok(read_outranked_memory_settings(&read, is_enabled));
+    let read =
+        read_codex_config::<CodexMemorySwitchConfig>(connection, Some(folder), false).await?;
+    let requirements = read_codex_requirements::<MemoryRequirements>(connection)
+        .await?
+        .unwrap_or_default();
+    let outranked = |read| read_outranked_memory_settings(read, &requirements, is_enabled);
+    if !is_enabled
+        || requirements.pinned(CODEX_MEMORIES_FEATURE_KEY).is_some()
+        || read
+            .config
+            .features
+            .as_ref()
+            .is_some_and(|features| features.memories == Some(true))
+        || read
+            .origins
+            .get(CODEX_MEMORIES_FEATURE_KEY)
+            .is_some_and(|origin| origin.name.kind != CodexConfigLayerSource::USER_KIND)
+    {
+        return Ok(outranked(&read));
     }
     let written = connection
         .request(
@@ -71,120 +79,138 @@ pub(crate) async fn apply_codex_memory_home_flag(
             },
         )
         .await;
-    if let Err(error) = written {
-        if !is_refused_by_codex_rules(&error) {
-            return Err(error);
-        }
-        let mut outranked = read_outranked_memory_settings(&read, is_enabled);
-        if !outranked
-            .iter()
-            .any(|setting| setting.key == CODEX_MEMORIES_FEATURE_KEY)
-        {
-            outranked.push(OutrankedMemorySetting {
+    let uncertain = if let Err(error) = written {
+        if matches!(
+            config_write_error_code(&error),
+            Some(CONFIG_VALIDATION_ERROR_CODE | CONFIG_REQUIREMENT_READONLY_CODE)
+        ) {
+            let mut notices = outranked(&read);
+            notices.retain(|setting| setting.key != CODEX_MEMORIES_FEATURE_KEY);
+            notices.push(OutrankedMemorySetting {
                 key: CODEX_MEMORIES_FEATURE_KEY,
                 file: None,
             });
+            return Ok(notices);
         }
-        return Ok(outranked);
+        if !matches!(
+            error,
+            CodexError::ProviderRequest {
+                code: CODEX_INTERNAL_ERROR_CODE,
+                ..
+            } | CodexError::Unanswered { .. }
+        ) {
+            return Err(error);
+        }
+        Some(error)
+    } else {
+        None
+    };
+    // An internal error or lost reply may follow a landed write. A confirmed successful
+    // write stays applied even if a follow-up read cannot confirm its effective value.
+    match read_codex_config::<CodexMemorySwitchConfig>(connection, Some(folder), false).await {
+        Ok(after) => {
+            if after
+                .config
+                .features
+                .as_ref()
+                .and_then(|features| features.memories)
+                != Some(true)
+                && let Some(error) = uncertain
+            {
+                return Err(error);
+            }
+            Ok(outranked(&after))
+        }
+        Err(_unreadable) => {
+            if let Some(error) = uncertain {
+                return Err(error);
+            }
+            tracing::warn!("Could not read the home after enabling Codex memories");
+            let mut notices = outranked(&read);
+            notices.retain(|setting| setting.key != CODEX_MEMORIES_FEATURE_KEY);
+            Ok(notices)
+        }
     }
-    // Codex reloads nothing on a write; the read after it answers what the home now holds.
-    let read = read_codex_config::<Value>(connection, Some(folder), false).await?;
-    Ok(read_outranked_memory_settings(&read, is_enabled))
 }
 
-/// The notice of `setting`, posted for `session_id` in `agent_id`'s transcript.
-#[expect(dead_code, reason = "the session's memory switch press posts it")]
-pub(crate) fn compose_outranked_memory_notice(
+/// Names the key and its file if the provider supplied one. Fails on an invalid file path.
+pub(super) fn compose_outranked_memory_notice(
     session_id: SessionId,
     agent_id: AgentId,
-    setting: &OutrankedMemorySetting,
-) -> SettingsIgnoredAtKeyNotice {
-    SettingsIgnoredAtKeyNotice {
+    setting: OutrankedMemorySetting,
+) -> Result<SettingsIgnoredAtKeyNotice, sidekicks_provider::driver::contract::error::DriverError> {
+    Ok(SettingsIgnoredAtKeyNotice {
         session_id,
         kind: SettingsIgnoredKind::Value,
         provider: DESCRIPTOR.provider_id(),
         agent_id,
         file: setting
             .file
-            .clone()
-            .and_then(|file| FilesystemPath::new(file).ok()),
+            .map(FilesystemPath::new)
+            .transpose()
+            .map_err(crate::lifecycle::internal)?,
         key: ComposedText::new(setting.key.to_owned()),
         line: None,
         text: None,
-    }
+    })
 }
 
-// The memory settings in `read` that keep the switch at `is_enabled` from holding. On: the
-// feature not true where any layer sets it, and either memory key false where a legacy managed
-// layer sets it. Off: with the feature true, either memory key true where a legacy managed layer
-// sets it. A key a lower layer sets is outranked by the conversation's own keys and names nothing.
 fn read_outranked_memory_settings(
-    read: &CodexConfigRead<Value>,
+    read: &CodexConfigRead<CodexMemorySwitchConfig>,
+    requirements: &MemoryRequirements,
     is_enabled: bool,
 ) -> Vec<OutrankedMemorySetting> {
-    let is_feature_on = is_feature_on(&read.config);
-    if !is_enabled && !is_feature_on {
+    let feature_pin = requirements.pinned(CODEX_MEMORIES_FEATURE_KEY);
+    let feature = feature_pin.or(read.config.feature()) == Some(true);
+    if !is_enabled && !feature {
         return Vec::new();
     }
     let mut outranked = Vec::new();
-    if is_enabled
-        && !is_feature_on
-        && let Some(origin) = read.origins.get(CODEX_MEMORIES_FEATURE_KEY)
-    {
-        outranked.push(OutrankedMemorySetting {
-            key: CODEX_MEMORIES_FEATURE_KEY,
-            file: origin.name.config_file(PathRules::NATIVE),
-        });
-    }
-    for (key, member) in [
-        (CODEX_USE_MEMORIES_KEY, "use_memories"),
-        (CODEX_GENERATE_MEMORIES_KEY, "generate_memories"),
-    ] {
-        let value = read
-            .config
-            .get("memories")
-            .and_then(|memories| memories.get(member))
-            .and_then(Value::as_bool);
-        let Some(origin) = read.origins.get(key) else {
-            continue;
-        };
-        let is_legacy_managed = origin.name.kind
-            == CodexConfigLayerSource::LEGACY_MANAGED_FILE_KIND
-            || origin.name.kind == CodexConfigLayerSource::LEGACY_MANAGED_MDM_KIND;
-        if is_legacy_managed && value == Some(!is_enabled) {
-            outranked.push(OutrankedMemorySetting {
-                key,
-                file: origin.name.config_file(PathRules::NATIVE),
+    let mut note = |key: &'static str| {
+        let file = read
+            .origins
+            .get(key)
+            .filter(|_| requirements.pinned(key).is_none())
+            .and_then(|origin| {
+                let rules = if origin
+                    .name
+                    .dot_codex_folder
+                    .as_deref()
+                    .is_some_and(|folder| {
+                        PathRules::Posix.is_absolute(folder)
+                            && !PathRules::NATIVE.names_complete_location(folder)
+                    }) {
+                    PathRules::Posix
+                } else {
+                    PathRules::NATIVE
+                };
+                origin.name.config_file(rules)
             });
+        outranked.push(OutrankedMemorySetting { key, file });
+    };
+    if is_enabled && !feature {
+        if feature_pin.is_some() {
+            note(CODEX_MEMORIES_FEATURE_KEY);
+        } else if read.origins.contains_key(read.config.feature_key()) {
+            note(read.config.feature_key());
+        }
+    }
+    let memory = read.config.memories.as_ref();
+    for (key, value) in [
+        (
+            CODEX_USE_MEMORIES_KEY,
+            memory.and_then(|table| table.use_memories),
+        ),
+        (
+            CODEX_GENERATE_MEMORIES_KEY,
+            memory.and_then(|table| table.generate_memories),
+        ),
+    ] {
+        if held_setting(&read.origins, requirements, key, value) == Some(!is_enabled) {
+            note(key);
         }
     }
     outranked
-}
-
-// Whether `config`, an effective config, sets `features.memories` to true.
-fn is_feature_on(config: &Value) -> bool {
-    config
-        .get("features")
-        .and_then(|features| features.get("memories"))
-        .and_then(Value::as_bool)
-        == Some(true)
-}
-
-// Whether Codex refused the write by its own rules: the config would no longer validate, or a
-// requirement holds the key read-only.
-fn is_refused_by_codex_rules(error: &CodexError) -> bool {
-    let CodexError::ProviderRequest { code, data, .. } = error else {
-        return false;
-    };
-    let write_error_code = data
-        .as_deref()
-        .and_then(|data| data.get(CONFIG_WRITE_ERROR_CODE_MEMBER))
-        .and_then(Value::as_str)
-        .filter(|_code| *code == CODEX_INVALID_REQUEST_CODE);
-    matches!(
-        write_error_code,
-        Some(CONFIG_VALIDATION_ERROR_CODE | CONFIG_REQUIREMENT_READONLY_CODE)
-    )
 }
 
 #[cfg(test)]
@@ -195,6 +221,7 @@ mod tests {
     use rstest::rstest;
     use serde_json::{Value, json};
 
+    use super::{CodexMemorySwitchConfig, MemoryRequirements};
     use super::{
         OutrankedMemorySetting, apply_codex_memory_home_flag, read_outranked_memory_settings,
     };
@@ -204,8 +231,7 @@ mod tests {
     /// How long a press and its script run before the test fails instead of hanging.
     const SCRIPT_WAIT: Duration = Duration::from_secs(10);
 
-    // Kills writing false, writing on every press, writing on an Off press, and skipping the read
-    // after the write.
+    // Only one press writes, and the driver's follow-up read sees it.
     #[tokio::test]
     async fn only_the_first_on_writes_the_feature_into_the_home() {
         let (connection, mut script, _frames) = scripted_connection();
@@ -215,6 +241,9 @@ mod tests {
             assert_eq!(read["method"], "config/read", "{read}");
             assert_eq!(read["params"]["cwd"], "/work", "{read}");
             script.answer(&read, &json!({"config": {}, "origins": {}}));
+            let requirements = script.next_sent().await;
+            assert_eq!(requirements["method"], "configRequirements/read");
+            script.answer(&requirements, &json!({"requirements": null}));
             let write = script.next_sent().await;
             assert_eq!(write["method"], "config/value/write", "{write}");
             assert_eq!(write["params"]["keyPath"], "features.memories", "{write}");
@@ -237,11 +266,16 @@ mod tests {
         .expect("the press and its script settle");
         assert_eq!(outranked.expect("the press applies"), vec![]);
 
-        for is_enabled in [true, false] {
+        for (is_enabled, feature) in [(true, true), (false, true), (false, false)] {
             let later = async {
                 let read = script.next_sent().await;
                 assert_eq!(read["method"], "config/read", "{read}");
-                script.answer(&read, &on_in_user());
+                let mut config = on_in_user();
+                config["config"]["features"]["memories"] = json!(feature);
+                script.answer(&read, &config);
+                let requirements = script.next_sent().await;
+                assert_eq!(requirements["method"], "configRequirements/read");
+                script.answer(&requirements, &json!({"requirements": null}));
             };
             let (outranked, ()) = tokio::time::timeout(SCRIPT_WAIT, async {
                 tokio::join!(
@@ -267,8 +301,7 @@ mod tests {
         })
     }
 
-    // Kills checking the feature alone or on an Off press, counting a `user` origin as outranking
-    // the conversation's keys, and a missing check.
+    // A conversation can override the user layer but not a managed setting.
     #[rstest]
     #[case::on_feature_true(true, json!({"features": {"memories": true}}), json!({}), vec![])]
     #[case::on_feature_false_in_user(
@@ -333,7 +366,7 @@ mod tests {
         #[case] origins: Value,
         #[case] expected: Vec<(&'static str, Option<&str>)>,
     ) {
-        let read: CodexConfigRead<Value> =
+        let read: CodexConfigRead<CodexMemorySwitchConfig> =
             serde_json::from_value(json!({"config": config, "origins": origins}))
                 .expect("the read parses");
         let expected: Vec<OutrankedMemorySetting> = expected
@@ -343,6 +376,9 @@ mod tests {
                 file: file.map(str::to_owned),
             })
             .collect();
-        assert_eq!(read_outranked_memory_settings(&read, is_enabled), expected);
+        assert_eq!(
+            read_outranked_memory_settings(&read, &MemoryRequirements::default(), is_enabled),
+            expected
+        );
     }
 }

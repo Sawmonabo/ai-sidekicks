@@ -310,11 +310,12 @@ impl ProjectService {
         &self,
         project_id: ProjectId,
         folder: &Path,
+        place: Option<&Place>,
     ) -> Result<ProjectAttachment, ProjectServiceError> {
         let hold = self.record_lock.acquire(()).await;
         let request = RepoMountAttachRequest {
             local_path: FilesystemPath::new(folder.to_string_lossy().into_owned())?,
-            place: None,
+            place: crate::wsl::distribution_place(place).cloned(),
         };
         let resolved = self.mounts.resolve_folder(&request).await?;
         let target = self.mounts.attach_target_of(&resolved).await?;

@@ -21,7 +21,7 @@ use sidekicks_provider::driver::child_records::{
     DaemonChildRecords, SPAWN_NONCE_ENVIRONMENT_NAME, spawn_recorded_child,
 };
 use sidekicks_provider::driver::command_sandbox::{
-    BrokerOverlay, SandboxCommand, SandboxRequest, StepCommands,
+    BrokerOverlay, GuestStepServices, SandboxCommand, SandboxRequest, StepCommands,
 };
 use tempfile::TempDir;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader};
@@ -66,15 +66,18 @@ impl Sandboxes {
     }
 }
 
+fn selected_shell(environment: &[(String, String)]) -> io::Result<PathBuf> {
+    match PathRules::NATIVE
+        .environment_value(environment, CLAUDE_SHELL_PREFIX_COMMAND.shell_variable)
+    {
+        Some(shell) if !shell.is_empty() => Ok(PathBuf::from(shell)),
+        _ => command_shell(),
+    }
+}
+
 impl StepCommands for ClaudeDriver {
     fn command_shell(&self) -> io::Result<PathBuf> {
-        match PathRules::NATIVE.environment_value(
-            &self.sources.base_environment,
-            CLAUDE_SHELL_PREFIX_COMMAND.shell_variable,
-        ) {
-            Some(shell) if !shell.is_empty() => Ok(PathBuf::from(shell)),
-            _ => command_shell(),
-        }
+        selected_shell(&self.sources.base_environment.snapshot())
     }
 
     fn sandbox_command(
@@ -82,50 +85,110 @@ impl StepCommands for ClaudeDriver {
         request: SandboxRequest,
     ) -> BoxFuture<'_, Result<SandboxCommand, SandboxError>> {
         Box::pin(async move {
-            let settings =
-                read_claude_settings_file(&self.sources.person_settings_file().await).await?;
-            let mut domains: Vec<String> = settings
-                .as_ref()
-                .and_then(|settings| {
-                    find_claude_setting(settings, &["sandbox", "network", "allowedDomains"])
-                })
-                .map(|domains| serde_json::from_value(domains.clone()))
-                .transpose()?
-                .unwrap_or_default();
-            domains.sort();
-            domains.dedup();
-            let policy = SandboxPolicy {
-                domains,
-                roots: USES_BROKER.then(|| {
-                    (
-                        request.working_folder.clone(),
-                        request.temporary_folder.clone(),
-                    )
-                }),
-            };
-            let mut runtimes = self.sandbox.runtimes.lock().await;
-            runtimes.retain(|_, runtime| runtime.strong_count() != 0);
-            let runtime = if let Some(live) = runtimes.get(&policy).and_then(Weak::upgrade) {
-                live
-            } else {
-                let program = self.sources.ports.bun_program.require_port()?;
-                let bun = timeout(WRAP_TIMEOUT, program.bun_program()).await??;
-                let environment = Arc::clone(&self.sources.base_environment);
-                let records = Arc::clone(&self.sandbox.records);
-                let spawner = self.sources.spawner.clone();
-                // Dropping an in-flight wrap must not abandon a spawn between intent and record.
-                let runtime =
-                    tokio::spawn(start_runtime(bun, environment, records, spawner)).await??;
-                let policy = SandboxPolicy {
-                    domains: policy.domains.clone(),
-                    roots: policy.roots,
-                };
-                runtimes.insert(policy, Arc::downgrade(&runtime));
-                runtime
-            };
-            drop(runtimes);
-            timeout(WRAP_TIMEOUT, runtime.wrap(&policy.domains, request)).await?
+            let program = self.sources.ports.bun_program.require_port()?;
+            self.sandbox
+                .wrap(
+                    request,
+                    self.sources.person_settings_file().await,
+                    self.sources.base_environment.snapshot(),
+                    self.sources.spawner.clone(),
+                    program.as_ref(),
+                )
+                .await
         })
+    }
+}
+
+struct GuestSteps {
+    services: GuestStepServices,
+    sandbox: Sandboxes,
+}
+
+/// Builds the command sandbox over the distribution's own settings and runtime.
+pub fn guest_steps(services: GuestStepServices) -> Arc<dyn StepCommands> {
+    Arc::new(GuestSteps {
+        sandbox: Sandboxes::new(Arc::clone(&services.records)),
+        services,
+    })
+}
+
+impl StepCommands for GuestSteps {
+    fn command_shell(&self) -> io::Result<PathBuf> {
+        selected_shell(&self.services.environment.snapshot())
+    }
+
+    fn sandbox_command(
+        &self,
+        request: SandboxRequest,
+    ) -> BoxFuture<'_, Result<SandboxCommand, SandboxError>> {
+        let services = &self.services;
+        Box::pin(async move {
+            let environment = services.environment.snapshot();
+            let files = crate::mcp::config::ClaudePersonConfigFiles::resolve(
+                &environment,
+                &services.home_folder,
+            )
+            .await;
+            self.sandbox
+                .wrap(
+                    request,
+                    files.user_settings,
+                    environment,
+                    services.spawner.clone(),
+                    services.bun.as_ref(),
+                )
+                .await
+        })
+    }
+}
+
+impl Sandboxes {
+    async fn wrap(
+        &self,
+        request: SandboxRequest,
+        settings_file: PathBuf,
+        environment: Arc<[(String, String)]>,
+        spawner: Spawner,
+        program: &dyn sidekicks_provider::port::bun_program::BunProgram,
+    ) -> Result<SandboxCommand, SandboxError> {
+        let settings = read_claude_settings_file(&settings_file).await?;
+        let mut domains: Vec<String> = settings
+            .as_ref()
+            .and_then(|settings| {
+                find_claude_setting(settings, &["sandbox", "network", "allowedDomains"])
+            })
+            .map(|domains| serde_json::from_value(domains.clone()))
+            .transpose()?
+            .unwrap_or_default();
+        domains.sort();
+        domains.dedup();
+        let policy = SandboxPolicy {
+            domains,
+            roots: USES_BROKER.then(|| {
+                (
+                    request.working_folder.clone(),
+                    request.temporary_folder.clone(),
+                )
+            }),
+        };
+        let mut runtimes = self.runtimes.lock().await;
+        runtimes.retain(|_, runtime| runtime.strong_count() != 0);
+        let runtime = if let Some(live) = runtimes.get(&policy).and_then(Weak::upgrade) {
+            live
+        } else {
+            let bun = timeout(WRAP_TIMEOUT, program.bun_program()).await??;
+            let records = Arc::clone(&self.records);
+            // Dropping an in-flight wrap must not abandon a spawn between intent and record.
+            let runtime = tokio::spawn(start_runtime(bun, environment, records, spawner)).await??;
+            let policy = SandboxPolicy {
+                domains: policy.domains.clone(),
+                roots: policy.roots,
+            };
+            runtimes.insert(policy, Arc::downgrade(&runtime));
+            runtime
+        };
+        drop(runtimes);
+        timeout(WRAP_TIMEOUT, runtime.wrap(&policy.domains, request)).await?
     }
 }
 

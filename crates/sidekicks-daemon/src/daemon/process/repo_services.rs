@@ -10,10 +10,9 @@ use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::SystemTime;
 
 use futures::FutureExt as _;
-use futures::future::BoxFuture;
 use sidekicks_contracts::machine::id::MachineId;
 use sidekicks_platforms::{askpass_socket_path, inotify_watch_ceiling};
 use sidekicks_session::directory::list_feed::SessionListFeed;
@@ -22,14 +21,11 @@ use sidekicks_session::live_folders::{
 };
 use sidekicks_session::review_note::store::SessionReviewNoteStore;
 use sidekicks_std::error_description::describe_error;
-use sidekicks_std::file::atomic_write::write_file_atomically;
 use sidekicks_std::file::real_location::resolve_real_path;
 use sidekicks_std::keyed_lock::KeyedLock;
-use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::scheduler::{
     JobCondition, ScheduleError, ScheduledJobHandle, Scheduler, WakeSignal,
 };
-use sidekicks_store::data_folder::data_folder;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::log_service::EventLogService;
@@ -52,7 +48,7 @@ use sidekicks_workspace::git::worktree::watch::{
     SLOW_TICK_INTERVAL, WorkingFolderWatcher, WorkingFolderWatcherDeps,
 };
 use sidekicks_workspace::managed::service::ManagedWorkspaceService;
-use sidekicks_workspace::managed::write_watcher::{ManagedWorkspaceReport, ManagedWritesWatermark};
+use sidekicks_workspace::managed::write_watcher::ManagedWorkspaceReport;
 use sidekicks_workspace::repo::mount::health::{RepoMountHealthReprobe, ReprobeError};
 use sidekicks_workspace::repo::mount::service::RepoMountService;
 use sidekicks_workspace::repo::root_resolver::RepoRootResolver;
@@ -66,12 +62,6 @@ use crate::daemon::process::stop::TaskStopFailure;
 // The chats' writes the watch may report ahead of their recording; a full channel holds the watch
 // until the versions catch up.
 const MANAGED_WORKSPACE_WRITE_CAPACITY: usize = 64;
-
-// The record, in the data folder, of the instant the chats' write watch walks from at a start.
-const MANAGED_WRITES_WATERMARK_FILE_NAME: &str = "managed-workspace-writes-since";
-
-// The record is the person's alone.
-const MANAGED_WRITES_WATERMARK_MODE: u32 = 0o600;
 
 /// What the repository services are built from.
 pub(crate) struct RepoServiceStart {
@@ -111,7 +101,7 @@ pub(crate) struct RepoServices {
     /// [`ManagedWorkspaceService::stop`].
     pub(crate) workspaces: Arc<ManagedWorkspaceService>,
     /// The broker git's questions go through, or the text every clone verb answers
-    /// `project.clone.unavailable` with, empty where the system has no private askpass socket; the
+    /// `project.clone.unavailable` with. The
     /// start takes it for the clone service, which owns the broker from then on.
     pub(crate) askpass: Option<Result<AskpassBroker, String>>,
     /// The watch over each working folder; the stop stops it.
@@ -186,13 +176,6 @@ pub(crate) struct RepoAttachments {
     health_triggers: JoinHandle<()>,
 }
 
-/// The record at `path`, [`managed_writes_watermark_path`] under the daemon's home, that keeps the
-/// instant the next start's walk of the chats' writes begins at.
-pub(crate) struct ManagedWritesWatermarkFile {
-    /// The record's path.
-    pub(crate) path: PathBuf,
-}
-
 /// Builds the repository services from `start`. Fails only when another daemon binds the askpass
 /// program's socket in the run folder; any other broker failure leaves clones unavailable and the
 /// start going on. Runs inside the daemon's runtime.
@@ -227,8 +210,7 @@ pub(crate) fn build_repo_services(
     let (writes, workspace_writes) = mpsc::channel(MANAGED_WORKSPACE_WRITE_CAPACITY);
     let workspaces = Arc::new(ManagedWorkspaceService::new(
         &home_folder,
-        // A folder in WSL or on Windows itself is the Windows build's to place.
-        None,
+        sidekicks_workspace::wsl::native_place(),
         Arc::clone(&mounts),
         git.clone(),
         writes,
@@ -326,41 +308,6 @@ pub(crate) async fn make_worktrees_folder(home_folder: &Path) -> io::Result<Path
     resolve_real_path(&folder).await
 }
 
-/// The record of the instant the chats' write watch walks from, in the data folder under
-/// `home_folder`.
-pub(crate) fn managed_writes_watermark_path(home_folder: &Path) -> PathBuf {
-    data_folder(home_folder).join(MANAGED_WRITES_WATERMARK_FILE_NAME)
-}
-
-/// Reads the instant the record at `path` holds: the one the last clean stop stored, or the one
-/// the last walk of the chats' writes caught up to, stored once every write it sent was recorded.
-/// A missing or unreadable record reads as the epoch, so the walk reads every write; an unreadable
-/// record is logged.
-pub(crate) async fn read_managed_writes_watermark(path: &Path) -> SystemTime {
-    match tokio::fs::read_to_string(path).await.none_if_missing() {
-        Ok(Some(text)) => text.trim().parse::<u64>().map_or_else(
-            |error| {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "the chats' write watermark is no instant, so the chats' folders are walked \
-                     whole"
-                );
-                UNIX_EPOCH
-            },
-            |nanoseconds| UNIX_EPOCH + Duration::from_nanos(nanoseconds),
-        ),
-        Ok(None) => UNIX_EPOCH,
-        Err(error) => {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "the chats' write watermark could not be read, so the chats' folders are walked \
-                 whole"
-            );
-            UNIX_EPOCH
-        }
-    }
-}
-
 /// Begins the repository services' background work: the live sessions' folders following
 /// `followers`, and the mounts' health probed now, then re-probed on the slow tick, on a wake and
 /// on a repository's change. Called once the start's recovery pass has settled the runs, inside
@@ -400,31 +347,6 @@ pub(crate) async fn start_repo_attachments(
         health_tick,
         health_triggers,
     })
-}
-
-impl ManagedWritesWatermark for ManagedWritesWatermarkFile {
-    fn store(&self, instant: SystemTime) -> BoxFuture<'_, ()> {
-        async move {
-            // An instant before the epoch is stored as the epoch.
-            let nanoseconds = instant.duration_since(UNIX_EPOCH).map_or(0, |since| {
-                u64::try_from(since.as_nanos()).unwrap_or(u64::MAX)
-            });
-            if let Err(error) = write_file_atomically(
-                &self.path,
-                nanoseconds.to_string(),
-                MANAGED_WRITES_WATERMARK_MODE,
-            )
-            .await
-            {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "the chats' write watermark could not be stored, so the next start walks from \
-                     an earlier instant"
-                );
-            }
-        }
-        .boxed()
-    }
 }
 
 impl RepoAttachments {
@@ -506,8 +428,7 @@ fn log_reprobe_failure(probed: Result<(), ReprobeError>) {
 }
 
 // The askpass broker `started` in `run_folder`, or, logging why, the text every clone verb is
-// refused `project.clone.unavailable` with: empty where the system has no private askpass socket,
-// else the failure's own text, the daemon's start going on. A socket another daemon binds there
+// refused `project.clone.unavailable` with. The daemon still starts. A socket another daemon binds there
 // fails the start as the daemon's own socket does.
 fn askpass_or_unavailable(
     started: Result<AskpassBroker, AskpassBrokerError>,
@@ -521,14 +442,6 @@ fn askpass_or_unavailable(
                 source: Some(Box::new(error)),
             }
             .into())
-        }
-        Err(AskpassBrokerError::Listen(error)) if error.kind() == io::ErrorKind::Unsupported => {
-            tracing::warn!(
-                error = &error as &(dyn Error + 'static),
-                "the clone service was not started: this system has no private socket for git's \
-                 questions"
-            );
-            Ok(Err(String::new()))
         }
         Err(error) => {
             tracing::warn!(
@@ -551,23 +464,8 @@ mod tests {
     use super::{RepoServiceStartError, askpass_or_unavailable};
     use crate::daemon::already_running_error::{DaemonAlreadyRunningError, HeldPlace};
 
-    // Every broker failure but another daemon's socket keeps the start: a system with no askpass
-    // socket with empty text, any other failure with its own. Killed by the third arm failing the
-    // start, by the `Unsupported` arm deleted, and by every failure answered with empty text.
     #[test]
     fn a_broker_that_cannot_start_keeps_the_start_and_carries_its_text() {
-        let unsupported = askpass_or_unavailable(
-            Err(AskpassBrokerError::Listen(io::Error::from(
-                io::ErrorKind::Unsupported,
-            ))),
-            Path::new("/run"),
-        );
-        assert!(
-            matches!(unsupported, Ok(Err(ref text)) if text.is_empty()),
-            "{:?}",
-            unsupported.map(Result::err)
-        );
-
         let refused = askpass_or_unavailable(
             Err(AskpassBrokerError::Listen(io::Error::new(
                 io::ErrorKind::PermissionDenied,

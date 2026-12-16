@@ -185,7 +185,7 @@ async fn run_claude_agents(
     if let Some(background_work) = &DESCRIPTOR.background_work {
         let off_switch = background_work.off_switch.0;
         let is_persons_own = PathRules::NATIVE
-            .environment_value(&sources.base_environment, off_switch)
+            .environment_value(&sources.base_environment.snapshot(), off_switch)
             .is_some();
         if !is_persons_own {
             remove_environment_names(&mut environment, &[off_switch], PathRules::NATIVE);

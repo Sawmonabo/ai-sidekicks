@@ -737,6 +737,12 @@ function stubThrow(member: string): never {
  */
 export function createStubBridge(app: AppFacts, lastUsedWindowId: string): PreloadApi {
   return {
+    browser: {
+      publishPaneRect: () => stubThrow("browser.publishPaneRect"),
+      act: () => stubThrow("browser.act"),
+      onConditions: () => stubThrow("browser.onConditions"),
+      onChord: () => stubThrow("browser.onChord"),
+    },
     daemon: {
       openPort: () => stubThrow("daemon.openPort"),
       subscribeStatus: () => stubThrow("daemon.subscribeStatus"),

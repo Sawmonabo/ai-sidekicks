@@ -107,6 +107,7 @@ const CLAUDE_WINDOWS_KINDS: &[InstallKindUpdate] = &[
 /// Claude Code's fixed facts. Its plan ids read as their own words, and it reads no tool-server
 /// declaration member beyond the shared ones.
 pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+    guest_calibration: None,
     id: "claude",
     name: "Claude Code",
     // Its own word for its settings files together, as its error report says it (`Invalid
@@ -116,6 +117,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     plan_words: &[],
     built_in_tools: &CLAUDE_BUILT_IN_TOOLS,
     command: ProviderCommand {
+        read_update: Some(crate::self_update::read_update),
         windows: Some(ProviderCommandLookup {
             names: &["claude"],
             install_folders: &[InstallFolder {

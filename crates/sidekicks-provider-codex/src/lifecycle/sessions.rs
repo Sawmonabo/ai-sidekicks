@@ -173,7 +173,8 @@ impl CodexDriver {
         let parts = self.parts()?;
         let service = parts
             .registry
-            .service_for_conversation(
+            .session_service(
+                params.session_id,
                 &params.provider_account_id,
                 CodexConversationHome::read(&params.runtime_metadata),
             )
@@ -487,7 +488,15 @@ impl CodexDriver {
     ) -> bool {
         let service = match self.sessions.views.service(session_id) {
             Some(service) => service,
-            None => match self.registry.service_for(&provider_account_id).await {
+            None => match self
+                .registry
+                .session_service(
+                    session_id,
+                    &provider_account_id,
+                    CodexConversationHome::Account,
+                )
+                .await
+            {
                 Ok(service) => service,
                 Err(_) => return true,
             },
@@ -527,7 +536,7 @@ impl CodexDriver {
             helper.as_deref().unwrap_or(&reading.thread_id),
             params,
             &self.shell_lines,
-            &self.line_shells,
+            &self.shells.snapshot().line_shells,
         )
         .await
     }

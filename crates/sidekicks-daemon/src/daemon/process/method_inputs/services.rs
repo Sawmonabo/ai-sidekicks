@@ -85,8 +85,8 @@ pub(crate) struct MethodInputsStart<'start> {
     pub(crate) spawner: Spawner,
     /// The daemon's git.
     pub(crate) git: GitRunner,
-    /// The login shell's environment captured at the start.
-    pub(crate) base_environment: Arc<[(String, String)]>,
+    /// The current login environment.
+    pub(crate) base_environment: sidekicks_platforms::LoginEnvironment,
     /// The one bound on shell-line reads.
     pub(crate) shell_lines: Arc<ShellLineReadingBound>,
     /// The approval rules, parsed and checked.

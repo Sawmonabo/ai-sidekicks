@@ -93,6 +93,7 @@ async fn run(context: &StepContext, params: &Parameters, input: Value) -> Items 
         binding: &binding,
         project: context.project,
         working_folder: &context.working_folder,
+        place: context.place.as_ref(),
         environment_rows: &context.environment_rows,
         redaction: &context.redaction,
     };

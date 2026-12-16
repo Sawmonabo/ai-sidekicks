@@ -1,13 +1,9 @@
 //! Whether a standalone Codex keeps itself current: its installer writes the build it follows into
 //! `auto-update-version` only for an install of the latest release and removes the file for a
 //! pinned one.
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the driver's update read, which the provider section's refresh calls"
-    )
-)]
+use futures::future::BoxFuture;
+use sidekicks_provider::driver::install_table::ProviderInstallKind;
+use sidekicks_provider::installation::{UpdatePolicy, UpdateSource};
 
 use std::io;
 use std::path::Path;
@@ -36,6 +32,46 @@ pub(crate) async fn read_codex_self_update(
     let text = tokio::fs::read_to_string(&file).await.none_if_missing()?;
     Ok(CodexSelfUpdateReading {
         auto_update_version: text.map(|text| text.trim().to_owned()),
+    })
+}
+
+/// Identifies the command's installer and reads the person's own update choices.
+pub(crate) fn read_update(
+    source: UpdateSource<'_>,
+) -> BoxFuture<'_, std::io::Result<UpdatePolicy>> {
+    Box::pin(async move {
+        let (home, _) = crate::service::home::personal_home(source.login, source.home);
+        let kind = if source
+            .path
+            .starts_with(home.join("packages/standalone/releases"))
+        {
+            if read_codex_self_update(&home)
+                .await?
+                .auto_update_version
+                .is_some()
+            {
+                ProviderInstallKind::Native
+            } else {
+                ProviderInstallKind::PinnedNative
+            }
+        } else if source.path.ancestors().any(|dir| {
+            dir.ends_with("node_modules/@openai/codex")
+                || dir
+                    .parent()
+                    .is_some_and(|parent| parent.ends_with("node_modules/@openai"))
+                    && dir
+                        .file_name()
+                        .is_some_and(|name| name.to_string_lossy().starts_with("codex-"))
+        }) {
+            ProviderInstallKind::GlobalPackage
+        } else {
+            ProviderInstallKind::Unknown
+        };
+        Ok(UpdatePolicy {
+            kind,
+            channel: "latest",
+            automatic: kind != ProviderInstallKind::PinnedNative,
+        })
     })
 }
 

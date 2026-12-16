@@ -24,7 +24,6 @@ use crate::mcp::session_table::{
 use crate::mcp::{codex_binding_folder, observe_in_codex_layers, read_codex_config_layers};
 use crate::permission_level::codex_repository_root;
 use crate::service::registry::CodexServiceRegistry;
-use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::thread::settings::CodexThreadSettings;
@@ -113,21 +112,24 @@ pub(crate) async fn compose_codex_call_table(
         Vec::new()
     } else {
         services
-            .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
-                let connection = service.connection()?;
-                let mut entries = Vec::new();
-                for (folder, bindings) in unloaded_by_folder {
-                    let layers = read_codex_config_layers(&connection, &folder).await?;
-                    for binding in bindings {
-                        let observed = observe_in_codex_layers(&layers, binding).await?;
-                        // A binding whose folder declares no transport for it has nothing to send.
-                        if let McpServerObservedEntry::Present(entry) = observed.entry {
-                            entries.push((binding.clone(), entry));
+            .read_personal_config(
+                service.dependencies().guest.as_ref(),
+                |service| async move {
+                    let connection = service.connection()?;
+                    let mut entries = Vec::new();
+                    for (folder, bindings) in unloaded_by_folder {
+                        let layers = read_codex_config_layers(&connection, &folder).await?;
+                        for binding in bindings {
+                            let observed = observe_in_codex_layers(&layers, binding).await?;
+                            // A binding whose folder declares no transport for it has nothing to send.
+                            if let McpServerObservedEntry::Present(entry) = observed.entry {
+                                entries.push((binding.clone(), entry));
+                            }
                         }
                     }
-                }
-                Ok::<Vec<(McpServerBindingRef, McpServerEntry)>, CodexError>(entries)
-            })
+                    Ok::<Vec<(McpServerBindingRef, McpServerEntry)>, CodexError>(entries)
+                },
+            )
             .await?
     };
     let mut servers = compose_codex_session_table(CodexSessionTableInput {
@@ -147,6 +149,39 @@ pub(crate) async fn compose_codex_call_table(
             &mut servers,
         )
         .await;
+    if service.dependencies().guest.is_some() {
+        for (name, entry) in &mut servers {
+            let original = loaded.entry(name).or_else(|| {
+                unloaded_entries
+                    .iter()
+                    .find(|(binding, _)| binding.server_name().as_str() == name)
+                    .map(|(_, server)| server)
+            });
+            let members = original
+                .map(McpServerEntry::members)
+                .or_else(|| entry.as_object());
+            if let Some(members) = members
+                && let Some(command) = members
+                    .get(crate::mcp::config::server_entry::COMMAND_MEMBER)
+                    .and_then(Value::as_str)
+            {
+                let arguments: Vec<String> = members
+                    .get(crate::mcp::config::server_entry::ARGS_MEMBER)
+                    .and_then(Value::as_array)
+                    .into_iter()
+                    .flatten()
+                    .filter_map(Value::as_str)
+                    .map(str::to_owned)
+                    .collect();
+                if sidekicks_provider::driver::mcp_server::names_windows_program(
+                    command, &arguments,
+                ) {
+                    entry[sidekicks_provider::driver::mcp_server::write::ENTRY_SWITCH_MEMBER] =
+                        Value::Bool(false);
+                }
+            }
+        }
+    }
     Ok(servers)
 }
 

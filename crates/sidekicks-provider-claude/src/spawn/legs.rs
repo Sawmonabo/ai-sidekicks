@@ -57,6 +57,8 @@ const CLAUDE_IN_PROCESS_ROUTE_UNAVAILABLE_DETAIL: &str = "the daemon's in-proces
 
 /// Where one session's process runs and what it is started with, resolved at every spawn.
 pub(crate) struct ClaudeSpawnContext {
+    /// The distribution where this process and its files live.
+    pub(crate) guest: Option<std::sync::Arc<sidekicks_provider::wsl::GuestHome>>,
     /// The session's working folder, its worktree, absolute.
     pub(crate) working_directory: PathBuf,
     /// The repository's git folder, the common one for a linked worktree; `None` outside one.
@@ -120,8 +122,8 @@ pub(crate) struct ClaudeSpawnLegServices<'a> {
     data_folder: Cow<'a, str>,
     /// The providers' scratch folder, absolute.
     provider_scratch_folder: &'a Path,
-    /// The login shell's environment captured at the daemon's start.
-    base_environment: &'a [(String, String)],
+    /// The native login environment, read at each spawn.
+    base_environment: &'a sidekicks_platforms::LoginEnvironment,
     /// The names no environment row may set.
     reserved_names: &'a ReservedEnvironmentNames,
     /// Every provider's background work, which the process's settings deny.
@@ -210,24 +212,37 @@ pub(crate) async fn build_claude_spawn_bound_legs(
     } else {
         Vec::new()
     };
+    let guest = context.guest.as_deref();
+    let native;
+    let (base, path_rules) = if let Some(guest) = guest {
+        (guest.environment.as_slice(), PathRules::Posix)
+    } else {
+        native = services.base_environment.snapshot();
+        (native.as_ref(), services.path_rules)
+    };
     let spawn_environment = compose_claude_process_environment(
         ClaudeProcessEnvironmentRequest {
             session: SessionEnvironment {
-                base: services.base_environment,
+                base,
                 every_project_rows: &context.every_project_rows,
                 project_rows: &context.project_rows,
                 reserved_names: services.reserved_names,
-                rules: services.path_rules,
+                rules: path_rules,
             },
             deny_env_vars: credential_policy.deny_env_vars,
             home: ClaudeProcessHome::Account {
                 folders: &context.account_folders,
             },
-            provider_scratch_folder: services.provider_scratch_folder,
+            provider_scratch_folder: guest
+                .map_or(services.provider_scratch_folder, |guest| &guest.scratch),
         },
         &resume_environment,
     )?;
-    let working_folders = compose_claude_working_folders(&context.working_directory).await;
+    let working_folders = if guest.is_some() {
+        vec![context.working_directory.clone()]
+    } else {
+        compose_claude_working_folders(&context.working_directory).await
+    };
     let pack = crate::session_pack::load_pack(services.session_packs, request.session_id).await?;
     let legs = ClaudeSpawnBoundLegs {
         skill_pack: Arc::new(std::sync::Mutex::new(pack)),
@@ -246,12 +261,16 @@ pub(crate) async fn build_claude_spawn_bound_legs(
         tool_servers: request.tool_servers.unwrap_or_default(),
         output_schema: request.output_schema,
         on_mcp_server_status: request.on_mcp_server_status,
-        credential_deny_paths: credential_policy.deny_paths,
+        credential_deny_paths: guest.map_or(credential_policy.deny_paths, |guest| {
+            guest.deny_paths.clone()
+        }),
         memory_folders: compose_claude_memory_folders(
             Path::new(&context.account_folders.config_folder),
             Path::new(&*services.data_folder),
+            guest,
         ),
         working_folders,
+        guest: context.guest,
         background_work: Arc::clone(services.background_work),
         spawn_environment,
         advisor: context.advisor,
@@ -263,7 +282,7 @@ pub(crate) async fn build_claude_spawn_bound_legs(
         can_ask_for_credentials: true,
         continues_interrupted_turn: request.continues_interrupted_turn,
     };
-    Ok(legs.at_auto_memory(context.auto_memory, services.path_rules))
+    Ok(legs.at_auto_memory(context.auto_memory, path_rules))
 }
 
 impl ClaudeSpawnBoundLegs {
@@ -285,7 +304,8 @@ impl ClaudeSpawnBoundLegs {
         let home = crate::session::establishment::spawn_sources::claude_account_config_folder(
             &self.spawn_environment,
         );
-        self.memory_folders = compose_claude_memory_folders(&home, data_folder);
+        self.memory_folders =
+            compose_claude_memory_folders(&home, data_folder, self.guest.as_deref());
         let helpers = self
             .subagent_policy
             .as_ref()
@@ -352,7 +372,9 @@ impl ClaudeSpawnBoundLegs {
 pub(crate) fn compose_claude_memory_folders(
     config_folder: &Path,
     data_folder: &Path,
+    guest: Option<&sidekicks_provider::wsl::GuestHome>,
 ) -> Vec<PathBuf> {
+    let data_folder = guest.map_or(data_folder, |home| home.mounted_data.as_path());
     DESCRIPTOR
         .account_home_memory_folder
         .map(|components| {
@@ -362,6 +384,13 @@ pub(crate) fn compose_claude_memory_folders(
         })
         .into_iter()
         .chain([agent_memory_folder(data_folder)])
+        .map(|path| {
+            if guest.is_some() {
+                PathRules::NATIVE.posix_form(&path).into()
+            } else {
+                path
+            }
+        })
         .collect()
 }
 

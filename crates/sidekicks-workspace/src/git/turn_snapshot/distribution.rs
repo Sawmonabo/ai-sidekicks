@@ -1,0 +1,351 @@
+//! Snapshots run in the checkout's distribution. The owner folder is relative to the
+//! daemon's private data mount. No Windows file API sees a Linux repository path.
+
+use std::collections::BTreeSet;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+use std::time::SystemTime;
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sidekicks_contracts::place::{Place, WslPlace};
+use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::repo::mount::RepoMountId;
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_platforms::wsl::{self, WslStream};
+use sidekicks_std::keyed_lock::KeyedLock;
+
+use super::capture::{CheckoutCaptureInput, GitFloorReports};
+use super::capture_folder::{CaptureFolder, plain_capture_folder};
+use super::command_capture::CommandCaptureService;
+use super::refs::RunSnapshotPoint;
+use super::repack::{CaptureFolderPass, CapturePacking, CapturedCommit, SnapshotPoint};
+use super::retention::RunContextKey;
+use super::service::TurnSnapshotCaptureInput;
+use super::uncommitted_work::{TreeRunCaptures, put_back_uncommitted_work};
+use crate::folder::canonical_path::folder_key;
+use crate::git::process::GitRunner;
+use crate::wsl::{Request, Work, distribution_place, require_absolute};
+
+/// The work done under a checkout reservation.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Capture {
+    /// Capture when a session first sees this lineage.
+    Start(Option<PathBuf>),
+    /// Commit the files at the end of a turn.
+    Write(RunSnapshotPoint),
+    /// Capture and pack the current tree without making a ref.
+    Tree(WorkflowRunId),
+    /// Compare the files to a previous turn or the session start.
+    Compare(RunSnapshotPoint, bool),
+    /// Capture before or after one command.
+    Command(Option<GitObjectId>),
+}
+
+/// The owner's relative storage path and the repository whose objects it borrows.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Location {
+    owner: PathBuf,
+    common: Option<PathBuf>,
+    lineage: RepoMountId,
+}
+
+impl Location {
+    /// A plain checkout uses its own capture folder as its common Git folder.
+    pub(super) fn new(
+        git: &GitRunner,
+        owner: &Path,
+        common: &Path,
+        lineage: RepoMountId,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            owner: wsl::data_relative(git.spawner(), owner)?,
+            common: (common != plain_capture_folder(owner, lineage)).then(|| common.into()),
+            lineage,
+        })
+    }
+
+    fn folders(self, data: &Path) -> io::Result<(PathBuf, PathBuf, RepoMountId)> {
+        let owner = mounted(data, &self.owner)?;
+        let common = self
+            .common
+            .unwrap_or_else(|| plain_capture_folder(&owner, self.lineage));
+        require_absolute(&common)?;
+        Ok((owner, common, self.lineage))
+    }
+}
+
+fn mounted(data: &Path, owner: &Path) -> io::Result<PathBuf> {
+    if owner.as_os_str().is_empty()
+        || !owner
+            .components()
+            .all(|part| matches!(part, Component::Normal(_)))
+    {
+        return Err(io::Error::other("invalid snapshot owner folder"));
+    }
+    Ok(data.join(owner))
+}
+
+/// Work sent to the private snapshot service.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Task {
+    /// One capture of the supplied checkout.
+    Capture(Box<CheckoutCaptureInput>, Capture),
+    /// A pack runs after the caller has recorded the snapshot.
+    Pack(Box<CapturedCommit>),
+    /// An existing capture folder, if present.
+    Open(Location),
+    /// A durable mark written before deleting a run's snapshot refs.
+    Mark(Location, RunContextKey),
+    /// The work of one capture folder's maintenance pass.
+    Sweep(Location),
+    /// A rebuilt worktree's files excluded from the fresh checkout.
+    Recover {
+        tree: PathBuf,
+        head: String,
+        captures: Vec<TreeRunCaptures>,
+        kept: BTreeSet<PathBuf>,
+    },
+}
+
+/// The changing inputs to a sweep. Large ref tables travel in the stream body.
+#[derive(Serialize, Deserialize)]
+pub(super) struct Pass {
+    pub(super) last: Option<CaptureFolderPass>,
+    pub(super) extra: Vec<SnapshotPoint>,
+    pub(super) commits: Vec<GitObjectId>,
+    pub(super) unplaced: Vec<SnapshotPoint>,
+    pub(super) read_at: SystemTime,
+}
+
+/// Runs an operation with one answer on a private stream.
+pub(super) async fn request<T: DeserializeOwned>(
+    git: &GitRunner,
+    distribution: &WslPlace,
+    task: Task,
+) -> io::Result<T> {
+    wsl::request(git.spawner(), distribution, &Request(Work::Snapshot(task))).await
+}
+
+impl CommandCaptureService {
+    /// Serializes with checkout setup on Windows, then with other captures on the distribution.
+    pub(super) async fn request_capture<T: DeserializeOwned>(
+        &self,
+        distribution: &WslPlace,
+        input: &CheckoutCaptureInput,
+        operation: Capture,
+    ) -> io::Result<T> {
+        let mut checkout = input.clone();
+        checkout.owner_folder = wsl::data_relative(self.git.spawner(), &checkout.owner_folder)?;
+        let place = Place::Wsl(distribution.clone());
+        let key = folder_key(&self.git, Some(&place), &checkout.checkout_root).await?;
+        let _hold = self.checkout_lock.acquire(key).await;
+        request(
+            &self.git,
+            distribution,
+            Task::Capture(Box::new(checkout), operation),
+        )
+        .await
+    }
+}
+
+impl CapturePacking {
+    /// Locates the capture folder on the same disk and with the same naming rules as its writer.
+    pub(super) async fn existing(
+        &self,
+        place: Option<&Place>,
+        owner: &Path,
+        common: &Path,
+        lineage: RepoMountId,
+    ) -> io::Result<Option<CaptureFolder>> {
+        if let Some(distribution) = distribution_place(place) {
+            return request(
+                self.git(),
+                distribution,
+                Task::Open(Location::new(self.git(), owner, common, lineage)?),
+            )
+            .await;
+        }
+        CaptureFolder::open_existing(self, owner, common, lineage).await
+    }
+
+    /// Marks the capture folder before dropping its refs.
+    pub(super) async fn mark_run(
+        &self,
+        place: Option<&Place>,
+        owner: &Path,
+        common: &Path,
+        lineage: RepoMountId,
+        run: RunContextKey,
+    ) -> io::Result<()> {
+        if let Some(distribution) = distribution_place(place) {
+            return request(
+                self.git(),
+                distribution,
+                Task::Mark(Location::new(self.git(), owner, common, lineage)?, run),
+            )
+            .await;
+        }
+        self.mark_reclaim_due(owner, common, lineage, run).await
+    }
+
+    /// Runs a sweep on the distribution that owns the repository.
+    pub(super) async fn sweep_in(
+        &self,
+        distribution: &WslPlace,
+        owner: &Path,
+        common: &Path,
+        lineage: RepoMountId,
+        pass: Pass,
+    ) -> io::Result<super::repack::CaptureFolderSweep> {
+        let location = Location::new(self.git(), owner, common, lineage)?;
+        let mut stream = wsl::open(
+            self.git().spawner(),
+            distribution,
+            &Request(Work::Snapshot(Task::Sweep(location))),
+        )
+        .await?;
+        stream.reply(&pass).await?;
+        stream.read_reply().await
+    }
+}
+
+static RECORDER: OnceLock<CommandCaptureService> = OnceLock::new();
+
+/// Runs the distribution's capture, read or maintenance request using one set of folder locks.
+pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) -> io::Result<()> {
+    let recorder = RECORDER.get_or_init(|| {
+        let floor = Arc::new(GitFloorReports::default());
+        let packing = Arc::new(CapturePacking::new(git.clone(), Arc::clone(&floor)));
+        CommandCaptureService::new(git.clone(), Arc::new(KeyedLock::new()), packing, floor)
+    });
+    let data = &wsl::guest_folders(git.spawner())?.mounted_data;
+    match task {
+        Task::Capture(input, operation) => {
+            let mut checkout = *input;
+            checkout.owner_folder = mounted(data, &checkout.owner_folder)?;
+            require_absolute(&checkout.execution_root)?;
+            require_absolute(&checkout.checkout_root)?;
+            match operation {
+                Capture::Start(common) => {
+                    recorder
+                        .capture_session_start(None, &checkout, common.as_deref())
+                        .await?;
+                    stream.reply(&()).await
+                }
+                Capture::Write(point) => {
+                    let written = recorder
+                        .write_turn_snapshot(None, &TurnSnapshotCaptureInput { checkout, point })
+                        .await;
+                    stream
+                        .reply(&(written.outcome, written.pack.map(|pack| pack.captured)))
+                        .await
+                }
+                Capture::Tree(id) => {
+                    stream
+                        .reply(&recorder.capture_checkout_tree(None, id, &checkout).await)
+                        .await
+                }
+                Capture::Command(before) => {
+                    stream
+                        .reply(&recorder.capture(None, &checkout, before.as_ref()).await)
+                        .await
+                }
+                Capture::Compare(point, start) => {
+                    let changes = recorder
+                        .read_turn_changes(
+                            None,
+                            &TurnSnapshotCaptureInput { checkout, point },
+                            start,
+                        )
+                        .await
+                        .map_err(io::Error::other)?;
+                    stream.reply(&changes).await
+                }
+            }
+        }
+        Task::Pack(commit) => {
+            recorder.packing.pack(None, &commit).await;
+            stream.reply(&()).await
+        }
+        Task::Open(location) => {
+            let (owner, common, lineage) = location.folders(data)?;
+            stream
+                .reply(
+                    &CaptureFolder::open_existing(&recorder.packing, &owner, &common, lineage)
+                        .await?,
+                )
+                .await
+        }
+        Task::Mark(location, run) => {
+            let (owner, common, lineage) = location.folders(data)?;
+            recorder
+                .packing
+                .mark_reclaim_due(&owner, &common, lineage, run)
+                .await?;
+            stream.reply(&()).await
+        }
+        Task::Sweep(location) => {
+            let (owner, common, lineage) = location.folders(data)?;
+            let pass: Pass = stream.read_reply().await?;
+            let result = recorder
+                .packing
+                .sweep_capture_folder(
+                    None,
+                    &owner,
+                    &common,
+                    lineage,
+                    pass.last.as_ref(),
+                    &pass.extra,
+                    &pass.commits,
+                    &pass.unplaced,
+                    pass.read_at,
+                )
+                .await
+                .map_err(io::Error::other)?;
+            stream.reply(&result).await
+        }
+        Task::Recover {
+            tree,
+            head,
+            mut captures,
+            kept,
+        } => {
+            require_absolute(&tree)?;
+            for capture in &mut captures {
+                capture.owner_folder = mounted(data, &capture.owner_folder)?;
+            }
+            let recovered = put_back_uncommitted_work(
+                git,
+                None,
+                &recorder.packing,
+                &tree,
+                &head,
+                &captures,
+                &kept,
+            )
+            .await
+            .map_err(io::Error::other)?;
+            stream.reply(&recovered).await
+        }
+    }
+}
+
+/// An unread listing entry keeps its cause as text across the service boundary.
+pub(super) mod read_failure {
+    use serde::{Deserialize, Deserializer, Serializer};
+    use std::io;
+
+    pub(in crate::git::turn_snapshot) fn serialize<S: Serializer>(
+        error: &io::Error,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(error)
+    }
+
+    pub(in crate::git::turn_snapshot) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<io::Error, D::Error> {
+        String::deserialize(deserializer).map(io::Error::other)
+    }
+}

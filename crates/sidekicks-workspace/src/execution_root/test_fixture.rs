@@ -531,13 +531,14 @@ impl SessionFolderMoves for StandInMoves {
 impl PendingFolderMoves for StandInMoves {
     fn follow_tree_move<'a>(
         &'a self,
+        place: Option<&'a sidekicks_contracts::place::Place>,
         old_root: &'a Path,
         new_root: &'a Path,
     ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
         let mut pending = lock(&self.pending);
         if let Some(moved) = pending
             .as_deref()
-            .and_then(|folder| rebased_path(folder, old_root, new_root))
+            .and_then(|folder| rebased_path(place, folder, old_root, new_root))
         {
             *pending = Some(PathBuf::from(moved));
         }

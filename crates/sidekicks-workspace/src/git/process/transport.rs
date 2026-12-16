@@ -1,0 +1,251 @@
+//! A distribution runs Git with its own executable, login, checkout rules and process tree.
+//! Arguments are text. Standard input and output and index entries travel as raw bytes.
+
+use std::ffi::OsString;
+use std::io;
+use std::time::Duration;
+
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_platforms::wsl::{self, WslStream};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+use super::entries::EntryTarget;
+use super::{
+    GIT_OUTPUT_MAX_BYTES, GitCall, GitError, GitFileWatch, GitHooks, GitOutput, GitRunner,
+    GitSignal,
+};
+use crate::clone::streamed_git;
+use crate::wsl::{Request, Work};
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Command {
+    arguments: Vec<String>,
+    environment: Vec<(String, String)>,
+    hooks: GitHooks,
+    file_watch: GitFileWatch,
+    input_bytes: Option<usize>,
+    action: Action,
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Action {
+    Run(Duration),
+    Entries { separator: u8, timeout: Duration },
+    Progress,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Outcome {
+    Success,
+    Exit {
+        code: Option<i32>,
+        signal: Option<Box<GitSignal>>,
+    },
+    TimedOut(Duration),
+    TooLarge(usize),
+    Missing,
+    Failure(String),
+}
+
+#[derive(Serialize, Deserialize)]
+struct Answer {
+    outcome: Outcome,
+    stdout: usize,
+    stderr: usize,
+}
+
+const END_OF_ENTRIES: u64 = u64::MAX;
+
+fn argument(value: OsString) -> Result<String, GitError> {
+    value.into_string().map_err(|_| {
+        GitError::PathText(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "a Git argument is not Unicode",
+        ))
+    })
+}
+
+/// Opens one operation. The Linux end owns all Git settings, including its null device.
+pub(crate) async fn open(
+    git: &GitRunner,
+    place: &WslPlace,
+    call: GitCall,
+    action: Action,
+) -> Result<WslStream, GitError> {
+    let request = Request(Work::Git(Command {
+        arguments: call
+            .arguments
+            .into_iter()
+            .map(argument)
+            .collect::<Result<_, _>>()?,
+        environment: call
+            .environment
+            .into_iter()
+            .map(|(name, value)| Ok::<_, GitError>((argument(name)?, argument(value)?)))
+            .collect::<Result<_, _>>()?,
+        hooks: call.hooks,
+        file_watch: call.file_watch,
+        input_bytes: call.input.as_ref().map(Vec::len),
+        action,
+    }));
+    let mut stream = wsl::open(git.spawner(), place, &request)
+        .await
+        .map_err(GitError::Start)?;
+    if let Some(bytes) = call.input {
+        stream.write_all(&bytes).await.map_err(GitError::Read)?;
+    }
+    Ok(stream)
+}
+
+pub(super) async fn run(
+    git: &GitRunner,
+    place: &WslPlace,
+    call: GitCall,
+    timeout: Duration,
+) -> Result<GitOutput, GitError> {
+    let mut stream = open(git, place, call, Action::Run(timeout)).await?;
+    read_answer(&mut stream).await
+}
+
+pub(super) async fn entries(
+    git: &GitRunner,
+    place: &WslPlace,
+    call: GitCall,
+    separator: u8,
+    on_entry: &mut (dyn FnMut(&[u8]) + Send),
+) -> Result<String, GitError> {
+    let timeout = call
+        .timeout
+        .unwrap_or(git.limits.timeout)
+        .min(git.limits.timeout);
+    let mut stream = open(git, place, call, Action::Entries { separator, timeout }).await?;
+    let mut entry = Vec::new();
+    loop {
+        let length = stream.read_u64().await.map_err(GitError::Read)?;
+        if length == END_OF_ENTRIES {
+            return Ok(read_answer(&mut stream).await?.stderr);
+        }
+        if length > git.limits.output_bytes as u64 {
+            return Err(GitError::OutputTooLarge {
+                bound: git.limits.output_bytes,
+            });
+        }
+        entry.resize(usize::try_from(length).expect("the bounded entry fits"), 0);
+        stream
+            .read_exact(&mut entry)
+            .await
+            .map_err(GitError::Read)?;
+        on_entry(&entry);
+    }
+}
+
+async fn read_answer(stream: &mut WslStream) -> Result<GitOutput, GitError> {
+    let answer: Answer = stream.read_reply().await.map_err(GitError::Read)?;
+    // Git's stderr is decoded once on Linux. A replacement character takes three bytes.
+    if answer.stdout > GIT_OUTPUT_MAX_BYTES || answer.stderr > 3 * GIT_OUTPUT_MAX_BYTES {
+        return Err(GitError::OutputTooLarge {
+            bound: GIT_OUTPUT_MAX_BYTES,
+        });
+    }
+    let mut stdout = vec![0; answer.stdout];
+    let mut stderr = vec![0; answer.stderr];
+    stream
+        .read_exact(&mut stdout)
+        .await
+        .map_err(GitError::Read)?;
+    stream
+        .read_exact(&mut stderr)
+        .await
+        .map_err(GitError::Read)?;
+    let stderr =
+        String::from_utf8(stderr).map_err(|error| GitError::Read(io::Error::other(error)))?;
+    match answer.outcome {
+        Outcome::Success => Ok(GitOutput { stdout, stderr }),
+        Outcome::Exit { code, signal } => Err(GitError::Exited {
+            code,
+            signal,
+            stdout,
+            stderr,
+        }),
+        Outcome::TimedOut(timeout) => Err(GitError::TimedOut { timeout }),
+        Outcome::TooLarge(bound) => Err(GitError::OutputTooLarge { bound }),
+        Outcome::Missing => Err(GitError::NotFound),
+        Outcome::Failure(message) => Err(GitError::Read(io::Error::other(message))),
+    }
+}
+
+/// Reads Git input, runs the command and sends its full output or failure, with backpressure.
+pub(crate) async fn serve(
+    git: &GitRunner,
+    command: Command,
+    mut stream: WslStream,
+) -> io::Result<()> {
+    let input = if let Some(length) = command.input_bytes {
+        if length > GIT_OUTPUT_MAX_BYTES || !matches!(command.action, Action::Run(_)) {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "invalid Git input length",
+            ));
+        }
+        let mut bytes = vec![0; length];
+        stream.read_exact(&mut bytes).await?;
+        Some(bytes)
+    } else {
+        None
+    };
+    let mut call = GitCall {
+        arguments: command.arguments.into_iter().map(OsString::from).collect(),
+        environment: command
+            .environment
+            .into_iter()
+            .map(|(name, value)| (name.into(), value.into()))
+            .collect(),
+        hooks: command.hooks,
+        file_watch: command.file_watch,
+        input,
+        timeout: None,
+    };
+    let ran = match command.action {
+        Action::Run(bound) => git.run_within(None, call, bound).await,
+        Action::Entries { separator, timeout } => {
+            call.timeout = Some(timeout);
+            let result = git
+                .local_entries(call, separator, EntryTarget::Distribution(&mut stream))
+                .await;
+            stream.write_u64(END_OF_ENTRIES).await?;
+            result.map(|stderr| GitOutput {
+                stdout: Vec::new(),
+                stderr,
+            })
+        }
+        Action::Progress => return streamed_git::serve(git, call, stream).await,
+    };
+    let (outcome, stdout, stderr) = match ran {
+        Ok(output) => (Outcome::Success, output.stdout, output.stderr),
+        Err(GitError::Exited {
+            code,
+            signal,
+            stdout,
+            stderr,
+        }) => (Outcome::Exit { code, signal }, stdout, stderr),
+        Err(error) => {
+            let outcome = match error {
+                GitError::TimedOut { timeout } => Outcome::TimedOut(timeout),
+                GitError::OutputTooLarge { bound } => Outcome::TooLarge(bound),
+                GitError::NotFound => Outcome::Missing,
+                other => Outcome::Failure(other.to_string()),
+            };
+            (outcome, Vec::new(), String::new())
+        }
+    };
+    stream
+        .reply(&Answer {
+            outcome,
+            stdout: stdout.len(),
+            stderr: stderr.len(),
+        })
+        .await?;
+    stream.write_all(&stdout).await?;
+    stream.write_all(stderr.as_bytes()).await
+}

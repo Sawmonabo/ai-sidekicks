@@ -38,12 +38,14 @@ pub enum DiffError {
 }
 
 /// One path's change, with Git's own patch including binary contents.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub struct FilePatch {
     /// The destination, or the deleted path.
     pub path: String,
     /// The source of a rename.
     pub old_path: Option<String>,
     /// The unified diff, with both headers.
+    #[serde(skip)]
     pub patch: Vec<u8>,
     /// Whether Git identified binary data.
     pub binary: bool,
@@ -55,6 +57,11 @@ pub struct FilePatch {
 }
 
 impl FilePatch {
+    /// Whether the comparison could only identify the path, without reading its contents.
+    pub fn is_unreadable(&self) -> bool {
+        self.unreadable.is_some()
+    }
+
     /// The file for Review with its optional attribution. Binary data has no text preview.
     pub fn into_file(
         self,
@@ -221,12 +228,13 @@ pub(crate) const OPTIONS: &[&str] = &[
 /// Reads two Git revisions in one call. Dropping the future stops the read.
 pub async fn read_patches(
     git: &GitRunner,
+    place: Option<&sidekicks_contracts::place::Place>,
     folder: &Path,
     from: &str,
     to: &str,
 ) -> Result<Vec<FilePatch>, DiffError> {
     let mut arguments = background_read(folder, OPTIONS);
     arguments.extend([from, to, "--"].map(std::ffi::OsString::from));
-    let output = git.run(None, GitCall::read(arguments)).await?;
+    let output = git.run(place, GitCall::read(arguments)).await?;
     files(&output.stdout)
 }

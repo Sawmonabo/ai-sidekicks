@@ -92,6 +92,7 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
   const bridge: PlatformBridge = {
     daemon: createFixtureDaemon(scenarioEngine),
     browser: {
+      onConditions: () => () => undefined,
       onChord: () => () => undefined,
       publishPaneRect: () => refuseAbsentCapability("browser.publishPaneRect"),
       act: () => refuseAbsentCapability("browser.act"),

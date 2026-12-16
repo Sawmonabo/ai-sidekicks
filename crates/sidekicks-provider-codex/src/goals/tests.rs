@@ -11,7 +11,9 @@ use sidekicks_provider::driver::run_control::{
     DaemonTurnAdmission, DaemonTurnBinding, DaemonTurnBindingError, DaemonTurnBindingResolver,
     DaemonTurnProcess,
 };
-use sidekicks_provider::driver::session_control::{DriverGoalResult, SetSessionGoalParams};
+use sidekicks_provider::driver::session_control::{
+    DriverGoalResult, SessionGoalTarget, SetSessionGoalParams,
+};
 
 use super::{CodexSessionGoals, no_turn_words};
 use crate::run::routes::CodexGoalReplaceEnd;
@@ -146,7 +148,7 @@ async fn a_goal_set_whose_turn_never_starts_is_not_applied_and_puts_the_goal_bac
     let goals = goals_for(&session, path).await;
     let session_id = session.task.record.session_id;
     let set = goals.set(SetSessionGoalParams {
-        session_id,
+        target: SessionGoalTarget::lead(session_id),
         goal_text: "ship the checkout fix".to_owned(),
     });
     let previous = had_goal.then(previous_goal);
@@ -231,7 +233,7 @@ async fn a_replace_whose_set_is_refused_puts_the_old_goal_back_and_draws_no_row(
     let mut session = TestCodexSession::start().await;
     let goals = goals_for(&session, SetPath::Open).await;
     let set = goals.set(SetSessionGoalParams {
-        session_id: session.task.record.session_id,
+        target: SessionGoalTarget::lead(session.task.record.session_id),
         goal_text: "ship the checkout fix".to_owned(),
     });
     let mut put_back_goal = previous_goal();

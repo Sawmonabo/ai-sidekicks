@@ -73,6 +73,7 @@ use crate::provider_session::resumed_runs::ResumedRunsIngress;
 
 pub mod account_starts;
 mod agent;
+pub mod auto_memory;
 mod continue_refusal;
 pub mod controls;
 mod crash_loop_restart;
@@ -89,8 +90,9 @@ pub mod test_opening;
 
 /// The statements the provider sessions' reads prepare: a session's state, its live runs and their
 /// open turns, their bindings, its mode, its level, its kept schedules and its place, and the read
-/// of the helpers a relaunch re-attaches.
-pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 8 + HELPER_REATTACH_STATEMENT_CAPACITY;
+/// of the helpers a relaunch re-attaches. Auto memory also reads the switch, every binding of
+/// the session’s runs and the conversations it left.
+pub const PROVIDER_SESSIONS_STATEMENT_CAPACITY: usize = 11 + HELPER_REATTACH_STATEMENT_CAPACITY;
 
 /// Composes a session's opening from its lead, on the account given, which its create carries,
 /// with the tool servers the [`OpeningSource`] names. Fails when the session has no lead or no
@@ -572,6 +574,7 @@ impl ProviderSessions {
             .await?;
         let execution_posture = posture_of(session_id, &opening)?;
         let SessionProviderOpening {
+            workspace: _,
             provider,
             git_folder,
             mut create_params,
@@ -826,6 +829,8 @@ impl StoredSessionPosture for ProviderSessions {
                 | ProviderSessionError::LevelNotMovedBack { .. }
                 | ProviderSessionError::ModeNotStored { .. }
                 | ProviderSessionError::ModeNotMovedBack { .. }
+                | ProviderSessionError::AutoMemoryNotStored { .. }
+                | ProviderSessionError::AutoMemoryNotMovedBack { .. }
                 | ProviderSessionError::Read(_)
                 | ProviderSessionError::Pool(_)) => Box::new(failure),
             })

@@ -14,9 +14,10 @@ use crate::repo::clone::{
     ProjectCloneStartResponse, ProjectCloneStatus,
 };
 use crate::repo::folders::{
-    MachineFolderListRequest, MachineFolderListResponse, RepoMountAttachRequest,
-    RepoMountAttachResponse, RepoMountDetachResponse, RepoMountListResponse, RepoMountMoveRequest,
-    RepoMountReadResponse, RepoMountReattachResponse, RepoMountRequest,
+    MachineFolderListRequest, MachineFolderListResponse, MachineFolderNativePathRequest,
+    MachineFolderNativePathResponse, RepoMountAttachRequest, RepoMountAttachResponse,
+    RepoMountDetachResponse, RepoMountListResponse, RepoMountMoveRequest, RepoMountReadResponse,
+    RepoMountReattachResponse, RepoMountRequest,
 };
 use crate::repo::git_reads::{
     ProjectBranchListRequest, ProjectBranchListResponse, ProjectFileReadRequest,
@@ -113,6 +114,7 @@ methods! {
                 RepoMountRootResolutionFailed,
                 RepoMountAlreadyAttached,
                 RepoMountRepositoryDiffers,
+                RepoMountDistributionNeedsWsl2,
                 RepoMountDistributionNotFound,
             ],
         },
@@ -127,6 +129,13 @@ methods! {
                 RepoMountDistributionNotFound,
                 MachineFolderTopLevelNotOffered,
             ],
+        },
+        /// Resolves a session file for the local file manager or editor.
+        MachineFolderNativePath = query "machine.folder.nativePath" {
+            mutating: false,
+            params: MachineFolderNativePathRequest,
+            result: MachineFolderNativePathResponse,
+            refusals: [SessionNotFound, RepoMountRootResolutionFailed],
         },
         /// Binds a session's workspace to a mount.
         WorkspaceBind = mutation "workspace.bind" {
@@ -243,7 +252,7 @@ methods! {
             params: ProjectCloneFolderReadRequest,
             result: ProjectCloneFolderReadResponse,
             refusals: [
-                ProjectCloneUnavailable, RepoMountDistributionNotFound,
+                ProjectCloneUnavailable, RepoMountDistributionNeedsWsl2, RepoMountDistributionNotFound,
                 RepoMountRootResolutionFailed, ProjectNotFound,
             ],
         },

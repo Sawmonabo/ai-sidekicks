@@ -48,6 +48,8 @@ pub(super) struct ChildState {
 
 /// One shell's controls, shared by the terminals and the shell's read loop.
 pub(crate) struct TerminalControl {
+    /// Delivers signals to the same PTY as the shell, including across a distribution stream.
+    pub(crate) remote: Option<super::distribution::Remote>,
     pub(super) writes: WriteIntake,
     /// The keys handed over alone, each also in line in the intake.
     pub(super) signal_keys: mpsc::UnboundedSender<SignalKey>,
@@ -117,7 +119,7 @@ impl TerminalControl {
         if let [key] = bytes[..] {
             let claim = SignalKeyClaim::new(taken);
             self.hand_over(QueuedWrite::signal_key(key, Arc::clone(&claim)))?;
-            if self.signal_keys.send(SignalKey { key, claim }).is_err() {
+            if self.remote.is_none() && self.signal_keys.send(SignalKey { key, claim }).is_err() {
                 tracing::debug!("a key came as the terminal's read loop ended");
             }
         } else {
@@ -198,12 +200,18 @@ impl TerminalControl {
     /// Stops reading the terminal, so its output waits in the system's buffer.
     pub(crate) fn pause(&self) {
         self.is_paused.store(true, Ordering::SeqCst);
+        if let Some(peer) = &self.remote {
+            peer.pause(true);
+        }
         self.waker.wake();
     }
 
     /// Reads the terminal again; the output that waited arrives in order.
     pub(crate) fn resume(&self) {
         self.is_paused.store(false, Ordering::SeqCst);
+        if let Some(peer) = &self.remote {
+            peer.pause(false);
+        }
         self.waker.wake();
     }
 

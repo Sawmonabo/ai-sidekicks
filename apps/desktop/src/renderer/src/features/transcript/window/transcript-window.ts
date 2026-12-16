@@ -226,10 +226,7 @@ class WindowAccumulation {
       // Find and the feed reuse a row's reading by identity. A resolved agent, name or folder
       // can change the words of a held message or make a notice visible for the first time.
       const row =
-        contextChanged &&
-        previous !== undefined &&
-        (projected.type === "session.notice.posted" ||
-          previous.systemMessageByRowId.has(projected.id))
+        contextChanged && previous !== undefined && this.#classifier.recognizes(projected)
           ? { ...projected }
           : projected;
       this.#admitRow(row, messageContext);

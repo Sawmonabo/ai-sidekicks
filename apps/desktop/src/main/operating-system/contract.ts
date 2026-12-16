@@ -53,10 +53,7 @@ export interface MainOperatingSystem
   readonly requestMicrophone?: () => Promise<boolean>;
   /** Where the machine's region and 12- or 24-hour clock are read. */
   readonly machineClock: MachineClockReader;
-  /**
-   * The system's form of the installed editors, built at each call so a system whose form is not
-   * built refuses only the call. Throws on such a system.
-   */
+  /** Read installed editors on demand so changes to the system's register are visible. */
   readonly installedEditors: (runProgram: ProgramRunner) => InstalledEditors;
   /** The title bar every window is built with. */
   readonly titleBar: Pick<BaseWindowConstructorOptions, "titleBarStyle" | "titleBarOverlay">;

@@ -28,7 +28,7 @@ pub(crate) const CODEX_MEMORIES_FEATURE_KEY: &str = concat!("features.", codex_m
 /// Codex's legacy config path of its memories feature, which Codex applies after
 /// [`CODEX_MEMORIES_FEATURE_KEY`], so a value the person's own layers give it decides over that
 /// key.
-const CODEX_LEGACY_MEMORIES_FEATURE_KEY: &str =
+pub(crate) const CODEX_LEGACY_MEMORIES_FEATURE_KEY: &str =
     concat!("features.", codex_legacy_memories_feature!());
 
 /// Codex's config path of whether a conversation is given the memories it holds.
@@ -37,10 +37,8 @@ pub(crate) const CODEX_USE_MEMORIES_KEY: &str = "memories.use_memories";
 /// Codex's config path of whether a conversation feeds the memories Codex generates.
 pub(crate) const CODEX_GENERATE_MEMORIES_KEY: &str = "memories.generate_memories";
 
-/// The memory keys a conversation's `config` carries for the switch `auto_memory`: both false for
-/// Off; both true for On, with the memories feature turned on for that conversation alone, under
-/// its legacy name too where `is_legacy_key_set` says the person's own layers set that name; none
-/// where the switch was never set.
+/// Sets all three keys for this conversation, including the legacy feature where needed.
+/// The generation pass checks the feature alone. An unset switch sends no keys.
 pub(crate) fn compose_codex_memory_config(
     auto_memory: Option<bool>,
     is_legacy_key_set: bool,
@@ -49,13 +47,11 @@ pub(crate) fn compose_codex_memory_config(
     if let Some(switch) = auto_memory {
         config.insert(CODEX_USE_MEMORIES_KEY.to_owned(), Value::Bool(switch));
         config.insert(CODEX_GENERATE_MEMORIES_KEY.to_owned(), Value::Bool(switch));
-    }
-    if auto_memory == Some(true) {
-        config.insert(CODEX_MEMORIES_FEATURE_KEY.to_owned(), Value::Bool(true));
+        config.insert(CODEX_MEMORIES_FEATURE_KEY.to_owned(), Value::Bool(switch));
         if is_legacy_key_set {
             config.insert(
                 CODEX_LEGACY_MEMORIES_FEATURE_KEY.to_owned(),
-                Value::Bool(true),
+                Value::Bool(switch),
             );
         }
     }

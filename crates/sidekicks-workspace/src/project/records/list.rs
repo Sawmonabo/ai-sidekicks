@@ -84,6 +84,7 @@ pub(super) fn read_listed(
         .query_map(named_params! { "@project_ids": project_ids_json }, |row| {
             let project_id = text_column(row, 0, |text| ProjectId::new(&text))?;
             let activities = facts_by_project.remove(&project_id).unwrap_or_default();
+            let place = optional_text_column(row, 7, stored_json)?;
             let repo_mount_id = optional_text_column(row, 9, |text| RepoMountId::new(&text))?;
             let active = active_runs.remove(&project_id);
             Ok(ListedProject {
@@ -105,9 +106,12 @@ pub(super) fn read_listed(
                     setup: text_column(row, 4, stored_json)?,
                     environment_rows: text_column(row, 5, stored_json)?,
                     branch_pattern: optional_text_column(row, 6, stored_json_text)?,
-                    place: optional_text_column(row, 7, stored_json)?,
-                    // No distribution can be removed where no WSL place exists.
-                    is_distribution_removed: None,
+                    is_distribution_removed: crate::wsl::distribution_place(place.as_ref())
+                        .is_some_and(|distribution| {
+                            folder_health.is_distribution_removed(distribution)
+                        })
+                        .then(True::default),
+                    place,
                     is_folder_gone: repo_mount_id
                         .is_some_and(|repo_mount_id| folder_health.is_folder_gone(repo_mount_id))
                         .then(True::default),

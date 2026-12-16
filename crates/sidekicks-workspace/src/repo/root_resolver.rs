@@ -38,6 +38,7 @@ use crate::git::process::{
 use crate::git::worktree::reads::{ListedWorktree, read_listed_worktrees};
 use crate::repo::errors::RepoRefusal;
 use crate::trust_envelope::{components_equal, is_contained_within};
+use crate::wsl::{Work, repository};
 
 /// How long each one of the resolver's git calls may run, so one call a hung network folder holds
 /// ends long before the runner's own bound. It bounds each call, not an attach: an attach makes
@@ -53,7 +54,7 @@ const NOT_A_REPOSITORY_MARKER: &str = "fatal: not a git repository";
 
 /// What an attach may keep about a path: every member absolute with each link resolved, and both
 /// roots readable when resolved.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RepoRootResolution<CommonFolder = PathBuf> {
     /// The main checkout's working tree root, or the path's own working tree where it is its own.
     pub canonical_root: PathBuf,
@@ -85,7 +86,7 @@ enum ToplevelAnswer {
 /// runner.
 #[derive(Clone)]
 pub struct RepoRootResolver {
-    git: GitRunner,
+    pub(crate) git: GitRunner,
     // The resolution every pick answers with, in place of the file system and git.
     #[cfg(test)]
     canned_resolution: Option<RepoRootResolution>,
@@ -148,9 +149,10 @@ impl RepoRootResolver {
     /// otherwise.
     pub async fn resolve_canonical_root(
         &self,
+        place: Option<&Place>,
         local_path: &Path,
     ) -> Result<RepoRootResolution, RepoRefusal> {
-        let resolution = self.resolve_project_root(local_path).await?;
+        let resolution = self.resolve_project_root(place, local_path).await?;
         Ok(RepoRootResolution {
             canonical_root: resolution.canonical_root,
             working_tree_root: resolution.working_tree_root,
@@ -162,6 +164,19 @@ impl RepoRootResolver {
 
     /// Outside Git a project is rooted in the selected folder itself, without a common directory.
     pub(crate) async fn resolve_project_root(
+        &self,
+        place: Option<&Place>,
+        path: &Path,
+    ) -> Result<RepoRootResolution<Option<PathBuf>>, RepoRefusal> {
+        match place {
+            Some(Place::Wsl(place)) => {
+                repository(&self.git, place, Work::Resolve(path.into())).await
+            }
+            _ => self.resolve_local_root(path).await,
+        }
+    }
+
+    pub(crate) async fn resolve_local_root(
         &self,
         local_path: &Path,
     ) -> Result<RepoRootResolution<Option<PathBuf>>, RepoRefusal> {
@@ -264,8 +279,18 @@ impl RepoRootResolver {
     /// or a git call passes its bound, and `vcsError` when git cannot answer otherwise.
     pub(crate) async fn read_repository_identity(
         &self,
-        root: &Path,
+        place: Option<&Place>,
+        path: &Path,
     ) -> Result<Option<PathBuf>, RepoRefusal> {
+        match place {
+            Some(Place::Wsl(place)) => {
+                repository(&self.git, place, Work::Repository(path.into())).await
+            }
+            _ => self.local_identity(path).await,
+        }
+    }
+
+    pub(crate) async fn local_identity(&self, root: &Path) -> Result<Option<PathBuf>, RepoRefusal> {
         let Some(root) = resolve_real_path_or_none(root).await? else {
             return Ok(None);
         };
@@ -281,6 +306,17 @@ impl RepoRootResolver {
     /// answers that it sits in none. Fails with `vcsError` when git cannot answer.
     pub async fn read_working_tree_root(
         &self,
+        place: Option<&Place>,
+        path: &Path,
+    ) -> Result<Option<PathBuf>, RepoRefusal> {
+        match place {
+            Some(Place::Wsl(place)) => repository(&self.git, place, Work::Tree(path.into())).await,
+            _ => self.local_working_tree_root(path).await,
+        }
+    }
+
+    pub(crate) async fn local_working_tree_root(
+        &self,
         folder: &Path,
     ) -> Result<Option<PathBuf>, RepoRefusal> {
         self.query_own_toplevel(folder).await
@@ -291,6 +327,17 @@ impl RepoRootResolver {
     /// out. Fails with `vcsError` when git cannot answer or a record it could not print exactly
     /// names nothing, and `notReadable` for a tree that cannot be read.
     pub(crate) async fn list_working_trees(
+        &self,
+        place: Option<&Place>,
+        path: &Path,
+    ) -> Result<Vec<PathBuf>, RepoRefusal> {
+        match place {
+            Some(Place::Wsl(place)) => repository(&self.git, place, Work::Trees(path.into())).await,
+            _ => self.local_working_trees(path).await,
+        }
+    }
+
+    pub(crate) async fn local_working_trees(
         &self,
         folder: &Path,
     ) -> Result<Vec<PathBuf>, RepoRefusal> {
@@ -526,8 +573,7 @@ fn vcs_refusal(error: &GitError) -> RepoRefusal {
     );
     let reason = match error {
         GitError::TimedOut { .. } => RepoMountRootResolutionReason::NotReadable,
-        GitError::WslPlace { .. }
-        | GitError::NotFound
+        GitError::NotFound
         | GitError::Start(_)
         | GitError::OutputTooLarge { .. }
         | GitError::Read(_)
@@ -676,8 +722,7 @@ mod tests {
     fn runner_without_git() -> GitRunner {
         GitRunner::new(
             Spawner::new(tokio::runtime::Handle::current()).expect("the spawner thread starts"),
-            None,
-            Vec::new().into(),
+            sidekicks_platforms::LoginEnvironment::fixed([]),
             GitLimits::DAEMON,
         )
     }
@@ -791,7 +836,7 @@ mod tests {
             ),
         };
 
-        let resolved = resolver.resolve_canonical_root(&path).await;
+        let resolved = resolver.resolve_canonical_root(None, &path).await;
 
         match expected {
             Ok(expected) => assert!(

@@ -48,6 +48,7 @@ const RECORD_FILE_SQL: &str = "INSERT INTO session_convert_files
 const COPYING: &str = "copying a chat's file into the repository";
 
 /// The folders one conversion copies between, and the session whose copies they hold.
+#[derive(Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct ConversionFolders {
     /// The session.
     pub(super) session_id: SessionId,
@@ -85,6 +86,12 @@ enum WrittenCopy {
     Gone,
 }
 
+/// A completed copy is recorded locally or by the owning daemon on Windows.
+pub(super) enum Recorder<'a> {
+    Native(&'a Arc<DatabaseWriter>),
+    Distribution(&'a mut sidekicks_platforms::wsl::WslStream),
+}
+
 /// Copies each workspace file the conversion has not yet dealt with into the working tree, in name
 /// order, once the copy a stop part way left is removed, and records each outcome through `writer`
 /// as it lands. At most [`RECORDS_IN_FLIGHT_MAX`] records wait at once, and every one has settled
@@ -93,7 +100,7 @@ enum WrittenCopy {
 pub(super) async fn copy_workspace_files(
     folders: &ConversionFolders,
     dealt_with: &HashSet<Vec<u8>>,
-    writer: &Arc<DatabaseWriter>,
+    mut writer: Recorder<'_>,
 ) -> Result<(), SessionConversionError> {
     let pending = list_pending_entries(folders, dealt_with).await?;
     remove_copies_beside(folders, &pending).await?;
@@ -108,13 +115,20 @@ pub(super) async fn copy_workspace_files(
                 break;
             }
         };
-        let recorded: &'static str = match outcome {
-            EntryOutcome::Copied => ConvertedFileOutcome::Copied.into(),
-            EntryOutcome::Skipped(reason) => reason.into(),
+        let skipped = match outcome {
+            EntryOutcome::Copied => None,
+            EntryOutcome::Skipped(reason) => Some(reason),
             EntryOutcome::Gone => continue,
         };
-        let statement = record_file_statement(folders.session_id, entry, recorded);
-        let writer = Arc::clone(writer);
+        let writer = match &mut writer {
+            Recorder::Distribution(stream) => {
+                super::distribution::record(stream, &entry.key, &entry.shown, skipped).await?;
+                continue;
+            }
+            Recorder::Native(writer) => Arc::clone(writer),
+        };
+        let statement =
+            record_file_statement(folders.session_id, entry.key.clone(), &entry.shown, skipped);
         records.spawn(async move { writer.write(vec![statement]).await.map(drop) });
         if records.len() >= RECORDS_IN_FLIGHT_MAX
             && let Some(landed) = records.join_next().await
@@ -376,17 +390,22 @@ fn copy_name_of(session_id: SessionId) -> String {
     )
 }
 
-fn record_file_statement(
+pub(super) fn record_file_statement(
     session_id: SessionId,
-    entry: &WorkspaceEntry,
-    outcome: &str,
+    key: Vec<u8>,
+    path: &str,
+    skipped: Option<SessionConvertSkipReason>,
 ) -> WriteStatement {
+    let outcome: &'static str = match skipped {
+        Some(reason) => reason.into(),
+        None => ConvertedFileOutcome::Copied.into(),
+    };
     WriteStatement {
         sql: RECORD_FILE_SQL.into(),
         bindings: StatementBindings::Named(vec![
             text_binding("@session_id", session_id.text().as_str()),
-            (Cow::Borrowed("@path_key"), Value::Blob(entry.key.clone())),
-            text_binding("@path", &entry.shown),
+            (Cow::Borrowed("@path_key"), Value::Blob(key)),
+            text_binding("@path", path),
             text_binding("@outcome", outcome),
         ]),
         expected_row_count: Some(1),

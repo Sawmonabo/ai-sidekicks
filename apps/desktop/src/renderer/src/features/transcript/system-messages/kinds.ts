@@ -4,8 +4,14 @@ import {
   type AgentProviderBindingChangeFailedPayload,
 } from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
-import type { SessionContextCompactedPayload } from "@ai-sidekicks/contracts/event/usage";
-import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
+import type {
+  AgentTurnReroutedPayload,
+  SessionContextCompactedPayload,
+} from "@ai-sidekicks/contracts/event/usage";
+import type {
+  ProviderPlaceRequest,
+  ProviderSection,
+} from "@ai-sidekicks/contracts/provider/settings";
 import type {
   AgentRunRecoveryStepsAddedPayload,
   ProcessExit,
@@ -18,13 +24,21 @@ import type {
   AgentRunStepLimitReachedPayload,
   AgentRunTokenLimitReachedPayload,
   SessionSpendLimitReachedPayload,
+  ApprovalReviewerFlaggedPayload,
   SessionNoticePostedPayload,
+  SessionSideQuestionAnsweredPayload,
 } from "@ai-sidekicks/contracts/session/controls/events";
+import type {
+  SessionGoalClearedPayload,
+  SessionGoalUpdatedPayload,
+} from "@ai-sidekicks/contracts/session/goal";
 import type { SessionCreatedPayload } from "@ai-sidekicks/contracts/session/events";
+import type { EventCursor } from "@ai-sidekicks/contracts/session/id";
 import type { SessionRestoreCompletedPayload } from "@ai-sidekicks/contracts/session/restore";
 import type { FilePathRef } from "#shared/preload-api.js";
 import { processEndWords, type ProcessEnd } from "#shared/signal-words.js";
 
+import { LEVEL_WORDS } from "#renderer/components/LeadControls/levels.js";
 import { quantity } from "#renderer/components/RestorePrompt/preview.js";
 import {
   formatCompactCount,
@@ -36,6 +50,8 @@ import { readWireString } from "#renderer/lib/wire/strings.js";
 import { providerNameOf, providerSectionOf } from "#renderer/store/providers/name.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import type { ProjectedTranscriptRow } from "#renderer/store/session/entities/vocabulary.js";
+import { blockedByHookLine } from "../queue/waiting-rows.js";
+import { gitSystemMessage } from "./git.js";
 import { readRestoreResult } from "../restore-result-reading.js";
 import { settingsIgnoredWords, homeRelativePath, type SettingsFilePlaces } from "./settings.js";
 
@@ -52,10 +68,17 @@ export interface SystemMessageContext {
 /** The words and actions of a single system message. */
 export interface SystemMessageContent {
   readonly label: string;
+  readonly command?: ProviderPlaceRequest;
   readonly parent?: string;
   readonly limit?:
     | { readonly kind: "steps"; readonly event: AgentRunStepLimitReachedPayload }
     | { readonly kind: "spend" | "tokens"; readonly sessionId: string };
+  readonly aside?: SessionSideQuestionAnsweredPayload & { readonly anchorCursor: EventCursor };
+  readonly commit?: {
+    readonly shortId: string;
+    readonly commitId: string;
+    readonly subject: string;
+  };
   readonly detail?: string;
   readonly lastLines?: string;
   readonly summary?: string | undefined;
@@ -76,8 +99,27 @@ export type SystemMessageKind =
   | "spend-interrupted"
   | "voice-started"
   | "voice-ended"
+  | "git"
+  | "side-question"
+  | "goal-updated"
+  | "goal-cleared"
+  | "goal-not-met"
+  | "goal-check-unfinished"
+  | "conversation-reloaded"
+  | "review-started"
+  | "review-finished"
+  | "reviewer-flagged"
+  | "model-switched"
+  | "fast-output-unavailable"
+  | "level-unavailable"
+  | "steered-words-blocked"
+  | "chromium-fetching"
   | "steps-added"
   | "turn-ended"
+  | "distribution-removed"
+  | "distribution-restart-failed"
+  | "wsl-not-answering"
+  | "provider-missing"
   | "provider-restarted"
   | "provider-crash-loop"
   | "settings-ignored"
@@ -184,6 +226,137 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     },
   },
   "voice-ended": { noticeKind: "voiceEnded", read: () => ({ label: "Voice ended" }) },
+  git: { wireType: "git.settled", read: gitSystemMessage },
+  "side-question": {
+    wireType: "session.sideQuestion.answered",
+    tone: "quiet",
+    read: (row) => ({
+      label: "Side question · not in this conversation",
+      aside: {
+        ...(row.payload as unknown as SessionSideQuestionAnsweredPayload),
+        anchorCursor: row.cursor,
+      },
+    }),
+  },
+  "goal-updated": {
+    wireType: "session.goal.updated",
+    read: (row, context) => {
+      const goal = row.payload as unknown as SessionGoalUpdatedPayload;
+      if (goal.agentId !== context.agentId) return undefined;
+      switch (goal.status) {
+        case "active":
+          return { label: goal.replaced ? "Goal updated" : "Goal set" };
+        case "paused":
+          return { label: "Goal paused" };
+        case "blocked":
+          return { label: "Goal blocked" };
+        case "budgetLimited":
+          return { label: "Goal stopped · budget limit reached" };
+        case "usageLimited":
+          return { label: "Goal stopped · usage limit reached" };
+        case "complete":
+          return { label: "Goal completed" };
+        case "impossible":
+          return { label: "Goal impossible", detail: goal.reason! };
+      }
+    },
+  },
+  "goal-cleared": {
+    wireType: "session.goal.cleared",
+    read: (row, context) => {
+      const { agentId } = row.payload as unknown as SessionGoalClearedPayload;
+      return agentId === context.agentId ? { label: "Goal cleared" } : undefined;
+    },
+  },
+  "goal-not-met": {
+    noticeKind: "goalNotMet",
+    read: (row, context) =>
+      projectedPayload(row)["agentId"] === context.agentId
+        ? { label: "Goal not met · still active" }
+        : undefined,
+  },
+  "goal-check-unfinished": {
+    noticeKind: "goalCheckUnfinished",
+    read: (row, context) =>
+      projectedPayload(row)["agentId"] === context.agentId
+        ? { label: "Goal check did not finish · still active" }
+        : undefined,
+  },
+  "conversation-reloaded": {
+    noticeKind: "conversationReloaded",
+    tone: "quiet",
+    read: () => ({ label: "Sidekicks reloaded" }),
+  },
+  "review-started": {
+    noticeKind: "reviewStarted",
+    read: (row) => {
+      const { target } = row.payload as unknown as Notice<"reviewStarted">;
+      return { label: `Review started · ${target === "workingTree" ? "working tree" : target}` };
+    },
+  },
+  "review-finished": {
+    noticeKind: "reviewFinished",
+    read: () => ({ label: "Review finished" }),
+  },
+  "reviewer-flagged": {
+    wireType: "approval.reviewer.flagged",
+    read: (row, context) => {
+      const flag = row.payload as unknown as ApprovalReviewerFlaggedPayload;
+      if (flag.agentId !== context.agentId) return undefined;
+      const label = flag.signal === "reviewWarning" ? "Review warning" : "Review required";
+      return { label, detail: flag.text };
+    },
+  },
+  "model-switched": {
+    wireType: "agent.turn.rerouted",
+    read: (row, context) => {
+      const move = row.payload as unknown as AgentTurnReroutedPayload;
+      if (move.agentId !== undefined && move.agentId !== context.agentId) return undefined;
+      const sentence = move.sentence ?? `${move.fromModel} to ${move.toModel}`;
+      return {
+        label: `Model switched · ${sentence}`,
+        detail: move.explanation ?? rerouteReason(move),
+      };
+    },
+  },
+  "fast-output-unavailable": {
+    noticeKind: "fastOutputUnavailable",
+    read: (row) => {
+      const { reason } = row.payload as unknown as Notice<"fastOutputUnavailable">;
+      return {
+        label: "Fast output is not available on this model · running at standard speed",
+        ...(reason === undefined ? {} : { detail: reason }),
+      };
+    },
+  },
+  "level-unavailable": {
+    noticeKind: "levelUnavailable",
+    read: (row, context) => {
+      const { provider, level } = row.payload as unknown as Notice<"levelUnavailable">;
+      const name = providerNameOf(context.providers, provider);
+      return {
+        label:
+          level === "sandboxed"
+            ? `${name} could not start its sandbox · commands are blocked`
+            : `${LEVEL_WORDS[level]} isn't available on this ${name} account`,
+      };
+    },
+  },
+  "steered-words-blocked": {
+    noticeKind: "steeredWordsBlocked",
+    read: (row) => {
+      const { words } = row.payload as unknown as Notice<"steeredWordsBlocked">;
+      return { label: blockedByHookLine(words) };
+    },
+  },
+  "chromium-fetching": {
+    noticeKind: "chromiumFetching",
+    tone: "quiet",
+    read: (row) => {
+      const { version } = row.payload as unknown as Notice<"chromiumFetching">;
+      return { label: `Fetching Chromium ${version}…` };
+    },
+  },
   "steps-added": {
     wireType: "agent.run.recoverySteps.added",
     read: (row, context) => {
@@ -205,6 +378,43 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
         label: "Turn ended",
         detail: endDetail(providerNameOf(context.providers, provider), processExit),
         ...(processExit.outputTail === "" ? {} : { lastLines: processExit.outputTail }),
+      };
+    },
+  },
+  "distribution-removed": {
+    noticeKind: "distributionRemoved",
+    tone: "caution",
+    read: (row) => {
+      const { distro } = row.payload as unknown as Notice<"distributionRemoved">;
+      return { label: `${distro} is no longer on this computer, so this session cannot run.` };
+    },
+  },
+  "distribution-restart-failed": {
+    noticeKind: "distributionRestartFailed",
+    tone: "caution",
+    read: (row) => {
+      const { distro, error } = row.payload as unknown as Notice<"distributionRestartFailed">;
+      return {
+        label: `${distro} stopped and could not start again. Restarting Windows usually brings it back.`,
+        ...(error === undefined ? {} : { lastLines: error }),
+      };
+    },
+  },
+  "wsl-not-answering": {
+    noticeKind: "wslNotAnswering",
+    tone: "caution",
+    read: () => ({ label: "WSL is not answering. Restarting Windows brings it back." }),
+  },
+  "provider-missing": {
+    noticeKind: "providerMissing",
+    tone: "caution",
+    read: (row, context) => {
+      const { provider, place } = row.payload as unknown as Notice<"providerMissing">;
+      const where =
+        place === undefined ? "" : place === "windows" ? " on Windows" : ` in ${place.distro}`;
+      return {
+        label: `${providerNameOf(context.providers, provider)} is not installed${where}.`,
+        command: { provider, ...(place === undefined ? {} : { place }) },
       };
     },
   },
@@ -279,6 +489,21 @@ type Notice<Kind extends SessionNoticePostedPayload["kind"]> = Extract<
   SessionNoticePostedPayload,
   { kind: Kind }
 >;
+
+function rerouteReason({ cause, safetyCategory }: AgentTurnReroutedPayload): string {
+  switch (cause) {
+    case "safety":
+      if (safetyCategory === "cyber") return "Safety check · cybersecurity";
+      if (safetyCategory === "bio") return "Safety check · biology";
+      return "Safety check";
+    case "modelUnavailable":
+      return "Model unavailable";
+    case "modelBlocked":
+      return "Model blocked";
+    case "outOfCredits":
+      return "Out of credits";
+  }
+}
 
 function endDetail(name: string, end: ProcessExit | Notice<"providerCrashLoop">): string {
   let cause: ProcessEnd;

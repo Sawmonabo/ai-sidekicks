@@ -1,12 +1,19 @@
 import { useContext, useEffect, useId, useRef, useState } from "react";
 import type { RunState } from "@ai-sidekicks/contracts/run/state";
 import type { TurnTask, TurnTasksUpdate, TurnUsageUpdate } from "@ai-sidekicks/contracts/turn";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
 import { WorkingIndicator } from "#renderer/components/WorkingIndicator/WorkingIndicator.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useBindComposerControls } from "#renderer/hooks/useComposerControls.js";
 import { useDrawnInstant } from "#renderer/hooks/useDrawnInstant.js";
 import { nextSecondMark, parseInstant } from "#renderer/lib/instant.js";
-import { formatCount, formatCompactCount, formatDuration } from "#renderer/lib/wire/figures.js";
+import {
+  formatCount,
+  formatCompactCount,
+  formatDateTime,
+  formatDuration,
+  formatZonedDateTime,
+} from "#renderer/lib/wire/figures.js";
 import type { Refusal } from "#renderer/lib/refusal/contract.js";
 import {
   isLiveRunState,
@@ -18,10 +25,11 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
+import type { ProviderWarning } from "../provider-notices.js";
 import { RunningCommandList } from "./RunningCommandList.js";
 import "./RunningCommandList.css";
 
-/** A single row for the active conversation. Only the clock ticks, and its two lists are exclusive. */
+/** The active conversation's working line. Only one of its lists opens at a time. */
 export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
   const { bridge, sessionId, runId, state, turnId, isChild = false } = props;
   const commands = useContext(RunningCommandsContext);
@@ -32,7 +40,8 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
   const [failures, setFailures] = useState<Partial<Record<"tasks" | "usage", Refusal | undefined>>>(
     {},
   );
-  const [open, setOpen] = useState<"tasks" | "commands">();
+  const warnings = props.warnings ?? [];
+  const [open, setOpen] = useState<WorkingList>();
   const root = useRef<HTMLDivElement | null>(null);
   const id = useId();
   const locale = useClockLocale();
@@ -53,7 +62,7 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
   const stopAll = (): void => {
     for (const row of rows) row.stop();
   };
-  const toggle = (which: "tasks" | "commands"): void => setOpen(open === which ? undefined : which);
+  const toggle = (which: WorkingList): void => setOpen(open === which ? undefined : which);
   useBindComposerControls(
     isChild
       ? {}
@@ -94,7 +103,12 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
       (stream, refusal) => setFailures((current) => ({ ...current, [stream]: refusal })),
     );
   }, [bridge, sessionId, wireRun, active]);
-  const available = open === "tasks" ? list.length > 0 : rows.length > 0;
+  const available =
+    open === "tasks"
+      ? list.length > 0
+      : open === "warnings"
+        ? warnings.length > 0
+        : rows.length > 0;
   useEffect(() => {
     const line = root.current;
     if (open === undefined || line === null) return;
@@ -126,14 +140,18 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
   const activity =
     props.activity ?? (latest === undefined ? undefined : "Running " + latest.command.name);
   const failure = failures.tasks ?? failures.usage;
-  if (activity === undefined && !props.children) return null;
+  if (activity === undefined && !props.children && !props.questionCount && warnings.length === 0) {
+    return null;
+  }
   const start =
     props.startedAt === undefined ? undefined : parseInstant(props.startedAt).epochMilliseconds;
   return (
     <div className="meridian-running-list" ref={root}>
       {open === undefined || !available ? null : (
         <div className="meridian-running-list__rows" id={id}>
-          {open === "tasks" ? (
+          {open === "warnings" ? (
+            <WarningList warnings={warnings} />
+          ) : open === "tasks" ? (
             <TaskList count={count} tasks={list} />
           ) : (
             <RunningCommandList
@@ -190,12 +208,27 @@ export function WorkingLine(props: WorkingLineProps): React.JSX.Element | null {
             {count} {list.length === 1 ? "task" : "tasks"}
           </button>
         )}
+        {props.questionCount}
+        {warnings.length === 0 ? null : (
+          <button
+            className="meridian-running-list__action"
+            type="button"
+            aria-expanded={open === "warnings"}
+            aria-controls={open === "warnings" ? id : undefined}
+            onClick={() => toggle("warnings")}
+          >
+            <span aria-hidden="true">⚠ </span>
+            {formatCount(warnings.length, locale)} {warnings.length === 1 ? "warning" : "warnings"}
+          </button>
+        )}
         {props.children}
       </div>
       {active && failure !== undefined ? <InlineRefusal {...failure} /> : null}
     </div>
   );
 }
+
+type WorkingList = "tasks" | "commands" | "warnings";
 
 interface WorkingLineProps {
   readonly bridge: PlatformBridge;
@@ -206,6 +239,8 @@ interface WorkingLineProps {
   readonly turnId?: string | undefined;
   readonly startedAt: string | undefined;
   readonly activity: string | undefined;
+  readonly questionCount?: React.ReactNode;
+  readonly warnings?: readonly ProviderWarning[];
   readonly children: React.ReactNode;
 }
 
@@ -222,6 +257,30 @@ function Elapsed({
 }
 function frozen(): number {
   return Infinity;
+}
+
+function WarningList(props: { readonly warnings: readonly ProviderWarning[] }): React.JSX.Element {
+  const locale = useClockLocale();
+  return (
+    <>
+      {props.warnings.map(({ id, notice, timestamp }) => (
+        <div key={id} className="meridian-working-line__warning">
+          {notice.source === "refusal"
+            ? "Refusal"
+            : notice.source === "deprecation"
+              ? "Deprecation"
+              : "Warning"}{" "}
+          ·{" "}
+          <WireFigure
+            value={formatDateTime(timestamp, locale)}
+            hoverLabel={formatZonedDateTime(timestamp, locale)}
+          />
+          <div>{notice.text ?? "The provider refused to continue this conversation."}</div>
+          {notice.details === undefined ? null : <div>{notice.details}</div>}
+        </div>
+      ))}
+    </>
+  );
 }
 
 function TaskList(props: {

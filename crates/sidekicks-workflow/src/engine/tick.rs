@@ -98,6 +98,9 @@ pub(crate) struct RunScope {
     pub(crate) project: Option<ProjectId>,
     /// The folder the run's steps work in.
     pub(crate) working_folder: PathBuf,
+    /// Where the checkout lives and, for a run's own folder, its path in the distribution.
+    pub(crate) place: Option<sidekicks_contracts::place::Place>,
+    pub(crate) guest_folder: Option<Arc<tokio::sync::OnceCell<PathBuf>>>,
     /// Whether the run holds an execution context in a repository, so its end sweeps its session
     /// out of a tree removed while the run worked there; a run that bound nothing sweeps nothing.
     pub(crate) is_bound: bool,
@@ -157,6 +160,8 @@ pub(crate) fn test_run_scope(mode: WorkflowRunMode, nodes: Vec<WorkflowNode>) ->
         kept_values: Arc::new([]),
         project: None,
         working_folder: PathBuf::from("/workspace"),
+        place: None,
+        guest_folder: None,
         is_bound: false,
         provider: Some(
             ProviderId::new("test-provider".to_owned()).expect("the test's provider id"),

@@ -12,6 +12,23 @@
   margin-inline-start: var(--meridian-space-2);
 }
 
+.meridian-system-message__aside {
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+}
+
+.meridian-system-message__actions {
+  display: flex;
+  align-items: baseline;
+  gap: var(--meridian-space-2);
+}
+
+.meridian-system-message__aside,
+.meridian-system-message__detail {
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
 .meridian-system-message__label {
   color: var(--meridian-text);
 }

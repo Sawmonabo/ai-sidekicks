@@ -174,7 +174,8 @@ pub(super) fn git_settled_run(payload: &GitSettledPayload) -> Option<EventRun> {
             run_version: None,
             turn_number: None,
         }),
-        GitSettledPayload::Pushed { .. }
+        GitSettledPayload::Failed { .. }
+        | GitSettledPayload::Pushed { .. }
         | GitSettledPayload::Pulled { .. }
         | GitSettledPayload::ReviewPosted { .. } => None,
     }

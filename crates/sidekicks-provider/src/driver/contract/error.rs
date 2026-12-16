@@ -137,7 +137,7 @@ pub enum DriverError {
     /// A skill pick the provider's own list does not name in its folder; the run queue refuses
     /// the send for it.
     #[error("the provider does not list skill {} in {}", .0.name.as_str(), .0.folder_path.as_str())]
-    SkillNotListed(QueuedSkillPick),
+    SkillNotListed(Box<QueuedSkillPick>),
     /// An MCP sign-in through the provider's own client was asked for a binding with no entry of
     /// the person's.
     #[error(transparent)]

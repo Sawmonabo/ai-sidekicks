@@ -5,10 +5,11 @@ use std::collections::BTreeSet;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::folder_key;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::wire::text::TextError;
+use sidekicks_platforms::wsl::{self, WslStream};
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 use tempfile::TempDir;
 
@@ -46,13 +47,43 @@ pub struct PatchResult {
     pub conflicts: Vec<FilesystemPath>,
 }
 
+// A Linux scratch index is released with the channel that owns it.
+enum Scratch {
+    Native { _folder: TempDir },
+    Distribution { _stream: WslStream },
+}
+
+async fn copy_index(git: &GitRunner, root: &Path) -> io::Result<(TempDir, PathBuf)> {
+    let git_folder = read_tree_git_folder(git, None, root)
+        .await
+        .map_err(io::Error::other)?;
+    let folder = tempfile::tempdir()?;
+    let index = folder.path().join("index");
+    tokio::fs::copy(git_folder.join("index"), &index).await?;
+    Ok((folder, index))
+}
+
+/// Resolves the checkout, then waits for the caller's lock before copying the index.
+pub(crate) async fn serve(git: &GitRunner, folder: &Path, mut stream: WslStream) -> io::Result<()> {
+    let root = read_live_top_level(git, None, folder)
+        .await
+        .map_err(io::Error::other)?;
+    stream.reply(&root).await?;
+    stream.read_reply::<()>().await?;
+    let (_scratch, index) = copy_index(git, &root).await?;
+    stream.reply(&index).await?;
+    tokio::io::copy(&mut stream, &mut tokio::io::sink()).await?;
+    Ok(())
+}
+
 /// A checked patch and its own working index, held from the checks through the merge.
 pub struct CheckedPatch<'hold> {
     _hold: KeyHold<'hold, PathBuf>,
     git: GitRunner,
     place: Option<Place>,
     root: PathBuf,
-    scratch: TempDir,
+    index: PathBuf,
+    _scratch: Scratch,
     diff: Vec<u8>,
     paths: BTreeSet<FilesystemPath>,
     skipped: Vec<FilesystemPath>,
@@ -68,21 +99,38 @@ impl<'hold> CheckedPatch<'hold> {
         folder: &Path,
         diff: String,
     ) -> Result<Self, PatchError> {
-        let root = read_live_top_level(&git, place.as_ref(), folder)
-            .await
-            .map_err(io::Error::other)?;
+        let (root, stream) = if let Some(Place::Wsl(distribution)) = &place {
+            let request = crate::wsl::Request(crate::wsl::Work::PatchIndex(folder.into()));
+            let mut stream = wsl::open(git.spawner(), distribution, &request).await?;
+            (stream.read_reply::<PathBuf>().await?, Some(stream))
+        } else {
+            (
+                read_live_top_level(&git, place.as_ref(), folder)
+                    .await
+                    .map_err(io::Error::other)?,
+                None,
+            )
+        };
         let hold = checkout_lock
-            .acquire(canonical_folder_path(&root).await?)
+            .acquire(folder_key(&git, place.as_ref(), &root).await?)
             .await;
-        let git_folder = read_tree_git_folder(&git, place.as_ref(), &root).await?;
-        let scratch = tempfile::tempdir()?;
-        tokio::fs::copy(git_folder.join("index"), scratch.path().join("index")).await?;
+        let (index, scratch) = if let Some(mut stream) = stream {
+            stream.reply(&()).await?;
+            (
+                stream.read_reply().await?,
+                Scratch::Distribution { _stream: stream },
+            )
+        } else {
+            let (folder, index) = copy_index(&git, &root).await?;
+            (index, Scratch::Native { _folder: folder })
+        };
         let mut checked = Self {
             _hold: hold,
             git,
             place,
             root,
-            scratch,
+            index,
+            _scratch: scratch,
             diff: diff.into_bytes(),
             paths: BTreeSet::new(),
             skipped: Vec::new(),
@@ -124,7 +172,9 @@ impl<'hold> CheckedPatch<'hold> {
 
     /// Every absolute path the merge can change, including both ends of each rename.
     pub fn paths(&self) -> impl Iterator<Item = PathBuf> + '_ {
-        self.paths.iter().map(|path| self.root.join(path.as_str()))
+        self.paths
+            .iter()
+            .map(|path| crate::wsl::join(self.place.as_ref(), &self.root, path.as_str()))
     }
 
     /// The top level that contains every path to be saved.
@@ -139,7 +189,7 @@ impl<'hold> CheckedPatch<'hold> {
             Ok(_) => Vec::new(),
             Err(GitError::Exited { stderr, .. }) => {
                 let call = GitCall::read(in_folder(&self.root, &["ls-files", "-u", "-z"]))
-                    .with_environment("GIT_INDEX_FILE", self.scratch.path().join("index"));
+                    .with_environment("GIT_INDEX_FILE", self.index.as_os_str());
                 let entries = self.git.run(self.place.as_ref(), call).await?;
                 let mut conflicts = BTreeSet::new();
                 for entry in entries
@@ -182,7 +232,7 @@ impl<'hold> CheckedPatch<'hold> {
             }));
         }
         let call = GitCall::read(arguments)
-            .with_environment("GIT_INDEX_FILE", self.scratch.path().join("index"))
+            .with_environment("GIT_INDEX_FILE", self.index.as_os_str())
             .with_input(self.diff.clone());
         Ok(self.git.run(self.place.as_ref(), call).await?.stdout)
     }

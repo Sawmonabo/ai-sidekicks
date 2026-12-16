@@ -77,7 +77,7 @@ async fn the_smallest_turn_runs_its_one_command_line_on_the_account_s_store_and_
     services.data_folder = root.join("data");
     services.provider_scratch_folder = root.join("scratch");
     services.home_folder = root.join("home");
-    services.base_environment = Arc::from([(
+    services.base_environment = sidekicks_platforms::LoginEnvironment::fixed([(
         "PATH".to_owned(),
         format!("{}:/usr/bin:/bin", programs.display()),
     )]);

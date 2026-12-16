@@ -41,7 +41,25 @@ impl CodePackages {
                 ),
             )
             .await?;
-        Ok(DaemonPackageCacheReading { bun, uv })
+        let mut totals = DaemonPackageCacheReading { bun, uv };
+        if let Some(host) = self.tools.host() {
+            let request = crate::wsl::Request::Caches(clear);
+            for (place, _) in sidekicks_platforms::wsl::statuses(host) {
+                if let Some(guest) = sidekicks_platforms::wsl::request_if_running::<
+                    DaemonPackageCacheReading,
+                >(host, &place, &request)
+                .await?
+                {
+                    for (total, part) in [(&mut totals.bun, guest.bun), (&mut totals.uv, guest.uv)]
+                    {
+                        total.bytes = SafeInt::new(total.bytes.get() + part.bytes.get())
+                            .ok_or("the cache size cannot be represented")?;
+                        total.read_at = WireInstant::now();
+                    }
+                }
+            }
+        }
+        Ok(totals)
     }
 
     async fn read_cache(
@@ -61,8 +79,12 @@ impl CodePackages {
     }
 
     /// Called only after an install succeeded, while it still holds this tool's lock.
-    pub(super) async fn apply_cache_limit(&self, runtime: ScriptRuntime) -> Result<(), PortError> {
-        if let Some(limit) = self.tools.cache_limit()
+    pub(super) async fn apply_cache_limit(
+        &self,
+        runtime: ScriptRuntime,
+        limit: Option<SafeInt<1>>,
+    ) -> Result<(), PortError> {
+        if let Some(limit) = limit
             && self.cache_bytes(runtime).await? > limit.get()
         {
             self.clear_cache(runtime).await?;

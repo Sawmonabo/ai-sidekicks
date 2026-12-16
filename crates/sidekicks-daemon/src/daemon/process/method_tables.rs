@@ -14,6 +14,7 @@ use sidekicks_ipc::protocol_negotiation::ProtocolNegotiator;
 use sidekicks_ipc::registry::{Dispatch, MethodRegistry, MethodRegistryBuilder, RegistrationError};
 use sidekicks_mcp::client::McpClient;
 use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_queue::provider_session::auto_memory::SessionInspector;
 use sidekicks_recovery::damaged_history::DamagedHistory;
 use sidekicks_recovery::status::RecoveryStatusTracker;
 use sidekicks_recovery::write_gate::RecoveryWriteGate;
@@ -108,6 +109,7 @@ use crate::ipc::handlers::session::fork::register_fork;
 use crate::ipc::handlers::session::goal::register_session_goal_methods;
 use crate::ipc::handlers::session::group::register_session_groups;
 use crate::ipc::handlers::session::import::{SessionImports, register_import_methods};
+use crate::ipc::handlers::session::inspector::register_session_inspector;
 use crate::ipc::handlers::session::links::register_session_links;
 use crate::ipc::handlers::session::list::register_session_list;
 use crate::ipc::handlers::session::max_steps::register_session_max_steps;
@@ -176,6 +178,8 @@ pub(crate) struct MethodTableServices {
     pub(crate) context_readings: Arc<ContextReadings>,
     /// Every driver, which the session event subscription reads each provider's descriptor from.
     pub(crate) providers: Arc<ProviderRegistry>,
+    /// Provider command checks shared with install jobs.
+    pub(crate) installations: Arc<crate::ipc::handlers::driver::installation::Installations>,
     /// The event log, which the session and run-state subscriptions read.
     pub(crate) event_log: Arc<EventLogService>,
     /// The `mcp.*` methods' sources.
@@ -234,6 +238,8 @@ pub(crate) struct MethodTableServices {
     /// The session controls' inputs: the level, the mode, side questions, reviews and the
     /// command list.
     pub(crate) session_controls: SessionControlMethods,
+    /// Reads provider memory and hooks and applies the session switch.
+    pub(crate) session_inspector: Arc<SessionInspector>,
     /// The database writer each session's own step bound is stored through.
     pub(crate) session_max_steps: Arc<DatabaseWriter>,
     /// What a session's server methods read and act through.
@@ -254,7 +260,10 @@ pub(crate) struct MethodTableServices {
     /// then answers.
     pub(crate) clones: Result<Arc<CloneService>, String>,
     /// Lists the machine's folders for another device's folder chooser.
-    pub(crate) machine_folders: Arc<FolderListService>,
+    pub(crate) machine_folders: (
+        Arc<FolderListService>,
+        Arc<sidekicks_store::database::connection::read_pool::DatabaseReadPool>,
+    ),
     /// The devices' heartbeats.
     pub(crate) presence: Arc<PresenceRegister>,
     /// The attention entries' projection, banner settles and seen marks.
@@ -321,6 +330,7 @@ pub(crate) fn register_method_tables(
         builder,
         &services.driver_methods,
         &services.machine_settings_file,
+        &services.installations,
         &services.provider_accounts.publisher,
         &services.context_readings,
     )?;
@@ -396,6 +406,7 @@ pub(crate) fn register_method_tables(
         services.context_readings,
         Arc::clone(&services.machine_settings_file),
     )?;
+    register_session_inspector(builder, services.session_inspector)?;
     register_session_max_steps(builder, services.session_max_steps)?;
     register_mcp_servers(builder, mcp_servers)?;
     register_session_goal_methods(builder, services.session_goals, run_queue)?;

@@ -30,7 +30,8 @@ impl BranchWriteBack {
         let branch = if target.vcs_type == VcsType::None {
             None
         } else {
-            match read_current_branch(&shared.deps.git, target.place.as_ref(), key).await {
+            match read_current_branch(&shared.deps.git, target.place.as_ref(), &target.folder).await
+            {
                 Ok(branch) => branch,
                 Err(error) => {
                     tracing::warn!(
@@ -56,7 +57,16 @@ impl BranchWriteBack {
                 return;
             }
         };
-        let occupancy = match shared.deps.occupancy.read(&target.repo_mount_id).await {
+        let occupancy = match shared
+            .deps
+            .occupancy
+            .read(
+                &shared.deps.git,
+                target.place.as_ref(),
+                &target.repo_mount_id,
+            )
+            .await
+        {
             Ok(occupancy) => occupancy,
             Err(error) => {
                 tracing::warn!(

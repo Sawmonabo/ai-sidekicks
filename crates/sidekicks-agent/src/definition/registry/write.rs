@@ -24,6 +24,70 @@ use crate::definition::file::NEW_AGENT_FILE_MODE;
 use crate::definition::file::ours::new_file;
 use crate::definition::store::{AgentDefinitionStore, DefinitionOrigin, DefinitionPlace};
 use crate::errors::AgentDefinitionRefusal;
+use crate::wsl::{self, Descriptors, Work};
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_platforms::Spawner;
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Edit {
+    Read(PathBuf),
+    Create(PathBuf, Box<AgentFileRecord>, AgentDefinitionScope),
+    Update(
+        PathBuf,
+        Box<(DefinitionPlace, AgentFileRecord, AgentFileRecord)>,
+    ),
+    Restore(PathBuf, String),
+    Remove(PathBuf),
+}
+
+impl Work for Edit {
+    const KIND: wsl::Kind = wsl::Kind::Write;
+    type Output = (PathBuf, String);
+
+    async fn run(self, _: Descriptors) -> Result<Self::Output, HandlerError> {
+        let path = match self {
+            Self::Read(path) => {
+                let text = tokio::fs::read_to_string(&path).await.map_err(internal)?;
+                return Ok((path, text));
+            }
+            Self::Create(folder, fields, scope) => {
+                let path = available_path(&folder, &fields.name, &mut HashSet::new()).await?;
+                make_file(&path, &fields, scope).await?;
+                path
+            }
+            Self::Update(path, edit) => {
+                let (place, old, fields) = *edit;
+                let before = tokio::fs::read_to_string(&path).await.map_err(internal)?;
+                write_file(&path, &place, &old, &fields)
+                    .await
+                    .map_err(internal)?;
+                return Ok((path, before));
+            }
+            Self::Restore(path, before) => {
+                rewrite_file_in_place(&path, before, NEW_AGENT_FILE_MODE)
+                    .await
+                    .map_err(internal)?;
+                path
+            }
+            Self::Remove(path) => {
+                remove_created(std::slice::from_ref(&path)).await?;
+                path
+            }
+        };
+        Ok((path, String::new()))
+    }
+}
+
+pub(in crate::definition) async fn remove(
+    spawner: &Spawner,
+    place: Option<&WslPlace>,
+    path: &Path,
+) -> Result<(), HandlerError> {
+    wsl::execute(spawner, place, vec![], Edit::Remove(path.to_owned()))
+        .await
+        .map(drop)
+}
 
 impl DefinitionRegistry {
     /// Creates a product-owned file at the requested scope. Existing files are never overwritten.
@@ -31,8 +95,10 @@ impl DefinitionRegistry {
         &self,
         request: AgentDefinitionCreateRequest,
     ) -> Result<AgentDefinitionCreateResponse, HandlerError> {
+        let distribution = self.library.project_place(request.project_id).await?;
         let _guard = self.writes.lock().await;
         let place = DefinitionPlace {
+            distribution: distribution.clone(),
             origin: DefinitionOrigin::Ours,
             project_id: request.project_id,
         };
@@ -64,13 +130,18 @@ impl DefinitionRegistry {
             .refuse_held_name(&place, &fields.name, &fold_name(fields.name.as_str()), None)
             .await
             .map_err(store_error)?;
-        let path = available_path(&root.folder, &fields.name, &mut HashSet::new()).await?;
         let scope = request.scope.unwrap_or(AgentDefinitionScope::Global);
-        make_file(&path, &fields, scope).await?;
+        let (path, _) = wsl::execute(
+            &self.library.spawner,
+            distribution.as_ref(),
+            vec![],
+            Edit::Create(root.folder, Box::new(fields.clone()), scope),
+        )
+        .await?;
         let row = match self.store.create(place, &path, fields).await {
             Ok(row) => row,
             Err(error) => {
-                remove_created(&[path]).await?;
+                remove(&self.library.spawner, distribution.as_ref(), &path).await?;
                 return Err(store_error(error));
             }
         };
@@ -97,10 +168,16 @@ impl DefinitionRegistry {
                 reason: AgentDefinitionUpdateRefusedReason::PluginReadOnly,
             }));
         }
-        let reattach = request
+        let distribution = row.place.distribution.as_ref();
+        let picked = request
             .reattach_file_path
             .as_ref()
-            .map(|path| Path::new(path.as_str()));
+            .map(|path| {
+                wsl::picked(path.as_str(), distribution)
+                    .ok_or_else(|| internal("Choose a file in the same agent folder."))
+            })
+            .transpose()?;
+        let reattach = picked.as_deref();
         let (old, path, discovered) = if let Some(path) = reattach {
             if !row.is_orphaned {
                 return Err(refused(AgentDefinitionRefusal::UpdateRefused {
@@ -108,11 +185,9 @@ impl DefinitionRegistry {
                     reason: AgentDefinitionUpdateRefusedReason::NotOrphaned,
                 }));
             }
-            let is_file = tokio::fs::metadata(path).await.map_err(internal)?.is_file();
-            if !is_file
-                || path
-                    .components()
-                    .any(|component| component == std::path::Component::ParentDir)
+            if path
+                .components()
+                .any(|component| component == std::path::Component::ParentDir)
                 || !self
                     .roots()
                     .await?
@@ -129,7 +204,9 @@ impl DefinitionRegistry {
                 .await
                 .map_err(store_error)?
                 .into_iter()
-                .find(|saved| !saved.is_orphaned && saved.source_path == path);
+                .find(|saved| {
+                    !saved.is_orphaned && saved.place == row.place && saved.source_path == path
+                });
             (old, path, discovered)
         } else {
             (row.fields.clone(), row.source_path.as_path(), None)
@@ -168,10 +245,16 @@ impl DefinitionRegistry {
             .await
             .map_err(store_error)?;
         let backup = if old != fields && (!row.is_orphaned || reattach.is_some()) {
-            let before = tokio::fs::read(path).await.map_err(internal)?;
-            write_file(path, &row.place, &old, &fields)
-                .await
-                .map_err(internal)?;
+            let (_, before) = wsl::execute(
+                &self.library.spawner,
+                distribution,
+                vec![],
+                Edit::Update(
+                    path.to_owned(),
+                    Box::new((row.place.clone(), old, fields.clone())),
+                ),
+            )
+            .await?;
             Some(before)
         } else {
             None
@@ -187,9 +270,13 @@ impl DefinitionRegistry {
             Ok(saved) => saved,
             Err(error) => {
                 if let Some(before) = backup {
-                    rewrite_file_in_place(path, before, NEW_AGENT_FILE_MODE)
-                        .await
-                        .map_err(internal)?;
+                    wsl::execute(
+                        &self.library.spawner,
+                        distribution,
+                        vec![],
+                        Edit::Restore(path.to_owned(), before),
+                    )
+                    .await?;
                 }
                 return Err(store_error(error));
             }
@@ -207,7 +294,7 @@ impl DefinitionRegistry {
     ) -> Result<AgentDefinitionDeleteResponse, HandlerError> {
         let _guard = self.writes.lock().await;
         self.store
-            .delete(request.definition_id)
+            .delete(&self.library.spawner, request.definition_id)
             .await
             .map_err(store_error)?;
         self.publish().await?;

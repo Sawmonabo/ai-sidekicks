@@ -6,7 +6,7 @@ import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import { providerSentences, refusedActWords } from "#renderer/lib/code-words.js";
 import { listedAccount } from "#renderer/lib/provider-accounts/listing.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
-import { signInRequests } from "#renderer/registries/screens/sign-in.js";
+import { signInRequests } from "#renderer/registries/screens/provider-settings.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { createProviderAccountRead } from "#renderer/services/provider-accounts/reading.js";
 import type { VoiceController, VoiceNotice } from "#renderer/services/voice/controller.js";

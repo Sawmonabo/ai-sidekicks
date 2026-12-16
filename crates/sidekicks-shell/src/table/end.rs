@@ -22,6 +22,7 @@ use crate::refusals::terminal_not_found;
 use crate::table::open::discard_unread_nonce;
 use crate::table::{ShellTable, TableShared};
 
+pub(crate) mod distribution;
 mod folder;
 
 /// Holds a deleted session's opens refused until it drops.

@@ -325,7 +325,7 @@ impl SessionPackSource for TestPack {
 pub fn test_driver_services() -> DriverServices {
     let spawner = Spawner::new(Handle::current()).expect("the spawner thread starts");
     let folder = PathBuf::from("driver-services");
-    let base_environment: Arc<[(String, String)]> = Arc::from([]);
+    let base_environment = sidekicks_platforms::LoginEnvironment::fixed([]);
     let clock = Arc::new(TestWallClock::default());
     clock.set_now(SystemTime::now());
     DriverServices {
@@ -340,12 +340,7 @@ pub fn test_driver_services() -> DriverServices {
         attachments: Arc::new(NothingServed),
         staged_changes: StagedChangesWorktrees::new(
             &folder.join("worktrees"),
-            GitRunner::new(
-                spawner.clone(),
-                None,
-                Arc::clone(&base_environment),
-                GitLimits::DAEMON,
-            ),
+            GitRunner::new(spawner.clone(), base_environment.clone(), GitLimits::DAEMON),
         ),
         execution_postures: Arc::new(ExecutionPostureService::new(
             &folder.join("home"),

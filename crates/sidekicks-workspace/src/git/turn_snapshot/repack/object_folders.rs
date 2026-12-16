@@ -12,7 +12,7 @@ use sidekicks_platforms::FileFacts;
 use super::ref_state::{child_folders, has_entry_near, read_entry};
 
 /// The facts of a capture folder's `objects` folder and of every folder in it, by path.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(super) struct ObjectFolderState {
     entries: BTreeMap<PathBuf, FileFacts>,
 }

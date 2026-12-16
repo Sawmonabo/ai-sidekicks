@@ -11,8 +11,9 @@ use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use sidekicks_contracts::mcp::server::inventory::{McpOverrideOrigin, McpServerFailedReason};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
-use sidekicks_contracts::place::PlacedPath;
+use sidekicks_contracts::place::{PlacedPath, WslPlace};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
@@ -34,6 +35,7 @@ use crate::binding::resolver::{McpAttributionTable, McpUnresolvedReports, attach
 #[derive(Clone)]
 pub struct McpSessionAttribution {
     sent: Arc<HashMap<McpServerName, McpServerBindingRef>>,
+    unrunnable: Arc<HashMap<McpServerName, McpServerBindingRef>>,
     table: Arc<McpAttributionTable>,
     provider: ProviderId,
     root: Option<PlacedPath>,
@@ -71,6 +73,7 @@ impl McpSessionAttribution {
         table: Arc<McpAttributionTable>,
         provider: ProviderId,
         root: Option<&AttachedProjectRoot>,
+        distribution: Option<&WslPlace>,
         tool_servers: &[SessionToolServer],
     ) -> Result<Self, TextError> {
         let mut sent = HashMap::with_capacity(tool_servers.len());
@@ -78,11 +81,42 @@ impl McpSessionAttribution {
             sent.entry(tool_server.binding.server_name().clone())
                 .or_insert_with(|| tool_server.binding.clone());
         }
+        let root = root.map(attached_root_path).transpose()?;
+        let mut unrunnable = HashMap::new();
+        if distribution.is_some() {
+            for row in table.config_declarations(&provider) {
+                let name = row.binding.server_name();
+                if !row.names_windows_program() {
+                    continue;
+                }
+                let resolved = sent
+                    .get(name)
+                    .cloned()
+                    .or_else(|| table.resolve(&provider, root.as_ref(), name));
+                let enabled = tool_servers
+                    .iter()
+                    .find(|server| server.binding == row.binding)
+                    .map_or_else(
+                        || {
+                            !crate::binding::resolver::is_off_by_default(&row.config)
+                                && root.as_ref().is_none_or(|root| {
+                                    !row.disabled_in
+                                        .contains(&McpOverrideOrigin::Placed(root.clone()))
+                                })
+                        },
+                        |server| server.is_enabled,
+                    );
+                if enabled && resolved.as_ref() == Some(&row.binding) {
+                    unrunnable.insert(name.clone(), row.binding);
+                }
+            }
+        }
         Ok(Self {
             sent: Arc::new(sent),
+            unrunnable: Arc::new(unrunnable),
             table,
             provider,
-            root: root.map(attached_root_path).transpose()?,
+            root,
         })
     }
 }
@@ -97,6 +131,18 @@ pub fn open_mcp_leg_status_producer(
     binding_id: RuntimeBindingId,
 ) -> McpServerStatusProducer {
     let sink = tracker.open_leg(session_id, binding_id);
+    for (name, binding) in attribution.unrunnable.iter() {
+        sink.observe(
+            binding,
+            McpServerStatusEmission {
+                server_name: name.clone(),
+                reading: McpServerReading::Observed(McpServerStatus::Failed),
+                failure_text: None,
+                tools: None,
+            },
+            Some(McpServerFailedReason::CommandNotRunnable),
+        );
+    }
     Arc::new_cyclic(|this: &Weak<McpLegStatusProducer>| McpLegStatusProducer {
         sink,
         attribution,
@@ -148,6 +194,7 @@ impl McpLegStatusProducer {
             table,
             provider,
             root,
+            ..
         } = &self.attribution;
         sent.get(server_name)
             .cloned()
@@ -165,7 +212,7 @@ impl McpLegStatusProducer {
             let held = std::mem::take(&mut *unresolved);
             for (server_name, emission) in held {
                 match self.resolve(&server_name) {
-                    Some(binding) => self.sink.observe(&binding, emission),
+                    Some(binding) => self.sink.observe(&binding, emission, None),
                     None => {
                         unresolved.insert(server_name, emission);
                     }
@@ -194,9 +241,13 @@ impl McpServerStatusSink for McpLegStatusProducer {
     /// until a replacement of the table resolves it.
     fn report_status(&self, emission: McpServerStatusEmission) {
         let server_name = emission.server_name().clone();
+        // The provider sees a disabled entry. Its effective status remains the launch failure.
+        if self.attribution.unrunnable.contains_key(&server_name) {
+            return;
+        }
         if let Some(binding) = self.resolve(&server_name) {
             lock(&self.unresolved).remove(&server_name);
-            self.sink.observe(&binding, emission);
+            self.sink.observe(&binding, emission, None);
             return;
         }
         tracing::debug!(
@@ -209,6 +260,13 @@ impl McpServerStatusSink for McpLegStatusProducer {
         // Resolving again here, after the report is held, catches a replacement that landed
         // between the first resolve and the hold.
         self.apply_resolved();
+    }
+
+    fn read_servers_off_for_runs(
+        &self,
+    ) -> futures::future::BoxFuture<'static, Vec<McpServerBindingRef>> {
+        let unavailable = self.attribution.unrunnable.values().cloned().collect();
+        Box::pin(std::future::ready(unavailable))
     }
 
     /// Retires the producer's own leg, once however often it is called.
@@ -315,6 +373,7 @@ mod tests {
                 vcs_type: VcsType::Git,
                 place: None,
             }),
+            None,
             tool_servers,
         )
         .expect("the root is a path")

@@ -7,6 +7,7 @@ import type { WireInstant } from "../../internal/wire-scalars.js";
 import type { EmptyPayload } from "../../method-descriptor.js";
 import type { ProviderId } from "../../provider/id.js";
 import type { PermissionLevel } from "../../session/controls/methods.js";
+import type { SessionId } from "../../session/id.js";
 import type { TagList } from "../../tag.js";
 import type { WorkflowRunId } from "../run/id.js";
 import type { WorkflowRunStatus } from "../run/status.js";
@@ -53,6 +54,50 @@ import type {
 } from "./versions.js";
 
 /**
+ * A workflow control whose result is a single notice in the conversation.
+ */
+export type WorkflowCommand =
+  | {
+      kind: "enabled";
+      /**
+       * The definition.
+       */
+      definitionId: WorkflowDefinitionId;
+      /**
+       * Whether to arm the triggers.
+       */
+      enabled: boolean;
+    }
+  | {
+      kind: "schedule";
+      /**
+       * The definition.
+       */
+      definitionId: WorkflowDefinitionId;
+      /**
+       * The version read before making this change.
+       */
+      expectedVersionNumber: number;
+      /**
+       * A cron expression, an interval or off.
+       */
+      expression: string;
+    }
+  | {
+      kind: "cancel";
+      /**
+       * The run.
+       */
+      workflowRunId: WorkflowRunId;
+    }
+  | {
+      kind: "resume";
+      /**
+       * The run.
+       */
+      workflowRunId: WorkflowRunId;
+    };
+/**
  * Where a create comes from, tagged on `kind`: a Save of the editor's new workflow, which clears
  * the new-workflow draft in the same write; a file import; or a Duplicate of a saved version.
  */
@@ -91,6 +136,19 @@ export type WorkflowDefinitionListCursor = string & {
   readonly __brand: "WorkflowDefinitionListCursor";
 };
 
+/**
+ * A control the person pressed from a session, with its outcome recorded there.
+ */
+export interface WorkflowCommandExecuteRequest {
+  /**
+   * The session to receive the outcome.
+   */
+  sessionId: SessionId;
+  /**
+   * The action and its resolved target.
+   */
+  command: WorkflowCommand;
+}
 /**
  * The `workflow.definition.create` input, which saving a new workflow, duplicating one and
  * importing a file all send, told apart by `origin`. A name another workflow holds, compared
@@ -629,6 +687,11 @@ export interface WorkflowDefinitionMethodDescriptors {
     readonly procedureType: "mutation";
     readonly mutating: true;
   };
+  readonly "workflow.command.execute": {
+    readonly method: "workflow.command.execute";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+  };
   readonly "workflow.enabled.update": {
     readonly method: "workflow.enabled.update";
     readonly procedureType: "mutation";
@@ -733,6 +796,10 @@ export interface WorkflowDefinitionMethodTypes {
     readonly params: WorkflowDefinitionImportRequest;
     readonly result: WorkflowDefinitionCreateResponse;
   };
+  readonly "workflow.command.execute": {
+    readonly params: WorkflowCommandExecuteRequest;
+    readonly result: EmptyPayload;
+  };
   readonly "workflow.enabled.update": {
     readonly params: WorkflowEnabledUpdateRequest;
     readonly result: WorkflowEnabledUpdateResponse;
@@ -835,6 +902,11 @@ export const WORKFLOW_DEFINITION_METHOD_DESCRIPTORS: WorkflowDefinitionMethodDes
     }),
     "workflow.definition.import": /* @__PURE__ */ Object.freeze({
       method: "workflow.definition.import",
+      procedureType: "mutation",
+      mutating: true,
+    }),
+    "workflow.command.execute": /* @__PURE__ */ Object.freeze({
+      method: "workflow.command.execute",
       procedureType: "mutation",
       mutating: true,
     }),

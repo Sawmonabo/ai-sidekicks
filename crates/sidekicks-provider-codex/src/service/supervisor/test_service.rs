@@ -323,13 +323,14 @@ pub(crate) fn test_codex_service_dependencies(
         tasks: TaskTracker::new(),
     });
     let provider_accounts = Arc::new(PortRegistration::new("provider accounts"));
-    let limits = crate::calibration::CodexCompactionLimits::new(
-        Arc::new(
-            sidekicks_store::database::connection::read_pool::DatabaseReadPool::new(
-                folder.join("daemon.db"),
-                1,
-            ),
+    let pool = Arc::new(
+        sidekicks_store::database::connection::read_pool::DatabaseReadPool::new(
+            folder.join("daemon.db"),
+            1,
         ),
+    );
+    let limits = crate::calibration::CodexCompactionLimits::new(
+        Arc::clone(&pool),
         Arc::new(PortRegistration::new("database writer")),
         TaskTracker::new(),
     );
@@ -339,6 +340,16 @@ pub(crate) fn test_codex_service_dependencies(
         sidekicks_provider::driver::session_pack::SkillPack::default(),
     );
     Arc::new(CodexServiceDependencies {
+        pool,
+        command_search: Arc::new(
+            sidekicks_provider::command_search::ProviderCommandSearch::new(spawner.clone()),
+        ),
+        guest: None,
+        reserved_names: Arc::new(
+            sidekicks_provider::spawn_environment::ReservedEnvironmentNames::of_providers(&[
+                &crate::DESCRIPTOR,
+            ]),
+        ),
         agent_hooks: Arc::new(PortRegistration::new("saved agent hooks")),
         session_packs,
         model_windows: Arc::new(crate::model_windows::CodexModelWindowCache::new(Arc::new(
@@ -355,7 +366,7 @@ pub(crate) fn test_codex_service_dependencies(
         additional_config_overrides: Vec::new(),
         startup_timeout: CODEX_SERVICE_STARTUP_TIMEOUT,
         dispatches_hook_mode: TEST_DISPATCHES_HOOK_MODE,
-        session_shell_kind: TEST_SESSION_SHELL_KIND,
+        session_shell_kind: Arc::new(|| TEST_SESSION_SHELL_KIND),
         events,
         release: Arc::new(CodexConversationRelease::default()),
         drains: LastingServiceDrains::default(),
@@ -363,6 +374,7 @@ pub(crate) fn test_codex_service_dependencies(
         exec_relay,
         switching: Arc::new(CodexSwitchingAccount::new(Arc::clone(&provider_accounts))),
         provider_accounts,
+        account_home_lock: Arc::new(PortRegistration::new("account home lock")),
         telemetry_target: Arc::new(PortRegistration::new("telemetry target")),
         exports: Arc::new(CodexExports::new(
             Arc::new(Scheduler::start(
@@ -640,6 +652,7 @@ impl CodexProgramResolver for TestCodexProgram {
         _home: &'call CodexServiceHome,
     ) -> BoxFuture<'call, Result<ResolvedProviderExecutable, DriverError>> {
         let resolved = ResolvedProviderExecutable {
+            guest: None,
             requested_command: "codex".to_owned(),
             resolved_executable_path: self.program.clone(),
             start: ProgramStart {
@@ -746,6 +759,7 @@ async fn keep_service_in_record(
     let kept = start_lasting_codex_service(
         &service.dependencies().spawner,
         CodexProcessLaunch {
+            distribution: None,
             program,
             arguments: Vec::new(),
             environment: vec![("PATH".to_owned(), "/usr/bin:/bin".to_owned())],

@@ -5,7 +5,7 @@
 //! it offers, and a session's own switch of its servers.
 
 use std::collections::BTreeMap;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use futures::future::join_all;
@@ -23,8 +23,8 @@ use sidekicks_provider::driver::mcp_server::status::{
 use tokio::sync::mpsc;
 
 use self::config::{
-    ClaudeMcpConfigSources, ClaudeMcpRoot, ClaudePersonConfigFiles, ClaudeRootRead, is_refused,
-    read_claude_mcp_config, read_installed_plugin_roots,
+    ClaudeMcpConfigSources, ClaudeMcpRoot, ClaudeRootRead, is_refused, read_claude_mcp_config,
+    read_installed_plugin_roots,
 };
 use self::machine_probe::{
     ClaudeMcpProbeSources, ClaudeProbePlan, plan_claude_probe, probe_claude_mcp_servers,
@@ -79,8 +79,56 @@ pub(crate) struct ClaudeMcpProcess {
 pub(crate) async fn read_claude_mcp_servers(
     driver: &ClaudeDriver,
     managed_settings_folder: Option<&Path>,
-    request: McpServersReadRequest,
+    mut request: McpServersReadRequest,
 ) -> Result<ProviderMcpServersReading, DriverError> {
+    let groups = request.take_distributions();
+    let account = request.provider_account_ids.first().cloned();
+    let mut reading = read_at_home(driver, managed_settings_folder, request, None).await?;
+    for (place, mut request) in groups {
+        let roots = request.attached_roots.clone();
+        request.provider_account_ids.extend(account.iter().cloned());
+        request.is_refresh = false;
+        let result = async {
+            let guest = sidekicks_provider::wsl::prepare_home(
+                &driver.sources.spawner,
+                &place,
+                &crate::DESCRIPTOR,
+                account.as_ref(),
+            )
+            .await
+            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            let managed = guest
+                .managed_settings
+                .as_ref()
+                .map(|path| guest.host_path(path));
+            read_at_home(driver, managed.as_deref(), request, Some(Arc::new(guest))).await
+        }
+        .await;
+        match result {
+            Ok(rows) => reading.include_distribution(rows),
+            Err(error) => {
+                tracing::warn!(distribution = place.distro.as_str(), error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS), "Claude Code could not read MCP settings in the distribution");
+                reading.failed_roots.extend(
+                    roots
+                        .into_iter()
+                        .map(|root| McpFailedRoot { root, cause: None }),
+                );
+            }
+        }
+    }
+    Ok(reading)
+}
+
+async fn read_at_home(
+    driver: &ClaudeDriver,
+    managed_settings_folder: Option<&Path>,
+    request: McpServersReadRequest,
+    guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
+) -> Result<ProviderMcpServersReading, DriverError> {
+    use crate::spawn::environment::{
+        ClaudeAccountFolders, ClaudeProcessEnvironmentRequest, ClaudeProcessHome,
+        compose_claude_process_environment,
+    };
     let sources = &driver.sources;
     let mut refused_config_files = Vec::new();
     let managed_mcp_servers = match read_managed_mcp_file(managed_settings_folder).await {
@@ -92,17 +140,18 @@ pub(crate) async fn read_claude_mcp_servers(
         }
     };
     let has_managed_mcp_file = managed_mcp_servers.is_some();
-    let plugin_home = sources.plugin_folder();
+    let (person, plugin_home) = driver.mcp_config_in(guest.as_deref()).await;
     let roots: Vec<ClaudeMcpRoot> = request
         .attached_roots
         .iter()
         .map(|root| ClaudeMcpRoot {
             root: root.clone(),
-            folder: PathBuf::from(root.path.as_str()),
+            folder: sidekicks_platforms::wsl::host_path(
+                root.place.as_ref(),
+                Path::new(root.path.as_str()),
+            ),
         })
         .collect();
-    let person =
-        ClaudePersonConfigFiles::resolve(&sources.base_environment, &sources.home_folder).await;
     let installed_plugins = match read_installed_plugin_roots(&plugin_home).await {
         Ok(plugins) => plugins,
         // Logged at `debug`: the list names the refused file, and it is read on each read.
@@ -123,7 +172,7 @@ pub(crate) async fn read_claude_mcp_servers(
         roots: &roots,
     };
     let plugin_verdicts = async {
-        if request.asks_plugin_verdicts && !installed_plugins.is_empty() {
+        if guest.is_none() && request.asks_plugin_verdicts && !installed_plugins.is_empty() {
             driver
                 .plugin_list
                 .read_verdicts(&plugin_home, &installed_plugins)
@@ -159,7 +208,11 @@ pub(crate) async fn read_claude_mcp_servers(
                 take_managed_entries(
                     &mut servers.organization_servers,
                     managed_mcp_servers.as_ref(),
-                    &sources.base_environment,
+                    guest
+                        .as_ref()
+                        .map_or(&*sources.base_environment.snapshot(), |guest| {
+                            guest.environment.as_slice()
+                        }),
                 )
                 .await;
                 accounts.push(servers);
@@ -179,11 +232,31 @@ pub(crate) async fn read_claude_mcp_servers(
     }
     let mut environments = Vec::with_capacity(accounts.len());
     for account in &accounts {
-        environments.push(
+        let environment = if let Some(guest) = &guest {
+            let folders =
+                ClaudeAccountFolders::from(guest.account.as_ref().expect("probe account resolved"));
+            compose_claude_process_environment(
+                ClaudeProcessEnvironmentRequest {
+                    session: sidekicks_provider::spawn_environment::SessionEnvironment {
+                        base: &guest.environment,
+                        every_project_rows: &[],
+                        project_rows: &[],
+                        reserved_names: &sources.reserved_names,
+                        rules: sidekicks_platforms::PathRules::Posix,
+                    },
+                    deny_env_vars: &[],
+                    home: ClaudeProcessHome::Account { folders: &folders },
+                    provider_scratch_folder: &guest.scratch,
+                },
+                &[],
+            )
+            .map_err(|error| DriverError::Internal(Box::new(error)))?
+        } else {
             sources
                 .account_environment(&account.provider_account_id)
-                .await?,
-        );
+                .await?
+        };
+        environments.push(environment);
     }
     let ranking =
         rank_claude_mcp_servers(&reading, &accounts, has_managed_mcp_file, &plugin_verdicts);
@@ -217,7 +290,8 @@ pub(crate) async fn read_claude_mcp_servers(
         );
     for (index, declaration) in declared {
         // A server Claude Code's own plugin list gave a verdict on reads it, never a probe's.
-        if !request.probe.contains(&declaration.binding)
+        if guest.is_some() && declaration.names_windows_program()
+            || !request.probe.contains(&declaration.binding)
             || planned.contains(&&declaration.binding)
             || declaration.plugin_verdict.is_some()
         {
@@ -257,6 +331,7 @@ pub(crate) async fn read_claude_mcp_servers(
                 continue;
             }
             let probe_sources = ClaudeMcpProbeSources {
+                guest: guest.clone(),
                 starts: &*driver.starts,
                 environment,
                 provider_account_id: account.provider_account_id.clone(),

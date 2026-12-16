@@ -79,8 +79,8 @@ export async function startWorkflowFromLine(
   input: WorkflowStartInput,
 ): Promise<CommandOutcome> {
   const reading = readWorkflowCommandLine(line.text);
-  const verb = reading?.verb;
-  if (verb === undefined || input.sessionId === undefined) return FORWARD;
+  if (reading?.verb === undefined || input.sessionId === undefined) return FORWARD;
+  const { verb } = reading;
   const sessionId = heldIdAsWireId<SessionId>(input.sessionId);
   const argument = reading.rest.trim();
   const { target } = input;

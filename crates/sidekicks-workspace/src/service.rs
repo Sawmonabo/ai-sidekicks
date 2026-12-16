@@ -151,7 +151,7 @@ const SELECT_MANAGED_FOLDER_HOLD_SQL: &str = "SELECT EXISTS (SELECT 1 FROM manag
 /// the retired-tree cleanup leaves in place.
 pub(crate) static SELECT_ATTACHED_MOUNT_ROOTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT canonical_root FROM repo_mounts WHERE state = '{}' ORDER BY canonical_root",
+        "SELECT canonical_root FROM repo_mounts WHERE state = '{}' AND place IS @place ORDER BY canonical_root",
         <&'static str>::from(RepoMountState::Attached)
     )
 });
@@ -527,6 +527,21 @@ impl WorkspaceService {
     ) -> Result<AdmittedExecutionRoot, WorkspaceServiceError> {
         self.refuse_unhealthy_mount(mount, workspace_id).await?;
         let (attached_mount_roots, provenance_roots) = self.read_envelope_roots(mount).await?;
+        if let Some(Place::Wsl(place)) = &mount.place {
+            if !attached_mount_roots
+                .iter()
+                .any(|root| root.as_os_str() == mount.canonical_root.as_os_str())
+            {
+                return Err(root_mismatch().into());
+            }
+            let check = crate::wsl::Work::Admit {
+                anchor: mount.canonical_root.clone(),
+                vcs_type: mount.vcs_type,
+                directory: Some(folder.to_owned()),
+                provenance_roots,
+            };
+            return Ok(crate::wsl::repository(&self.resolver.git, place, check).await?);
+        }
         Ok(validate_execution_root(
             &self.resolver,
             WorkspaceExecutionRootCandidate {
@@ -583,9 +598,14 @@ impl WorkspaceService {
             .managed_session_id
             .map(|_| mount.canonical_root.clone());
         let repo_mount_id = mount.id;
+        let place = sidekicks_store::database::statement::place_value(mount.place.as_ref());
         self.reads
             .read(ReadLength::Short, move |connection| {
-                let attached = read_paths(connection, &SELECT_ATTACHED_MOUNT_ROOTS_SQL, &[])?;
+                let attached = read_paths(
+                    connection,
+                    &SELECT_ATTACHED_MOUNT_ROOTS_SQL,
+                    named_params! {"@place":place},
+                )?;
                 let provenance = match managed_root {
                     Some(managed_root) => vec![managed_root],
                     None => read_paths(

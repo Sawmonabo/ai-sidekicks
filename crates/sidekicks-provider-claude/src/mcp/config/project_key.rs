@@ -38,7 +38,7 @@ pub(crate) async fn resolve_claude_config_project_key(
     let key = read_within_ceiling(&resolved, |folder| Ok(find_project_folder(folder)))
         .await
         .map_err(failed)?;
-    Ok(key.to_string_lossy().into_owned())
+    Ok(sidekicks_platforms::wsl::process_path(&key))
 }
 
 // The folder Claude Code files `folder`'s project under: the root of the repository it sits in,
@@ -62,22 +62,30 @@ fn find_project_folder(folder: &Path) -> PathBuf {
 // does not agree, as for a checkout of its own or a submodule. The main checkout is the common
 // folder's parent where the common folder is a `.git` folder, else the common folder itself.
 fn find_main_checkout(worktree_root: &Path) -> Option<PathBuf> {
+    let git_path = |base: &Path, path: &str| {
+        if path.starts_with('/')
+            && let Some(mut location) = sidekicks_platforms::distribution_of(worktree_root)
+        {
+            location.linux_path = path.to_owned();
+            return Some(location.windows_path());
+        }
+        resolve_path_against(base.to_str()?, path)
+            .ok()
+            .map(PathBuf::from)
+    };
     let read_line = |file: &Path| Some(fs::read_to_string(file).ok()?.trim().to_owned());
     let git_line = read_line(&worktree_root.join(GIT_ENTRY_NAME))?;
-    let git_folder = resolve_path_against(
-        worktree_root.to_str()?,
+    let git_folder = git_path(
+        worktree_root,
         git_line.strip_prefix(GIT_FOLDER_LINE_PREFIX)?.trim(),
-    )
-    .ok()?;
-    let git_folder = Path::new(&git_folder);
+    )?;
     let common_line = read_line(&git_folder.join(COMMON_FOLDER_FILE))?;
-    let common_folder =
-        PathBuf::from(resolve_path_against(git_folder.to_str()?, &common_line).ok()?);
+    let common_folder = git_path(&git_folder, &common_line)?;
     if git_folder.parent()? != common_folder.join(WORKTREES_FOLDER) {
         return None;
     }
     let link_line = read_line(&git_folder.join(WORKTREE_LINK_FILE))?;
-    let linked_back = resolve_path_against(git_folder.to_str()?, &link_line).ok()?;
+    let linked_back = git_path(&git_folder, &link_line)?;
     if real_path(Path::new(&linked_back)).ok()? != worktree_root.join(GIT_ENTRY_NAME) {
         return None;
     }

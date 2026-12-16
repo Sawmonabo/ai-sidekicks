@@ -119,8 +119,21 @@ impl CodexDriver {
     pub(crate) async fn read_skill_reports(
         &self,
         folder: PathBuf,
+        place: Option<sidekicks_contracts::place::WslPlace>,
     ) -> Result<Vec<SkillLoadReport>, DriverError> {
-        let services = self.registry.services();
+        let services: Vec<_> = self
+            .registry
+            .services()
+            .into_iter()
+            .filter(|service| {
+                service
+                    .dependencies()
+                    .guest
+                    .as_ref()
+                    .map(|guest| &guest.place)
+                    == place.as_ref()
+            })
+            .collect();
         let Some(active) = services.iter().find(|service| service.is_serving()) else {
             return Ok(Vec::new());
         };

@@ -22,6 +22,10 @@ import {
   PREVIEW_METHOD_DESCRIPTORS,
   type PreviewMethodTypes,
 } from "@ai-sidekicks/contracts/preview/methods";
+import {
+  REPO_METHOD_DESCRIPTORS,
+  type RepoMethodTypes,
+} from "@ai-sidekicks/contracts/repo/methods";
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import { REFUSAL_CODE_CATEGORIES, type RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
@@ -51,6 +55,7 @@ export type MainMethodTypes = WindowMethodTypes &
   DaemonLifecycleMethodTypes &
   DaemonAppDiagnosticMethodTypes &
   MachineSettingsMethodTypes &
+  Pick<RepoMethodTypes, "machine.folder.nativePath"> &
   PreviewPageLinkMethodTypes &
   Pick<PreviewMethodTypes, "preview.signInPage.close"> &
   PresenceMethodTypes;
@@ -67,6 +72,7 @@ const MAIN_METHODS: Readonly<Record<string, WindowMethodDescriptor>> = Object.fr
   ...DAEMON_LIFECYCLE_METHOD_DESCRIPTORS,
   ...DAEMON_APP_DIAGNOSTIC_METHOD_DESCRIPTORS,
   ...MACHINE_SETTINGS_METHOD_DESCRIPTORS,
+  "machine.folder.nativePath": REPO_METHOD_DESCRIPTORS["machine.folder.nativePath"],
   ...PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS,
   "preview.signInPage.close": PREVIEW_METHOD_DESCRIPTORS["preview.signInPage.close"],
   ...PRESENCE_METHOD_DESCRIPTORS,

@@ -59,10 +59,15 @@ impl TestStart {
             .collect();
         let log = open_log(&self.database, None).await;
         let spawner = Spawner::new(Handle::current()).expect("the spawner thread starts");
-        let base_environment: Arc<[(String, String)]> = Arc::from([]);
+        let login_environment = sidekicks_platforms::LoginEnvironmentSender::new(Arc::from([]));
         build_providers(
             &registrations_of_first_providers(drivers),
             ProviderStart {
+                settings: Arc::new(
+                    crate::daemon::machine_settings::file::MachineSettingsFile::new(
+                        self.home.path().join("settings.json"),
+                    ),
+                ),
                 spawner: spawner.clone(),
                 data_folder: self.home.path().join("data"),
                 home_folder: self.home.path().to_owned(),
@@ -77,11 +82,10 @@ impl TestStart {
                 attachments: Arc::new(NothingServed),
                 git: GitRunner::new(
                     spawner,
-                    None,
-                    Arc::clone(&base_environment),
+                    sidekicks_platforms::LoginEnvironment::new(&login_environment),
                     GitLimits::DAEMON,
                 ),
-                base_environment,
+                login_environment,
                 shell_lines: Arc::new(ShellLineReadingBound::new(SHELL_LINE_LIMIT)),
                 scheduler: Arc::new(Scheduler::start(
                     Arc::new(WallClockTimer::new().expect("the test arms a wall clock")),

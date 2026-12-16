@@ -52,7 +52,7 @@ pub(crate) struct ClaudeSpawnSources {
     /// Each posture's credential list.
     pub(crate) execution_postures: Arc<ExecutionPostureService>,
     /// The login shell's environment, every process's base.
-    pub(crate) base_environment: Arc<[(String, String)]>,
+    pub(crate) base_environment: sidekicks_platforms::LoginEnvironment,
     /// Finds the Claude Code build a command the driver runs once names.
     pub(crate) command_search: Arc<ProviderCommandSearch>,
     /// The names no environment row may set.
@@ -91,7 +91,7 @@ impl ClaudeSpawnSources {
     /// The config folder used by terminal plugin commands and their file readers.
     pub(crate) fn plugin_folder(&self) -> PathBuf {
         crate::spawn::environment::claude_configured_places(
-            &self.base_environment,
+            &self.base_environment.snapshot(),
             PathRules::NATIVE,
         )
         .unwrap_or_else(|| {
@@ -141,7 +141,7 @@ impl ClaudeSpawnSources {
     // What every process's environment is composed over.
     fn environment_sources(&self) -> ClaudeEnvironmentSources<'_> {
         ClaudeEnvironmentSources {
-            base_environment: &self.base_environment,
+            base_environment: self.base_environment.snapshot(),
             reserved_names: &self.reserved_names,
             provider_scratch_folder: &self.provider_scratch_folder,
         }
@@ -222,7 +222,7 @@ impl ClaudeSpawnSources {
     /// The person's own user settings file, where their Claude Code reads it, which every account
     /// folder holds a copy of.
     pub(crate) async fn person_settings_file(&self) -> PathBuf {
-        ClaudePersonConfigFiles::resolve(&self.base_environment, &self.home_folder)
+        ClaudePersonConfigFiles::resolve(&self.base_environment.snapshot(), &self.home_folder)
             .await
             .user_settings
     }

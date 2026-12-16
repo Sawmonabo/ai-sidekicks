@@ -1,10 +1,15 @@
-//! Codex's smallest turn on an account: one ephemeral `codex exec` of the account's own home on
+//! Codex's smallest turn on an account, with a single ephemeral conversation in its own home on
 //! Codex's small model at low effort, in an empty folder of its own, every feature, tool and MCP
 //! server off, as the title pass runs its throwaway conversation. It starts the account's closed
 //! usage windows; its spend is each request its export to the daemon stated, at that request's
 //! own model and tier, or, where it exported none, its printed token count.
 
 use std::sync::Arc;
+
+use crate::telemetry::completed_response::CodexCompletedResponse;
+use sidekicks_provider::account::command::preferred_guest;
+
+mod distribution;
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -65,6 +70,17 @@ async fn start_codex_window(
     folders: ProviderAccountFolders,
 ) -> Result<WindowTurnAnswer, DriverError> {
     let dependencies = &legs.dependencies;
+    if let Some(guest) = preferred_guest(
+        &dependencies.spawner,
+        &dependencies.pool,
+        &dependencies.command_search,
+        &DESCRIPTOR,
+        Some(&provider_account_id),
+    )
+    .await?
+    {
+        return distribution::start(legs, provider_account_id, guest).await;
+    }
     let home = CodexServiceHome {
         codex_home: folders.configuration_folder,
         kind: CodexHomeKind::Account(provider_account_id.clone()),
@@ -115,17 +131,7 @@ async fn start_codex_window(
     .await;
     let exported = export.as_ref().map_or_default(CodexExecExport::take);
     if !exported.is_empty() {
-        return exported
-            .iter()
-            .map(|response| {
-                compose_spend(
-                    Some(response.model_id.clone()),
-                    response.service_tier.clone(),
-                    response.counts,
-                )
-            })
-            .collect::<Result<Vec<_>, _>>()
-            .map(WindowTurnAnswer::Spent);
+        return exported_spend(&exported);
     }
     let printed = ran.map_err(|error| CodexError::Transport {
         detail: "Codex's window-start turn did not run.".to_owned(),
@@ -154,6 +160,20 @@ impl ProviderWindowTurnLegs for CodexAccountLegs {
     ) -> BoxFuture<'_, Result<WindowTurnAnswer, DriverError>> {
         start_codex_window(self, provider_account_id, folders).boxed()
     }
+}
+
+fn exported_spend(exported: &[CodexCompletedResponse]) -> Result<WindowTurnAnswer, DriverError> {
+    exported
+        .iter()
+        .map(|response| {
+            compose_spend(
+                Some(response.model_id.clone()),
+                response.service_tier.clone(),
+                response.counts,
+            )
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(WindowTurnAnswer::Spent)
 }
 
 // One request's spend of `counts` on `model_id` at `speed`. Fails where a count is past the

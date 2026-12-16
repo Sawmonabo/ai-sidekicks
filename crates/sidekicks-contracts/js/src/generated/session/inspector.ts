@@ -702,7 +702,7 @@ export interface ProviderHookError {
   message: string;
 }
 /**
- * One folder's hooks, with the errors and warnings the provider reported for it.
+ * One folder's hooks, provider errors and warnings, including notes on unreadable rows.
  */
 export interface ProviderHookSource {
   /**
@@ -718,7 +718,7 @@ export interface ProviderHookSource {
    */
   errors: ProviderHookError[];
   /**
-   * The warnings reported for it.
+   * Provider warnings and any rows the driver could not read.
    */
   warnings: string[];
 }

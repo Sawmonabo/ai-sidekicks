@@ -116,10 +116,15 @@ async fn a_held_conversations_resume_carries_the_sessions_memory_switch(
         config["permissions"][profile]["extends"],
         CODEX_READ_ONLY_PROFILE
     );
-    let legacy = (auto_memory == Some(true)).then_some(Value::Bool(true));
+    let feature = auto_memory.map(Value::Bool);
+    assert_eq!(
+        config.get("features.memories"),
+        feature.as_ref(),
+        "{resume}"
+    );
     assert_eq!(
         config.get("features.memory_tool"),
-        legacy.as_ref(),
+        feature.as_ref(),
         "{resume}"
     );
     if let Some(switch) = auto_memory {

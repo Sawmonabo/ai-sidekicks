@@ -28,7 +28,7 @@ pub const CONSOLE_WAITING_INPUT_ARGUMENT: &str = "input";
 const WAITING_INPUT_LINE_START: &str = "waiting-input-events ";
 
 /// A signal the daemon sends a shell's program, named as POSIX names it.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TerminalSignal {
     /// `SIGINT`, as Ctrl+C sends it.
     Interrupt,

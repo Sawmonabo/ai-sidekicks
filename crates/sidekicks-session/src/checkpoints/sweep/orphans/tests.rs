@@ -81,6 +81,7 @@ async fn a_walk_removes_what_no_row_names_an_hour_on_and_keeps_the_rest() {
             insert_volume_folder_statement(
                 fixture.session_id,
                 &VolumeFolder {
+                    place: None,
                     volume_id,
                     folder: FilesystemPath::new(utf8(&volume_folder).to_owned())
                         .expect("a recorded folder"),

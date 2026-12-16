@@ -84,11 +84,11 @@ use super::{
     start_session_attachments,
 };
 use crate::daemon::configuration::ConfigurationStore;
-use crate::daemon::process::repo_services::{
-    ManagedWritesWatermarkFile, RepoServiceStart, RepoServices, build_repo_services,
-    managed_writes_watermark_path,
-};
+use crate::daemon::process::repo_services::{RepoServiceStart, RepoServices, build_repo_services};
 use crate::daemon::schema::schema_parts;
+use sidekicks_workspace::managed::watermark::{
+    ManagedWritesWatermarkFile, managed_writes_watermark_path,
+};
 
 // The statements the tests' read pool prepares, every reader's together.
 const READ_STATEMENT_CAPACITY: usize = 64;
@@ -276,7 +276,11 @@ async fn fixture() -> Fixture {
         owner_user_id: UserId::try_from(mint_uuid_v7()).expect("a user id"),
         name: "desk".to_owned(),
     };
-    let git = GitRunner::new(spawner.clone(), None, Arc::from([]), GitLimits::DAEMON);
+    let git = GitRunner::new(
+        spawner.clone(),
+        sidekicks_platforms::LoginEnvironment::fixed([]),
+        GitLimits::DAEMON,
+    );
     let repo = build_repo_services(RepoServiceStart {
         home_folder: home.path().to_path_buf(),
         run_folder: home.path().join("run"),
@@ -401,7 +405,6 @@ async fn fixture() -> Fixture {
         publisher,
         attachments,
         spool_folder,
-        workspaces_folder: managed_workspaces_folder(home.path()),
         workspace_writes,
         managed_writes_watermark: Arc::new(ManagedWritesWatermarkFile {
             path: managed_writes_watermark_path(home.path()),

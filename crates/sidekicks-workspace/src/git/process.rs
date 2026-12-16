@@ -15,9 +15,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use sidekicks_contracts::daemon::lifecycle::DAEMON_STOP_TERMINAL_DRAIN_MS;
-use sidekicks_contracts::place::{DistroName, Place};
+use sidekicks_contracts::place::Place;
 use sidekicks_platforms::{
-    ChildTree, ChildTreeOutputError, NULL_DEVICE_PATH, PathRules, Spawner,
+    ChildTree, ChildTreeOutputError, LoginEnvironment, NULL_DEVICE_PATH, PathRules, Spawner,
     path_from_program_output, read_child_exit, start_child_tree,
 };
 use sidekicks_std::child_run::{ChildRunError, run_child_to_end};
@@ -25,15 +25,14 @@ use tokio::process::Command;
 use tokio::sync::Mutex;
 use tokio_util::task::TaskTracker;
 
-#[cfg(any(test, feature = "test-support"))]
-use environment::find_git_executable;
-use environment::{add_checkout_common_folder, git_environment};
+use environment::{GitLaunch, GitLookup, add_checkout_common_folder, git_environment};
 
 mod entries;
 pub mod environment;
 pub mod hosting;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_repository;
+pub(crate) mod transport;
 pub(crate) mod version;
 
 /// The most one stream of a git call may print, sized for the largest: a `-z` listing of a whole
@@ -73,15 +72,6 @@ pub const GIT_FATAL_EXIT_CODE: i32 = 128;
 /// Why a git call did not answer.
 #[derive(Debug, thiserror::Error)]
 pub enum GitError {
-    /// The project is in a WSL 2 distribution, where the daemon runs no git.
-    #[error(
-        "the project is in the WSL 2 distribution {}, where the daemon runs no git",
-        distro.as_str()
-    )]
-    WslPlace {
-        /// The distribution.
-        distro: DistroName,
-    },
     /// No git was found along the person's search path.
     #[error("no git was found along the person's search path")]
     NotFound,
@@ -137,7 +127,7 @@ impl From<ChildTreeOutputError> for GitError {
 }
 
 /// The signal that ended a git process, as the system reports it.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct GitSignal {
     /// The signal's number.
     pub number: i32,
@@ -168,8 +158,7 @@ impl GitError {
     pub(crate) fn exit_code(&self) -> Option<i32> {
         match self {
             Self::Exited { code, .. } => *code,
-            Self::WslPlace { .. }
-            | Self::NotFound
+            Self::NotFound
             | Self::Start(_)
             | Self::TimedOut { .. }
             | Self::OutputTooLarge { .. }
@@ -192,7 +181,7 @@ pub struct GitOutput {
 }
 
 /// Whether a call runs the repository's hooks.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 enum GitHooks {
     /// No hook runs: `core.hooksPath` names the system's null device. A read runs so, and may
     /// still write a scratch index, loose objects no ref names, worktree records, the ref locks
@@ -208,7 +197,7 @@ enum GitHooks {
 }
 
 /// What a call does with the repository's file watch (`core.fsmonitor`).
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 enum GitFileWatch {
     /// Off for the call, so no file-watch daemon or helper program starts.
     Off,
@@ -350,40 +339,26 @@ impl GitLimits {
     };
 }
 
-/// The daemon's git: the program found at start, started from the spawner's thread in the login
-/// shell's environment, each call held to the runner's bounds. Cloning it shares the program, the
-/// environment and the record of what was read of its build.
+/// Runs Git in the current login environment. Clones share its executable lookup and build
+/// record until the daemon publishes a new capture.
 #[derive(Clone)]
 pub struct GitRunner {
     spawner: Spawner,
-    executable: Option<Arc<Path>>,
-    // The login shell's environment captured at the daemon's start, never the daemon's own, which
-    // a program the system starts holds without the person's search path.
-    login_environment: Arc<[(String, String)]>,
+    login_environment: LoginEnvironment,
     limits: GitLimits,
-    // What was read of the program's build, once it is first needed; replaced whole when a refusal
-    // finds the program changed.
-    build_record: Arc<Mutex<Option<version::GitBuild>>>,
+    lookup: Arc<Mutex<Option<GitLookup>>>,
     // The ends of the trees of calls that failed, run after the failure is answered.
     tree_ends: TaskTracker,
 }
 
 impl GitRunner {
-    /// The runner for the git at `executable`, an absolute path, or for none found, when every
-    /// call fails with [`GitError::NotFound`] where git is first needed rather than at start; each
-    /// call's environment starts from `login_environment`, the login shell's captured at start.
-    pub fn new(
-        spawner: Spawner,
-        executable: Option<PathBuf>,
-        login_environment: Arc<[(String, String)]>,
-        limits: GitLimits,
-    ) -> Self {
+    /// Uses the absolute Git command on the login search path, resolved on first use.
+    pub fn new(spawner: Spawner, login_environment: LoginEnvironment, limits: GitLimits) -> Self {
         Self {
             spawner,
-            executable: executable.map(Arc::from),
             login_environment,
             limits,
-            build_record: Arc::new(Mutex::new(None)),
+            lookup: Arc::default(),
             tree_ends: TaskTracker::new(),
         }
     }
@@ -405,10 +380,15 @@ impl GitRunner {
         }
     }
 
-    /// Runs `call` for a project at `place`: `None` on macOS and Linux, Windows itself there. git
+    /// The spawner that owns this runner's local processes and distribution channels.
+    pub fn spawner(&self) -> &Spawner {
+        &self.spawner
+    }
+
+    /// Runs Git in the project's place with that place's executable and login environment. Git
     /// starts leading a tree of its own and its whole tree is ended when the call passes its time
     /// or an output stream passes its bound; the output read ends at git's own exit. Fails with
-    /// `WslPlace` for a project in a WSL 2 distribution, `NotFound` when no git was found, `Start`
+    /// `NotFound` when no git was found, `Start`
     /// when it cannot start, `TimedOut`, `OutputTooLarge`, `Read`, and `Exited` with what git
     /// printed when it exits with a failure; a live index read fails so too when the read of the
     /// repository's setting or of the program's build does.
@@ -425,10 +405,13 @@ impl GitRunner {
         call: GitCall,
         bound: Duration,
     ) -> Result<GitOutput, GitError> {
-        let executable = self.executable_for(place)?;
         let timeout = call.timeout.map_or(bound, |timeout| timeout.min(bound));
-        let prepared = self.prepare(executable, call).await?;
-        self.run_git(executable, prepared, timeout).await
+        if let Some(Place::Wsl(place)) = place {
+            return transport::run(self, place, call, timeout).await;
+        }
+        let executable = self.local_executable().await?;
+        let prepared = self.prepare(&executable, call).await?;
+        self.run_git(&executable, prepared, timeout).await
     }
 
     /// Prepares the absolute program and arguments for an approved Git write in a workflow.
@@ -438,32 +421,28 @@ impl GitRunner {
         arguments: Vec<OsString>,
         environment: &mut Vec<(OsString, OsString)>,
     ) -> Result<Vec<OsString>, GitError> {
-        let executable = self.executable_for(None)?;
-        let prepared = self.prepare(executable, GitCall::write(arguments)).await?;
+        let executable = self.local_executable().await?;
+        let prepared = self.prepare(&executable, GitCall::write(arguments)).await?;
         *environment = git_environment(std::mem::take(environment), prepared.environment);
         let mut argv = Vec::with_capacity(prepared.arguments.len() + 1);
-        argv.push(executable.as_os_str().to_owned());
+        argv.push(executable.path.as_os_str().to_owned());
         argv.extend(prepared.arguments);
         Ok(argv)
     }
 
-    /// Starts `call` for a project at `place` and hands back its tree, its standard error piped
+    /// Starts a local call and hands back its tree, its standard error piped
     /// for the caller to read as git writes it, its standard input and output the null device and
     /// no bound on its time: the caller ends it, and dropping the tree before git exits ends it.
     /// Fails with `NotStartable` for a call given input or a time bound, else as
     /// [`run`](Self::run) does before git starts.
-    pub(crate) async fn start(
-        &self,
-        place: Option<&Place>,
-        call: GitCall,
-    ) -> Result<ChildTree, GitError> {
+    pub(crate) async fn start(&self, call: GitCall) -> Result<ChildTree, GitError> {
         if call.input.is_some() || call.timeout.is_some() {
             return Err(GitError::NotStartable);
         }
-        let executable = self.executable_for(place)?;
-        let prepared = self.prepare(executable, call).await?;
+        let executable = self.local_executable().await?;
+        let prepared = self.prepare(&executable, call).await?;
         self.start_git(
-            executable,
+            &executable,
             prepared.arguments,
             prepared.environment,
             false,
@@ -479,25 +458,27 @@ impl GitRunner {
         &self,
         place: Option<&Place>,
     ) -> Result<bool, GitError> {
-        let executable = self.executable_for(place)?;
-        self.read_built_in_file_watch(executable).await
-    }
-
-    // The git program for a project at `place`; fails with `WslPlace` for a project in a WSL 2
-    // distribution and `NotFound` when no git was found.
-    fn executable_for(&self, place: Option<&Place>) -> Result<&Path, GitError> {
-        if let Some(Place::Wsl(wsl)) = place {
-            return Err(GitError::WslPlace {
-                distro: wsl.distro.clone(),
-            });
+        if let Some(Place::Wsl(_)) = place {
+            let options = self
+                .run(place, GitCall::read(["version", "--build-options"]))
+                .await?;
+            return Ok(options
+                .stdout
+                .split(|byte| *byte == b'\n')
+                .any(|line| line.trim_ascii() == BUILT_IN_FILE_WATCH_BUILD_LINE));
         }
-        self.executable.as_deref().ok_or(GitError::NotFound)
+        self.read_built_in_file_watch(&self.local_executable().await?)
+            .await
     }
 
     // `call`'s whole argument list with its settings first, its environment, with the common
     // folder of a main checkout it runs in, and its input. Fails with `Start` where the checkout's
     // git folder cannot be read.
-    async fn prepare(&self, executable: &Path, call: GitCall) -> Result<PreparedCall, GitError> {
+    async fn prepare(
+        &self,
+        executable: &GitLaunch,
+        call: GitCall,
+    ) -> Result<PreparedCall, GitError> {
         let GitCall {
             hooks,
             file_watch,
@@ -530,7 +511,7 @@ impl GitRunner {
     // program has it, else off. Set either way, so no helper program named after the read runs.
     async fn live_index_file_watch(
         &self,
-        executable: &Path,
+        executable: &GitLaunch,
         folder: &Path,
     ) -> Result<&'static str, GitError> {
         // The file watch is left as set, since a setting on this call is what it would read.
@@ -562,7 +543,7 @@ impl GitRunner {
     // git the system cannot end at once (one held on a hard network mount) holds no caller.
     async fn run_git(
         &self,
-        executable: &Path,
+        executable: &GitLaunch,
         call: PreparedCall,
         timeout: Duration,
     ) -> Result<GitOutput, GitError> {
@@ -571,8 +552,9 @@ impl GitRunner {
             environment,
             input,
         } = call;
-        let command = self.git_command(
-            executable,
+        let command = Self::git_command(
+            &executable.path,
+            &executable.login,
             arguments,
             environment,
             input.is_some(),
@@ -609,14 +591,20 @@ impl GitRunner {
     // piped when `is_input_written` and its standard output as `stdout` sets it.
     async fn start_git(
         &self,
-        executable: &Path,
+        executable: &GitLaunch,
         arguments: Vec<OsString>,
         environment: Vec<(OsString, OsString)>,
         is_input_written: bool,
         stdout: Stdio,
     ) -> Result<ChildTree, GitError> {
-        let command =
-            self.git_command(executable, arguments, environment, is_input_written, stdout);
+        let command = Self::git_command(
+            &executable.path,
+            &executable.login,
+            arguments,
+            environment,
+            is_input_written,
+            stdout,
+        );
         let daemon_pid = std::process::id();
         self.spawner
             .run(move || start_child_tree(command, daemon_pid))
@@ -629,15 +617,14 @@ impl GitRunner {
     // error piped, its standard input piped when `is_input_written` and its standard output as
     // `stdout` sets it.
     fn git_command(
-        &self,
         executable: &Path,
+        login: &[(String, String)],
         arguments: Vec<OsString>,
         environment: Vec<(OsString, OsString)>,
         is_input_written: bool,
         stdout: Stdio,
     ) -> Command {
-        let login_environment = self
-            .login_environment
+        let login_environment = login
             .iter()
             .map(|(name, value)| (OsString::from(name), OsString::from(value)));
         let mut command = Command::new(executable);
@@ -696,7 +683,7 @@ pub fn in_folder(folder: &Path, arguments: &[&str]) -> Vec<OsString> {
         .collect()
 }
 
-/// The person's git, found as the daemon's start finds it, with the daemon's bounds, for tests
+/// The person's git with the daemon's bounds, for tests
 /// that run git in a temporary repository.
 #[cfg(any(test, feature = "test-support"))]
 pub fn test_git_runner() -> GitRunner {
@@ -715,12 +702,10 @@ pub(crate) fn test_git_runner_with_environment(extra: &[(&str, &str)]) -> GitRun
             .iter()
             .map(|(name, value)| ((*name).to_owned(), (*value).to_owned())),
     );
-    let executable = find_git_executable(&environment).expect("the tests run where git is");
     GitRunner::new(
         sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
             .expect("the spawner thread starts"),
-        Some(executable),
-        environment.into(),
+        LoginEnvironment::fixed(environment),
         GitLimits::DAEMON,
     )
 }

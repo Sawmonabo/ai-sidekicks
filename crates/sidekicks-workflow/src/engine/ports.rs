@@ -200,9 +200,9 @@ pub trait StepAdmissionTicket: Send + Sync {
     /// seen for the release to learn. Fails unless admitted or parked, or when the read fails.
     fn observe_process_peak(&self, process_id: u32) -> BoxFuture<'_, Result<(), PortError>>;
 
-    /// Keeps a quick step's interpreter peak, in bytes, for the release to learn. Fails unless
+    /// Keeps a measured step peak, in bytes, for the release to learn. Fails unless
     /// admitted or parked.
-    fn observe_interpreter_peak(&self, bytes: u64) -> Result<(), PortError>;
+    fn observe_peak_bytes(&self, bytes: u64) -> Result<(), PortError>;
 }
 
 /// What an agent step asks the agent run it starts to do.
@@ -388,6 +388,8 @@ pub struct StepLaunch {
     pub environment: Vec<(String, SecretString)>,
     /// The folder it runs in.
     pub working_folder: PathBuf,
+    /// Where the folder and process live.
+    pub place: Option<sidekicks_contracts::place::Place>,
     /// The step's cancel, which ends the process.
     pub cancel: CancellationToken,
     /// The run's redaction, which scrubs the process's stdout and stderr.
@@ -418,14 +420,17 @@ pub struct StepProcessEnd {
 /// Launches the processes steps run, inside the provider's sandbox; the Code and command step
 /// launcher implements it.
 pub trait StepProcessLauncher: Send + Sync {
+    /// Transport shared by step processes, files and package installs in the session's place.
+    fn spawner(&self) -> Result<&sidekicks_platforms::Spawner, PortError>;
+
     /// Starts `launch`. Fails when the process cannot be started.
     fn launch(&self, launch: StepLaunch) -> BoxFuture<'_, Result<Box<dyn StepProcess>, PortError>>;
 }
 
 /// One process a step launched.
 pub trait StepProcess: Send + Sync {
-    /// The process's id, which the memory gate reads its peak by.
-    fn process_id(&self) -> u32;
+    /// The local process id. Guest launches report their own measured peak.
+    fn local_process_id(&self) -> Option<u32>;
 
     /// Waits for the process to end. Fails when its end cannot be read.
     fn finish(self: Box<Self>) -> BoxFuture<'static, Result<StepProcessEnd, PortError>>;
@@ -686,6 +691,10 @@ impl StepActionApproval for RefusingPorts {
 
 #[cfg(test)]
 impl StepProcessLauncher for RefusingPorts {
+    fn spawner(&self) -> Result<&sidekicks_platforms::Spawner, PortError> {
+        Err(REFUSED_PORT_CALL.into())
+    }
+
     fn launch(
         &self,
         _launch: StepLaunch,
@@ -859,7 +868,7 @@ impl StepAdmissionTicket for ScriptedTicket {
         Box::pin(async { Err(REFUSED_PORT_CALL.into()) })
     }
 
-    fn observe_interpreter_peak(&self, _bytes: u64) -> Result<(), PortError> {
+    fn observe_peak_bytes(&self, _bytes: u64) -> Result<(), PortError> {
         Err(REFUSED_PORT_CALL.into())
     }
 }

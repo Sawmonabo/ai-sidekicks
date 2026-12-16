@@ -36,7 +36,6 @@ use sidekicks_std::mutex_lock::lock;
 use super::{ClaudeDriver, internal};
 use crate::DESCRIPTOR;
 use crate::capabilities::{CLAUDE_DEFAULT_MODEL_POINTER, resolve_claude_model_catalog};
-use crate::delivery::requests::answers::claude_project_folder;
 use crate::pricing::CLAUDE_CLASSIFIER_MODEL;
 use crate::run::start::claude_session_unavailable;
 use crate::session::errors::{
@@ -46,8 +45,7 @@ use crate::session::permission_level::{
     ClaudeOfferedLevels, list_claude_modes, move_claude_permission_level,
 };
 use crate::session::permissions::{
-    ClaudeProjectRuleRemoval, hold_claude_permission_sends, read_claude_session_rules,
-    resend_claude_permissions, revoke_claude_project_rule,
+    hold_claude_permission_sends, read_claude_session_rules, resend_claude_permissions,
 };
 use crate::session::restart::ClaudeSessionStanding;
 use crate::session::state::LiveClaudeSession;
@@ -220,18 +218,39 @@ impl ClaudeDriver {
         let parts = self.composed_parts();
         let live = parts.and_then(|parts| parts.slots().live_session(params.session_id));
         if let Some(project_folder) = &params.project_folder {
-            let repository = self.sources.read_repository(project_folder).await?;
-            let managed_settings_folder = DESCRIPTOR.managed_settings_folder();
-            revoke_claude_project_rule(
-                &params.rule,
-                &ClaudeProjectRuleRemoval {
-                    project_folder: &claude_project_folder(project_folder, repository.as_ref()),
-                    managed_settings_folder: managed_settings_folder.as_deref(),
-                    home_folder: &self.sources.home_folder,
-                },
-                PathRules::NATIVE,
-            )
-            .await?;
+            let guest = if let Some(live) = &live {
+                live.spawn_bound_legs.guest.clone()
+            } else if let Some(leg) = self.read_session_leg(params.session_id).await? {
+                self.sources
+                    .ports
+                    .spawn_contexts
+                    .require_port()
+                    .map_err(internal)?
+                    .resolve_spawn_context(params.session_id, leg.spawn_config.provider_account_id)
+                    .await
+                    .map_err(DriverError::Internal)?
+                    .guest
+            } else {
+                None
+            };
+            let edit = crate::session::rules::project::Edit::Revoke {
+                home_folder: guest
+                    .as_ref()
+                    .map_or(&self.sources.home_folder, |home| &home.user_home)
+                    .clone(),
+                project_folder: project_folder.clone(),
+                rule: params.rule,
+            };
+            if let Some(guest) = guest {
+                return edit.send(&self.sources.spawner, &guest).await;
+            }
+            let repositories = self
+                .sources
+                .ports
+                .repositories
+                .require_port()
+                .map_err(internal)?;
+            edit.apply(&**repositories).await.map_err(internal)?;
             return Ok(());
         }
         let Some(live) = live else {
@@ -249,7 +268,12 @@ impl ClaudeDriver {
             rule: &params.rule,
             category: params.category,
         };
-        resend_claude_permissions(&turn, &live, &in_force, &revoked, PathRules::NATIVE).await?;
+        let rules = if live.spawn_bound_legs.guest.is_some() {
+            PathRules::Posix
+        } else {
+            PathRules::NATIVE
+        };
+        resend_claude_permissions(&turn, &live, &in_force, &revoked, rules).await?;
         drop(turn);
         if let Some(parts) = parts {
             parts.restarts.waiting_changes().report(&live).await;
@@ -459,6 +483,7 @@ impl ClaudeDriver {
             )
             .await?;
             Ok(ClaudeSessionFolderReadRequest {
+                guest: None,
                 spawn_environment: self
                     .sources
                     .account_environment(&provider_account_id)

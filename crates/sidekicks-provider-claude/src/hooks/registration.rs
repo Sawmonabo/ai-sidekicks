@@ -86,6 +86,7 @@ pub(crate) fn compose_claude_initialize_request(
     subagent_policy: Option<&SubagentPolicy>,
     agent_pack: &[sidekicks_provider::driver::native_helpers::PackAgent],
     in_process_servers: Vec<String>,
+    wrapped: bool,
 ) -> ClaudeControlRequest {
     let held = |matcher: Option<String>, hook: ClaudeHookCallback| ClaudeHookMatcher {
         matcher,
@@ -129,13 +130,13 @@ pub(crate) fn compose_claude_initialize_request(
             post_tool_use: vec![
                 unheld(None, ClaudeHookCallback::HelperSteerAfterTool),
                 unheld(
-                    Some(compose_command_capture_matcher()),
+                    Some(compose_command_capture_matcher(wrapped)),
                     ClaudeHookCallback::CaptureAfterTool,
                 ),
             ],
             post_tool_use_failure: vec![
                 unheld(
-                    Some(compose_command_capture_matcher()),
+                    Some(compose_command_capture_matcher(wrapped)),
                     ClaudeHookCallback::CaptureAfterFailedTool,
                 ),
                 unheld(

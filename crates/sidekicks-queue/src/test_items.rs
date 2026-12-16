@@ -59,6 +59,7 @@ impl Form {
                         .expect("a resolved pick"),
                 ]),
                 skill_picks: Some(vec![QueuedSkillPick {
+                    place: None,
                     name: FreeFormText::new("review".to_owned()).expect("a skill name"),
                     folder_path: FilesystemPath::new("/skills/review".to_owned())
                         .expect("a skill folder"),

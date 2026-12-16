@@ -33,6 +33,7 @@ mod launch;
 mod packages;
 mod snapshots;
 mod wait_questions;
+pub(crate) mod wsl;
 
 /// One running engine and the tasks the daemon drains before closing the database.
 pub(crate) struct WorkflowRuntime {
@@ -119,6 +120,7 @@ pub(crate) fn prepare_workflows(
 ) -> Result<WorkflowRuntime, PortError>
 + use<> {
     let git = start.git.clone();
+    let spawner = start.spawner.clone();
     let shell_lines = Arc::clone(&start.shell_lines);
     let packages = packages::code_packages(start);
     let pool = Arc::clone(&start.database.pool);
@@ -152,10 +154,11 @@ pub(crate) fn prepare_workflows(
     ));
     let processes = Arc::new(StepLauncher::new(
         Arc::clone(&start.providers.registry),
+        Arc::clone(&start.settings),
         start.spawner.clone(),
         Arc::clone(&start.orphan_guard) as _,
         Arc::clone(&start.shell_lines),
-        Arc::clone(&start.base_environment),
+        start.base_environment.clone(),
     ));
     let snapshot_points = Arc::new(WorkflowRunSnapshotPoints {
         captures: Arc::clone(&start.repo.command_captures),
@@ -215,6 +218,7 @@ pub(crate) fn prepare_workflows(
         session.questions.waits().register(answers)?;
         let (triggers, trigger_task) = WorkflowTriggers::launch(
             TriggerServices {
+                spawner,
                 engine: Arc::clone(&engine),
                 pool: Arc::clone(&pool),
                 writer,

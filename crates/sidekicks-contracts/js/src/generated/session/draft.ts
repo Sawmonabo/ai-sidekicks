@@ -249,6 +249,10 @@ export interface SessionAttachmentSummary {
    * Its size in bytes, as measured.
    */
   sizeBytes: number;
+  /**
+   * Number of annotations on a picture sent from Preview.
+   */
+  markCount?: number;
 }
 /**
  * Stages files for the next message. The count is not limited here: a pick over the message's

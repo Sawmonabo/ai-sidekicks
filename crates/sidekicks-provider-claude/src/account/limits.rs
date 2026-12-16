@@ -16,7 +16,6 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::event::usage::compose_scoped_limit_id;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::account::read_folder::run_in_read_folder;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     ObservedAccountIdentity, ProviderAccountFigures, ProviderObservation, ProviderObserveLegs,
@@ -71,25 +70,28 @@ async fn observe_claude_limits(
     provider_account_id: ProviderAccountId,
     folders: ProviderAccountFolders,
 ) -> Result<ProviderObservation, DriverError> {
-    run_in_read_folder(
-        &legs.sources.0.data_folder,
+    legs.read_on_account_store(
+        &folders,
         &CLAUDE_LIMITS_READ_FOLDER,
-        async |folder| {
-            let executable = legs
-                .sources
-                .resolve_build_on_account_store(folder, &folders)
-                .await?;
+        async |executable, folder| {
             let debug_file = folder.join(DEBUG_FILE_NAME);
+            let (debug_file, debug_argument) = match &executable.guest {
+                Some(guest) => {
+                    let path = sidekicks_platforms::PathRules::NATIVE.posix_form(&debug_file);
+                    (guest.host_path(Path::new(&path)), path)
+                }
+                None => (
+                    debug_file.clone(),
+                    debug_file.to_string_lossy().into_owned(),
+                ),
+            };
             let mut arguments = compose_claude_control_only_arguments(None);
-            arguments.extend([
-                "--debug-file".to_owned(),
-                debug_file.to_string_lossy().into_owned(),
-            ]);
+            arguments.extend(["--debug-file".to_owned(), debug_argument]);
             let short = ClaudeShortProcess::start(
                 &legs.launcher,
-                &executable,
+                executable,
                 arguments,
-                legs.launcher.control_only_folder().await?,
+                legs.launcher.control_folder_for(executable).await?,
                 Some(provider_account_id.clone()),
                 None,
                 None,

@@ -14,6 +14,7 @@ use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
 
+pub(crate) use self::person::ClaudePersonConfigFiles;
 use serde::Deserialize;
 use serde::de::{DeserializeOwned, IgnoredAny};
 use serde_json::{Map, Value};
@@ -22,7 +23,6 @@ use sidekicks_contracts::mcp::server::requests::McpRootReadFailureCause;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::plugin::PluginToken;
-use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::mcp_server::address::{ServerAddressIdentity, read_server_address};
 use sidekicks_provider::driver::mcp_server::read::{McpServerPolicy, McpServerSignInSettings};
 use sidekicks_provider::inbound_json::decode_inbound_json;
@@ -31,19 +31,18 @@ use sidekicks_std::missing_entry::is_gone;
 use self::policy::read_server_policy;
 use self::root::read_claude_mcp_root;
 use crate::DESCRIPTOR;
-use crate::account::credentials::CUSTOM_SIGN_IN_HOST_VARIABLE;
-use crate::session::rules::{CLAUDE_USER_SETTINGS_FILE, compose_claude_tool_server_name};
+use crate::session::rules::compose_claude_tool_server_name;
 use crate::session::settings_file::{
     ClaudeSettingsReadError, find_claude_setting, list_managed_settings_files,
     read_claude_settings_file,
 };
-use crate::spawn::environment::{ClaudeConfigPlaces, claude_configured_places};
 
 mod compose;
 mod edit;
 mod entry;
 mod lock;
 mod observe;
+mod person;
 mod policy;
 mod project_key;
 mod root;
@@ -61,14 +60,6 @@ pub(crate) use self::session_tool_servers::{
 
 // The settings key naming a project's `.mcp.json` servers its sessions refuse.
 const DISABLED_MCPJSON_SERVERS_KEY: &str = "disabledMcpjsonServers";
-// The stem of the person's own config file, `.claude<suffix>.json`, which holds the `user` and
-// per-project servers.
-const PERSON_CONFIG_FILE_STEM: &str = ".claude";
-// The suffix the config file takes where Claude Code's sign-in moves to a custom host.
-const CUSTOM_SIGN_IN_CONFIG_SUFFIX: &str = "-custom-oauth";
-// The legacy config file in the config folder, read in place of `.claude.json` where it holds
-// anything.
-const LEGACY_PERSON_CONFIG_FILE: &str = ".config.json";
 // A project's or a plugin's file of servers.
 const SERVERS_FILE: &str = ".mcp.json";
 // The `type` of an entry reached over a WebSocket, which only the read takes.
@@ -145,20 +136,6 @@ pub(crate) struct ClaudeMcpRoot {
     pub(crate) root: PlacedPath,
     /// The folder the root's `.mcp.json` and settings files are read at.
     pub(crate) folder: PathBuf,
-}
-
-/// Where the person's own Claude Code config sits: `.claude.json` and `settings.json` in the
-/// folder `CLAUDE_CONFIG_DIR` names where the person's environment sets it, as Claude Code reads
-/// them, else `.claude.json` in the home folder and `settings.json` in its `.claude` folder; the
-/// config file is `.claude-custom-oauth.json` where the environment sets
-/// `CLAUDE_CODE_CUSTOM_OAUTH_URL`, and a non-empty legacy `.config.json` in that config folder is
-/// read in place of either.
-#[derive(Clone, Debug)]
-pub(crate) struct ClaudePersonConfigFiles {
-    /// The file of the `user` and per-project servers.
-    pub(crate) person_config: PathBuf,
-    /// The user settings file.
-    pub(crate) user_settings: PathBuf,
 }
 
 /// Where the read finds the person's Claude Code config and the files beside it.
@@ -377,44 +354,6 @@ pub(crate) struct InstalledPluginRoot {
     /// Its manifest, values included, parsed once for the read; `None` where it is missing,
     /// unreadable, not JSON or not a JSON object.
     pub(crate) manifest: Option<Value>,
-}
-
-impl ClaudePersonConfigFiles {
-    /// The person's files as a Claude Code process started in `environment` on `home` reads them,
-    /// in the folder `CLAUDE_CONFIG_DIR` names, else in `home`: the config file as Claude Code
-    /// picks it, a non-empty `.config.json` in the config folder over the `.claude.json` beside
-    /// it, which takes the custom sign-in suffix where `CLAUDE_CODE_CUSTOM_OAUTH_URL` holds
-    /// anything.
-    pub(crate) async fn resolve(environment: &[(String, String)], home: &Path) -> Self {
-        let places = claude_configured_places(environment, PathRules::NATIVE)
-            .unwrap_or_else(|| ClaudeConfigPlaces::in_home(home.to_path_buf()));
-        Self::resolve_in(environment, places).await
-    }
-
-    async fn resolve_in(environment: &[(String, String)], places: ClaudeConfigPlaces) -> Self {
-        let suffix = PathRules::NATIVE
-            .environment_value(environment, CUSTOM_SIGN_IN_HOST_VARIABLE)
-            .filter(|host| !host.is_empty())
-            .map_or("", |_host| CUSTOM_SIGN_IN_CONFIG_SUFFIX);
-        let person_config_file = format!("{PERSON_CONFIG_FILE_STEM}{suffix}.json");
-        let ClaudeConfigPlaces {
-            config_folder,
-            config_file_folder,
-        } = places;
-        let person_config = config_file_folder.join(&person_config_file);
-        let legacy_config = config_folder.join(LEGACY_PERSON_CONFIG_FILE);
-        let is_legacy_read = tokio::fs::metadata(&legacy_config)
-            .await
-            .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0);
-        Self {
-            person_config: if is_legacy_read {
-                legacy_config
-            } else {
-                person_config
-            },
-            user_settings: config_folder.join(CLAUDE_USER_SETTINGS_FILE),
-        }
-    }
 }
 
 /// Reads the person's Claude Code MCP config from `sources`. A file that is absent, not the
@@ -863,10 +802,14 @@ pub(crate) async fn read_installed_plugin_roots(
         else {
             continue;
         };
-        let manifest_file = install
-            .install_path
-            .join(".claude-plugin")
-            .join("plugin.json");
+        let root = match sidekicks_platforms::distribution_of(plugin_home) {
+            Some(mut location) => {
+                location.linux_path = install.install_path.to_string_lossy().into_owned();
+                location.windows_path()
+            }
+            None => install.install_path.clone(),
+        };
+        let manifest_file = root.join(".claude-plugin").join("plugin.json");
         let manifest = read_plugin_file::<Value>(&manifest_file)
             .await
             .filter(Value::is_object);
@@ -882,7 +825,7 @@ pub(crate) async fn read_installed_plugin_roots(
         plugins.push(InstalledPluginRoot {
             name,
             id: plugin_id.clone(),
-            root: install.install_path.clone(),
+            root,
             manifest,
         });
     }

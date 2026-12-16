@@ -32,6 +32,8 @@ static VERSION_TOKEN_PATTERN: LazyLock<Regex> = LazyLock::new(|| {
 
 /// The one build a spawn and its binding row both name, resolved from the configured command.
 pub struct ResolvedProviderExecutable {
+    /// The distribution serving this build, absent for a native launch.
+    pub guest: Option<std::sync::Arc<crate::wsl::GuestHome>>,
     /// The command as configured: a bare name or a path.
     pub requested_command: String,
     /// The build's absolute, symlink-resolved path, recorded as what ran.
@@ -131,6 +133,14 @@ pub async fn resolve_provider_executable(
             cause,
             is_build_found,
         }) => {
+            if is_path_command(&requested_command) {
+                return Err(unresolvable(
+                    provider,
+                    requested_command,
+                    cause,
+                    is_build_found,
+                ));
+            }
             let found = command_search
                 .find(
                     &requested_command,
@@ -167,6 +177,7 @@ pub async fn resolve_provider_executable(
         Err(cause) => return Err(unresolvable(provider, requested_command, cause, true)),
     };
     Ok(ResolvedProviderExecutable {
+        guest: None,
         requested_command,
         resolved_executable_path: build,
         start,
@@ -257,8 +268,8 @@ fn resolve_along_search_path(
     })
 }
 
-// The refusal for a command that resolves to no build, naming it as configured.
-fn unresolvable(
+/// The refusal for a command that resolves to no build, naming it as configured.
+pub(crate) fn unresolvable(
     provider: &ProviderId,
     requested_command: String,
     cause: io::Error,

@@ -27,6 +27,8 @@ import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import { usePreviewPaneActs } from "../hooks/usePreviewPaneActs.js";
 import { useGeometryPublisher } from "../hooks/useGeometryPublisher.js";
 import { usePaneAddressField } from "../hooks/usePaneAddressField.js";
+import type { PreviewConditions, PreviewPicture } from "#shared/preview.js";
+import { Chip } from "#renderer/components/Chip/Chip.js";
 import { AddressLineButton } from "./AddressLineButton.js";
 import { PaneFrame } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { type PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
@@ -70,6 +72,9 @@ export interface PreviewPaneContentProps extends PaneContextOf<"browser"> {
   readonly inspect?: () => void;
   readonly zoom?: (change: -1 | 0 | 1) => void;
   readonly movedFrom?: number | undefined;
+  readonly conditions?: PreviewConditions | undefined;
+  readonly motion?: PreviewPicture | undefined;
+  readonly fill?: () => void;
   readonly marks?: PageMarks;
   readonly children?: React.ReactNode;
 }
@@ -203,6 +208,24 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
             className="meridian-preview-chrome__address"
           />
           {props.movedFrom === undefined ? null : <small>({props.movedFrom} was in use)</small>}
+          {props.conditions && (props.conditions.size || props.conditions.offline) ? (
+            <>
+              <Chip
+                mono
+                label={[
+                  props.conditions.size
+                    ? `${props.conditions.size.width} × ${props.conditions.size.height}`
+                    : undefined,
+                  props.conditions.offline ? "Offline" : undefined,
+                ]
+                  .filter(Boolean)
+                  .join(" · ")}
+              />
+              {props.conditions.size && props.fill ? (
+                <AddressLineButton label="Fill pane" onActivate={props.fill} />
+              ) : null}
+            </>
+          ) : null}
           {props.marks ? <MarksToolbar marks={props.marks} /> : null}
           {reported ? (
             <AddressLineButton
@@ -226,7 +249,7 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
           className="meridian-preview-pane__viewport"
         >
           {props.children}
-          {props.marks ? <MarksOverlay marks={props.marks} /> : null}
+          {props.marks ? <MarksOverlay marks={props.marks} motion={props.motion} /> : null}
           {geometry.outcome?.status === "suppressed" ? (
             <Nothing
               kind="not-checked"

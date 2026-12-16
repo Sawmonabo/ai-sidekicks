@@ -26,7 +26,7 @@ import type { UnansweredSend } from "#renderer/store/session/sent-messages.js";
 import type { DraftHandBack, SentDraftExtras } from "#renderer/store/session/composer-requests.js";
 import { COMPOSER_DRAFT_SAVE_PAUSE_MILLISECONDS } from "../bounds.js";
 import { wordsAheadOf } from "../draft-line/returned-words.js";
-import { mergeDrafts } from "./merge.js";
+import { mergeDrafts, skillPickKey } from "./merge.js";
 
 /** What the composer draws beside the words: the draft's extras, its files, a refused save. */
 export interface HeldDraftReading {
@@ -614,11 +614,6 @@ function sameDraft(left: SessionDraft, right: SessionDraft): boolean {
 /** Whether two lists hold the same values in the same order. */
 function sameList(left: readonly string[], right: readonly string[]): boolean {
   return left.length === right.length && left.every((value, index) => value === right[index]);
-}
-
-/** One skill pick's identity: its name in its folder. */
-function skillPickKey(pick: QueuedSkillPick): string {
-  return `${pick.folderPath}\u0000${pick.name}`;
 }
 
 /** A draft with no words and nothing riding with them. */

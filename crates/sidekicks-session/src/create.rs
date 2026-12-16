@@ -435,12 +435,18 @@ impl SessionCreation {
     async fn start_session(
         &self,
         target: CreateTarget<'_>,
-        agent: Option<AgentSubscribeEntry>,
+        resolved: Option<sidekicks_agent::definition::run_start_resolution::ResolvedAgent>,
         scratch_for: Option<AgentDefinitionId>,
     ) -> Result<SessionCreateResponse, SessionCreateError> {
         let session_id =
             SessionId::try_from(mint_uuid_v7()).expect("a minted UUID is a session id");
+        let place = resolved
+            .as_ref()
+            .and_then(|resolved| resolved.place.clone());
+        let project = resolved.as_ref().and_then(|resolved| resolved.project_id);
+        let agent = resolved.map(|resolved| resolved.agent);
         let (mut new_session, account) = self.prepare_birth(target, session_id, agent).await?;
+        new_session.place = place;
         if scratch_for.is_some() {
             let title = format!("Try {}", new_session.agent.name.as_str());
             new_session.name = crate::changes::session_name_of(&title)
@@ -451,7 +457,17 @@ impl SessionCreation {
         let (lead_binding, provider_account_id) = match new_session.target.project_id {
             None => self.create_chat(&mut new_session, account).await?,
             Some(project_id) => {
-                new_session.place = self.read_project_place(project_id).await?;
+                let project_place = self.read_project_place(project_id).await?;
+                if project.is_some_and(|owner| owner != project_id)
+                    || new_session.place.is_some() && new_session.place != project_place
+                {
+                    return Err(DomainError::new(
+                        "This sidekick belongs to another project or place.",
+                        RefusalCode::AgentDefinitionNotFound,
+                    )
+                    .into());
+                }
+                new_session.place = project_place;
                 self.append_created(&new_session, account).await?
             }
         };
@@ -553,6 +569,31 @@ impl SessionCreation {
         Ok(driver)
     }
 
+    /// Chooses the lead's installed place once for a new chat, preferring native installations.
+    pub async fn chat_place(
+        &self,
+        provider: &ProviderId,
+    ) -> Result<Option<Place>, SessionCreateError> {
+        let Some(native) = sidekicks_workspace::wsl::native_place() else {
+            return Ok(None);
+        };
+        let distributions =
+            sidekicks_platforms::wsl::distributions(self.managed_workspaces.spawner())
+                .await
+                .map_err(ManagedWorkspaceError::WorkspacesFolder)?;
+        let provider = provider.clone();
+        self.reads
+            .read(ReadLength::Short, move |reader| {
+                let preferred = sidekicks_provider::installation::preferred_distribution(
+                    reader,
+                    &provider,
+                    &distributions,
+                )?;
+                Ok(Some(preferred.map_or(native, Place::Wsl)))
+            })
+            .await
+    }
+
     // Makes the chat's workspace, then the chat; a chat not born takes its workspace with it.
     async fn create_chat(
         &self,
@@ -561,11 +602,25 @@ impl SessionCreation {
     ) -> Result<(AgentProviderBinding, ProviderAccountId), SessionCreateError> {
         let session_id = new_session.session_id;
         let _being_created = ChatBeingCreated::enter(&self.chats_being_created, session_id);
-        let workspace = self.managed_workspaces.create(session_id).await?;
+        let place = match &new_session.place {
+            Some(place) => Some(place.clone()),
+            None => {
+                self.chat_place(&new_session.target.lead.provider_name)
+                    .await?
+            }
+        };
+        let workspace = self
+            .managed_workspaces
+            .create(session_id, place.as_ref())
+            .await?;
         new_session.place = workspace.place;
         match self.append_created(new_session, account).await {
             Ok(born) => Ok(born),
-            Err(creation) => match self.managed_workspaces.delete(session_id).await {
+            Err(creation) => match self
+                .managed_workspaces
+                .delete(session_id, new_session.place.as_ref())
+                .await
+            {
                 Ok(()) => Err(creation),
                 Err(removal) => Err(SessionCreateError::WorkspaceNotRemoved(Box::new(
                     CleanupFailures::new(creation, vec![removal], "creating a chat"),

@@ -39,6 +39,21 @@ struct ExecEvent {
     thread_id: Option<String>,
     #[serde(default)]
     usage: Option<ExecUsage>,
+    #[serde(default)]
+    error: Option<ExecError>,
+}
+
+#[derive(Deserialize)]
+struct ExecError {
+    message: String,
+}
+
+/// A failed exec writes its turn error to the JSON event stream, separate from diagnostics.
+pub(crate) fn read_exec_failure(printed: &[u8]) -> Option<String> {
+    printed.split(|byte| *byte == b'\n').rev().find_map(|line| {
+        let event: ExecEvent = serde_json::from_slice(line).ok()?;
+        (event.event_type == TURN_FAILED_EVENT).then_some(event.error?.message)
+    })
 }
 
 // A turn's counts as `codex exec` writes them, its input holding the cached input.

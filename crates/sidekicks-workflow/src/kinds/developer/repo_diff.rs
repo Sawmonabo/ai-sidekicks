@@ -38,15 +38,13 @@ impl NodeExecutor for RepoDiff {
     ) -> BoxFuture<'step, Result<StepOutcome, StepFailure>> {
         Box::pin(async move {
             let params = context.item_params(0).await.map_err(failed)?;
-            let folder = context
-                .working_folder
-                .join(required_text(&params, "path", ".")?);
+            let folder = crate::wsl::join(context, required_text(&params, "path", ".")?);
             let from = required_text(&params, "against", "main")?;
             let to = required_text(&params, "ref", "")?;
             let files = tokio::select! {
                 biased;
                 ()=context.cancel.cancelled()=>return Err(failed("The comparison was canceled.")),
-                result=read_patches(&self.0,&folder,from,to)=>result.map_err(|error|{
+                result=read_patches(&self.0,context.place.as_ref(),&folder,from,to)=>result.map_err(|error|{
                     if let DiffError::Git(GitError::Exited{stderr,..})=&error {
                         for line in stderr.lines() { context.write_log(line); }
                     }

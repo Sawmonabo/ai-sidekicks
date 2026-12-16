@@ -197,7 +197,7 @@ pub(crate) fn retry_address(url: &str) -> &str {
 }
 
 /// A clone destination as it stands: not there, an empty folder, or holding something.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum DestinationState {
     /// Nothing is at the path.
     Missing,
@@ -220,12 +220,33 @@ pub(crate) async fn read_destination_state(folder: &Path) -> io::Result<Destinat
 }
 
 /// The folder the daemon made for a clone to run in, known by its identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) struct StagedClone {
     /// Where the folder is.
     pub(crate) path: PathBuf,
     /// The folder's identity as it read when it was made; its text is what the clone's row keeps.
+    #[serde(with = "identity")]
     pub(crate) identity: EntryIdentity,
+}
+
+mod identity {
+    use super::EntryIdentity;
+    use serde::{Deserialize, Deserializer, Serializer, de::Error as _};
+
+    pub(super) fn serialize<S: Serializer>(
+        value: &EntryIdentity,
+        serializer: S,
+    ) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(value)
+    }
+
+    pub(super) fn deserialize<'de, D: Deserializer<'de>>(
+        deserializer: D,
+    ) -> Result<EntryIdentity, D::Error> {
+        String::deserialize(deserializer)?
+            .parse()
+            .map_err(D::Error::custom)
+    }
 }
 
 /// Why a staged clone's folder could not be made, removed or moved into place.
@@ -283,7 +304,7 @@ pub(crate) async fn make_staged_clone(folder: &Path) -> Result<StagedClone, Stag
 
 /// A clone's staged folder as its record keeps it: named before it is made, then made and known
 /// by its identity.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub(crate) enum StagedFolder {
     /// Named and recorded; it may not be made yet, and git never ran in it.
     Named(PathBuf),

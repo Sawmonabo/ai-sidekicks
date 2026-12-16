@@ -129,6 +129,10 @@ export interface WorkflowRunStartedPayload {
    */
   provider?: ProviderId;
   /**
+   * The resolved background-browser setting, retained for the lifetime of the run.
+   */
+  sandboxBackgroundBrowser: boolean;
+  /**
    * The node a node run targets; absent on a whole run.
    */
   nodeRun?: WorkflowNodeRun;

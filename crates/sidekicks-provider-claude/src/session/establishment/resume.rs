@@ -239,7 +239,7 @@ impl ClaudeSessionEstablishment {
         };
         let output_speed = params.output_speed.map(FreeFormText::into_string);
         let started = self
-            .spawn_on_command_channel(session_id, async |command_channel| {
+            .spawn_on_command_channel(request, async |request, context, command_channel| {
                 let mut start = ClaudeSessionStart {
                     resumed_binding_id: Some(binding_id.clone()),
                     restart_fence: match &conversation {
@@ -251,7 +251,7 @@ impl ClaudeSessionEstablishment {
                         .compose_start(
                             claim,
                             request,
-                            command_channel,
+                            (context, command_channel),
                             resume_handle.clone(),
                             conversation.start(&resume_handle),
                             (params.mode, output_speed),

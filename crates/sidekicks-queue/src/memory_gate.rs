@@ -364,14 +364,14 @@ impl StepAdmissionTicket for MemoryAdmission {
         Box::pin(async move { Ok(self.observe_process_peak(process_id).await?) })
     }
 
-    /// Keeps a quick step's interpreter peak, in bytes, for the release to learn. Refused unless
+    /// Keeps a measured step peak, in bytes, for the release to learn. Refused unless
     /// admitted or parked.
-    fn observe_interpreter_peak(&self, peak_bytes: u64) -> Result<(), PortError> {
+    fn observe_peak_bytes(&self, peak_bytes: u64) -> Result<(), PortError> {
         let mut state = self.shared.lock();
         let entry = state.entry_mut(self.id);
         require(
             entry,
-            "observe an interpreter peak",
+            "observe a step peak",
             &[MemoryAdmissionState::Admitted, MemoryAdmissionState::Parked],
         )?;
         keep_peak(entry, peak_bytes);

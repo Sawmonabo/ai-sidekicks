@@ -188,7 +188,7 @@ pub struct ProjectSessionFacts {
 }
 
 /// An attached project's folder: its mount, its repository's root and where that root is.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct AttachedProjectRoot {
     /// The project.
     pub project_id: ProjectId,

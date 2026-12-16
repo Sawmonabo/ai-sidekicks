@@ -16,7 +16,6 @@ use std::future::Future;
 use std::path::PathBuf;
 
 use file_format::FileFormat;
-use serde_json::Value;
 use sidekicks_contracts::artifacts::operations::ArtifactPictureSize;
 use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::wire::AnyValue;

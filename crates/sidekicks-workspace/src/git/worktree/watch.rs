@@ -1,7 +1,7 @@
 //! The working-folder watch: tells each subscriber on a folder when the tree there changed, and
 //! writes a branch changed outside the app back to every session standing in the folder.
 //!
-//! - One watch per folder, keyed by [`canonical_folder_path`] and shared by every hold and every
+//! - One watch per folder, keyed by [`folder_key`] and shared by every hold and every
 //!   subscriber; it starts with the first and stops with the last.
 //! - A folder takes two watches: its tree, less what git ignores and less its git folder, and its
 //!   own git folder for its HEAD and its index, since a linked tree's git folder sits inside the
@@ -58,7 +58,7 @@ use tokio_util::task::TaskTracker;
 
 use self::held_tree::{HeldTree, TreeLocation, locate_tree};
 use crate::file_watch::FileWatchError;
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::folder_key;
 use crate::git::process::{GitError, GitRunner};
 use crate::git::worktree::event_emitter::WorktreeEventEmitter;
 use crate::git::worktree::occupancy::MountOccupancyReader;
@@ -67,9 +67,9 @@ use crate::working_folder::{WorkingFolderReadError, read_working_folder};
 mod branch_write_back;
 mod folder;
 mod held_tree;
-mod ignored_paths;
+pub(crate) mod ignored_paths;
 mod merged;
-mod slow_tick;
+pub(crate) mod slow_tick;
 mod tree_state;
 
 /// How often a folder too large to watch is checked, and the mount-health re-probe's own tick:
@@ -103,7 +103,7 @@ pub(crate) type WorkingTreeChangeListener = Arc<dyn Fn(WorkingTreeChange) + Send
 /// One change the working-folder watch tells of a folder, by the folder's key.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FolderWatchChange {
-    /// The folder's key, as [`canonical_folder_path`] gives it.
+    /// The folder's key, as [`folder_key`] gives it.
     pub key: PathBuf,
     /// What happened to the folder.
     pub kind: FolderWatchChangeKind,
@@ -334,7 +334,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
     /// [`WorkingFolderError::Start`] when its watches cannot start, and
     /// [`WorkingFolderError::Stopped`] after [`stop`](Self::stop).
     pub async fn hold(&self, target: &WatchTarget) -> Result<WatchHold, WorkingFolderError> {
-        let key = canonical_folder_path(&target.folder)
+        let key = folder_key(&self.shared.deps.git, target.place.as_ref(), &target.folder)
             .await
             .map_err(WorkingFolderError::Folder)?;
         let (folder, started) = self.acquire(key, target)?;
@@ -377,7 +377,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
             subscription_id,
         };
         if let Some(target) = target {
-            let key = canonical_folder_path(&target.folder)
+            let key = folder_key(&self.shared.deps.git, target.place.as_ref(), &target.folder)
                 .await
                 .map_err(WorkingFolderError::Folder)?;
             self.attach(subscription_id, key, &target).await?;
@@ -391,7 +391,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
         let target = self.read_target(session_id).await?;
         let key = match &target {
             Some(target) => Some(
-                canonical_folder_path(&target.folder)
+                folder_key(&self.shared.deps.git, target.place.as_ref(), &target.folder)
                     .await
                     .map_err(WorkingFolderError::Folder)?,
             ),
@@ -426,7 +426,7 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
         let Some(target) = self.read_target(session_id).await? else {
             return Ok(());
         };
-        let key = canonical_folder_path(&target.folder)
+        let key = folder_key(&self.shared.deps.git, target.place.as_ref(), &target.folder)
             .await
             .map_err(WorkingFolderError::Folder)?;
         if let Some(entry) = self.shared.lock_state().folders.get(&key) {
@@ -440,8 +440,12 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
     /// tick stopped once the machine's watch limit lets the tree be watched. A folder the watch
     /// does not keep, or one still watched, is left as it is. Fails with `Folder` when the folder's
     /// key cannot be resolved.
-    pub async fn rearm_folder(&self, folder: &Path) -> Result<(), WorkingFolderError> {
-        let key = canonical_folder_path(folder)
+    pub async fn rearm_folder(
+        &self,
+        place: Option<&Place>,
+        folder: &Path,
+    ) -> Result<(), WorkingFolderError> {
+        let key = folder_key(&self.shared.deps.git, place, folder)
             .await
             .map_err(WorkingFolderError::Folder)?;
         if let Some(entry) = self.shared.lock_state().folders.get(&key) {
@@ -455,9 +459,10 @@ impl<W: Watcher + Send + 'static> WorkingFolderWatcher<W> {
     /// Fails with `Folder` when the folder's key cannot be resolved.
     pub(crate) async fn locate_held_tree(
         &self,
+        place: Option<&Place>,
         folder: &Path,
     ) -> Result<Option<MovedTree>, WorkingFolderError> {
-        let key = canonical_folder_path(folder)
+        let key = folder_key(&self.shared.deps.git, place, folder)
             .await
             .map_err(WorkingFolderError::Folder)?;
         let held = self

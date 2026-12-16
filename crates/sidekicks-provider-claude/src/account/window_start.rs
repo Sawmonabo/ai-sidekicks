@@ -10,7 +10,6 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_provider::account::read_folder::run_in_read_folder;
 use sidekicks_provider::driver::ProviderAccountFolders;
 use sidekicks_provider::driver::contract::account::{
     ProviderAccountFigures, ProviderObservation, ProviderTokenLimitsLegs, ProviderWindowTurnLegs,
@@ -184,29 +183,31 @@ async fn run_claude_smallest_turn(
     folders: &ProviderAccountFolders,
     token: Option<SecretString>,
 ) -> Result<SmallestTurn, DriverError> {
-    run_in_read_folder(
-        &legs.sources.0.data_folder,
+    legs.read_on_account_store(
+        folders,
         &CLAUDE_WINDOW_TURN_FOLDER,
-        async |folder| {
-            let executable = legs
-                .sources
-                .resolve_build_on_account_store(folder, folders)
-                .await?;
-            let working_folder = legs.launcher.control_only_folder().await?;
+        async |executable, _folder| {
+            let working_folder = legs.launcher.control_folder_for(executable).await?;
             let mut arguments: Vec<String> = CLAUDE_WINDOW_TURN_ARGUMENTS
                 .into_iter()
                 .map(str::to_owned)
                 .collect();
             // An administrator's MCP file makes Claude Code exit at start under the flag; it then
             // loads only the organization's servers.
-            if !has_readable_managed_mcp_file(DESCRIPTOR.managed_settings_folder().as_deref()).await
-            {
+            let managed = match &executable.guest {
+                Some(guest) => guest
+                    .managed_settings
+                    .as_deref()
+                    .map(|path| guest.host_path(path)),
+                None => DESCRIPTOR.managed_settings_folder(),
+            };
+            if !has_readable_managed_mcp_file(managed.as_deref()).await {
                 arguments.push(CLAUDE_NO_MCP_SERVERS.to_owned());
             }
             arguments.push(CLAUDE_WINDOW_TURN_LINE.to_owned());
             let ClaudeShortProcess { process, arrivals } = ClaudeShortProcess::start(
                 &legs.launcher,
-                &executable,
+                executable,
                 arguments,
                 working_folder,
                 Some(provider_account_id.clone()),

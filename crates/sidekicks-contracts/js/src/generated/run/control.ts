@@ -827,7 +827,7 @@ export interface AgentRunPauseRequest {
   expectedRunVersion: number;
 }
 /**
- * Resumes a paused run, guarded by the same mandatory `expectedRunVersion`.
+ * Resumes a pause or continues a step-limit interruption, guarded by the same mandatory `expectedRunVersion`.
  */
 export interface AgentRunResumeRequest {
   /**

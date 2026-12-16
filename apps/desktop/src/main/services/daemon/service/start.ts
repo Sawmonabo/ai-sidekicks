@@ -3,12 +3,29 @@
 // the service, its runs and its shells keep running when the app quits, is killed, or crashes.
 // Main reaches it only through its socket, and ends it only through the client's ending.
 
-import { spawn } from "node:child_process";
+import { startDetachedProgram } from "#main/operating-system/detached.js";
 
 import type { ServiceProgram } from "./program.js";
 
 /** Test launch switch that leaves the service lifecycle with the harness. */
 export const EXTERNALLY_MANAGED_SERVICE_ENV = "SIDEKICKS_SERVICE_EXTERNALLY_MANAGED";
+
+/** The test harness's private service home. Passed separately from account and shell settings. */
+export const ISOLATED_HOME_ENV = "SIDEKICKS_ISOLATED_HOME";
+
+/** The daemon's mode for a temporary home and file-backed credentials. */
+export const ISOLATED_SERVICE_MODE = "isolated-service";
+
+/** A missing home on an externally managed test launch must fail private-home validation. */
+export function isolatedServiceHome(environment: NodeJS.ProcessEnv): string | undefined {
+  if (!__TEST_TIER_BUILD__) {
+    return undefined;
+  }
+  return (
+    environment[ISOLATED_HOME_ENV] ??
+    (environment[EXTERNALLY_MANAGED_SERVICE_ENV] === "1" ? "" : undefined)
+  );
+}
 
 /**
  * How a started service process ended: its exit code or the signal that ended it, as the system
@@ -33,33 +50,23 @@ export interface StartedService {
  * Start the service program detached and resolve once the process exists. Rejects with the
  * operating system's error when it cannot start, an absent program included.
  */
-export function startServiceDetached(
+export async function startServiceDetached(
   program: ServiceProgram,
   environment: NodeJS.ProcessEnv,
 ): Promise<StartedService> {
-  return new Promise<StartedService>((resolve, reject) => {
-    const child = spawn(program.command, [...program.args], {
-      detached: true,
-      stdio: "ignore",
-      env: environment,
-    });
-    let hasExited = false;
-    const exited = Promise.withResolvers<ServiceExit>();
-    child.once("exit", (code, signal) => {
+  const home = isolatedServiceHome(environment);
+  const args = [...program.args];
+  if (home !== undefined) args.push(ISOLATED_SERVICE_MODE, home);
+  let hasExited = false;
+  const exited = Promise.withResolvers<ServiceExit>();
+  const processId = await startDetachedProgram(
+    program.command,
+    args,
+    environment,
+    (code, signal) => {
       hasExited = true;
       exited.resolve({ code, signal });
-    });
-    // Only a failed start reaches here: main never signals this child, and it has no channel.
-    child.once("error", reject);
-    child.once("spawn", () => {
-      const processId = child.pid;
-      if (processId === undefined) {
-        reject(new Error(`The background service ${program.command} started with no process id`));
-        return;
-      }
-      // Released only once it exists: an unref'd handle still reports its exit while main runs.
-      child.unref();
-      resolve({ processId, hasExited: () => hasExited, whenExited: () => exited.promise });
-    });
-  });
+    },
+  );
+  return { processId, hasExited: () => hasExited, whenExited: () => exited.promise };
 }

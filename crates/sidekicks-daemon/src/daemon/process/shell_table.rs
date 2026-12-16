@@ -17,8 +17,8 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_shell::control_lease::LeaseBroadcast;
+use sidekicks_shell::integration::injection::SHELL_STARTUP_FOLDER_NAME;
 use sidekicks_shell::integration::injection::{ShellStartupError, prepare_shell_startup_folders};
-use sidekicks_shell::mode::SHELL_MODE;
 use sidekicks_shell::orphan::guard::OrphanGuard;
 use sidekicks_shell::table::{
     ReadSessionWorkingFolder, ReadShellSettings, ShellSettings, ShellTable, ShellTableDeps,
@@ -39,9 +39,6 @@ use tokio::runtime::Handle;
 use crate::daemon::machine_settings::file::MachineSettingsFile;
 use crate::daemon::process::providers::Providers;
 
-/// The folder of the run folder every shell's start writes its scripts and nonce files in.
-const SHELL_STARTUP_FOLDER_NAME: &str = "shell-startup";
-
 /// What the shell table is built from.
 pub(crate) struct ShellTableStart<'start> {
     /// The daemon's terminals.
@@ -54,8 +51,8 @@ pub(crate) struct ShellTableStart<'start> {
     pub(crate) appender: Arc<SessionEventAppender>,
     /// The machine's settings file.
     pub(crate) settings: Arc<MachineSettingsFile>,
-    /// The login shell's environment captured at the daemon's start.
-    pub(crate) base_environment: Arc<[(String, String)]>,
+    /// The current login environment.
+    pub(crate) base_environment: sidekicks_platforms::LoginEnvironment,
     /// The providers: the names a person's row may not set, the variable each reads as the
     /// screen-reader switch, and the command capture their ports register.
     pub(crate) providers: &'start Providers,
@@ -140,7 +137,7 @@ pub(crate) async fn build_shell_table(
         append_control_change: append_control_change(appender),
         read_working_folder: read_session_working_folder(Arc::clone(&reads)),
         read_shell_settings: read_shell_settings(reads, settings),
-        base_environment: base_environment.to_vec(),
+        base_environment,
         reserved_names: Arc::clone(&providers.reserved_names),
         screen_reader_environment_names,
         startup_folders,
@@ -170,10 +167,7 @@ pub(super) fn shell_mode(daemon_program: PathBuf) -> Result<CommandLine, ShellTa
         .into_os_string()
         .into_string()
         .map_err(|path| ShellTableStartError::ShellModeProgram { path: path.into() })?;
-    Ok(CommandLine {
-        program,
-        arguments: vec![SHELL_MODE.to_owned(), std::process::id().to_string()],
-    })
+    Ok(sidekicks_shell::mode::command(program))
 }
 
 // Appends each change of a shell's holder to its session's log; a failed append fails the change,

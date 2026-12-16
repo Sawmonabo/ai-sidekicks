@@ -15,15 +15,19 @@ mod checks;
 /// and their drivers registered, which the daemon's start builds the registry from once.
 pub(crate) const PROVIDER_REGISTRATIONS: &[ProviderRegistration] = &[
     ProviderRegistration {
+        guest_steps: sidekicks_provider_claude::guest_steps,
         descriptor: &sidekicks_provider_claude::DESCRIPTOR,
         build: sidekicks_provider_claude::build,
+        rule_files: sidekicks_provider_claude::serve_rule_files,
         helper_mode_account_legs: sidekicks_provider_claude::helper_mode_account_legs,
         // Claude Code runs only as the daemon's child and keeps no lasting service.
         recorded_services: None,
     },
     ProviderRegistration {
+        guest_steps: sidekicks_provider_codex::guest_steps,
         descriptor: &sidekicks_provider_codex::DESCRIPTOR,
         build: sidekicks_provider_codex::build,
+        rule_files: sidekicks_provider_codex::serve_rule_files,
         helper_mode_account_legs: sidekicks_provider_codex::helper_mode_account_legs,
         recorded_services: Some(RecordedServices {
             has_records: sidekicks_provider_codex::has_recorded_services,

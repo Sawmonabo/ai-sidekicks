@@ -4,18 +4,13 @@
 //! attached project. Codex reads its rules when a conversation starts, so a revoke applies to
 //! conversations started after it.
 
-#![expect(
-    dead_code,
-    reason = "the provider settings page's standing rules, which the Codex driver serves"
-)]
-
 use std::collections::HashMap;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use serde::de::{DeserializeOwned, IgnoredAny};
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -26,36 +21,22 @@ use sidekicks_contracts::provider::settings::rules::{
 use sidekicks_contracts::provider::settings::{
     PROVIDER_RULE_DECISION_MAX_LEN, PROVIDER_RULE_TEXT_MAX_LEN,
 };
-use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::PathRules;
+pub(super) use sidekicks_provider::driver::contract::rules::RuleProject as CodexRuleProject;
 use sidekicks_provider::standing_rule_id::mint_standing_rule_id;
 
 use super::file_holds::hold_codex_rule_file;
-use super::loading::{
-    CodexRuleFolder, RuleFileOrigin, codex_rule_folders, evaluate_rule_files, read_rule_file_texts,
-};
+use super::loading::{CodexRuleFolder, RuleFileOrigin, evaluate_rule_files, read_rule_file_texts};
 use super::removal::{RuleFileEdit, remove_rule_calls};
 use super::{CodexRuleSources, CodexRulesError, ListingSource, read_if_present};
-use crate::config_read::{CodexConfigRead, read_codex_config};
-use crate::service::registry::CodexServiceRegistry;
-use crate::service::supervisor::CodexService;
-use crate::session::errors::CodexError;
-
-/// One account home Codex runs the account's sessions on.
+/// A settings home and the base for absolute path examples.
+#[derive(Serialize, Deserialize)]
 pub(crate) struct CodexRuleAccountHome {
     /// The account.
-    pub(crate) account_id: ProviderAccountId,
+    pub(crate) account_id: Option<ProviderAccountId>,
     /// The home folder the account's sessions run with, in which an example's `~` is read.
     pub(crate) home_folder: PathBuf,
-}
-
-/// One attached project.
-pub(crate) struct CodexRuleProject {
-    /// The project.
-    pub(crate) repo_mount_id: RepoMountId,
-    /// The project's folder, the working folder Codex's layers for the project are read for.
-    pub(crate) project_folder: PathBuf,
 }
 
 /// The homes and projects whose settings hold this machine's Codex standing rules and protected
@@ -93,20 +74,12 @@ struct RuleReading {
     project_index: Option<usize>,
 }
 
-/// One home's `config/read` replies: its own settings for no folder, then each attached project's,
-/// in the projects' order.
-pub(super) struct HomeReplies<Config> {
-    /// The reply for no folder.
-    pub(super) home: CodexConfigRead<Config>,
-    /// The reply with each project's folder as the working folder.
-    pub(super) projects: Vec<CodexConfigRead<Config>>,
-}
-
 // The rule folders one account home's service reports: for no working folder, then for each
 // attached project's folder, in the projects' order.
-struct HomeRuleFolders {
-    home: Vec<CodexRuleFolder>,
-    projects: Vec<Vec<CodexRuleFolder>>,
+#[derive(Serialize, Deserialize)]
+pub(super) struct HomeRuleFolders {
+    pub(super) home: Vec<CodexRuleFolder>,
+    pub(super) projects: Vec<Vec<CodexRuleFolder>>,
 }
 
 // The rules listed so far, each id once, with where each sits in the list.
@@ -116,45 +89,8 @@ struct RuleListing {
     positions: HashMap<ProviderStandingRuleId, usize>,
 }
 
-/// Every rule call of every rule file Codex reads, one row per rule: for each account home the
-/// `rules/*.rules` of the folders its service reports for no working folder, the system's and the
-/// home's, and of the project folders it reports for each attached project, each row with Codex's
-/// decision word and the call as its file writes it. A call a file writes twice is one rule. The
-/// folders are read on each home's service one home after another, as `read_on_account_home`
-/// holds one. Fails with `ConfigRead` where a home's service cannot be held or its read fails,
-/// `Unloadable` where Codex refuses a rule file, since Codex then drops every rule file's rules,
-/// `Read` where one cannot be read and `Unlistable` where a call or a path does not fit the list.
-pub(crate) async fn list_codex_standing_rules(
-    registry: &CodexServiceRegistry,
-    sources: &CodexRuleListingSources<'_>,
-) -> Result<Vec<ProviderStandingRule>, CodexRulesError> {
-    let folders = read_rule_folders(registry, sources).await?;
-    Ok(list_rules(sources, &folders)
-        .await?
-        .into_iter()
-        .map(|listed| listed.rule)
-        .collect())
-}
-
-/// Takes the rule `rule_id` names out of the rule file that holds it, every place the file writes
-/// its call, one edit at a time on the file, and deletes the file once it holds nothing else;
-/// `AlreadyAbsent` where no rule Codex reads has the id. The edited text is evaluated beside the
-/// files Codex reads with it before it is written. Fails as [`list_codex_standing_rules`] does,
-/// with `RuleInUneditedFile` for a rule of the system folder, which Codex reads for every home and
-/// the daemon never edits, with `RevokeRefused`, the file untouched, where the edited file would
-/// not load or would still make the rule, and with `Write` or `Delete` where the file cannot be
-/// changed.
-pub(crate) async fn revoke_codex_standing_rule(
-    registry: &CodexServiceRegistry,
-    sources: &CodexRuleListingSources<'_>,
-    rule_id: &ProviderStandingRuleId,
-) -> Result<ProviderStandingRuleRevokeOutcome, CodexRulesError> {
-    let folders = read_rule_folders(registry, sources).await?;
-    revoke_listed_rule(sources, &folders, rule_id).await
-}
-
 // The revoke of `rule_id` over the rule folders each home's service reported.
-async fn revoke_listed_rule(
+pub(super) async fn revoke_listed_rule(
     sources: &CodexRuleListingSources<'_>,
     folders: &[HomeRuleFolders],
     rule_id: &ProviderStandingRuleId,
@@ -224,8 +160,13 @@ impl RuleListing {
                 let text = file_text
                     .get(call.span.clone())
                     .expect("a call's place lies in the text its file was parsed from");
-                let rule_id =
-                    mint_standing_rule_id(sources.place, &source_path, scope, &call.decision, text);
+                let rule_id = mint_standing_rule_id(
+                    sources.place,
+                    Some(&source_path),
+                    scope,
+                    &call.decision,
+                    text,
+                );
                 // The id holds the file, so a rule listed before is in this file: written twice
                 // in it, a system file read again beside another home, or a project's file read
                 // again beside another home.
@@ -240,7 +181,8 @@ impl RuleListing {
                     rule_id: rule_id.clone(),
                     scope: scope.cloned(),
                     place: sources.place.cloned(),
-                    source_path: source_path.clone(),
+                    source_path: Some(source_path.clone()),
+                    description: None,
                     decision: listable_text::<PROVIDER_RULE_DECISION_MAX_LEN>(
                         &read_from,
                         call.decision,
@@ -262,47 +204,16 @@ impl RuleListing {
     }
 }
 
-// The rule folders of each account home, read on its service, one home after another.
-async fn read_rule_folders(
-    registry: &CodexServiceRegistry,
+/// Lists every rule as written in its file, with repeated calls listed once.
+pub(super) async fn list_codex_standing_rules(
     sources: &CodexRuleListingSources<'_>,
-) -> Result<Vec<HomeRuleFolders>, CodexRulesError> {
-    let mut folders = Vec::with_capacity(sources.account_homes.len());
-    for home in sources.account_homes {
-        let replies = registry
-            .read_on_account_home(&home.account_id, |service| {
-                read_home::<IgnoredAny>(service, sources.projects)
-            })
-            .await?;
-        folders.push(HomeRuleFolders {
-            home: codex_rule_folders(&replies.home)?,
-            projects: replies
-                .projects
-                .iter()
-                .map(codex_rule_folders)
-                .collect::<Result<_, CodexError>>()?,
-        });
-    }
-    Ok(folders)
-}
-
-/// Codex's settings on `service`'s home, each layer listed, for no folder, then with each
-/// project's folder as the working folder. Fails as a read fails.
-pub(super) async fn read_home<Config: DeserializeOwned>(
-    service: Arc<CodexService>,
-    projects: &[CodexRuleProject],
-) -> Result<HomeReplies<Config>, CodexError> {
-    let connection = service.connection()?;
-    let home = read_codex_config(&connection, None, true).await?;
-    let mut project_replies = Vec::with_capacity(projects.len());
-    for project in projects {
-        let cwd = project.project_folder.as_path();
-        project_replies.push(read_codex_config(&connection, Some(cwd), true).await?);
-    }
-    Ok(HomeReplies {
-        home,
-        projects: project_replies,
-    })
+    folders: &[HomeRuleFolders],
+) -> Result<Vec<ProviderStandingRule>, CodexRulesError> {
+    Ok(list_rules(sources, folders)
+        .await?
+        .into_iter()
+        .map(|row| row.rule)
+        .collect())
 }
 
 // Every rule: for each account home its system files under no scope, each system rule once, and
@@ -314,9 +225,12 @@ async fn list_rules(
 ) -> Result<Vec<ListedRule>, CodexRulesError> {
     let mut listing = RuleListing::default();
     for (home_index, home) in sources.account_homes.iter().enumerate() {
-        let home_scope = ProviderStandingRuleScope::AccountHome {
-            account_id: home.account_id.clone(),
-        };
+        let home_scope = home
+            .account_id
+            .clone()
+            .map_or(ProviderStandingRuleScope::PersonHome {}, |account_id| {
+                ProviderStandingRuleScope::AccountHome { account_id }
+            });
         let reading = RuleReading {
             home_index,
             project_index: None,

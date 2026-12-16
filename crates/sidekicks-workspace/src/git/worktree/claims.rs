@@ -8,6 +8,11 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, LazyLock};
 
 use rusqlite::Connection;
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::place::Place;
+use sidekicks_store::database::statement::place_value;
+
+use super::copies::Desktop;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -23,18 +28,22 @@ static SELECT_LIVE_TREES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT wt.fs_root, wt.branch_name, json_extract(mount.metadata, '{}')
   FROM worktrees AS wt JOIN repo_mounts AS mount ON mount.id = wt.repo_mount_id
- WHERE {}",
+ WHERE mount.place IS ? AND {}",
         COMMON_DIR_METADATA_PATH,
         live_worktree_state_predicate("wt")
     )
 });
 
 const SELECT_RESTORING_RECORDS_SQL: &str = "SELECT restoring_record, restoring_branch
-  FROM removed_worktrees WHERE restoring_record IS NOT NULL";
+  FROM removed_worktrees AS kept JOIN repo_mounts AS mount ON mount.id = kept.mount_id
+ WHERE mount.place IS ? AND restoring_record IS NOT NULL";
 
 /// Why the claims could not be read.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum KeptCopyClaimsReadError {
+    /// The distribution lost its connection to the database owner.
+    #[error("the worktree claims could not be read from Windows")]
+    Disconnected(#[from] std::io::Error),
     /// The read did not reach the database.
     #[error("the claims of live trees and put-backs did not reach the database")]
     Pool(#[from] DatabaseReadError),
@@ -44,6 +53,7 @@ pub(crate) enum KeptCopyClaimsReadError {
 }
 
 // A live tree as its row stands.
+#[derive(Serialize, Deserialize)]
 struct LiveTreeClaim {
     folder: PathBuf,
     branch: String,
@@ -51,6 +61,7 @@ struct LiveTreeClaim {
 }
 
 // A put-back under way: the record it is making and the branch it makes, when it makes one.
+#[derive(Serialize, Deserialize)]
 struct RestoringClaim {
     record: PathBuf,
     branch: Option<String>,
@@ -58,14 +69,22 @@ struct RestoringClaim {
 
 /// What live trees and put-backs under way hold, read from the database each time it is asked, so
 /// a kept copy never removes another tree's record or branch, one claimed since included.
-pub(crate) struct KeptCopyClaims {
-    reads: Arc<DatabaseReadPool>,
+pub(crate) enum KeptCopyClaims {
+    Database(Arc<DatabaseReadPool>),
+    Windows(Desktop),
+}
+
+/// The two lists a branch check must read in the same snapshot.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Claims {
+    live: Vec<LiveTreeClaim>,
+    restoring: Vec<RestoringClaim>,
 }
 
 impl KeptCopyClaims {
     /// The claims as `reads` holds them whenever asked.
     pub(crate) fn new(reads: Arc<DatabaseReadPool>) -> Self {
-        Self { reads }
+        Self::Database(reads)
     }
 
     /// Whether a live worktree row has its folder at `folder`, compared by components as stored.
@@ -75,8 +94,9 @@ impl KeptCopyClaims {
         folder: &Path,
     ) -> Result<bool, KeptCopyClaimsReadError> {
         Ok(self
-            .read_live_trees()
+            .snapshot()
             .await?
+            .live
             .iter()
             .any(|tree| components_equal(&tree.folder, folder)))
     }
@@ -85,8 +105,9 @@ impl KeptCopyClaims {
     /// pool's or SQLite's failure.
     pub(crate) async fn restoring_records(&self) -> Result<Vec<PathBuf>, KeptCopyClaimsReadError> {
         Ok(self
-            .read_restoring()
+            .snapshot()
             .await?
+            .restoring
             .into_iter()
             .map(|claim| claim.record)
             .collect())
@@ -106,17 +127,10 @@ impl KeptCopyClaims {
         let is_this_repository = |claim_common_folder: Option<&Path>| {
             claim_common_folder.is_none_or(|claim| components_equal(claim, common_folder))
         };
-        let (live_trees, restoring) = self
-            .reads
-            .read(ReadLength::Short, |connection| {
-                // One snapshot for both reads: a put-back's finish links its tree and clears its
-                // mark in one write.
-                let snapshot = connection.unchecked_transaction()?;
-                let claims = (query_live_trees(&snapshot)?, query_restoring(&snapshot)?);
-                snapshot.commit()?;
-                Ok::<_, KeptCopyClaimsReadError>(claims)
-            })
-            .await?;
+        let Claims {
+            live: live_trees,
+            restoring,
+        } = self.snapshot().await?;
         let is_live_tree_on = live_trees
             .iter()
             .filter(|tree| tree.branch == branch)
@@ -131,30 +145,40 @@ impl KeptCopyClaims {
                 .any(|claim| is_this_repository(common_folder_of_record(&claim.record))))
     }
 
-    // The live trees, with the common folder each one's mount records.
-    async fn read_live_trees(&self) -> Result<Vec<LiveTreeClaim>, KeptCopyClaimsReadError> {
-        self.reads
-            .read(ReadLength::Short, |connection| {
-                Ok(query_live_trees(connection)?)
-            })
-            .await
-    }
-
-    // The put-backs under way.
-    async fn read_restoring(&self) -> Result<Vec<RestoringClaim>, KeptCopyClaimsReadError> {
-        self.reads
-            .read(ReadLength::Short, |connection| {
-                Ok(query_restoring(connection)?)
-            })
-            .await
+    async fn snapshot(&self) -> Result<Claims, KeptCopyClaimsReadError> {
+        match self {
+            Self::Windows(desktop) => Ok(desktop.claims().await?),
+            Self::Database(reads) => read_claims(reads, crate::wsl::native_place()).await,
+        }
     }
 }
 
+/// Reads the claims for a single filesystem in one transaction, including concurrent put-backs.
+pub(crate) async fn read_claims(
+    reads: &DatabaseReadPool,
+    place: Option<Place>,
+) -> Result<Claims, KeptCopyClaimsReadError> {
+    reads
+        .read(ReadLength::Short, move |connection| {
+            let snapshot = connection.unchecked_transaction()?;
+            let claims = Claims {
+                live: query_live_trees(&snapshot, place.as_ref())?,
+                restoring: query_restoring(&snapshot, place.as_ref())?,
+            };
+            snapshot.commit()?;
+            Ok(claims)
+        })
+        .await
+}
+
 // The live trees, with the common folder each one's mount records.
-fn query_live_trees(connection: &Connection) -> rusqlite::Result<Vec<LiveTreeClaim>> {
+fn query_live_trees(
+    connection: &Connection,
+    place: Option<&Place>,
+) -> rusqlite::Result<Vec<LiveTreeClaim>> {
     connection
         .prepare_cached(SELECT_LIVE_TREES_SQL.as_str())?
-        .query_map([], |row| {
+        .query_map([place_value(place)], |row| {
             Ok(LiveTreeClaim {
                 folder: PathBuf::from(row.get::<_, String>(0)?),
                 branch: row.get(1)?,
@@ -165,10 +189,13 @@ fn query_live_trees(connection: &Connection) -> rusqlite::Result<Vec<LiveTreeCla
 }
 
 // The put-backs under way.
-fn query_restoring(connection: &Connection) -> rusqlite::Result<Vec<RestoringClaim>> {
+fn query_restoring(
+    connection: &Connection,
+    place: Option<&Place>,
+) -> rusqlite::Result<Vec<RestoringClaim>> {
     connection
         .prepare_cached(SELECT_RESTORING_RECORDS_SQL)?
-        .query_map([], |row| {
+        .query_map([place_value(place)], |row| {
             Ok(RestoringClaim {
                 record: PathBuf::from(row.get::<_, String>(0)?),
                 branch: row.get(1)?,

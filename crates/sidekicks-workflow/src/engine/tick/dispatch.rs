@@ -162,6 +162,7 @@ impl StepDispatch {
             .reattach(
                 step,
                 AgentStepScope {
+                    processes: Arc::clone(&self.ports.processes),
                     tools: None,
                     caller: None,
                     redaction: Arc::clone(&record.redaction),

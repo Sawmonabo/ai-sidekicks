@@ -66,6 +66,9 @@ pub(crate) enum DaemonStartError {
     /// The account could not be read for the providers' base environment.
     #[error("the account could not be read for the providers' base environment")]
     BaseEnvironment(#[source] std::io::Error),
+    /// The daemon could not associate its storage with its distribution channels.
+    #[error("the WSL host could not be initialized")]
+    Wsl(#[source] std::io::Error),
     /// The orphan guard could not be opened.
     #[error("the terminals' orphan guard could not be opened")]
     OrphanGuard(#[source] OrphanGuardError),

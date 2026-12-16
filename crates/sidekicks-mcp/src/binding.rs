@@ -6,7 +6,6 @@ use std::path::PathBuf;
 
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::place::PlacedPath;
-use sidekicks_platforms::DistributionPath;
 
 pub mod resolver;
 pub mod session_tool_servers;
@@ -104,12 +103,8 @@ pub(crate) fn declared_root(binding: &McpServerBindingRef) -> Option<PlacedPath>
 /// The folder on this computer `root` is at: its path, or in a WSL distribution that folder's
 /// Windows form.
 pub(crate) fn root_folder(root: &PlacedPath) -> PathBuf {
-    match &root.place {
-        Some(place) => DistributionPath {
-            distro: place.distro.as_str().to_owned(),
-            linux_path: root.path.as_str().to_owned(),
-        }
-        .windows_path(),
-        None => PathBuf::from(root.path.as_str()),
-    }
+    sidekicks_platforms::wsl::host_path(
+        root.place.as_ref(),
+        std::path::Path::new(root.path.as_str()),
+    )
 }

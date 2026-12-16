@@ -76,7 +76,6 @@ use crate::session::restart::ended_process::{ClaudeEndedConversation, ended_conv
 use crate::session::resting_listing::ClaudeRestingListingReads;
 use crate::session::slots::ClaudeSessionSlots;
 use crate::session::waiting_changes::ClaudeWaitingChanges;
-use crate::spawn::environment::claude_config_folder;
 use crate::spawn::launch::ClaudeProcessLauncher;
 use crate::spawn::launch::installed_build::{ClaudeInstalledBuild, ClaudeProcessStarts};
 use crate::spawn::own_setup::ClaudeOwnSetup;
@@ -87,7 +86,7 @@ mod controls;
 mod held_calls;
 mod inspector;
 mod runs;
-mod sandbox;
+pub(crate) mod sandbox;
 mod sessions;
 mod side_question;
 
@@ -103,6 +102,8 @@ pub(crate) struct ClaudeDriver {
     /// Claude Code's plugin list for the reads that ask for its verdicts: one run at a time, each
     /// read answered by a run that began after it asked.
     pub(crate) plugin_list: ClaudePluginList,
+    /// One cancellable terminal plugin action per installation.
+    pub(crate) terminal_plugin: crate::terminal_plugin::TerminalPlugin,
     /// The daemon's services every session's process is started from.
     pub(crate) sources: Arc<ClaudeSpawnSources>,
     /// Reads Claude Code's stored credentials, and removes an MCP sign-in's keychain item.
@@ -189,7 +190,7 @@ impl ClaudeDriver {
     /// handles and does no I/O.
     pub(crate) fn new(services: &DriverServices) -> Self {
         let own_setup = Arc::new(ClaudeOwnSetup::new(
-            claude_config_folder(&services.base_environment, PathRules::NATIVE),
+            Some(services.base_environment.clone()),
             services,
         ));
         let launcher = compose_claude_launcher(services, &own_setup);
@@ -250,7 +251,7 @@ impl ClaudeDriver {
             runtime_bindings: Arc::clone(&services.runtime_bindings),
             pool: Arc::clone(&services.pool),
             execution_postures: Arc::clone(&services.execution_postures),
-            base_environment: Arc::clone(&services.base_environment),
+            base_environment: services.base_environment.clone(),
             command_search: Arc::clone(&services.command_search),
             reserved_names: Arc::clone(&services.reserved_names),
             background_work: Arc::clone(&services.background_work),
@@ -291,6 +292,7 @@ impl ClaudeDriver {
                 Arc::clone(&sources),
                 ClaudeOrganizationMarks::new(sign_in.clone()),
             )),
+            terminal_plugin: crate::terminal_plugin::TerminalPlugin::default(),
             plugin_list: ClaudePluginList::new(Arc::clone(&sources)),
             starts,
             sources,
@@ -456,6 +458,7 @@ impl ClaudeDriver {
                 dialogs: Arc::clone(&dialogs),
                 reviewer: Arc::clone(&reviewer),
                 answer_rules: ClaudeAnswerRules {
+                    spawner: sources.spawner.clone(),
                     session_rules: Arc::clone(&ports.session_rules),
                     repositories: Arc::clone(&ports.repositories),
                     home_folder: sources.home_folder.clone(),
@@ -620,7 +623,7 @@ impl ClaudeDriver {
                 session_directory_lookup: Arc::clone(&ports.session_directory_lookup),
                 provider_account_registry: Arc::clone(&ports.provider_account_registry),
                 figures: Arc::clone(&self.figures),
-                base_environment: Arc::clone(&sources.base_environment),
+                base_environment: sources.base_environment.clone(),
                 edit_checkpoint: Arc::clone(&ports.edit_checkpoint),
                 command_windows,
                 processes: Arc::clone(&sources.processes),

@@ -41,7 +41,9 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::sql_list::sql_list_of;
-use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
+use sidekicks_store::database::stored_column::{
+    closed_word, optional_text_column, place_column, text_column,
+};
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::read::{
     SELECTED_COLUMNS, SessionEventReads, SessionLogReadError, readable_event_sql,
@@ -78,7 +80,7 @@ const UNFINISHED_RUNS_SQL: &str = "SELECT run.id, run.workflow_version_id, run.p
     run.status, run.mode, run.trigger_json, run.node_run_json, run.retried_run_id,
     run.started_at, run.person_wait_since, run.person_wait_ms, context.execution_root,
     workspace.repo_mount_id, mount.project_id, COALESCE(receipt.own_folder, 0),
-    run.sandbox_background_browser
+    run.sandbox_background_browser, mount.place
   FROM workflow_runs AS run
   LEFT JOIN workflow_run_receipts AS receipt ON receipt.workflow_run_id = run.id
   LEFT JOIN run_execution_contexts AS context
@@ -327,6 +329,7 @@ struct RunRow {
     started_at: WireInstant,
     person_wait: RunPersonWait,
     execution_root: Option<PathBuf>,
+    mount_place: Option<sidekicks_contracts::place::Place>,
     repo_mount_id: Option<RepoMountId>,
     project_id: Option<ProjectId>,
     own_folder: bool,
@@ -683,6 +686,14 @@ fn read_session_runs(
                     row.project_id.or(session_project)
                 },
                 working_folder,
+                place: if row.repo_mount_id.is_some() {
+                    row.mount_place.clone()
+                } else {
+                    session.place.clone()
+                },
+                guest_folder: (row.execution_root.is_none()
+                    && (row.own_folder || session.working_folder.is_none()))
+                .then(Arc::default),
                 is_bound: row.execution_root.is_some(),
                 provider: row.provider.clone(),
                 redaction: Arc::new(RunRedaction::new(&[])),
@@ -760,6 +771,7 @@ fn run_row(row: &Row<'_>) -> rusqlite::Result<RunRow> {
         repo_mount_id: optional_text_column(row, 12, |text| RepoMountId::new(&text))?,
         project_id: optional_text_column(row, 13, |text| ProjectId::new(&text))?,
         own_folder: row.get(14)?,
+        mount_place: place_column(row, 16)?,
     })
 }
 

@@ -245,11 +245,13 @@ impl CloudMethods {
             && driver.requires_github_remote()
         {
             let found = match &folder.repository {
-                Some(repository) if repository.vcs_type == VcsType::Git => {
-                    has_github_remote(&repository.repository_root)
-                        .await
-                        .map_err(internal)?
-                }
+                Some(repository) if repository.vcs_type == VcsType::Git => has_github_remote(
+                    &self.bring_back.git,
+                    folder.place.as_ref(),
+                    &repository.repository_root,
+                )
+                .await
+                .map_err(internal)?,
                 _ => false,
             };
             if !found {

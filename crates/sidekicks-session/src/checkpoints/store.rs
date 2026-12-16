@@ -235,7 +235,7 @@ pub mod shadows;
 pub mod uncovered;
 
 /// The daemon-minted id of one command window, which its open and its close name.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct CommandWindowId(UuidTextForm);
 
 impl CommandWindowId {
@@ -334,7 +334,7 @@ pub struct StoredCheckpoint {
 }
 
 /// One change a turn recorded to a path: which leg saw it and what was kept of the path before.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct CheckpointVersion {
     /// The path changed.
     pub path: FilesystemPath,
@@ -352,7 +352,7 @@ pub struct CheckpointVersion {
 }
 
 /// A version as its row holds it, with the checkpoint it belongs to and its order there.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct StoredCheckpointVersion {
     /// The checkpoint it belongs to.
     pub checkpoint_id: SnapshotId,

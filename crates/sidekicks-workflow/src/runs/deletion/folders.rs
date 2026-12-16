@@ -26,7 +26,14 @@ impl WorkflowRunDeletion {
         {
             tracing::warn!(%run_key, ?reason, %error, "the run's snapshot refs could not be pruned before folder removal");
         }
-        remove_captured_run_folder(self.snapshots.packing(), folder).await
+        remove_captured_run_folder(
+            self.snapshots.packing(),
+            folder,
+            run.place.as_ref(),
+            run.definition_id,
+            run.workflow_run_id,
+        )
+        .await
     }
 }
 
@@ -62,7 +69,19 @@ pub(crate) async fn remove_run_folder(folder: PathBuf) -> Result<(), (PathBuf, i
 pub async fn remove_captured_run_folder(
     packing: &CapturePacking,
     folder: PathBuf,
+    place: Option<&sidekicks_contracts::place::Place>,
+    definition: sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId,
+    run: sidekicks_contracts::workflow::run::id::WorkflowRunId,
 ) -> Result<(), (PathBuf, io::Error)> {
+    if let Some(place) = sidekicks_workspace::wsl::distribution_place(place) {
+        sidekicks_platforms::wsl::request::<()>(
+            packing.spawner(),
+            place,
+            &crate::wsl::Request::RemoveFolder(definition, run),
+        )
+        .await
+        .map_err(|error| (folder.clone(), error))?;
+    }
     let _held = packing
         .hold_owner_folders(&folder)
         .await

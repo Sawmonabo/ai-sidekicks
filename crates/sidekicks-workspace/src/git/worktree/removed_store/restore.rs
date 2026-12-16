@@ -20,16 +20,19 @@ use super::rows::{
     mark_restored_statement, query_is_uncleaned_retired_at, query_project_mount,
 };
 use super::{RemovedWorktreeStore, RemovedWorktreeStoreError, put_back_copy};
+use crate::git::worktree::copies::{self, Row, Task, exchange};
 use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::kept_copy::held_work::{HeldWorkSubject, log_landed_late};
 use crate::git::worktree::kept_copy::{KEPT_TREE_ENTRY, RowWriteError};
 use crate::git::worktree::put_back::branch::{PutBackBranchInput, choose_put_back_branch};
 use crate::git::worktree::put_back::{
-    PlacedPutBack, PutBackAtFreeNameInput, PutBackMark, PutBackMarks,
+    PlacedPutBack, PutBackAtFreeNameInput, PutBackBranch, PutBackMark, PutBackMarks, PutBackTools,
     put_worktree_back_at_free_name,
 };
 use crate::git::worktree::service::RestoredWorktree;
+use crate::git::worktree::tree_records::hold_records_in;
 use crate::git::worktree::tree_records::read_tree_git_id;
+use crate::wsl::distribution_place;
 
 // A project mount that records no git common folder, so no put-back can know its repository.
 #[derive(Debug, thiserror::Error)]
@@ -38,8 +41,10 @@ struct MountWithoutRepository {
     mount_id: RepoMountId,
 }
 
-// The tree put back as its row records it.
-struct RecordedPutBack {
+/// A completed put-back, returned only once its live tree is recorded.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct RecordedPutBack {
+    on_new_branch: bool,
     worktree_id: WorktreeId,
     fs_root: FilesystemPath,
     branch: GitRefName,
@@ -100,7 +105,7 @@ impl RemovedWorktreeStore {
             return Ok(refused(WorktreeRestoreRefusal::ProjectNotAttached {}));
         };
         let canonical_root = Path::new(mount.canonical_root.as_str());
-        if !tokio::fs::try_exists(canonical_root)
+        if !copies::exists(&self.deps.git, mount.place.as_ref(), canonical_root)
             .await
             .map_err(RemovedWorktreeStoreError::failed)?
             || !self.is_same_repository(&kept, &mount).await?
@@ -112,9 +117,13 @@ impl RemovedWorktreeStore {
         // A leftover's files went into its unreadable tree when the first put-back renamed them
         // there.
         let kept_folder = Path::new(kept.kept_path.as_str());
-        if !tokio::fs::try_exists(kept_folder.join(KEPT_TREE_ENTRY))
-            .await
-            .map_err(RemovedWorktreeStoreError::failed)?
+        if !copies::exists(
+            &self.deps.git,
+            kept.place.as_ref(),
+            &crate::wsl::join(kept.place.as_ref(), kept_folder, KEPT_TREE_ENTRY),
+        )
+        .await
+        .map_err(RemovedWorktreeStoreError::failed)?
         {
             return Ok(refused(WorktreeRestoreRefusal::KeptTreeMissing {}));
         }
@@ -124,52 +133,43 @@ impl RemovedWorktreeStore {
             }));
         };
         let tools = self.put_back_tools(mount.place.as_ref());
-        let original_path = Path::new(kept.original_path.as_str());
-        let choice = choose_put_back_branch(
-            tools,
-            PutBackBranchInput {
-                removed_worktree_id: &kept.removed_worktree_id,
-                branch: kept.branch.as_str(),
-                is_on_branch: kept.is_on_branch,
-                head_commit: &kept.head_commit,
-                kept_folder,
-                record_folder: Path::new(kept.record_folder.as_str()),
-                original_path,
-                canonical_root,
-                common_folder,
-            },
-        )
-        .await
-        .map_err(RemovedWorktreeStoreError::failed)?;
-        let copy = put_back_copy(&kept);
         let marks = KeptCopyPutBackMarks {
             store: self,
             kept: &kept,
         };
-        let placed = put_worktree_back_at_free_name(
-            tools,
-            PutBackAtFreeNameInput {
-                kept_folder,
-                original_path,
-                branch: kept.branch.as_str(),
-                canonical_root,
-                common_folder,
-                choice: &choice,
-                copy: &copy,
-            },
-            &marks,
-        )
-        .await
-        .map_err(RemovedWorktreeStoreError::failed)?;
-        let recorded = match self.record_put_back(&kept, &mount, &placed).await {
-            Ok(recorded) => recorded,
-            Err(failure) => {
-                let undo_failures = placed.undo(tools, &marks).await.err().into_iter().collect();
-                return Err(RemovedWorktreeStoreError::failed(CleanupFailures::new(
-                    failure,
-                    undo_failures,
-                    "recording the put-back tree",
-                )));
+        let recorded = if let Some(distribution) = distribution_place(mount.place.as_ref()) {
+            let _records = hold_records_in(&self.deps.git, mount.place.as_ref(), common_folder)
+                .await
+                .map_err(RemovedWorktreeStoreError::failed)?;
+            exchange(
+                self,
+                distribution,
+                Task::Restore(Box::new((kept.clone(), mount.clone()))),
+                Row::Restoring(&marks, &mount),
+            )
+            .await
+            .map_err(RemovedWorktreeStoreError::failed)?
+        } else {
+            let placed = place_kept_tree(tools, &kept, &mount, &marks).await?;
+            match self
+                .record_put_back(
+                    &kept,
+                    &mount,
+                    &placed.target_folder,
+                    placed.new_branch.as_ref(),
+                )
+                .await
+            {
+                Ok(recorded) => recorded,
+                Err(failure) => {
+                    let undo_failures =
+                        placed.undo(tools, &marks).await.err().into_iter().collect();
+                    return Err(RemovedWorktreeStoreError::failed(CleanupFailures::new(
+                        failure,
+                        undo_failures,
+                        "recording the put-back tree",
+                    )));
+                }
             }
         };
         self.delete_restored_copy_later(removed_worktree_id, recorded.fs_root.clone());
@@ -177,29 +177,28 @@ impl RemovedWorktreeStore {
             worktree_id: recorded.worktree_id,
             path: recorded.fs_root,
             branch: recorded.branch,
-            on_new_branch: placed.new_branch.is_some(),
+            on_new_branch: recorded.on_new_branch,
         })
     }
 
-    // Records the tree put back, with git's id for it, in the write that links the kept copy to it
-    // and clears its mark.
-    async fn record_put_back(
+    /// Links the live worktree to the copy and clears the recovery mark in one write.
+    pub(crate) async fn record_put_back(
         &self,
         kept: &RemovedWorktreeRow,
         mount: &KeptCopyMount,
-        placed: &PlacedPutBack,
+        target_folder: &Path,
+        new_branch: Option<&PutBackBranch>,
     ) -> Result<RecordedPutBack, RemovedWorktreeStoreError> {
-        let branch = match &placed.new_branch {
+        let branch = match new_branch {
             Some(new_branch) => GitRefName::new(new_branch.name.clone())
                 .map_err(RemovedWorktreeStoreError::failed)?,
             None => kept.branch.clone(),
         };
-        let fs_root = FilesystemPath::new(placed.target_folder.to_string_lossy().into_owned())
+        let fs_root = FilesystemPath::new(target_folder.to_string_lossy().into_owned())
             .map_err(RemovedWorktreeStoreError::failed)?;
-        let git_worktree_id =
-            read_tree_git_id(&self.deps.git, mount.place.as_ref(), &placed.target_folder)
-                .await
-                .map_err(RemovedWorktreeStoreError::failed)?;
+        let git_worktree_id = read_tree_git_id(&self.deps.git, mount.place.as_ref(), target_folder)
+            .await
+            .map_err(RemovedWorktreeStoreError::failed)?;
         let worktree_id = self
             .deps
             .worktrees
@@ -224,6 +223,7 @@ impl RemovedWorktreeStore {
             .await
             .map_err(RemovedWorktreeStoreError::failed)?;
         Ok(RecordedPutBack {
+            on_new_branch: new_branch.is_some(),
             worktree_id,
             fs_root,
             branch,
@@ -253,27 +253,80 @@ impl RemovedWorktreeStore {
     }
 }
 
+/// Chooses the branch and places the tree on the filesystem where its repository lives.
+pub(crate) async fn place_kept_tree(
+    tools: PutBackTools<'_>,
+    kept: &RemovedWorktreeRow,
+    mount: &KeptCopyMount,
+    marks: &impl PutBackMarks,
+) -> Result<PlacedPutBack, RemovedWorktreeStoreError> {
+    let canonical_root = Path::new(mount.canonical_root.as_str());
+    let common_folder = mount.common_folder.as_deref().ok_or_else(|| {
+        RemovedWorktreeStoreError::failed(MountWithoutRepository { mount_id: mount.id })
+    })?;
+    let kept_folder = Path::new(kept.kept_path.as_str());
+    let original_path = Path::new(kept.original_path.as_str());
+    let choice = choose_put_back_branch(
+        tools,
+        PutBackBranchInput {
+            removed_worktree_id: &kept.removed_worktree_id,
+            branch: kept.branch.as_str(),
+            is_on_branch: kept.is_on_branch,
+            head_commit: &kept.head_commit,
+            kept_folder,
+            record_folder: Path::new(kept.record_folder.as_str()),
+            original_path,
+            canonical_root,
+            common_folder,
+        },
+    )
+    .await
+    .map_err(RemovedWorktreeStoreError::failed)?;
+    let copy = put_back_copy(kept);
+    put_worktree_back_at_free_name(
+        tools,
+        PutBackAtFreeNameInput {
+            kept_folder,
+            original_path,
+            branch: kept.branch.as_str(),
+            canonical_root,
+            common_folder,
+            choice: &choice,
+            copy: &copy,
+        },
+        marks,
+    )
+    .await
+    .map_err(RemovedWorktreeStoreError::failed)
+}
+
 /// The kept copy's row as a put-back reads and marks it.
-pub(super) struct KeptCopyPutBackMarks<'a> {
+pub(crate) struct KeptCopyPutBackMarks<'a> {
     /// The store whose writer marks the row.
-    pub(super) store: &'a RemovedWorktreeStore,
+    pub(crate) store: &'a RemovedWorktreeStore,
     /// The row as the put-back read it.
-    pub(super) kept: &'a RemovedWorktreeRow,
+    pub(crate) kept: &'a RemovedWorktreeRow,
+}
+
+impl KeptCopyPutBackMarks<'_> {
+    /// A retired tree continues to own its old folder until cleanup completes.
+    pub(crate) async fn is_claimed(
+        &self,
+        folder: &Path,
+    ) -> Result<bool, RemovedWorktreeStoreError> {
+        let stored_folder = folder.to_string_lossy().into_owned();
+        let place = self.kept.place.clone();
+        self.store
+            .read(move |connection| {
+                query_is_uncleaned_retired_at(connection, place.as_ref(), &stored_folder)
+            })
+            .await
+    }
 }
 
 impl PutBackMarks for KeptCopyPutBackMarks<'_> {
-    // A folder on disk, or one a retired tree's cleanup still owns, which would take a tree put
-    // back there for its own.
     async fn is_folder_taken(&self, folder: &Path) -> Result<bool, Box<dyn Error + Send + Sync>> {
-        let stored_folder = folder.to_string_lossy().into_owned();
-        if self
-            .store
-            .read(move |connection| query_is_uncleaned_retired_at(connection, &stored_folder))
-            .await?
-        {
-            return Ok(true);
-        }
-        Ok(tokio::fs::try_exists(folder).await?)
+        Ok(self.is_claimed(folder).await? || tokio::fs::try_exists(folder).await?)
     }
 
     async fn write(&self, mark: &PutBackMark) -> Result<(), RowWriteError> {

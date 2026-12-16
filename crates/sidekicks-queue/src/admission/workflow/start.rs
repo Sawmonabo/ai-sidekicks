@@ -9,7 +9,6 @@ use sidekicks_contracts::agent::definition::ToolName;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::queued::WorkflowAgentOpening;
 use sidekicks_contracts::session::id::SessionId;
@@ -69,11 +68,18 @@ impl QueueAdmission {
                 .collect()
         });
         let working_folder = PathBuf::from(opening.working_folder.as_str());
-        check_agent_tools(&self.deps.providers, agent, session, &working_folder)
-            .await
-            .map_err(|error| AgentStepRefusal(error.into_step_error()))?;
+        check_agent_tools(
+            &self.deps.pool,
+            &self.deps.providers,
+            agent,
+            session,
+            &working_folder,
+        )
+        .await
+        .map_err(|error| AgentStepRefusal(error.into_step_error()))?;
         super::tools::prepare(
             &self.deps.pool,
+            session_id,
             agent,
             &mut session.callback_tools,
             opening,

@@ -28,7 +28,8 @@ use sidekicks_store::database::stored_column::{optional_text_column, text_column
 use sidekicks_store::database::writer::WriteError;
 use strum::VariantArray;
 
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::folder_key;
+use crate::git::process::GitRunner;
 use crate::git::worktree::schema::BRANCH_RELEASING_STATE_LIST;
 use crate::trust_envelope::is_contained_within;
 
@@ -68,6 +69,8 @@ pub(crate) struct AttachedMountRow {
 /// One run context whose run has not ended, as [`read_unreleased_runs`] reads it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UnreleasedRunRow {
+    /// The disk of the run's workspace.
+    place: Option<Place>,
     /// The session the run belongs to.
     pub(crate) session_id: SessionId,
     /// The workspace the run is bound in: its session's own, or a workflow run's own.
@@ -79,15 +82,24 @@ pub struct UnreleasedRunRow {
 }
 
 impl UnreleasedRunRow {
-    /// Whether the run works in the tree `worktree_id`, whose folder `canonical_folder_path`
+    /// Whether the run works in the tree `worktree_id`, whose folder `folder_key`
     /// resolved to `tree_key`: its context names the tree, or its root resolved is the tree's
     /// folder or inside it. The one test a tree's removal refuses on and its sweep passes over a
     /// session for. Fails when the run's root cannot be resolved.
-    pub async fn is_in_tree(&self, worktree_id: WorktreeId, tree_key: &Path) -> io::Result<bool> {
+    pub async fn is_in_tree(
+        &self,
+        git: &GitRunner,
+        place: Option<&Place>,
+        worktree_id: WorktreeId,
+        tree_key: &Path,
+    ) -> io::Result<bool> {
         if self.worktree_id == Some(worktree_id) {
             return Ok(true);
         }
-        let root_key = canonical_folder_path(Path::new(self.execution_root.as_str())).await?;
+        if self.place.as_ref() != place {
+            return Ok(false);
+        }
+        let root_key = folder_key(git, place, Path::new(self.execution_root.as_str())).await?;
         Ok(is_contained_within(&root_key, tree_key))
     }
 }
@@ -296,12 +308,16 @@ pub(crate) fn transition_statement(
 /// resolved-path test over [`read_unreleased_runs`].
 pub(crate) const UNRELEASED_RUN_IN_WORKTREE_SQL: &str = "SELECT run.session_id
     FROM worktrees
+    JOIN repo_mounts AS tree_mount ON tree_mount.id = worktrees.repo_mount_id
     JOIN run_execution_contexts AS run
       ON run.worktree_id = worktrees.id
       OR run.execution_root = worktrees.fs_root
       OR substr(run.execution_root, 1, length(worktrees.fs_root) + 1)
          IN (worktrees.fs_root || '/', worktrees.fs_root || '\\')
+    JOIN workspaces AS workspace ON workspace.id = run.workspace_id
+    JOIN repo_mounts AS running_mount ON running_mount.id = workspace.repo_mount_id
    WHERE worktrees.id = @worktree_id
+     AND tree_mount.place IS running_mount.place
      AND run.released_at IS NULL
    ORDER BY run.created_at ASC
    LIMIT 1";
@@ -312,10 +328,13 @@ pub const UNRELEASED_RUNS_STATEMENT_CAPACITY: usize = 1;
 
 // Every run context whose run has not ended, oldest first, for a resolved-path comparison; its
 // columns are `UnreleasedRunRow`'s, in order.
-const UNRELEASED_RUNS_SQL: &str = "SELECT session_id, workspace_id, worktree_id, execution_root
-    FROM run_execution_contexts
-   WHERE released_at IS NULL
-   ORDER BY created_at ASC, run_id ASC";
+const UNRELEASED_RUNS_SQL: &str =
+    "SELECT run.session_id, run.workspace_id, run.worktree_id, run.execution_root,mount.place
+    FROM run_execution_contexts AS run
+    JOIN workspaces AS workspace ON workspace.id = run.workspace_id
+    JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
+   WHERE run.released_at IS NULL
+   ORDER BY run.created_at ASC, run.run_id ASC";
 
 /// Every run context whose run has not ended, oldest first, each tested against a tree with
 /// [`UnreleasedRunRow::is_in_tree`]. Fails when the rows cannot be read.
@@ -324,6 +343,7 @@ pub fn read_unreleased_runs(connection: &Connection) -> rusqlite::Result<Vec<Unr
         .prepare_cached(UNRELEASED_RUNS_SQL)?
         .query_map([], |row| {
             Ok(UnreleasedRunRow {
+                place: sidekicks_store::database::stored_column::place_column(row, 4)?,
                 session_id: text_column(row, 0, |text| SessionId::new(&text))?,
                 workspace_id: text_column(row, 1, |text| WorkspaceId::new(&text))?,
                 worktree_id: optional_text_column(row, 2, |text| WorktreeId::new(&text))?,

@@ -142,7 +142,7 @@ export type TrustStatementSignature =
       deviceId: DeviceId;
       /**
        * The signature over the canonical bytes, standard base64. P-256: the 64-byte `r ‖ s`
-       * (CryptoKit's `rawRepresentation`, WebCrypto's form).
+       * (`CryptoKit`'s `rawRepresentation`, `WebCrypto`'s form).
        */
       signature: string;
     }

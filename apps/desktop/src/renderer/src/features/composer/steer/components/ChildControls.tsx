@@ -160,6 +160,7 @@ export function ChildControls(props: ChildConversationProps): React.JSX.Element 
           sessionStore={sessionStore}
           clock={clock}
           childHandle={child.childHandle}
+          agent={child.kind === "run" ? { id: child.agentId, bridge } : undefined}
           agentName={child.head.agentName}
           dispatcher={dispatcher}
           draftStore={draftStore}

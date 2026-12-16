@@ -4,6 +4,7 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { ShipStrip } from "../../acts/components/ShipStrip.js";
 import { createComparisonRead } from "../read-model.js";
 import { ComparisonChanges } from "./ComparisonChanges.js";
 
@@ -32,10 +33,13 @@ export function CheckoutReview({
       ),
   );
   return (
-    <ComparisonChanges
-      state={state}
-      readAgain={() => read.refresh("user-request")}
-      empty="Nothing to review"
-    />
+    <div className="meridian-diff-pane">
+      <ComparisonChanges
+        state={state}
+        readAgain={() => read.refresh("user-request")}
+        empty="nothing to review"
+      />
+      <ShipStrip key={session.sessionId} bridge={bridge} session={session} />
+    </div>
   );
 }

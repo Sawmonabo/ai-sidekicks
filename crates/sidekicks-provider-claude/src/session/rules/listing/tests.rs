@@ -1,27 +1,13 @@
 use std::fs;
 
 use serde_json::json;
-use sidekicks_contracts::provider::settings::rules::{
-    ProviderStandingRuleRevokeOutcome, ProviderStandingRuleScope,
-};
+use sidekicks_contracts::provider::settings::rules::ProviderStandingRuleScope;
 
-use sidekicks_provider::driver::schema::schema_parts;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-use sidekicks_store::database::writer::test_file::TestDatabase;
-use sidekicks_workspace::project::records::PROJECT_RECORDS_STATEMENT_CAPACITY;
-use sidekicks_workspace::test_rows::{project_and_mount_rows, workspace_mount_id};
+use super::{Attribution, Report, RuleRefusal};
 
-use super::{
-    ClaudeRuleHome, ClaudeRuleListingSources, ClaudeRuleProject, list_claude_standing_rules,
-    revoke_claude_standing_rule,
-};
-use crate::mcp::config::trust::sync_claude_project_trust;
-use crate::session::rules::ClaudeRulesError;
-
-// The repository grant follows attachment in the account home. Revoking a personal rule
-// leaves every other byte alone and a managed rule cannot be revoked.
+// Claude Code reports which rules apply. Only the editable row's own file may change.
 #[tokio::test]
-async fn rules_follow_account_trust_and_revokes_leave_managed_settings_alone() {
+async fn revokes_keep_other_rules_and_managed_settings_intact() {
     let scratch = tempfile::tempdir().expect("a scratch folder");
     let managed_folder = scratch.path().join("managed");
     let person_folder = scratch.path().join("person");
@@ -39,42 +25,25 @@ async fn rules_follow_account_trust_and_revokes_leave_managed_settings_alone() {
         ),
     )
     .expect("the person's settings are written");
-    let environment = [(
-        "CLAUDE_CONFIG_DIR".to_owned(),
-        person_folder.display().to_string(),
-    )];
-    let account = scratch.path().join("accounts").join("one");
-    let config = account.join(".claude.json");
-    let folder = scratch.path().join("project");
-    let project = workspace_mount_id();
-    fs::create_dir_all(&account).expect("the account folder is made");
-    fs::create_dir_all(folder.join(".claude")).expect("the project folder is made");
-    fs::write(
-        folder.join(".claude/settings.json"),
-        json!({"permissions":{"allow":["Bash(pwd)"]}}).to_string(),
-    )
-    .expect("the repository's allow is written");
-    let sources = ClaudeRuleListingSources {
-        managed_settings_folder: Some(&managed_folder),
-        person: ClaudeRuleHome {
-            home: scratch.path(),
-            environment: &environment,
-        },
-        account_config: &config,
-        projects: &[ClaudeRuleProject {
-            repo_mount_id: project,
-            folder: &folder,
-        }],
-        place: None,
+    let report: Report = serde_json::from_value(json!({
+        "home": scratch.path(),
+        "person": person_settings,
+        "rules": [
+            {"source": "policySettings", "rule": "Bash(curl:*)", "behavior": "deny", "editability": "readonly"},
+            {"source": "userSettings", "rule": "Bash(mkdir:*)", "behavior": "allow", "editability": "persistent"},
+            {"source": "userSettings", "rule": "Bash(ls:*)", "behavior": "allow", "editability": "persistent"},
+            {"source": "userSettings", "rule": "Bash(pwd)", "behavior": "allow", "editability": "persistent", "notInEffect": true}
+        ],
+        "sandbox": []
+    })).expect("the reported rules");
+    let files = Attribution {
+        managed: vec![(
+            managed_settings.clone(),
+            serde_json::from_str(&managed_before).expect("managed settings"),
+        )],
+        ..Attribution::default()
     };
-    let database = TestDatabase::new(schema_parts());
-    let rows = (database.opener())().expect("the database opens");
-    let pool = DatabaseReadPool::new(database.path(), PROJECT_RECORDS_STATEMENT_CAPACITY);
-    let sync = || sync_claude_project_trust(&pool, scratch.path(), &account, &environment);
-    sync().await.expect("no project was attached");
-    let rules = list_claude_standing_rules(&sources)
-        .await
-        .expect("the settings files read");
+    let rules = report.list_from(&files, None).await.expect("listed").rules;
     let scopes: Vec<_> = rules
         .iter()
         .map(|rule| (rule.text.as_str(), rule.scope.clone()))
@@ -91,51 +60,19 @@ async fn rules_follow_account_trust_and_revokes_leave_managed_settings_alone() {
         ]
     );
 
-    for statement in project_and_mount_rows(project.text().as_str(), None) {
-        rows.execute_batch(&statement)
-            .expect("the project is attached");
-    }
-    rows.execute(
-        "UPDATE repo_mounts SET canonical_root = ?1",
-        [folder.to_string_lossy()],
-    )
-    .expect("the project holds the folder");
-    sync().await.expect("the account takes the grant");
-    let attached = list_claude_standing_rules(&sources)
-        .await
-        .expect("the trusted rules read");
-    assert_eq!(
-        attached.last().expect("the project rule").text.as_str(),
-        "Bash(pwd)"
-    );
-    assert!(!person_folder.join(".claude.json").exists());
-
-    rows.execute("UPDATE repo_mounts SET state = 'detached'", [])
-        .expect("the project is removed");
-    sync().await.expect("the account drops the grant");
-    assert_eq!(
-        list_claude_standing_rules(&sources)
-            .await
-            .expect("the remaining rules read"),
-        rules
-    );
-
-    let refusal = revoke_claude_standing_rule(&sources, &rules[0].rule_id)
-        .await
-        .expect_err("a managed rule is not revoked");
-    let revoked = revoke_claude_standing_rule(&sources, &rules[1].rule_id)
+    assert!(matches!(
+        report.list_from(&files, Some(&rules[0].rule_id)).await,
+        Err(RuleRefusal::Uneditable)
+    ));
+    let revoked = report
+        .list_from(&files, Some(&rules[1].rule_id))
         .await
         .expect("the person's rule is revoked");
-
-    assert!(
-        matches!(refusal, ClaudeRulesError::RuleInUneditedFile { .. }),
-        "{refusal:?}"
-    );
     assert_eq!(
         fs::read_to_string(managed_settings).expect("the managed settings read again"),
         managed_before
     );
-    assert_eq!(revoked, ProviderStandingRuleRevokeOutcome::Revoked);
+    assert!(revoked.revoked);
     assert_eq!(
         fs::read_to_string(person_settings).expect("the person's settings read again"),
         "{\n  \"permissions\": {\"allow\": [\"Bash(ls:*)\"]},\n  \"model\": \"x\"\n}\n",

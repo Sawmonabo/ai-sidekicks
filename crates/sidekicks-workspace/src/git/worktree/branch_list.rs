@@ -28,7 +28,7 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::database::stored_column::{place_column, text_column};
 
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::folder_key;
 use crate::git::process::{GitError, GitRunner};
 use crate::git::worktree::fetch::read_counts_as_of;
 use crate::git::worktree::reads::{
@@ -148,7 +148,7 @@ impl BranchListReader {
         let mut app_tree_by_folder = HashMap::new();
         for (worktree_id, folder) in rows.live_worktrees {
             app_tree_by_folder.insert(
-                canonical_folder_path(&folder)
+                folder_key(git, place, &folder)
                     .await
                     .map_err(BranchListError::Folder)?,
                 worktree_id,
@@ -160,7 +160,7 @@ impl BranchListReader {
                 Some(folder) => Some(BranchHolder {
                     worktree_id: app_tree_by_folder
                         .get(
-                            &canonical_folder_path(folder)
+                            &folder_key(git, place, folder)
                                 .await
                                 .map_err(BranchListError::Folder)?,
                         )

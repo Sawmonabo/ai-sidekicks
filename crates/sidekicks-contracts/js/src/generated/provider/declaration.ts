@@ -149,6 +149,10 @@ export type ProviderRow =
        */
       line?: string;
       /**
+       * Whether this action starts through the terminal plugin method.
+       */
+      isTerminalPlugin: boolean;
+      /**
        * The words its runs and failures read in.
        */
       words: ProviderActionWords;

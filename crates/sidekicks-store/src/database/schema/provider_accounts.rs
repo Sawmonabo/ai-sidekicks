@@ -42,6 +42,8 @@ CREATE TABLE provider_accounts (
   -- The daemon builds each spawn environment from this path and never inherits ambient provider
   -- credentials.
   credential_home_path      TEXT NOT NULL,
+  -- Every distribution with a local configuration folder, in order of first use.
+  distribution_homes        TEXT NOT NULL DEFAULT '[]' CHECK(json_valid(distribution_homes)),
   -- Starts at 1 and is bumped at every credential-home transition; below 1 a reading would sort
   -- before the account it describes.
   credential_generation     INTEGER NOT NULL DEFAULT 1 CHECK(credential_generation >= 1),

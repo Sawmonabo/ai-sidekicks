@@ -49,7 +49,7 @@ use crate::input_lookup::ShellInputLookup;
 use crate::integration::injection::{ShellMarkNonce, ShellStartupFolders};
 use crate::list::ShellListFollowers;
 use crate::orphan::guard::OrphanGuard;
-use crate::orphan::nonce_search::find_processes_carrying_nonces;
+use crate::orphan::nonce_search::is_carried;
 use crate::output::screen::{ShellScreenAppearance, cut_title};
 use crate::output::stream::ShellOutputEnd;
 use crate::record::{ShellRecord, ShellRecordDeps};
@@ -58,7 +58,7 @@ use crate::resize::{ShellResizeError, ShellSize};
 use crate::start::SHELL_TERMINAL_PROGRAM;
 use crate::write::run_command::{CommandShell, ShellRunRequest, ShellRunStart, start_run_command};
 
-mod end;
+pub(crate) mod end;
 mod open;
 mod output;
 
@@ -99,8 +99,8 @@ pub struct ShellTableDeps {
     pub read_working_folder: ReadSessionWorkingFolder,
     /// Reads what a shell takes from the machine's settings file.
     pub read_shell_settings: ReadShellSettings,
-    /// The login shell's environment captured at the daemon's start.
-    pub base_environment: Vec<(String, String)>,
+    /// The current login environment.
+    pub base_environment: sidekicks_platforms::LoginEnvironment,
     /// The names a person's row may not set.
     pub reserved_names: Arc<ReservedEnvironmentNames>,
     /// The variables each provider reads as the screen-reader switch.
@@ -478,11 +478,7 @@ impl TableShared {
         let Some(spawn_nonce) = spawn_nonce else {
             return;
         };
-        let searched = spawn_nonce.clone();
-        let carried = tokio::task::spawn_blocking(move || {
-            !find_processes_carrying_nonces(&HashSet::from([searched.as_str()])).is_empty()
-        })
-        .await;
+        let carried = is_carried(spawn_nonce.clone()).await;
         match carried {
             Ok(true) => {}
             Ok(false) => {

@@ -606,7 +606,7 @@ fn copy_message_hook(service: &CodexService) -> Result<Option<CodexHookRow>, Cod
     let dependencies = service.dependencies();
     let commands = read_terminal_service_hooks(
         dependencies.dispatches_hook_mode,
-        dependencies.session_shell_kind,
+        (dependencies.session_shell_kind)(),
     )
     .map_err(|error| CodexError::Transport {
         detail: "The daemon's hook commands could not be composed.".to_owned(),

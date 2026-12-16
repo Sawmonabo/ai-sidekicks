@@ -190,7 +190,27 @@ pub(crate) fn compose_claude_short_initialize_request(
         helper_depth: None,
         definitions: definitions.to_vec(),
     };
-    compose_claude_initialize_request(Some(&offered), &[], Vec::new())
+    compose_claude_initialize_request(Some(&offered), &[], Vec::new(), false)
+}
+
+impl ClaudeProcessLauncher {
+    /// Creates the empty working folder where the executable runs, in its path spelling.
+    pub(crate) async fn control_folder_for(
+        &self,
+        executable: &ResolvedProviderExecutable,
+    ) -> Result<PathBuf, ClaudeLaunchError> {
+        let Some(guest) = &executable.guest else {
+            return self.control_only_folder().await;
+        };
+        let folder = super::CLAUDE_CONTROL_ONLY_FOLDER
+            .iter()
+            .fold(guest.data.clone(), |path, name| path.join(name));
+        let folder = PathBuf::from(sidekicks_platforms::PathRules::NATIVE.posix_form(&folder));
+        tokio::fs::create_dir_all(guest.host_path(&folder))
+            .await
+            .map_err(ClaudeLaunchError::ControlOnlyFolder)?;
+        Ok(folder)
+    }
 }
 
 impl ClaudeShortProcess {
@@ -212,6 +232,7 @@ impl ClaudeShortProcess {
             crate::session_pack::apply_pack(pack, &mut arguments, &mut settings);
         }
         let launch = ClaudeProcessLaunch {
+            guest: executable.guest.clone(),
             start: executable.start.clone(),
             arguments,
             settings: ClaudeLaunchSettings::Daemon(Box::new(settings)),
@@ -240,6 +261,7 @@ impl ClaudeShortProcess {
     ) -> Result<Self, ClaudeLaunchError> {
         arguments.extend(["--resume".to_owned(), provider_session_id.clone()]);
         let launch = ClaudeProcessLaunch {
+            guest: executable.guest.clone(),
             start: executable.start.clone(),
             arguments,
             settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::short_process())),
@@ -293,7 +315,7 @@ impl ClaudeShortProcess {
     ) -> Result<Self, ClaudeLaunchError> {
         let working_folder = match working_folder {
             Some(folder) => folder,
-            None => launcher.control_only_folder().await?,
+            None => launcher.control_folder_for(executable).await?,
         };
         Self::start(
             launcher,
@@ -356,6 +378,7 @@ pub(super) async fn read_agent_memory_switch(
     let short = ClaudeShortProcess::launch(
         launcher,
         ClaudeProcessLaunch {
+            guest: executable.guest.clone(),
             start: executable.start.clone(),
             arguments,
             settings: ClaudeLaunchSettings::Daemon(Box::new(settings)),
@@ -515,7 +538,7 @@ pub(crate) async fn read_claude_model_catalog(
 ) -> Result<ClaudeModelCatalogReading, ClaudeLaunchError> {
     let working_folder = match draft.as_ref().and_then(|read| read.folder.clone()) {
         Some(folder) => folder,
-        None => launcher.control_only_folder().await?,
+        None => launcher.control_folder_for(executable).await?,
     };
     let arguments = compose_claude_catalog_arguments(
         draft
@@ -527,6 +550,7 @@ pub(crate) async fn read_claude_model_catalog(
     let short = ClaudeShortProcess::open(
         launcher,
         ClaudeProcessLaunch {
+            guest: executable.guest.clone(),
             start: executable.start.clone(),
             arguments,
             settings: ClaudeLaunchSettings::Daemon(Box::new(ClaudeSpawnSettings::model_catalog())),

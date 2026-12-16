@@ -1,322 +1,452 @@
-//! The standing rules Claude Code holds on this machine, read from its own settings files: the
-//! managed settings, the person's own settings file, which every account folder holds a copy of,
-//! and each attached project's shared and local ones. A rule is revoked by removing its one entry
-//! from the file it sits in, every other byte kept, the person's own file included, so the copy in
-//! every account folder follows; a managed rule is never revoked. A file that is absent holds
-//! nothing; one that is not a strict JSON object of the shape Claude Code reads is refused.
-
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the settings page's standing rule list and its revoke call these through the \
-                  driver"
-    )
-)]
+//! Claude Code supplies the active permissions. Settings files are opened only to identify the
+//! source within a tier and to remove one exact entry under its file lock.
 
 use std::collections::HashSet;
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
+use futures::future::BoxFuture;
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::settings::rules::{
-    ProviderStandingRule, ProviderStandingRuleId, ProviderStandingRuleRevokeOutcome,
-    ProviderStandingRuleScope,
+    ProviderIgnoredSettings, ProviderProtectedPath, ProviderRuleEffect, ProviderStandingRule,
+    ProviderStandingRuleId, ProviderStandingRuleRevokeOutcome, ProviderStandingRuleScope,
 };
-use sidekicks_contracts::provider::settings::{
-    PROVIDER_RULE_DECISION_MAX_LEN, PROVIDER_RULE_TEXT_MAX_LEN,
-};
-use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_platforms::PathRules;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::rules::{
+    ProviderRules, RuleFileRequest, RuleProject, RuleReading, RuleRefusal, RuleSources,
+};
+use sidekicks_provider::port::repository_reader::RepositoryReader;
 use sidekicks_provider::standing_rule_id::mint_standing_rule_id;
 
+use super::protected_paths::{SandboxDeny, deny_pattern};
 use super::{
-    CLAUDE_SHARED_SETTINGS_FILE, ClaudeRulesError, local_settings_path, refused,
-    remove_list_entries, settings_path,
+    CLAUDE_SHARED_SETTINGS_FILE, list_claude_local_settings_files, remove_list_entries,
+    settings_path,
 };
-use crate::mcp::config::trust::TRUST_MEMBER;
-use crate::mcp::config::{ClaudePersonConfigFiles, PROJECTS_MEMBER};
+use crate::DESCRIPTOR;
+use crate::delivery::requests::answers::{claude_project_folder, read_claude_repository};
+use crate::lifecycle::{ClaudeDriver, internal};
+use crate::session::hook_listing::pick_source_file;
 use crate::session::settings_file::{
-    ClaudeSettingsFileError, hold_settings_file, list_managed_settings_files,
-    read_claude_settings_json, refuse_unread_settings,
+    hold_settings_file, read_claude_managed_settings, read_claude_settings_files,
+};
+use crate::session::transport::control::{
+    LOCAL_SETTINGS_SOURCE, POLICY_SETTINGS_SOURCE, PROJECT_SETTINGS_SOURCE, USER_SETTINGS_SOURCE,
 };
 
-// The `permissions` lists a standing rule sits in, each named as Claude Code names its decision.
-const STANDING_RULE_LISTS: [&str; 3] = ["allow", "deny", "ask"];
-
-/// A Claude Code home the rules are read from: its folder and the environment a Claude Code
-/// process there starts in, whose `CLAUDE_CONFIG_DIR` can move its settings file.
-pub(crate) struct ClaudeRuleHome<'a> {
-    /// The home folder.
-    pub(crate) home: &'a Path,
-    /// The environment Claude Code starts in there.
-    pub(crate) environment: &'a [(String, String)],
+#[derive(Serialize, Deserialize)]
+pub(super) struct Report {
+    pub(super) home: PathBuf,
+    pub(super) person: PathBuf,
+    pub(super) place: Option<Place>,
+    pub(super) project: Option<RuleProject>,
+    pub(super) rules: Vec<Rule>,
+    pub(super) sandbox: Vec<SandboxDeny>,
 }
 
-/// One attached project and the folder its settings files are read at.
-pub(crate) struct ClaudeRuleProject<'a> {
-    /// The project.
-    pub(crate) repo_mount_id: RepoMountId,
-    /// The project's folder, which holds its `.claude` folder.
-    pub(crate) folder: &'a Path,
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub(super) struct Rule {
+    behavior: String,
+    source: String,
+    rule: String,
+    description: Option<Description>,
+    editability: String,
+    #[serde(default)]
+    not_in_effect: bool,
 }
 
-/// Where Claude Code's standing rules and protected paths are read, all in one place; the caller
-/// supplies every list.
-pub(crate) struct ClaudeRuleListingSources<'a> {
-    /// The folder of Claude Code's managed settings, which rank above every other file and hold
-    /// for every account and project; `None` where the system names none.
-    pub(crate) managed_settings_folder: Option<&'a Path>,
-    /// The person's own home, whose settings file holds their user-level rules.
-    pub(crate) person: ClaudeRuleHome<'a>,
-    /// The process's account config, where Claude Code records project trust.
-    pub(crate) account_config: &'a Path,
-    /// The attached projects.
-    pub(crate) projects: &'a [ClaudeRuleProject<'a>],
-    /// The place the files are in; absent on a computer without a WSL 2 distribution.
-    pub(crate) place: Option<&'a Place>,
+#[derive(Serialize, Deserialize)]
+struct Description {
+    prefix: String,
+    emphasis: Option<String>,
+    suffix: Option<String>,
 }
 
-// One listed rule with where its revoke edits it: the file it sits in and its list.
-struct ListedRule {
-    rule: ProviderStandingRule,
-    file: PathBuf,
-    list: &'static str,
+#[derive(Serialize, Deserialize, Default)]
+struct Listing {
+    rules: Vec<ProviderStandingRule>,
+    paths: Vec<ProviderProtectedPath>,
+    ignored: Vec<ProviderIgnoredSettings>,
+    revoked: bool,
 }
 
-// One settings file a standing rule can sit in, with its scope, none for a managed file.
-struct RuleFile {
-    scope: Option<ProviderStandingRuleScope>,
-    file: PathBuf,
-    accepts_allow: bool,
+#[derive(Serialize, Deserialize)]
+pub(super) enum Request {
+    Read(Report, Option<ProviderStandingRuleId>),
+    Project(super::project::Edit),
 }
 
-/// Every entry of `permissions.allow`, `deny` and `ask` in the managed settings, under no scope,
-/// the person's own settings file, read once for every account, and each project's shared and
-/// local ones, with repository grants only where Claude Code records trust. Fails if a file or
-/// the managed drop-in folder cannot be read, a file is not a strict JSON object of Claude Code's
-/// shape, or an entry does not fit the list.
-pub(crate) async fn list_claude_standing_rules(
-    sources: &ClaudeRuleListingSources<'_>,
-) -> Result<Vec<ProviderStandingRule>, ClaudeRulesError> {
-    Ok(list_rules(sources)
-        .await?
-        .into_iter()
-        .map(|listed| listed.rule)
-        .collect())
-}
-
-/// Removes the one rule `rule_id` names from its list in the file it sits in, every other entry
-/// and key kept; `AlreadyAbsent` when no listed rule has the id or the file no longer holds it.
-/// Fails as the listing fails, with `RuleInUneditedFile` for a rule of the managed settings, which
-/// the daemon never edits, or as the file cannot be edited or written.
-pub(crate) async fn revoke_claude_standing_rule(
-    sources: &ClaudeRuleListingSources<'_>,
-    rule_id: &ProviderStandingRuleId,
-) -> Result<ProviderStandingRuleRevokeOutcome, ClaudeRulesError> {
-    let Some(listed) = list_rules(sources)
-        .await?
-        .into_iter()
-        .find(|listed| &listed.rule.rule_id == rule_id)
-    else {
-        return Ok(ProviderStandingRuleRevokeOutcome::AlreadyAbsent);
-    };
-    if listed.rule.scope.is_none() {
-        return Err(ClaudeRulesError::RuleInUneditedFile { path: listed.file });
+impl ProviderRules for ClaudeDriver {
+    fn path_enforcement(&self) -> &'static str {
+        "Claude Code's deny rules hold at all five permission levels, bypass permissions included."
     }
-    let revoked = listed.rule.text.as_str();
-    let hold = hold_settings_file(&listed.file).await?;
-    if remove_list_entries(&hold, listed.list, |entry| entry == revoked).await? {
-        Ok(ProviderStandingRuleRevokeOutcome::Revoked)
-    } else {
-        Ok(ProviderStandingRuleRevokeOutcome::AlreadyAbsent)
+
+    fn rule_effect(&self) -> ProviderRuleEffect {
+        ProviderRuleEffect::NextToolCall
+    }
+
+    fn list_standing_rules(
+        &self,
+        sources: RuleSources,
+    ) -> BoxFuture<'_, Result<RuleReading<ProviderStandingRule>, DriverError>> {
+        Box::pin(async move {
+            let listing = self.list_rules(&sources, None, false).await?;
+            Ok(RuleReading {
+                rows: listing.rules,
+                ignored: listing.ignored,
+            })
+        })
+    }
+
+    fn revoke_standing_rule(
+        &self,
+        sources: RuleSources,
+        id: ProviderStandingRuleId,
+    ) -> BoxFuture<'_, Result<ProviderStandingRuleRevokeOutcome, DriverError>> {
+        Box::pin(async move {
+            let listing = self.list_rules(&sources, Some(&id), false).await?;
+            if !listing.revoked {
+                if !listing.ignored.is_empty() {
+                    return Err(RuleRefusal::Refused(
+                        "Claude Code could not read every settings file to confirm this revoke."
+                            .into(),
+                    )
+                    .into());
+                }
+                return Ok(ProviderStandingRuleRevokeOutcome::AlreadyAbsent);
+            }
+            let after = self.list_rules(&sources, None, false).await?;
+            if after.rules.iter().any(|rule| rule.rule_id == id) {
+                return Err(
+                    RuleRefusal::Refused("Claude Code still lists this rule.".into()).into(),
+                );
+            }
+            Ok(ProviderStandingRuleRevokeOutcome::Revoked)
+        })
+    }
+
+    fn list_protected_paths(
+        &self,
+        sources: RuleSources,
+    ) -> BoxFuture<'_, Result<RuleReading<ProviderProtectedPath>, DriverError>> {
+        Box::pin(async move {
+            let listing = self.list_rules(&sources, None, true).await?;
+            Ok(RuleReading {
+                rows: listing.paths,
+                ignored: listing.ignored,
+            })
+        })
     }
 }
 
-// Every rule of every rule file, each once.
-async fn list_rules(
-    sources: &ClaudeRuleListingSources<'_>,
-) -> Result<Vec<ListedRule>, ClaudeRulesError> {
-    let mut listed = Vec::new();
-    let mut listed_ids = HashSet::new();
-    for rule_file in rule_files(sources).await? {
-        let Some(settings) = read_strict_settings(&rule_file.file).await? else {
-            continue;
+impl ClaudeDriver {
+    async fn list_rules(
+        &self,
+        sources: &RuleSources,
+        revoke: Option<&ProviderStandingRuleId>,
+        paths: bool,
+    ) -> Result<Listing, DriverError> {
+        let mut listing = Listing::default();
+        let mut seen = HashSet::new();
+        // An account loads the person's settings copy. Pair projects with account homes first
+        // so the process sees the same project trust as a session.
+        let count = sources.projects.len().max(sources.accounts.len() + 1);
+        for index in 0..count {
+            let account = sources.accounts.get(index).or_else(|| {
+                if index > sources.accounts.len() {
+                    sources.accounts.first()
+                } else {
+                    None
+                }
+            });
+            let project = sources.projects.get(index);
+            let (report, ignored) = self.read_rules(sources, account, project, paths).await?;
+            for row in ignored {
+                if !listing.ignored.iter().any(|existing| {
+                    existing.file == row.file && existing.account_id == row.account_id
+                }) {
+                    listing.ignored.push(row);
+                }
+            }
+            let result: Listing = if let Some(guest) = &sources.guest {
+                RuleFileRequest::send(
+                    &sources.spawner,
+                    guest,
+                    DESCRIPTOR.provider_id(),
+                    &Request::Read(report, revoke.cloned()),
+                )
+                .await?
+            } else {
+                let repositories = self
+                    .sources
+                    .ports
+                    .repositories
+                    .require_port()
+                    .map_err(internal)?;
+                report.list(&**repositories, revoke).await?
+            };
+            if result.revoked {
+                return Ok(result);
+            }
+            listing.rules.extend(
+                result
+                    .rules
+                    .into_iter()
+                    .filter(|row| seen.insert(row.rule_id.clone())),
+            );
+            for path in result.paths {
+                if !listing.paths.contains(&path) {
+                    listing.paths.push(path);
+                }
+            }
+        }
+        Ok(listing)
+    }
+}
+
+type SettingsFiles = Vec<(PathBuf, Map<String, Value>)>;
+
+#[derive(Default)]
+struct Attribution {
+    managed: SettingsFiles,
+    local: SettingsFiles,
+    shared: Option<PathBuf>,
+}
+
+impl Report {
+    async fn attribution(
+        &self,
+        repositories: &dyn RepositoryReader,
+    ) -> Result<Attribution, RuleRefusal> {
+        let mut files = Attribution::default();
+        let references = |tier| {
+            self.rules.iter().any(|rule| rule.source == tier)
+                || self.sandbox.iter().any(|deny| deny.source == tier)
         };
-        let source_path = filesystem_path(&rule_file.file)?;
-        for list in STANDING_RULE_LISTS {
-            if list == "allow" && !rule_file.accepts_allow {
+        if references(POLICY_SETTINGS_SOURCE)
+            && let Some(folder) = DESCRIPTOR.managed_settings_folder()
+        {
+            let read = read_claude_managed_settings(&folder).await;
+            if read.failures.is_empty() {
+                files.managed = read.files;
+            }
+        }
+        if let Some(project) = &self.project {
+            let folder = &project.project_folder;
+            files.shared = Some(settings_path(folder, CLAUDE_SHARED_SETTINGS_FILE));
+            if references(LOCAL_SETTINGS_SOURCE) {
+                let reading = read_claude_repository(repositories, folder)
+                    .await
+                    .map_err(|error| RuleRefusal::Refused(error.to_string()))?;
+                let candidates = list_claude_local_settings_files(
+                    &claude_project_folder(folder, reading.as_ref()),
+                    &self.home,
+                    PathRules::NATIVE,
+                );
+                let read = read_claude_settings_files(candidates).await;
+                if read.failures.is_empty() {
+                    files.local = read.files;
+                }
+            }
+        }
+        Ok(files)
+    }
+
+    async fn list(
+        &self,
+        repositories: &dyn RepositoryReader,
+        revoke: Option<&ProviderStandingRuleId>,
+    ) -> Result<Listing, RuleRefusal> {
+        let files = self.attribution(repositories).await?;
+        self.list_from(&files, revoke).await
+    }
+
+    async fn list_from(
+        &self,
+        files: &Attribution,
+        revoke: Option<&ProviderStandingRuleId>,
+    ) -> Result<Listing, RuleRefusal> {
+        let mut result = Listing::default();
+        for rule in &self.rules {
+            if rule.not_in_effect {
                 continue;
             }
-            for text in read_string_list(&settings, &["permissions"], list, &rule_file.file)? {
-                let rule_id = mint_standing_rule_id(
-                    sources.place,
-                    &source_path,
-                    rule_file.scope.as_ref(),
-                    list,
-                    text,
-                );
-                if !listed_ids.insert(rule_id.clone()) {
-                    continue;
+            let Some(origin) = self.origin(files, &rule.source, |settings| {
+                holds(settings, &["permissions", &rule.behavior], &rule.rule)
+            })?
+            else {
+                continue;
+            };
+            let rule_id = mint_standing_rule_id(
+                self.place.as_ref(),
+                origin.file.as_ref(),
+                origin.scope.as_ref(),
+                &rule.behavior,
+                &rule.rule,
+            );
+            if Some(&rule_id) == revoke {
+                if rule.editability != "persistent" || origin.scope.is_none() {
+                    return Err(RuleRefusal::Uneditable);
                 }
-                listed.push(ListedRule {
-                    rule: ProviderStandingRule {
-                        rule_id,
-                        scope: rule_file.scope.clone(),
-                        place: sources.place.cloned(),
-                        source_path: source_path.clone(),
-                        decision: FreeFormText::<PROVIDER_RULE_DECISION_MAX_LEN>::new(
-                            list.to_owned(),
-                        )
-                        .expect("each list name is a short word"),
-                        text: rule_text(text, &rule_file.file)?,
-                    },
-                    file: rule_file.file.clone(),
-                    list,
-                });
+                let path = origin.file.as_ref().ok_or(RuleRefusal::Uneditable)?;
+                let hold = hold_settings_file(Path::new(path.as_str()))
+                    .await
+                    .map_err(|error| RuleRefusal::Refused(error.to_string()))?;
+                result.revoked =
+                    remove_list_entries(&hold, &rule.behavior, |entry| entry == rule.rule)
+                        .await
+                        .map_err(|error| RuleRefusal::Refused(error.to_string()))?;
+                return Ok(result);
             }
-        }
-    }
-    Ok(listed)
-}
-
-// The managed settings files, then the person's own settings file, then each project's shared and
-// local ones. Fails where the managed drop-in folder cannot be listed.
-async fn rule_files(
-    sources: &ClaudeRuleListingSources<'_>,
-) -> Result<Vec<RuleFile>, ClaudeRulesError> {
-    let mut files: Vec<RuleFile> = read_managed_settings_files(sources)
-        .await?
-        .into_iter()
-        .map(|file| RuleFile {
-            scope: None,
-            file,
-            accepts_allow: true,
-        })
-        .collect();
-    files.push(RuleFile {
-        scope: Some(ProviderStandingRuleScope::PersonHome {}),
-        file: resolve_home_settings(&sources.person).await,
-        accepts_allow: true,
-    });
-    let account = read_strict_settings(sources.account_config).await?;
-    for project in sources.projects {
-        let key = filesystem_path(project.folder)?;
-        let record = account
-            .as_ref()
-            .and_then(|config| config.get(PROJECTS_MEMBER))
-            .and_then(|projects| projects.get(key.as_str()));
-        let is_trusted =
-            record.and_then(|project| project.get(TRUST_MEMBER)) == Some(&Value::Bool(true));
-        // Claude Code also gates local grants once it reports that file tracked by Git.
-        let is_tracked = record.and_then(|project| project.get("localSettingsSeenGitTracked"))
-            == Some(&Value::Bool(true));
-        let [shared, local] = project_settings_files(project.folder);
-        for (file, accepts_allow) in [(shared, is_trusted), (local, is_trusted || !is_tracked)] {
-            files.push(RuleFile {
-                scope: Some(ProviderStandingRuleScope::Project {
-                    repo_mount_id: project.repo_mount_id,
-                }),
-                accepts_allow,
-                file,
+            if rule.behavior == "deny"
+                && let Some(pattern) = deny_pattern(&rule.rule)
+            {
+                result.paths.push(origin.path(pattern, self.place.clone())?);
+            }
+            let description = rule.description.as_ref().map(|text| {
+                format!(
+                    "{}{}{}",
+                    text.prefix,
+                    text.emphasis.as_deref().unwrap_or_default(),
+                    text.suffix.as_deref().unwrap_or_default()
+                )
+            });
+            result.rules.push(ProviderStandingRule {
+                rule_id,
+                place: self.place.clone(),
+                source_path: origin.file,
+                scope: origin.scope,
+                decision: FreeFormText::new(rule.behavior.clone()).map_err(too_long)?,
+                text: FreeFormText::new(rule.rule.clone()).map_err(too_long)?,
+                description: description
+                    .map(FreeFormText::new)
+                    .transpose()
+                    .map_err(too_long)?,
             });
         }
-    }
-    Ok(files)
-}
-
-/// The managed settings files in the order Claude Code applies them, none where the system names
-/// no managed folder. Fails with `Read` where the drop-in folder cannot be listed.
-pub(super) async fn read_managed_settings_files(
-    sources: &ClaudeRuleListingSources<'_>,
-) -> Result<Vec<PathBuf>, ClaudeRulesError> {
-    let Some(folder) = sources.managed_settings_folder else {
-        return Ok(Vec::new());
-    };
-    let mut failures = Vec::new();
-    let files = list_managed_settings_files(folder, &mut failures).await;
-    refuse_unread_settings(failures)?;
-    Ok(files)
-}
-
-/// The settings file Claude Code reads for a home, under `CLAUDE_CONFIG_DIR` where it is set.
-pub(super) async fn resolve_home_settings(home: &ClaudeRuleHome<'_>) -> PathBuf {
-    ClaudePersonConfigFiles::resolve(home.environment, home.home)
-        .await
-        .user_settings
-}
-
-/// A project's shared and local settings files.
-pub(super) fn project_settings_files(folder: &Path) -> [PathBuf; 2] {
-    [
-        settings_path(folder, CLAUDE_SHARED_SETTINGS_FILE),
-        local_settings_path(folder),
-    ]
-}
-
-/// The settings object of `file`, `None` where the daemon cannot read it, as Claude Code cannot.
-/// Refuses a file that is not strict JSON or whose root is not an object.
-pub(super) async fn read_strict_settings(
-    file: &Path,
-) -> Result<Option<Map<String, Value>>, ClaudeSettingsFileError> {
-    let read =
-        read_claude_settings_json(file)
-            .await
-            .map_err(|failure| ClaudeSettingsFileError::Read {
-                path: file.to_path_buf(),
-                failure,
-            })?;
-    let Some(parsed) = read else {
-        return Ok(None);
-    };
-    let Ok(Value::Object(settings)) = parsed else {
-        return Err(refused(file));
-    };
-    Ok(Some(settings))
-}
-
-/// The string entries of `list` in the object `objects` lead to in `settings`, none where a key is
-/// missing; refuses a member on the way that is not an object, or a list that is not an array.
-pub(super) fn read_string_list<'settings>(
-    settings: &'settings Map<String, Value>,
-    objects: &[&str],
-    list: &str,
-    file: &Path,
-) -> Result<Vec<&'settings str>, ClaudeSettingsFileError> {
-    let mut object = settings;
-    for key in objects {
-        match object.get(*key) {
-            Some(Value::Object(member)) => object = member,
-            Some(_) => return Err(refused(file)),
-            None => return Ok(Vec::new()),
+        for deny in &self.sandbox {
+            if let Some(origin) = self.origin(files, &deny.source, |settings| {
+                holds(
+                    settings,
+                    &["sandbox", "filesystem", &deny.list],
+                    &deny.pattern,
+                )
+            })? {
+                result
+                    .paths
+                    .push(origin.path(&deny.pattern, self.place.clone())?);
+            }
         }
+        Ok(result)
     }
-    match object.get(list) {
-        Some(Value::Array(entries)) => Ok(entries.iter().filter_map(Value::as_str).collect()),
-        Some(_) => Err(refused(file)),
-        None => Ok(Vec::new()),
+
+    fn origin(
+        &self,
+        files: &Attribution,
+        source: &str,
+        contains: impl Fn(&Map<String, Value>) -> bool,
+    ) -> Result<Option<Origin>, RuleRefusal> {
+        let (scope, file) = match source {
+            USER_SETTINGS_SOURCE => (
+                Some(ProviderStandingRuleScope::PersonHome {}),
+                Some(self.person.as_path()),
+            ),
+            PROJECT_SETTINGS_SOURCE | LOCAL_SETTINGS_SOURCE => {
+                let Some(project) = &self.project else {
+                    return Ok(None);
+                };
+                let file = if source == PROJECT_SETTINGS_SOURCE {
+                    files.shared.as_deref()
+                } else {
+                    pick_source_file(&files.local, true, contains)
+                };
+                (
+                    Some(ProviderStandingRuleScope::Project {
+                        repo_mount_id: project.repo_mount_id,
+                    }),
+                    file,
+                )
+            }
+            POLICY_SETTINGS_SOURCE => (None, pick_source_file(&files.managed, false, contains)),
+            _ => return Ok(None),
+        };
+        let file = file
+            .map(|path| FilesystemPath::new(path.to_string_lossy().into_owned()))
+            .transpose()
+            .map_err(too_long)?;
+        Ok(Some(Origin { scope, file }))
     }
 }
 
-/// A rule's text or pattern as the wire carries it; fails with `Unlistable`, keeping the bound it
-/// broke, for one it cannot carry.
-pub(super) fn rule_text(
-    text: &str,
-    file: &Path,
-) -> Result<FreeFormText<PROVIDER_RULE_TEXT_MAX_LEN>, ClaudeRulesError> {
-    FreeFormText::new(text.to_owned()).map_err(|failure| ClaudeRulesError::Unlistable {
-        path: file.to_path_buf(),
-        failure,
-    })
+struct Origin {
+    scope: Option<ProviderStandingRuleScope>,
+    file: Option<FilesystemPath>,
 }
 
-/// A settings file's path as the wire carries it; fails with `Unlistable` for one it cannot carry.
-pub(super) fn filesystem_path(file: &Path) -> Result<FilesystemPath, ClaudeRulesError> {
-    FilesystemPath::new(file.to_string_lossy().into_owned()).map_err(|failure| {
-        ClaudeRulesError::Unlistable {
-            path: file.to_path_buf(),
-            failure,
+impl Origin {
+    fn path(
+        &self,
+        pattern: &str,
+        place: Option<Place>,
+    ) -> Result<ProviderProtectedPath, RuleRefusal> {
+        let pattern = FreeFormText::new(pattern.to_owned()).map_err(too_long)?;
+        let project = match &self.scope {
+            Some(ProviderStandingRuleScope::Project { repo_mount_id }) => Some(*repo_mount_id),
+            _ => None,
+        };
+        Ok(match (&self.file, project) {
+            (Some(file), Some(repo_mount_id)) => ProviderProtectedPath::Project {
+                pattern,
+                source_path: file.clone(),
+                repo_mount_id,
+            },
+            (Some(file), None) => ProviderProtectedPath::Global {
+                pattern,
+                place,
+                source_path: file.clone(),
+            },
+            (None, repo_mount_id) => ProviderProtectedPath::Managed {
+                pattern,
+                repo_mount_id,
+            },
+        })
+    }
+}
+
+fn holds(settings: &Map<String, Value>, keys: &[&str], text: &str) -> bool {
+    crate::session::settings_file::find_claude_setting(settings, keys)
+        .and_then(Value::as_array)
+        .is_some_and(|entries| entries.iter().any(|entry| entry.as_str() == Some(text)))
+}
+
+fn too_long(error: sidekicks_contracts::wire::text::TextError) -> RuleRefusal {
+    RuleRefusal::Refused(error.to_string())
+}
+
+/// Names settings sources and edits the same Linux files Claude Code read in the distribution.
+pub fn serve_rule_files(
+    repositories: Arc<dyn RepositoryReader>,
+    input: Value,
+) -> BoxFuture<'static, io::Result<Result<Value, RuleRefusal>>> {
+    Box::pin(async move {
+        match serde_json::from_value(input)? {
+            Request::Read(report, revoke) => {
+                match report.list(&*repositories, revoke.as_ref()).await {
+                    Ok(listing) => Ok(Ok(serde_json::to_value(listing)?)),
+                    Err(error) => Ok(Err(error)),
+                }
+            }
+            Request::Project(edit) => {
+                edit.apply(&*repositories).await.map_err(io::Error::other)?;
+                Ok(Ok(Value::Null))
+            }
         }
     })
 }

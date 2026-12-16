@@ -24,10 +24,13 @@ use crate::session::process::{ClaudeCodeProcess, ClaudeProcessLaunch};
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::ClaudeControlRequest;
 use crate::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
+use crate::spawn::environment::compose_claude_person_config_environment;
 use crate::spawn::launch::ClaudeProcessLauncher;
 use crate::spawn::launch::control_only::{CLAUDE_CONTROL_ONLY_ARGUMENTS, ClaudeShortProcess};
-use crate::spawn::launch::installed_build::resolve_claude_build;
 use crate::spawn::settings::{ClaudeConfigSwitchSettings, ClaudeLaunchSettings};
+use sidekicks_provider::spawn_environment::SessionEnvironment;
+use sidekicks_provider::wsl::GuestHome;
+use std::sync::Arc;
 
 // The data folder's empty folder the switch's process takes as its credential store, so it signs
 // in nowhere.
@@ -39,6 +42,8 @@ const STAND_IN_SERVER_ADDRESS: &str = "http://127.0.0.1:9";
 
 /// One switch of a server in the person's own config.
 pub(crate) struct ClaudeConfigSwitch<'a> {
+    /// The process home of a project in a distribution.
+    pub(crate) guest: Option<Arc<GuestHome>>,
     /// The server, named as Claude Code names it.
     pub(crate) server_name: &'a str,
     /// Whether it is switched on.
@@ -60,19 +65,43 @@ pub(crate) async fn write_claude_config_switch(
     launcher: &ClaudeProcessLauncher,
     switch: ClaudeConfigSwitch<'_>,
 ) -> Result<(), DriverError> {
-    let credential_store_folder = sources
-        .data_folder
-        .join(CONFIG_SWITCH_CREDENTIAL_STORE_FOLDER);
+    let data_folder = switch.guest.as_ref().map_or_else(
+        || sources.data_folder.clone(),
+        |home| home.host_path(&home.data),
+    );
+    let credential_store_folder = data_folder.join(CONFIG_SWITCH_CREDENTIAL_STORE_FOLDER);
     tokio::fs::create_dir_all(&credential_store_folder)
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))?;
-    let environment = sources.person_config_environment(&credential_store_folder)?;
-    let executable =
-        resolve_claude_build(&sources.command_search, &sources.home_folder, environment).await?;
+    let environment = match &switch.guest {
+        Some(guest) => compose_claude_person_config_environment(
+            SessionEnvironment {
+                base: &guest.environment,
+                every_project_rows: &[],
+                project_rows: &[],
+                reserved_names: &sources.reserved_names,
+                rules: sidekicks_platforms::PathRules::Posix,
+            },
+            Path::new(&sidekicks_platforms::wsl::process_path(
+                &credential_store_folder,
+            )),
+        )
+        .map_err(|error| DriverError::Internal(Box::new(error)))?,
+        None => sources.person_config_environment(&credential_store_folder)?,
+    };
+    let executable = launcher
+        .resolve_session_build(
+            &sources.command_search,
+            &sources.home_folder,
+            switch.guest.as_ref(),
+            environment,
+        )
+        .await?;
     let launch = compose_config_switch_launch(
+        executable.guest.clone(),
         executable.start.clone(),
         executable.environment.clone(),
-        switch.working_folder.to_path_buf(),
+        sidekicks_platforms::wsl::process_path(switch.working_folder).into(),
         switch.server_name,
     );
     let short = ClaudeShortProcess::launch(launcher, launch)
@@ -124,6 +153,7 @@ async fn read_exit_words(process: &ClaudeCodeProcess) -> Option<String> {
 // a settings document of every hook off and the cleanup period alone, only the stand-in of the
 // server loaded, signed in nowhere.
 fn compose_config_switch_launch(
+    guest: Option<Arc<GuestHome>>,
     start: ProgramStart,
     environment: Vec<(String, String)>,
     working_folder: PathBuf,
@@ -141,6 +171,7 @@ fn compose_config_switch_launch(
         stand_in.to_string(),
     ]);
     ClaudeProcessLaunch {
+        guest,
         start,
         arguments,
         settings: ClaudeLaunchSettings::ConfigSwitch(ClaudeConfigSwitchSettings::new()),
@@ -190,6 +221,7 @@ mod tests {
         )
         .expect("an absolute credential store composes");
         let launch = compose_config_switch_launch(
+            None,
             ProgramStart {
                 program: PathBuf::from("/usr/bin/claude"),
                 leading_arguments: Vec::new(),

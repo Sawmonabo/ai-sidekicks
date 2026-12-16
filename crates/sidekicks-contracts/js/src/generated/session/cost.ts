@@ -99,9 +99,9 @@ export interface SessionCostReceiptAccountRow {
    */
   tokens: number;
   /**
-   * What those tokens cost.
+   * The priced requests' cost, or null while none has a figure.
    */
-  usdMicros: UsdMicros;
+  usdMicros: UsdMicros | null;
 }
 /**
  * A provider's voice calls: their length and their cost at the voice model's price.

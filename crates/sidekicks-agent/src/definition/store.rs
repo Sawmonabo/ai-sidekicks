@@ -13,6 +13,7 @@ use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use sidekicks_contracts::agent::definition::refusal::AgentDefinitionUpdateRefusedReason;
 use sidekicks_contracts::agent::definition::{AgentDefinitionId, ProviderLoadErrors, ToolName};
 use sidekicks_contracts::name_fold::fold_name;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
@@ -51,16 +52,16 @@ const SCOPE_PROJECT: &str = "project";
 
 const DEFINITION_COLUMNS: &str = "id, name, description, icon, accent_hue, origin, plugin_name,
     scope_ref, source_path, orphaned, hooks, memory_scope, bindings, turn_cap, instructions, goal,
-    tool_allowlist, created_at, updated_at, load_errors";
+    tool_allowlist, created_at, updated_at, load_errors, distro";
 
 const INSERT_DEFINITION_SQL: &str = "INSERT INTO agent_definitions (
     id, name, name_folded, description, icon, accent_hue, origin, plugin_name, scope, scope_ref,
     source_path, hooks, memory_scope, bindings, turn_cap, instructions, goal, tool_allowlist,
-    created_at, updated_at, load_errors
+    created_at, updated_at, load_errors, distro
   ) VALUES (
     @id, @name, @name_folded, @description, @icon, @accent_hue, @origin, @plugin_name, @scope,
     @scope_ref, @source_path, @hooks, @memory_scope, @bindings, @turn_cap, @instructions, @goal,
-    @tool_allowlist, @created_at, @created_at, @load_errors
+    @tool_allowlist, @created_at, @created_at, @load_errors, @distro
   )";
 
 // The origin, scope and file stay: a rename or an edit never moves a definition to another place.
@@ -77,15 +78,15 @@ const DELETE_DEFINITION_SQL: &str =
 
 const NAME_HOLDER_SQL: &str = "SELECT id FROM agent_definitions
   WHERE orphaned = 0 AND load_errors = '[]' AND origin = @origin AND plugin_name = @plugin_name AND scope = @scope
-    AND scope_ref = @scope_ref AND name_folded = @name_folded AND id <> @except_id
+    AND scope_ref = @scope_ref AND distro IS @distro AND name_folded = @name_folded AND id <> @except_id
   LIMIT 1";
 
 // No definition holds the empty id, so a create's name check excludes none.
 const NO_DEFINITION_EXCLUDED: &str = "";
 
 /// Where a definition's file lives: ours, a provider's own, or a plugin's, which is read-only.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(in crate::definition) enum DefinitionOrigin {
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) enum DefinitionOrigin {
     /// This product's own agent file.
     Ours,
     /// The provider's own agent file.
@@ -95,10 +96,12 @@ pub(in crate::definition) enum DefinitionOrigin {
 }
 
 /// Where a definition sits: its origin, and the project it belongs to, `None` for every project.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
-pub(in crate::definition) struct DefinitionPlace {
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
+pub(crate) struct DefinitionPlace {
     /// The origin.
     pub(in crate::definition) origin: DefinitionOrigin,
+    /// The distribution holding this file, absent for a native file.
+    pub(in crate::definition) distribution: Option<WslPlace>,
     /// The project, `None` at global scope.
     pub(in crate::definition) project_id: Option<ProjectId>,
 }
@@ -216,6 +219,7 @@ impl AgentDefinitionStore {
             text_binding("@origin", &place_columns.origin),
             text_binding("@plugin_name", &place_columns.plugin_name),
             text_binding("@scope", place_columns.scope),
+            nullable_text_binding("@distro", place_columns.distro.as_deref()),
             text_binding("@scope_ref", &place_columns.scope_ref),
             text_binding("@source_path", &source_path.to_string_lossy()),
             text_binding("@created_at", created_at.as_str()),
@@ -318,6 +322,7 @@ impl AgentDefinitionStore {
     /// the record.
     pub(in crate::definition) async fn delete(
         &self,
+        spawner: &sidekicks_platforms::Spawner,
         definition_id: AgentDefinitionId,
     ) -> Result<(), AgentDefinitionStoreError> {
         let stored = Self::read_existing(&self.pool, definition_id).await?;
@@ -326,7 +331,16 @@ impl AgentDefinitionStore {
             DefinitionOrigin::Plugin(_) => false,
         };
         if owns_file {
-            delete_agent_file(&stored.source_path).await?;
+            super::registry::write::remove(
+                spawner,
+                stored.place.distribution.as_ref(),
+                &stored.source_path,
+            )
+            .await
+            .map_err(|error| AgentDefinitionStoreError::DeleteFile {
+                path: stored.source_path.clone(),
+                failure: io::Error::other(error),
+            })?;
         }
         let delete = Self::remove(&stored);
         match self.writer.write(vec![delete]).await {
@@ -404,7 +418,11 @@ impl AgentDefinitionStore {
     ) -> Result<Vec<StoredDefinition>, AgentDefinitionStoreError> {
         pool.read(ReadLength::Long, move |connection| {
             let scope = session_id.map_or_default(|_| format!(
-                "WHERE orphaned = 0 AND load_errors = '[]' AND (scope = '{SCOPE_GLOBAL}' OR scope_ref = {})",
+                "WHERE orphaned = 0 AND load_errors = '[]'
+                 AND (scope = '{SCOPE_GLOBAL}' OR scope_ref = {})
+                 AND ((scope = '{SCOPE_GLOBAL}' AND origin = '{ORIGIN_OURS}')
+                   OR distro IS (SELECT json_extract(place, '$.distro')
+                                 FROM sessions WHERE id = ?1))",
                 session_project_sql("?1"),
             ));
             let mut statement = connection.prepare_cached(&format!(
@@ -509,6 +527,7 @@ struct PlaceColumns {
     plugin_name: String,
     scope: &'static str,
     scope_ref: String,
+    distro: Option<String>,
 }
 
 impl PlaceColumns {
@@ -529,6 +548,10 @@ impl PlaceColumns {
             plugin_name,
             scope,
             scope_ref,
+            distro: place
+                .distribution
+                .as_ref()
+                .map(|place| place.distro.as_str().to_owned()),
         }
     }
 }
@@ -547,6 +570,7 @@ fn read_name_holder(
                 "@origin": place.origin,
                 "@plugin_name": place.plugin_name,
                 "@scope": place.scope,
+                "@distro": place.distro,
                 "@scope_ref": place.scope_ref,
                 "@name_folded": name_folded,
                 "@except_id": except_text.as_ref().map_or(NO_DEFINITION_EXCLUDED, |id| id.as_str()),
@@ -608,18 +632,6 @@ fn word_text(word: impl serde::Serialize) -> Result<String, serde_json::Error> {
         .to_owned())
 }
 
-// Deletes the definition's own file; one already gone outside the app is the delete done.
-async fn delete_agent_file(path: &Path) -> Result<(), AgentDefinitionStoreError> {
-    match tokio::fs::remove_file(path).await {
-        Ok(()) => Ok(()),
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound => Ok(()),
-        Err(failure) => Err(AgentDefinitionStoreError::DeleteFile {
-            path: path.to_path_buf(),
-            failure,
-        }),
-    }
-}
-
 // One row of `DEFINITION_COLUMNS`.
 fn read_definition_row(row: &Row<'_>) -> rusqlite::Result<StoredDefinition> {
     let origin: String = row.get(5)?;
@@ -638,7 +650,12 @@ fn read_definition_row(row: &Row<'_>) -> rusqlite::Result<StoredDefinition> {
     let orphaned: i64 = row.get(9)?;
     Ok(StoredDefinition {
         definition_id: text_column(row, 0, closed_word)?,
-        place: DefinitionPlace { origin, project_id },
+        place: DefinitionPlace {
+            origin,
+            project_id,
+            distribution: optional_text_column(row, 20, closed_word)?
+                .map(|distro| WslPlace { distro }),
+        },
         source_path: PathBuf::from(source_path),
         is_orphaned: orphaned == 1,
         fields: AgentFileRecord {

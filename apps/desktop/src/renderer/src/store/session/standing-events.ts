@@ -1,6 +1,7 @@
 // The newest event of each kind a standing fact is read from, held apart from the window: a shell's
 // newest change of holder, each event that brought an agent into the session, each agent's newest
-// switch of provider binding and the latest change to a pending working-folder move. The
+// switch of provider binding, a pending working-folder move, each distinct provider warning and
+// the most recent provider update until the next user message. The
 // window lets go of rows far from the reader and the tail detaches, but these facts stand until a
 // newer event of the same kind and subject replaces them, so the store keeps the events and every
 // reader folds them as it would the log.
@@ -13,9 +14,10 @@
 import { AGENT_PROVIDER_BINDING_CHANGED_EVENT } from "@ai-sidekicks/contracts/agent/provider-binding";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import { TERMINAL_CONTROL_CHANGED_EVENT } from "@ai-sidekicks/contracts/terminal";
+import { USER_MESSAGE_EVENT_TYPE } from "@ai-sidekicks/contracts/transcript/operations";
 
 import { readWireString } from "#renderer/lib/wire/strings.js";
-import type { ProjectedSessionEvent } from "./entities/vocabulary.js";
+import { payloadOf, type ProjectedSessionEvent } from "./entities/vocabulary.js";
 import { readResolvedAgentId } from "./events/run/entity-body.js";
 import { RUN_QUEUED_EVENT_KIND } from "./events/run/state-kinds.js";
 
@@ -43,29 +45,53 @@ export const SESSION_CREATED_EVENT_KIND: Extract<SessionEventType, "session.crea
 export function mergeStandingEvents(
   held: readonly ProjectedSessionEvent[],
   events: readonly ProjectedSessionEvent[],
+  source: "page" | "stream" | "read" = "page",
 ): readonly ProjectedSessionEvent[] {
   let merged: ProjectedSessionEvent[] | undefined;
+  // A read omits a build notice once a message followed it. Older pages cannot reinstate it.
+  if (source === "read" && held.some(isBuildUpdate)) {
+    merged = held.filter((event) => !isBuildUpdate(event));
+  }
+  let positions: Map<string, number> | undefined;
   for (const event of events) {
-    const subject = standingSubjectOf(event);
-    if (subject === undefined) {
+    if (source === "stream" && event.kind === USER_MESSAGE_EVENT_TYPE) {
+      const current = merged ?? held;
+      const index = current.findIndex(isBuildUpdate);
+      if (index >= 0 && current[index]!.sequence < event.sequence) {
+        merged ??= [...held];
+        merged.splice(index, 1);
+        positions = undefined;
+      }
       continue;
     }
+    if (source === "page" && isBuildUpdate(event)) continue;
+    const key = standingKey(event);
+    if (key === undefined) continue;
     const current = merged ?? held;
-    const index = current.findIndex(
-      (standing) => standing.kind === event.kind && standingSubjectOf(standing) === subject,
-    );
-    const standing = current[index];
+    positions ??= new Map(current.map((standing, index) => [standingKey(standing)!, index]));
+    const index = positions.get(key);
+    const standing = index === undefined ? undefined : current[index];
     if (standing !== undefined && standing.sequence >= event.sequence) {
       continue;
     }
     merged ??= [...held];
-    if (index === -1) {
+    if (index === undefined) {
+      positions.set(key, merged.length);
       merged.push(event);
     } else {
       merged[index] = event;
     }
   }
   return merged === undefined ? held : merged.sort((left, right) => left.sequence - right.sequence);
+}
+
+function isBuildUpdate(event: ProjectedSessionEvent): boolean {
+  return payloadOf(event, "session.notice.posted")?.kind === "providerUpdated";
+}
+
+function standingKey(event: ProjectedSessionEvent): string | undefined {
+  const subject = standingSubjectOf(event);
+  return subject === undefined ? undefined : event.kind + ":" + subject;
 }
 
 // The subject of an event whose kind has one per session, and of a lease change naming no shell,
@@ -78,6 +104,14 @@ function standingSubjectOf(event: ProjectedSessionEvent): string | undefined {
     // Readable or not: an unreadable change is what keeps a shell's lease unread.
     case TERMINAL_CONTROL_CHANGED_EVENT:
       return readWireString(event.payload?.["terminalId"]) ?? UNNAMED_SUBJECT;
+    case "session.notice.posted": {
+      const notice = payloadOf(event, "session.notice.posted");
+      if (notice?.kind === "providerUpdated") return notice.kind;
+      // Match the service's grouping, including distinct reasons under the same summary.
+      return notice?.kind === "providerWarning"
+        ? JSON.stringify([notice.source, notice.text, notice.details])
+        : undefined;
+    }
     case SESSION_CREATED_EVENT_KIND:
     case PENDING_WORKING_FOLDER_EVENT_KIND:
       return UNNAMED_SUBJECT;

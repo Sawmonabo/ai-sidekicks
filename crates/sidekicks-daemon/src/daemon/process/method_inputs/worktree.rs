@@ -31,8 +31,8 @@ pub(super) struct WorktreeServiceStart<'start> {
     pub(super) records: &'start Arc<ProjectRecords>,
     /// The machine's settings.
     pub(super) settings: &'start Arc<dyn MachineSettingsReader>,
-    /// The login shell's environment captured at the start.
-    pub(super) base_environment: &'start Arc<[(String, String)]>,
+    /// The current login environment.
+    pub(super) base_environment: &'start sidekicks_platforms::LoginEnvironment,
     /// The names no environment row may set.
     pub(super) reserved_names: &'start Arc<ReservedEnvironmentNames>,
     /// The daemon's git.
@@ -70,7 +70,7 @@ pub(super) fn build_worktree_services(start: WorktreeServiceStart<'_>) -> Worktr
         records: Arc::clone(records),
         worktrees: Arc::clone(&repo.worktrees),
         settings: Arc::clone(settings),
-        base_environment: Arc::clone(base_environment),
+        base_environment: base_environment.clone(),
         reserved_names: Arc::clone(reserved_names),
     });
     let setup = Arc::new(WorktreeSetupRunner::new(WorktreeSetupRunnerDeps {

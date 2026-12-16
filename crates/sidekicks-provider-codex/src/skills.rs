@@ -171,8 +171,9 @@ impl SkillInventory for CodexDriver {
     fn skill_load_reports(
         &self,
         folder: PathBuf,
+        place: Option<sidekicks_contracts::place::WslPlace>,
     ) -> BoxFuture<'_, Result<Vec<sidekicks_provider::driver::skill::SkillLoadReport>, DriverError>>
     {
-        self.read_skill_reports(folder).boxed()
+        self.read_skill_reports(folder, place).boxed()
     }
 }

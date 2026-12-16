@@ -105,8 +105,8 @@ pub(crate) struct CodexSessionEstablishmentDependencies {
     pub(crate) spawn_contexts: Arc<PortRegistration<Arc<dyn SessionSpawnContextResolver>>>,
     /// Resolves each posture's curated credential list.
     pub(crate) execution_postures: Arc<ExecutionPostureService>,
-    /// The login shell's environment captured at the daemon's start.
-    pub(crate) base_environment: Arc<[(String, String)]>,
+    /// The current login environment.
+    pub(crate) base_environment: sidekicks_platforms::LoginEnvironment,
     /// The names no environment row may set.
     pub(crate) reserved_names: Arc<ReservedEnvironmentNames>,
     /// The folder the helpers' role files are written under, one folder per session.
@@ -277,6 +277,7 @@ impl CodexSessionRecord {
             .refresh_permissions(
                 services,
                 &self.provider_account_id,
+                self.service.dependencies().guest.as_ref(),
                 Some(CodexCompactionRequest {
                     model: &settings.model,
                     larger_window: settings.model_context_window,
@@ -285,6 +286,19 @@ impl CodexSessionRecord {
                     fixed_start_tokens: settings.compaction.fixed_start_tokens,
                 }),
             )
+            .await?;
+        let roles = self
+            .service
+            .dependencies()
+            .data_folder
+            .join(crate::lifecycle::CODEX_HELPER_ROLES_FOLDER_NAME);
+        let service = self.service.dependencies();
+        let guest = service
+            .guest
+            .as_deref()
+            .map(|home| (home, service.data_folder.as_path()));
+        settings
+            .apply_agent_memory(self.session_id, &roles, guest, false)
             .await?;
         Ok(settings)
     }
@@ -297,12 +311,18 @@ impl CodexProfileFolders {
         &mut self,
         services: &CodexServiceRegistry,
         account: &ProviderAccountId,
+        guest: Option<&Arc<sidekicks_provider::wsl::GuestHome>>,
         compaction: Option<CodexCompactionRequest<'_>>,
     ) -> Result<CodexCompactionSettings, CodexError> {
         let profile_id = CodexProfileId::new()?;
-        let permissions =
-            read_codex_personal_permissions(services, account, &self.working_directory, compaction)
-                .await?;
+        let permissions = read_codex_personal_permissions(
+            services,
+            account,
+            guest,
+            &self.working_directory,
+            compaction,
+        )
+        .await?;
         self.personal_denies = permissions.denies;
         self.additional_writable_folders = permissions.writable_roots;
         self.profile_id = profile_id;
@@ -323,7 +343,7 @@ impl CodexSessionEstablishment {
         params: &CreateSessionParams,
     ) -> Result<(ProviderSessionHandle, CodexEstablishedSession), CodexError> {
         // Composed before the service is touched, so an unresolvable context costs nothing.
-        let mut settings = self
+        let composed = self
             .compose_thread_settings(CodexSettingsRequest {
                 session_id: params.session_id,
                 model: params.model.as_str(),
@@ -337,12 +357,12 @@ impl CodexSessionEstablishment {
                 tool_servers: params.tool_servers.as_deref(),
                 provider_account_id: &params.provider_account_id,
             })
-            .await?
-            .thread_settings;
+            .await?;
+        let mut settings = composed.thread_settings;
         let execution_posture = require_execution_posture(params.execution_posture.as_ref())?;
         let home = CodexConversationHome::for_pin(params.account_pin);
         let service = self
-            .start_service(&params.provider_account_id, home)
+            .start_service(&params.provider_account_id, home, composed.guest)
             .await?;
         // A switch with no session to move left the switching service where it was, so the new
         // session's account is handed to it here, before its conversation starts.
@@ -380,15 +400,17 @@ impl CodexSessionEstablishment {
         let service_tier =
             compose_codex_service_tier(output_speed.as_deref()).map(CodexServiceTierChange);
         // Opened once, so a start sent again carries the same secret.
-        let tool_servers = self.open_tool_servers(
-            &service,
-            params.session_id,
-            CodexCallbackTools::new(
-                params.callback_tools.as_deref(),
-                &params.agent_pack,
-                settings.agent_settings.as_ref(),
-            ),
-        )?;
+        let tool_servers = self
+            .open_tool_servers(
+                &service,
+                params.session_id,
+                CodexCallbackTools::new(
+                    params.callback_tools.as_deref(),
+                    &params.agent_pack,
+                    settings.agent_settings.as_ref(),
+                ),
+            )
+            .await?;
         crate::hooks::agents::prepare(
             &mut settings,
             &service,
@@ -532,14 +554,15 @@ impl CodexSessionEstablishment {
         &self,
         params: &ResumeSessionParams,
     ) -> Result<(Arc<CodexService>, CodexThreadSettings), CodexError> {
-        let mut settings = self
+        let composed = self
             .compose_thread_settings(compose_resume_settings_request(params))
-            .await?
-            .thread_settings;
+            .await?;
+        let mut settings = composed.thread_settings;
         let service = self
             .start_service(
                 &params.provider_account_id,
                 CodexConversationHome::read(&params.runtime_metadata),
+                composed.guest,
             )
             .await?;
         settings.skill_pack = service.load_skill_pack(params.session_id).await?;
@@ -751,11 +774,12 @@ impl CodexSessionEstablishment {
         &self,
         provider_account_id: &ProviderAccountId,
         home: CodexConversationHome,
+        guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
     ) -> Result<Arc<CodexService>, CodexError> {
         let service = self
             .dependencies
             .services
-            .service_for_conversation(provider_account_id, home)
+            .conversation_service(provider_account_id, home, guest)
             .await
             .map_err(CodexError::Driver)?;
         service
@@ -766,7 +790,7 @@ impl CodexSessionEstablishment {
 
     // The daemon's tool servers opened for a new spawn of `session_id` on `service`, installing
     // `callback_tools`.
-    fn open_tool_servers(
+    async fn open_tool_servers(
         &self,
         service: &Arc<CodexService>,
         session_id: SessionId,
@@ -780,6 +804,7 @@ impl CodexSessionEstablishment {
             session_id,
             callback_tools,
         )
+        .await
     }
 
     // Records `service`'s process as the one running `session_id`, under the identity the

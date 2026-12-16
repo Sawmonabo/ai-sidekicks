@@ -7,9 +7,11 @@
 
 use std::path::{Path, PathBuf};
 
+use sidekicks_ipc::redaction::sanitize_failure_chain;
 use sidekicks_provider::driver::mcp_server::read::{
     McpServersReadRequest, ProviderMcpServersReading,
 };
+use sidekicks_provider::driver::mcp_server::status::FAILURE_TEXT_MAX_CODE_POINTS;
 
 use crate::mcp::config::{CodexMcpRoot, read_codex_mcp_config};
 use crate::mcp::machine_probe::{
@@ -17,8 +19,10 @@ use crate::mcp::machine_probe::{
 };
 use crate::mcp::requirements::{CodexRequirementsSources, read_codex_mcp_requirements};
 use crate::service::registry::CodexServiceRegistry;
-use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::session::errors::CodexError;
+use sidekicks_provider::driver::mcp_server::read::McpFailedRoot;
+use sidekicks_provider::wsl::GuestHome;
+use std::sync::Arc;
 
 pub(super) mod config;
 pub(super) mod live_switch;
@@ -52,7 +56,53 @@ pub(crate) async fn read_codex_mcp_servers(
     requirements: CodexRequirementsSources<'_>,
     request: &McpServersReadRequest,
 ) -> Result<ProviderMcpServersReading, CodexError> {
-    let plugin_home = registry.personal_home();
+    let mut native = request.clone();
+    let groups = native.take_distributions();
+    let mut reading = read_at_home(registry, home, requirements, &native, None).await?;
+    for (place, request) in groups {
+        let result = async {
+            let guest = registry.mcp_home(&place).await?;
+            let managed = guest
+                .managed_settings
+                .as_ref()
+                .map(|path| guest.host_path(path));
+            let requirements = CodexRequirementsSources {
+                managed_settings_folder: managed.as_deref(),
+                is_managed_preference_read: false,
+            };
+            read_at_home(
+                registry,
+                &guest.user_home,
+                requirements,
+                &request,
+                Some(&guest),
+            )
+            .await
+        }
+        .await;
+        match result {
+            Ok(rows) => reading.include_distribution(rows),
+            Err(error) => {
+                tracing::warn!(distribution = place.distro.as_str(), error = %sanitize_failure_chain(&error, FAILURE_TEXT_MAX_CODE_POINTS), "Codex could not read MCP settings in the distribution");
+                reading.failed_roots.extend(
+                    request
+                        .attached_roots
+                        .into_iter()
+                        .map(|root| McpFailedRoot { root, cause: None }),
+                );
+            }
+        }
+    }
+    Ok(reading)
+}
+
+async fn read_at_home(
+    registry: &CodexServiceRegistry,
+    home: &Path,
+    requirements: CodexRequirementsSources<'_>,
+    request: &McpServersReadRequest,
+    guest: Option<&Arc<GuestHome>>,
+) -> Result<ProviderMcpServersReading, CodexError> {
     let roots: Vec<CodexMcpRoot> = request
         .attached_roots
         .iter()
@@ -62,18 +112,26 @@ pub(crate) async fn read_codex_mcp_servers(
         })
         .collect();
     let requirements = read_codex_mcp_requirements(requirements).await?;
-    let plugin_home = plugin_home.as_path();
     let roots = roots.as_slice();
     let requirements = requirements.as_ref();
     let (reading, probe_readings) = registry
-        .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
+        .read_personal_config(guest, |service| async move {
+            let plugin_home = service.home().codex_home.as_path();
             let connection = service.connection()?;
             let (mut reading, plugin_servers) =
                 read_codex_mcp_config(&connection, home, plugin_home, roots).await?;
             if let Some(requirements) = requirements {
                 requirements.apply(&mut reading);
             }
-            let probe_targets = codex_probe_targets(&reading.declarations, request);
+            let mut probe_targets = codex_probe_targets(&reading.declarations, request);
+            if guest.is_some() {
+                probe_targets.retain(|target| {
+                    !reading
+                        .declarations
+                        .iter()
+                        .any(|row| row.binding == target.binding && row.names_windows_program())
+                });
+            }
             if probe_targets.is_empty() {
                 return Ok((reading, Vec::new()));
             }
@@ -82,6 +140,10 @@ pub(crate) async fn read_codex_mcp_servers(
             // A target no place loads and no plugin declares starts nothing.
             if sites.is_empty() {
                 return Ok((reading, Vec::new()));
+            }
+            if guest.is_some() {
+                let reports = probe_codex_mcp_servers(&service, &sites).await?;
+                return Ok((reading, reports));
             }
             let probe_readings = registry
                 .probe_on_personal_folder(service, |probe_service| async move {

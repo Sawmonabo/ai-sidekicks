@@ -86,6 +86,8 @@ struct OneTurnReading {
     provider_message_id: Option<String>,
     // The block of the last assistant message the reply is.
     provider_block: Option<ProviderBlock>,
+    // The provider's own sign-in or allowance refusal when the turn ends in error.
+    account_error: Option<sidekicks_contracts::jsonrpc::refusal::RefusalCode>,
     // The last refusal.
     refusal: Option<RunFailureCause>,
     // The text of the last compaction summary.
@@ -350,10 +352,23 @@ fn read_lead_frame(frame: &ClaudeStreamFrame, reading: &mut OneTurnReading) {
                 reading.responses.observe(&event);
             }
         }
+        "rate_limit_event" => {
+            if let Ok(value) = serde_json::from_str::<Value>(&frame.text)
+                && value
+                    .pointer("/rate_limit_info/status")
+                    .and_then(Value::as_str)
+                    == Some("rejected")
+            {
+                reading.account_error = Some(sidekicks_contracts::jsonrpc::refusal::RefusalCode::ProviderAccountAllowanceExhausted);
+            }
+        }
         "assistant" => {
             let Ok(message) = serde_json::from_str::<ClaudeMessageFrame>(&frame.text) else {
                 return;
             };
+            if message.error() == Some(crate::delivery::stream::CLAUDE_LOGIN_REFUSAL) {
+                reading.account_error = Some(sidekicks_contracts::jsonrpc::refusal::RefusalCode::ProviderAccountNotAuthenticated);
+            }
             if let Some(id) = message.provider_message_id() {
                 reading.provider_message_id = Some(id.to_owned());
                 reading.provider_block =
@@ -394,7 +409,10 @@ fn read_reply(
         })
         .unwrap_or_default();
     if is_error && reading.refusal.is_none() {
-        return Err(ClaudeLaunchError::TurnErrored { text });
+        return Err(ClaudeLaunchError::TurnErrored {
+            text,
+            account_error: reading.account_error,
+        });
     }
     Ok(ClaudeOneTurnReply {
         text,

@@ -1,4 +1,8 @@
-import { useContext, useState, useSyncExternalStore } from "react";
+import { useContext, useMemo, useState, useSyncExternalStore } from "react";
+import { ReleaseNotesButton } from "#renderer/components/ReleaseNotesButton/ReleaseNotesButton.js";
+import { WireFigure } from "#renderer/components/WireFigure/WireFigure.js";
+import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
+import { providerNameOf } from "#renderer/store/providers/name.js";
 import { childActivityWords } from "#renderer/lib/child-run-words.js";
 import { isRunSettled } from "#renderer/lib/run-state.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
@@ -18,7 +22,7 @@ import {
   useSessionStore,
 } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { payloadOf } from "#renderer/store/session/entities/vocabulary.js";
-import { selectTranscript } from "#renderer/store/session/selectors.js";
+import { selectStandingEvents, selectTranscript } from "#renderer/store/session/selectors.js";
 import { RunningCommandsContext } from "#renderer/store/session/commands.js";
 import type { FollowedSessionContext } from "../followed-session-context.js";
 import { useComposerAddress } from "../hooks/useComposerAddress.js";
@@ -30,6 +34,7 @@ import {
 import type { RunControlDispatchState } from "../run/controls/hooks/useRunControlDispatch.js";
 import { inFlightKeyFor } from "../run/controls/keys.js";
 import { QuestionCount, useQuestionForMessage } from "../question-card/QueuedQuestions.js";
+import { providerNotices } from "../provider-notices.js";
 import { WorkingLine } from "./WorkingLine.js";
 
 /** Show what the lead is doing and share the palette’s dispatcher with the inline controls. */
@@ -41,6 +46,9 @@ export function LeadWorkingLine(
 ): React.JSX.Element | null {
   const { sessionStore, bridge, sessionContext, dispatchState } = props;
   const question = useQuestionForMessage();
+  const sections = useProviderSections();
+  const standing = useSessionStore(sessionStore, selectStandingEvents);
+  const { warnings, update } = useMemo(() => providerNotices(standing), [standing]);
   const target = useComposerAddress(sessionStore);
   const runs = useSessionPartition(sessionStore, "run");
   const run = leadRunOf(target, runs);
@@ -93,15 +101,27 @@ export function LeadWorkingLine(
                 : words.slice(0, 1).toUpperCase() + words.slice(1);
   if (
     question === undefined &&
+    update === undefined &&
+    warnings.length === 0 &&
     run === undefined &&
     activity === undefined &&
     background === 0 &&
     !rows?.length
-  )
+  ) {
     return null;
+  }
   return (
     <>
+      {update === undefined ? null : (
+        <div className="meridian-working-line__update">
+          {providerNameOf(sections, update.provider)} updated ·{" "}
+          <WireFigure value={update.fromVersion} /> → <WireFigure value={update.toVersion} /> ·{" "}
+          <ReleaseNotesButton address={update.releaseNotesAddress} />
+        </div>
+      )}
       <WorkingLine
+        questionCount={question === undefined ? undefined : <QuestionCount />}
+        warnings={warnings}
         key={run?.runId ?? sessionStore.sessionId}
         bridge={bridge}
         sessionId={sessionStore.sessionId}
@@ -125,7 +145,6 @@ export function LeadWorkingLine(
             {background} in background
           </button>
         )}
-        <QuestionCount />
         {runControlCommandRows(run).map((row) => {
           const interrupt = row.control === "interrupt";
           return (

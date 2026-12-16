@@ -37,7 +37,6 @@ use sidekicks_store::database::connection::writer_open::{
 };
 use sidekicks_store::machine::identity_key::MachineIdentity;
 use sidekicks_store::machine::local::read_or_mint_local_machine;
-use sidekicks_workspace::git::process::environment::find_git_executable;
 use sidekicks_workspace::git::process::{GitLimits, GitRunner};
 use tokio::runtime::Handle;
 use tokio::sync::Notify;
@@ -56,7 +55,6 @@ use crate::daemon::bun::BunInstall;
 use crate::daemon::configuration::ConfigurationStore;
 use crate::daemon::crash::monitor::{crash_monitor_socket_path, remove_dead_monitor_sockets};
 use crate::daemon::keep_awake::{KeepAwakeDeps, keep_machine_awake};
-use crate::daemon::login_shell_environment::capture_provider_base_environment;
 use crate::daemon::machine_settings::file::{MachineSettingsFile, machine_settings_file_path};
 use crate::daemon::process::DaemonProcess;
 use crate::daemon::process::crash_monitor::CrashMonitor;
@@ -77,12 +75,11 @@ use crate::daemon::process::providers::{
     sweep_left_settings_files, sweep_left_sign_in_folders, sweep_left_staged_worktrees,
 };
 use crate::daemon::process::repo_services::{
-    RepoServiceStart, build_repo_services, make_worktrees_folder, managed_writes_watermark_path,
-    read_managed_writes_watermark, start_repo_attachments,
+    RepoServiceStart, build_repo_services, make_worktrees_folder, start_repo_attachments,
 };
 use crate::daemon::process::session_services::{follow_binding_cursors, start_session_attachments};
 use crate::daemon::process::start::error::DaemonStartError;
-use crate::daemon::process::start::options::{DaemonStartOptions, ProviderBaseEnvironment};
+use crate::daemon::process::start::options::DaemonStartOptions;
 use crate::daemon::process::supervision::ServingSocketHooks;
 use crate::daemon::process::tool_server::{
     ToolServerStart, bind_tool_server_listener, read_tool_server_key, register_tool_server,
@@ -101,6 +98,9 @@ use crate::observability::diagnostic_buckets::expiry::{
 use crate::orchestration::session_directory::SessionDirectory;
 use crate::orchestration::session_messages::SessionMessageService;
 use crate::orchestration::session_messages::states::SendStates;
+use sidekicks_workspace::managed::watermark::{
+    managed_writes_watermark_path, read_managed_writes_watermark,
+};
 
 pub(crate) mod error;
 pub(crate) mod options;
@@ -183,21 +183,13 @@ impl DaemonProcess {
         let shell_lines = Arc::new(ShellLineReadingBound::new(
             read_command_argument_limit().map_err(DaemonStartError::CommandArgumentLimit)?,
         ));
-        let capture = async {
-            match base_environment {
-                ProviderBaseEnvironment::Capture => {
-                    capture_provider_base_environment(&self.spawner, home_folder, &self.work_stop)
-                        .await
-                        .map(Arc::from)
-                }
-                ProviderBaseEnvironment::Given(pairs) => Ok(pairs),
-            }
-        };
-        let (base_environment, orphan_guard) =
+        let capture = base_environment.start(&self.spawner, home_folder, &self.work_stop);
+        let (login_environment, orphan_guard) =
             tokio::join!(capture, open_orphan_guard(&data_folder));
         let orphan_guard = Arc::new(orphan_guard.map_err(DaemonStartError::OrphanGuard)?);
         self.orphan_guard = Some(Arc::clone(&orphan_guard));
-        let base_environment = base_environment.map_err(DaemonStartError::BaseEnvironment)?;
+        let login_environment = login_environment.map_err(DaemonStartError::BaseEnvironment)?;
+        let base_environment = sidekicks_platforms::LoginEnvironment::new(&login_environment);
         let settings = Arc::new(MachineSettingsFile::new(machine_settings_file_path(
             home_folder,
         )));
@@ -255,6 +247,19 @@ impl DaemonProcess {
         let database_path = database.database_path.clone();
         let writer = Arc::clone(&database.writer);
         let reads = Arc::clone(&database.pool);
+        sidekicks_platforms::wsl::configure(
+            &self.spawner,
+            sidekicks_platforms::wsl::RuntimeConfig {
+                data: data_folder.clone(),
+                is_isolated,
+                version: version.clone(),
+                store: Arc::new(crate::daemon::wsl::store::Runtimes {
+                    pool: Arc::downgrade(&reads),
+                    writer: Arc::downgrade(&writer),
+                }),
+            },
+        )
+        .map_err(DaemonStartError::Wsl)?;
         let event_log = Arc::clone(&database.event_log);
         let truncation = Arc::clone(&database.truncation);
         let read_damaged_from_sequence = Arc::clone(&database.read_damaged_from_sequence);
@@ -318,8 +323,7 @@ impl DaemonProcess {
         self.check_stop("capturing the providers' base environment")?;
         let git = GitRunner::new(
             self.spawner.clone(),
-            find_git_executable(&base_environment),
-            Arc::clone(&base_environment),
+            base_environment.clone(),
             GitLimits::DAEMON,
         );
         self.git = Some(git.clone());
@@ -392,6 +396,7 @@ impl DaemonProcess {
         let providers = build_providers(
             provider_registrations,
             ProviderStart {
+                settings: Arc::clone(&settings),
                 spawner: self.spawner.clone(),
                 data_folder: data_folder.clone(),
                 home_folder: home_folder.to_path_buf(),
@@ -402,7 +407,7 @@ impl DaemonProcess {
                 read_damaged_from_sequence: Arc::clone(&read_damaged_from_sequence),
                 attachments: Arc::clone(&artifacts.attachments) as _,
                 git: git.clone(),
-                base_environment: Arc::clone(&base_environment),
+                login_environment,
                 shell_lines: Arc::clone(&shell_lines),
                 scheduler: Arc::clone(&scheduler),
                 caller_processes: Arc::clone(&caller_process_reader),
@@ -467,6 +472,12 @@ impl DaemonProcess {
         // service is joined, or started on the same socket, before anything reaches for it.
         apply_stored_rows(&providers.registry, &settings, &self.work_stop).await;
         self.check_stop("applying the providers' stored settings")?;
+        if !is_isolated {
+            providers
+                .installations
+                .start(self.work_stop.clone())
+                .map_err(crate::daemon::process::jobs::JobScheduleError::from)?;
+        }
         let drivers = Arc::clone(&providers.registry);
         // The one directory the driver methods, the session tools and the drivers' hooks read.
         let session_directory = Arc::new(SessionDirectory {

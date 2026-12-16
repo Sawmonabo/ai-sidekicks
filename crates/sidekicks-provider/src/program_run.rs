@@ -37,21 +37,24 @@ pub async fn run_program_to_end(
     output_bound: usize,
     tree_ends: Option<&TaskTracker>,
 ) -> Result<ChildTreeOutput, ChildRunError> {
-    let build = move || {
-        let start = start_resolved_build(&request.program, &request.environment)?;
-        let mut command = Command::new(&start.program);
-        command
-            .args(&start.leading_arguments)
-            .args(&request.arguments)
-            .env_clear()
-            .envs(request.environment)
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        if let Some(folder) = &request.working_folder {
-            command.current_dir(folder);
-        }
-        Ok(command)
-    };
+    let build = move || program_command(request);
     run_child_to_end(spawner, build, None, deadline, output_bound, tree_ends).await
+}
+
+/// Builds a noninteractive command for a bounded read or an installer.
+pub(crate) fn program_command(request: ProgramRunRequest) -> std::io::Result<Command> {
+    let start = start_resolved_build(&request.program, &request.environment)?;
+    let mut command = Command::new(&start.program);
+    command
+        .args(&start.leading_arguments)
+        .args(&request.arguments)
+        .env_clear()
+        .envs(request.environment)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    if let Some(folder) = &request.working_folder {
+        command.current_dir(folder);
+    }
+    Ok(command)
 }

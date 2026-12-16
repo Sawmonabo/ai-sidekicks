@@ -57,7 +57,6 @@ use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_contracts::worktree::lifecycle::{BranchContextId, WorktreeId};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_std::file::real_location::resolve_real_path;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
 #[cfg(test)]
 use sidekicks_std::pause_point::PausePoint;
@@ -77,7 +76,7 @@ use crate::execution_root::{
     ExecutionRootError, ExecutionRootService, SessionStartCapture, WorkspacePreparationHold,
 };
 use crate::folder::absence::is_folder_gone;
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::folder_key;
 use crate::git::process::{GitRunner, read_git_common_folder};
 use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::moved_tree::{GoneTree, MovedTreeFollower};
@@ -87,7 +86,7 @@ use crate::project::list_feed::ProjectListFeed;
 use crate::repo::mount::reattach::RepoMountReattachService;
 use crate::service::list::RootCheck;
 use crate::service::{WorkspaceService, WorkspaceServiceError, root_mismatch};
-use crate::trust_envelope::components_equal;
+use crate::trust_envelope::same_location;
 
 pub mod context;
 mod cut_preparation;
@@ -370,7 +369,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         else {
             return Ok(());
         };
-        match is_folder_gone(old_root).await {
+        match is_folder_gone(&self.git, workspace.place.as_ref(), old_root).await {
             Ok(true) => {}
             Ok(false) => return Ok(()),
             // Not known gone, so not looked for elsewhere; the binding reads the root again.
@@ -477,10 +476,21 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         };
         let common_folder = if workspace.vcs_type == VcsType::None {
             if workspace.execution_mode != ExecutionMode::BoundRoot
-                || !components_equal(execution_root, &workspace.canonical_root)
-                || !components_equal(checkout_root, &workspace.canonical_root)
-                || !components_equal(
-                    &resolve_real_path(execution_root).await.map_err(failed)?,
+                || !same_location(
+                    workspace.place.as_ref(),
+                    execution_root,
+                    &workspace.canonical_root,
+                )
+                || !same_location(
+                    workspace.place.as_ref(),
+                    checkout_root,
+                    &workspace.canonical_root,
+                )
+                || !same_location(
+                    workspace.place.as_ref(),
+                    &crate::wsl::real_path(&self.git, workspace.place.as_ref(), execution_root)
+                        .await
+                        .map_err(failed)?,
                     execution_root,
                 )
             {
@@ -492,9 +502,12 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
                 read_git_common_folder(&self.git, workspace.place.as_ref(), execution_root, None)
                     .await
                     .map_err(failed)?;
-            let common_folder = resolve_real_path(&common_folder).await.map_err(failed)?;
+            let common_folder =
+                crate::wsl::real_path(&self.git, workspace.place.as_ref(), &common_folder)
+                    .await
+                    .map_err(failed)?;
             if let Some(anchor) = &workspace.mount_common_folder
-                && !components_equal(&common_folder, anchor)
+                && !same_location(workspace.place.as_ref(), &common_folder, anchor)
             {
                 return Err(RunSetupGateError::Refused(root_mismatch().into()));
             }
@@ -524,6 +537,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
             }));
         };
         run_context_binding(
+            &self.git,
             run,
             workspace,
             RootFacts {
@@ -549,7 +563,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootSetupGate<W> {
         let parent = self
             .read_parent_context(run.session_id, parent_run_id, workspace.id)
             .await?;
-        run_context_binding(run, workspace, parent).await
+        run_context_binding(&self.git, run, workspace, parent).await
     }
 
     // The checkout's lock for `binding`'s write.
@@ -806,11 +820,12 @@ impl<W: Watcher + Send + Sync + 'static> RunSetupGate for ExecutionRootSetupGate
 // The binding of `run` in `workspace` at the root `facts` names, its checkout resolved for the
 // checkout's lock.
 async fn run_context_binding(
+    git: &GitRunner,
     run: &RunToBind<'_>,
     workspace: &RunWorkspace,
     facts: RootFacts,
 ) -> Result<RunContextBinding, RunSetupGateError> {
-    let checkout_key = canonical_folder_path(&facts.checkout_root)
+    let checkout_key = folder_key(git, workspace.place.as_ref(), &facts.checkout_root)
         .await
         .map_err(failed)?;
     Ok(RunContextBinding {

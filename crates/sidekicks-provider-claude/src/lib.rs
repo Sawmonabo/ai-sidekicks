@@ -29,6 +29,7 @@ mod hooks;
 mod inbox;
 mod intervention;
 mod lifecycle;
+pub use lifecycle::sandbox::guest_steps;
 mod live_sessions;
 mod mcp;
 mod output_speed;
@@ -47,12 +48,14 @@ mod spawn;
 mod spent_retries_signal;
 mod standalone_sessions;
 mod telemetry;
+mod terminal_plugin;
 mod tools;
 mod turn_evidence;
 mod version;
 mod written_names;
 
 pub use self::descriptor::DESCRIPTOR;
+pub use self::session::rules::serve_rule_files;
 
 /// Builds the Claude Code driver over the shared services; it stores handles and does no I/O.
 pub fn build(services: &DriverServices) -> Arc<dyn ProviderDriver> {

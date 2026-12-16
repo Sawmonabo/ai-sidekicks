@@ -6,6 +6,7 @@
 
 import { randomUUID } from "node:crypto";
 
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { FilePathRef } from "#shared/preload-api.js";
 
 /** The operation a token grants. A clone preview grants only a clone into that parent. */
@@ -31,19 +32,24 @@ export class FilePathRefs {
    * is one, so a page that asks again for the same path grows nothing. Throws for a page that has
    * gone, which would never drop the token.
    */
-  public mint(owner: FilePathRefOwner, purpose: FilePathPurpose, path: string): FilePathRef {
+  public mint(
+    owner: FilePathRefOwner,
+    purpose: FilePathPurpose,
+    path: string,
+    sessionId?: SessionId,
+  ): FilePathRef {
     if (owner.isDestroyed()) {
       throw new Error("The window asking for a file reference has closed.");
     }
     const page = this.#pageOf(owner);
-    const key = mintKey(purpose, path);
+    const key = mintKey(purpose, path, sessionId);
     const known = page.refsByMintKey.get(key);
     if (known !== undefined) {
       return known;
     }
     const ref = randomUUID() as FilePathRef;
     page.refsByMintKey.set(key, ref);
-    page.mintsByRef.set(ref, { purpose, path });
+    page.mintsByRef.set(ref, { purpose, path, sessionId });
     return ref;
   }
 
@@ -53,6 +59,18 @@ export class FilePathRefs {
    * page's file, or hand one verb a file picked for another.
    */
   public requirePath(owner: FilePathRefOwner, ref: unknown, purpose: FilePathPurpose): string {
+    return this.#require(owner, ref, purpose).path;
+  }
+
+  /** An offered file belongs to its session's place, even where another holds the same path. */
+  public requireOpen(
+    owner: FilePathRefOwner,
+    ref: unknown,
+  ): { readonly path: string; readonly sessionId: SessionId | undefined } {
+    return this.#require(owner, ref, "open");
+  }
+
+  #require(owner: FilePathRefOwner, ref: unknown, purpose: FilePathPurpose) {
     const mint =
       typeof ref === "string"
         ? this.#pagesById.get(owner.id)?.mintsByRef.get(ref as FilePathRef)
@@ -60,7 +78,7 @@ export class FilePathRefs {
     if (mint === undefined || mint.purpose !== purpose) {
       throw new TypeError("That file reference is not one this window was given for this.");
     }
-    return mint.path;
+    return mint;
   }
 
   #pageOf(owner: FilePathRefOwner): PageTokens {
@@ -86,11 +104,15 @@ interface PageTokens {
   readonly refsByMintKey: Map<string, FilePathRef>;
   readonly mintsByRef: Map<
     FilePathRef,
-    { readonly purpose: FilePathPurpose; readonly path: string }
+    {
+      readonly purpose: FilePathPurpose;
+      readonly path: string;
+      readonly sessionId: SessionId | undefined;
+    }
   >;
 }
 
-// A purpose holds no NUL and a path cannot contain one, so the key names one pair.
-function mintKey(purpose: FilePathPurpose, path: string): string {
-  return `${purpose}\0${path}`;
+// Neither a purpose nor a session id can contain the separator.
+function mintKey(purpose: FilePathPurpose, path: string, sessionId: SessionId | undefined): string {
+  return `${purpose}\0${sessionId ?? ""}\0${path}`;
 }

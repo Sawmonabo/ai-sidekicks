@@ -7,6 +7,7 @@
 //! they are only listed before its first turn.
 
 use serde_json::{Map, Value, json};
+use sidekicks_provider::tool_server_name::DAEMON_HOOKS_TOOL_SERVER_NAME;
 
 use crate::app_server_protocol::{
     CONFIG_VALUE_WRITE_METHOD, ConfigValueWriteParams, MergeStrategy,
@@ -121,12 +122,24 @@ pub(crate) async fn confirm_codex_hook_rows(
         .iter()
         .flat_map(super::hook_listing::HooksListEntry::listed_hooks)
         .collect();
-    for key in codex_hook_row_keys(rows) {
+    for (row, key) in rows.iter().zip(codex_hook_row_keys(rows)) {
+        let daemon_tool = row.handler.get("server").and_then(Value::as_str)
+            == Some(DAEMON_HOOKS_TOOL_SERVER_NAME);
         let status = listed
             .iter()
             .find(|hook| {
-                hook.source.as_deref() == Some(SESSION_FLAGS_HOOK_SOURCE)
-                    && hook.key.as_deref() == Some(key.as_str())
+                // The daemon has one tool per event, independent of the agent's hook positions.
+                if daemon_tool {
+                    is_daemon_hook(hook, None)
+                        && hook
+                            .event_name
+                            .as_deref()
+                            .is_some_and(|event| event.eq_ignore_ascii_case(&row.event))
+                        && hook.tool.as_deref() == row.handler.get("tool").and_then(Value::as_str)
+                } else {
+                    hook.source.as_deref() == Some(SESSION_FLAGS_HOOK_SOURCE)
+                        && hook.key.as_deref() == Some(key.as_str())
+                }
             })
             // A row the person's hook state switched off reads as disabled whatever its trust.
             .map(|hook| match hook.enabled {
@@ -222,6 +235,7 @@ mod tests {
     use serde_json::{Value, json};
 
     use super::confirm_codex_hook_rows;
+    use crate::service::supervisor::test_service::listed_daemon_hook_rows;
     use crate::session::errors::CodexError;
     use crate::thread::settings::hook_rows::codex_daemon_hook_rows;
     use crate::transport::connection::scripted_service::scripted_connection;
@@ -231,13 +245,12 @@ mod tests {
 
     // The listed hook of the daemon's row on `event`, from the session flags under `trust`.
     fn listed_row(event: &str, trust: &str) -> Value {
-        json!({
-            "key": format!("/<session-flags>/config.toml:{event}:0:0"),
-            "handlerType": "mcpTool",
-            "source": "sessionFlags",
-            "trustStatus": trust,
-            "enabled": true,
-        })
+        let mut listed = listed_daemon_hook_rows()
+            .find(|row| row["eventName"] == event)
+            .expect("a daemon hook on this event");
+        listed["key"] = json!(format!("other-position-{event}"));
+        listed["trustStatus"] = json!(trust);
+        listed
     }
 
     // The daemon's row on `event`, trusted, that the person's hook state switched off.
@@ -254,27 +267,27 @@ mod tests {
     #[rstest]
     #[case::every_row_trusted(
         vec![
-            listed_row("pre_tool_use", "trusted"),
-            listed_row("post_tool_use", "trusted"),
-            listed_row("pre_model_request", "trusted"),
-            listed_row("post_model_request", "trusted"),
+            listed_row("preToolUse", "trusted"),
+            listed_row("postToolUse", "trusted"),
+            listed_row("preModelRequest", "trusted"),
+            listed_row("postModelRequest", "trusted"),
         ],
         None
     )]
     #[case::a_row_missing(
-        vec![listed_row("pre_tool_use", "trusted")],
+        vec![listed_row("preToolUse", "trusted")],
         Some("does not list it for the hook row \"/<session-flags>/config.toml:post_tool_use:0:0\"")
     )]
     #[case::a_row_untrusted(
-        vec![listed_row("pre_tool_use", "untrusted"), listed_row("post_tool_use", "trusted")],
+        vec![listed_row("preToolUse", "untrusted"), listed_row("postToolUse", "trusted")],
         Some("lists it as \"untrusted\" for the hook row \"/<session-flags>/config.toml:pre_tool")
     )]
     #[case::a_row_disabled(
         vec![
-            listed_row("pre_tool_use", "trusted"),
-            listed_row("post_tool_use", "trusted"),
-            listed_row("pre_model_request", "trusted"),
-            disabled_row("post_model_request"),
+            listed_row("preToolUse", "trusted"),
+            listed_row("postToolUse", "trusted"),
+            listed_row("preModelRequest", "trusted"),
+            disabled_row("postModelRequest"),
         ],
         Some("lists it as \"disabled\" for the hook row \"/<session-flags>/config.toml:post_model_request")
     )]

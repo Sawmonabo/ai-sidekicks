@@ -15,7 +15,9 @@ use sidekicks_provider::driver::agent_run::{
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::StartRunParams;
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
-use sidekicks_provider::driver::session_control::{ProviderSessionHandle, SetSessionGoalParams};
+use sidekicks_provider::driver::session_control::{
+    ProviderSessionHandle, SessionGoalTarget, SetSessionGoalParams,
+};
 
 use super::{CodexDriver, CodexDriverLink, CodexDriverParts, CodexSessions, internal};
 use crate::run::turn_end_waiters::CodexRecordExit;
@@ -74,7 +76,7 @@ impl CodexDriver {
                     &self.registry,
                     &self.shell_lines,
                     &self.background_work,
-                    &self.line_shells,
+                    &self.shells,
                     &self.tasks,
                     Some(Arc::clone(&agent)),
                 );
@@ -155,7 +157,10 @@ impl CodexDriver {
 
     /// Starts the bound run before setting a fresh goal so Codex steers this same turn.
     pub(crate) async fn start_run(&self, params: StartRunParams) -> Result<(), DriverError> {
-        let session_id = params.opening.session_id;
+        let target = SessionGoalTarget {
+            session_id: params.opening.session_id,
+            independent_agent: Some(params.opening.agent_id),
+        };
         let run_id = params.run_id;
         let parts = self.run_parts(run_id)?;
         parts.run_start.start_run(params).await?;
@@ -163,7 +168,10 @@ impl CodexDriver {
             require_agent_goal(
                 parts
                     .goals
-                    .set(SetSessionGoalParams::new(session_id, goal))
+                    .set(SetSessionGoalParams {
+                        target,
+                        goal_text: goal,
+                    })
                     .await?,
             )?;
         }

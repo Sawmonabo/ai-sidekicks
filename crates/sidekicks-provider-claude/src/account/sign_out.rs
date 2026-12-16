@@ -12,9 +12,6 @@ use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 
 use crate::account::ClaudeAccountProcessSources;
 use crate::session::settings_file::ClaudeSettingsReadError;
-use crate::spawn::environment::{
-    ClaudeAccountFolders, ClaudeProcessHome, compose_claude_scratch_folder,
-};
 use crate::spawn::one_shot_command::{ClaudeCommandInput, ClaudeOneShotError, run_claude_one_shot};
 
 /// The arguments after the Claude Code command that sign its home out.
@@ -49,48 +46,35 @@ enum ClaudeSignOutError {
     },
 }
 
-/// Runs `claude auth logout` on an account's `folders` from `sources`, the build resolved in that
-/// home's environment, in the home's scratch folder, and answers once it exited cleanly. Its
-/// output is never read, since it may name the account. Fails with the resolve's error, as the
-/// environment cannot be composed, and with `DriverError::Internal` when the command cannot start
-/// or exits with a failure.
+/// Runs `claude auth logout` on the selected credential store. Report only the exit status
+/// because the output can name the account.
 pub(super) async fn sign_out_claude_home(
     sources: &ClaudeAccountProcessSources,
-    folders: ProviderAccountFolders,
+    executable: &ResolvedProviderExecutable,
+    folders: &ProviderAccountFolders,
 ) -> Result<(), DriverError> {
-    let executable = sources
-        .resolve_build_on(
-            ClaudeProcessHome::Account {
-                folders: &ClaudeAccountFolders::from(&folders),
-            },
-            &[],
-        )
-        .await?;
-    let working_folder = compose_claude_scratch_folder(
-        &sources.0.provider_scratch_folder,
-        &folders.configuration_folder,
-    );
+    let (account_home, working_folder) = sources
+        .command_folders(executable, folders)
+        .await
+        .map_err(ClaudeSignOutError::WorkingFolder)
+        .map_err(|error| DriverError::Internal(Box::new(error)))?;
     run_sign_out(
         &sources.0.spawner,
-        &executable,
-        &folders.configuration_folder,
+        executable,
+        &account_home,
         working_folder,
     )
     .await
     .map_err(|error| DriverError::Internal(Box::new(error)))
 }
 
-// Runs the sign-out on `account_home` in `working_folder`, made first, killed if the caller's bound
-// drops the wait, and reads its exit.
+// Dropping the wait at the caller's bound kills the command.
 async fn run_sign_out(
     spawner: &Spawner,
     executable: &ResolvedProviderExecutable,
     account_home: &Path,
     working_folder: PathBuf,
 ) -> Result<(), ClaudeSignOutError> {
-    tokio::fs::create_dir_all(&working_folder)
-        .await
-        .map_err(ClaudeSignOutError::WorkingFolder)?;
     let ended = run_claude_one_shot(
         spawner,
         executable,
@@ -120,7 +104,7 @@ async fn run_sign_out(
 #[cfg(test)]
 mod tests {
     use std::path::Path;
-    use std::sync::{Arc, Weak};
+    use std::sync::Weak;
 
     use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
     use sidekicks_provider::driver::{DriverServices, ProviderAccountFolders};
@@ -162,7 +146,7 @@ mod tests {
         services.data_folder = root.join("data");
         services.provider_scratch_folder = root.join("scratch");
         services.home_folder = root.join("home");
-        services.base_environment = Arc::from([(
+        services.base_environment = sidekicks_platforms::LoginEnvironment::fixed([(
             "PATH".to_owned(),
             format!("{}:/usr/bin:/bin", programs.display()),
         )]);

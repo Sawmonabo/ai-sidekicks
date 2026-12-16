@@ -8,15 +8,19 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use crate::wsl::{self, Request, read_bytes};
 use rquickjs::{Array, CatchResultExt as _, Context, Function, Runtime, Value};
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
+use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
 use sidekicks_contracts::workflow::run::failures::{
     WorkflowStepThreadFailedDetails, WorkflowStepThreadFailedReason,
 };
 use sidekicks_contracts::workflow::run::step::record::WORKFLOW_STEP_PAYLOAD_INLINE_BYTE_CAP;
+use sidekicks_platforms::wsl::WslStream;
 use tempfile::NamedTempFile;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
@@ -32,11 +36,21 @@ mod peak;
 
 struct QuickStep {
     source: String,
-    items: Vec<WorkflowItem>,
+    input: Input,
     budget: u64,
     timeout: Option<u64>,
     cancel: CancellationToken,
-    redaction: Arc<RunRedaction>,
+    delivery: Delivery,
+}
+
+enum Input {
+    Items(Vec<WorkflowItem>),
+    Bytes(Vec<u8>),
+}
+
+enum Delivery {
+    Local(Arc<RunRedaction>),
+    Guest(tokio::sync::mpsc::Sender<String>),
 }
 
 struct ResultAndLog {
@@ -97,14 +111,36 @@ pub(super) async fn run(
 ) -> Result<Vec<WorkflowItem>, StepFailure> {
     let cancel = context.cancel.child_token();
     let _stop_on_drop = cancel.clone().drop_guard();
+    if let Some(mut stream) = wsl::open(context, Request::Quick).await.map_err(failed)? {
+        let work = run_in(context, &mut stream, source, items, budget, timeout);
+        return tokio::select! {
+            ()=cancel.cancelled()=>Err(failed("The step was canceled.")),
+            result=work=>result,
+        };
+    }
     let step = QuickStep {
         source,
-        items,
+        input: Input::Items(items),
         budget,
         timeout,
         cancel,
-        redaction: Arc::clone(&context.redaction),
+        delivery: Delivery::Local(Arc::clone(&context.redaction)),
     };
+    let result = on_thread(step).await?;
+    for line in result.log.lines {
+        context.write_log(&line);
+    }
+    context.count_unkept_log_lines(result.log.unkept);
+    if let Some(ticket) = &context.admission {
+        ticket.observe_peak_bytes(result.peak).map_err(failed)?;
+    }
+    let output = result.output?;
+    tokio::task::spawn_blocking(move || output.read())
+        .await
+        .map_err(failed)?
+}
+
+async fn on_thread(step: QuickStep) -> Result<ResultAndLog, StepFailure> {
     let (done, result) = oneshot::channel();
     std::thread::Builder::new()
         .name("workflow-code".to_owned())
@@ -116,20 +152,120 @@ pub(super) async fn run(
             drop(done.send(result));
         })
         .map_err(thread_failed)?;
-    let result = result.await.map_err(thread_failed)?;
-    for line in result.log.lines {
-        context.write_log(&line);
-    }
-    context.count_unkept_log_lines(result.log.unkept);
-    if let Some(ticket) = &context.admission {
-        ticket
-            .observe_interpreter_peak(result.peak)
-            .map_err(failed)?;
-    }
-    let output = result.output?;
-    tokio::task::spawn_blocking(move || output.read())
+    result.await.map_err(thread_failed)
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+enum Reply {
+    Line(usize),
+    Done {
+        peak: u64,
+        unkept: usize,
+        output: Result<usize, Box<WorkflowStepError>>,
+    },
+}
+
+async fn run_in(
+    context: &StepContext,
+    stream: &mut WslStream,
+    source: String,
+    items: Vec<WorkflowItem>,
+    budget: u64,
+    timeout: Option<u64>,
+) -> Result<Vec<WorkflowItem>, StepFailure> {
+    let input = tokio::task::spawn_blocking(move || serde_json::to_vec(&items))
         .await
         .map_err(failed)?
+        .map_err(failed)?;
+    stream
+        .reply(&(source, budget, timeout, input.len()))
+        .await
+        .map_err(failed)?;
+    stream.write_all(&input).await.map_err(failed)?;
+    drop(input);
+    loop {
+        match stream.read_reply().await.map_err(failed)? {
+            Reply::Line(size) => {
+                let line = read_bytes(stream, size).await.map_err(failed)?;
+                context.write_log(std::str::from_utf8(&line).map_err(failed)?);
+            }
+            Reply::Done {
+                peak,
+                unkept,
+                output,
+            } => {
+                context.count_unkept_log_lines(unkept);
+                if let Some(ticket) = &context.admission {
+                    ticket.observe_peak_bytes(peak).map_err(failed)?;
+                }
+                let bytes = read_bytes(stream, output.map_err(StepFailure::Failed)?)
+                    .await
+                    .map_err(failed)?;
+                let redaction = Arc::clone(&context.redaction);
+                return tokio::task::spawn_blocking(move || {
+                    Output::from_json(String::from_utf8(bytes).map_err(failed)?, &redaction)?.read()
+                })
+                .await
+                .map_err(failed)?;
+            }
+        }
+    }
+}
+
+/// Keeps the guest interpreter isolated. Log lines leave one at a time so the daemon can
+/// redact before truncating them. Unredacted output never spills into a guest file.
+pub(crate) async fn serve(mut stream: WslStream) -> std::io::Result<()> {
+    let (source, budget, timeout, size) = stream.read_reply().await?;
+    let input = Input::Bytes(read_bytes(&mut stream, size).await?);
+    let cancel = CancellationToken::new();
+    let _stop = cancel.clone().drop_guard();
+    let (send, mut receive) = tokio::sync::mpsc::channel(1);
+    let run = on_thread(QuickStep {
+        source,
+        input,
+        budget,
+        timeout,
+        cancel,
+        delivery: Delivery::Guest(send),
+    });
+    let (mut reader, mut writer) = stream.split();
+    let done = tokio::select! {
+        _=reader.read_u8()=>return Err(std::io::ErrorKind::Interrupted.into()),
+        done=async{
+            tokio::pin!(run);
+            let mut result=None;
+            loop{
+                tokio::select!{
+                    step=&mut run,if result.is_none()=>result=Some(step),
+                    line=receive.recv()=>match line{
+                        Some(line)=>{
+                            writer.reply(&Reply::Line(line.len())).await?;
+                            writer.write_all(line.as_bytes()).await?;
+                        }
+                        None=>break,
+                    }
+                }
+            }
+            Ok::<_,std::io::Error>(match result{Some(step)=>step,None=>run.await})
+        }=>done?,
+    };
+    let (peak, unkept, output) = match done {
+        Ok(result) => (result.peak, result.log.unkept, result.output),
+        Err(error) => (0, 0, Err(error)),
+    };
+    let (size, bytes) = match output {
+        Ok(Output::Inline(text)) => (Ok(text.len()), text.into_bytes()),
+        Err(StepFailure::Failed(error)) => (Err(error), Vec::new()),
+        _ => unreachable!("a guest interpreter returns in-memory JSON or a step error"),
+    };
+    writer
+        .reply(&Reply::Done {
+            peak,
+            unkept,
+            output: size,
+        })
+        .await?;
+    writer.write_all(&bytes).await
 }
 
 impl QuickStep {
@@ -155,8 +291,10 @@ impl QuickStep {
             cancel.is_cancelled() || limit.is_some_and(|span| start.elapsed() >= span)
         })));
         let context = Context::full(&runtime).map_err(thread_failed)?;
-        let input = serde_json::to_vec(&self.items).map_err(failed)?;
-        drop(self.items);
+        let input = match self.input {
+            Input::Items(items) => serde_json::to_vec(&items).map_err(failed)?,
+            Input::Bytes(bytes) => bytes,
+        };
         let result = context.with(|ctx| {
             let logs = Array::new(ctx.clone())?;
             let execution = (|| {
@@ -200,9 +338,19 @@ impl QuickStep {
             });
             for line in logs.iter::<String>().take(STEP_LOG_LINE_CAP) {
                 let line = line?;
-                let line = self.redaction.scrub(&line);
-                log.lines
-                    .push(line[..line.floor_char_boundary(STEP_LOG_LINE_BYTE_CAP)].to_owned());
+                match &self.delivery {
+                    Delivery::Local(redaction) => {
+                        let line = redaction.scrub(&line);
+                        log.lines.push(
+                            line[..line.floor_char_boundary(STEP_LOG_LINE_BYTE_CAP)].to_owned(),
+                        );
+                    }
+                    Delivery::Guest(send) => {
+                        if send.blocking_send(line).is_err() {
+                            break;
+                        }
+                    }
+                }
             }
             if logs.len() > STEP_LOG_LINE_CAP {
                 log.unkept = logs.get(STEP_LOG_LINE_CAP)?;
@@ -219,7 +367,10 @@ impl QuickStep {
         let output = result
             .map_err(failed)??
             .ok_or_else(|| failed("Return a JSON array of items."))?;
-        Output::from_json(output, &self.redaction)
+        match self.delivery {
+            Delivery::Local(redaction) => Output::from_json(output, &redaction),
+            Delivery::Guest(_) => Ok(Output::Inline(output)),
+        }
     }
 }
 

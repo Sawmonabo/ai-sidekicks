@@ -37,6 +37,7 @@ export function RefusalWithRemedy(props: RefusalWithRemedyProps): React.JSX.Elem
   }
   return (
     <InlineRefusal
+      providerFailureDetail={refusal.providerFailureDetail}
       code={refusal.code}
       reason={refusal.reason}
       detail={refusal.detail}

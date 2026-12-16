@@ -89,7 +89,7 @@ static RUN_FOLDER_SQL: LazyLock<String> = LazyLock::new(|| {
     let archived = <&'static str>::from(WorkspaceState::Archived);
     let attached = <&'static str>::from(RepoMountState::Attached);
     format!(
-        "SELECT sessions.place, mount.vcs_type,
+        "SELECT COALESCE(mount.place, sessions.place), mount.vcs_type,
                 COALESCE(workspace.fs_root,
                          json_extract(workspace.metadata, '{BOUND_ROOT_METADATA_PATH}'),
                          json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'))
@@ -163,6 +163,9 @@ pub enum SessionDirectoryProviderPortError {
     /// The machine's settings file could not be read.
     #[error("the machine's settings could not be read")]
     MachineSettings(#[source] Box<dyn Error + Send + Sync>),
+    /// A workflow project's environment rows could not be read.
+    #[error(transparent)]
+    WorkflowRows(#[from] sidekicks_workspace::working_folder::ProjectEnvironmentReadError),
     /// The session's project's environment rows could not be read.
     #[error(transparent)]
     ProjectRows(#[from] ProjectReadError),
@@ -225,6 +228,8 @@ pub enum OpeningSource {
 /// What a session's provider session opens with, composed from its lead as the session's log and
 /// records stand now, and the function legs of each binding the caller mints for it.
 pub struct SessionProviderOpening {
+    /// A workflow's own project placement and environment, absent for ordinary runs.
+    pub workspace: Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentWorkspace>>,
     /// The provider the lead runs on.
     pub provider: ProviderId,
     /// The common git folder Sandboxed may write to, absent for a plain project.
@@ -237,6 +242,8 @@ pub struct SessionProviderOpening {
 
 /// What [`SessionDirectoryProviderPort`] reads and records through.
 pub struct SessionDirectoryProviderPortDeps {
+    /// Resolves the WSL launch context for a session on a distribution.
+    pub homes: sidekicks_provider::wsl::DistributionHomes,
     /// The queue's resumed-runs ingress, also used by a driver-initiated restart or wake.
     pub resumed_runs: RelaunchRuns,
     /// The read pool every read goes through, sized with
@@ -333,11 +340,7 @@ impl SessionDirectoryProviderPort {
         let standing = self.read_standing_opening(session_id, workflow).await?;
         let row_values = row_values_of(&standing.provider_settings, &binding.provider_name);
         let knobs = standing.provider_knobs.knobs_of(&binding.provider_name);
-        let root = self
-            .deps
-            .project_records
-            .read_project_root_of_session(session_id)
-            .await?;
+        let (root, workspace) = self.opening_project(session_id, workflow).await?;
         let descriptor = (self.deps.find_descriptor)(binding.provider_name.as_str());
         let takes_tool_servers =
             descriptor.is_some_and(|descriptor| descriptor.takes_session_tool_servers);
@@ -381,20 +384,20 @@ impl SessionDirectoryProviderPort {
             agent_settings: None,
             output_schema: None,
             provider_account_id,
-            account_pin: if binding.provider_account_id.is_some() {
-                SessionAccountPin::Pinned
-            } else {
-                SessionAccountPin::FollowsCurrent
-            },
+            account_pin: SessionAccountPin::for_binding(binding.provider_account_id.as_ref()),
             on_mcp_server_status: None,
         };
-        let function_legs_for = self.compose_function_legs(
-            session_id,
-            binding.provider_name.clone(),
-            root.as_ref(),
-            create_params.tool_servers.as_deref().unwrap_or_default(),
-        )?;
+        let function_legs_for = self
+            .compose_function_legs(
+                session_id,
+                binding.provider_name.clone(),
+                root.as_ref(),
+                workspace.as_deref(),
+                create_params.tool_servers.as_deref().unwrap_or_default(),
+            )
+            .await?;
         Ok(SessionProviderOpening {
+            workspace,
             git_folder: standing.git_folder,
             create_params,
             provider: binding.provider_name,
@@ -577,28 +580,32 @@ impl SessionDirectoryProviderPort {
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
         agent_folder: Option<(PathBuf, Option<PathBuf>)>,
+        workspace: Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentWorkspace>>,
     ) -> Result<SessionSpawnContext, SessionDirectoryProviderPortError> {
-        let is_agent = agent_folder.is_some();
         let (working_folder, step_bound, advisor_model, auto_memory) = self
             .deps
             .pool
             .read(ReadLength::Short, move |reader| {
                 Ok::<_, SessionDirectoryProviderPortError>((
-                    (!is_agent)
-                        .then(|| read_working_folder(reader, &session_id))
-                        .transpose()?,
+                    read_working_folder(reader, &session_id)?,
                     read_session_max_steps_per_turn(reader, &session_id)?,
                     read_session_advisor_model(reader, &session_id)?,
                     read_session_auto_memory(reader, &session_id)?,
                 ))
             })
             .await?;
+        let place = workspace
+            .as_ref()
+            .map_or(&working_folder.place, |workspace| &workspace.place);
+        let distribution = match place {
+            Some(Place::Wsl(place)) => Some(place.clone()),
+            Some(Place::Windows(_)) | None => None,
+        };
         let (folder, settings, project_rows, account_folders) = tokio::try_join!(
             async {
                 if let Some(agent_folder) = agent_folder {
                     return Ok::<_, SessionDirectoryProviderPortError>(agent_folder);
                 }
-                let working_folder = working_folder.expect("the lead read its working folder");
                 let (Some(path), Some(repository)) =
                     (working_folder.working_folder, working_folder.repository)
                 else {
@@ -614,15 +621,36 @@ impl SessionDirectoryProviderPort {
             },
             self.read_settings(),
             async {
+                if let Some(workspace) = workspace {
+                    return Ok(workspace.project_rows.clone());
+                }
                 self.deps
                     .project_records
                     .read_environment_rows_of_session(session_id)
                     .await
                     .map_err(SessionDirectoryProviderPortError::from)
             },
-            self.read_account_folders(provider_account_id),
+            self.read_account_folders(provider_account_id.clone()),
         )?;
+        let guest = if let Some(place) = distribution {
+            let home = self
+                .deps
+                .homes
+                .prepare(
+                    &self.deps.pool,
+                    &self.deps.find_descriptor,
+                    &settings.provider_command_paths,
+                    place,
+                    provider_account_id,
+                )
+                .await
+                .map_err(SessionDirectoryProviderPortError::AccountFolders)?;
+            Some(Arc::new(home))
+        } else {
+            None
+        };
         Ok(SessionSpawnContext {
+            guest,
             working_directory: folder.0,
             git_common_folder: folder.1,
             every_project_rows: settings.environment_rows,
@@ -782,7 +810,7 @@ impl SessionSpawnContextResolver for SessionDirectoryProviderPort {
         provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn Error + Send + Sync>>> {
         async move {
-            self.resolve_spawn_context_of(session_id, provider_account_id, None)
+            self.resolve_spawn_context_of(session_id, provider_account_id, None, None)
                 .await
                 .map_err(Into::into)
         }
@@ -795,12 +823,14 @@ impl SessionSpawnContextResolver for SessionDirectoryProviderPort {
         provider_account_id: ProviderAccountId,
         working_folder: PathBuf,
         git_common_folder: Option<PathBuf>,
+        workspace: Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentWorkspace>>,
     ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn Error + Send + Sync>>> {
         async move {
             self.resolve_spawn_context_of(
                 session_id,
                 provider_account_id,
                 Some((working_folder, git_common_folder)),
+                workspace,
             )
             .await
             .map_err(Into::into)

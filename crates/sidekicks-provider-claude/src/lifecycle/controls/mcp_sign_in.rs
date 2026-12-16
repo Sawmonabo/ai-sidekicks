@@ -152,7 +152,7 @@ impl ClaudeDriver {
     ) -> ClaudeMcpSignInSources<'_> {
         ClaudeMcpSignInSources {
             person: ClaudePersonConfigFiles::resolve(
-                &self.sources.base_environment,
+                &self.sources.base_environment.snapshot(),
                 &self.sources.home_folder,
             )
             .await,

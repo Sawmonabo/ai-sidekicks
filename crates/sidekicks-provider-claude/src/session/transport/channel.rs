@@ -21,6 +21,11 @@ pub(crate) trait ClaudeProcessChannel: Send + Sync {
         None
     }
 
+    /// The pinned guest launch key when the distribution holds the process.
+    fn guest_key(&self) -> Option<uuid::Uuid> {
+        None
+    }
+
     /// Sends one control request and settles on its answer. A request that passes its deadline,
     /// or whose caller stops waiting, is also withdrawn with `control_cancel_request`, queued on
     /// the input writer without waiting. Fails with `Unavailable` when the process had already

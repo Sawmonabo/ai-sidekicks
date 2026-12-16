@@ -1,6 +1,11 @@
-import { useRef, useCallback, useEffect, useMemo } from "react";
+import { useState, useLayoutEffect, useRef, useCallback, useEffect, useMemo } from "react";
 import type { PreviewPage } from "@ai-sidekicks/contracts/preview/methods";
-import type { PreviewPaneAction, PreviewPicture } from "#shared/preview.js";
+import type {
+  PreviewConditions,
+  PreviewPlacement,
+  PreviewPaneAction,
+  PreviewPicture,
+} from "#shared/preview.js";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/store.js";
@@ -13,12 +18,15 @@ import {
   composeChordMirrorKey,
   readChordMirrorKey,
 } from "../handback/chord/mirror.js";
+import { usePageMotion } from "./usePageMotion.js";
 import type { PageHost } from "../geometry/page-host.js";
 import type { PreviewPaneActs } from "./usePreviewPaneActs.js";
 
 /** The named native view for this pane. A release is scoped to the same window and page. */
 export interface NativePage {
   readonly host: PageHost;
+  readonly conditions: PreviewConditions | undefined;
+  readonly picture: PreviewPicture | undefined;
   readonly root: React.RefObject<HTMLDivElement | null>;
   act(action: PreviewPaneAction["action"]): Promise<PreviewPicture | undefined>;
 }
@@ -65,6 +73,20 @@ export function useNativePage(
     },
     [bridge, placement],
   );
+  const [active, setActive] = useState<PreviewConditions & PreviewPlacement>();
+  useLayoutEffect(() => {
+    if (!placement) return;
+    return bridge.browser.onConditions((next) => {
+      if (
+        next.sessionId === placement.sessionId &&
+        next.pageId === placement.pageId &&
+        next.paneId === placement.paneId &&
+        next.windowId === placement.windowId
+      )
+        setActive(next);
+    });
+  }, [placement, bridge]);
+  const conditions = active?.pageId === pageId ? active : undefined;
   const failure = useCallback(() => {
     refuse("preview-unavailable", "Couldn’t show this page in Preview.");
   }, [refuse]);
@@ -90,13 +112,16 @@ export function useNativePage(
         refuse("preview-unavailable", "Couldn’t send that shortcut to the window.");
     });
   }, [placement, bridge, handback, pageId, paneId, sessionId, windowId, refuse]);
+  const { moved, picture } = usePageMotion(act, failure);
   const host = useMemo<PageHost>(() => {
     const sent = new ChordMirrorPublication();
     const projection = `${mirror}|${composeChordMirrorKey(inspect)}`;
     return {
       transport: "browser",
-      setRect: ({ bounds, visible, rect }) => {
+      setRect: (sample) => {
+        const { bounds, visible, rect } = sample;
         if (placement) {
+          moved(sample);
           const bindings = sent.needsPublication(projection)
             ? { chords: readChordMirrorKey(mirror), inspect }
             : undefined;
@@ -114,6 +139,9 @@ export function useNativePage(
         return { status: "accepted" };
       },
     };
-  }, [bridge, placement, zoomFactor, failure, mirror, inspect]);
-  return useMemo(() => ({ host, act, root }), [host, act]);
+  }, [bridge, placement, zoomFactor, failure, mirror, inspect, moved]);
+  return useMemo(
+    () => ({ host, act, root, conditions, picture }),
+    [host, act, conditions, picture],
+  );
 }

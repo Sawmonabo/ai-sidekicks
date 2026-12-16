@@ -47,6 +47,7 @@ type AdmittedEnvironments = Arc<Mutex<Vec<AdmittedEnvironment>>>;
 
 /// The relay's listener and the token each environment's connections present now.
 pub(super) struct RelayEndpoint {
+    listener: Option<sidekicks_provider::wsl::ProviderLoopback>,
     address: SocketAddr,
     environments: AdmittedEnvironments,
     accepting: JoinHandle<()>,
@@ -68,6 +69,7 @@ impl RelayEndpoint {
             closed.clone(),
         ));
         Ok(Self {
+            listener: None,
             address,
             environments,
             accepting,
@@ -75,9 +77,29 @@ impl RelayEndpoint {
         })
     }
 
+    /// Makes this relay available on guest loopback for the lifetime of its listener.
+    pub(super) async fn forward(
+        &mut self,
+        spawner: &sidekicks_platforms::Spawner,
+        guest: &sidekicks_provider::wsl::GuestHome,
+    ) -> io::Result<()> {
+        let listener = sidekicks_provider::wsl::ProviderLoopback::open(
+            spawner,
+            &guest.place,
+            self.address.port(),
+        )
+        .await?;
+        self.listener = Some(listener);
+        Ok(())
+    }
+
     /// The address `environment/add` names, `ws://127.0.0.1:<port>`.
     pub(super) fn url(&self) -> String {
-        format!("ws://{}", self.address)
+        let mut address = self.address;
+        if let Some(listener) = &self.listener {
+            address.set_port(listener.port());
+        }
+        format!("ws://{address}")
     }
 
     /// Admits the environment `environment_id`, the session environment `session_environment`

@@ -129,7 +129,10 @@ async fn find_branch_pattern_refusal<'a>(
     projects: impl Iterator<Item = &'a BranchPatternProject>,
 ) -> Result<Option<ProjectBranchPatternRefusedDetails>, GitError> {
     let branch_name = fill_branch_name_pattern(pattern.as_str(), SAMPLE_PATTERN_VALUES);
-    if read_branch_name_refusal(git, &branch_name).await?.is_some() {
+    if read_branch_name_refusal(git, None, &branch_name)
+        .await?
+        .is_some()
+    {
         return Ok(Some(ProjectBranchPatternRefusedDetails::NotABranchName {}));
     }
     for project in projects {
@@ -153,6 +156,7 @@ async fn find_branch_pattern_refusal<'a>(
 /// with the git failure when a check itself could not run.
 pub(crate) async fn read_branch_name_refusal(
     git: &GitRunner,
+    place: Option<&Place>,
     branch_name: &str,
 ) -> Result<Option<String>, GitError> {
     if branch_name.starts_with('-') {
@@ -160,7 +164,7 @@ pub(crate) async fn read_branch_name_refusal(
     }
     match git
         .run(
-            None,
+            place,
             GitCall::read([
                 "check-ref-format".to_owned(),
                 format!("refs/heads/{branch_name}"),
@@ -168,9 +172,9 @@ pub(crate) async fn read_branch_name_refusal(
         )
         .await
     {
-        Ok(_) => read_git_branch_name_line(git, branch_name).await,
+        Ok(_) => read_git_branch_name_line(git, place, branch_name).await,
         Err(refusal) if refusal.exit_code() == Some(GIT_FORMAT_REFUSED_EXIT_CODE) => Ok(Some(
-            read_git_branch_name_line(git, branch_name)
+            read_git_branch_name_line(git, place, branch_name)
                 .await?
                 .unwrap_or_else(|| INVALID_BRANCH_NAME_LINE.to_owned()),
         )),
@@ -183,11 +187,12 @@ pub(crate) async fn read_branch_name_refusal(
 // daemon's folder would make it. Fails when the check could not run.
 async fn read_git_branch_name_line(
     git: &GitRunner,
+    place: Option<&Place>,
     branch_name: &str,
 ) -> Result<Option<String>, GitError> {
     let refused = git
         .run(
-            None,
+            place,
             GitCall::read(["check-ref-format", "--branch", branch_name]),
         )
         .await;

@@ -53,7 +53,7 @@ const DAEMON_HOME_WITHHELD: WithheldEnvironmentNames<'static> = WithheldEnvironm
 pub(crate) struct CodexInstalledProgram {
     command_search: Arc<ProviderCommandSearch>,
     home_folder: PathBuf,
-    base_environment: Arc<[(String, String)]>,
+    base_environment: sidekicks_platforms::LoginEnvironment,
     reserved_names: Arc<ReservedEnvironmentNames>,
 }
 
@@ -63,7 +63,7 @@ impl CodexInstalledProgram {
     pub(crate) fn new(
         command_search: Arc<ProviderCommandSearch>,
         home_folder: PathBuf,
-        base_environment: Arc<[(String, String)]>,
+        base_environment: sidekicks_platforms::LoginEnvironment,
         reserved_names: Arc<ReservedEnvironmentNames>,
     ) -> Self {
         Self {
@@ -81,37 +81,14 @@ impl CodexProgramResolver for CodexInstalledProgram {
         home: &'call CodexServiceHome,
     ) -> BoxFuture<'call, Result<ResolvedProviderExecutable, DriverError>> {
         async move {
-            let credential_homes: Vec<(String, String)> = DESCRIPTOR
-                .credential_home_environment_names
-                .iter()
-                .map(|name| {
-                    (
-                        (*name).to_owned(),
-                        home.codex_home.to_string_lossy().into_owned(),
-                    )
-                })
-                .collect();
-            let environment = build_provider_process_environment(
-                &ProviderEnvironmentRequest {
-                    session: SessionEnvironment {
-                        base: &self.base_environment,
-                        every_project_rows: &[],
-                        project_rows: &[],
-                        reserved_names: &self.reserved_names,
-                        rules: PathRules::NATIVE,
-                    },
-                    descriptor: &DESCRIPTOR,
-                    deny_env_vars: &[],
-                    credential_homes: &credential_homes,
-                },
-                &[],
-                withheld_on(&home.kind),
-            )
-            .map_err(|error| DriverError::Internal(Box::new(error)))?;
-            let command = DESCRIPTOR
-                .command_lookup(PathRules::NATIVE)
-                .and_then(|lookup| lookup.names.first())
-                .map_or_else(String::new, |name| (*name).to_owned());
+            let environment = compose_environment(
+                &self.base_environment.snapshot(),
+                &self.reserved_names,
+                PathRules::NATIVE,
+                &home.kind,
+                &home.codex_home,
+            )?;
+            let command = self.command_search.native_command(&DESCRIPTOR).await?;
             let search_folders = list_command_folders(&DESCRIPTOR, &self.home_folder, &environment);
             resolve_provider_executable(
                 &self.command_search,
@@ -125,6 +102,99 @@ impl CodexProgramResolver for CodexInstalledProgram {
         }
         .boxed()
     }
+}
+
+/// The command resolver of one Linux service, whose home the guest must see in its own spelling.
+pub(crate) struct CodexGuestProgram {
+    pub(crate) guest: Arc<sidekicks_provider::wsl::GuestHome>,
+    pub(crate) command_search: Arc<ProviderCommandSearch>,
+    pub(crate) spawner: sidekicks_platforms::Spawner,
+    pub(crate) reserved_names: Arc<ReservedEnvironmentNames>,
+    pub(crate) codex_home: PathBuf,
+    /// The disposable local database of a credential read whose home is mounted.
+    pub(crate) sqlite_home: Option<PathBuf>,
+}
+
+impl CodexProgramResolver for CodexGuestProgram {
+    fn resolve<'call>(
+        &'call self,
+        home: &'call CodexServiceHome,
+    ) -> BoxFuture<'call, Result<ResolvedProviderExecutable, DriverError>> {
+        async move {
+            let updated = sidekicks_provider::wsl::prepare_home(
+                &self.spawner,
+                &self.guest.place,
+                &DESCRIPTOR,
+                None,
+            )
+            .await
+            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            let mut environment = compose_environment(
+                &updated.environment,
+                &self.reserved_names,
+                PathRules::Posix,
+                &home.kind,
+                &self.codex_home,
+            )?;
+            if !matches!(home.kind, CodexHomeKind::PersonalFolder) {
+                environment.retain(|(name, _)| name != "CODEX_SQLITE_HOME");
+                if let Some(sqlite) = &self.sqlite_home {
+                    environment.push((
+                        "CODEX_SQLITE_HOME".to_owned(),
+                        sqlite.to_string_lossy().into_owned(),
+                    ));
+                }
+            }
+            let mut home = Arc::clone(&self.guest);
+            let place = sidekicks_contracts::place::Place::Wsl(home.place.clone());
+            let command = self
+                .command_search
+                .override_for(&DESCRIPTOR.provider_id(), Some(&place))
+                .await?;
+            if home.command != command {
+                Arc::make_mut(&mut home).command = command;
+            }
+            home.resolve_build(&self.spawner, &DESCRIPTOR, &environment, Vec::new())
+                .await
+        }
+        .boxed()
+    }
+}
+
+fn compose_environment(
+    base: &[(String, String)],
+    reserved_names: &ReservedEnvironmentNames,
+    rules: PathRules,
+    kind: &CodexHomeKind,
+    codex_home: &std::path::Path,
+) -> Result<Vec<(String, String)>, DriverError> {
+    let credential_homes: Vec<(String, String)> = DESCRIPTOR
+        .credential_home_environment_names
+        .iter()
+        .map(|name| {
+            (
+                (*name).to_owned(),
+                codex_home.to_string_lossy().into_owned(),
+            )
+        })
+        .collect();
+    build_provider_process_environment(
+        &ProviderEnvironmentRequest {
+            session: SessionEnvironment {
+                base: base,
+                every_project_rows: &[],
+                project_rows: &[],
+                reserved_names: reserved_names,
+                rules,
+            },
+            descriptor: &DESCRIPTOR,
+            deny_env_vars: &[],
+            credential_homes: &credential_homes,
+        },
+        &[],
+        withheld_on(kind),
+    )
+    .map_err(|error| DriverError::Internal(Box::new(error)))
 }
 
 // What a Codex process on a home of `kind` withholds: the person's telemetry settings and sign-in

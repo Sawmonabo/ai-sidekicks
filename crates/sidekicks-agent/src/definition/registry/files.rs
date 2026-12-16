@@ -86,9 +86,14 @@ impl DefinitionRegistry {
                 .map(|id| load_failure(id, reason))
                 .collect::<Vec<_>>()
         };
-        let text = tokio::fs::read_to_string(path)
-            .await
-            .map_err(|error| failures(&error.to_string()))?;
+        let (_, text) = crate::wsl::execute(
+            &self.library.spawner,
+            place.distribution.as_ref(),
+            vec![],
+            super::write::Edit::Read(path.to_owned()),
+        )
+        .await
+        .map_err(|error| failures(&error.to_string()))?;
         let role = path.extension().is_some_and(|ext| ext == "toml");
         let mut file = if let Some(provider) = provider {
             if role {

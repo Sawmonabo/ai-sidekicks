@@ -219,7 +219,7 @@ impl KeptCopyFixture {
     /// writes, its retirement recorded with the copy listed, and git's record of it removed.
     pub(crate) async fn discard(&self, tree: &WorktreeRow) -> RemovedWorktreeId {
         let removed_worktree_id = new_removed_worktree_id();
-        let kept_folder = kept_folder_for(tree, &removed_worktree_id);
+        let kept_folder = kept_folder_for(tree, None, &removed_worktree_id);
         let tree_folder = PathBuf::from(tree.fs_root.as_str());
         let name = tree_folder
             .file_name()
@@ -269,7 +269,7 @@ impl KeptCopyFixture {
             .await
             .expect("the retirement is recorded");
         self.worktrees
-            .remove_worktree_record(Some(&moved.state.record_folder))
+            .remove_worktree_record(None, Some(&moved.state.record_folder))
             .await
             .expect("git's record of the tree is removed");
         removed_worktree_id

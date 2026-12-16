@@ -150,6 +150,7 @@ fn the_roots_hold_each_workflow_runs_capture_folder_and_nothing_else_of_it() {
 
 fn volume_folder(volume_id: &str) -> VolumeFolder {
     VolumeFolder {
+        place: None,
         volume_id: VolumeId::from_str(volume_id).expect("a volume id"),
         folder: FilesystemPath::new(VOLUME_FOLDER.to_owned()).expect("a folder"),
     }

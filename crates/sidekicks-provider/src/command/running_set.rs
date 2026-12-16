@@ -27,8 +27,9 @@ use sidekicks_std::mutex_lock::lock;
 use tokio::sync::watch;
 use tokio::time::Instant;
 
+use crate::command::channel::PartyId;
+use crate::command::channel::endpoint::CommandEndpoint;
 use crate::command::channel::stop::StoppedCommandParties;
-use crate::command::channel::{CommandChannel, PartyId};
 use crate::command::waiting_checks::WaitingState;
 use crate::driver::contract::ProviderDriver;
 use crate::port::inbound_dispatch::InboundDispatch;
@@ -118,7 +119,7 @@ struct SessionCommands {
     apart_runs: HashSet<RunId>,
     /// The channel each of the session's processes is followed on, by the run it runs alone, `None`
     /// for the session's own, which a stop of a wrapper reaches it through.
-    channels: HashMap<Option<RunId>, Weak<CommandChannel>>,
+    channels: HashMap<Option<RunId>, Weak<CommandEndpoint>>,
 }
 
 struct CommandRow {
@@ -774,7 +775,7 @@ impl SessionCommands {
 
     // The channel of the process that runs `run` apart from the session's own where one does,
     // else the session's own; `None` while that channel is not followed.
-    fn run_channel(&self, run: Option<RunId>) -> Option<Arc<CommandChannel>> {
+    fn run_channel(&self, run: Option<RunId>) -> Option<Arc<CommandEndpoint>> {
         let apart_run = run.filter(|run| self.apart_runs.contains(run));
         self.channels.get(&apart_run)?.upgrade()
     }

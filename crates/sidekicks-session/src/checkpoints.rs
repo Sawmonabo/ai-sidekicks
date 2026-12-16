@@ -11,6 +11,7 @@ use crate::auto_title::first_words_after_before;
 
 pub mod command_windows;
 pub mod copies;
+pub mod distribution;
 pub mod edits;
 pub mod put_back;
 pub mod resends;

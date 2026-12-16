@@ -380,7 +380,7 @@ impl Fixture {
     /// that copy left in the repository.
     async fn record_stopped_conversion(&self) {
         let working_tree = RepoRootResolver::new(test_git_runner())
-            .read_working_tree_root(&self.roots.repository)
+            .read_working_tree_root(None, &self.roots.repository)
             .await
             .expect("git reads the working tree")
             .expect("the repository is a working tree");

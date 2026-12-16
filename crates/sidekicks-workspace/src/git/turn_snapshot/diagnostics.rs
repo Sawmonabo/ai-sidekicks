@@ -17,7 +17,9 @@ use crate::git::turn_snapshot::retention::RunContextKey;
 /// The steps of a capture, named on a failed one by the word a stored record keeps.
 /// `detectSparseRoot` and `checkSparseRules` (the matcher failed) fail closed, never as a checkout
 /// that is not sparse.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, VariantArray, IntoStaticStr)]
+#[derive(
+    Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, Deserialize, VariantArray, IntoStaticStr,
+)]
 #[serde(rename_all = "camelCase")]
 #[strum(serialize_all = "camelCase")]
 pub enum CaptureStep {

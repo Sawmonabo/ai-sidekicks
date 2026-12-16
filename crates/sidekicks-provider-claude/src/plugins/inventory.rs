@@ -1,7 +1,7 @@
 //! Claude Code supplies the installed and available lists. Read manifests for the component
 //! names and option schemas it omits. Never deserialize stored answers or server entries.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 
@@ -19,6 +19,8 @@ use sidekicks_provider::driver::plugin::inventory::{
     child, empty_items, hook, item, metadata, paths, read_files,
 };
 use sidekicks_provider::driver::plugin::{PluginRoot, plugin_failure, plugin_source, token};
+use sidekicks_provider::wsl::GuestHome;
+use std::sync::Arc;
 
 use super::command::{Commands, argument};
 use crate::DESCRIPTOR;
@@ -33,9 +35,13 @@ struct Catalog {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Entry {
+/// The installed fields of a plugin read from Claude Code's list.
+pub(crate) struct Entry {
+    /// Name and marketplace as accepted on the command line.
     #[serde(alias = "pluginId")]
-    id: String,
+    pub(crate) id: String,
+    /// The settings file this installation belongs to, where reported.
+    pub(crate) scope: Option<String>,
     install_path: Option<PathBuf>,
     read_from_folder: Option<PathBuf>,
     description: Option<String>,
@@ -43,8 +49,9 @@ struct Entry {
     source: Value,
     #[serde(default)]
     errors: Value,
+    /// Whether Claude Code loads this installation.
     #[serde(default)]
-    enabled: bool,
+    pub(crate) enabled: bool,
     #[serde(default)]
     has_user_config: bool,
     #[serde(default, deserialize_with = "read_server_names")]
@@ -78,10 +85,15 @@ fn read_server_names<'de, D: Deserializer<'de>>(
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Marketplace {
-    name: String,
+/// A marketplace as listed by the person's provider.
+pub(crate) struct Marketplace {
+    /// The name used by plugin commands.
+    pub(crate) name: String,
     install_location: Option<PathBuf>,
-    source: String,
+    /// The filesystem source of a directory or file marketplace.
+    pub(crate) path: Option<PathBuf>,
+    /// Claude Code's source kind.
+    pub(crate) source: String,
     repo: Option<String>,
     url: Option<String>,
 }
@@ -271,6 +283,7 @@ pub(super) async fn read(
     commands: &Commands<'_>,
     folder: PathBuf,
     browse: bool,
+    guest: Option<Arc<GuestHome>>,
 ) -> Result<Inventory, DriverError> {
     let (entries, markets) = if browse {
         let catalog: Catalog = commands
@@ -295,16 +308,33 @@ pub(super) async fn read(
     };
     tokio::task::spawn_blocking(move || {
         let registry = metadata(&folder, "plugins/installed_plugins.json");
-        let mut seen = BTreeSet::new();
-        let mut rows = Vec::new();
-        for entry in entries {
-            if entry.id.ends_with("@skills-dir")
-                || entry.id.ends_with("@inline")
-                || !seen.insert(entry.id.clone())
-            {
+        let mut seen = BTreeMap::<String, usize>::new();
+        let mut rows = Vec::<Row>::new();
+        for mut entry in entries {
+            if entry.id.ends_with("@skills-dir") || entry.id.ends_with("@inline") {
                 continue;
             }
-            rows.push(read_entry(entry, &markets, &registry)?);
+            if let Some(guest) = &guest {
+                for path in [&mut entry.install_path, &mut entry.read_from_folder]
+                    .into_iter()
+                    .flatten()
+                {
+                    *path = guest.host_path(path);
+                }
+            }
+            let index = seen.entry(entry.id.clone()).or_insert(rows.len());
+            if let Some(previous) = rows.get_mut(*index) {
+                // The same installed id can be listed in several scopes. Keep the loading
+                // installation when one exists, and keep a failure over an available copy.
+                if previous.root.is_none() && entry.install_path.is_some() {
+                    let candidate = read_entry(entry, &markets, &registry)?;
+                    if candidate.root.is_some() || previous.summary.load_error.is_none() {
+                        *previous = candidate;
+                    }
+                }
+            } else {
+                rows.push(read_entry(entry, &markets, &registry)?);
+            }
         }
         let marketplaces = markets
             .into_iter()

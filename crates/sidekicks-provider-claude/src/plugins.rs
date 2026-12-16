@@ -13,14 +13,16 @@ use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::plugin::{
     InstalledPlugins, ProviderPlugins, catalog_entry, plugin_failure, token,
 };
+use sidekicks_provider::wsl::GuestHome;
+use std::sync::Arc;
 
 use self::command::{Commands, argument};
 use crate::lifecycle::ClaudeDriver;
 use crate::session::rules::CLAUDE_USER_SETTINGS_FILE;
 
 pub(crate) mod accounts;
-mod command;
-mod inventory;
+pub(crate) mod command;
+pub(crate) mod inventory;
 
 async fn remove(commands: &Commands<'_>, id: &PluginToken) -> Result<(), DriverError> {
     commands
@@ -29,9 +31,18 @@ async fn remove(commands: &Commands<'_>, id: &PluginToken) -> Result<(), DriverE
     Ok(())
 }
 
+impl ClaudeDriver {
+    fn plugin_home(&self, guest: Option<&GuestHome>) -> PathBuf {
+        guest.map_or_else(
+            || self.sources.plugin_folder(),
+            |guest| guest.host_path(&command::guest_plugin_folder(guest)),
+        )
+    }
+}
+
 impl ProviderPlugins for ClaudeDriver {
-    fn watch_paths(&self) -> Vec<PathBuf> {
-        let home = self.sources.plugin_folder();
+    fn watch_paths(&self, guest: Option<&GuestHome>) -> Vec<PathBuf> {
+        let home = self.plugin_home(guest);
         vec![
             home.join(CLAUDE_USER_SETTINGS_FILE),
             home.join("plugins/known_marketplaces.json"),
@@ -39,14 +50,18 @@ impl ProviderPlugins for ClaudeDriver {
         ]
     }
 
-    fn revision(&self) -> BoxFuture<'_, Result<Option<u64>, DriverError>> {
-        async move { accounts::revision(&self.sources.plugin_folder()).await }.boxed()
+    fn revision(
+        &self,
+        guest: Option<Arc<GuestHome>>,
+    ) -> BoxFuture<'_, Result<Option<u64>, DriverError>> {
+        async move { accounts::revision(&self.plugin_home(guest.as_deref())).await }.boxed()
     }
 
     fn catalog(&self) -> BoxFuture<'_, Result<PluginCatalogListResponse, DriverError>> {
         async move {
             let commands = Commands::new(&self.sources, None).await?;
-            let catalog = inventory::read(&commands, self.sources.plugin_folder(), true).await?;
+            let catalog =
+                inventory::read(&commands, self.sources.plugin_folder(), true, None).await?;
             let plugins = catalog
                 .rows
                 .into_iter()
@@ -61,14 +76,18 @@ impl ProviderPlugins for ClaudeDriver {
         .boxed()
     }
 
-    fn installed(&self) -> BoxFuture<'_, Result<InstalledPlugins, DriverError>> {
+    fn installed(
+        &self,
+        guest: Option<Arc<GuestHome>>,
+    ) -> BoxFuture<'_, Result<InstalledPlugins, DriverError>> {
         async move {
-            let commands = Commands::new(&self.sources, None).await?;
+            let home = self.plugin_home(guest.as_deref());
+            let commands = match &guest {
+                Some(guest) => Commands::in_distribution(&self.sources, Arc::clone(guest)).await?,
+                None => Commands::new(&self.sources, None).await?,
+            };
             let mut result = InstalledPlugins::default();
-            for row in inventory::read(&commands, self.sources.plugin_folder(), false)
-                .await?
-                .rows
-            {
+            for row in inventory::read(&commands, home, false, guest).await?.rows {
                 result.plugins.push(row.summary);
                 result.roots.extend(row.root);
             }
@@ -80,7 +99,7 @@ impl ProviderPlugins for ClaudeDriver {
     fn read(&self, id: PluginToken) -> BoxFuture<'_, Result<PluginReadResponse, DriverError>> {
         async move {
             let commands = Commands::new(&self.sources, None).await?;
-            let mut row = inventory::read(&commands, self.sources.plugin_folder(), true)
+            let mut row = inventory::read(&commands, self.sources.plugin_folder(), true, None)
                 .await?
                 .rows
                 .into_iter()
@@ -98,7 +117,8 @@ impl ProviderPlugins for ClaudeDriver {
     fn install(&self, request: PluginInstallRequest) -> BoxFuture<'_, Result<(), DriverError>> {
         async move {
             let commands = Commands::new(&self.sources, None).await?;
-            let catalog = inventory::read(&commands, self.sources.plugin_folder(), true).await?;
+            let catalog =
+                inventory::read(&commands, self.sources.plugin_folder(), true, None).await?;
             let selected = catalog
                 .rows
                 .iter()

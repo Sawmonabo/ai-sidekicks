@@ -114,6 +114,7 @@ export const BRIDGE_MEMBER_CHANNELS: Readonly<
   "browser.publishPaneRect": [BRIDGE_CHANNELS.publishPaneRect],
   "browser.act": [BRIDGE_CHANNELS.actOnPreview],
   "browser.onChord": [],
+  "browser.onConditions": [],
   "daemon.openPort": [OPEN_DAEMON_PORT_CHANNEL],
   "daemon.subscribeStatus": [
     OPEN_DAEMON_SUBSCRIPTION_CHANNEL,
@@ -168,3 +169,6 @@ export const BRIDGE_MEMBER_CHANNELS: Readonly<
 
 /** Keys that leave a Preview page for the console to handle. */
 export const PREVIEW_CHORD_CHANNEL = "browser.chord";
+
+/** The held viewport and network settings for an active Preview tab. */
+export const PREVIEW_CONDITIONS_CHANNEL = "browser.conditions";

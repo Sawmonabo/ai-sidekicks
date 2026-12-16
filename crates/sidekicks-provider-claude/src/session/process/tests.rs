@@ -53,6 +53,7 @@ async fn a_stop_with_a_deadline_kills_a_process_that_ignores_its_input_and_its_s
     let spawner =
         Spawner::new(tokio::runtime::Handle::current()).expect("the spawner thread starts");
     let launch = ClaudeProcessLaunch {
+        guest: None,
         start: ProgramStart {
             program: PathBuf::from("/bin/sh"),
             leading_arguments: Vec::new(),

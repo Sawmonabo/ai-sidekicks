@@ -135,6 +135,13 @@ pub(super) enum DetachedClient {
     Released(Vec<String>),
 }
 
+/// The executor that a channel may admit wrappers under.
+#[derive(Clone)]
+pub(super) enum ExecutorProcess {
+    Local(PinnedProcess),
+    Guest(sidekicks_contracts::place::WslPlace, uuid::Uuid),
+}
+
 /// One executor and the daemon's connection to it.
 pub(super) struct CodexExecutor {
     me: Weak<Self>,
@@ -159,7 +166,7 @@ pub(super) struct CodexExecutor {
     client_replies: Mutex<HashMap<String, oneshot::Sender<WatchedAnswer>>>,
     ledger: Mutex<ProcessLedger>,
     ended: watch::Sender<bool>,
-    process: Option<PinnedProcess>,
+    process: Option<ExecutorProcess>,
     initialize_result: Mutex<Option<Box<RawValue>>>,
 }
 
@@ -205,8 +212,47 @@ impl CodexExecutor {
                 cause: Some(Box::new(error)),
             })?;
         tokio::spawn(log_error_lines(errors));
-        let executor = Self::over(output, input, process);
+        let executor = Self::over(output, input, process.map(ExecutorProcess::Local));
         tokio::spawn(own_executor_child(child, executor.ended.subscribe()));
+        executor.initialize().await?;
+        Ok(executor)
+    }
+
+    /// Runs the executor beside the guest service. Dropping the connection ends its process.
+    pub(super) async fn start_guest(
+        spawner: &Spawner,
+        guest: &sidekicks_provider::wsl::GuestHome,
+        command: sidekicks_provider::wsl::GuestCommand,
+    ) -> Result<Arc<Self>, CodexError> {
+        let child = sidekicks_provider::wsl::launch(spawner, &guest.place, command, None)
+            .await
+            .map_err(|error| CodexError::Transport {
+                detail: "The Codex executor could not be started.".to_owned(),
+                cause: Some(Box::new(error)),
+            })?;
+        tokio::spawn(log_error_lines(child.error));
+        let executor = Self::over(
+            child.output,
+            child.input,
+            Some(ExecutorProcess::Guest(guest.place.clone(), child.key)),
+        );
+        let mut ended = executor.ended();
+        tokio::spawn(async move {
+            let mut exit = child.exit;
+            let result = tokio::select! {
+                result = &mut exit => result,
+                _ = async { drop(ended.wait_for(|ended| *ended).await); } => {
+                    child.ends.ask(sidekicks_platforms::ChildEnd::Kill);
+                    exit.await
+                }
+            };
+            if let Err(error) = result
+                .map_err(std::io::Error::other)
+                .and_then(|result| result)
+            {
+                tracing::warn!(%error, "the Codex executor wait failed");
+            }
+        });
         executor.initialize().await?;
         Ok(executor)
     }
@@ -216,7 +262,7 @@ impl CodexExecutor {
     pub(super) fn over(
         output: impl AsyncRead + Send + Unpin + 'static,
         input: impl AsyncWrite + Send + Unpin + 'static,
-        process: Option<PinnedProcess>,
+        process: Option<ExecutorProcess>,
     ) -> Arc<Self> {
         let (lines, queued) = mpsc::channel(LINE_QUEUE_CAPACITY);
         let (own_lines, own_queued) = mpsc::channel(OWN_LINE_QUEUE_CAPACITY);
@@ -250,13 +296,18 @@ impl CodexExecutor {
     }
 
     /// The executor's pinned process, where a child was started.
-    pub(super) fn process(&self) -> Option<&PinnedProcess> {
+    pub(super) fn process(&self) -> Option<&ExecutorProcess> {
         self.process.as_ref()
     }
 
     /// Whether the connection still runs.
     pub(super) fn is_running(&self) -> bool {
         !*self.ended.borrow()
+    }
+
+    /// Whether its process and all the commands it starts live in a distribution.
+    pub(super) fn runs_in_distribution(&self) -> bool {
+        matches!(self.process, Some(ExecutorProcess::Guest(..)))
     }
 
     /// A watch that turns true once the connection ended.

@@ -19,7 +19,6 @@ impl CodexDriver {
     /// conversation, else for its folder, the daemon's own hooks left out. One `hooks/list`, a
     /// second only when Codex no longer holds the conversation; no conversation is started; the
     /// home's service is started where it is down. Fails as that start or the listing does.
-    #[expect(dead_code, reason = "the driver interface's hooks read calls it")]
     pub(crate) async fn list_session_hooks(
         &self,
         session: &InspectedSession,
@@ -64,7 +63,8 @@ impl CodexDriver {
             Some(view) => Ok(Arc::clone(&view.service)),
             None => {
                 self.registry
-                    .service_for_conversation(
+                    .session_service(
+                        session.session_id,
                         &session.provider_account_id,
                         CodexConversationHome::of_inspected(session),
                     )

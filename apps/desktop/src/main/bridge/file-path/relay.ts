@@ -12,11 +12,13 @@
 // the verbs `FILE_PATH_METHODS` names, so a window call that carries no path never reaches main,
 // and for a mint on a frame or transcript page only where `mayOfferPathsToOpen` finds one may sit.
 
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import nodePath from "node:path";
 
 import { AGENT_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/agent/methods";
 import type { SessionEventType } from "@ai-sidekicks/contracts/event/registry";
 import { PLUGIN_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/plugin";
+import { PROVIDER_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/provider/settings";
 import { QUESTION_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/question";
 import { REPO_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/repo/methods";
 import { SESSION_DIRECTORY_METHOD_DESCRIPTORS } from "@ai-sidekicks/contracts/session/directory";
@@ -104,6 +106,14 @@ const REQUEST_PATH_MEMBERS: ReadonlyMap<string, readonly RequestPathMember[]> = 
 /** The reply members that grant a path for one operation, by verb. */
 const REPLY_PATH_LOCATIONS: ReadonlyMap<string, readonly PathLocation[]> = new Map([
   [CLONE_PREVIEW, [["folder"]]],
+  [
+    PROVIDER_METHOD_DESCRIPTORS["provider.standingRule.list"].method,
+    [["ignored", "*", "openPath"]],
+  ],
+  [
+    PROVIDER_METHOD_DESCRIPTORS["provider.protectedPath.list"].method,
+    [["ignored", "*", "openPath"]],
+  ],
   [FORM_READ, [["draft", "paths", "*", "path"]]],
   [SESSION_INSPECTOR_METHOD_DESCRIPTORS["session.memory.read"].method, [["entries", "*", "path"]]],
   [
@@ -208,12 +218,19 @@ export function mintTokensForPaths(
   owner: FilePathRefOwner,
   method: string,
   value: unknown,
+  params?: unknown,
 ): Readonly<Record<string, FilePathRef>> {
+  const sessionId = isPlainObject(params)
+    ? (params["sessionId"] as SessionId | undefined)
+    : undefined;
   const refsByPath = new Map<string, FilePathRef>();
   for (const path of offeredPaths(method, value)) {
     if (typeof path === "string" && isAbsolutePath(path) && !refsByPath.has(path)) {
       const purpose = method === CLONE_PREVIEW ? "clone" : method === FORM_READ ? "folder" : "open";
-      refsByPath.set(path, filePathRefs.mint(owner, purpose, path));
+      refsByPath.set(
+        path,
+        filePathRefs.mint(owner, purpose, path, purpose === "open" ? sessionId : undefined),
+      );
     }
   }
   return Object.fromEntries(refsByPath);

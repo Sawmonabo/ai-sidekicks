@@ -44,6 +44,8 @@ use crate::agent_tools::executor::OfferedSessionTools;
 
 /// What the session directory's port is built from.
 pub(crate) struct ProviderPortStart<'start> {
+    /// Prepares the local account folder for a distribution session.
+    pub(crate) homes: sidekicks_provider::wsl::DistributionHomes,
     /// Drivers resolving a record read when they start their own relaunch.
     pub(crate) registry: std::sync::Weak<ProviderRegistry>,
     /// The daemon's one read pool.
@@ -104,6 +106,7 @@ pub(crate) fn build_provider_port(
     start: ProviderPortStart<'_>,
 ) -> Result<ProviderPort, PortRegistrationError> {
     let ProviderPortStart {
+        homes,
         registry,
         reads,
         read_damaged_from_sequence,
@@ -131,6 +134,7 @@ pub(crate) fn build_provider_port(
     ));
     let port = Arc::new(SessionDirectoryProviderPort::new(
         SessionDirectoryProviderPortDeps {
+            homes,
             resumed_runs: Arc::new(move |session_id, provider, runs| {
                 let registry = resume_registry.upgrade();
                 let ingress = ingress.upgrade();
@@ -204,7 +208,8 @@ pub(crate) fn build_provider_port(
 
 impl SweptSpawnContexts {
     async fn record_start(&self, session_id: SessionId, context: &SessionSpawnContext) {
-        if let Some(git_common_folder) = &context.git_common_folder
+        if context.guest.is_none()
+            && let Some(git_common_folder) = &context.git_common_folder
             && let Err(error) = self
                 .git_folder_sweep
                 .record_session_start(session_id, &context.working_directory, git_common_folder)
@@ -246,6 +251,7 @@ impl SessionSpawnContextResolver for SweptSpawnContexts {
         provider_account_id: ProviderAccountId,
         working_folder: PathBuf,
         git_common_folder: Option<PathBuf>,
+        workspace: Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentWorkspace>>,
     ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn Error + Send + Sync>>> {
         async move {
             let context = self
@@ -255,6 +261,7 @@ impl SessionSpawnContextResolver for SweptSpawnContexts {
                     provider_account_id,
                     working_folder,
                     git_common_folder,
+                    workspace,
                 )
                 .await?;
             self.record_start(session_id, &context).await;

@@ -55,6 +55,7 @@ use ref_state::{RefState, read_ref_state};
 use stale_captures::FailedPacks;
 
 mod answers;
+mod commit;
 mod gone_objects;
 mod leftovers;
 mod object_folders;
@@ -95,7 +96,7 @@ const PACK_INDEX_EXTENSION: &str = "idx";
 const PACK_REVERSE_INDEX_EXTENSION: &str = "rev";
 
 /// One capture's commit in its capture folder and the base it stands on, for its pack.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct CapturedCommit {
     /// The capture folder the commit was written into.
     capture_folder: CaptureFolder,
@@ -137,7 +138,7 @@ impl CapturedCommit {
 
 /// One capture a sweep keeps alive: its commit, its tree and the repository's commit it stands
 /// on, `None` for a capture taken before the repository had a commit, which has nothing to reach.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct SnapshotPoint {
     /// The capture's commit in its capture folder.
     pub commit: GitObjectId,
@@ -151,7 +152,7 @@ pub struct SnapshotPoint {
 /// data of the capture folder's object folders, the packs git counted there once a count found
 /// nothing loose, and when the stat data was read. Kept by the caller between passes and handed
 /// back to the next one.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct CaptureFolderPass {
     /// The stat data of the repository's refs.
     ref_state: RefState,
@@ -192,7 +193,7 @@ struct BaseReach {
 }
 
 /// What a sweep did with one capture folder.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub enum CaptureFolderSweep {
     /// The owner has no capture folder for the repository.
     Absent,
@@ -264,6 +265,11 @@ pub struct CapturePacking {
 }
 
 impl CapturePacking {
+    /// The same distribution transport used to remove files beside a capture.
+    pub fn spawner(&self) -> &sidekicks_platforms::Spawner {
+        self.git.spawner()
+    }
+
     /// Packing that runs `git` and reports a git too old to fold once through `floor_reports`, the
     /// daemon run's.
     pub fn new(git: GitRunner, floor_reports: Arc<GitFloorReports>) -> Self {
@@ -285,6 +291,11 @@ impl CapturePacking {
     /// code, an edit's copy or a sweep's removal, runs its blocking writes as.
     pub fn folder_work(&self) -> &OwnerFolderWork {
         &self.folder_work
+    }
+
+    /// The same runner and distribution channels as the captured checkout.
+    pub fn git(&self) -> &GitRunner {
+        &self.git
     }
 
     /// Ends every fold under way where it stands, then waits for every blocking write in owners'
@@ -395,57 +406,6 @@ impl CapturePacking {
         Ok(true)
     }
 
-    /// Packs what `captured` borrows from the repository beyond its base's tree into its capture
-    /// folder, removes the loose copies, and starts a fold on a task of its own when one is due,
-    /// running git for the project at `place`; a folder a purge removed before its turn is left
-    /// alone. Never fails: a failure is logged, the capture kept for the folder's next fold or
-    /// sweep to pack again, and the remaining steps skipped.
-    pub async fn pack(self: &Arc<Self>, place: Option<&Place>, captured: &CapturedCommit) {
-        let capture_folder = &captured.capture_folder;
-        let folder = capture_folder.folder().to_path_buf();
-        // The commit with its objects, less everything the base's tree holds.
-        let mut revisions = format!("{}\n", captured.commit.as_str());
-        if let Some(base) = &captured.base {
-            revisions.push_str("--not\n");
-            revisions.push_str(base.as_str());
-            revisions.push('\n');
-        }
-        let hold = self.folder_lock.acquire(folder.clone()).await;
-        if is_folder_removed(&folder).await {
-            return;
-        }
-        let packed = self
-            .pack_revisions(place, capture_folder, revisions.into_bytes(), &hold)
-            .await;
-        drop(hold);
-        let counts = match packed {
-            Ok(counts) => counts,
-            Err(failure) => {
-                CaptureDiagnostic::PackFailed {
-                    capture_folder: folder.clone(),
-                    detail: Box::new(failure),
-                }
-                .warn();
-                self.keep_failed_pack(folder, captured);
-                return;
-            }
-        };
-        if self.is_fold_due(&folder, counts.packs) {
-            let packing = Arc::clone(self);
-            let place = place.cloned();
-            // Off the caller's path; a stop that cuts it short loses nothing.
-            self.folder_work.spawn(async move {
-                if let Err(failure) = packing.fold_when_due(place.as_ref(), folder.clone()).await {
-                    CaptureDiagnostic::FoldFailed {
-                        capture_folder: folder,
-                        detail: Box::new(failure),
-                    }
-                    .warn();
-                }
-            });
-        }
-    }
-
     /// One sweep pass over the capture folder of the owner whose folder is `owner_folder`, for the
     /// repository whose common git folder is `common_folder`, of the mount lineage `lineage_id`,
     /// running git for the project at `place`, its blocking work charged to the meter of the
@@ -483,6 +443,19 @@ impl CapturePacking {
         unplaced_points: &[SnapshotPoint],
         read_at: SystemTime,
     ) -> Result<CaptureFolderSweep, PackingError> {
+        if let Some(distribution) = crate::wsl::distribution_place(place) {
+            let pass = super::distribution::Pass {
+                last: last_pass.cloned(),
+                extra: extra_points.to_vec(),
+                commits: kept_commits.to_vec(),
+                unplaced: unplaced_points.to_vec(),
+                read_at,
+            };
+            return self
+                .sweep_in(distribution, owner_folder, common_folder, lineage_id, pass)
+                .await
+                .map_err(PackingError::Folder);
+        }
         // Owner-wide and before the repository is resolved, so a half-made folder of a repository
         // since deleted is cleared too.
         let owner = owner_folder.to_path_buf();

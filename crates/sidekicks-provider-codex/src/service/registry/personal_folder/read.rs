@@ -55,6 +55,8 @@ impl CodexServiceRegistry {
         Reading: Future<Output = Result<Answer, CodexError>>,
     {
         let home = self.homes.terminal_reach_home();
+        super::check_personal_folder(&self.dependencies.data_folder, &home.codex_home)
+            .map_err(CodexError::Driver)?;
         let is_present = tokio::fs::try_exists(&home.codex_home)
             .await
             .map_err(|error| CodexError::Transport {

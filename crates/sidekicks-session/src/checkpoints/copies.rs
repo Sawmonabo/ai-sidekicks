@@ -80,7 +80,7 @@ pub struct CopyStore {
 }
 
 /// What stood at a path a copy was asked of.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FileCopyOutcome {
     /// A regular file, whose bytes were kept.
     Copied {

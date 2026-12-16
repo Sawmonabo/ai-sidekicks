@@ -157,7 +157,7 @@ pub(super) async fn start_codex_sign_in(
 ) -> Result<ProviderSignInHandle, DriverError> {
     let held = legs
         .registry
-        .hold_service_on_home(account_service_home(
+        .hold_credential_service(account_service_home(
             provider_account_id.clone(),
             home.path().to_path_buf(),
         ))

@@ -1,0 +1,330 @@
+//! A provider process attached to one stream of the distribution server. A stream end owns
+//! the whole child tree, even while startup is blocked or the host is canceled.
+
+use std::io::{self, Write as _};
+use std::path::PathBuf;
+use std::process::Stdio;
+use std::sync::Arc;
+use std::time::Duration;
+
+use secrecy::{ExposeSecret as _, SecretString};
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_platforms::wsl::{self, WslReceiver, WslSender, WslStream};
+use sidekicks_platforms::{
+    ChildEnd, ChildExit, ChildTree, Spawner, create_missing_private_folders, read_child_exit,
+    secret_pipe, wrap_leading_child_command,
+};
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _, DuplexStream};
+use tokio::process::{ChildStderr, ChildStdin, ChildStdout, Command};
+use tokio::sync::watch;
+use tokio_util::task::AbortOnDropHandle;
+
+use super::Request;
+use crate::child_ending::ChildEnds;
+
+const CHUNK: usize = 64 * 1024;
+const STOP_GRACE: Duration = Duration::from_secs(5);
+
+/// A document written in the distribution and kept only for the lifetime of its child.
+#[derive(Serialize, Deserialize)]
+pub struct GuestFile {
+    /// The argument introducing the document's generated private path.
+    pub flag: String,
+    /// The contents, never passed on the command line.
+    pub document: String,
+}
+
+/// A child with a complete environment built by its driver. No host variables are inherited.
+#[derive(Serialize, Deserialize)]
+pub struct GuestCommand {
+    /// A Linux executable path or a command the distribution resolves on its PATH.
+    pub program: PathBuf,
+    /// Literal arguments. No command shell is involved.
+    pub arguments: Vec<String>,
+    /// The process environment with account paths in their Linux form.
+    pub environment: Vec<(String, String)>,
+    /// The session's working folder inside this distribution.
+    pub working_folder: PathBuf,
+    /// Private files appended to the argument list in order.
+    pub files: Vec<GuestFile>,
+}
+
+/// The host end of a provider launch. Dropping the wait handle ends the stream and its child.
+pub struct GuestChild {
+    /// The process id inside this distribution.
+    pub process_id: u32,
+    /// Identifies this specific pinned launch to the guest command channel.
+    pub key: uuid::Uuid,
+    /// The child's input. Closing it gives the provider a graceful EOF.
+    pub input: DuplexStream,
+    /// Standard output in order.
+    pub output: DuplexStream,
+    /// Standard error in order.
+    pub error: DuplexStream,
+    /// Stop or kill requests for the provider.
+    pub ends: Arc<ChildEnds>,
+    /// Completes after both output pipes have drained.
+    pub exit: AbortOnDropHandle<io::Result<ChildExit>>,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Input {
+    Write(usize),
+    Close,
+    Stop,
+    Kill,
+}
+
+#[derive(Serialize, Deserialize)]
+enum Output {
+    Stdout(usize),
+    Stderr(usize),
+    Exit {
+        code: i64,
+        number: Option<i32>,
+        name: Option<String>,
+    },
+}
+
+/// Starts a child. A pasted token travels on the open private channel to an inherited pipe in
+/// the distribution, never in arguments, in a stored request or as an environment value.
+pub async fn launch(
+    spawner: &Spawner,
+    place: &WslPlace,
+    command: GuestCommand,
+    secret: Option<(&str, &SecretString)>,
+) -> io::Result<GuestChild> {
+    let mut stream = wsl::open(spawner, place, &Request::Launch).await?;
+    stream.reply(&command).await?;
+    stream
+        .reply(&secret.map(|(variable, value)| (variable, value.expose_secret())))
+        .await?;
+    let (process_id, key) = stream.read_reply::<(u32, uuid::Uuid)>().await?;
+    let (receiver, sender) = stream.split();
+    let (input, to_child) = tokio::io::duplex(CHUNK);
+    let (output, from_child) = tokio::io::duplex(CHUNK);
+    let (error, from_error) = tokio::io::duplex(CHUNK);
+    let (ends, requests) = ChildEnds::new();
+    let exit = AbortOnDropHandle::new(tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            result = read_output(receiver, from_child, from_error) => result,
+            result = relay_input(sender, to_child, requests) => result,
+        }
+    }));
+    Ok(GuestChild {
+        process_id,
+        key,
+        input,
+        output,
+        error,
+        ends: Arc::new(ends),
+        exit,
+    })
+}
+
+async fn relay_input(
+    mut sender: WslSender,
+    mut input: DuplexStream,
+    mut ends: watch::Receiver<Option<ChildEnd>>,
+) -> io::Result<ChildExit> {
+    let mut bytes = vec![0; CHUNK];
+    let mut is_open = true;
+    let mut has_caller = true;
+    loop {
+        let request = tokio::select! {
+            changed = ends.changed(), if has_caller => {
+                has_caller = changed.is_ok();
+                match *ends.borrow_and_update() {
+                    Some(ChildEnd::Stop) if has_caller => Input::Stop,
+                    _ => Input::Kill,
+                }
+            }
+            read = input.read(&mut bytes), if is_open => match read? {
+                0 => { is_open = false; Input::Close }
+                count => Input::Write(count),
+            },
+            else => std::future::pending().await,
+        };
+        sender.reply(&request).await?;
+        if let Input::Write(count) = request {
+            sender.write_all(&bytes[..count]).await?;
+        }
+    }
+}
+
+async fn read_output(
+    mut receiver: WslReceiver,
+    mut output: DuplexStream,
+    mut error: DuplexStream,
+) -> io::Result<ChildExit> {
+    let mut bytes = vec![0; CHUNK];
+    loop {
+        let (target, size) = match receiver.read_reply::<Output>().await? {
+            Output::Stdout(size) => (&mut output, size),
+            Output::Stderr(size) => (&mut error, size),
+            Output::Exit { code, number, name } => {
+                return Ok(ChildExit {
+                    exit_code: code,
+                    signal_number: number,
+                    signal_name: name,
+                });
+            }
+        };
+        let chunk = bytes.get_mut(..size).ok_or(io::ErrorKind::InvalidData)?;
+        receiver.read_exact(chunk).await?;
+        if let Err(error) = target.write_all(chunk).await
+            && error.kind() != io::ErrorKind::BrokenPipe
+        {
+            return Err(error);
+        }
+    }
+}
+
+pub(super) async fn serve(spawner: &Spawner, mut stream: WslStream) -> io::Result<()> {
+    let launch = stream.read_reply::<GuestCommand>().await?;
+    let secret = stream
+        .read_reply::<Option<(String, String)>>()
+        .await?
+        .map(|(name, value)| (name, SecretString::from(value)));
+    let private = wsl::guest_folders(spawner)?.data.join("private");
+    let (mut child, _files) = spawner
+        .run(move || {
+            let program = if launch.program.is_absolute() {
+                launch.program
+            } else {
+                let name = launch.program.to_str().ok_or(io::ErrorKind::InvalidInput)?;
+                sidekicks_platforms::find_executables(
+                    name,
+                    &launch.environment,
+                    &launch.working_folder,
+                    &[],
+                )
+                .next()
+                .ok_or(io::ErrorKind::NotFound)?
+            };
+            let mut command = Command::new(program);
+            command
+                .args(launch.arguments)
+                .env_clear()
+                .envs(launch.environment)
+                .current_dir(launch.working_folder)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let mut files = Vec::new();
+            for file in launch.files {
+                create_missing_private_folders(&private)?;
+                let mut stored = tempfile::Builder::new()
+                    .suffix(".json")
+                    .tempfile_in(&private)?;
+                stored.write_all(file.document.as_bytes())?;
+                command.arg(file.flag).arg(stored.path());
+                files.push(stored);
+            }
+            let spawn = |command| wrap_leading_child_command(command, std::process::id()).spawn();
+            let child = match secret {
+                Some((name, value)) => secret_pipe()
+                    .ok_or(io::ErrorKind::Unsupported)?
+                    .spawn_with_secret(command, &name, value.expose_secret().as_bytes(), spawn)?,
+                None => spawn(command)?,
+            };
+            Ok::<_, io::Error>((child, files))
+        })
+        .await??;
+    let process_id = child
+        .id()
+        .ok_or_else(|| io::Error::other("provider exited at startup"))?;
+    let stdin = child.stdin().take().expect("piped input");
+    let stdout = child.stdout().take().expect("piped output");
+    let stderr = child.stderr().take().expect("piped errors");
+    let mut tree = ChildTree::from_process(child);
+    let provider = crate::command::channel::guest::ChildRegistration::new(process_id)?;
+    stream.reply(&(process_id, provider.key())).await?;
+    let (receiver, mut sender) = stream.split();
+    let (exit, ()) = tokio::try_join!(
+        own_child(&mut tree, receiver, stdin),
+        write_output(&mut sender, stdout, stderr),
+    )?;
+    let exit = read_child_exit(&exit, None);
+    sender
+        .reply(&Output::Exit {
+            code: exit.exit_code,
+            number: exit.signal_number,
+            name: exit.signal_name,
+        })
+        .await
+}
+
+async fn own_child(
+    tree: &mut ChildTree,
+    mut receiver: WslReceiver,
+    stdin: ChildStdin,
+) -> io::Result<std::process::ExitStatus> {
+    let mut stdin = Some(stdin);
+    let mut bytes = vec![0; CHUNK];
+    let mut kill_at = None;
+    loop {
+        let request = tokio::select! {
+            status = tree.wait_for_exit() => {
+                status?;
+                break;
+            }
+            result = receiver.read_reply::<Input>() => result?,
+            () = async {
+                if let Some(deadline) = kill_at {
+                    tokio::time::sleep_until(deadline).await;
+                } else {
+                    std::future::pending().await
+                }
+            } => Input::Kill,
+        };
+        match request {
+            Input::Close => drop(stdin.take()),
+            Input::Stop => {
+                tree.ask_tree_to_stop().await?;
+                kill_at = Some(tokio::time::Instant::now() + STOP_GRACE);
+            }
+            Input::Kill => break,
+            Input::Write(size) => {
+                let chunk = bytes.get_mut(..size).ok_or(io::ErrorKind::InvalidData)?;
+                receiver.read_exact(chunk).await?;
+                if let Some(writer) = &mut stdin
+                    && let Err(error) = writer.write_all(chunk).await
+                    && error.kind() != io::ErrorKind::BrokenPipe
+                {
+                    return Err(error);
+                }
+            }
+        }
+    }
+    tree.end_tree().await?;
+    tree.wait().await
+}
+
+async fn write_output(
+    sender: &mut WslSender,
+    mut output: ChildStdout,
+    mut error: ChildStderr,
+) -> io::Result<()> {
+    let mut out = vec![0; CHUNK];
+    let mut err = vec![0; CHUNK];
+    let mut has_output = true;
+    let mut has_error = true;
+    while has_output || has_error {
+        let (message, chunk) = tokio::select! {
+            read = output.read(&mut out), if has_output => match read? {
+                0 => { has_output = false; continue; }
+                size => (Output::Stdout(size), &out[..size]),
+            },
+            read = error.read(&mut err), if has_error => match read? {
+                0 => { has_error = false; continue; }
+                size => (Output::Stderr(size), &err[..size]),
+            },
+        };
+        sender.reply(&message).await?;
+        sender.write_all(chunk).await?;
+    }
+    Ok(())
+}

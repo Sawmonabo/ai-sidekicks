@@ -184,6 +184,7 @@ fn a_clone_is_removed_only_from_the_session_s_own_folders() {
         &scratch.path().join("owner"),
         session_id(),
         vec![VolumeFolder {
+            place: None,
             volume_id: volume_id(),
             folder: recorded(&volume_folder),
         }],

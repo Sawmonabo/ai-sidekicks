@@ -78,7 +78,7 @@ use crate::repo::mount::service::detach::{SELECT_NEWEST_RUN_SQL, read_running_ru
 use crate::repo::mount::service::new_repo_mount_id;
 use crate::repo::root_resolver::RepoRootResolver;
 use crate::service::{AttachedMount, WorkspaceService, WorkspaceServiceError, root_mismatch};
-use crate::trust_envelope::components_equal;
+use crate::trust_envelope::same_location;
 
 pub mod moved_captures;
 mod moved_folder;
@@ -323,7 +323,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         // Resolved exactly as attach resolves a path; the new row takes the old one's root.
         let resolution = self
             .resolver
-            .resolve_canonical_root(&mount.canonical_root)
+            .resolve_canonical_root(mount.place.as_ref(), &mount.canonical_root)
             .await?;
         if resolution.canonical_root != mount.canonical_root {
             return Err(root_mismatch().into());
@@ -372,7 +372,11 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         let _written = self
             .workspaces
             .occupancy()
-            .hold_root_for_write(&target.canonical_root)
+            .hold_root_for_write(
+                &self.resolver.git,
+                mount.place.as_ref(),
+                &target.canonical_root,
+            )
             .await
             .map_err(RepoMountReattachError::Folder)?;
         let canonical_root = target.canonical_root.to_string_lossy().into_owned();
@@ -383,13 +387,17 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
         self.refuse_running_run(repo_mount_id).await?;
         self.refuse_identity_holder(repo_mount_id, common_dir.as_deref(), &canonical_root)
             .await?;
-        let is_moved = !components_equal(&target.canonical_root, &mount.canonical_root);
+        let is_moved = !same_location(
+            mount.place.as_ref(),
+            &target.canonical_root,
+            &mount.canonical_root,
+        );
         if is_moved && common_dir.is_some() {
             // A repair that did not finish refuses the move before its write, so no tree is
             // retired over a failure that would pass; a tree the new folder's repository never
             // held stays unlisted and is retired below.
             self.resolver
-                .repair_working_trees(None, &target.canonical_root)
+                .repair_working_trees(mount.place.as_ref(), &target.canonical_root)
                 .await?;
         }
         let old_common_dir = mount
@@ -422,7 +430,7 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
             canonical_root,
             root_commit: target.root_commit,
             listed_worktree_ids: if target.common_folder.is_some() {
-                self.read_listed_worktree_ids(repo_mount_id, &target.canonical_root)
+                self.read_listed_worktree_ids(mount, &target.canonical_root)
                     .await?
             } else {
                 "[]".to_owned()
@@ -560,11 +568,16 @@ impl<W: Watcher + Send + 'static> RepoMountReattachService<W> {
     // at `root` now, as the JSON array the move binds.
     async fn read_listed_worktree_ids(
         &self,
-        repo_mount_id: RepoMountId,
+        mount: &AttachedMount,
         root: &Path,
     ) -> Result<String, RepoMountReattachError> {
+        let repo_mount_id = mount.id;
         let mut listed = HashSet::new();
-        for root in self.resolver.list_working_trees(root).await? {
+        for root in self
+            .resolver
+            .list_working_trees(mount.place.as_ref(), root)
+            .await?
+        {
             listed.insert(
                 canonical_folder_path(&root)
                     .await

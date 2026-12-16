@@ -19,7 +19,7 @@ use crate::checkpoints::store::shadows::VolumeFolder;
 const RESTORED_CLONES_SEGMENT: &str = "restored-clones";
 
 /// Whether a session's folder on another volume can be reached.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VolumeFolderState {
     /// The folder's volume is mounted.
     Mounted {
@@ -31,7 +31,7 @@ pub enum VolumeFolderState {
 }
 
 /// What [`remove_volume_folder`] did.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum VolumeFolderRemoval {
     /// The folder is gone, and its user folder with it once nothing else was in it.
     Removed,
@@ -122,6 +122,12 @@ fn read_state(
     folder: &VolumeFolder,
 ) -> io::Result<VolumeFolderState> {
     let recorded = Path::new(folder.folder.as_str());
+    if !recorded.is_absolute() {
+        return Err(io::Error::new(
+            ErrorKind::InvalidInput,
+            "the clone volume must be read on its own system",
+        ));
+    }
     let Some(existing) = nearest_existing_path(files, recorded)? else {
         return Ok(VolumeFolderState::Absent);
     };
@@ -318,6 +324,7 @@ mod tests {
             removals: Vec::new(),
         };
         let folder = VolumeFolder {
+            place: None,
             volume_id: RECORDED_VOLUME.parse().expect("a volume id"),
             folder: FilesystemPath::new(SESSION_FOLDER.to_owned()).expect("a test path"),
         };

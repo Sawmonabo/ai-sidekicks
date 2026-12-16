@@ -235,7 +235,12 @@ impl CodexConversationRelease {
         for (thread_id, session_id, account, mut folders, auto_memory, generation) in held {
             let prepared = async {
                 folders
-                    .refresh_permissions(services, &account, None)
+                    .refresh_permissions(
+                        services,
+                        &account,
+                        service.dependencies().guest.as_ref(),
+                        None,
+                    )
                     .await?;
                 let connection = service.connection()?;
                 let folder = &folders.working_directory;

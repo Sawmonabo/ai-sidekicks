@@ -69,6 +69,7 @@ impl DefinitionRegistry {
     ) -> Result<AgentDefinitionImportResponse, HandlerError> {
         let _guard = self.writes.lock().await;
         let place = DefinitionPlace {
+            distribution: None,
             origin: DefinitionOrigin::Ours,
             project_id: None,
         };

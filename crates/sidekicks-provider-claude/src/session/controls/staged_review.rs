@@ -226,10 +226,14 @@ impl ClaudeSessionControls {
             .resolve_live_spawn_context(live)
             .await?
             .auto_memory;
-        // A session runs its process on the computer's own system, where its worktrees are made.
+        let place = live
+            .spawn_bound_legs
+            .guest
+            .as_ref()
+            .map(|guest| sidekicks_contracts::place::Place::Wsl(guest.place.clone()));
         let worktree = self
             .staged_changes
-            .open_staged_worktree(None, &live.spawn_bound_legs.working_directory)
+            .open_staged_worktree(place.as_ref(), &live.spawn_bound_legs.working_directory)
             .await?;
         let (legs, command_channel) = match self
             .compose_review_legs(
@@ -315,7 +319,14 @@ impl ClaudeSessionControls {
     ) -> io::Result<(ClaudeSpawnBoundLegs, Option<Arc<ClaudeCommandChannel>>)> {
         let command_channel = self
             .command_channels
-            .open_apart(live.session_id, run)
+            .open_apart(
+                live.session_id,
+                run,
+                live.spawn_bound_legs
+                    .guest
+                    .as_deref()
+                    .map(|guest| (&self.sources.spawner, guest)),
+            )
             .await?;
         let legs = one_turn_legs(
             live,

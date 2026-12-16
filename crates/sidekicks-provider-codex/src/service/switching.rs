@@ -166,6 +166,15 @@ impl CodexSwitchingAccount {
         }
     }
 
+    /// Keeps a separate sign-in per service, with refreshes serialized on the same account.
+    pub(crate) fn in_distribution(&self) -> Self {
+        let next = Self::new(Arc::clone(&self.provider_accounts));
+        if let Some(renewer) = self.renewer.get() {
+            next.attach_renewer(renewer.clone());
+        }
+        next
+    }
+
     /// Attaches the renewer the service's token refreshes are answered through. A driver builds
     /// its account legs once, so a second attach is ignored and the first renewer kept.
     pub(crate) fn attach_renewer(&self, renewer: CodexTokenRenewer) {
@@ -201,7 +210,12 @@ impl CodexSwitchingAccount {
     ) -> Result<(), CodexError> {
         let hand = self.hands.lock().await;
         let handed = async {
-            let Some(provider_account_id) = self.carried_account() else {
+            let Some(provider_account_id) = service
+                .home()
+                .provider_account_id()
+                .cloned()
+                .or_else(|| self.carried_account())
+            else {
                 let current =
                     read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id())
                         .await

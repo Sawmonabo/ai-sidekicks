@@ -128,6 +128,7 @@ impl CodePackages {
         installation: &Installation,
         program: Program<'_>,
         packages: &LockedPackages,
+        cache_limit: Option<SafeInt<1>>,
         cancel: &CancellationToken,
     ) -> Result<(), PortError> {
         let _folder = tokio::select! {
@@ -173,7 +174,7 @@ impl CodePackages {
                 })?;
             return Err(error);
         }
-        self.apply_cache_limit(program.runtime).await
+        self.apply_cache_limit(program.runtime, cache_limit).await
     }
 
     /// The step's install refusal, including free space only after the tool reported no room.

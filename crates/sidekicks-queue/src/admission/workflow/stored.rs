@@ -135,7 +135,6 @@ pub(super) async fn read_turn(
                 opening.step.workflow_run_id.text().as_str(),
             )?,
             scope,
-            cancel: tokio_util::sync::CancellationToken::new(),
             opening,
             message,
             node_key,

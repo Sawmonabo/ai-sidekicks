@@ -40,7 +40,7 @@ use sidekicks_store::database::stored_column::{closed_word, place_column, text_c
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::session::appender::{SessionEventEmitError, SessionEventLinkage};
 
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::folder_key;
 use crate::git::process::GitRunner;
 use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::event_emitter::{EmitWorktreeEventInput, WorktreeEventEmitter};
@@ -78,7 +78,7 @@ static SELECT_ATTACHED_MOUNT_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-const SELECT_ROW_AT_FOLDER_SQL: &str = "SELECT 1 FROM worktrees WHERE fs_root = ? LIMIT 1";
+const SELECT_ROW_AT_FOLDER_SQL: &str = "SELECT 1 FROM worktrees AS tree JOIN repo_mounts AS mount ON mount.id=tree.repo_mount_id WHERE tree.fs_root = ? AND mount.place IS ? LIMIT 1";
 
 const SELECT_WORKTREE_STATE_SQL: &str = "SELECT state FROM worktrees WHERE id = ?";
 
@@ -274,8 +274,8 @@ impl WorktreeService {
         &self,
         worktree_id: &WorktreeId,
     ) -> Result<Option<SessionId>, WorktreeServiceError> {
-        let (tree, _place) = self.require_worktree_at_place(worktree_id).await?;
-        self.running_session_in(&tree).await
+        let (tree, place) = self.require_worktree_at_place(worktree_id).await?;
+        self.running_session_in(&tree, place.as_ref()).await
     }
 
     /// Whether a worktree row in any state names `folder`, compared as stored: a tree's folder can
@@ -283,15 +283,17 @@ impl WorktreeService {
     /// Fails with the read's failure.
     pub(crate) async fn is_worktree_folder(
         &self,
+        place: Option<&Place>,
         folder: &Path,
     ) -> Result<bool, WorktreeServiceError> {
         let folder = folder.to_string_lossy().into_owned();
+        let place = sidekicks_store::database::statement::place_value(place);
         self.deps
             .reads
             .read(ReadLength::Short, move |connection| {
                 Ok(connection
                     .prepare_cached(SELECT_ROW_AT_FOLDER_SQL)?
-                    .exists([folder])?)
+                    .exists(rusqlite::params![folder, place])?)
             })
             .await
     }
@@ -352,20 +354,22 @@ impl WorktreeService {
                 Some(UNRETIRED_CHECK_INDEX) => {
                     return Err(self.explain_unretired_refusal(&row.id, write).await);
                 }
-                Some(RUNNING_SESSION_CHECK_INDEX) => match self.running_session_in(row).await? {
-                    Some(running_session_id) => {
-                        return Err(WorktreeRefusal::RetireConflict {
-                            details: WorktreeRetireConflictDetails::RootBusy {
-                                worktree_id: row.id,
-                                running_session_id,
-                            },
+                Some(RUNNING_SESSION_CHECK_INDEX) => {
+                    match self.read_running_session(&row.id).await? {
+                        Some(running_session_id) => {
+                            return Err(WorktreeRefusal::RetireConflict {
+                                details: WorktreeRetireConflictDetails::RootBusy {
+                                    worktree_id: row.id,
+                                    running_session_id,
+                                },
+                            }
+                            .into());
                         }
-                        .into());
+                        // The run ended after the write saw it, so the retirement is legal again.
+                        None if can_retry => can_retry = false,
+                        None => return Err(retire_refusal(row.id, write).into()),
                     }
-                    // The run ended after the write saw it, so the retirement is legal again.
-                    None if can_retry => can_retry = false,
-                    None => return Err(retire_refusal(row.id, write).into()),
-                },
+                }
                 Some(_) | None => {
                     return Err(
                         match WorktreeRowRefusal::explain(write, row.id, WorktreeRowChange::Retire)
@@ -509,10 +513,21 @@ impl WorktreeService {
     /// nothing. Fails with the removal's failure.
     pub(crate) async fn remove_worktree_record(
         &self,
+        place: Option<&Place>,
         record_folder: Option<&Path>,
     ) -> io::Result<()> {
         match record_folder {
-            Some(record_folder) => sidekicks_std::file::remove_tree_awaited(record_folder).await,
+            Some(record_folder) => match crate::wsl::distribution_place(place) {
+                Some(distribution) => {
+                    super::copies::request(
+                        &self.deps.git,
+                        distribution,
+                        super::copies::Task::RemoveRecord(record_folder.into()),
+                    )
+                    .await
+                }
+                None => sidekicks_std::file::remove_tree_awaited(record_folder).await,
+            },
             None => Ok(()),
         }
     }
@@ -574,6 +589,7 @@ impl WorktreeService {
     async fn running_session_in(
         &self,
         tree: &WorktreeRow,
+        place: Option<&Place>,
     ) -> Result<Option<SessionId>, WorktreeServiceError> {
         let runs = self
             .deps
@@ -582,12 +598,12 @@ impl WorktreeService {
                 Ok::<_, WorktreeServiceError>(read_unreleased_runs(connection)?)
             })
             .await?;
-        let tree_key = canonical_folder_path(Path::new(tree.fs_root.as_str()))
+        let tree_key = folder_key(&self.deps.git, place, Path::new(tree.fs_root.as_str()))
             .await
             .map_err(WorktreeServiceError::Folder)?;
         for run in runs {
             if run
-                .is_in_tree(tree.id, &tree_key)
+                .is_in_tree(&self.deps.git, place, tree.id, &tree_key)
                 .await
                 .map_err(WorktreeServiceError::Folder)?
             {
@@ -604,9 +620,10 @@ impl WorktreeService {
         place: Option<&Place>,
     ) -> Result<Option<String>, WorktreeServiceError> {
         let folder = Path::new(row.fs_root.as_str());
-        if !tokio::fs::try_exists(folder)
+        if crate::wsl::entry_kind(&self.deps.git, place, folder)
             .await
             .map_err(WorktreeServiceError::Folder)?
+            .is_none()
         {
             return Ok(None);
         }

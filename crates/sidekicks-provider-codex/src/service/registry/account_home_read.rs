@@ -11,11 +11,15 @@ use std::pin::Pin;
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_provider::account::command::preferred_guest;
+use sidekicks_provider::account::read_folder::ReadFolder;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::keyed_lock::{KeyHold, KeyWait};
 use sidekicks_std::missing_entry::MissingEntry as _;
 use tokio::sync::futures::Notified;
 
-use crate::service::home::CodexServiceHome;
+use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::service::registry::CodexServiceRegistry;
 use crate::service::registry::transient::{HeldTransientService, TRANSIENT_HOLDS};
 use crate::service::supervisor::CodexService;
@@ -37,6 +41,8 @@ pub(super) enum HomeHold {
     /// The home's lasting service, or the folder's terminal or joined one, while it serves, else
     /// the shared transient service.
     ServingFirst,
+    /// May run a sign-in or an account check on the mounted home in a distribution.
+    Credentials,
     /// The shared transient service alone, never a service the home already runs.
     TransientOnly,
     /// The shared transient service alone, on a folder of the daemon's own that the caller who
@@ -82,7 +88,11 @@ impl CodexServiceRegistry {
         Reading: Future<Output = Result<Answer, Failure>>,
         Failure: From<CodexError>,
     {
-        let held = self.hold_service_on_home(home).await?;
+        let held = if home.provider_account_id().is_some() {
+            self.hold_credential_service(home).await?
+        } else {
+            self.hold_service_on_home(home).await?
+        };
         read(Arc::clone(held.service())).await
     }
 
@@ -98,6 +108,42 @@ impl CodexServiceRegistry {
         home: CodexServiceHome,
     ) -> Result<HeldServiceOnHome, CodexError> {
         self.hold_service(home, None, HomeHold::ServingFirst).await
+    }
+
+    /// Holds a service for account commands, using the mounted sign-in only if Codex is
+    /// installed solely in a distribution. A session never joins a service on that mount.
+    pub(crate) async fn hold_credential_service(
+        &self,
+        home: CodexServiceHome,
+    ) -> Result<HeldServiceOnHome, CodexError> {
+        self.hold_service(home, None, HomeHold::Credentials).await
+    }
+
+    /// Holds a private service in a pasted key's temporary folder. The key stays in memory.
+    pub(crate) async fn hold_token_status_service(
+        &self,
+        folder: &Path,
+        guest: Option<&Arc<GuestHome>>,
+    ) -> Result<HeldServiceOnHome, CodexError> {
+        let home = CodexServiceHome {
+            kind: CodexHomeKind::TokenStatusRead,
+            codex_home: guest.map_or_else(|| folder.to_owned(), |guest| guest.host_path(folder)),
+        };
+        let hold = TRANSIENT_HOLDS.acquire(home).await;
+        let transient = self.transient_service(hold, guest.map(|guest| (guest, folder)), None)?;
+        self.hold_transient(Arc::new(transient)).await
+    }
+
+    /// Chooses the provider's installation for a sign-in, status check or renewal.
+    pub(crate) async fn credential_guest(&self) -> Result<Option<Arc<GuestHome>>, DriverError> {
+        preferred_guest(
+            &self.dependencies.spawner,
+            &self.dependencies.pool,
+            &self.dependencies.command_search,
+            &crate::DESCRIPTOR,
+            None,
+        )
+        .await
     }
 
     /// The service of the daemon's on `codex_home`, a replaced one still draining among them,
@@ -117,7 +163,7 @@ impl CodexServiceRegistry {
         provider_account_id: Option<&ProviderAccountId>,
         hold: HomeHold,
     ) -> Result<HeldServiceOnHome, CodexError> {
-        let may_take_serving = hold == HomeHold::ServingFirst;
+        let may_take_serving = matches!(hold, HomeHold::ServingFirst | HomeHold::Credentials);
         // The caller's place in line for the home, kept while it waits on.
         let mut waiting = None;
         loop {
@@ -129,7 +175,9 @@ impl CodexServiceRegistry {
             if may_take_serving && let Some(service) = self.serving_service_on(&home.codex_home) {
                 return self.hold_lasting(service).await;
             }
-            if let Some(transient) = self.join_shared_transient(&home) {
+            if let Some(transient) = self.join_shared_transient(&home)
+                && (hold == HomeHold::Credentials || !transient.service().uses_mounted_home())
+            {
                 return self.hold_transient(transient).await;
             }
             let Some(home_hold) = take_home(&home, &mut waiting, notified).await else {
@@ -154,7 +202,24 @@ impl CodexServiceRegistry {
                 // Emptied first, since a service the daemon's stop ended left what it wrote.
                 remake_own_folder(&home.codex_home).await?;
             }
-            let transient = self.share_transient_service(home_hold, is_own_folder)?;
+            let guest = if hold == HomeHold::Credentials {
+                self.credential_guest().await.map_err(CodexError::Driver)?
+            } else {
+                None
+            };
+            let mounted = if let Some(guest) = &guest {
+                let sqlite = ReadFolder::create(
+                    &self.dependencies.data_folder,
+                    Some(guest),
+                    &["codex", "credential-reads"],
+                )
+                .await
+                .map_err(CodexError::Driver)?;
+                Some((guest, sqlite))
+            } else {
+                None
+            };
+            let transient = self.share_transient_service(home_hold, is_own_folder, mounted)?;
             return self.hold_transient(transient).await;
         }
     }

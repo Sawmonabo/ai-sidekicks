@@ -18,6 +18,7 @@ use futures::future::{BoxFuture, join_all};
 use serde_json::{Map, Value};
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
+use sidekicks_contracts::place::{DistroName, WslPlace};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
@@ -26,6 +27,7 @@ use sidekicks_provider::driver::mcp_server::project_servers::{
     ProjectMcpServers, ProjectToolServer, ReportedToolServer, SessionToolServerFolder,
 };
 use sidekicks_provider::driver::mcp_server::status::SessionSwitchOffs;
+use sidekicks_provider::wsl::{GuestHome, prepare_home};
 use sidekicks_std::keyed_lock::KeyedLock;
 
 use self::config_switch::{ClaudeConfigSwitch, write_claude_config_switch};
@@ -51,6 +53,12 @@ pub(crate) struct ClaudeProjectServers {
     parts: Arc<OnceLock<Arc<ClaudeSessionParts>>>,
     // One write of a project's switch in the person's config at a time, by the project's key.
     config_writes: KeyedLock<String>,
+}
+
+struct ProjectConfig {
+    person_config: PathBuf,
+    project_key: String,
+    guest: Option<Arc<GuestHome>>,
 }
 
 impl ClaudeProjectServers {
@@ -107,7 +115,11 @@ impl ClaudeProjectServers {
                 ));
             }
         };
-        let (person_config, project_key) = self.project_config(&working_folder).await?;
+        let ProjectConfig {
+            person_config,
+            project_key,
+            ..
+        } = self.project_config(&working_folder).await?;
         let switched_off = read_claude_project_switch_offs(&person_config, &project_key)
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
@@ -134,7 +146,11 @@ impl ClaudeProjectServers {
         server_name: McpServerName,
         enabled: bool,
     ) -> Result<(), DriverError> {
-        let (person_config, project_key) = self.project_config(&working_folder).await?;
+        let ProjectConfig {
+            person_config,
+            project_key,
+            guest,
+        } = self.project_config(&working_folder).await?;
         let _write = self.config_writes.acquire(project_key.clone()).await;
         let live = self.live_session(session_id);
         if let Some(live) = &live {
@@ -144,6 +160,7 @@ impl ClaudeProjectServers {
             &self.sources,
             &self.launcher,
             ClaudeConfigSwitch {
+                guest,
                 server_name: server_name.as_str(),
                 enabled,
                 working_folder: &working_folder,
@@ -238,13 +255,21 @@ impl ClaudeProjectServers {
             SessionSwitchOffs::Chat(switch_offs) => switch_offs.contains(server_name),
             SessionSwitchOffs::Unread => true,
             SessionSwitchOffs::Project => {
-                let working_folder = &live.spawn_bound_legs.working_directory;
-                let read = match self.project_config(working_folder).await {
-                    Ok((person_config, project_key)) => {
-                        read_claude_project_switch_offs(&person_config, &project_key)
-                            .await
-                            .map_err(|error| DriverError::Internal(Box::new(error)))
-                    }
+                let working_folder = sidekicks_platforms::wsl::host_path(
+                    live.spawn_bound_legs
+                        .guest
+                        .as_ref()
+                        .map(|guest| &guest.place),
+                    &live.spawn_bound_legs.working_directory,
+                );
+                let read = match self.project_config(&working_folder).await {
+                    Ok(ProjectConfig {
+                        person_config,
+                        project_key,
+                        ..
+                    }) => read_claude_project_switch_offs(&person_config, &project_key)
+                        .await
+                        .map_err(|error| DriverError::Internal(Box::new(error))),
                     Err(error) => Err(error),
                 };
                 match read {
@@ -270,13 +295,18 @@ impl ClaudeProjectServers {
         working_folder: PathBuf,
         enabled: bool,
     ) -> Result<(), DriverError> {
-        let (person_config, project_key) = self.project_config(&working_folder).await?;
+        let ProjectConfig {
+            person_config,
+            project_key,
+            guest,
+        } = self.project_config(&working_folder).await?;
         let server_name = claude_reported_server_name(&binding);
         let _write = self.config_writes.acquire(project_key.clone()).await;
         write_claude_config_switch(
             &self.sources,
             &self.launcher,
             ClaudeConfigSwitch {
+                guest,
                 server_name: &server_name,
                 enabled,
                 working_folder: &working_folder,
@@ -292,19 +322,35 @@ impl ClaudeProjectServers {
     }
 
     // The person's config file and the project's key in it for `working_folder`.
-    async fn project_config(
-        &self,
-        working_folder: &Path,
-    ) -> Result<(PathBuf, String), DriverError> {
+    async fn project_config(&self, working_folder: &Path) -> Result<ProjectConfig, DriverError> {
         let project_key = resolve_claude_config_project_key(&working_folder.to_string_lossy())
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        let person = ClaudePersonConfigFiles::resolve(
-            &self.sources.base_environment,
-            &self.sources.home_folder,
-        )
-        .await;
-        Ok((person.person_config, project_key))
+        let guest = match sidekicks_platforms::distribution_of(working_folder) {
+            Some(location) => {
+                let distro = DistroName::new(location.distro).ok_or_else(|| {
+                    DriverError::Internal(Box::new(std::io::Error::other(
+                        "invalid WSL distribution name",
+                    )))
+                })?;
+                let guest = prepare_home(
+                    &self.sources.spawner,
+                    &WslPlace { distro },
+                    &DESCRIPTOR,
+                    None,
+                )
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+                Some(Arc::new(guest))
+            }
+            None => None,
+        };
+        let person = ClaudePersonConfigFiles::for_process(&self.sources, guest.as_deref()).await;
+        Ok(ProjectConfig {
+            person_config: person.person_config,
+            project_key,
+            guest,
+        })
     }
 }
 

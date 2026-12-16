@@ -64,7 +64,7 @@ impl CodexDaemonToolServers {
     /// the earlier spawn's installation; the earlier spawn's entries stay admitted until its hold
     /// is let go. None until the route's owner registered it. Fails when the callback-tool host is
     /// not registered beside the route.
-    pub(crate) fn open(
+    pub(crate) async fn open(
         route: &PortRegistration<Arc<dyn ToolServerRoute>>,
         host: &PortRegistration<Arc<CallbackToolHost>>,
         hook_tools: &Arc<CodexHookTools>,
@@ -72,14 +72,30 @@ impl CodexDaemonToolServers {
         session_id: SessionId,
         callback_tools: CodexCallbackTools,
     ) -> Result<Option<Self>, CodexError> {
-        Self::open_on(
+        let mut opened = Self::open_on(
             route,
             host,
             hook_tools.for_session(session_id, service, Arc::clone(&callback_tools.agent_hooks)),
             session_id,
             callback_tools,
             |route, spawn| route.open(spawn, DAEMON_TOOL_SERVER_NAMES),
-        )
+        )?;
+        if let Some(guest) = &service.dependencies().guest
+            && let Some(servers) = opened.as_mut()
+            && let Err(error) = servers
+                .route
+                .forward_to(&service.dependencies().spawner, guest)
+                .await
+        {
+            if let Some(servers) = opened {
+                servers.rollback();
+            }
+            return Err(CodexError::Transport {
+                detail: "The daemon's tools could not open in the distribution.".to_owned(),
+                cause: Some(Box::new(error)),
+            });
+        }
+        Ok(opened)
     }
 
     /// Opens the daemon's entries as [`Self::open`] does for a conversation Codex still holds

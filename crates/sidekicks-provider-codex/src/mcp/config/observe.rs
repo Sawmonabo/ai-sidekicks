@@ -79,9 +79,13 @@ pub(crate) async fn observe_in_codex_layers(
             read_entry(&user_layer.config, server_name),
             non_project_files(layers),
         ),
-        McpServerBindingRef::Project { scope_ref, .. } => {
-            let folder = Path::new(scope_ref.as_str()).join(CODEX_PROJECT_SETTINGS_FOLDER);
-            let entry = find_project_layer(layers, &folder)
+        McpServerBindingRef::Project {
+            scope_ref, place, ..
+        } => {
+            let folder =
+                sidekicks_platforms::wsl::host_path(place.as_ref(), Path::new(scope_ref.as_str()))
+                    .join(CODEX_PROJECT_SETTINGS_FOLDER);
+            let entry = find_project_layer(layers, &folder, place.as_ref())
                 .await?
                 .map_or(McpServerObservedEntry::Absent, |layer| {
                     read_entry(&layer.config, server_name)
@@ -109,15 +113,24 @@ pub(crate) async fn observe_in_codex_layers(
 async fn find_project_layer<'layers>(
     layers: &'layers [CodexConfigLayer],
     folder: &Path,
+    place: Option<&sidekicks_contracts::place::WslPlace>,
 ) -> Result<Option<&'layers CodexConfigLayer>, CodexError> {
-    let project_layers: Vec<(&'layers CodexConfigLayer, &'layers Path)> = layers
+    let project_layers: Vec<(&'layers CodexConfigLayer, PathBuf)> = layers
         .iter()
         .filter(|layer| layer.name.kind == CodexConfigLayerSource::PROJECT_KIND)
-        .filter_map(|layer| Some((layer, Path::new(layer.name.dot_codex_folder.as_deref()?))))
+        .filter_map(|layer| {
+            Some((
+                layer,
+                sidekicks_platforms::wsl::host_path(
+                    place,
+                    Path::new(layer.name.dot_codex_folder.as_deref()?),
+                ),
+            ))
+        })
         .collect();
     if let Some((layer, _)) = project_layers
         .iter()
-        .find(|(_, layer_folder)| *layer_folder == folder)
+        .find(|(_, layer_folder)| layer_folder == folder)
     {
         return Ok(Some(*layer));
     }
@@ -126,7 +139,7 @@ async fn find_project_layer<'layers>(
     }
     let real_folder = resolve_folder(folder).await?;
     for (layer, layer_folder) in project_layers {
-        if resolve_folder(layer_folder).await? == real_folder {
+        if resolve_folder(&layer_folder).await? == real_folder {
             return Ok(Some(layer));
         }
     }

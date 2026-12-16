@@ -10,15 +10,16 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use crate::file_watch::wsl::HeldDirectory;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::worktree::lifecycle::WorktreeId;
-use sidekicks_platforms::{HeldFolder, HeldFolderPlace};
+use sidekicks_platforms::HeldFolderPlace;
 use sidekicks_std::mutex_lock::lock;
 
 use super::tree_state::read_standing_tree;
 use super::{MovedTree, WatchTarget, WatcherShared};
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::folder_key;
 
 /// The daemon's standing tree at a watched folder, held open; a copy shares the one handle, which
 /// a read that finds the tree gone closes for every copy.
@@ -26,7 +27,8 @@ use crate::folder::canonical_path::canonical_folder_path;
 pub(super) struct HeldTree {
     // The open folder, `None` once a read found the tree gone; a read in flight keeps its own copy
     // until it ends.
-    folder: Arc<Mutex<Option<Arc<HeldFolder>>>>,
+    folder: Arc<Mutex<Option<Arc<HeldDirectory>>>>,
+    git: crate::git::process::GitRunner,
     worktree_id: WorktreeId,
     repo_mount_id: RepoMountId,
     // Its folder as its row stores it.
@@ -74,11 +76,10 @@ pub(super) async fn hold_tree(
         }
     };
     let path = key.to_path_buf();
-    let opened = tokio::task::spawn_blocking(move || HeldFolder::open(&path))
-        .await
-        .unwrap_or_else(|error| Err(error.into()));
+    let opened = HeldDirectory::open(shared.deps.git.spawner(), target.place.as_ref(), path).await;
     match opened {
         Ok(folder) => Some(HeldTree {
+            git: shared.deps.git.clone(),
             folder: Arc::new(Mutex::new(Some(Arc::new(folder)))),
             worktree_id: tree.id,
             repo_mount_id: tree.repo_mount_id,
@@ -131,9 +132,7 @@ async fn read_location(key: &Path, held: &HeldTree) -> TreeLocation {
     let Some(folder) = lock(&held.folder).clone() else {
         return TreeLocation::Gone;
     };
-    let place = tokio::task::spawn_blocking(move || folder.read_place())
-        .await
-        .unwrap_or_else(|error| HeldFolderPlace::Unreadable(error.into()));
+    let place = folder.location().await;
     let new_root = match place {
         HeldFolderPlace::Standing(path) => path,
         HeldFolderPlace::Removed => return TreeLocation::Gone,
@@ -145,7 +144,7 @@ async fn read_location(key: &Path, held: &HeldTree) -> TreeLocation {
             return TreeLocation::Gone;
         }
     };
-    match canonical_folder_path(&new_root).await {
+    match folder_key(&held.git, held.place.as_ref(), &new_root).await {
         Ok(new_key) if new_key == key => return TreeLocation::InPlace,
         Ok(_) => {}
         Err(error) => {

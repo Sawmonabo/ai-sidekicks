@@ -87,7 +87,7 @@ use crate::session::recovery::{CodexServiceRecovery, CodexServiceRecoveryDepende
 use crate::session::rewind::CodexConversationRewind;
 use crate::session::side_questions::CodexSideQuestions;
 use crate::session::slots::CodexSessionSlots;
-use crate::shells::read_codex_shells;
+use crate::shells::CodexShellLookup;
 use crate::telemetry::exports::CodexExports;
 
 pub(super) mod account_move;
@@ -112,7 +112,7 @@ pub(crate) const CODEX_SERVICE_STARTUP_TIMEOUT: Duration = Duration::from_secs(3
 
 /// The Codex driver: what it builds at once, and the session pieces it composes once.
 pub(crate) struct CodexDriver {
-    base_environment: Arc<[(String, String)]>,
+    base_environment: sidekicks_platforms::LoginEnvironment,
     reserved_names: Arc<ReservedEnvironmentNames>,
     spawn_contexts: Arc<PortRegistration<Arc<dyn SessionSpawnContextResolver>>>,
     provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
@@ -121,10 +121,8 @@ pub(crate) struct CodexDriver {
     runtime_bindings: Arc<dyn RuntimeBindingWriter>,
     shell_lines: Arc<sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound>,
     background_work: Arc<BackgroundWorkForms>,
-    /// The shell selected for a session command.
-    pub(crate) session_shell: PathBuf,
-    /// The shells Codex may start a command's line with, found as Codex finds them.
-    pub(super) line_shells: Arc<[PathBuf]>,
+    /// The shells Codex can start in the current login environment.
+    pub(crate) shells: Arc<CodexShellLookup>,
     pending_compactions: PendingCompactionRegistry,
     processes: Arc<ProviderProcessRegistry>,
     /// Daemon services shared with each driver, including raw provider message recording.
@@ -281,7 +279,7 @@ impl CodexSessions {
         registry: &Arc<CodexServiceRegistry>,
         shell_lines: &Arc<sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound>,
         background_work: &Arc<BackgroundWorkForms>,
-        line_shells: &Arc<[PathBuf]>,
+        shells: &Arc<CodexShellLookup>,
         tasks: &TaskTracker,
         agent: Option<Arc<AgentRunSettings>>,
     ) -> Self {
@@ -317,7 +315,7 @@ impl CodexSessions {
             session_rules: Arc::clone(&ports.session_rules),
             shell_lines: Arc::clone(shell_lines),
             background_work: Arc::clone(background_work),
-            line_shells: Arc::clone(line_shells),
+            shells: Arc::clone(shells),
             runs,
             tasks: tasks.clone(),
         }));
@@ -348,11 +346,11 @@ impl CodexDriver {
         let tasks = TaskTracker::new();
         let homes = Arc::new(CodexHomes::new(
             Arc::clone(&services.ports.provider_accounts),
-            &services.base_environment,
+            services.base_environment.clone(),
             &services.home_folder,
         ));
         let link = Arc::new(CodexDriverLink::default());
-        let shells = read_codex_shells(&services.base_environment);
+        let shells = Arc::new(CodexShellLookup::new(services.base_environment.clone()));
         let release = Arc::new(CodexConversationRelease::default());
         let command_channel_root = command_channel_root(&services.data_folder);
         let link_folder = program_link_folder(&services.data_folder);
@@ -388,6 +386,10 @@ impl CodexDriver {
         ));
         let model_windows = Arc::new(CodexModelWindowCache::new(Arc::clone(&compaction_limits)));
         let dependencies = Arc::new(CodexServiceDependencies {
+            pool: Arc::clone(&services.pool),
+            command_search: Arc::clone(&services.command_search),
+            guest: None,
+            reserved_names: Arc::clone(&services.reserved_names),
             agent_hooks: Arc::clone(&services.ports.agent_hooks),
             session_packs: Arc::clone(&services.ports.session_packs),
             model_windows: Arc::clone(&model_windows),
@@ -398,7 +400,7 @@ impl CodexDriver {
             program: Arc::new(CodexInstalledProgram::new(
                 Arc::clone(&services.command_search),
                 services.home_folder.clone(),
-                Arc::clone(&services.base_environment),
+                services.base_environment.clone(),
                 Arc::clone(&services.reserved_names),
             )),
             data_folder: services.data_folder.clone(),
@@ -407,7 +409,10 @@ impl CodexDriver {
             additional_config_overrides: Vec::new(),
             startup_timeout: CODEX_SERVICE_STARTUP_TIMEOUT,
             dispatches_hook_mode: services.dispatches_hook_mode,
-            session_shell_kind: shells.session_kind,
+            session_shell_kind: {
+                let shells = Arc::clone(&shells);
+                Arc::new(move || shells.snapshot().session_kind)
+            },
             events: Arc::new(CodexDriverServiceEvents::new(Arc::clone(&link))),
             release: Arc::clone(&release),
             drains: LastingServiceDrains::default(),
@@ -417,6 +422,7 @@ impl CodexDriver {
                 &services.ports.provider_accounts,
             ))),
             provider_accounts: Arc::clone(&services.ports.provider_accounts),
+            account_home_lock: Arc::clone(&services.ports.account_home_lock),
             telemetry_target: Arc::clone(&services.ports.telemetry_target),
             exports: Arc::clone(&exports),
             raw_messages: Arc::clone(&services.ports.raw_provider_messages),
@@ -441,12 +447,12 @@ impl CodexDriver {
             &registry,
             &services.shell_lines,
             &services.background_work,
-            &shells.line_shells,
+            &shells,
             &tasks,
             None,
         );
         Self {
-            base_environment: Arc::clone(&services.base_environment),
+            base_environment: services.base_environment.clone(),
             reserved_names: Arc::clone(&services.reserved_names),
             spawn_contexts: Arc::clone(&services.ports.spawn_contexts),
             provider_accounts: Arc::clone(&services.ports.provider_accounts),
@@ -455,8 +461,7 @@ impl CodexDriver {
             runtime_bindings: Arc::clone(&services.runtime_bindings),
             shell_lines: Arc::clone(&services.shell_lines),
             background_work: Arc::clone(&services.background_work),
-            session_shell: shells.session_program,
-            line_shells: shells.line_shells,
+            shells,
             pending_compactions: services.pending_compactions.clone(),
             processes: Arc::clone(&services.processes),
             ports: Arc::clone(&services.ports),
@@ -578,7 +583,7 @@ impl CodexDriver {
             pricing: Arc::clone(&self.pricing),
             tool_traces: Arc::clone(&ports.tool_traces),
             file_tool_writes: Arc::clone(&ports.file_tool_writes),
-            line_shells: Arc::clone(&self.line_shells),
+            line_shells: Arc::clone(&self.shells.snapshot().line_shells),
         }));
         let hand_off = Arc::new(CodexAskHandOff::new(CodexAskHandOffDependencies {
             delivery: Arc::clone(&delivery),
@@ -597,7 +602,7 @@ impl CodexDriver {
                 services: Arc::clone(&self.registry),
                 spawn_contexts: Arc::clone(&self.spawn_contexts),
                 execution_postures: Arc::clone(&self.execution_postures),
-                base_environment: Arc::clone(&self.base_environment),
+                base_environment: self.base_environment.clone(),
                 reserved_names: Arc::clone(&self.reserved_names),
                 helper_roles_folder: self.helper_roles_folder.clone(),
                 tool_server_route: Arc::clone(&ports.tool_server_route),

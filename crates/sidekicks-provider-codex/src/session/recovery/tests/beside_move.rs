@@ -9,6 +9,7 @@ use std::time::Duration;
 
 use serde_json::json;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
+use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_platforms::{CAN_BIND_A_SOCKET_LISTENER, short_socket_folder};
 use sidekicks_provider::driver::ports::SessionRelaunchListener;
@@ -194,8 +195,9 @@ async fn wait_for_build_notice(engine: &RecordingRunEngine, from_version: &str, 
 // A build move from `from_version` to `to_version`.
 fn build_change(from_version: &str, to_version: &str) -> ProviderBuildChange {
     ProviderBuildChange {
-        from_version: from_version.to_owned(),
-        to_version: to_version.to_owned(),
+        place: None,
+        from_version: ProviderVersion::new(from_version.to_owned()).expect("earlier test version"),
+        to_version: ProviderVersion::new(to_version.to_owned()).expect("new test version"),
     }
 }
 

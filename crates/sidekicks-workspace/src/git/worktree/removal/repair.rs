@@ -18,6 +18,7 @@ use super::{
     RecordRemovalFailure, RemovalShared, WorktreeRemoval, WorktreeRemovalError,
     file_watch_stop_failed,
 };
+use crate::git::worktree::copies::{self, Row, Task, exchange};
 use crate::git::worktree::kept_copy::KEPT_TREE_ENTRY;
 use crate::git::worktree::kept_copy::folder_move::list_leftover_copies;
 use crate::git::worktree::kept_copy::held_work::{HeldWorkSubject, log_landed_late};
@@ -27,8 +28,11 @@ use crate::git::worktree::removed_store::rows::finish_statement;
 use crate::git::worktree::rows::WorktreeRow;
 use crate::git::worktree::service::RecordRetirementOptions;
 use crate::git::worktree::stale_record::{StaleRecordTools, at, remove_stale_record_and_refs};
-use crate::git::worktree::tree_records::hold_records;
+use crate::git::worktree::tree_records::hold_records_in;
 use crate::git::worktree::unfinished_discards::UnfinishedKeptWorktree;
+use crate::wsl::{Request, Work, distribution_place, join};
+use sidekicks_contracts::place::Place;
+use sidekicks_platforms::wsl;
 
 /// What one pass over the work a crash cut short did; its failures stay for the next pass.
 #[derive(Debug, Default)]
@@ -143,6 +147,7 @@ impl WorktreeRemoval {
         let unfinished = store.list_unfinished().await.map(|unfinished| {
             unfinished
                 .into_iter()
+                .filter(|kept| copies::is_available(&shared.deps.git, kept.place.as_ref()))
                 .map(|kept| kept.removed_worktree_id)
                 .collect()
         });
@@ -204,14 +209,36 @@ impl WorktreeRemoval {
                 .push(InterruptedKeptCopyFailure::LeftoverListing(failure));
             Vec::new()
         });
-        for folder in leftovers {
+        let mut batches = vec![(None, leftovers)];
+        let spawner = shared.deps.git.spawner();
+        for (distribution, _) in wsl::statuses(spawner) {
             if cancel.is_cancelled() {
                 return repair;
             }
-            if let Err(cause) = shared.remove_leftover_copy(&folder).await {
-                repair
+            match wsl::request_if_running(
+                spawner,
+                &distribution,
+                &Request(Work::Copies(Task::Leftovers)),
+            )
+            .await
+            {
+                Ok(Some(leftovers)) => batches.push((Some(Place::Wsl(distribution)), leftovers)),
+                Ok(None) => {}
+                Err(failure) => repair
                     .failures
-                    .push(InterruptedKeptCopyFailure::LeftoverCopy { folder, cause });
+                    .push(InterruptedKeptCopyFailure::LeftoverListing(failure)),
+            }
+        }
+        for (place, folders) in batches {
+            for folder in folders {
+                if cancel.is_cancelled() {
+                    return repair;
+                }
+                if let Err(cause) = shared.remove_leftover_copy(place.as_ref(), &folder).await {
+                    repair
+                        .failures
+                        .push(InterruptedKeptCopyFailure::LeftoverCopy { folder, cause });
+                }
             }
         }
         repair
@@ -223,11 +250,12 @@ impl RemovalShared {
     // failure; answers whether any of them listed a kept copy.
     pub(super) async fn finish_interrupted_discards_in(
         self: &Arc<Self>,
+        place: Option<&Place>,
         folder: &FilesystemPath,
     ) -> Result<bool, WorktreeRemovalError> {
         let mut is_any_listed = false;
         for unfinished in self.deps.removed_worktrees.list_unfinished().await? {
-            if unfinished.original_path == *folder {
+            if unfinished.place.as_ref() == place && unfinished.original_path == *folder {
                 let outcome = self
                     .finish_interrupted_discard_of(unfinished.removed_worktree_id)
                     .await?;
@@ -297,9 +325,11 @@ impl RemovalShared {
         let removed_worktree_id = unfinished.removed_worktree_id;
         let kept_folder = PathBuf::from(unfinished.kept_folder.as_str());
         let original_path = PathBuf::from(unfinished.original_path.as_str());
+        let place = unfinished.place.as_ref();
+        let kept_tree = join(place, &kept_folder, KEPT_TREE_ENTRY);
         let (has_kept_tree, has_tree) = tokio::try_join!(
-            tokio::fs::try_exists(kept_folder.join(KEPT_TREE_ENTRY)),
-            tokio::fs::try_exists(&original_path)
+            copies::exists(&self.deps.git, place, &kept_tree),
+            copies::exists(&self.deps.git, place, &original_path)
         )
         .map_err(WorktreeRemovalError::Folder)?;
         // The tree moves only once what the copy records is written, so without it nothing moved.
@@ -391,9 +421,20 @@ impl RemovalShared {
         let store = &self.deps.removed_worktrees;
         let common_folder = common_folder_of_record(record_folder)
             .expect("a kept copy's record sits two folders below its git common folder");
-        let records_hold = hold_records(common_folder)
-            .await
-            .map_err(at(common_folder))?;
+        let records_hold =
+            hold_records_in(&self.deps.git, unfinished.place.as_ref(), common_folder)
+                .await
+                .map_err(at(common_folder))?;
+        if let Some(distribution) = distribution_place(unfinished.place.as_ref()) {
+            let task = Task::RemoveStale {
+                kept: unfinished.kept_folder.as_str().into(),
+                record: record_folder.into(),
+                original: original_path.into(),
+                clear_names: false,
+            };
+            exchange::<()>(store, distribution, task, Row::ReadOnly).await?;
+            return Ok(());
+        }
         remove_stale_record_and_refs(
             StaleRecordTools {
                 claims: store.claims(),
@@ -411,13 +452,31 @@ impl RemovalShared {
     }
 
     // Removes a copy a crash left in the worktrees folder, unless a worktree's row names it.
-    async fn remove_leftover_copy(&self, folder: &Path) -> Result<(), WorktreeRemovalError> {
-        if self.deps.worktrees.is_worktree_folder(folder).await? {
+    async fn remove_leftover_copy(
+        &self,
+        place: Option<&Place>,
+        folder: &Path,
+    ) -> Result<(), WorktreeRemovalError> {
+        if self
+            .deps
+            .worktrees
+            .is_worktree_folder(place, folder)
+            .await?
+        {
             return Ok(());
         }
-        remove_tree_awaited(folder)
-            .await
-            .map_err(WorktreeRemovalError::Folder)
+        match distribution_place(place) {
+            Some(distribution) => {
+                copies::request(
+                    &self.deps.git,
+                    distribution,
+                    Task::RemoveLeftover(folder.into()),
+                )
+                .await
+            }
+            None => remove_tree_awaited(folder).await,
+        }
+        .map_err(WorktreeRemovalError::Folder)
     }
 }
 
@@ -468,7 +527,7 @@ mod tests {
             "the undone discard's row is gone"
         );
         assert!(
-            !kept_folder_for(&unmoved, &unmoved_id).exists(),
+            !kept_folder_for(&unmoved, None, &unmoved_id).exists(),
             "the undone discard's kept folder is gone"
         );
 

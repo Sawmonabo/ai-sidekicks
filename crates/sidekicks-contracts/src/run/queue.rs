@@ -25,6 +25,7 @@ use crate::event::version::EVENT_FIELD_MAX_LEN;
 use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
 use crate::internal::branded::branded_uuid_id;
 use crate::method::KeyedRequest;
+use crate::place::WslPlace;
 use crate::plan::PlanId;
 use crate::provider::driver::compaction::CompactionNotApplied;
 use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
@@ -205,6 +206,14 @@ pub struct QueuedSkillPick {
     pub name: FreeFormText<FILE_PATH_MAX_LEN>,
     /// The skill's folder.
     pub folder_path: FilesystemPath,
+    /// The distribution that owns the selected folder. Shared files have no distribution.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "WslPlace")]
+    pub place: Option<WslPlace>,
 }
 
 /// Sends one message to the lead, whether a turn is running or not (`agent.queueItem.create`). A

@@ -71,6 +71,13 @@ impl CodexSessionIntake {
                 settle_owed_codex_continuation(&parts.calls, engine, record, run_id).await;
                 let _unheard = reply.send(());
             }
+            CodexLifecycleCall::MoveMemory { switch, reply } => {
+                if record.thread_settings.auto_memory != switch {
+                    record.thread_settings.auto_memory = switch;
+                    parts.config_forks.owe(record);
+                }
+                let _unheard = reply.send(());
+            }
             CodexLifecycleCall::MoveCompaction { setting, reply } => {
                 if record.thread_settings.compaction.percent != setting {
                     record.thread_settings.compaction.percent = setting;

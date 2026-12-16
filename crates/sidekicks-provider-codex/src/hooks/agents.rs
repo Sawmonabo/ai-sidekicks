@@ -246,9 +246,12 @@ impl CodexAgentHooks {
             .await
             .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
         for event in command_events {
-            let command =
-                compose_agent_hook_command(&path, event, service.dependencies().session_shell_kind)
-                    .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
+            let command = compose_agent_hook_command(
+                &path,
+                event,
+                (service.dependencies().session_shell_kind)(),
+            )
+            .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
             self.rows.push(CodexHookRow {
                 event: event.to_owned(),
                 matcher: None,

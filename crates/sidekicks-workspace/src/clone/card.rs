@@ -299,14 +299,18 @@ impl CloneCards {
             });
             card.publish_activity(project_id);
         }
-        let answer = tokio::select! {
+        // Git can exit before its withdrawal arrives on the prompt stream.
+        struct OpenQuestion<'a>(&'a CloneCards, ProjectId, CloneQuestionId);
+        impl Drop for OpenQuestion<'_> {
+            fn drop(&mut self) {
+                self.0.take_question(self.1, self.2);
+            }
+        }
+        let _open = OpenQuestion(self, project_id, question_id);
+        tokio::select! {
             answer = answered => answer.ok(),
             () = question.cancel.cancelled() => None,
-        };
-        // A question answered is taken off the card by the answer; one git gave up on is taken
-        // off here.
-        self.take_question(project_id, question_id);
-        answer
+        }
     }
 
     /// Hands `answer` to the question `question_id` the project's card waits on; answers false,

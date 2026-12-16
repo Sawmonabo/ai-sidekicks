@@ -23,6 +23,7 @@ use sidekicks_contracts::daemon::data::DAEMON_DATA_FOLDER_NAME;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_platforms::{Spawner, wsl};
 use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::file::bounded_read::run_on_own_thread;
 use sidekicks_std::file::real_location::resolve_real_path;
@@ -34,12 +35,14 @@ use tokio::sync::oneshot::{self, error::TryRecvError};
 use tokio::task::JoinError;
 use tokio_util::task::AbortOnDropHandle;
 
+use super::{Task, watch_distributions};
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
 use crate::managed::write_watcher::{ManagedWorkspaceReport, ManagedWorkspaceWriteWatcher};
 use crate::repo::mount::service::{RepoMountService, RepoMountServiceError};
+use crate::wsl::distribution_place;
 
-const MANAGED_WORKSPACES_FOLDER_NAME: &str = "workspaces";
+pub(super) const MANAGED_WORKSPACES_FOLDER_NAME: &str = "workspaces";
 
 // `git init` writes a handful of files; a slow disk still finishes well inside this.
 const GIT_INIT_TIMEOUT: Duration = Duration::from_secs(10);
@@ -97,7 +100,7 @@ pub struct ManagedWorkspaceService {
     write_watch: Mutex<Option<WriteWatch>>,
     // The instant before which every write a chat made has been sent, across every watch started.
     whole_since: Arc<Mutex<SystemTime>>,
-    document_counting: Mutex<Option<AbortOnDropHandle<()>>>,
+    background: Mutex<Option<AbortOnDropHandle<()>>>,
 }
 
 // The watch over every chat's workspace, the channel it answers on when it ends, and the sender
@@ -139,17 +142,30 @@ impl ManagedWorkspaceService {
         let whole_since = Arc::new(Mutex::new(missed_since));
         let write_watch = WriteWatch::start(
             workspaces_folder.clone(),
-            reports,
+            reports.clone(),
             Arc::clone(&changed_folders),
             missed_since,
             &whole_since,
         );
-        let document_counting = AbortOnDropHandle::new(tokio::spawn(count_documents(
-            workspaces_folder.clone(),
-            Arc::clone(&changed_folders),
-            Arc::clone(&repo_mounts),
+        let counts = DocumentCounts {
+            repo_mounts: Arc::clone(&repo_mounts),
             list_feed,
-        )));
+        };
+        let background = {
+            let workspaces_folder = workspaces_folder.clone();
+            let changed_folders = Arc::clone(&changed_folders);
+            let spawner = git.spawner().clone();
+            let place = place.clone();
+            let watermark = super::watermark::managed_writes_watermark_path(home_folder);
+            AbortOnDropHandle::new(tokio::spawn(async move {
+                tokio::join!(
+                    count_documents(workspaces_folder, changed_folders, |session_id, count| {
+                        counts.store(session_id, place.as_ref(), count)
+                    }),
+                    watch_distributions(spawner, reports, counts.clone(), watermark),
+                );
+            }))
+        };
         Self {
             workspaces_folder,
             place,
@@ -158,7 +174,7 @@ impl ManagedWorkspaceService {
             changed_folders,
             write_watch: Mutex::new(Some(write_watch)),
             whole_since,
-            document_counting: Mutex::new(Some(document_counting)),
+            background: Mutex::new(Some(background)),
         }
     }
 
@@ -174,7 +190,7 @@ impl ManagedWorkspaceService {
             Some(write_watch) => write_watch.watcher.stop().await,
             None => Ok(()),
         };
-        let counting = lock(&self.document_counting).take();
+        let counting = lock(&self.background).take();
         if let Some(counting) = counting {
             counting.abort();
             match counting.await {
@@ -192,6 +208,11 @@ impl ManagedWorkspaceService {
         *lock(&self.whole_since)
     }
 
+    /// The launcher that owns the connections used to choose and reach a chat's distribution.
+    pub fn spawner(&self) -> &Spawner {
+        self.git.spawner()
+    }
+
     /// Makes the chat's workspace folder, makes it a git repository and registers it as the chat's
     /// managed mount. Refuses `repoMount.alreadyAttached` when the session already has one, before
     /// touching any folder; a failure after the row is written removes the folder and the row, and
@@ -199,28 +220,47 @@ impl ManagedWorkspaceService {
     pub async fn create(
         &self,
         session_id: SessionId,
+        place: Option<&Place>,
     ) -> Result<ManagedWorkspace, ManagedWorkspaceError> {
-        let had_folder = tokio::fs::try_exists(&self.workspaces_folder)
-            .await
-            .map_err(ManagedWorkspaceError::WorkspacesFolder)?;
-        tokio::fs::create_dir_all(&self.workspaces_folder)
-            .await
-            .map_err(ManagedWorkspaceError::WorkspacesFolder)?;
-        self.keep_write_watch(had_folder);
-        // Every mount root has its links resolved; the session id below it adds no link.
-        let workspace_path = resolve_real_path(&self.workspaces_folder)
+        let place = place.or(self.place.as_ref());
+        let workspace_path = if let Some(distribution) = distribution_place(place) {
+            wsl::request::<PathBuf>(
+                self.spawner(),
+                distribution,
+                &Task::Prepare(session_id).request(),
+            )
             .await
             .map_err(ManagedWorkspaceError::WorkspacesFolder)?
-            .join(session_id.to_string());
+        } else {
+            let had_folder = tokio::fs::try_exists(&self.workspaces_folder)
+                .await
+                .map_err(ManagedWorkspaceError::WorkspacesFolder)?;
+            let path = prepare(&self.workspaces_folder, session_id)
+                .await
+                .map_err(ManagedWorkspaceError::WorkspacesFolder)?;
+            self.keep_write_watch(had_folder);
+            path
+        };
         // The row first: its unique index refuses a second create before the first's folder is
         // touched.
         let repo_mount_id = self
             .repo_mounts
-            .attach_managed(session_id, &workspace_path, self.place.as_ref())
+            .attach_managed(session_id, &workspace_path, place)
             .await?;
-        if let Err(creation_failure) = self.make_repository(&workspace_path).await {
+        let made = if let Some(distribution) = distribution_place(place) {
+            wsl::request::<()>(
+                self.spawner(),
+                distribution,
+                &Task::Create(session_id).request(),
+            )
+            .await
+            .map_err(ManagedWorkspaceError::Folder)
+        } else {
+            make_repository(&self.git, place, &workspace_path).await
+        };
+        if let Err(creation_failure) = made {
             return Err(
-                match self.remove(&workspace_path, Some(repo_mount_id)).await {
+                match self.remove(session_id, place, Some(repo_mount_id)).await {
                     Ok(()) => creation_failure,
                     Err(removal_failure) => {
                         ManagedWorkspaceError::MadeAndNotRemoved(Box::new(CleanupFailures::new(
@@ -235,17 +275,20 @@ impl ManagedWorkspaceService {
         Ok(ManagedWorkspace {
             repo_mount_id,
             path: workspace_path,
-            place: self.place.clone(),
+            place: place.cloned(),
         })
     }
 
     /// Deletes the workspace folder made for the chat whole, then its mount row and every row on
     /// it. A session with no managed workspace changes nothing, so a repeat is safe. Fails with the
     /// read's, the removal's or the write's failure.
-    pub async fn delete(&self, session_id: SessionId) -> Result<(), ManagedWorkspaceError> {
+    pub async fn delete(
+        &self,
+        session_id: SessionId,
+        place: Option<&Place>,
+    ) -> Result<(), ManagedWorkspaceError> {
         let repo_mount_id = self.repo_mounts.read_managed_mount_id(session_id).await?;
-        self.remove(&self.workspace_path_of(session_id), repo_mount_id)
-            .await
+        self.remove(session_id, place, repo_mount_id).await
     }
 
     /// Deletes the workspace folder made for `founding_session_id`, the id its managed mount
@@ -254,10 +297,22 @@ impl ManagedWorkspaceService {
     pub async fn delete_folder(
         &self,
         founding_session_id: SessionId,
+        place: Option<&Place>,
     ) -> Result<(), ManagedWorkspaceError> {
-        sidekicks_std::file::remove_tree_awaited(&self.workspace_path_of(founding_session_id))
+        if let Some(distribution) = distribution_place(place) {
+            wsl::request(
+                self.spawner(),
+                distribution,
+                &Task::Delete(founding_session_id).request(),
+            )
             .await
-            .map_err(ManagedWorkspaceError::Removal)
+        } else {
+            sidekicks_std::file::remove_tree_awaited(
+                &self.workspaces_folder.join(founding_session_id.to_string()),
+            )
+            .await
+        }
+        .map_err(ManagedWorkspaceError::Removal)
     }
 
     // Starts the watch again when the folder it watched was gone or it has ended, since a watch
@@ -286,44 +341,47 @@ impl ManagedWorkspaceService {
         );
     }
 
-    // Built from the session id under the daemon's own folder, never read from a row, so a removal
-    // reaches nothing but a chat's workspace.
-    fn workspace_path_of(&self, session_id: SessionId) -> PathBuf {
-        self.workspaces_folder.join(session_id.to_string())
-    }
-
-    // `--template=` outranks `GIT_TEMPLATE_DIR` and `init.templateDir`, and git copies no template
-    // when it is empty, so the person's template hooks stay out of the chat's repository.
-    async fn make_repository(&self, workspace_path: &Path) -> Result<(), ManagedWorkspaceError> {
-        tokio::fs::create_dir_all(workspace_path)
-            .await
-            .map_err(ManagedWorkspaceError::Folder)?;
-        let call = GitCall::write(in_folder(
-            workspace_path,
-            &["init", "--quiet", "--template="],
-        ))
-        .with_timeout(Some(GIT_INIT_TIMEOUT));
-        self.git
-            .run(self.place.as_ref(), call)
-            .await
-            .map_err(ManagedWorkspaceError::Init)?;
-        Ok(())
-    }
-
     // The folder before the rows: a removal that fails leaves the row naming what is still on disk.
     async fn remove(
         &self,
-        workspace_path: &Path,
+        session_id: SessionId,
+        place: Option<&Place>,
         repo_mount_id: Option<RepoMountId>,
     ) -> Result<(), ManagedWorkspaceError> {
-        sidekicks_std::file::remove_tree_awaited(workspace_path)
-            .await
-            .map_err(ManagedWorkspaceError::Removal)?;
+        self.delete_folder(session_id, place).await?;
         if let Some(repo_mount_id) = repo_mount_id {
             self.repo_mounts.delete_managed(repo_mount_id).await?;
         }
         Ok(())
     }
+}
+
+/// Resolves the enclosing folder before the mount row is inserted, without touching its child.
+pub(super) async fn prepare(folder: &Path, session_id: SessionId) -> io::Result<PathBuf> {
+    tokio::fs::create_dir_all(folder).await?;
+    Ok(resolve_real_path(folder)
+        .await?
+        .join(session_id.to_string()))
+}
+
+/// Makes an empty repository, ignoring the person's Git template and any hooks in it.
+pub(super) async fn make_repository(
+    git: &GitRunner,
+    place: Option<&Place>,
+    workspace_path: &Path,
+) -> Result<(), ManagedWorkspaceError> {
+    tokio::fs::create_dir_all(workspace_path)
+        .await
+        .map_err(ManagedWorkspaceError::Folder)?;
+    let call = GitCall::write(in_folder(
+        workspace_path,
+        &["init", "--quiet", "--template="],
+    ))
+    .with_timeout(Some(GIT_INIT_TIMEOUT));
+    git.run(place, call)
+        .await
+        .map_err(ManagedWorkspaceError::Init)?;
+    Ok(())
 }
 
 impl WriteWatch {
@@ -363,16 +421,45 @@ impl WriteWatch {
     }
 }
 
-// Recounts the files in every chat's folder once at the start, since a change made while the
-// daemon was down reaches no watch, then in each folder the watch names, and stores the count on
-// the folder's managed mount, naming every chat holding the folder to the sessions list when it
-// moved. A count that
-// cannot be read or stored is logged and left as it was until the folder's next change.
-async fn count_documents(
-    workspaces_folder: PathBuf,
-    changed_folders: Arc<PendingSessions>,
+/// Where the daemon commits counts, shared by the local watch and each distribution.
+#[derive(Clone)]
+pub(super) struct DocumentCounts {
     repo_mounts: Arc<RepoMountService>,
     list_feed: Arc<dyn SessionListRefresh>,
+}
+
+impl DocumentCounts {
+    /// Publishes a new count only to sessions whose managed mount changed.
+    pub(super) async fn store(
+        &self,
+        session_id: SessionId,
+        place: Option<&Place>,
+        count: u64,
+    ) -> bool {
+        match self
+            .repo_mounts
+            .record_document_count(session_id, place, count)
+            .await
+        {
+            Ok(holders) => {
+                for holder in holders {
+                    self.list_feed.refresh_session(holder);
+                }
+            }
+            Err(error) => tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "a chat's document count could not be stored; it stays as it was"
+            ),
+        }
+        true
+    }
+}
+
+/// Counts the files at startup and after each change, until the recipient closes.
+pub(super) async fn count_documents<F: Future<Output = bool>>(
+    workspaces_folder: PathBuf,
+    changed_folders: Arc<PendingSessions>,
+    mut report: impl FnMut(SessionId, u64) -> F,
 ) {
     let listed_folder = workspaces_folder.clone();
     match run_on_own_thread("chat folders listing", move || {
@@ -409,16 +496,8 @@ async fn count_documents(
                     continue;
                 }
             };
-            match repo_mounts.record_document_count(session_id, count).await {
-                Ok(holders) => {
-                    for holder in holders {
-                        list_feed.refresh_session(holder);
-                    }
-                }
-                Err(error) => tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "a chat's document count could not be stored; it stays as it was"
-                ),
+            if !report(session_id, count).await {
+                return;
             }
         }
     }

@@ -101,6 +101,12 @@ impl CodexExports {
             response.provider_account_id =
                 service.account_at(ran_at_ms(response.observed_at_ms, arrived_at_ms));
         }
+        if !responses.is_empty()
+            && let Some(placement) = read.placement.upgrade()
+        {
+            let mut placement = lock(&placement);
+            responses.retain(|response| !placement.copies().collect_window(response));
+        }
         // The export's responses go over together, so the session prices them in one commit.
         if !responses.is_empty() {
             self.offer(CodexExportItem::Responses {

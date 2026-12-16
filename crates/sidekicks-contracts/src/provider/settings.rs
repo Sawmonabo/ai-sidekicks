@@ -27,9 +27,10 @@ use crate::provider::declaration::{
 use crate::provider::driver::methods::PROVIDER_WIRE_TOKEN_MAX_LEN;
 use crate::provider::id::ProviderId;
 use crate::provider::settings::rules::{
-    ProviderProtectedPath, ProviderProtectedPathListResponse, ProviderStandingRule,
-    ProviderStandingRuleId, ProviderStandingRuleListResponse, ProviderStandingRuleRevokeRequest,
-    ProviderStandingRuleRevokeResponse, ProviderStandingRuleScope,
+    ProviderIgnoredSettings, ProviderProtectedPath, ProviderProtectedPathListResponse,
+    ProviderStandingRule, ProviderStandingRuleId, ProviderStandingRuleListResponse,
+    ProviderStandingRuleRevokeRequest, ProviderStandingRuleRevokeResponse,
+    ProviderStandingRuleScope,
 };
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::voice::VoiceKind;
@@ -456,6 +457,23 @@ pub struct ProviderPlaceRequest {
     pub place: Option<Place>,
 }
 
+/// An ordinary list reads cached results. Opening the Providers page checks running places.
+#[derive(
+    Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate,
+)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct ProviderListRequest {
+    /// Refresh the native commands and running distributions, never starting a stopped one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "bool")]
+    pub check_running: Option<bool>,
+}
+
 /// Each provider's section, in the order the daemon's provider table lists them.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -629,7 +647,7 @@ methods! {
         /// Reads every provider's section.
         ProviderList = query "provider.list" {
             mutating: false,
-            params: EmptyPayload,
+            params: ProviderListRequest,
             result: ProviderListResponse,
             refusals: [],
         },
@@ -734,9 +752,11 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<ProviderSettingsResponse>(),
         Definition::read::<ProviderRequest>(),
         Definition::read::<ProviderPlaceRequest>(),
+        Definition::read::<ProviderListRequest>(),
         Definition::read::<ProviderListResponse>(),
         Definition::read::<ProviderUpdateRequest>(),
         Definition::read::<ProviderTerminalPluginUpdateRequest>(),
+        Definition::read::<ProviderIgnoredSettings>(),
         Definition::read::<ProviderProtectedPath>(),
         Definition::read::<ProviderProtectedPathListResponse>(),
         Definition::read::<ProviderStandingRuleId>(),

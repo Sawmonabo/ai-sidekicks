@@ -28,8 +28,10 @@ use zeroize::Zeroizing;
 
 use self::files::{parse_record_name, read_record, write_record};
 
+pub mod endpoint;
 mod files;
 pub mod follower;
+pub(crate) mod guest;
 pub(crate) mod party;
 pub mod records;
 pub mod stop;
@@ -192,7 +194,7 @@ enum Admission {
 
 /// A record the daemon opened: its party, whether that party is nested, the wrapper an askpass sits
 /// under, the record, and the party's first own argument, an askpass's prompt.
-#[derive(Debug)]
+#[derive(Debug, Serialize, Deserialize)]
 pub(crate) struct ReceivedRecord {
     /// The party that wrote it.
     pub(crate) party: PartyId,

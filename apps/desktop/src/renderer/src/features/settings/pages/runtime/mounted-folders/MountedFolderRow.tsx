@@ -1,3 +1,4 @@
+import { placedPath } from "#renderer/lib/place.js";
 import type { RepoMountReadResponse } from "@ai-sidekicks/contracts/repo/folders";
 import type { ReactNode } from "react";
 import { Chip } from "#renderer/components/Chip/Chip.js";
@@ -15,10 +16,10 @@ export function MountedFolderRow(props: { readonly mount: RepoMountReadResponse 
   return (
     <div className="meridian-mount-list__row">
       <span className="meridian-mount-list__path">
-        <WireFigure value={mount.localPath} />
+        <WireFigure value={placedPath(mount.localPath, mount.place)} />
       </span>
       <span className="meridian-mount-list__root">
-        <WireFigure value={mount.canonicalRoot} />
+        <WireFigure value={placedPath(mount.canonicalRoot, mount.place)} />
       </span>
       <span className="meridian-mount-list__axes">
         <Chip tone={lifecycle.tone} label={`Attachment: ${lifecycle.label}`} glyph="dot" />

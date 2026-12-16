@@ -32,7 +32,7 @@ pub(crate) const USE_REPLACE_REFS_PIN: [&str; 2] = ["-c", "core.useReplaceRefs=f
 
 /// The point one of a run's snapshots is taken at, with the run it belongs to, so an agent run's
 /// id never names a workflow run's point.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum RunSnapshotPoint {
     /// The end of one of an agent run's turns.
     Turn {

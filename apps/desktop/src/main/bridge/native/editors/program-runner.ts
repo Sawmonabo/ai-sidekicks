@@ -25,7 +25,7 @@ export const runProgram: ProgramRunner = (command, programArguments) =>
     execFile(
       command,
       [...programArguments],
-      { timeout: PROGRAM_RUN_BOUND_MS, encoding: "utf8" },
+      { timeout: PROGRAM_RUN_BOUND_MS, encoding: "utf8", windowsHide: true },
       (failure, standardOutput) => {
         if (failure === null) {
           resolve(standardOutput);

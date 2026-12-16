@@ -16,6 +16,7 @@ use sidekicks_std::error_description::describe_error;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 
 use super::creating_row::{CreatingRow, NameHold};
+use super::disk;
 use super::undo::{delete_new_branch, undo_unrecorded_tree};
 use super::{
     MadeTree, NameCollision, WorktreeCreationError, branch_ref_name, create_failed, refused,
@@ -33,7 +34,7 @@ use crate::git::worktree::reads::{
     RECORD_LOCK_FILE_NAME, has_branch, read_branch_names, read_linked_tree_record,
 };
 use crate::git::worktree::rows::{AttachedMountRow, LIVE_WORKTREE_STATE_PREDICATE};
-use crate::git::worktree::tree_records::{has_record_naming, hold_records};
+use crate::git::worktree::tree_records::hold_records_in;
 
 // The index's own predicate, read before git runs so a daemon-made live tree on the name is the
 // typed collision rather than git's line.
@@ -189,7 +190,7 @@ impl NameWalk<'_> {
         &self,
         branch_name: &str,
     ) -> Result<(), WorktreeCreationError> {
-        match read_branch_name_refusal(self.git, branch_name).await {
+        match read_branch_name_refusal(self.git, self.place(), branch_name).await {
             Ok(None) => Ok(()),
             Ok(Some(line)) => Err(refused(WorktreeCreateFailureReason::BranchNameInvalid {
                 line,
@@ -210,7 +211,7 @@ impl NameWalk<'_> {
             }
             .into());
         }
-        if is_folder_present(&name.folder_path).await? {
+        if is_folder_present(self.git, self.place(), &name.folder_path).await? {
             return Err(refused(WorktreeCreateFailureReason::WorktreeFolderTaken));
         }
         Ok(())
@@ -228,10 +229,15 @@ impl NameWalk<'_> {
                 .branches
                 .iter()
                 .any(|branch| do_branches_conflict(branch, &name.branch_name))
-            && !is_folder_present(&name.folder_path).await?
-            && !has_record_naming(&taken.common_folder, &name.folder_path)
-                .await
-                .map_err(WorktreeCreationError::TreeFolder)?)
+            && !is_folder_present(self.git, self.place(), &name.folder_path).await?
+            && !disk::has_record_naming(
+                self.git,
+                self.place(),
+                &taken.common_folder,
+                &name.folder_path,
+            )
+            .await
+            .map_err(WorktreeCreationError::TreeFolder)?)
     }
 
     // The branches and the git common folder a walk judges names against, read once per walk; a
@@ -277,12 +283,14 @@ impl NameWalk<'_> {
         common_folder: &Path,
     ) -> Result<AddOutcome, WorktreeCreationError> {
         if let Some(parent) = name.folder_path.parent() {
-            tokio::fs::create_dir_all(parent).await.map_err(|failure| {
-                create_failed(
-                    WorktreeCreateFailureReason::ExecutionRootUnavailable,
-                    failure,
-                )
-            })?;
+            disk::ensure_parent(self.git, self.place(), parent)
+                .await
+                .map_err(|failure| {
+                    create_failed(
+                        WorktreeCreateFailureReason::ExecutionRootUnavailable,
+                        failure,
+                    )
+                })?;
         }
         // Read first so an undo deletes the branch only when this call made it: git can fail on a
         // bad base before it checks the branch, and the person's own branch of that name stays.
@@ -298,12 +306,14 @@ impl NameWalk<'_> {
         );
         arguments.push(name.folder_path.clone().into_os_string());
         arguments.push(OsString::from(base_ref.as_str()));
-        let records_hold = hold_records(common_folder).await.map_err(|failure| {
-            create_failed(
-                WorktreeCreateFailureReason::ExecutionRootUnavailable,
-                failure,
-            )
-        })?;
+        let records_hold = hold_records_in(self.git, self.place(), common_folder)
+            .await
+            .map_err(|failure| {
+                create_failed(
+                    WorktreeCreateFailureReason::ExecutionRootUnavailable,
+                    failure,
+                )
+            })?;
         let added = self.git.run(self.place(), GitCall::write(arguments)).await;
         drop(records_hold);
         let Err(failure) = added else {
@@ -340,8 +350,7 @@ impl NameWalk<'_> {
             Ok(true) => {
                 let hook_output = match &failure {
                     GitError::Exited { stderr, .. } => without_git_preamble(stderr),
-                    GitError::WslPlace { .. }
-                    | GitError::NotFound
+                    GitError::NotFound
                     | GitError::Start(_)
                     | GitError::TimedOut { .. }
                     | GitError::OutputTooLarge { .. }
@@ -392,7 +401,14 @@ pub(super) async fn is_tree_made(
     let Some(record_folder) = read_linked_tree_record(git, place, folder).await? else {
         return Ok(false);
     };
-    if tokio::fs::try_exists(record_folder.join(RECORD_LOCK_FILE_NAME)).await? {
+    if crate::wsl::entry_kind(
+        git,
+        place,
+        &crate::wsl::join(place, &record_folder, RECORD_LOCK_FILE_NAME),
+    )
+    .await?
+    .is_some()
+    {
         return Ok(false);
     }
     let head = git
@@ -412,9 +428,14 @@ pub(super) async fn is_tree_made(
 }
 
 // Whether `folder` exists; a read that cannot tell fails the creation.
-async fn is_folder_present(folder: &Path) -> Result<bool, WorktreeCreationError> {
-    tokio::fs::try_exists(folder)
+async fn is_folder_present(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+) -> Result<bool, WorktreeCreationError> {
+    crate::wsl::entry_kind(git, place, folder)
         .await
+        .map(|kind| kind.is_some())
         .map_err(WorktreeCreationError::TreeFolder)
 }
 

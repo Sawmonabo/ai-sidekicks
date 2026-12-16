@@ -12,6 +12,7 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use serde_json::{Map, Value as JsonValue};
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_contracts::provider::install::ProviderInstallUpdateProgress;
 use sidekicks_contracts::provider::settings::{
     ProviderInstallation, ProviderInstallationState, ProviderVersion,
 };
@@ -28,6 +29,15 @@ use sidekicks_store::database::stored_column::{
 };
 
 use crate::driver::schema::printed_version_bound;
+
+mod command;
+mod kind;
+pub use kind::{ReadUpdate, UpdatePolicy, UpdateReading, UpdateSource};
+mod places;
+mod watch;
+pub use command::{CheckedBuild, InstallOutcome, read_build, run_installer};
+pub use places::{command_override, preferred_distribution, same_place};
+pub use watch::CommandWatch;
 
 /// The longest latest-version marker `ETag` a reading keeps, in code points.
 pub const MARKER_ETAG_MAX_LEN: usize = 1024;
@@ -81,15 +91,18 @@ pub type MarkerEtag = FreeFormText<MARKER_ETAG_MAX_LEN>;
 
 /// The file a provider's command resolves to, as the check read it: its real path, which entry it
 /// is, its size in bytes and its modification time.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[serde_with::serde_as]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CommandTarget {
     /// The command's real path, every link resolved.
     pub resolved_path: PathBuf,
     /// Which file-system entry the path names.
+    #[serde_as(as = "serde_with::DisplayFromStr")]
     pub identity: EntryIdentity,
     /// The file's size in bytes.
     pub size: u64,
     /// The file's modification time.
+    #[serde_as(as = "serde_with::DisplayFromStr")]
     pub modified_at: jiff::Timestamp,
 }
 
@@ -241,6 +254,52 @@ pub fn record_marker(
     }
 }
 
+/// Persists the last settled outcome so a later subscription can start with it.
+pub fn record_update(
+    provider: &ProviderId,
+    place: Option<&Place>,
+    outcome: &ProviderInstallUpdateProgress,
+) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(
+            "UPDATE provider_place_readings SET last_update_json=@outcome WHERE provider_name=@provider AND place=coalesce(@place,'')",
+        ),
+        bindings: StatementBindings::Named(vec![
+            text_binding("@provider", provider.as_str()),
+            (Cow::Borrowed("@place"), place_value(place)),
+            text_binding(
+                "@outcome",
+                &serde_json::to_string(outcome).expect("the outcome serializes"),
+            ),
+        ]),
+        expected_row_count: Some(1),
+    }
+}
+
+/// Reads the last settled update in one place, or none until the first update ends there.
+pub fn read_update(
+    reader: &Connection,
+    provider: &ProviderId,
+    place: Option<&Place>,
+) -> rusqlite::Result<Option<ProviderInstallUpdateProgress>> {
+    reader.prepare_cached("SELECT last_update_json FROM provider_place_readings WHERE provider_name=?1 AND place=coalesce(?2,'') AND last_update_json IS NOT NULL")?
+    .query_row(params![provider.as_str(),place_value(place)],|row|{
+        let text:String=row.get(0)?;
+        serde_json::from_str(&text).map_err(|error|conversion_failure(0, Type::Text,StoredJsonFault::from(error)))
+    }).optional()
+}
+
+/// Returns true only when both command and marker identify builds in increasing semver order.
+pub fn is_newer(current: &ProviderVersion, candidate: &ProviderVersion) -> bool {
+    match (
+        semver::Version::parse(current.as_str()),
+        semver::Version::parse(candidate.as_str()),
+    ) {
+        (Ok(current), Ok(candidate)) => candidate.cmp_precedence(&current).is_gt(),
+        _ => false,
+    }
+}
+
 /// The write that removes `provider`'s reading in `place`, a WSL distribution that is gone; a place
 /// with no reading changes nothing.
 pub fn forget_place(provider: &ProviderId, place: &Place) -> WriteStatement {
@@ -349,6 +408,10 @@ CREATE TABLE provider_place_readings (
                          AND length(marker_etag) <= {MARKER_ETAG_MAX_LEN}
                          AND instr(marker_etag, char(0)) = 0)),
   marker_build         TEXT CHECK(marker_build IS NULL OR ({marker_build_bound})),
+  last_update_json     TEXT CHECK(last_update_json IS NULL OR (json_valid(last_update_json)
+                         AND json_extract(last_update_json, '$.provider') IS provider_name
+                         AND json_extract(last_update_json, '$.state') IN
+                           ('updated', 'current', 'notUpdated', 'needsAdministrator'))),
   PRIMARY KEY (provider_name, place),
   CHECK ((installation_state = '{installed}') = (raw_version IS NOT NULL)),
   CHECK (installation_state = '{installed}'

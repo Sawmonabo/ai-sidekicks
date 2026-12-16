@@ -444,8 +444,8 @@ impl RunTurnCommit {
                 cost: cost,
                 output_item_counts: output_lengths.into_iter().map(SafeInt::from_usize).collect(),
                 run_variables_ref: run_variables_ref,
-                publication,
-                advisories,
+                publication: publication,
+                advisories: advisories,
                 readied: Vec::new(),
             )),
         );

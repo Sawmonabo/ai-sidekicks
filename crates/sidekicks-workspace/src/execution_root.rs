@@ -51,7 +51,7 @@ use self::bind::{ExistingWorktree, NewWorktree, RootMaterialization};
 use self::bracket::BracketGate;
 use crate::errors::{WorkspaceRefusal, WorkspaceServiceInvariantError};
 use crate::folder::absence::is_folder_gone;
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::folder_key;
 use crate::git::process::{GitError, GitRunner};
 use crate::git::turn_snapshot::service::TurnSnapshotService;
 use crate::git::worktree::creation::rebuild::{
@@ -72,7 +72,8 @@ use crate::repo::root_resolver::RepoRootResolver;
 use crate::service::{
     AttachedMount, WorkspaceRow, WorkspaceService, WorkspaceServiceError, wire_path,
 };
-use crate::trust_envelope::components_equal;
+use crate::trust_envelope::same_location;
+use sidekicks_contracts::place::Place;
 
 mod bind;
 mod bracket;
@@ -415,7 +416,11 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             .await?;
         let tree_root = self.require_listed_tree_of(&workspace, folder).await?;
         let materialization = match self
-            .find_standing_worktree_at(workspace.repo_mount_id, &tree_root)
+            .find_standing_worktree_at(
+                workspace.repo_mount_id,
+                workspace.place.as_ref(),
+                &tree_root,
+            )
             .await?
         {
             Some(tree) => RootMaterialization::ExistingWorktree(tree),
@@ -465,8 +470,11 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             .map(drop)
     }
 
-    // The held workspace's root as `root` asks: a named tree in `provisionedWorktree`, else the
-    // stored mode, behind the write gate.
+    /// The Git runner used when resolving folders in this execution root's place.
+    pub fn git(&self) -> &GitRunner {
+        &self.git
+    }
+
     async fn prepare(
         &self,
         hold: &WorkspacePreparationHold<'_>,
@@ -511,21 +519,29 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             Err(refusal) => return Err(self.name_removed_tree(workspace, folder, refusal).await),
         };
         // A move names a whole tree; a folder inside one is a bind's pick, not a move.
-        if !components_equal(&admitted.execution_root, &admitted.checkout_root) {
+        if !same_location(
+            workspace.place.as_ref(),
+            &admitted.execution_root,
+            &admitted.checkout_root,
+        ) {
             return Err(outside_trust_envelope(
                 RepoMountOutsideTrustEnvelopeReason::OutsideProject,
             ));
         }
         // A retired tree git still lists is the sweep's to delete, so work done there would be
         // lost; one a detached project of the same repository left counts too.
-        let target = canonical_folder_path(&admitted.execution_root)
-            .await
-            .map_err(ExecutionRootError::Folder)?;
+        let target = folder_key(
+            &self.git,
+            workspace.place.as_ref(),
+            &admitted.execution_root,
+        )
+        .await
+        .map_err(ExecutionRootError::Folder)?;
         for retired in self
             .read_unswept_retired_roots(workspace.repo_mount_id)
             .await?
         {
-            if canonical_folder_path(&retired)
+            if folder_key(&self.git, workspace.place.as_ref(), &retired)
                 .await
                 .map_err(ExecutionRootError::Folder)?
                 == target
@@ -572,7 +588,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         if !is_outside {
             return refusal;
         }
-        match is_folder_gone(folder).await {
+        match is_folder_gone(&self.git, workspace.place.as_ref(), folder).await {
             Ok(true) => {}
             Ok(false) => return refusal,
             Err(error) => {
@@ -601,7 +617,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         workspace: &WorkspaceRow,
         folder: &Path,
     ) -> Result<bool, ExecutionRootError> {
-        let target = canonical_folder_path(folder)
+        let target = folder_key(&self.git, workspace.place.as_ref(), folder)
             .await
             .map_err(ExecutionRootError::Folder)?;
         let repo_mount_id = workspace.repo_mount_id;
@@ -618,7 +634,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                     .map_err(ExecutionRootError::from)
             })
             .await?;
-        if is_any_at(&daemon_roots, &target).await? {
+        if is_any_at(&self.git, workspace.place.as_ref(), &daemon_roots, &target).await? {
             return Ok(true);
         }
         let mount = self
@@ -637,16 +653,17 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         .filter(|tree| !tree.is_main_checkout && !tree.is_bare)
         .map(|tree| tree.path)
         .collect();
-        is_any_at(&listed_roots, &target).await
+        is_any_at(&self.git, workspace.place.as_ref(), &listed_roots, &target).await
     }
 
     // The daemon's standing tree at `folder`, `None` when it made none there.
     async fn find_standing_worktree_at(
         &self,
         repo_mount_id: RepoMountId,
+        place: Option<&Place>,
         folder: &Path,
     ) -> Result<Option<ExistingWorktree>, ExecutionRootError> {
-        let target = canonical_folder_path(folder)
+        let target = folder_key(&self.git, place, folder)
             .await
             .map_err(ExecutionRootError::Folder)?;
         let trees = self
@@ -670,7 +687,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             })
             .await?;
         for tree in trees {
-            if canonical_folder_path(&tree.fs_root)
+            if folder_key(&self.git, place, &tree.fs_root)
                 .await
                 .map_err(ExecutionRootError::Folder)?
                 == target
@@ -837,9 +854,14 @@ impl From<ExecutionRootError> for HandlerError {
 }
 
 // Whether any of `roots`, resolved, is the resolved folder `target`.
-async fn is_any_at(roots: &[PathBuf], target: &Path) -> Result<bool, ExecutionRootError> {
+async fn is_any_at(
+    git: &GitRunner,
+    place: Option<&Place>,
+    roots: &[PathBuf],
+    target: &Path,
+) -> Result<bool, ExecutionRootError> {
     for root in roots {
-        if canonical_folder_path(root)
+        if folder_key(git, place, root)
             .await
             .map_err(ExecutionRootError::Folder)?
             == target

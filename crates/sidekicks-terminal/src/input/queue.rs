@@ -40,7 +40,7 @@ pub const PASTE_END_MARK: &[u8] = b"\x1b[201~";
 
 /// Where a write that carries a paste's text stands in its paste, so an interrupt key can cut the
 /// paste's unwritten rest and write the end mark it then owes.
-#[derive(Clone, Copy, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug)]
 pub struct PastePart {
     /// Whether this is the paste's first write, which carries its start mark when it is marked.
     pub is_first: bool,
@@ -49,7 +49,7 @@ pub struct PastePart {
 }
 
 /// What an interrupt key did to the paste whose writes wait in a terminal's queue.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub enum PasteCut {
     /// The terminal's settings do not turn the key into a signal, so the paste is kept whole.
     Kept,
@@ -436,7 +436,40 @@ impl WriteQueue {
     }
 }
 
+/// A write handed to the PTY owner and the resources held until it answers.
+pub(crate) struct Delivery {
+    /// The original bytes, including any bracketed paste markers.
+    pub(crate) bytes: Bytes,
+    /// Which part of a paste this write belongs to.
+    pub(crate) part: Option<PastePart>,
+    /// Whether to wait for the write itself or only for admission to the PTY queue.
+    pub(crate) wait_until_written: bool,
+    /// The caller waiting for that milestone.
+    pub(crate) answer: Option<WriteAnswer>,
+    /// A terminal-generated answer's share of the waiting-byte limit.
+    pub(crate) held: Option<AnswerBytes>,
+}
+
 impl QueuedWrite {
+    /// Move the payload and its waiters to the distribution's PTY. A lone key is claimed
+    /// by the PTY there, since only that PTY knows the foreground program's signal settings.
+    pub(crate) fn into_delivery(self) -> Delivery {
+        let taken = self
+            .signal_key
+            .and_then(|claim| match claim.take_in_line() {
+                KeyInLine::Waiting(answer) => answer,
+                KeyInLine::Settled => None,
+            })
+            .or(self.taken);
+        Delivery {
+            bytes: self.bytes,
+            part: self.paste_part,
+            wait_until_written: taken.is_none(),
+            answer: taken.or(self.written),
+            held: self.answer_bytes,
+        }
+    }
+
     /// A write whose caller waits until the queue takes it, answered through `taken`.
     pub(crate) fn awaiting_take(bytes: Bytes, taken: WriteAnswer) -> Self {
         Self {

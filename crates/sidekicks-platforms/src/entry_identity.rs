@@ -21,7 +21,7 @@ use crate::windows::entry_identity::named_identity;
 /// One file-system entry as the system tells entries apart: the device and inode on macOS and
 /// Linux, the volume serial and 128-bit file id on Windows. Its text is `<volume>:<file>` in
 /// decimal, the form a stored row keeps.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct EntryIdentity {
     /// The device (`st_dev`) or the volume serial number.
     pub(crate) volume: u64,

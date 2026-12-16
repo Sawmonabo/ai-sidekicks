@@ -1,8 +1,13 @@
 //! Recorded workflow processes. The shell parser sees only the author's line and placeholders.
 //! The approval check sees the command about to run and a separate, scrubbed rendering.
 
+use crate::daemon::machine_settings::file::MachineSettingsFile;
+use sidekicks_contracts::provider::id::ProviderId;
+use sidekicks_platforms::ChildExit;
+use sidekicks_provider::driver::command_sandbox::{GuestStepServices, StepCommands};
+use std::collections::HashMap;
 use std::error::Error;
-use std::ffi::{OsStr, OsString};
+use std::ffi::OsString;
 use std::io;
 use std::process::Stdio;
 use std::sync::Arc;
@@ -49,28 +54,59 @@ use sidekicks_workflow::engine::ports::{
 };
 use sidekicks_workflow::runs::step_action::{StepAction, StepActionCheck, StepActionVerdict};
 use sidekicks_workflow::secrets::redaction::RunRedaction;
-use tokio::process::Command;
 use tokio::task::JoinHandle;
 use tokio_util::sync::{CancellationToken, DropGuard};
 
+mod distribution;
+mod limits;
+use limits::{check_environment, check_start, too_large};
+
+enum Drivers {
+    Local(Arc<ProviderRegistry>, Arc<MachineSettingsFile>),
+    Guest(HashMap<ProviderId, Arc<dyn StepCommands>>),
+}
+
+impl Drivers {
+    fn lookup(&self, id: &ProviderId) -> Result<Arc<dyn StepCommands>, PortError> {
+        match self {
+            Self::Local(providers, _) => Ok(providers.lookup(id)?),
+            Self::Guest(drivers) => drivers
+                .get(id)
+                .cloned()
+                .ok_or_else(|| "The workflow provider is unavailable in this distribution.".into()),
+        }
+    }
+    fn descriptor(
+        &self,
+        id: &ProviderId,
+    ) -> Result<&'static sidekicks_provider::driver::ProviderDescriptor, PortError> {
+        match self {
+            Self::Local(providers, _) => Ok(providers.descriptor(id)?),
+            Self::Guest(_) => crate::provider_table::descriptor_of(id.as_str())
+                .ok_or_else(|| "The workflow provider is unavailable in this distribution.".into()),
+        }
+    }
+}
+
 /// The command and program launcher shared by the engine's step drivers.
 pub(super) struct StepLauncher {
-    providers: Arc<ProviderRegistry>,
+    providers: Drivers,
     spawner: Spawner,
     records: Arc<dyn DaemonChildRecords>,
     shell_lines: Arc<ShellLineReadingBound>,
-    base_environment: Arc<[(String, String)]>,
+    base_environment: sidekicks_platforms::LoginEnvironment,
     reserved_names: ReservedEnvironmentNames,
 }
 
 impl StepLauncher {
-    /// Uses the login environment captured at startup and the providers' own shell selections.
+    /// Uses the current login environment and the providers' own shell selections.
     pub(super) fn new(
         providers: Arc<ProviderRegistry>,
+        settings: Arc<MachineSettingsFile>,
         spawner: Spawner,
         records: Arc<dyn DaemonChildRecords>,
         shell_lines: Arc<ShellLineReadingBound>,
-        base_environment: Arc<[(String, String)]>,
+        base_environment: sidekicks_platforms::LoginEnvironment,
     ) -> Self {
         let descriptors = providers
             .drivers()
@@ -78,7 +114,7 @@ impl StepLauncher {
             .collect::<Vec<_>>();
         let reserved_names = ReservedEnvironmentNames::of_providers(&descriptors);
         Self {
-            providers,
+            providers: Drivers::Local(providers, settings),
             spawner,
             records,
             shell_lines,
@@ -87,9 +123,34 @@ impl StepLauncher {
         }
     }
 
+    /// Uses each driver's registered sandbox over the distribution's own process services.
+    pub(super) fn in_distribution(services: GuestStepServices) -> io::Result<Self> {
+        let drivers = crate::provider_table::PROVIDER_REGISTRATIONS
+            .iter()
+            .map(|provider| {
+                (
+                    provider.descriptor.provider_id(),
+                    (provider.guest_steps)(services.clone()),
+                )
+            })
+            .collect();
+        Ok(Self {
+            providers: Drivers::Guest(drivers),
+            spawner: services.spawner,
+            records: services.records,
+            shell_lines: Arc::new(ShellLineReadingBound::new(
+                sidekicks_platforms::read_command_argument_limit()?,
+            )),
+            base_environment: services.environment,
+            reserved_names: ReservedEnvironmentNames::of_providers(
+                crate::provider_table::PROVIDERS,
+            ),
+        })
+    }
+
     fn environment(&self, launch: &StepLaunch) -> Result<Vec<(String, String)>, PortError> {
         let session = SessionEnvironment {
-            base: &self.base_environment,
+            base: &self.base_environment.snapshot(),
             every_project_rows: &[],
             project_rows: &launch.environment_rows,
             reserved_names: &self.reserved_names,
@@ -214,6 +275,11 @@ impl StepLauncher {
             line,
             shown_line: launch.redaction.scrub(&shown_line).into_owned(),
         };
+        Self::approve(launch, action).await?;
+        Ok(argv)
+    }
+
+    async fn approve(launch: &StepLaunch, action: StepAction) -> Result<(), PortError> {
         let verdict = launch
             .approval
             .check_step_action(StepActionCheck {
@@ -228,13 +294,17 @@ impl StepLauncher {
             })
             .await?;
         match verdict {
-            StepActionVerdict::Allowed => Ok(argv),
+            StepActionVerdict::Allowed => Ok(()),
             StepActionVerdict::Declined { words, at } => Err(StepDeclined { words, at }.into()),
             StepActionVerdict::Refused { reason } => Err(reason.into()),
         }
     }
 
-    async fn start(&self, launch: StepLaunch) -> Result<Box<dyn StepProcess>, PortError> {
+    async fn start(
+        &self,
+        launch: StepLaunch,
+        guest_command: Option<String>,
+    ) -> Result<RunningProcess, PortError> {
         let limits = read_environment_value_limits()?;
         let mut environment = self.environment(&launch)?;
         let (argv, temporary_folder) = match launch.command {
@@ -294,6 +364,7 @@ impl StepLauncher {
                 .ok_or_else(|| sandbox_failure("The workflow needs a provider.".to_owned()))?;
             let driver = self.providers.lookup(provider)?;
             let wrap = driver.sandbox_command(SandboxRequest {
+                guest_command,
                 argv,
                 environment,
                 temporary_folder,
@@ -352,43 +423,75 @@ impl StepLauncher {
         let cancel = launch.cancel.child_token();
         let guard = cancel.clone().drop_guard();
         let task = tokio::spawn(async move {
-            let result = finish_child(recorded, input, cancel, launch.redaction).await;
+            let result = finish_child(recorded, input, cancel).await;
             drop(lease);
             if let Some(folder) = scratch {
                 tokio::task::spawn_blocking(move || folder.close()).await??;
             }
             result
         });
-        Ok(Box::new(RunningProcess {
-            process_id,
+        Ok(RunningProcess {
+            process_id: Some(process_id),
             task,
             guard,
-        }))
+            redaction: launch.redaction,
+        })
     }
 }
 
 impl StepProcessLauncher for StepLauncher {
+    fn spawner(&self) -> Result<&Spawner, PortError> {
+        Ok(&self.spawner)
+    }
+
     fn launch(&self, launch: StepLaunch) -> BoxFuture<'_, Result<Box<dyn StepProcess>, PortError>> {
-        Box::pin(self.start(launch))
+        Box::pin(async move {
+            let process = if let Some(place) =
+                sidekicks_workspace::wsl::distribution_place(launch.place.as_ref()).cloned()
+            {
+                let Drivers::Local(_, settings) = &self.providers else {
+                    return Err("Nested WSL launch.".into());
+                };
+                self.launch_in(&place, settings, launch).await?
+            } else {
+                self.start(launch, None).await?
+            };
+            Ok(Box::new(process) as Box<dyn StepProcess>)
+        })
     }
 }
 
+struct RawOutput {
+    exit: ChildExit,
+    stdout: Vec<u8>,
+    stderr: Vec<u8>,
+}
+
 struct RunningProcess {
-    process_id: u32,
-    task: JoinHandle<Result<StepProcessEnd, PortError>>,
+    process_id: Option<u32>,
+    task: JoinHandle<Result<RawOutput, PortError>>,
     guard: DropGuard,
+    redaction: Arc<RunRedaction>,
+}
+
+impl RunningProcess {
+    async fn wait(self) -> Result<RawOutput, PortError> {
+        let result = self.task.await?;
+        drop(self.guard.disarm());
+        result
+    }
 }
 
 impl StepProcess for RunningProcess {
-    fn process_id(&self) -> u32 {
+    fn local_process_id(&self) -> Option<u32> {
         self.process_id
     }
 
     fn finish(self: Box<Self>) -> BoxFuture<'static, Result<StepProcessEnd, PortError>> {
         Box::pin(async move {
-            let result = self.task.await?;
-            drop(self.guard.disarm());
-            result
+            let redaction = Arc::clone(&self.redaction);
+            let output = self.wait().await?;
+            Ok(scrub_output(output, &redaction))
         })
     }
 }
@@ -397,8 +500,7 @@ async fn finish_child(
     recorded: RecordedChild,
     input: Option<Vec<u8>>,
     cancel: CancellationToken,
-    redaction: Arc<RunRedaction>,
-) -> Result<StepProcessEnd, PortError> {
+) -> Result<RawOutput, PortError> {
     let mut tree = ChildTree::from_process(recorded.child);
     let result = tokio::select! {
         () = cancel.cancelled() => None,
@@ -408,6 +510,19 @@ async fn finish_child(
     recorded.record.retire().await;
     let (stdout, stderr) = result.ok_or("The step was canceled.")??;
     let status = tree.wait().await?;
+    Ok(RawOutput {
+        exit: read_child_exit(&status, None),
+        stdout,
+        stderr,
+    })
+}
+
+fn scrub_output(output: RawOutput, redaction: &RunRedaction) -> StepProcessEnd {
+    let RawOutput {
+        exit,
+        stdout,
+        stderr,
+    } = output;
     let scrub = |bytes: &[u8]| {
         let mut stream = redaction.stream();
         let mut result = stream.push(bytes);
@@ -419,16 +534,16 @@ async fn finish_child(
     let mut tail = OutputTail::<PROVIDER_FAILURE_DETAIL_MAX_LEN>::new();
     tail.push(&stdout);
     tail.push(&stderr);
-    let exit = match compose_process_exit(read_child_exit(&status, None), tail) {
+    let exit = match compose_process_exit(exit, tail) {
         ProcessExit::Code(code) => WorkflowStepProcessExit::Code(code),
         ProcessExit::Signal(signal) => WorkflowStepProcessExit::Signal(signal),
         ProcessExit::Silent(_) => unreachable!("a step is never ended for silence"),
     };
-    Ok(StepProcessEnd {
+    StepProcessEnd {
         exit,
         stdout,
         stderr,
-    })
+    }
 }
 
 fn unknown_shell(message: String) -> DomainError {
@@ -439,72 +554,4 @@ fn set_variable(environment: &mut Vec<(String, String)>, name: String, value: &S
     let key = PathRules::NATIVE.environment_name_key(&name);
     environment.retain(|(existing, _)| PathRules::NATIVE.environment_name_key(existing) != key);
     environment.push((name, value.expose_secret().to_owned()));
-}
-
-fn too_large(limit: &str, bound: usize, measure: EnvironmentValueMeasure) -> DomainError {
-    DomainError::new(
-        "The command or its environment is too large.",
-        RefusalCode::WorkflowStepValueTooLarge,
-    )
-    .with_detail(json!({ "limit": limit, "bound": bound, "measure": measure }))
-}
-
-fn check_environment(
-    environment: &[(String, String)],
-    limits: EnvironmentValueLimits,
-    shell_limit: Option<usize>,
-) -> Result<(), PortError> {
-    let mut total = 0usize;
-    for (name, value) in environment {
-        if value.contains('\0') {
-            return Err("An environment value contains a NUL character.".into());
-        }
-        if let Some(bound) = shell_limit
-            && value.encode_utf16().count() > bound
-        {
-            return Err(too_large("perValue", bound, EnvironmentValueMeasure::Utf16Units).into());
-        }
-        let size = units(name.as_ref(), limits.measure) + units(value.as_ref(), limits.measure) + 2;
-        total += check_size(size, limits)?;
-    }
-    check_total(total, limits)?;
-    Ok(())
-}
-
-fn check_start(command: &Command, limits: EnvironmentValueLimits) -> Result<(), DomainError> {
-    let command = command.as_std();
-    let mut total = 0usize;
-    for (name, value) in command.get_envs() {
-        if let Some(value) = value {
-            let size = units(name, limits.measure) + units(value, limits.measure) + 2;
-            total += check_size(size, limits)?;
-        }
-    }
-    for argument in std::iter::once(command.get_program()).chain(command.get_args()) {
-        total += check_size(units(argument, limits.measure) + 1, limits)?;
-    }
-    check_total(total, limits)
-}
-
-fn check_size(size: usize, limits: EnvironmentValueLimits) -> Result<usize, DomainError> {
-    if size > limits.per_value {
-        return Err(too_large("perValue", limits.per_value, limits.measure));
-    }
-    Ok(size + size_of::<usize>())
-}
-
-fn check_total(size: usize, limits: EnvironmentValueLimits) -> Result<(), DomainError> {
-    if let Some(bound) = limits.total
-        && size > bound
-    {
-        return Err(too_large("total", bound, limits.measure));
-    }
-    Ok(())
-}
-
-fn units(value: &OsStr, measure: EnvironmentValueMeasure) -> usize {
-    match measure {
-        EnvironmentValueMeasure::Bytes => value.len(),
-        EnvironmentValueMeasure::Utf16Units => value.to_string_lossy().encode_utf16().count(),
-    }
 }

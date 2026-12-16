@@ -8,7 +8,7 @@ use std::collections::BTreeMap;
 use std::error::Error;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::process::{ExitStatus, Stdio};
+use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -35,9 +35,10 @@ use sidekicks_provider::pricing::receiver::bearers::TelemetryHolderId;
 use sidekicks_provider::process_exit::compose_process_exit;
 use sidekicks_provider::process_identity::ProviderProcessIdentity;
 use sidekicks_provider::process_registry::ProviderProcessRegistry;
+use sidekicks_provider::wsl::{self, GuestCommand, GuestFile};
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
 use sidekicks_std::port_registration::PortRegistration;
-use tokio::io::AsyncRead;
+use tokio::io::{AsyncRead, AsyncWrite};
 use tokio::sync::watch;
 use tokio::time::{Instant, timeout, timeout_at};
 
@@ -83,6 +84,8 @@ pub(crate) type ClaudeProcessEnd = Result<ProcessExit, Arc<io::Error>>;
 
 /// What one Claude Code process runs and for whom.
 pub(crate) struct ClaudeProcessLaunch {
+    /// The distribution where this process and its files live.
+    pub(crate) guest: Option<std::sync::Arc<sidekicks_provider::wsl::GuestHome>>,
     /// The resolved program and the arguments put before the command line.
     pub(crate) start: ProgramStart,
     /// The command line after the program, before the project's tool servers and the settings
@@ -170,6 +173,7 @@ pub(crate) fn release_ended_turn(
 pub(crate) struct ClaudeCodeProcess {
     identity: ProviderProcessIdentity,
     pinned: Option<PinnedProcess>,
+    guest_key: Option<uuid::Uuid>,
     input: ClaudeInputWriter,
     requests: ClaudeControlRequests,
     ends: Arc<ChildEnds>,
@@ -211,6 +215,17 @@ struct WithdrawalLine<'line> {
     request_id: &'line str,
 }
 
+struct StartedChild {
+    process_id: u32,
+    pinned: Option<PinnedProcess>,
+    guest_key: Option<uuid::Uuid>,
+    input: Box<dyn AsyncWrite + Unpin + Send>,
+    output: Box<dyn AsyncRead + Unpin + Send>,
+    error: Box<dyn AsyncRead + Unpin + Send>,
+    ends: Arc<ChildEnds>,
+    wait: BoxFuture<'static, io::Result<ChildExit>>,
+}
+
 // What the owner settles once the process exited.
 struct ProcessExitSettlement {
     reading: tokio::task::JoinHandle<()>,
@@ -250,9 +265,24 @@ impl ClaudeCodeProcess {
     ) -> Result<Self, ClaudeLaunchError> {
         // Drawn before the settings file, so the token names the process the registry maps.
         let spawn_sequence = registry.mint_spawn_sequence();
+        let telemetry_listener = match (&launch.guest, &launch.telemetry_target) {
+            (Some(guest), Some(target)) => Some(
+                wsl::ProviderLoopback::open(spawner, &guest.place, target.port())
+                    .await
+                    .map_err(ClaudeLaunchError::Spawn)?,
+            ),
+            _ => None,
+        };
         let telemetry = launch
             .telemetry_target
             .map(|target| {
+                let target = match &telemetry_listener {
+                    Some(listener) => Arc::new(TelemetryTarget::new(
+                        listener.port(),
+                        Arc::clone(target.bearers()),
+                    )),
+                    None => target,
+                };
                 target
                     .bearers()
                     .mint(
@@ -277,88 +307,159 @@ impl ClaudeCodeProcess {
                 (serde_json::to_vec(&settings), BTreeMap::new())
             }
         };
+        let settings_document = settings_document.expect("the settings document always serializes");
         let mut arguments = launch.arguments;
-        let mut private_files = Vec::with_capacity(2);
-        if let Some(servers) = &launch.project_tool_servers {
-            let servers_file =
-                ClaudePrivateFile::write(private_files_folder, servers.to_document(), None)
-                    .await
-                    .map_err(ClaudeLaunchError::ToolServersFile)?;
-            arguments.push(CLAUDE_MCP_CONFIG_FLAG.to_owned());
-            arguments.push(servers_file.path().to_string_lossy().into_owned());
-            private_files.push(servers_file);
-        }
-        let settings_file = ClaudePrivateFile::write(
-            private_files_folder,
-            settings_document.expect("the settings document always serializes"),
-            telemetry.map(|(_target, bearer)| bearer),
-        )
-        .await
-        .map_err(ClaudeLaunchError::SettingsFile)?;
-        arguments.push(CLAUDE_SETTINGS_FLAG.to_owned());
-        arguments.push(settings_file.path().to_string_lossy().into_owned());
-        private_files.push(settings_file);
-        let mut command = compose_claude_command(
-            &launch.start,
-            &arguments,
-            &launch.environment,
-            &launch.working_folder,
-        );
-        command
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        let secret = launch
-            .token
-            .map(|token| {
-                let pipe = secret_pipe().ok_or_else(|| {
-                    io::Error::new(
-                        io::ErrorKind::Unsupported,
-                        "this system has no pipe to hand Claude Code its token on",
-                    )
-                })?;
-                Ok::<_, io::Error>(ChildSecret {
-                    pipe,
-                    variable: CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE,
-                    secret: token,
-                })
-            })
-            .transpose()
-            .map_err(ClaudeLaunchError::Spawn)?;
-        let RecordedChild { mut child, record } = match spawn_recorded_child(
-            spawner,
-            child_records,
-            command,
-            secret,
-            |_, _| Ok(()),
-        )
-        .await
-        {
-            Ok(spawned) => spawned,
-            Err(error) => {
-                return Err(compose_spawn_failure(error, &launch.working_folder).await);
+        let child = if let Some(guest) = &launch.guest {
+            let mut files = Vec::with_capacity(2);
+            if let Some(servers) = &launch.project_tool_servers {
+                files.push(GuestFile {
+                    flag: CLAUDE_MCP_CONFIG_FLAG.to_owned(),
+                    document: String::from_utf8(servers.to_document())
+                        .expect("serialized JSON is UTF-8"),
+                });
             }
-        };
-        let identity = ProviderProcessIdentity {
-            process_id: child.id().ok_or_else(|| {
+            files.push(GuestFile {
+                flag: CLAUDE_SETTINGS_FLAG.to_owned(),
+                document: String::from_utf8(settings_document).expect("serialized JSON is UTF-8"),
+            });
+            let command = GuestCommand {
+                program: launch.start.program,
+                arguments,
+                environment: launch.environment,
+                working_folder: launch.working_folder,
+                files,
+            };
+            let child = wsl::launch(
+                spawner,
+                &guest.place,
+                command,
+                launch
+                    .token
+                    .as_ref()
+                    .map(|token| (CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE, token)),
+            )
+            .await
+            .map_err(ClaudeLaunchError::Spawn)?;
+            StartedChild {
+                process_id: child.process_id,
+                pinned: None,
+                guest_key: Some(child.key),
+                input: Box::new(child.input),
+                output: Box::new(child.output),
+                error: Box::new(child.error),
+                ends: child.ends,
+                wait: async move {
+                    let _bearer = telemetry;
+                    let _listener = telemetry_listener;
+                    child.exit.await?
+                }
+                .boxed(),
+            }
+        } else {
+            let mut private_files = Vec::with_capacity(2);
+            if let Some(servers) = &launch.project_tool_servers {
+                let servers_file =
+                    ClaudePrivateFile::write(private_files_folder, servers.to_document(), None)
+                        .await
+                        .map_err(ClaudeLaunchError::ToolServersFile)?;
+                arguments.push(CLAUDE_MCP_CONFIG_FLAG.to_owned());
+                arguments.push(servers_file.path().to_string_lossy().into_owned());
+                private_files.push(servers_file);
+            }
+            let settings_file = ClaudePrivateFile::write(
+                private_files_folder,
+                settings_document,
+                telemetry.map(|(_target, bearer)| bearer),
+            )
+            .await
+            .map_err(ClaudeLaunchError::SettingsFile)?;
+            arguments.push(CLAUDE_SETTINGS_FLAG.to_owned());
+            arguments.push(settings_file.path().to_string_lossy().into_owned());
+            private_files.push(settings_file);
+            let mut command = compose_claude_command(
+                &launch.start,
+                &arguments,
+                &launch.environment,
+                &launch.working_folder,
+            );
+            command
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            let secret = launch
+                .token
+                .map(|token| {
+                    let pipe = secret_pipe().ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::Unsupported,
+                            "this system has no pipe to hand Claude Code its token on",
+                        )
+                    })?;
+                    Ok::<_, io::Error>(ChildSecret {
+                        pipe,
+                        variable: CLAUDE_OAUTH_TOKEN_DESCRIPTOR_VARIABLE,
+                        secret: token,
+                    })
+                })
+                .transpose()
+                .map_err(ClaudeLaunchError::Spawn)?;
+            let RecordedChild { mut child, record } =
+                match spawn_recorded_child(spawner, child_records, command, secret, |_, _| Ok(()))
+                    .await
+                {
+                    Ok(spawned) => spawned,
+                    Err(error) => {
+                        return Err(compose_spawn_failure(error, &launch.working_folder).await);
+                    }
+                };
+            let process_id = child.id().ok_or_else(|| {
                 ClaudeLaunchError::Spawn(io::Error::other(
                     "the Claude Code process started with no id",
                 ))
-            })?,
+            })?;
+            let pinned = RUNS_COMMAND_WRAPPER
+                .then(|| pin_child_process(process_id))
+                .and_then(|pinned| match pinned {
+                    Ok(process) => Some(process),
+                    Err(error) => {
+                        tracing::warn!(
+                            %error,
+                            "the Claude Code process could not be pinned for its command channel"
+                        );
+                        None
+                    }
+                });
+            let (ends_sender, ends) = ChildEnds::new();
+            StartedChild {
+                process_id,
+                pinned,
+                guest_key: None,
+                input: Box::new(
+                    child
+                        .stdin()
+                        .take()
+                        .expect("the process's standard input is piped"),
+                ),
+                output: Box::new(
+                    child
+                        .stdout()
+                        .take()
+                        .expect("the process's standard output is piped"),
+                ),
+                error: Box::new(
+                    child
+                        .stderr()
+                        .take()
+                        .expect("the process's standard error is piped"),
+                ),
+                ends: Arc::new(ends_sender),
+                wait: own_child(child, record, private_files, ends).boxed(),
+            }
+        };
+        let identity = ProviderProcessIdentity {
+            process_id: child.process_id,
             spawn_sequence,
         };
-        let pinned = RUNS_COMMAND_WRAPPER
-            .then(|| pin_child_process(identity.process_id))
-            .and_then(|pinned| match pinned {
-                Ok(process) => Some(process),
-                Err(error) => {
-                    tracing::warn!(
-                        %error,
-                        "the Claude Code process could not be pinned for its command channel"
-                    );
-                    None
-                }
-            });
         // Registered once it runs, so an export of a process that never started is never held.
         let export = turn_holds.as_ref().filter(|_| is_exporting).map(|holds| {
             holds.exports.register(
@@ -369,25 +470,12 @@ impl ClaudeCodeProcess {
                 launch.account.clone(),
             )
         });
-        let standard_input = child
-            .stdin()
-            .take()
-            .expect("the process's standard input is piped");
-        let standard_output = child
-            .stdout()
-            .take()
-            .expect("the process's standard output is piped");
-        let standard_error = child
-            .stderr()
-            .take()
-            .expect("the process's standard error is piped");
-        let input = ClaudeInputWriter::start(standard_input);
+        let input = ClaudeInputWriter::start(child.input);
         let withdrawing_input = input.clone();
         let requests = ClaudeControlRequests::new(Arc::new(move |request_id: &str| {
             withdrawing_input.enqueue_line(compose_withdrawal_line(request_id));
         }));
-        let (ends_sender, ends) = ChildEnds::new();
-        let ends_sender = Arc::new(ends_sender);
+        let ends_sender = child.ends;
         let (startup_hooks_sender, startup_hooks) = watch::channel(0);
         let reader = ClaudeOutputReader::new(
             requests.clone(),
@@ -398,25 +486,26 @@ impl ClaudeCodeProcess {
             launch.provider_session_id,
             launch.account,
         );
-        let reading = tokio::spawn(reader.read(standard_output, raw_messages));
+        let reading = tokio::spawn(reader.read(child.output, raw_messages));
         let (end_sender, end) = watch::channel(None);
-        tokio::spawn(own_child(
-            child,
-            record,
-            private_files,
-            ends,
-            standard_error,
-            ProcessExitSettlement {
-                reading,
-                requests: requests.clone(),
-                input: input.clone(),
-                end: end_sender,
-                listener,
-            },
-        ));
+        let settlement = ProcessExitSettlement {
+            reading,
+            requests: requests.clone(),
+            input: input.clone(),
+            end: end_sender,
+            listener,
+        };
+        tokio::spawn(async move {
+            let (waited, tail) = tokio::join!(child.wait, read_error_tail(child.error));
+            let exit = waited
+                .map(|exit| (compose_process_exit(exit.clone(), tail), exit))
+                .map_err(Arc::new);
+            settlement.settle(exit).await;
+        });
         Ok(Self {
             identity,
-            pinned,
+            pinned: child.pinned,
+            guest_key: child.guest_key,
             input,
             requests,
             ends: ends_sender,
@@ -530,6 +619,10 @@ impl ClaudeCodeProcess {
 }
 
 impl ClaudeProcessChannel for ClaudeCodeProcess {
+    fn guest_key(&self) -> Option<uuid::Uuid> {
+        self.guest_key
+    }
+
     fn pinned_process(&self) -> Option<PinnedProcess> {
         self.pinned.clone()
     }
@@ -637,59 +730,44 @@ async fn wait_out_startup_deadline(mut running_hooks: watch::Receiver<usize>) {
     }
 }
 
-// Owns the child: ends it as asked, a stop followed by a kill once the grace passes and a dropped
-// handle as a kill; removes its private files and retires its record once its wait returned; reads
-// its exit once both its exit and its error output have ended; then, once the reader has handed on
-// every frame, closes the control table and the input, publishes the end and hands it to the
-// listener last.
+// Retires the native child record after its wait. The distribution server owns its own children.
 async fn own_child(
     mut child: Box<dyn ChildWrapper>,
     record: ChildRecord,
     private_files: Vec<ClaudePrivateFile>,
     mut ends: watch::Receiver<Option<ChildEnd>>,
-    standard_error: impl AsyncRead + Unpin,
-    settlement: ProcessExitSettlement,
-) {
-    let waiting = async {
-        let mut ending = ChildEnding::new(CLAUDE_STOP_KILL_GRACE);
-        let mut is_handle_held = true;
-        let status = loop {
-            let end = tokio::select! {
-                biased;
-                status = child.wait() => break status,
-                () = ending.kill_due() => ChildEnd::Kill,
-                changed = ends.changed(), if is_handle_held => {
-                    if changed.is_ok() {
-                        let Some(end) = *ends.borrow_and_update() else {
-                            continue;
-                        };
-                        end
-                    } else {
-                        is_handle_held = false;
-                        ChildEnd::Kill
-                    }
+) -> io::Result<ChildExit> {
+    let mut ending = ChildEnding::new(CLAUDE_STOP_KILL_GRACE);
+    let mut is_handle_held = true;
+    let status = loop {
+        let end = tokio::select! {
+            biased;
+            status = child.wait() => break status,
+            () = ending.kill_due() => ChildEnd::Kill,
+            changed = ends.changed(), if is_handle_held => {
+                if changed.is_ok() {
+                    let Some(end) = *ends.borrow_and_update() else {
+                        continue;
+                    };
+                    end
+                } else {
+                    is_handle_held = false;
+                    ChildEnd::Kill
                 }
-            };
-            if let Err(error) = ending.ask(&mut *child, end) {
-                tracing::warn!(
-                    error = &error as &(dyn Error + 'static),
-                    "the Claude Code process could not be asked to end"
-                );
             }
         };
-        drop(private_files);
-        let waited = status.map(|status| (status, ending.asked()));
-        // A wait that failed leaves the record for the next start's sweep.
-        if waited.is_ok() {
-            record.retire().await;
+        if let Err(error) = ending.ask(&mut *child, end) {
+            tracing::warn!(
+                error = &error as &(dyn Error + 'static),
+                "the Claude Code process could not be asked to end"
+            );
         }
-        waited
     };
-    let (waited, tail) = tokio::join!(waiting, read_error_tail(standard_error));
-    let exit = waited
-        .map(|(status, asked_end)| read_exit(status, asked_end, tail))
-        .map_err(Arc::new);
-    settlement.settle(exit).await;
+    drop(private_files);
+    if status.is_ok() {
+        record.retire().await;
+    }
+    status.map(|status| read_child_exit(&status, ending.asked()))
 }
 
 impl ProcessExitSettlement {
@@ -710,15 +788,6 @@ impl ProcessExitSettlement {
         self.end.send_replace(Some(end.clone()));
         self.listener.take_exit(end);
     }
-}
-
-fn read_exit(
-    status: ExitStatus,
-    asked_end: Option<ChildEnd>,
-    tail: OutputTail<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
-) -> (ProcessExit, ChildExit) {
-    let child_exit = read_child_exit(&status, asked_end);
-    (compose_process_exit(child_exit.clone(), tail), child_exit)
 }
 
 // The exit in the words a request the process can no longer answer fails with.

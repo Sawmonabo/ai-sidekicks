@@ -186,6 +186,7 @@ pub(crate) fn scripted_live_session(
             output_schema_digest: None,
         },
         spawn_bound_legs: ClaudeSpawnBoundLegs {
+            guest: None,
             skill_pack: Arc::default(),
             agent: None,
             agent_settings: None,

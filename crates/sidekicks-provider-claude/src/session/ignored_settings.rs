@@ -24,6 +24,7 @@ use sidekicks_contracts::session::controls::events::{
     SessionNoticePostedPayload, SettingsIgnoredAtKeyNotice, SettingsIgnoredKind,
 };
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::inspector::SessionAutoMemoryReading;
 use sidekicks_contracts::wire::text::ComposedText;
 use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::contract::error::read_provider_words;
@@ -41,6 +42,7 @@ use crate::session::establishment::spawn_sources::ClaudeSettingsSourcesReading;
 use crate::session::ignored_settings::doctor::{
     ClaudeDoctorReadings, hash_claude_settings_content,
 };
+use crate::session::inspector_reads::ClaudeInspectorReads;
 use crate::session::memory::CLAUDE_AUTO_MEMORY_SETTING;
 use crate::session::person_files::ClaudePersonFiles;
 use crate::session::settings_file::read_claude_managed_setting;
@@ -102,15 +104,14 @@ struct ClaudeSessionSettings {
 }
 
 /// One process whose settings are read: the lead it runs, where it reads them from, the build it
-/// runs, the `Auto memory` switch it started with, its start and the session's notices.
+/// runs, its memory dialog, its start and the session's notices.
 pub(crate) struct ClaudeSettingsWatch {
     session_id: SessionId,
     agent_id: AgentId,
     channel: Arc<dyn ClaudeProcessChannel>,
     sources: ClaudeSettingsSourcesReading,
     executable: Arc<ResolvedProviderExecutable>,
-    // The session's switch as the process started with it; `None` where never set.
-    auto_memory: Option<bool>,
+    inspector: Arc<ClaudeInspectorReads>,
     // Set as the process is followed; never 0.
     start: u64,
     // Counts the settings changes, so only the last of a burst is read.
@@ -194,15 +195,14 @@ fn find_deciding_source<Setting>(
 
 impl ClaudeSettingsWatch {
     /// A watch of the process on `channel`, which runs the lead `agent_id`, reading its settings
-    /// from `sources`, running `claude doctor` on `executable` and checking its effective auto
-    /// memory against `auto_memory`, the session's switch as the process started with it.
+    /// from `sources` and comparing the dialog's answer to the last switch it took.
     pub(crate) fn new(
         session_id: SessionId,
         agent_id: AgentId,
         channel: Arc<dyn ClaudeProcessChannel>,
         sources: ClaudeSettingsSourcesReading,
         executable: ResolvedProviderExecutable,
-        auto_memory: Option<bool>,
+        inspector: Arc<ClaudeInspectorReads>,
     ) -> Self {
         Self {
             session_id,
@@ -210,7 +210,7 @@ impl ClaudeSettingsWatch {
             channel,
             sources,
             executable: Arc::new(executable),
-            auto_memory,
+            inspector,
             start: 0,
             changes: AtomicU64::new(0),
             notices: Arc::default(),
@@ -357,16 +357,26 @@ impl ClaudeIgnoredSettings {
         {
             notices.push(notice);
         }
-        if let Some(notice) = auto_memory_notice(
-            watch.session_id,
-            watch.agent_id,
-            watch.auto_memory,
-            report,
-            managed_settings_folder,
-        )
-        .await
+        if let Some(memory) = watch.inspector.kept_memory(watch.session_id).await
+            && let SessionAutoMemoryReading::Read { enabled, .. } = memory.auto_memory
         {
-            notices.push(notice);
+            // A settings file can set an environment variable that outranks the settings merge.
+            let mut effective = report.clone();
+            if effective.auto_memory_enabled != Some(enabled) {
+                effective.auto_memory_source = None;
+                effective.auto_memory_enabled = Some(enabled);
+            }
+            if let Some(notice) = auto_memory_notice(
+                watch.session_id,
+                watch.agent_id,
+                memory.applied_switch,
+                &effective,
+                managed_settings_folder,
+            )
+            .await
+            {
+                notices.push(notice);
+            }
         }
         let posts = raised.take_fresh(ClaudeSettingsReader::Reply, notices);
         self.post_notices(watch.session_id, posts).await;

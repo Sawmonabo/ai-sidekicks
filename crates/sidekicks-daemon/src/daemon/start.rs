@@ -61,7 +61,7 @@ const RUNTIME_WORKER_THREADS: usize = 2;
 
 /// Why the service could not start or stop cleanly.
 #[derive(Debug, thiserror::Error)]
-enum ServiceStartError {
+pub(super) enum ServiceStartError {
     /// The system's library search could not be limited to the system's own folder.
     #[error("the library search could not be limited to the system's folder")]
     LibrarySearch(#[source] io::Error),
@@ -425,11 +425,12 @@ fn run_daemon(
     Ok(exit_code)
 }
 
-// Makes the links git, ssh and a provider's shell prefix run the program's modes by, in the data
-// folder's link folder, before any driver sets them on a command. A link missing that cannot be
-// made fails the start; one that opens another build or cannot be opened, and cannot be made again,
-// as on Windows a copy a running command holds, is logged and kept for this start.
-fn make_program_links(daemon_program: &Path, link_folder: &Path) -> Result<(), ServiceStartError> {
+/// Makes the program links git, ssh and provider commands run. A missing link that cannot be
+/// made fails the start. An existing one held by a running command stays until the next start.
+pub(super) fn make_program_links(
+    daemon_program: &Path,
+    link_folder: &Path,
+) -> Result<(), ServiceStartError> {
     create_missing_private_folders(link_folder).map_err(|source| {
         ServiceStartError::ProgramLinkFolder {
             folder: link_folder.to_path_buf(),

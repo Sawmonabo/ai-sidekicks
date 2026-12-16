@@ -133,8 +133,8 @@ pub(crate) struct ClaudeSessionTaskServices {
     pub(crate) provider_account_registry: Arc<PortRegistration<Arc<ProviderAccountRegistry>>>,
     /// The figures held for the installed build, which a model move reads the new reserve from.
     pub(crate) figures: Arc<ClaudeHeldFigures>,
-    /// The environment the daemon started with, which names the person's own config folder.
-    pub(crate) base_environment: Arc<[(String, String)]>,
+    /// The login environment, which names the person's own config folder.
+    pub(crate) base_environment: sidekicks_platforms::LoginEnvironment,
     /// The copy kept before each edit a passed pre-tool hook lets run, once registered.
     pub(crate) edit_checkpoint: Arc<PortRegistration<Arc<dyn EditCheckpoint>>>,
     /// The windows of the commands that run with no wrapper, opened at their pre-tool hooks and
@@ -399,7 +399,7 @@ impl ClaudeSessionTask {
             event,
             &session_id,
             level,
-            crate::tools::ClaudeAgentTools::of(&self.live.spawn_bound_legs),
+            Some(&self.live.spawn_bound_legs),
             &mut lock(&services.pauses),
             &mut lock(&services.helper_steers),
             |helper| {
@@ -513,8 +513,11 @@ impl ClaudeSessionTask {
                 let daemon_inbox = services.inboxes.daemon_inbox_address();
                 let registry_folders = async {
                     let accounts = services.provider_account_registry.require_port()?;
-                    let folders =
-                        read_claude_registry_folders(&services.base_environment, accounts).await?;
+                    let folders = read_claude_registry_folders(
+                        &services.base_environment.snapshot(),
+                        accounts,
+                    )
+                    .await?;
                     Ok::<_, Box<dyn Error + Send + Sync>>(folders)
                 }
                 .boxed();

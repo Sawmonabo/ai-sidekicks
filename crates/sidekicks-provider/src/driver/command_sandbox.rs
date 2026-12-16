@@ -9,8 +9,27 @@ use std::sync::Arc;
 use futures::future::BoxFuture;
 use tokio::process::Command;
 
+/// Shared services for one provider's commands in a distribution.
+#[derive(Clone)]
+pub struct GuestStepServices {
+    /// The distribution's captured login environment.
+    pub environment: sidekicks_platforms::LoginEnvironment,
+    /// The distribution user's local home.
+    pub home_folder: PathBuf,
+    /// Sidekicks' local installation root.
+    pub data_folder: PathBuf,
+    /// The server that owns the command and its sandbox.
+    pub spawner: sidekicks_platforms::Spawner,
+    /// The child registry used for sandbox processes.
+    pub records: Arc<dyn super::child_records::DaemonChildRecords>,
+    /// The distribution's pinned runtime, installed on first use.
+    pub bun: Arc<dyn crate::port::bun_program::BunProgram>,
+}
+
 /// What a workflow step asks its provider to run in the provider's own sandbox.
 pub struct SandboxRequest {
+    /// The configured distribution command, absent for a native launch.
+    pub guest_command: Option<String>,
     /// The program and its arguments. A shell line carries variable references only.
     pub argv: Vec<OsString>,
     /// The working folder, writable.
@@ -39,7 +58,7 @@ pub struct SandboxCommand {
 }
 
 /// The shell and sandbox a provider supplies for workflow commands.
-pub trait StepCommands {
+pub trait StepCommands: Send + Sync {
     /// The shell this provider starts a command in, failing if its selection cannot be read.
     fn command_shell(&self) -> io::Result<PathBuf>;
 

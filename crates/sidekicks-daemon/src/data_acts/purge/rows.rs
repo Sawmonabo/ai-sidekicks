@@ -91,8 +91,14 @@ static MARK_SQL: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-const WORKFLOW_RUN_IDS_SQL: &str = "SELECT run.id, version.definition_id FROM workflow_runs AS run
+const WORKFLOW_RUN_IDS_SQL: &str =
+    "SELECT run.id, version.definition_id, COALESCE(mount.place,session.place)
+  FROM workflow_runs AS run
   JOIN workflow_versions AS version ON version.id = run.workflow_version_id
+  JOIN sessions session ON session.id=run.session_id
+  LEFT JOIN run_execution_contexts context ON context.run_id=run.id
+  LEFT JOIN workspaces workspace ON workspace.id=context.workspace_id
+  LEFT JOIN repo_mounts mount ON mount.id=workspace.repo_mount_id
   WHERE run.session_id = @sessionId";
 
 // The payloads the session's manifests name, and those of the versions of the chat folders whose
@@ -338,7 +344,11 @@ pub(super) enum PurgedRow {
 /// manifests name, the managed folders it holds and its own folders on other volumes.
 pub(super) struct PurgeTargets {
     /// The session's workflow runs.
-    pub(super) workflow_runs: Vec<(WorkflowRunId, WorkflowDefinitionId)>,
+    pub(super) workflow_runs: Vec<(
+        WorkflowRunId,
+        WorkflowDefinitionId,
+        Option<sidekicks_contracts::place::Place>,
+    )>,
     /// The payloads the session's manifests name, and those of every version of each chat folder
     /// it is the last holder of.
     pub(super) payload_hashes: Vec<ContentHash>,
@@ -419,6 +429,7 @@ pub(super) fn read_purge_targets(
             Ok((
                 text_column(row, 0, |text| WorkflowRunId::new(&text))?,
                 text_column(row, 1, |text| WorkflowDefinitionId::new(&text))?,
+                sidekicks_store::database::stored_column::place_column(row, 2)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?;

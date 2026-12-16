@@ -18,8 +18,8 @@ use super::{
 use crate::engine::ports::ScriptRuntime;
 use crate::packages::CodePackages;
 
-mod full;
-mod quick;
+pub(crate) mod full;
+pub(crate) mod quick;
 
 /// The kind whose program is literal source, including strings that look like expressions.
 pub(crate) const CODE_KIND: &str = "developer.code";
@@ -145,6 +145,12 @@ impl NodeExecutor for Code {
     }
 }
 
+const LANGUAGES: [(&str, ScriptRuntime, &str); 3] = [
+    ("javascript", ScriptRuntime::Bun, "js"),
+    ("typescript", ScriptRuntime::Bun, "ts"),
+    ("python", ScriptRuntime::Python, "py"),
+];
+
 impl<'a> Program<'a> {
     /// The program on a full-tier Code node. Other kinds and the quick tier have no package lock.
     pub(crate) fn of(node: &'a WorkflowNode) -> Option<Self> {
@@ -160,12 +166,8 @@ impl<'a> Program<'a> {
     }
 
     fn new(source: &'a str, language: Option<&Value>) -> Option<Self> {
-        let (runtime, extension) = match language.and_then(Value::as_str).unwrap_or("javascript") {
-            "javascript" => (ScriptRuntime::Bun, "js"),
-            "typescript" => (ScriptRuntime::Bun, "ts"),
-            "python" => (ScriptRuntime::Python, "py"),
-            _ => return None,
-        };
+        let language = language.and_then(Value::as_str).unwrap_or("javascript");
+        let (_, runtime, extension) = LANGUAGES.into_iter().find(|entry| entry.0 == language)?;
         Some(Self {
             source,
             extension,

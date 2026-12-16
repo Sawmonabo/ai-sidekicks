@@ -10,7 +10,9 @@ use std::path::{Path, PathBuf};
 use sidekicks_contracts::place::Place;
 use sidekicks_platforms::{FileFacts, file_facts, path_from_program_output};
 
-use super::{BUILT_IN_FILE_WATCH_BUILD_LINE, GitError, GitRunner, PreparedCall, strip_line_end};
+use super::{
+    BUILT_IN_FILE_WATCH_BUILD_LINE, GitError, GitLaunch, GitRunner, PreparedCall, strip_line_end,
+};
 
 /// A git feature some call relies on, each with the first release that has it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -118,19 +120,24 @@ impl GitRunner {
         place: Option<&Place>,
         needed: GitFeature,
     ) -> Result<GitVersion, GitError> {
-        let executable = self.executable_for(place)?;
-        let mut record = self.build_record.lock().await;
+        if let Some(Place::Wsl(_)) = place {
+            let output = self.run(place, super::GitCall::read(["--version"])).await?;
+            return GitVersion::from_version_output(&output.stdout)
+                .ok_or(GitError::UnreadableVersion);
+        }
+        let executable = self.local_executable().await?;
+        let mut record = executable.build_record.lock().await;
         let kept = if let Some(kept) = record.as_ref() {
             kept.clone()
         } else {
-            let read = Box::pin(self.read_build(executable)).await?;
+            let read = Box::pin(self.read_build(&executable)).await?;
             *record = Some(read.clone());
             read
         };
         if kept.version.has(needed) {
             return Ok(kept.version);
         }
-        let facts = read_program_facts(executable, &kept.installed_program).await;
+        let facts = read_program_facts(&executable.path, &kept.installed_program).await;
         // A stat that fails tells nothing, so it never stands for an unchanged program.
         let is_unchanged = matches!(facts, (Some(_), Some(_)))
             && facts == (kept.program_facts, kept.installed_program_facts);
@@ -139,7 +146,7 @@ impl GitRunner {
         }
         // A failed read keeps nothing, so the next call reads again.
         *record = None;
-        let read = Box::pin(self.read_build(executable)).await?;
+        let read = Box::pin(self.read_build(&executable)).await?;
         let version = read.version;
         *record = Some(read);
         Ok(version)
@@ -149,9 +156,9 @@ impl GitRunner {
     // read once it is first needed; a failed read is not kept.
     pub(super) async fn read_built_in_file_watch(
         &self,
-        executable: &Path,
+        executable: &GitLaunch,
     ) -> Result<bool, GitError> {
-        let mut record = self.build_record.lock().await;
+        let mut record = executable.build_record.lock().await;
         if let Some(kept) = record.as_ref() {
             return Ok(kept.has_built_in_file_watch);
         }
@@ -164,7 +171,7 @@ impl GitRunner {
     // One read of the build of the git at `executable`: `version --build-options` for the release
     // and the file-watch line, `--exec-path` beside it for the git it runs, then both programs'
     // stat data. Callers pin it on the heap, so its two calls sit in no caller's future.
-    async fn read_build(&self, executable: &Path) -> Result<GitBuild, GitError> {
+    async fn read_build(&self, executable: &GitLaunch) -> Result<GitBuild, GitError> {
         let build_options = PreparedCall::of(vec![
             OsString::from("version"),
             OsString::from("--build-options"),
@@ -185,7 +192,7 @@ impl GitRunner {
             .map_err(GitError::PathText)?;
         let installed_program = exec_folder.join(format!("git{}", std::env::consts::EXE_SUFFIX));
         let (program_facts, installed_program_facts) =
-            read_program_facts(executable, &installed_program).await;
+            read_program_facts(&executable.path, &installed_program).await;
         Ok(GitBuild {
             version,
             has_built_in_file_watch,
@@ -204,10 +211,12 @@ impl GitRunner {
         version_output: &[u8],
         kept_facts: KeptProgramFacts,
     ) -> Self {
+        // A test's simulated build must stay local to this clone.
+        self.lookup = std::sync::Arc::default();
         let executable = self
-            .executable_for(None)
-            .expect("the tests run where git is")
-            .to_path_buf();
+            .local_executable()
+            .await
+            .expect("the tests run where git is");
         let mut build = self.read_build(&executable).await.expect("the build reads");
         build.version = GitVersion::from_version_output(version_output).expect("the version reads");
         match kept_facts {
@@ -223,11 +232,11 @@ impl GitRunner {
                 build.installed_program_facts = stale(build.installed_program_facts);
             }
             KeptProgramFacts::Unreadable => {
-                build.installed_program = executable.with_file_name("no-such-git");
+                build.installed_program = executable.path.with_file_name("no-such-git");
                 build.installed_program_facts = None;
             }
         }
-        self.build_record = std::sync::Arc::new(tokio::sync::Mutex::new(Some(build)));
+        *executable.build_record.lock().await = Some(build);
         self
     }
 }

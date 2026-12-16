@@ -79,6 +79,7 @@ pub(crate) fn register_repo_mounts(
             .boxed()
         },
     )?;
+    let listing_mounts = Arc::clone(&mounts);
     let reading = Arc::clone(&usage);
     registry.register::<RepoMountRead, _>(
         move |request: RepoMountRequest, _context: HandlerContext| {
@@ -104,9 +105,10 @@ pub(crate) fn register_repo_mounts(
     registry.register::<RepoMountList, _>(
         move |_request: EmptyPayload, _context: HandlerContext| {
             let usage = Arc::clone(&listing);
+            let mounts = Arc::clone(&listing_mounts);
             async move {
                 Ok(RepoMountListResponse {
-                    mounts: usage.list().await?,
+                    mounts: usage.list(&mounts).await?,
                 })
             }
             .boxed()

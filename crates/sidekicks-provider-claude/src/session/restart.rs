@@ -18,7 +18,6 @@ use serde_json::json;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_contracts::session::controls::events::{SessionNotice, SessionNoticePostedPayload};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::crash_window::{CrashOutcome, CrashWindow};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::delivery_dispatch::dispatch_delivery;
@@ -478,6 +477,15 @@ impl ClaudeSessionRestarts {
     ) -> Result<(), DriverError> {
         let mut idle = Vec::new();
         for live in self.slots.live_sessions() {
+            if live
+                .spawn_bound_legs
+                .guest
+                .as_ref()
+                .map(|guest| &guest.place)
+                != change.place.as_ref()
+            {
+                continue;
+            }
             // Read under the table's lock, which the start of a parked move takes, so a move
             // parked as the turn is let go is taken then.
             let mut table = lock(&self.table);
@@ -584,28 +592,10 @@ impl ClaudeSessionRestarts {
         }
         self.record_relaunch(session_id, answer).await?;
         if is_resumed {
-            self.post_build_update(session_id, change).await;
+            self.post_notice(session_id, DESCRIPTOR.update_notice(session_id, change))
+                .await;
         }
         Ok(())
-    }
-
-    // Tells the person the session's process now runs on `change`'s new build.
-    async fn post_build_update(&self, session_id: SessionId, change: &ProviderBuildChange) {
-        if let (Ok(from_version), Ok(to_version)) = (
-            FreeFormText::new(change.from_version.clone()),
-            FreeFormText::new(change.to_version.clone()),
-        ) {
-            self.post_notice(
-                session_id,
-                SessionNotice::ProviderUpdated {
-                    session_id,
-                    provider: DESCRIPTOR.provider_id(),
-                    from_version,
-                    to_version,
-                },
-            )
-            .await;
-        }
     }
 
     /// Starts `live`'s stop for the idle sleep and answers the resume that wakes it, which brings

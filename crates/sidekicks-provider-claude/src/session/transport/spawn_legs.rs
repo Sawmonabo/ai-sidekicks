@@ -23,6 +23,8 @@ use crate::spawn::settings::ClaudeSessionAdvisor;
 /// The legs a session's process is started with.
 #[derive(Clone)]
 pub(crate) struct ClaudeSpawnBoundLegs {
+    /// The distribution where this process and its files live.
+    pub(crate) guest: Option<std::sync::Arc<sidekicks_provider::wsl::GuestHome>>,
     /// The latest revision accepted by the running process, inherited by its copies and forks.
     pub(crate) skill_pack:
         Arc<std::sync::Mutex<Arc<sidekicks_provider::driver::session_pack::SkillPack>>>,

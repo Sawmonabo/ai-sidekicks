@@ -55,6 +55,7 @@ impl CodexDriver {
         launch: McpServerLaunch,
     ) -> Result<McpServerReach, DriverError> {
         let McpServerLaunch {
+            guest,
             binding,
             root_folder,
             working_folder,
@@ -62,6 +63,7 @@ impl CodexDriver {
         } = launch;
         let unavailable = || DriverError::from(not_a_session_server(binding.server_name()));
         let entry = CodexServerEntryReader::new(&self.registry, &self.project_rules.home_folder)
+            .for_session(guest.clone())
             .read(&binding, root_folder.as_deref())
             .await?
             .ok_or_else(unavailable)?;
@@ -74,7 +76,13 @@ impl CodexDriver {
                 .map_err(|_| unavailable())?
                 .unwrap_or_default())
         };
-        let variable = |name: &str| PathRules::NATIVE.environment_value(&environment, name);
+        let distribution = guest.as_ref().map(|guest| guest.place.clone());
+        let rules = if distribution.is_some() {
+            PathRules::Posix
+        } else {
+            PathRules::NATIVE
+        };
+        let variable = |name: &str| rules.environment_value(&environment, name);
         if let Some(program) = entry.get(COMMAND_MEMBER).and_then(Value::as_str) {
             let declared = read_stdio_variable_names(&entry).ok_or_else(unavailable)?;
             let inherited = server_variable_names(&declared)
@@ -88,11 +96,20 @@ impl CodexDriver {
                 .transpose()
                 .map_err(|_| unavailable())?
                 .unwrap_or_default();
-            let folder = entry
-                .get(CWD_MEMBER)
-                .and_then(Value::as_str)
-                .map_or_else(|| working_folder.clone(), |path| working_folder.join(path));
+            let folder = entry.get(CWD_MEMBER).and_then(Value::as_str).map_or_else(
+                || working_folder.clone(),
+                |path| {
+                    if rules.is_absolute(path) {
+                        return std::path::PathBuf::from(path);
+                    }
+                    let place = distribution
+                        .clone()
+                        .map(sidekicks_contracts::place::Place::Wsl);
+                    sidekicks_workspace::wsl::join(place.as_ref(), &working_folder, path)
+                },
+            );
             return Ok(McpServerReach::Stdio {
+                distribution,
                 program: program.to_owned(),
                 arguments,
                 working_folder: Some(folder),
@@ -128,6 +145,7 @@ impl CodexDriver {
             headers.insert("Authorization".to_owned(), format!("Bearer {token}"));
         }
         Ok(McpServerReach::Address {
+            distribution,
             address,
             headers: headers.into_iter().collect(),
         })

@@ -59,6 +59,50 @@ pub(super) async fn start_terminal_service(
     let dependencies = service.dependencies();
     let codex_home = service.home().codex_home.clone();
     let socket = service.socket_path().to_owned();
+    if let Some(guest) = &executable.guest {
+        // A Windows file lock on a mounted path cannot serialize with Linux Codex.
+        let linux_home = socket
+            .parent()
+            .and_then(Path::parent)
+            .expect("the home socket is inside the control directory");
+        let lock = sidekicks_platforms::PathRules::NATIVE
+            .posix_form(&crate::service::start_lock::start_lock_path(linux_home));
+        let (listening, _held) = sidekicks_provider::wsl::inspect_socket(
+            &dependencies.spawner,
+            &guest.place,
+            &socket,
+            Some((lock.into(), dependencies.startup_timeout)),
+        )
+        .await
+        .map_err(socket_unreached)?;
+        if listening {
+            service.set_hook_commands(None);
+            let (connection, reply) = connect(
+                service,
+                &socket,
+                launch,
+                CodexSocketWait::Never,
+                None,
+                cancel,
+            )
+            .await?;
+            return join_listener(connection, &reply, executable, &socket).await;
+        }
+        let hooks = dependencies
+            .dispatches_hook_mode
+            .then(|| {
+                crate::service::command_line::compose_daemon_hook_commands(
+                    &guest.daemon_program,
+                    (dependencies.session_shell_kind)(),
+                )
+            })
+            .transpose()
+            .map_err(|error| {
+                start_failed("The daemon's hook commands could not be composed.", error)
+            })?;
+        service.set_hook_commands(hooks);
+        return super::start_own_child_service(service, launch, cancel, executable).await;
+    }
     let record_file = socket_record_file(service)
         .map_err(|error| start_failed("The Codex service's record could not be named.", error))?;
     let locked = lock_record(record_file).await?;
@@ -223,7 +267,11 @@ async fn join_listener(
         kind: CodexServiceKind::Joined,
         process: None,
         version: read_service_version(reply, executable)?,
-        physical_socket: read_physical_socket(socket).await?,
+        physical_socket: if executable.guest.is_some() {
+            socket.to_owned()
+        } else {
+            read_physical_socket(socket).await?
+        },
         is_restart_owed: false,
         connection,
         earlier_record_file: None,
@@ -253,7 +301,7 @@ pub(super) async fn launch_terminal_service(
     }
     let hook_commands = match read_terminal_service_hooks(
         dependencies.dispatches_hook_mode,
-        dependencies.session_shell_kind,
+        (dependencies.session_shell_kind)(),
     )
     .map_err(|error| start_failed("The daemon's hook commands could not be composed.", error))?
     {

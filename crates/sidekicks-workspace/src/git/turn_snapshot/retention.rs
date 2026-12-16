@@ -15,7 +15,7 @@ use uuid::Uuid;
 
 /// The key of one run's execution context row: an agent run's id or a workflow run's id. It
 /// writes as the UUID's lowercase hyphenated text, so it is a safe ref path component.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct RunContextKey(Uuid);
 
 impl fmt::Display for RunContextKey {
@@ -107,7 +107,14 @@ pub(crate) fn parse_snapshot_ref_line(
 
 /// Whether `path` is provably absent: only a missing entry or a file where a folder was expected
 /// counts, so any other failure answers `false`, and the prune reads the folder as unusable.
-pub(crate) async fn is_path_provably_absent(path: &Path) -> bool {
+pub(crate) async fn is_path_provably_absent(
+    git: &crate::git::process::GitRunner,
+    place: Option<&sidekicks_contracts::place::Place>,
+    path: &Path,
+) -> bool {
+    if crate::wsl::distribution_place(place).is_some() {
+        return matches!(crate::wsl::entry_kind(git, place, path).await, Ok(None));
+    }
     tokio::fs::metadata(path)
         .await
         .is_err_and(|failure| is_gone(&failure))

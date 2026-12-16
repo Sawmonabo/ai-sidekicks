@@ -1,3 +1,4 @@
+import { placedPath } from "#renderer/lib/place.js";
 import "./ProjectScope.css";
 import type { ProjectId } from "@ai-sidekicks/contracts/project";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -85,7 +86,7 @@ export function ProjectScope(props: {
             <option value="">Choose a project…</option>
             {choices.map((entry) => (
               <option key={entry.projectId} value={entry.projectId}>
-                {projectFolderLabel(entry)} · {entry.folderPath}
+                {projectFolderLabel(entry)} · {placedPath(entry.folderPath, entry.place)}
               </option>
             ))}
           </select>

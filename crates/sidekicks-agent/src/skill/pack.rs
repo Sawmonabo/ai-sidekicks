@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::{Arc, RwLock, Weak};
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::place::{Place, WslPlace};
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
@@ -22,20 +22,22 @@ use sidekicks_provider::driver::session_pack::{
     MARKETPLACE_PREFIX, SessionPackSource, SkillGrant, SkillPack,
 };
 use sidekicks_store::data_folder::session_packs_folder;
-use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
-use sidekicks_store::database::stored_column::{optional_text_column, place_column};
-use sidekicks_workspace::project::records::session_project_sql;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
 use super::call_form::{enabled_on, plugin_for};
 use super::registry::plugin_skill_id;
 use super::{SkillLibrary, refresh};
+use crate::plugin::PluginRoot;
 use crate::session_pack::OWN_PLUGIN;
+use crate::wsl::{self, Descriptors, Work};
+use sidekicks_contracts::agent::definition::AgentDefinitionOrigin;
+use sidekicks_ipc::registry::HandlerError;
 
 mod copies;
 
-#[derive(PartialEq, Eq, Hash, serde::Serialize)]
+#[derive(Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 struct Scope {
     provider: ProviderId,
     project: Option<ProjectId>,
@@ -45,7 +47,8 @@ struct Scope {
 impl Scope {
     fn includes(&self, entry: &SkillListEntry) -> bool {
         (entry.plugin_name.is_none() || enabled_on(entry, &self.provider))
-            && self.place == entry.place
+            && (self.place == entry.place
+                || (entry.origin == AgentDefinitionOrigin::Ours && entry.project_id.is_none()))
             && (entry.project_id.is_none() || entry.project_id == self.project)
     }
 }
@@ -59,7 +62,7 @@ struct Prepared {
 #[derive(Default)]
 struct PreparedPacks {
     by_scope: HashMap<Scope, Prepared>,
-    installed: Option<Arc<RwLock<BTreeSet<String>>>>,
+    installed: HashMap<Option<WslPlace>, Arc<RwLock<BTreeSet<String>>>>,
 }
 
 struct PackLibrary {
@@ -112,6 +115,7 @@ impl SessionPackSource for PackLibrary {
             let skills = self
                 .library()
                 .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            self.scope(session_id, provider.clone()).await?;
             crate::definition::pack::other_agents(
                 &self.reads,
                 session_id,
@@ -134,6 +138,16 @@ impl SessionPackSource for PackLibrary {
             let skills = self
                 .library()
                 .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            let scope = self.scope(session_id, provider.clone()).await?;
+            let guest = if let Some(place) = scope.place {
+                let guests = skills.guests.lock().await;
+                let active = guests
+                    .get(&place)
+                    .ok_or_else(|| DriverError::Internal("The distribution stopped.".into()))?;
+                Some((place, active.mounted.clone()))
+            } else {
+                None
+            };
             crate::definition::pack::native_agents(
                 &self.reads,
                 session_id,
@@ -142,6 +156,9 @@ impl SessionPackSource for PackLibrary {
                 &self.data_folder,
                 &working_folder,
                 auto_memory,
+                guest
+                    .as_ref()
+                    .map(|(place, mounted)| (place, mounted.as_path())),
             )
             .await
             .map_err(DriverError::Internal)
@@ -164,33 +181,7 @@ impl SessionPackSource for PackLibrary {
         provider: ProviderId,
     ) -> BoxFuture<'_, Result<Arc<SkillPack>, DriverError>> {
         Box::pin(async move {
-            let scope = self
-                .reads
-                .read(ReadLength::Short, move |reader| {
-                    let query = format!(
-                        "SELECT {}, s.place FROM sessions s WHERE s.id = ?1",
-                        session_project_sql("s.id")
-                    );
-                    Ok::<_, Box<dyn std::error::Error + Send + Sync>>(reader.query_row(
-                        &query,
-                        [session_id.to_string()],
-                        |row| {
-                            let project =
-                                optional_text_column(row, 0, |text| ProjectId::new(&text))?;
-                            let place = match place_column(row, 1)? {
-                                Some(Place::Wsl(place)) => Some(place),
-                                _ => None,
-                            };
-                            Ok(Scope {
-                                provider,
-                                project,
-                                place,
-                            })
-                        },
-                    )?)
-                })
-                .await
-                .map_err(DriverError::Internal)?;
+            let scope = self.scope(session_id, provider).await?;
             self.prepare(scope)
                 .await
                 .map_err(|error| DriverError::Internal(Box::new(error)))
@@ -199,6 +190,31 @@ impl SessionPackSource for PackLibrary {
 }
 
 impl PackLibrary {
+    async fn scope(
+        &self,
+        session_id: SessionId,
+        provider: ProviderId,
+    ) -> Result<Scope, DriverError> {
+        let (project, place) = crate::session_pack::session_scope(&self.reads, session_id)
+            .await
+            .map_err(DriverError::Internal)?;
+        let scope = Scope {
+            provider,
+            project,
+            place,
+        };
+        if let Some(place) = &scope.place {
+            let library = self
+                .library()
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            library
+                .activate(place)
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        }
+        Ok(scope)
+    }
+
     fn library(&self) -> io::Result<Arc<SkillLibrary>> {
         self.skills
             .upgrade()
@@ -228,76 +244,46 @@ impl PackLibrary {
             .map(|(id, _)| id.as_str().to_owned())
             .chain([OWN_PLUGIN.to_owned()])
             .collect();
-        let root = session_packs_folder(&self.data_folder);
-        let plugins = library.plugins().roots();
-        let installed = prepared.installed.clone();
+        let (data, mounted) = if let Some(place) = &scope.place {
+            let guests = library.guests.lock().await;
+            let guest = guests
+                .get(place)
+                .ok_or_else(|| io::Error::other("The distribution stopped."))?;
+            (guest.data.clone(), Some(guest.mounted.clone()))
+        } else {
+            (self.data_folder.clone(), None)
+        };
+        let plugins = library.plugin_roots(scope.place.as_ref()).await;
+        let entries = list
+            .skills
+            .iter()
+            .filter(|entry| scope.includes(entry))
+            .cloned()
+            .collect();
         let previous_revision = previous.map(|last| last.plugin_revision.clone());
-        // Keep the writer inside the blocking task even if a waiting client disconnects.
-        tokio::task::spawn_blocking(move || {
-            let installed = match installed {
-                Some(index) => index,
-                None => Arc::new(RwLock::new(copies::installed_ids(&root)?)),
-            };
-            let name = format!(
-                "{MARKETPLACE_PREFIX}{}",
-                blake3::hash(&serde_json::to_vec(&scope)?).to_hex()
+        let build = Build {
+            scope: scope.clone(),
+            previous_revision,
+            plugins,
+            origins,
+            entries,
+            data,
+            mounted,
+            sigil: sigil.to_owned(),
+            read_installed: !prepared.installed.contains_key(&scope.place),
+        };
+        // Keep the writer lock while a copy is still running, even if its caller goes away.
+        tokio::spawn(async move {
+            let (mut pack, installed) =
+                wsl::execute(&library.spawner, scope.place.as_ref(), vec![], build)
+                    .await
+                    .map_err(io::Error::other)?;
+            pack.installed = Arc::clone(
+                prepared
+                    .installed
+                    .entry(scope.place.clone())
+                    .or_insert_with(|| Arc::new(RwLock::new(installed))),
             );
-            let folder = root.join(&name);
-            let installed_plugins = plugins
-                .iter()
-                .filter(|plugin| plugin.provider == scope.provider)
-                .flat_map(|plugin| {
-                    plugin.skills.iter().filter_map(move |folder| {
-                        plugin_skill_id(plugin, folder).map(|id| (id, plugin.id.as_str()))
-                    })
-                })
-                .collect::<HashMap<_, _>>();
-            let entries: Vec<_> = list
-                .skills
-                .iter()
-                .filter(|entry| scope.includes(entry))
-                .collect();
-            let mut copied = blake3::Hasher::new();
-            serde_json::to_writer(&mut copied, &origins)?;
-            let mut all = blake3::Hasher::new();
-            for entry in &entries {
-                let native = plugin_for(entry, &scope.provider).is_none();
-                if !entry.orphaned && (native || enabled_on(entry, &scope.provider)) {
-                    serde_json::to_writer(&mut all, entry)?;
-                    if !native {
-                        serde_json::to_writer(
-                            &mut copied,
-                            &(
-                                &entry.folder_path,
-                                &entry.folder_revision,
-                                &entry.call_forms,
-                            ),
-                        )?;
-                    }
-                }
-            }
-            let plugin_revision = copied.finalize().to_hex().to_string();
-            all.update(plugin_revision.as_bytes());
-            let revision = all.finalize().to_hex().to_string();
-            let mut pack = SkillPack {
-                marketplace: folder.join(".agents/plugins/marketplace.json"),
-                name,
-                installed,
-                revision,
-                plugin_revision,
-                plugins: origins
-                    .into_iter()
-                    .map(|origin| (origin.clone(), folder.join("plugins").join(origin)))
-                    .collect::<BTreeMap<_, _>>(),
-                ..SkillPack::default()
-            };
-            for entry in entries.iter().copied().filter(|skill| !skill.orphaned) {
-                let installed_id = installed_plugins.get(&entry.skill_id).copied();
-                add_skill(&mut pack, entry, &scope.provider, installed_id);
-            }
-            if previous_revision.as_ref() != Some(&pack.plugin_revision) {
-                copies::publish(&folder, &pack, &entries, sigil)?;
-            }
             pack.installed
                 .write()
                 .expect("reserving plugin IDs cannot panic")
@@ -307,7 +293,6 @@ impl PackLibrary {
                         .map(|plugin| format!("{plugin}@{}", pack.name)),
                 );
             let pack = Arc::new(pack);
-            prepared.installed = Some(Arc::clone(&pack.installed));
             prepared.by_scope.insert(
                 scope,
                 Prepared {
@@ -320,6 +305,109 @@ impl PackLibrary {
         })
         .await
         .map_err(io::Error::other)?
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Build {
+    scope: Scope,
+    previous_revision: Option<String>,
+    plugins: Vec<PluginRoot>,
+    origins: Vec<String>,
+    entries: Vec<SkillListEntry>,
+    data: PathBuf,
+    mounted: Option<PathBuf>,
+    sigil: String,
+    read_installed: bool,
+}
+
+impl Work for Build {
+    const KIND: wsl::Kind = wsl::Kind::Pack;
+    type Output = (SkillPack, BTreeSet<String>);
+
+    async fn run(self, _: Descriptors) -> Result<Self::Output, HandlerError> {
+        tokio::task::spawn_blocking(move || self.build())
+            .await
+            .map_err(super::refusal::internal)?
+            .map_err(super::refusal::internal)
+    }
+}
+
+impl Build {
+    fn build(self) -> io::Result<(SkillPack, BTreeSet<String>)> {
+        let Self {
+            scope,
+            previous_revision,
+            plugins,
+            origins,
+            entries,
+            data,
+            mounted,
+            sigil,
+            read_installed,
+        } = self;
+        let root = session_packs_folder(&data);
+        let installed = if read_installed {
+            copies::installed_ids(&root)?
+        } else {
+            BTreeSet::new()
+        };
+        let place = scope.place.as_ref();
+        let name = format!(
+            "{MARKETPLACE_PREFIX}{}",
+            blake3::hash(&serde_json::to_vec(&scope)?).to_hex()
+        );
+        let folder = root.join(&name);
+        let installed_plugins = plugins
+            .iter()
+            .filter(|plugin| plugin.provider == scope.provider)
+            .flat_map(|plugin| {
+                plugin.skills.iter().filter_map(move |folder| {
+                    plugin_skill_id(plugin, folder, place).map(|id| (id, plugin.id.as_str()))
+                })
+            })
+            .collect::<HashMap<_, _>>();
+        let mut copied = blake3::Hasher::new();
+        serde_json::to_writer(&mut copied, &origins)?;
+        let mut all = blake3::Hasher::new();
+        for entry in &entries {
+            let native = plugin_for(entry, &scope.provider).is_none();
+            if !entry.orphaned && (native || enabled_on(entry, &scope.provider)) {
+                serde_json::to_writer(&mut all, entry)?;
+                if !native {
+                    serde_json::to_writer(
+                        &mut copied,
+                        &(
+                            &entry.folder_path,
+                            &entry.folder_revision,
+                            &entry.call_forms,
+                        ),
+                    )?;
+                }
+            }
+        }
+        let plugin_revision = copied.finalize().to_hex().to_string();
+        all.update(plugin_revision.as_bytes());
+        let revision = all.finalize().to_hex().to_string();
+        let mut pack = SkillPack {
+            marketplace: folder.join(".agents/plugins/marketplace.json"),
+            name,
+            revision,
+            plugin_revision,
+            plugins: origins
+                .into_iter()
+                .map(|origin| (origin.clone(), folder.join("plugins").join(origin)))
+                .collect::<BTreeMap<_, _>>(),
+            ..SkillPack::default()
+        };
+        for entry in entries.iter().filter(|skill| !skill.orphaned) {
+            let installed_id = installed_plugins.get(&entry.skill_id).copied();
+            add_skill(&mut pack, entry, &scope.provider, installed_id);
+        }
+        if previous_revision.as_ref() != Some(&pack.plugin_revision) {
+            copies::publish(&folder, &pack, &entries, &sigil, mounted.as_deref())?;
+        }
+        Ok((pack, installed))
     }
 }
 
@@ -367,6 +455,7 @@ fn add_skill(
         }
         pack.grants.push(SkillGrant {
             source: QueuedSkillPick {
+                place: entry.place.clone(),
                 name: entry.name.clone(),
                 folder_path: entry.folder_path.clone(),
             },

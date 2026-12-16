@@ -98,6 +98,8 @@ pub struct SessionGoalUpdatedPayload {
     pub agent_id: AgentId,
     /// The goal.
     pub goal: SessionGoal,
+    /// True for an active update that followed an uncompleted goal of the same agent.
+    pub replaced: bool,
     /// Where it now stands.
     pub status: SessionGoalStatus,
     /// The judge's reason, present exactly when the status is `impossible`.

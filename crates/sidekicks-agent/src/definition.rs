@@ -11,7 +11,7 @@ pub mod registry;
 mod resolver;
 pub mod run_start_resolution;
 pub mod schema;
-mod store;
+pub(crate) mod store;
 pub mod tool_catalog;
 pub(crate) mod watch;
 

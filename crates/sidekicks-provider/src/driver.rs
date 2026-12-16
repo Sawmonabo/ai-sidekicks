@@ -19,10 +19,12 @@ use sidekicks_contracts::provider::account::record::{
     CredentialGeneration, ProviderAccountId, ProviderAuthMode,
 };
 use sidekicks_contracts::provider::id::ProviderId;
-use sidekicks_contracts::provider::settings::ProviderPlanWord;
+use sidekicks_contracts::provider::settings::{ProviderPlanWord, ProviderVersion};
 use sidekicks_contracts::run::children::ChildStoppedState;
+use sidekicks_contracts::session::controls::events::SessionNotice;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::voice::VoiceKind;
+use sidekicks_contracts::web_address::HttpsAddress;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_contracts::wire::text::FreeFormText;
@@ -51,6 +53,7 @@ use crate::driver::contract::error::DriverError;
 use crate::driver::daemon_stop::RecordedServices;
 use crate::driver::install_table::{ProviderCommand, ProviderCommandLookup};
 use crate::driver::ports::DriverPorts;
+use crate::driver::session_control::ProviderBuildChange;
 use crate::output_validation::is_canonical_semver;
 use crate::process_registry::ProviderProcessRegistry;
 use crate::run::posture::ExecutionPostureService;
@@ -115,6 +118,8 @@ const VERSION_TOKEN_MAX_LEN: usize = 256;
     reason = "each flag is one fact the driver declares about itself"
 )]
 pub struct ProviderDescriptor {
+    /// Serves the provider's local calibration endpoint for one measurement inside a distribution.
+    pub guest_calibration: Option<crate::wsl::GuestCalibration>,
     /// The provider's id: a lowercase letter, then up to 31 lowercase letters, digits or hyphens.
     pub id: &'static str,
     /// The provider's name as a person reads it.
@@ -344,8 +349,8 @@ pub struct DriverServices {
     pub staged_changes: StagedChangesWorktrees,
     /// Resolves each posture's curated credential list.
     pub execution_postures: Arc<ExecutionPostureService>,
-    /// The login shell's environment captured at the daemon's start, every provider process's base.
-    pub base_environment: Arc<[(String, String)]>,
+    /// The current login environment, every provider process's base.
+    pub base_environment: sidekicks_platforms::LoginEnvironment,
     /// The names every provider sets on its processes, which no environment row may set.
     pub reserved_names: Arc<ReservedEnvironmentNames>,
     /// The search a provider's command falls back to once its spawn environment's `PATH` holds
@@ -399,7 +404,7 @@ pub struct HelperModeServices {
     /// The search a provider's command falls back to once its environment's `PATH` holds none.
     pub command_search: Arc<ProviderCommandSearch>,
     /// The login shell's environment, every provider process's base.
-    pub base_environment: Arc<[(String, String)]>,
+    pub base_environment: sidekicks_platforms::LoginEnvironment,
     /// The names every provider sets on its processes, which no environment row may set.
     pub reserved_names: Arc<ReservedEnvironmentNames>,
 }
@@ -409,6 +414,8 @@ pub struct HelperModeServices {
 /// stay with its driver.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SessionSpawnContext {
+    /// The distribution's launch folders and environment when the session runs in WSL.
+    pub guest: Option<Arc<crate::wsl::GuestHome>>,
     /// The session's working folder, its worktree, absolute.
     pub working_directory: PathBuf,
     /// The repository's git folder, the common one for a linked worktree; `None` outside one.
@@ -460,6 +467,7 @@ pub trait SessionSpawnContextResolver: Send + Sync {
         provider_account_id: ProviderAccountId,
         working_folder: PathBuf,
         git_common_folder: Option<PathBuf>,
+        workspace: Option<Arc<agent_run::AgentWorkspace>>,
     ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn Error + Send + Sync>>>;
 
     /// The folder `session_id`'s runs work in, absolute: its prepared root, else the folder its
@@ -547,12 +555,17 @@ pub enum CurrentProviderAccount {
 /// services, storing its handles without I/O, the one that builds the account legs a helper mode
 /// runs with no driver, and the one that ends its recorded services.
 pub struct ProviderRegistration {
+    /// Builds the provider's sandbox without opening a second account registry in the guest.
+    pub guest_steps:
+        fn(command_sandbox::GuestStepServices) -> Arc<dyn command_sandbox::StepCommands>,
     /// The provider's fixed facts.
     pub descriptor: &'static ProviderDescriptor,
     /// Builds the driver.
     pub build: fn(&DriverServices) -> Arc<dyn ProviderDriver>,
     /// Builds the account legs a helper mode runs, over a bundle with no pool; it does no I/O.
     pub helper_mode_account_legs: fn(&HelperModeServices) -> Arc<dyn HelperModeAccountLegs>,
+    /// Applies provider rule file operations on the filesystem that owns them.
+    pub rule_files: contract::rules::RuleFileHandler,
     /// The provider's recorded services, for a mode with no daemon running.
     pub recorded_services: Option<RecordedServices>,
 }
@@ -572,7 +585,7 @@ pub fn helper_mode_services_over(services: &DriverServices) -> HelperModeService
         provider_scratch_folder: services.provider_scratch_folder.clone(),
         home_folder: services.home_folder.clone(),
         command_search: Arc::clone(&services.command_search),
-        base_environment: Arc::clone(&services.base_environment),
+        base_environment: services.base_environment.clone(),
         reserved_names: Arc::clone(&services.reserved_names),
     }
 }
@@ -589,6 +602,27 @@ pub fn descriptor_in(
 }
 
 impl ProviderDescriptor {
+    /// The provider's official notes for a particular build.
+    pub fn release_notes_for(&self, version: &ProviderVersion) -> HttpsAddress<{ usize::MAX }> {
+        HttpsAddress::new(&(self.release_notes_address)(version.as_str()))
+            .expect("a driver's release notes are an https: address")
+    }
+
+    /// The notice posted when a session has resumed on the new build.
+    pub fn update_notice(
+        &self,
+        session_id: SessionId,
+        change: &ProviderBuildChange,
+    ) -> SessionNotice {
+        SessionNotice::ProviderUpdated {
+            session_id,
+            provider: self.provider_id(),
+            from_version: change.from_version.clone(),
+            to_version: change.to_version.clone(),
+            release_notes_address: self.release_notes_for(&change.to_version),
+        }
+    }
+
     /// Plan names for settings and account labels, in the order the provider declared them.
     pub fn plan_words(&self) -> Vec<ProviderPlanWord> {
         self.plan_words

@@ -51,7 +51,7 @@ pub struct WindowChanges<'window> {
 }
 
 /// What a version keeps of its path's content before the command, before any copy is made.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum PlannedContent {
     /// The before tree's blob, which the caller copies, put back with its executable bit.
     BeforeImage {
@@ -69,7 +69,7 @@ pub enum PlannedContent {
 }
 
 /// One version a window records.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct PlannedVersion {
     /// The path, under the checkout's real path.
     pub path: FilesystemPath,
@@ -82,7 +82,7 @@ pub struct PlannedVersion {
 /// What one window records: its versions, the paths that take a fresh shadow at the close, the
 /// current shadows the close retires, and the paths no row can name. A path takes a fresh shadow
 /// or has its shadow retired, never both, since the fresh take retires the current one itself.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, Default, PartialEq, Eq)]
 pub struct WindowReading {
     /// The versions, by path.
     pub versions: Vec<PlannedVersion>,

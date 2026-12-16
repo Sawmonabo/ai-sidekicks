@@ -177,9 +177,8 @@ impl CodexModelWindowCache {
     /// Drops the windows and the calibration's catalogs and limits kept for
     /// `provider_account_id`'s account, which was removed.
     pub(crate) fn forget_account(&self, provider_account_id: &ProviderAccountId) {
-        let owner = CodexCatalogOwner::Account(provider_account_id.clone());
-        lock(&self.readings).remove(&owner);
-        self.compaction_limits.forget_owner(&owner);
+        lock(&self.readings).retain(|owner, _| !owner.belongs_to(provider_account_id));
+        self.compaction_limits.forget_account(provider_account_id);
     }
 
     /// The windows the catalog of `service`'s account gives now, kept in place of an earlier read

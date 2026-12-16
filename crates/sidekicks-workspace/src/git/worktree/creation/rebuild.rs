@@ -25,7 +25,7 @@ use sidekicks_std::cleanup_failures::CleanupFailures;
 
 use super::free_name::is_tree_made;
 use super::undo::remove_unrecorded_tree;
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::folder_key;
 use crate::git::branch_name_pattern::last_fatal_line;
 use crate::git::process::{GitCall, GitError, GitRunner, in_folder, read_git_common_folder};
 use crate::git::worktree::folder_names::read_folder_names;
@@ -86,6 +86,16 @@ pub(crate) async fn rebuild_tree(
     folder: &Path,
     branch: &str,
 ) -> Result<String, TreeRebuildError> {
+    if let Some(Place::Wsl(distribution)) = place {
+        let common = read_git_common_folder(git, place, repository, None).await?;
+        let _held = crate::git::worktree::tree_records::hold_records_in(git, place, &common)
+            .await
+            .map_err(TreeRebuildError::Records)?;
+        let task = super::disk::Task::Rebuild(repository.into(), folder.into(), branch.to_owned());
+        return super::disk::request(git, distribution, task)
+            .await
+            .map_err(TreeRebuildError::Records);
+    }
     // Read first, so a branch that is gone refuses before anything is written; the checkout's
     // `--no-guess` keeps git from cutting a new branch from a remote's of the same name.
     let ref_name = format!("{BRANCH_REF_PREFIX}{branch}");
@@ -310,14 +320,14 @@ pub(crate) async fn find_listed_tree(
     repository: &Path,
     folder: &Path,
 ) -> Result<Option<ListedWorktree>, LinkedTreeRecordError> {
-    let target = canonical_folder_path(folder)
+    let target = folder_key(git, place, folder)
         .await
         .map_err(LinkedTreeRecordError::Resolve)?;
     for listed in read_listed_worktrees(git, place, repository, None).await? {
         if listed.is_main_checkout || listed.is_bare {
             continue;
         }
-        if canonical_folder_path(&listed.path)
+        if folder_key(git, place, &listed.path)
             .await
             .map_err(LinkedTreeRecordError::Resolve)?
             == target

@@ -29,8 +29,9 @@ fn file_write(target: &Path) -> StepAction {
     let checkout = PathBuf::from("/work/checkout");
     StepAction::FileWrite {
         target: target.to_path_buf(),
-        git_folder: checkout.join(".git"),
-        checkout_root: checkout,
+        is_inside: target.starts_with(&checkout),
+        changes_git: target.starts_with(checkout.join(".git/hooks"))
+            || target.starts_with(checkout.join(".git/config")),
     }
 }
 

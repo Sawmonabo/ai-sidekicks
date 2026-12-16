@@ -262,6 +262,8 @@ refusal_codes! {
     /// `device.statement.list`'s `after` is no statement of the caller's chain the control plane
     /// keeps.
     DeviceStatementNotFound = "device.statement.notFound" (NotFound, 404);
+    /// An expired preview, a live run or an unavailable checkout prevented a Git action.
+    GitActionUnavailable = "git.action.unavailable" (FailedPrecondition, 409);
     /// A Generate, `git.commitMessage.generate` or `git.changeRequest.text.generate`, failed
     /// upstream for a passing cause (overloaded, rate-limited, a server error, a dropped stream,
     /// retries spent, the picked model gone, no valid structured output), in the provider's own

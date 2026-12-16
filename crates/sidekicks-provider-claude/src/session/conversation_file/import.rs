@@ -37,7 +37,7 @@ impl ConversationReader for ClaudeDriver {
         Box::pin(async {
             let mut listing = ConversationListing::default();
             let Some(home) =
-                claude_config_folder(&self.sources.base_environment, PathRules::NATIVE)
+                claude_config_folder(&self.sources.base_environment.snapshot(), PathRules::NATIVE)
             else {
                 return Ok(listing);
             };

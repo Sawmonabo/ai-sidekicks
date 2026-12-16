@@ -8,11 +8,14 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::directory::lookups::read_session_place;
 use futures::future::BoxFuture;
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SnapshotId;
+use sidekicks_platforms::Spawner;
 use sidekicks_provider::port::edit_checkpoint::{EditCheckpoint, EditCheckpointRequest};
 use sidekicks_std::file::real_location::resolve_real_location;
 use sidekicks_std::keyed_lock::read_write::KeyReadHold;
@@ -35,9 +38,9 @@ use crate::checkpoints::store::{
     CheckpointVersion, holds_path, insert_version_statement, newest_checkpoint,
 };
 
-/// The statements an edit's copy prepares on a pooled connection: the session's newest checkpoint
-/// and the probe of whether it already holds the path.
-pub const EDIT_CHECKPOINTS_STATEMENT_CAPACITY: usize = 2;
+/// The statements an edit's copy prepares on a pooled connection: the session place, its newest
+/// checkpoint and the probe of whether it already holds the path.
+pub const EDIT_CHECKPOINTS_STATEMENT_CAPACITY: usize = 3;
 
 /// Why the checkpoint an edit falls under could not be read; that edit is not recorded.
 #[derive(Debug, thiserror::Error)]
@@ -91,6 +94,7 @@ impl Drop for PendingCopy {
 /// The edit leg's checkpoint service: it keeps a copy of each file an agent's edit tool is about
 /// to write, in each session's storage folder under the daemon's data folder.
 pub struct EditCheckpoints {
+    spawner: Spawner,
     /// The paths shared with file triggers, including repeat edits in one turn.
     pub file_writes: sidekicks_workflow::engine::files::WorkflowFileWrites,
     /// The pool the newest checkpoint and the probe are read through.
@@ -108,12 +112,14 @@ impl EditCheckpoints {
     /// keeping copies in each session's storage folder under `data_folder`, each copy run as
     /// `folder_work`.
     pub fn new(
+        spawner: Spawner,
         reads: Arc<DatabaseReadPool>,
         writer: Arc<DatabaseWriter>,
         data_folder: PathBuf,
         folder_work: OwnerFolderWork,
     ) -> Self {
         Self {
+            spawner,
             file_writes: sidekicks_workflow::engine::files::WorkflowFileWrites::default(),
             reads,
             writer,
@@ -142,25 +148,60 @@ impl EditCheckpoints {
             );
             return;
         };
-        let checkpoint_id = match self.checkpoint_without(session_id, &edited.recorded).await {
-            Ok(Some(checkpoint_id)) => checkpoint_id,
-            Ok(None) => return,
-            Err(error) => {
-                tracing::error!(
-                    %session_id,
-                    tool_call_id = tool_call,
-                    path = %path.display(),
-                    error = &error as &(dyn Error + 'static),
-                    "an edit's checkpoint could not be read, so the edit was not recorded"
-                );
-                return;
-            }
-        };
+        let (checkpoint_id, place) =
+            match self.checkpoint_without(session_id, &edited.recorded).await {
+                Ok(Some(checkpoint_id)) => checkpoint_id,
+                Ok(None) => return,
+                Err(error) => {
+                    tracing::error!(
+                        %session_id,
+                        tool_call_id = tool_call,
+                        path = %path.display(),
+                        error = &error as &(dyn Error + 'static),
+                        "an edit's checkpoint could not be read, so the edit was not recorded"
+                    );
+                    return;
+                }
+            };
+        let distribution = sidekicks_workspace::wsl::distribution_place(place.as_ref());
+        if distribution.is_none() && !path.is_absolute() {
+            tracing::warn!(%session_id,path=%path.display(),"an edit path is not absolute in this session");
+            return;
+        }
         let mut pending = None;
         let (content, parent_real_path) = match copy {
             EditCopy::Keep => {
-                let content = self.copy(session_id, &path, &mut pending).await;
-                let parent_real_path = parent_real_path(edited.parent).await;
+                let (content, parent_real_path) = if let Some(distribution) = distribution {
+                    let hold = COPIES_LOCK.read(session_id).await;
+                    match CopyStore::keep_in_distribution(
+                        &self.spawner,
+                        distribution,
+                        session_id,
+                        &path,
+                        None,
+                    )
+                    .await
+                    {
+                        Ok((parent, copied)) => {
+                            pending = Some(PendingCopy {
+                                _hold: hold,
+                                unnamed: matches!(copied, FileCopyOutcome::Copied { .. })
+                                    .then_some(session_id),
+                            });
+                            (
+                                Ok(content_of(copied)),
+                                recorded_path(&parent).map_err(EditCopyError::ParentRealPath),
+                            )
+                        }
+                        Err(error) => (
+                            Err(EditCopyError::Copy(FileCopyError::Io(error))),
+                            Ok(edited.recorded_parent.clone()),
+                        ),
+                    }
+                } else {
+                    let content = self.copy(session_id, &path, &mut pending).await;
+                    (content, parent_real_path(edited.parent).await)
+                };
                 for error in [content.as_ref().err(), parent_real_path.as_ref().err()]
                     .into_iter()
                     .flatten()
@@ -236,24 +277,7 @@ impl EditCheckpoints {
             .await
             .map_err(EditCopyError::Unfinished)??;
         *pending = Some(guard);
-        Ok(match copied {
-            FileCopyOutcome::Copied {
-                hash,
-                mode,
-                line_count,
-            } => CheckpointVersionContent::Copy {
-                hash,
-                line_count,
-                mode: CopyMode::Permissions(mode),
-            },
-            FileCopyOutcome::Gone => CheckpointVersionContent::Created,
-            FileCopyOutcome::Link => CheckpointVersionContent::NotKept {
-                reason: NotKeptReason::SymbolicLink,
-            },
-            FileCopyOutcome::SpecialFile => CheckpointVersionContent::NotKept {
-                reason: NotKeptReason::NotARegularFile,
-            },
-        })
+        Ok(content_of(copied))
     }
 
     // The session's newest checkpoint where it does not hold `path` yet; `None` where it does, or
@@ -262,7 +286,7 @@ impl EditCheckpoints {
         &self,
         session_id: SessionId,
         path: &FilesystemPath,
-    ) -> Result<Option<SnapshotId>, EditCheckpointReadError> {
+    ) -> Result<Option<(SnapshotId, Option<Place>)>, EditCheckpointReadError> {
         let probed = path.clone();
         let newest = self
             .reads
@@ -273,10 +297,15 @@ impl EditCheckpoints {
                 let run_id = newest.checkpoint.run_id;
                 let checkpoint_id = newest.checkpoint.checkpoint_id;
                 let is_held = holds_path(reader, &checkpoint_id, &probed)?;
-                Ok(Some((checkpoint_id, is_held, run_id)))
+                Ok(Some((
+                    checkpoint_id,
+                    is_held,
+                    run_id,
+                    read_session_place(reader, &session_id)?,
+                )))
             })
             .await?;
-        let Some((checkpoint_id, is_held, run_id)) = newest else {
+        let Some((checkpoint_id, is_held, run_id, place)) = newest else {
             // An edit runs inside a turn whose prompt wrote a checkpoint.
             tracing::warn!(
                 %session_id,
@@ -291,7 +320,7 @@ impl EditCheckpoints {
         {
             tracing::warn!(%session_id, %error, "could not record the edit for workflow review");
         }
-        Ok((!is_held).then_some(checkpoint_id))
+        Ok((!is_held).then_some((checkpoint_id, place)))
     }
 }
 
@@ -302,6 +331,27 @@ impl EditCheckpoint for EditCheckpoints {
 
     fn record_uncovered(&self, request: EditCheckpointRequest) -> BoxFuture<'_, ()> {
         Box::pin(self.record(request, EditCopy::Uncovered))
+    }
+}
+
+fn content_of(copied: FileCopyOutcome) -> CheckpointVersionContent {
+    match copied {
+        FileCopyOutcome::Copied {
+            hash,
+            mode,
+            line_count,
+        } => CheckpointVersionContent::Copy {
+            hash,
+            line_count,
+            mode: CopyMode::Permissions(mode),
+        },
+        FileCopyOutcome::Gone => CheckpointVersionContent::Created,
+        FileCopyOutcome::Link => CheckpointVersionContent::NotKept {
+            reason: NotKeptReason::SymbolicLink,
+        },
+        FileCopyOutcome::SpecialFile => CheckpointVersionContent::NotKept {
+            reason: NotKeptReason::NotARegularFile,
+        },
     }
 }
 
@@ -324,7 +374,9 @@ struct EditedPath<'path> {
 impl<'path> EditedPath<'path> {
     // `None` where `path` is not absolute, has no file name, or no row can hold it.
     fn of(path: &'path Path) -> Option<Self> {
-        if !path.is_absolute() || path.file_name().is_none() {
+        if (!path.is_absolute() && !path.to_string_lossy().starts_with('/'))
+            || path.file_name().is_none()
+        {
             return None;
         }
         let parent = path.parent()?;
@@ -386,6 +438,8 @@ mod tests {
                 EDIT_CHECKPOINTS_STATEMENT_CAPACITY,
             ));
             let service = EditCheckpoints::new(
+                sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+                    .expect("the spawner starts"),
                 reads,
                 Arc::clone(&fixture.writer),
                 data_folder.path().to_path_buf(),

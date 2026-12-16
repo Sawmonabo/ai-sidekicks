@@ -282,6 +282,15 @@ pub async fn end_child_tree(child: &mut dyn ChildWrapper) -> io::Result<()> {
     return end_child_tree_now(child);
 }
 
+/// Drains standard output already written at exit without waiting for pipes left to descendants.
+pub async fn read_stdout_left_at_exit(
+    stdout: &mut ChildStdout,
+    into: &mut Vec<u8>,
+    bound: usize,
+) -> Result<(), ChildTreeOutputError> {
+    read_left_at_exit(Some(stdout), into, bound).await
+}
+
 /// Reads into `into` what `stderr`, a child's standard error taken with
 /// [`take_stderr`](ChildTree::take_stderr), holds once the child has exited, without waiting for an
 /// end of file a process it left behind can hold off; a read of it dropped at the exit loses

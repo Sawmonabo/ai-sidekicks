@@ -10,12 +10,12 @@ use sidekicks_provider::driver::mcp_server::project_servers::ReportedToolServer;
 use sidekicks_provider::runtime_binding::store::reported_tool_servers::read_newest_reported_tool_servers_of_runs;
 use sidekicks_provider::runtime_binding::store::{
     RuntimeBinding, RuntimeBindingStoreError, read_bindings_of_runs,
-    read_newest_resumable_binding_of_runs, read_newest_resumable_binding_on_provider,
+    read_newest_binding_on_provider, read_newest_resumable_binding_of_runs,
 };
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
 
-use crate::run::agent::read_session_lead;
+use crate::run::agent::{SessionLead, read_session_lead};
 use crate::run::ids::{read_agent_run_ids, read_lead_run_ids, read_session_run_ids};
 
 /// The session's leg, its newest binding with a conversation to resume, by when each was recorded
@@ -64,10 +64,11 @@ pub async fn read_agent_leg(
 ) -> Result<Option<RuntimeBinding>, RuntimeBindingStoreError> {
     let bound = session_read_bound(read_damaged_from_sequence, &session_id, None);
     pool.read(ReadLength::Short, move |reader| {
-        Ok(read_newest_resumable_binding_on_provider(
+        Ok(read_newest_binding_on_provider(
             reader,
             &read_agent_run_ids(reader, &session_id, &agent_id, bound)?,
             &provider,
+            true,
         )?)
     })
     .await
@@ -85,16 +86,31 @@ pub async fn read_lead_leg(
 ) -> Result<Option<RuntimeBinding>, RuntimeBindingStoreError> {
     let bound = session_read_bound(read_damaged_from_sequence, &session_id, None);
     pool.read(ReadLength::Short, move |reader| {
-        let Some(lead) = read_session_lead(reader, &session_id, bound)? else {
-            return Ok(None);
-        };
-        Ok(read_newest_resumable_binding_on_provider(
-            reader,
-            &read_agent_run_ids(reader, &session_id, &lead.agent_id, bound)?,
-            &lead.binding.provider_name,
-        )?)
+        Ok(read_lead_binding(reader, session_id, bound, None, true)?
+            .and_then(|(_lead, binding)| binding))
     })
     .await
+}
+
+/// The lead and latest binding on its open provider, or on the provider it will next use.
+/// When a resume handle is required, skips new bindings without one. Fails on an unreadable row.
+pub fn read_lead_binding(
+    reader: &Connection,
+    session_id: SessionId,
+    read_bound: i64,
+    opened: Option<&ProviderId>,
+    requires_resume: bool,
+) -> rusqlite::Result<Option<(SessionLead, Option<RuntimeBinding>)>> {
+    let Some(lead) = read_session_lead(reader, &session_id, read_bound)? else {
+        return Ok(None);
+    };
+    let binding = read_newest_binding_on_provider(
+        reader,
+        &read_agent_run_ids(reader, &session_id, &lead.agent_id, read_bound)?,
+        opened.unwrap_or(&lead.binding.provider_name),
+        requires_resume,
+    )?;
+    Ok(Some((lead, binding)))
 }
 
 /// Every binding of the session's runs, superseded ones included, read on `reader`, inside the

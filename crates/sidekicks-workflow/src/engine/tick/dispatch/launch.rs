@@ -138,7 +138,12 @@ impl StepDispatch {
             }),
             run_index: ready.run_index,
             permission_level: snapshot.permission_level,
-            working_folder: scope.working_folder.clone(),
+            place: scope.place.clone(),
+            working_folder: crate::wsl::working_folder(scope, self.ports.processes.as_ref())
+                .await
+                .map_err(|error| {
+                    StepFailure::Failed(Box::new(uncoded_step_error(error.to_string())))
+                })?,
             project: scope.project,
             provider: scope.provider.clone(),
             environment_rows: Arc::clone(&scope.environment_rows),

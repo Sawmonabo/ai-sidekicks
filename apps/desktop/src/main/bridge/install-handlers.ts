@@ -5,6 +5,7 @@
 // policy failed to stop could put another origin in a window.
 
 import path from "node:path";
+import type { MachineFolderNativePathResponse } from "@ai-sidekicks/contracts/repo/folders";
 
 import { clipboard, dialog, ipcMain, shell, type IpcMainInvokeEvent } from "electron";
 import { getNotificationStatus } from "notify-status";
@@ -96,6 +97,16 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     windowContext,
     operatingSystem,
   } = services;
+  async function nativeFile(
+    event: IpcMainInvokeEvent,
+    ref: unknown,
+  ): Promise<MachineFolderNativePathResponse> {
+    const { path, sessionId } = filePathRefs.requireOpen(event.sender, ref);
+    if (sessionId === undefined) return { path };
+    const client = daemonLink.client;
+    if (client === undefined) throw new Error(NOT_ANSWERING_MESSAGE);
+    return client.call("machine.folder.nativePath", { sessionId, path });
+  }
   const clipboardCopies = new ClipboardCopies(clipboardHostsOn(operatingSystem, clipboard));
   const keyboardMapFile = new KeyboardMapFile({
     filePath: path.join(userData, KEYBOARD_MAP_FILE_NAME),
@@ -208,7 +219,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     },
     [BRIDGE_CHANNELS.openInEditor]: async (event, request) => {
       const { ref, line } = parseEditorOpenRequest(request);
-      const targetPath = filePathRefs.requirePath(event.sender, ref, "open");
+      const target = await nativeFile(event, ref);
       await openInEditor(
         {
           installedEditors: () => operatingSystem.installedEditors(runProgram),
@@ -221,10 +232,14 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
             }
           },
         },
-        { targetPath, line, editorId: await readChosenEditorId(daemonLink) },
+        {
+          targetPath: target.path,
+          ...(target.wsl === undefined ? {} : { wsl: target.wsl }),
+          line,
+          editorId: await readChosenEditorId(daemonLink),
+        },
       );
     },
-    // Built at each call, so a system whose form is not built refuses the call alone.
     [BRIDGE_CHANNELS.listEditors]: () => listEditors(operatingSystem.installedEditors(runProgram)),
     [BRIDGE_CHANNELS.getNotificationPermission]: () =>
       readNotificationPermission(getNotificationStatus),
@@ -242,8 +257,11 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
       clipboardCopies.copyToClipboardUnlessChanged(request),
     [BRIDGE_CHANNELS.addClipboardFormatting]: (_event, request) =>
       clipboardCopies.addClipboardFormatting(request),
-    [BRIDGE_CHANNELS.revealInFileExplorer]: (event, ref) => {
-      shell.showItemInFolder(filePathRefs.requirePath(event.sender, ref, "open"));
+    [BRIDGE_CHANNELS.revealInFileExplorer]: async (event, ref) => {
+      const target = await nativeFile(event, ref);
+      shell.showItemInFolder(
+        target.revealParent === true ? path.dirname(target.path) : target.path,
+      );
     },
     [BRIDGE_CHANNELS.readUpdateState]: (): UpdateState => ({
       status: "unavailable",

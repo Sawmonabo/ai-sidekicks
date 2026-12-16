@@ -20,7 +20,7 @@ fn claude_legs(fixture: &Fixture) -> Arc<dyn ProviderMemoryImportLegs> {
     services.data_folder = fixture.data_folder.path().to_owned();
     services.provider_scratch_folder = fixture.data_folder.path().join("provider-scratch");
     services.home_folder = fixture.own_home.path().to_owned();
-    services.base_environment = Arc::from([(
+    services.base_environment = sidekicks_platforms::LoginEnvironment::fixed([(
         "CLAUDE_CONFIG_DIR".to_owned(),
         claude_folder(fixture).display().to_string(),
     )]);

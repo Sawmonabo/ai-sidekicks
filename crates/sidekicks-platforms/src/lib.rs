@@ -2,8 +2,8 @@
 //! types, a module per platform supplying the running system's implementation (`macos`, `linux`,
 //! `windows`, and `posix` for what the first two share), the `memory` module, which reads the
 //! installed memory on every system, the `path` module, which reads a path by either system's rules
-//! on every system, and the `wsl` module, which reads the WSL distribution a Windows path names on
-//! every system.
+//! on every system, and the `wsl` module for distribution paths and the local channels to
+//! Linux processes.
 #![expect(
     unsafe_code,
     reason = "the terminal's window size, queued-byte counts (`FIONREAD`, on Linux on the \
@@ -175,7 +175,7 @@ mod watch;
 mod windowless_app;
 #[cfg(target_os = "windows")]
 mod windows;
-mod wsl;
+pub mod wsl;
 
 pub use address_opening::{NO_BROWSER_OPENER, can_open_browser};
 pub use atomic_write::{
@@ -183,7 +183,9 @@ pub use atomic_write::{
     remove_atomic_write_leftovers, replace_file_atomically, replace_file_atomically_while,
     replace_file_atomically_without_flush,
 };
-pub use base_environment::{BaseEnvironmentSource, base_environment_source};
+pub use base_environment::{
+    BaseEnvironmentSource, LoginEnvironment, LoginEnvironmentSender, base_environment_source,
+};
 pub use bash_start::{BashStart, BashStartInput, start_bash};
 pub use c_string_array::null_terminated_pointers;
 #[cfg(not(target_os = "macos"))]
@@ -198,7 +200,7 @@ pub use child_command::{
 };
 pub use child_tree::{
     ChildTree, ChildTreeOutput, ChildTreeOutputError, ask_child_tree_to_stop, end_child_tree,
-    read_bounded_to_end, read_stderr_left_at_exit, start_child_tree,
+    read_bounded_to_end, read_stderr_left_at_exit, read_stdout_left_at_exit, start_child_tree,
 };
 pub use clone_refusal::{CAN_CLONE_INTO_OPEN_FILE, CloneRefusal};
 #[cfg(not(target_os = "macos"))]

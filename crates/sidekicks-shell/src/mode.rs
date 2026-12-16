@@ -17,6 +17,14 @@ use sidekicks_std::standard_error::write_error_line;
 /// `shell` mode.
 pub const SHELL_MODE: &str = "shell";
 
+/// The daemon command a terminal uses to enter its mode mode.
+pub fn command(program: String) -> sidekicks_terminal::CommandLine {
+    sidekicks_terminal::CommandLine {
+        program,
+        arguments: vec![SHELL_MODE.to_owned(), std::process::id().to_string()],
+    }
+}
+
 /// Runs the `shell` mode for the daemon whose process id is `daemon_pid`, as the argument after
 /// the mode's word gives it: never returns once a shell starts; exits 1 with why on standard
 /// error when the argument is not a process id, the daemon did not confirm the start, or neither

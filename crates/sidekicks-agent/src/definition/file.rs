@@ -30,7 +30,7 @@ pub(super) const NEW_AGENT_FILE_MODE: u32 = 0o644;
 
 /// One agent file read into the record's shape: what its form holds, and `None` or empty for what
 /// it has no place for, which the record beside the file supplies.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AgentFileRecord {
     /// The name.
     pub name: ToolName,

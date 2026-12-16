@@ -190,8 +190,7 @@ async fn a_git_folder_that_is_gone_or_not_named_is_unavailable(
     } else {
         GitRunner::new(
             Spawner::new(tokio::runtime::Handle::current()).expect("the spawner thread starts"),
-            None,
-            Arc::from([]),
+            sidekicks_platforms::LoginEnvironment::fixed([]),
             GitLimits::DAEMON,
         )
     };
@@ -370,9 +369,13 @@ async fn port_over_a_leg(
     // The session is in no project, so its relaunch's leg attributes at no root.
     let (mcp_status, _subscriber, _first_observations) = open_test_tracker().await;
     let mcp_attribution = Arc::new(McpAttributionTable::default());
-    let mcp_store = McpBindingStore::new(writer, Arc::clone(&pool));
+    let mcp_store = McpBindingStore::new(Arc::clone(&writer), Arc::clone(&pool));
     let provider_accounts = Arc::new(PortRegistration::new("provider accounts"));
     let port = SessionDirectoryProviderPort::new(SessionDirectoryProviderPortDeps {
+        homes: sidekicks_provider::wsl::DistributionHomes::new(
+            Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts"),
+            writer,
+        ),
         resumed_runs: Arc::new(|_, _, _| unreachable!("this relaunch names no live runs")),
         pool: Arc::clone(&pool),
         read_damaged_from_sequence: Arc::new(|_: &SessionId| None),

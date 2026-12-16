@@ -111,6 +111,6 @@ pub async fn read_capped_body(
 }
 
 /// The app's name as one product token: a space would read as two.
-fn user_agent() -> String {
+pub fn user_agent() -> String {
     APP_DISPLAY_NAME.replace(' ', "-")
 }

@@ -3,7 +3,7 @@
 
 use std::sync::Arc;
 
-use crate::binding::{declared_root, root_folder};
+use crate::binding::declared_root;
 use crate::client::connection::McpServerConnection;
 use crate::client::connection::standing::{McpConnectionAbsence, McpStandingConnection};
 use crate::command_receipts::read_step_receipt;
@@ -61,7 +61,7 @@ impl McpStepToolCaller {
         reads: Arc<DatabaseReadPool>,
         sign_ins: Arc<SignInService>,
         spawner: Spawner,
-        environment: Arc<[(String, String)]>,
+        environment: sidekicks_platforms::LoginEnvironment,
     ) -> Arc<dyn StepToolCaller> {
         let providers = inventory.providers();
         let descriptors = providers
@@ -145,7 +145,7 @@ struct WorkflowTools {
     reads: Arc<DatabaseReadPool>,
     sign_ins: Arc<SignInService>,
     spawner: Spawner,
-    environment: Arc<[(String, String)]>,
+    environment: sidekicks_platforms::LoginEnvironment,
     reserved: ReservedEnvironmentNames,
     openings: KeyedLock<(SessionId, String)>,
 }
@@ -161,13 +161,21 @@ impl WorkflowTools {
             .await;
         let standing = client.standing_connection(call.session_id, &call.server);
         let _tracked = standing.track();
+        let distribution = sidekicks_workspace::wsl::distribution_place(target.place);
         if standing.is_closed() || standing.is_stopping() {
             return Ok(());
         }
         if let Some(connection) = standing.current()
             && !connection.service.is_closed()
         {
-            if connection.scope.binding.as_ref() != Some(binding) {
+            if connection.scope.binding.as_ref() != Some(binding)
+                || connection
+                    .scope
+                    .distribution
+                    .as_ref()
+                    .map(|(place, _)| place)
+                    != distribution
+            {
                 return Err(
                     "A different MCP binding is active under this name in the session.".into(),
                 );
@@ -176,22 +184,39 @@ impl WorkflowTools {
         }
         let providers = self.inventory.providers();
         let driver = providers.lookup(binding.provider())?;
+        let descriptor = providers.descriptor(binding.provider())?;
+        let guest = match distribution {
+            Some(place) => Some(Arc::new(
+                sidekicks_provider::wsl::prepare_home(&self.spawner, place, descriptor, None)
+                    .await?,
+            )),
+            None => None,
+        };
+        let native;
+        let (base, rules) = match &guest {
+            Some(guest) => (guest.environment.as_slice(), PathRules::Posix),
+            None => {
+                native = self.environment.snapshot();
+                (native.as_ref(), PathRules::NATIVE)
+            }
+        };
         let environment = build_conversation_command_environment(&ProviderEnvironmentRequest {
             session: SessionEnvironment {
-                base: &self.environment,
+                base,
                 every_project_rows: &[],
                 project_rows: target.environment_rows,
                 reserved_names: &self.reserved,
-                rules: PathRules::NATIVE,
+                rules,
             },
-            descriptor: providers.descriptor(binding.provider())?,
+            descriptor,
             deny_env_vars: &[],
             credential_homes: &[],
         })?;
         let reach = driver
             .read_mcp_server_reach(McpServerLaunch {
                 binding: binding.clone(),
-                root_folder: declared_root(binding).as_ref().map(root_folder),
+                root_folder: declared_root(binding).map(|root| root.path.as_str().into()),
+                guest,
                 working_folder: target.working_folder.to_owned(),
                 environment,
             })

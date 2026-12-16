@@ -74,6 +74,7 @@ use crate::transcript::turn_attribution::{RunTurnReads, TurnAttributionError};
 mod continued_lead;
 mod ending;
 pub mod errors;
+mod goal;
 mod host;
 mod interrupt_hands;
 mod limits;
@@ -109,8 +110,8 @@ pub(crate) mod usage_tallies;
 /// helper was dispatched beneath, a turn start's reads of the message that opened it and of where
 /// its run stands (the run's rollbacks, and its turn starts and steers), a late row's reads of
 /// the tool call it closes, of its run's superseded turns and of its binding, and a session-long
-/// reroute's read of the session's lead.
-pub const RUN_ENGINE_STATEMENT_CAPACITY: usize = 36 + RUN_AGENT_STATEMENT_CAPACITY;
+/// reroute's read of the session's lead and the last goal of an addressed agent.
+pub const RUN_ENGINE_STATEMENT_CAPACITY: usize = 37 + RUN_AGENT_STATEMENT_CAPACITY;
 
 // Reads of a live run before a guarded append gives up on a run that keeps moving under it.
 const LIVE_APPEND_ATTEMPTS: usize = 3;

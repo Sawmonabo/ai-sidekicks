@@ -8,7 +8,7 @@ use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
 /// network decline, for the session or in the project's own rule file. `subject` is the words the
 /// card named, of the kind of action the ask was: a command's program and first subcommand, a
 /// file's path, a host, or a tool's name.
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ProviderAskRule {
     /// The rule's reach.
     pub kind: RememberedScopeKind,

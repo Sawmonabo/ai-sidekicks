@@ -1,15 +1,32 @@
 //! What a service's launch carries and leaves behind: its `-c` switches, the native command it
 //! runs and the log its lasting process writes.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use sidekicks_std::mutex_lock::lock;
 
 use crate::native_program::CodexNativeCommand;
 use crate::service::command_line::CodexHookCommands;
+use crate::service::home::CodexServiceKind;
 use crate::service::supervisor::CodexService;
 
 impl CodexService {
+    /// Only a transient credential operation uses a Windows home from a distribution. Every
+    /// other guest service has a home on the distribution's disk.
+    pub(crate) fn uses_mounted_home(&self) -> bool {
+        self.dependencies.guest.is_some()
+            && self
+                .home
+                .codex_home
+                .starts_with(&self.dependencies.data_folder)
+            && self.kind() == CodexServiceKind::Transient
+    }
+
+    /// The address plain terminal clients use, in the system that runs this service.
+    pub(crate) fn home_socket_path(&self) -> &Path {
+        &self.socket.home_socket
+    }
+
     /// The `-c` switches a launch of the service carries past the ones every service shares: the
     /// driver's, then the service's own, so its own win where both set a key.
     pub(crate) fn launch_config_overrides(&self) -> Vec<String> {

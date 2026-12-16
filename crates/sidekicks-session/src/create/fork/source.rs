@@ -21,9 +21,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_provider::driver::capabilities::DriverCapabilityFlag;
-use sidekicks_provider::runtime_binding::store::{
-    RuntimeBinding, read_newest_resumable_binding_on_provider,
-};
+use sidekicks_provider::runtime_binding::store::{RuntimeBinding, read_newest_binding_on_provider};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_store::events::session::read::{DamagedFromSequenceReader, SessionEventReads};
@@ -120,7 +118,7 @@ fn read_source(
     let lead = read_session_lead(reader, &id, read_bound)?.ok_or_else(|| session_not_found(&id))?;
     let runs = read_agent_run_ids(reader, &id, &lead.agent_id, read_bound)?;
     let binding =
-        read_newest_resumable_binding_on_provider(reader, &runs, &lead.binding.provider_name)?
+        read_newest_binding_on_provider(reader, &runs, &lead.binding.provider_name, true)?
             .ok_or_else(|| refused("The session has no conversation to fork"))?;
     let invalid = || {
         DomainError::new(

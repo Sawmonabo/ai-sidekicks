@@ -40,6 +40,9 @@ use sidekicks_workspace::git::worktree::rows::{
 
 use super::pending::{CLEAR_INDEX, PendingClear, PendingClearCause};
 use super::{SessionSweepFailure, SessionWorkingFolderError, SessionWorkingFolders, canonical};
+use sidekicks_contracts::place::Place;
+use sidekicks_store::database::statement::place_value;
+use sidekicks_store::database::stored_column::place_column;
 
 // Every pending move, with the mount of the session's own workspace it moves, whose row goes only
 // with its session or its managed mount's last holder.
@@ -47,7 +50,7 @@ const SELECT_EVERY_PENDING_SQL: &str =
     "SELECT session.id, session.pending_working_folder, workspace.repo_mount_id
    FROM sessions AS session
    JOIN workspaces AS workspace ON workspace.id = session.pending_working_folder_workspace_id
-  WHERE session.pending_working_folder IS NOT NULL";
+  WHERE session.pending_working_folder IS NOT NULL AND session.place IS @place";
 
 // The removed tree the session's own live workspace stands in, if any: a retired tree of its own
 // mount, or one not yet cleaned of another mount of its repository, which a detached project
@@ -63,7 +66,7 @@ static SELECT_REMOVED_TREE_OF_SESSION_SQL: LazyLock<String> = LazyLock::new(|| {
          OR (tree.cleaned_at IS NULL AND tree.repo_mount_id IN ({repository})))
   WHERE workspace.session_id = @session_id AND workspace.state <> '{archived}'
     AND workspace.workflow_run_id IS NULL
-    AND NOT EXISTS (SELECT 1 FROM worktrees AS live WHERE live.fs_root = tree.fs_root AND {live})
+    AND NOT EXISTS (SELECT 1 FROM worktrees AS live WHERE live.fs_root = tree.fs_root AND live.repo_mount_id IN ({repository}) AND {live})
   ORDER BY tree.updated_at DESC, tree.id DESC
   LIMIT 1",
         retired = <&'static str>::from(WorktreeState::Retired),
@@ -85,10 +88,23 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         sweep: &WorktreeSweep,
         held: Option<&WorkspacePreparationHold<'_>>,
     ) -> Result<(), SessionWorkingFolderError> {
-        let folder = canonical(Path::new(sweep.folder.as_str())).await?;
+        let mount_id = sweep.repo_mount_id;
+        let location = self
+            .reads
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, SessionWorkingFolderError>(
+                    reader
+                        .prepare_cached("SELECT place FROM repo_mounts WHERE id = ?")?
+                        .query_row([mount_id.text().as_str()], |row| place_column(row, 0))?,
+                )
+            })
+            .await?;
+        let place = location.as_ref();
+        let git = self.execution_roots.git();
+        let folder = canonical(git, place, Path::new(sweep.folder.as_str())).await?;
         let mut pending_sessions = BTreeMap::new();
-        for (session_id, pending, repo_mount_id) in self.read_every_pending().await? {
-            if canonical(&pending).await? == folder {
+        for (session_id, pending, repo_mount_id) in self.read_every_pending(place).await? {
+            if canonical(git, place, &pending).await? == folder {
                 pending_sessions.insert(session_id, repo_mount_id);
             }
         }
@@ -100,11 +116,13 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             {
                 continue;
             }
-            if canonical(&workspace.folder).await? == folder {
+            if canonical(git, place, &workspace.folder).await? == folder {
                 standing.push(workspace);
             }
         }
-        let bound = self.read_bound_in_tree(sweep, &folder, &standing).await?;
+        let bound = self
+            .read_bound_in_tree(sweep, place, &folder, &standing)
+            .await?;
 
         let mut outcomes = Vec::new();
         for workspace in standing {
@@ -118,6 +136,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             let swept = self
                 .sweep_session(
                     sweep,
+                    place,
                     &folder,
                     SweptOn {
                         session_id,
@@ -137,6 +156,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             let swept = self
                 .sweep_session(
                     sweep,
+                    place,
                     &folder,
                     SweptOn {
                         session_id,
@@ -197,6 +217,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
     async fn sweep_session(
         &self,
         sweep: &WorktreeSweep,
+        place: Option<&Place>,
         folder: &Path,
         swept_on: SweptOn,
         moved: Option<SweptMove<'_, '_>>,
@@ -205,13 +226,15 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         let is_moved = match moved {
             Some(moved) => {
                 if let Some(held) = moved.held {
-                    self.move_if_standing(held, moved.checkout, folder).await?
+                    self.move_if_standing(held, place, moved.checkout, folder)
+                        .await?
                 } else {
                     let hold = self
                         .execution_roots
                         .hold_preparation(moved.workspace_id)
                         .await;
-                    self.move_if_standing(&hold, moved.checkout, folder).await?
+                    self.move_if_standing(&hold, place, moved.checkout, folder)
+                        .await?
                 }
             }
             None => false,
@@ -220,7 +243,14 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         if is_pending_cleared {
             // The clear names the stored spelling, which the sweep matched by its resolved form.
             if let Some(Some(pending)) = self.read_pending(swept_on.session_id).await?
-                && canonical(Path::new(pending.path.as_str())).await?.as_path() == folder
+                && canonical(
+                    self.execution_roots.git(),
+                    place,
+                    Path::new(pending.path.as_str()),
+                )
+                .await?
+                .as_path()
+                    == folder
             {
                 clear = Some(PendingClear::of(
                     swept_on.session_id,
@@ -277,6 +307,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
     async fn read_bound_in_tree(
         &self,
         sweep: &WorktreeSweep,
+        place: Option<&Place>,
         folder: &Path,
         standing: &[StandingWorkspace],
     ) -> Result<BTreeSet<WorkspaceId>, SessionWorkingFolderError> {
@@ -294,7 +325,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         for run in runs {
             if standing_ids.contains(&run.workspace_id)
                 && run
-                    .is_in_tree(sweep.worktree_id, folder)
+                    .is_in_tree(self.execution_roots.git(), place, sweep.worktree_id, folder)
                     .await
                     .map_err(SessionWorkingFolderError::Folder)?
             {
@@ -308,12 +339,14 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
     /// workspace it moves.
     pub(super) async fn read_every_pending(
         &self,
+        place: Option<&Place>,
     ) -> Result<Vec<(SessionId, PathBuf, RepoMountId)>, SessionWorkingFolderError> {
+        let place = place_value(place);
         self.reads
             .read(ReadLength::Short, move |connection| {
                 Ok(connection
                     .prepare_cached(SELECT_EVERY_PENDING_SQL)?
-                    .query_map([], |row| {
+                    .query_map(named_params! {"@place":place}, |row| {
                         Ok((
                             text_column(row, 0, |text| SessionId::new(&text))?,
                             PathBuf::from(row.get::<_, String>(1)?),
@@ -343,6 +376,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
     async fn move_if_standing(
         &self,
         hold: &WorkspacePreparationHold<'_>,
+        place: Option<&Place>,
         checkout: &Path,
         folder: &Path,
     ) -> Result<bool, SessionWorkingFolderError> {
@@ -359,7 +393,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
         let Some(standing) = standing else {
             return Ok(false);
         };
-        if canonical(&standing).await? != folder {
+        if canonical(self.execution_roots.git(), place, &standing).await? != folder {
             return Ok(false);
         }
         self.execution_roots

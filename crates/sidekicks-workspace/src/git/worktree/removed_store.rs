@@ -22,8 +22,7 @@
 
 use std::collections::HashSet;
 use std::error::Error;
-use std::ffi::OsStr;
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
 use rusqlite::Connection;
@@ -56,6 +55,7 @@ use self::rows::{
 };
 use crate::git::process::GitRunner;
 use crate::git::worktree::claims::KeptCopyClaims;
+use crate::git::worktree::copies::{self, Row, Task, exchange};
 use crate::git::worktree::copy_progress::WorktreeCopiesUnderWay;
 use crate::git::worktree::errors::WorktreeRefusal;
 use crate::git::worktree::kept_copy::folder_move::FolderMoveTools;
@@ -64,20 +64,21 @@ use crate::git::worktree::kept_copy::{
     KeptCopyRowWrites, KeptCopyTools, KeptWorktreeState, RowWriteError, delete_kept_copy,
     measure_kept_copy,
 };
-use crate::git::worktree::naming::REMOVED_WORKTREES_FOLDER_NAME;
 use crate::git::worktree::path_holds::PathHolds;
 use crate::git::worktree::put_back::undo::undo_put_back;
 use crate::git::worktree::put_back::unmarked_names::remove_unmarked_names;
 use crate::git::worktree::put_back::{PutBackTools, UnsoundTreeError, require_sound_restored_tree};
 use crate::git::worktree::reads::common_folder_of_record;
-use crate::git::worktree::rows::WorktreeRow;
 use crate::git::worktree::service::{WorktreeRowsReadError, WorktreeService};
 use crate::git::worktree::stale_record::{StaleRecordTools, at, remove_stale_record_and_refs};
-use crate::git::worktree::tree_records::{hold_records, try_hold_records};
+use crate::git::worktree::tree_records::{hold_records_in, try_hold_records_in};
 use crate::git::worktree::unfinished_discards::{UnfinishedKeptWorktree, read_unfinished_discards};
 use crate::trust_envelope::components_equal;
+use crate::wsl::distribution_place;
 
-mod restore;
+mod folders;
+pub(crate) use folders::{is_kept_folder, kept_folder_for};
+pub(crate) mod restore;
 pub(crate) mod rows;
 #[cfg(test)]
 pub(crate) mod test_fixture;
@@ -132,7 +133,7 @@ impl From<RemovedWorktreeStoreError> for HandlerError {
 }
 
 impl RemovedWorktreeStoreError {
-    fn failed(failure: impl Error + Send + Sync + 'static) -> Self {
+    pub(crate) fn failed(failure: impl Error + Send + Sync + 'static) -> Self {
         Self::Failed(Box::new(failure))
     }
 
@@ -162,7 +163,7 @@ struct SizeOutOfRange {
 
 /// Lists, puts back and deletes the worktrees a discard kept.
 pub struct RemovedWorktreeStore {
-    deps: RemovedWorktreeStoreDeps,
+    pub(crate) deps: RemovedWorktreeStoreDeps,
     claims: KeptCopyClaims,
     // The size reads and the deletions of kept copies put back, which run after their call
     // answered.
@@ -173,23 +174,6 @@ pub struct RemovedWorktreeStore {
     // by a crash or a failed removal before the copy's first look, so each copy is read once a run.
     // A copy's id goes once its row does.
     stale_record_checked_ids: Mutex<HashSet<RemovedWorktreeId>>,
-}
-
-/// Where a tree's kept copy goes: `<project folder>/.removed/<name>-<removed id>/`.
-pub(crate) fn kept_folder_for(
-    worktree: &WorktreeRow,
-    removed_worktree_id: &RemovedWorktreeId,
-) -> PathBuf {
-    let fs_root = Path::new(worktree.fs_root.as_str());
-    let project_folder = fs_root
-        .parent()
-        .expect("a tree's folder sits inside its project's folder");
-    let name = fs_root
-        .file_name()
-        .expect("a tree's folder ends in its name");
-    project_folder
-        .join(REMOVED_WORKTREES_FOLDER_NAME)
-        .join(format!("{}-{removed_worktree_id}", name.to_string_lossy()))
 }
 
 impl RemovedWorktreeStore {
@@ -292,15 +276,16 @@ impl RemovedWorktreeStore {
             place,
             ..
         }) = mount
-            && tokio::fs::try_exists(&common_folder)
+            && copies::exists(&self.deps.git, place.as_ref(), &common_folder)
                 .await
                 .map_err(RemovedWorktreeStoreError::failed)?
         {
-            pins = Some((common_folder, place));
+            pins = Some(common_folder);
         }
         self.delete_kept_folder(
             &removed_worktree_id,
             Path::new(unfinished.kept_folder.as_str()),
+            unfinished.place.as_ref(),
             pins,
         )
         .await?;
@@ -324,6 +309,7 @@ impl RemovedWorktreeStore {
     ) -> Result<bool, RemovedWorktreeStoreError> {
         let _hold = self.deps.kept_copy_lock.acquire(removed_worktree_id).await;
         match self.find_row(removed_worktree_id).await? {
+            Some(kept) if !copies::is_available(&self.deps.git, kept.place.as_ref()) => Ok(false),
             Some(kept) => self.undo_interrupted_put_back(&kept).await,
             None => Ok(false),
         }
@@ -351,12 +337,18 @@ impl RemovedWorktreeStore {
         }
         let _hold = self.deps.kept_copy_lock.acquire(removed_worktree_id).await;
         if let Some(kept) = self.find_row(removed_worktree_id).await? {
+            if !copies::is_available(&self.deps.git, kept.place.as_ref()) {
+                return Ok(());
+            }
             // A creation holds the repository's records across its add and the person's checkout
             // hook, so this pass skips the copy rather than wait under its lock; the next retries.
             let common_folder = common_folder_of_kept(&kept);
-            let Some(records_hold) = try_hold_records(common_folder)
-                .await
-                .map_err(|failure| RemovedWorktreeStoreError::failed(at(common_folder)(failure)))?
+            let Some(records_hold) =
+                try_hold_records_in(&self.deps.git, kept.place.as_ref(), common_folder)
+                    .await
+                    .map_err(|failure| {
+                        RemovedWorktreeStoreError::failed(at(common_folder)(failure))
+                    })?
             else {
                 return Ok(());
             };
@@ -386,6 +378,9 @@ impl RemovedWorktreeStore {
         let Some(kept) = self.find_row(removed_worktree_id).await? else {
             return Ok(());
         };
+        if !copies::is_available(&self.deps.git, kept.place.as_ref()) {
+            return Ok(());
+        }
         let Some(restored_worktree_id) = kept.restored_worktree_id else {
             return Ok(());
         };
@@ -517,12 +512,22 @@ impl RemovedWorktreeStore {
         kept_folder: &Path,
     ) -> Result<(), RemovedWorktreeStoreError> {
         let _hold = self.deps.kept_copy_lock.acquire(*removed_worktree_id).await;
-        if self.find_row(*removed_worktree_id).await?.is_none() {
+        let Some(kept) = self.find_row(*removed_worktree_id).await? else {
             return Ok(());
-        }
-        let size_bytes = measure_kept_copy(kept_folder)
+        };
+        let size_bytes = if let Some(distribution) = distribution_place(kept.place.as_ref()) {
+            copies::request(
+                &self.deps.git,
+                distribution,
+                Task::Measure(kept_folder.into()),
+            )
             .await
-            .map_err(RemovedWorktreeStoreError::failed)?;
+            .map_err(RemovedWorktreeStoreError::failed)?
+        } else {
+            measure_kept_copy(kept_folder)
+                .await
+                .map_err(RemovedWorktreeStoreError::failed)?
+        };
         let size = SafeInt::new(size_bytes)
             .ok_or_else(|| RemovedWorktreeStoreError::failed(SizeOutOfRange { size_bytes }))?;
         self.write(vec![record_size_statement(removed_worktree_id, size)])
@@ -538,13 +543,31 @@ impl RemovedWorktreeStore {
         let Some(mark) = &kept.put_back_mark else {
             return Ok(false);
         };
-        undo_put_back(
-            self.put_back_tools(kept.place.as_ref()),
-            mark,
-            &put_back_copy(kept),
-        )
-        .await
-        .map_err(RemovedWorktreeStoreError::failed)?;
+        if let Some(distribution) = distribution_place(kept.place.as_ref()) {
+            let _records = hold_records_in(
+                &self.deps.git,
+                kept.place.as_ref(),
+                common_folder_of_kept(kept),
+            )
+            .await
+            .map_err(RemovedWorktreeStoreError::failed)?;
+            exchange::<()>(
+                self,
+                distribution,
+                Task::UndoRestore(mark.clone(), put_back_copy(kept)),
+                Row::ReadOnly,
+            )
+            .await
+            .map_err(RemovedWorktreeStoreError::failed)?;
+        } else {
+            undo_put_back(
+                self.put_back_tools(kept.place.as_ref()),
+                mark,
+                &put_back_copy(kept),
+            )
+            .await
+            .map_err(RemovedWorktreeStoreError::failed)?;
+        }
         self.write(vec![clear_put_back_mark_statement(
             &kept.removed_worktree_id,
         )])
@@ -564,6 +587,18 @@ impl RemovedWorktreeStore {
         else {
             return Ok(None);
         };
+        if let Some(distribution) = distribution_place(place.as_ref()) {
+            let result: Result<(), String> = copies::request(
+                &self.deps.git,
+                distribution,
+                Task::Verify(folder.as_str().into()),
+            )
+            .await
+            .map_err(RemovedWorktreeStoreError::failed)?;
+            return Ok(result
+                .err()
+                .map(|reason| (folder, UnsoundTreeError::Distribution(reason))));
+        }
         Ok(
             require_sound_restored_tree(&self.deps.git, place.as_ref(), Path::new(folder.as_str()))
                 .await
@@ -578,6 +613,9 @@ impl RemovedWorktreeStore {
         kept: &RemovedWorktreeRow,
         mount: &KeptCopyMount,
     ) -> Result<bool, RemovedWorktreeStoreError> {
+        if kept.place != mount.place {
+            return Ok(false);
+        }
         if kept.mount_id == mount.id {
             return Ok(true);
         }
@@ -588,16 +626,22 @@ impl RemovedWorktreeStore {
         Ok(kept_mount
             .and_then(|kept_mount| kept_mount.common_folder)
             .zip(mount.common_folder.as_ref())
-            .is_some_and(|(kept_common, common)| components_equal(&kept_common, common)))
+            .is_some_and(|(kept_common, common)| {
+                if distribution_place(kept.place.as_ref()).is_some() {
+                    kept_common.as_os_str() == common.as_os_str()
+                } else {
+                    components_equal(&kept_common, common)
+                }
+            }))
     }
 
-    // The repository the pins are in, by its git common folder, with its place: the mount the
+    // The repository the pins are in, by its git common folder, the mount the
     // tree was kept from, or the project's mount now when it holds the same repository; `None`
     // when neither is on disk, which leaves no pin.
     async fn find_pin_repository(
         &self,
         kept: &RemovedWorktreeRow,
-    ) -> Result<Option<(PathBuf, Option<Place>)>, RemovedWorktreeStoreError> {
+    ) -> Result<Option<PathBuf>, RemovedWorktreeStoreError> {
         let (kept_mount_id, project_id) = (kept.mount_id, kept.project_id);
         let mounts = self
             .read(move |connection| {
@@ -614,11 +658,11 @@ impl RemovedWorktreeStore {
             let Some(common_folder) = mount.common_folder else {
                 continue;
             };
-            if tokio::fs::try_exists(&common_folder)
+            if copies::exists(&self.deps.git, mount.place.as_ref(), &common_folder)
                 .await
                 .map_err(RemovedWorktreeStoreError::failed)?
             {
-                return Ok(Some((common_folder, mount.place)));
+                return Ok(Some(common_folder));
             }
         }
         Ok(None)
@@ -632,7 +676,7 @@ impl RemovedWorktreeStore {
         kept: &RemovedWorktreeRow,
     ) -> Result<(), RemovedWorktreeStoreError> {
         let common_folder = common_folder_of_kept(kept);
-        let records_hold = hold_records(common_folder)
+        let records_hold = hold_records_in(&self.deps.git, kept.place.as_ref(), common_folder)
             .await
             .map_err(|failure| RemovedWorktreeStoreError::failed(at(common_folder)(failure)))?;
         self.remove_stale_record(kept, &records_hold).await?;
@@ -641,6 +685,7 @@ impl RemovedWorktreeStore {
         self.delete_kept_folder(
             &kept.removed_worktree_id,
             Path::new(kept.kept_path.as_str()),
+            kept.place.as_ref(),
             pins,
         )
         .await?;
@@ -657,29 +702,28 @@ impl RemovedWorktreeStore {
         &self,
         removed_worktree_id: &RemovedWorktreeId,
         kept_folder: &Path,
-        pins: Option<(PathBuf, Option<Place>)>,
+        place: Option<&Place>,
+        pins: Option<PathBuf>,
     ) -> Result<(), RemovedWorktreeStoreError> {
-        let is_kept_folder = kept_folder
-            .strip_prefix(&self.deps.worktrees_folder)
-            .is_ok_and(|relative| {
-                let parts = relative.components().collect::<Vec<_>>();
-                parts.len() == 3
-                    && parts
-                        .iter()
-                        .all(|part| matches!(part, Component::Normal(_)))
-                    && parts[1] == Component::Normal(OsStr::new(REMOVED_WORKTREES_FOLDER_NAME))
-            });
-        if !is_kept_folder {
+        if let Some(distribution) = distribution_place(place) {
+            return copies::request(
+                &self.deps.git,
+                distribution,
+                Task::Delete(kept_folder.into(), pins, *removed_worktree_id),
+            )
+            .await
+            .map_err(RemovedWorktreeStoreError::failed);
+        }
+        if !is_kept_folder(&self.deps.worktrees_folder, kept_folder) {
             return Err(RemovedWorktreeStoreError::failed(NotAKeptFolder {
                 removed_worktree_id: *removed_worktree_id,
             }));
         }
-        let (common_folder, place) = pins.unzip();
         delete_kept_copy(
             &self.deps.git,
-            place.flatten().as_ref(),
+            place,
             kept_folder,
-            common_folder.as_deref(),
+            pins.as_deref(),
             removed_worktree_id,
         )
         .await
@@ -694,6 +738,17 @@ impl RemovedWorktreeStore {
         kept: &RemovedWorktreeRow,
         records_hold: &KeyHold<'static, PathBuf>,
     ) -> Result<(), RemovedWorktreeStoreError> {
+        if let Some(distribution) = distribution_place(kept.place.as_ref()) {
+            let task = Task::RemoveStale {
+                kept: kept.kept_path.as_str().into(),
+                record: kept.record_folder.as_str().into(),
+                original: kept.original_path.as_str().into(),
+                clear_names: true,
+            };
+            return exchange(self, distribution, task, Row::ReadOnly)
+                .await
+                .map_err(RemovedWorktreeStoreError::failed);
+        }
         let tools = StaleRecordTools {
             claims: &self.claims,
             names_in_use: &self.deps.names_in_use,

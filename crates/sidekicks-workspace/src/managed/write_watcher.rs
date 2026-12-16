@@ -32,6 +32,7 @@ use std::time::SystemTime;
 use futures::future::BoxFuture;
 use lru::LruCache;
 use notify::{RecommendedWatcher, Watcher};
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::{EntryIdentity, entry_identity};
 use sidekicks_std::file::bounded_read::run_on_own_thread;
@@ -57,7 +58,7 @@ const RECENT_REPORTED_PATH_LIMIT: NonZeroUsize =
 pub trait ManagedWritesWatermark: Send + Sync {
     /// Stores `instant`, before which every write a chat made has been recorded; a failure is the
     /// keeper's to log, since the next start then walks from the instant stored before.
-    fn store(&self, instant: SystemTime) -> BoxFuture<'_, ()>;
+    fn store(&self, distribution: Option<WslPlace>, instant: SystemTime) -> BoxFuture<'_, ()>;
 }
 
 /// What the managed workspaces watch sends its reader, in the order it found them.
@@ -67,12 +68,15 @@ pub enum ManagedWorkspaceReport {
     Write(ManagedWorkspaceWrite),
     /// The watch's walk for the writes it had missed has sent every write changed before this
     /// instant ahead of it, so once those are recorded the next start may walk from here.
-    CaughtUp(SystemTime),
+    CaughtUp(Option<WslPlace>, SystemTime),
 }
 
 /// One write a chat made in its managed workspace.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ManagedWorkspaceWrite {
+    /// The distribution that reported this write, set from the connection it arrived on.
+    #[serde(skip)]
+    pub distribution: Option<WslPlace>,
     /// The chat the written folder is made for, whose id names it; any chat holding the folder
     /// may have written it.
     pub session_id: SessionId,
@@ -83,7 +87,7 @@ pub struct ManagedWorkspaceWrite {
 }
 
 /// What a chat wrote: a file, or a folder it made.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ManagedWorkspaceWriteKind {
     /// A file's content or modified time moved.
     File,
@@ -248,7 +252,7 @@ async fn report_writes<W: Watcher + Send + 'static>(
                 if !is_caught_up && sent_before > missed_since {
                     is_caught_up = true;
                     if reports
-                        .send(ManagedWorkspaceReport::CaughtUp(sent_before))
+                        .send(ManagedWorkspaceReport::CaughtUp(None, sent_before))
                         .await
                         .is_err()
                     {
@@ -359,6 +363,7 @@ impl WriteReporter {
             }
             self.recent.put(candidate.path, signature);
             let write = ManagedWorkspaceWrite {
+                distribution: None,
                 session_id: candidate.session_id,
                 relative_path: candidate.relative_path,
                 kind,
@@ -485,7 +490,7 @@ mod tests {
         loop {
             match reports.recv().await? {
                 ManagedWorkspaceReport::Write(write) => return Some(write),
-                ManagedWorkspaceReport::CaughtUp(_) => {}
+                ManagedWorkspaceReport::CaughtUp(..) => {}
             }
         }
     }
@@ -501,6 +506,7 @@ mod tests {
 
     fn write(relative_path: &str, kind: ManagedWorkspaceWriteKind) -> ManagedWorkspaceWrite {
         ManagedWorkspaceWrite {
+            distribution: None,
             session_id: sidekicks_contracts::session::id::SessionId::new(SESSION)
                 .expect("a session id"),
             relative_path: PathBuf::from(relative_path),

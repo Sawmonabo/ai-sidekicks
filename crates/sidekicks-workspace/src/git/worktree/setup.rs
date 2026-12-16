@@ -41,8 +41,8 @@ use tokio::time::Instant;
 
 use self::closing_folders::tree_key_of;
 use self::steps::{
-    CardStep, RunningCommand, SetupCommand, StepAction, StepOutcome, copy_setup_file,
-    keep_succeeded_steps, output_text, project_steps_of, run_command, step_error,
+    CardStep, RunningCommand, StepAction, StepOutcome, keep_succeeded_steps, output_text,
+    project_steps_of, step_error,
 };
 use crate::git::process::{GitCall, GitRunner, SHUTDOWN_STOP_GRACE, in_folder};
 use crate::git::worktree::errors::WorktreeRefusal;
@@ -50,6 +50,7 @@ use crate::git::worktree::path_holds::PathHolds;
 use crate::git::worktree::watch::{WatchHold, WatchTarget, WorkingFolderWatcher};
 
 mod closing_folders;
+pub(crate) mod distribution;
 mod steps;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_runner;
@@ -133,11 +134,12 @@ pub trait WorktreeSetupSources: Send + Sync {
         worktree_id: &'a WorktreeId,
     ) -> BoxFuture<'a, Result<ProjectSetup, WorktreeSetupError>>;
 
-    /// The whole environment a command in `worktree_id`'s tree starts with, its project's own rows
-    /// included. Fails with `Read`.
+    /// A command's environment, excluding the login environment when the distribution supplies
+    /// it. Fails with `Read` if the project or machine settings cannot be read.
     fn read_command_environment<'a>(
         &'a self,
         worktree_id: &'a WorktreeId,
+        place: Option<&'a Place>,
     ) -> BoxFuture<'a, Result<Vec<(String, String)>, WorktreeSetupError>>;
 }
 
@@ -420,9 +422,11 @@ impl<W: Watcher + Send + 'static> WorktreeSetupRunner<W> {
             .require_card(&worktree_id)?
             .made
             .as_ref()
-            .map(|made| made.tree_path.clone());
+            .map(|made| (made.place.clone(), made.tree_path.clone()));
         let tree_key = match tree_path {
-            Some(tree_path) => Some(tree_key_of(&tree_path).await),
+            Some((place, tree_path)) => {
+                Some(tree_key_of(&self.shared.deps.git, place.as_ref(), &tree_path).await)
+            }
             None => None,
         };
         let (retry, card_id, made) = {
@@ -645,7 +649,7 @@ impl<W: Watcher + Send + 'static> RunnerShared<W> {
         made: &MadeWorktree,
         first_index: usize,
     ) -> WorktreeSetupStatus {
-        let tree_key = tree_key_of(&made.tree_path).await;
+        let tree_key = tree_key_of(&self.deps.git, made.place.as_ref(), &made.tree_path).await;
         let mut index = first_index;
         loop {
             let (action, step_done) = {
@@ -720,7 +724,7 @@ impl<W: Watcher + Send + 'static> RunnerShared<W> {
             // steps it reads in place of a failed read, so neither runs here.
             StepAction::MakeTree | StepAction::ReadProjectSteps => StepOutcome::succeeded(),
             StepAction::Copy { path } => {
-                copy_setup_file(&made.repository_root, &made.tree_path, &path).await
+                distribution::copy_file(&self.deps.spawner, made, path).await
             }
             StepAction::Command { line, time_limit } => {
                 self.run_command_step(
@@ -735,65 +739,6 @@ impl<W: Watcher + Send + 'static> RunnerShared<W> {
             }
             StepAction::Warm => self.warm(worktree_id, card_id, made).await,
         }
-    }
-
-    async fn run_command_step(
-        &self,
-        worktree_id: WorktreeId,
-        card_id: u64,
-        made: &MadeWorktree,
-        line: &str,
-        time_limit: Option<Duration>,
-        tree_key: &Path,
-    ) -> StepOutcome {
-        let environment = match self
-            .deps
-            .sources
-            .read_command_environment(&worktree_id)
-            .await
-        {
-            Ok(environment) => environment,
-            Err(error) => return StepOutcome::failed(describe_error(&error)),
-        };
-        let shell = match self.command_shell() {
-            Ok(shell) => shell,
-            Err(error) => return StepOutcome::failed(format!("{SHELL_UNREAD_REASON}: {error}")),
-        };
-        // Kept on the card before it starts, so the stop and a removal reach it from its start.
-        let running = {
-            let mut state = self.lock();
-            if state.is_stopped {
-                return StepOutcome::failed(STOPPED_END_REASON);
-            }
-            if state.closing_folders.is_held_within(tree_key) {
-                return StepOutcome::failed(REMOVED_END_REASON);
-            }
-            let Some(card) = state.held_card(&worktree_id, card_id) else {
-                return StepOutcome::failed(REMOVED_END_REASON);
-            };
-            Arc::clone(card.running_command.insert(Arc::new(RunningCommand::new())))
-        };
-        let outcome = run_command(
-            SetupCommand {
-                spawner: &self.deps.spawner,
-                shell,
-                line,
-                tree: &made.tree_path,
-                environment,
-                time_limit,
-            },
-            &running,
-        )
-        .await;
-        if let Some(card) = self.lock().held_card(&worktree_id, card_id)
-            && card
-                .running_command
-                .as_ref()
-                .is_some_and(|held| Arc::ptr_eq(held, &running))
-        {
-            card.running_command = None;
-        }
-        outcome
     }
 
     // One `git status` in the tree, then the tree's watches held until the run ends; a card

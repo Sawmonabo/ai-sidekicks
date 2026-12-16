@@ -1,8 +1,11 @@
 //! One approved path and one atomic replacement per item. The opened parent directory
 //! stays pinned during the copy, including when it takes several reads of a large artifact.
 
+use crate::wsl::{self, Request};
+use sidekicks_platforms::wsl::WslStream;
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+use tokio::io::AsyncWriteExt as _;
 
 use serde_json::{Value, json};
 use sidekicks_contracts::artifacts::id::ArtifactId;
@@ -45,13 +48,25 @@ async fn write(context: &StepContext, params: &Parameters, mut item: WorkflowIte
     if requested.file_name().is_none() {
         return Err(failed("Choose a file to write."));
     }
-    let checkout = resolve_real_path(&context.working_folder)
-        .await
-        .map_err(failed)?;
-    let target = resolve_real_location(&checkout.join(requested))
-        .await
-        .map_err(failed)?;
-    approve(context, &checkout, &target).await?;
+    let mut guest = wsl::open(context, Request::Write).await.map_err(failed)?;
+    let destination = if let Some(stream) = &mut guest {
+        stream
+            .reply(&(&context.working_folder, requested))
+            .await
+            .map_err(failed)?;
+        stream.read_reply().await.map_err(failed)?
+    } else {
+        Destination::resolve(&context.working_folder, requested)
+            .await
+            .map_err(failed)?
+    };
+    context
+        .approve(StepAction::FileWrite {
+            target: destination.target.clone(),
+            is_inside: destination.is_inside,
+            changes_git: destination.changes_git,
+        })
+        .await?;
     check_running(context)?;
 
     let contents = if let Some(source) = params
@@ -71,12 +86,18 @@ async fn write(context: &StepContext, params: &Parameters, mut item: WorkflowIte
             .ok_or_else(|| failed("A body or binary field is required."))?;
         Contents::Text(rendered(body))
     };
-    let cancel = context.cancel.clone();
-    let destination = target.clone();
-    tokio::task::spawn_blocking(move || replace(&checkout, &destination, contents, &cancel))
-        .await
-        .map_err(failed)?
-        .map_err(failed)?;
+    let target = destination.target.clone();
+    if let Some(mut stream) = guest.take() {
+        tokio::select! {
+            ()=context.cancel.cancelled()=>return Err(failed("The write was canceled.")),
+            result=send(&mut stream,contents)=>result.map_err(failed)?,
+        }
+    } else {
+        destination
+            .write(contents, context.cancel.clone())
+            .await
+            .map_err(failed)?;
+    }
     context.record_file_write(&target);
     if !item.json.0.is_object() {
         item.json.0 = json!({"data": item.json.0.take()});
@@ -99,16 +120,74 @@ fn attachment(item: &WorkflowItem, source: &Value) -> Result<ArtifactId, StepFai
         .map_err(failed)
 }
 
-async fn approve(context: &StepContext, checkout: &Path, target: &Path) -> Result<(), StepFailure> {
-    let git_folder = resolve_real_location(&checkout.join(".git"))
-        .await
-        .map_err(failed)?;
-    context
-        .approve(StepAction::FileWrite {
-            target: target.to_owned(),
-            checkout_root: checkout.to_owned(),
-            git_folder,
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Destination {
+    checkout: PathBuf,
+    target: PathBuf,
+    is_inside: bool,
+    changes_git: bool,
+}
+
+impl Destination {
+    async fn resolve(working: &Path, requested: &Path) -> io::Result<Self> {
+        let checkout = resolve_real_path(working).await?;
+        let target = resolve_real_location(&checkout.join(requested)).await?;
+        let git = resolve_real_location(&checkout.join(".git")).await?;
+        Ok(Self {
+            is_inside: target.starts_with(&checkout),
+            changes_git: target.starts_with(git.join("hooks"))
+                || target.starts_with(git.join("config")),
+            target,
+            checkout,
         })
+    }
+
+    async fn write(self, contents: Contents, cancel: CancellationToken) -> io::Result<()> {
+        tokio::task::spawn_blocking(move || {
+            replace(&self.checkout, &self.target, contents, &cancel)
+        })
+        .await
+        .map_err(io::Error::other)?
+    }
+}
+
+async fn send(stream: &mut WslStream, contents: Contents) -> io::Result<()> {
+    match contents {
+        Contents::Text(text) => {
+            stream.reply(&text.len()).await?;
+            stream.write_all(text.as_bytes()).await?;
+        }
+        Contents::Attachment(mut source) => {
+            stream.reply(&source.size).await?;
+            if tokio::io::copy(&mut source.reader, stream).await? != source.size {
+                return Err(io::Error::other("The attachment changed during the write."));
+            }
+        }
+    }
+    // EOF follows a successful integrity check. Dropping this request sooner aborts the copy.
+    stream.shutdown().await?;
+    stream
+        .read_reply::<Result<(), String>>()
+        .await?
+        .map_err(io::Error::other)
+}
+
+/// Resolves the canonical paths here, and pins the approved destination during the copy.
+pub(crate) async fn serve(mut stream: WslStream) -> io::Result<()> {
+    let (folder, requested): (PathBuf, PathBuf) = stream.read_reply().await?;
+    let destination = Destination::resolve(&folder, &requested).await?;
+    stream.reply(&destination).await?;
+    let size = stream.read_reply().await?;
+    let (reader, mut writer) = stream.split();
+    let source = ArtifactStream {
+        size,
+        reader: Box::new(reader),
+    };
+    let result = destination
+        .write(Contents::Attachment(source), CancellationToken::new())
+        .await;
+    writer
+        .reply(&result.map_err(|error| error.to_string()))
         .await
 }
 

@@ -122,6 +122,7 @@ impl CodexDriver {
         connection: &CodexAppServerConnection,
         request: &ConversationRead,
     ) -> Result<Vec<ImportedTurn>, CodexError> {
+        let shells = self.shells.snapshot();
         let mut turns = Vec::new();
         let mut cursor = None;
         let mut cursors = CodexPageCursors::default();
@@ -161,7 +162,7 @@ impl CodexDriver {
                             turn.prompt(MessageText::new(words).map_err(internal)?, at.clone());
                         }
                     } else {
-                        let rows = recorded_codex_item(&item, &run, &self.line_shells)
+                        let rows = recorded_codex_item(&item, &run, &shells.line_shells)
                             .map_err(CodexError::Driver)?;
                         for row in rows {
                             turn.record(row, None);

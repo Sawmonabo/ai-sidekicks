@@ -161,7 +161,13 @@ impl SessionSpawnContextResolver for FolderContexts {
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn std::error::Error + Send + Sync>>> {
-        self.resolve_agent_spawn_context(session_id, provider_account_id, self.work.clone(), None)
+        self.resolve_agent_spawn_context(
+            session_id,
+            provider_account_id,
+            self.work.clone(),
+            None,
+            None,
+        )
     }
 
     fn resolve_agent_spawn_context(
@@ -170,10 +176,12 @@ impl SessionSpawnContextResolver for FolderContexts {
         provider_account_id: ProviderAccountId,
         working_directory: PathBuf,
         git_common_folder: Option<PathBuf>,
+        _workspace: Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentWorkspace>>,
     ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn std::error::Error + Send + Sync>>> {
         let account_folders = self.folders_of(&provider_account_id);
         async move {
             Ok(SessionSpawnContext {
+                guest: None,
                 working_directory,
                 git_common_folder,
                 every_project_rows: Vec::new(),
@@ -372,7 +380,10 @@ impl ScriptedDriver {
             provider_scratch_folder: folder.path().join("scratch"),
             home_folder: home.clone(),
             // Claude Code's home in every composed environment is the fixture's own.
-            base_environment: Arc::from([("HOME".to_owned(), home.display().to_string())]),
+            base_environment: sidekicks_platforms::LoginEnvironment::fixed([(
+                "HOME".to_owned(),
+                home.display().to_string(),
+            )]),
             execution_postures: Arc::new(ExecutionPostureService::new(
                 &home,
                 folder.path().join("session-token"),

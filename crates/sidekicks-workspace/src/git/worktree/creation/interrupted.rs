@@ -25,6 +25,7 @@ use sidekicks_contracts::worktree::lifecycle::{WorktreeId, WorktreeState};
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::stored_column::text_column;
 
+use super::disk::{find_record_being_added, has_record_naming};
 use super::undo::{
     delete_branch_left_at_base, delete_new_branch, remove_tree_being_added,
     remove_tree_without_git, remove_unrecorded_tree,
@@ -32,9 +33,7 @@ use super::undo::{
 use super::{WorktreeCreationError, WorktreeCreator, mark_failed_statement};
 use crate::git::process::read_git_common_folder;
 use crate::git::worktree::service::{RecordRetirementOptions, WorktreeServiceError};
-use crate::git::worktree::tree_records::{
-    RecordBeingAdded, find_record_being_added, has_record_naming,
-};
+use crate::git::worktree::tree_records::RecordBeingAdded;
 
 static SELECT_CREATING_WORKTREES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -120,12 +119,15 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
         worktree_id: &WorktreeId,
     ) -> Vec<Box<dyn Error + Send + Sync>> {
         let worktrees = &self.deps.worktrees;
-        let row = match worktrees.require_worktree_at_place(worktree_id).await {
-            Ok((row, _place)) => row,
+        let (row, place) = match worktrees.require_worktree_at_place(worktree_id).await {
+            Ok(row) => row,
             Err(failure) => return vec![failure.into()],
         };
         let folder = PathBuf::from(row.fs_root.as_str());
-        let is_present = match tokio::fs::try_exists(&folder).await {
+        let is_present = match crate::wsl::entry_kind(&self.deps.git, place.as_ref(), &folder)
+            .await
+            .map(|kind| kind.is_some())
+        {
             Ok(is_present) => is_present,
             Err(failure) => return vec![failure.into()],
         };
@@ -142,21 +144,23 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                     Ok(common_folder) => common_folder,
                     Err(failure) => return vec![failure.into()],
                 };
-            let is_named = match has_record_naming(&common_folder, &folder).await {
-                Ok(is_named) => is_named,
-                Err(failure) => return vec![failure.into()],
-            };
+            let is_named =
+                match has_record_naming(&self.deps.git, place, &common_folder, &folder).await {
+                    Ok(is_named) => is_named,
+                    Err(failure) => return vec![failure.into()],
+                };
             let being_added = if is_named {
                 RecordBeingAdded::Absent
             } else {
-                match find_record_being_added(&common_folder, &folder).await {
+                match find_record_being_added(&self.deps.git, place, &common_folder, &folder).await
+                {
                     Ok(being_added) => being_added,
                     Err(failure) => return vec![failure.into()],
                 }
             };
             let mut failures = match &being_added {
                 RecordBeingAdded::Found(record_folder) => {
-                    remove_tree_being_added(&folder, record_folder).await
+                    remove_tree_being_added(&self.deps.git, place, &folder, record_folder).await
                 }
                 RecordBeingAdded::Absent if is_named => {
                     remove_unrecorded_tree(&self.deps.git, place, repository, &folder).await
@@ -190,13 +194,17 @@ impl<W: Watcher + Send + 'static> WorktreeCreator<W> {
                     Ok(common_folder) => common_folder,
                     Err(failure) => return vec![failure.into()],
                 };
-            let being_added = match find_record_being_added(&common_folder, &folder).await {
-                Ok(being_added) => being_added,
-                Err(failure) => return vec![failure.into()],
-            };
+            let being_added =
+                match find_record_being_added(&self.deps.git, place, &common_folder, &folder).await
+                {
+                    Ok(being_added) => being_added,
+                    Err(failure) => return vec![failure.into()],
+                };
             let failures = match &being_added {
                 RecordBeingAdded::Found(record_folder) => {
-                    let mut failures = remove_tree_being_added(&folder, record_folder).await;
+                    let mut failures =
+                        remove_tree_being_added(&self.deps.git, place, &folder, record_folder)
+                            .await;
                     failures.extend(
                         delete_new_branch(
                             &self.deps.git,

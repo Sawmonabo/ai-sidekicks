@@ -26,7 +26,6 @@ use super::{ClaudePersonConfigFiles, SERVERS_FILE, is_refused};
 use crate::lifecycle::ClaudeDriver;
 use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::settings_file::ClaudeSettingsReadError;
-use crate::spawn::launch::installed_build::resolve_claude_build;
 use crate::spawn::one_shot_command::{
     CLAUDE_MCP_WRITE_TIMEOUT, ClaudeCommandInput, ClaudeOneShotError, run_claude_one_shot,
 };
@@ -81,12 +80,17 @@ struct ClaudeMcpCommand<'write> {
 impl ClaudeDriver {
     /// The person's own Claude Code config files and the person's config folder for Claude Code,
     /// where every binding's entry is read.
-    pub(crate) async fn resolve_mcp_entry_places(&self) -> (ClaudePersonConfigFiles, PathBuf) {
-        let sources = &self.sources;
-        let person =
-            ClaudePersonConfigFiles::resolve(&sources.base_environment, &sources.home_folder).await;
-        let plugin_home = sources.plugin_folder();
-        (person, plugin_home)
+    pub(crate) async fn mcp_config_in(
+        &self,
+        guest: Option<&sidekicks_provider::wsl::GuestHome>,
+    ) -> (ClaudePersonConfigFiles, PathBuf) {
+        let person = ClaudePersonConfigFiles::for_process(&self.sources, guest).await;
+        let plugins = person
+            .user_settings
+            .parent()
+            .expect("settings are in a config folder")
+            .to_owned();
+        (person, plugins)
     }
 
     /// What Claude Code's config holds for `binding`, read from the person's own files and the
@@ -96,7 +100,21 @@ impl ClaudeDriver {
         &self,
         binding: &McpServerBindingRef,
     ) -> Result<McpServerObserved, DriverError> {
-        let (person, plugin_home) = self.resolve_mcp_entry_places().await;
+        let guest =
+            match sidekicks_provider::driver::mcp_server::read::binding_distribution(binding) {
+                Some(place) => Some(
+                    sidekicks_provider::wsl::prepare_home(
+                        &self.sources.spawner,
+                        place,
+                        &crate::DESCRIPTOR,
+                        None,
+                    )
+                    .await
+                    .map_err(|error| DriverError::Internal(Box::new(error)))?,
+                ),
+                None => None,
+            };
+        let (person, plugin_home) = self.mcp_config_in(guest.as_ref()).await;
         observe_claude_mcp_server(&person, &plugin_home, binding)
             .await
             .map_err(|error| {
@@ -139,12 +157,34 @@ impl ClaudeDriver {
             }
         };
         let sources = &self.sources;
-        let executable = match resolve_claude_build(
-            &sources.command_search,
-            &sources.home_folder,
-            sources.base_environment.to_vec(),
-        )
-        .await
+        let guest = match sidekicks_provider::driver::mcp_server::read::binding_distribution(
+            &binding.binding(),
+        ) {
+            Some(place) => match sidekicks_provider::wsl::prepare_home(
+                &sources.spawner,
+                place,
+                &crate::DESCRIPTOR,
+                None,
+            )
+            .await
+            {
+                Ok(home) => Some(std::sync::Arc::new(home)),
+                Err(error) => return refused_by_daemon(UNWRITTEN_CONTEXT, &error),
+            },
+            None => None,
+        };
+        let executable = match self
+            .launcher
+            .resolve_session_build(
+                &sources.command_search,
+                &sources.home_folder,
+                guest.as_ref(),
+                guest.as_ref().map_or_else(
+                    || sources.base_environment.snapshot().to_vec(),
+                    |home| home.environment.clone(),
+                ),
+            )
+            .await
         {
             Ok(executable) => executable,
             Err(error) => return refused_by_daemon(UNWRITTEN_CONTEXT, &error),
@@ -159,7 +199,7 @@ impl ClaudeDriver {
         let server_name = place.server_name.as_str();
         match change {
             ClaudeMcpChange::Edit(entry) => {
-                let (person, _plugin_home) = self.resolve_mcp_entry_places().await;
+                let (person, _plugin_home) = self.mcp_config_in(guest.as_deref()).await;
                 let target = match edit_target(binding, &person).await {
                     Ok(target) => target,
                     Err(error) => return refused_by_daemon(UNWRITTEN_CONTEXT, &error),
@@ -244,12 +284,29 @@ async fn edit_target(
             path: person.person_config.clone(),
             project_key: None,
         },
-        McpWritableBindingRef::Local { scope_ref, .. } => ClaudeEditTarget::PersonConfig {
+        McpWritableBindingRef::Local {
+            scope_ref, place, ..
+        } => ClaudeEditTarget::PersonConfig {
             path: person.person_config.clone(),
-            project_key: Some(resolve_claude_config_project_key(scope_ref.as_str()).await?),
+            project_key: Some(
+                resolve_claude_config_project_key(
+                    &sidekicks_platforms::wsl::host_path(
+                        place.as_ref(),
+                        Path::new(scope_ref.as_str()),
+                    )
+                    .to_string_lossy(),
+                )
+                .await?,
+            ),
         },
-        McpWritableBindingRef::Project { scope_ref, .. } => ClaudeEditTarget::ProjectServersFile {
-            path: Path::new(scope_ref.as_str()).join(SERVERS_FILE),
+        McpWritableBindingRef::Project {
+            scope_ref, place, ..
+        } => ClaudeEditTarget::ProjectServersFile {
+            path: sidekicks_platforms::wsl::host_path(
+                place.as_ref(),
+                Path::new(scope_ref.as_str()),
+            )
+            .join(SERVERS_FILE),
         },
     })
 }
@@ -308,7 +365,6 @@ impl ClaudeMcpCommand<'_> {
 #[cfg(test)]
 mod tests {
     use std::path::{Path, PathBuf};
-    use std::sync::Arc;
 
     use rstest::rstest;
     use serde_json::{Value, json};
@@ -364,7 +420,7 @@ mod tests {
             services.data_folder = root.path().join("data");
             services.provider_scratch_folder = root.path().join("scratch");
             services.home_folder = root.path().join("home");
-            services.base_environment = Arc::from([
+            services.base_environment = sidekicks_platforms::LoginEnvironment::fixed([
                 (
                     "PATH".to_owned(),
                     format!("{}:/usr/bin:/bin", programs.display()),

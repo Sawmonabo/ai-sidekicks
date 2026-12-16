@@ -1,0 +1,294 @@
+//! The daemon end of a distribution's PTY. Acknowledgements preserve paste interruption,
+//! ordering and the write window even while the shell is producing output.
+
+use std::collections::HashMap;
+use std::io;
+use std::sync::atomic::Ordering;
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use bytes::Bytes;
+use sidekicks_platforms::TerminalWaker;
+use sidekicks_platforms::wsl::{WslReceiver, WslSender, WslStream};
+use sidekicks_std::mutex_lock::lock;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+use tokio::runtime::Handle;
+use tokio::sync::{Semaphore, mpsc, oneshot, watch};
+use vte::ansi::Processor;
+
+use super::control::{PasteCutCommand, ResizeCommand, TerminalControl};
+use super::output::OutputChunk;
+use super::{Channels, OUTPUT_BYTES, StartedLoop, channels};
+use crate::input::answers::AnswerBytes;
+use crate::input::queue::{WriteAnswer, answer_write};
+use crate::wsl::{Command, Failure, Report};
+use crate::{
+    KillError, OutputFilter, PasteCut, ScreenListener, SpawnedTerminal, TerminalAnswers,
+    TerminalError, TerminalExit, TerminalHandle, TerminalScreen, TerminalSignal, Terminals,
+};
+
+type Pending = Mutex<HashMap<u64, Waiting>>;
+
+enum Waiting {
+    Write(Option<WriteAnswer>, Option<AnswerBytes>),
+    Cut(PasteCutCommand),
+    Resize(ResizeCommand),
+    Signal(oneshot::Sender<io::Result<()>>),
+    Pause,
+}
+
+enum Stop {
+    Signal(TerminalSignal, oneshot::Sender<io::Result<()>>),
+    Close,
+}
+
+/// Controls that must reach the PTY's own process group in the distribution.
+pub(crate) struct Remote {
+    stop: mpsc::UnboundedSender<Stop>,
+    paused: watch::Sender<bool>,
+    budget: Arc<Semaphore>,
+}
+
+impl Remote {
+    /// Apply the final pause state even when the transport was temporarily full.
+    pub(crate) fn pause(&self, paused: bool) {
+        self.paused.send_replace(paused);
+    }
+
+    /// A signal always goes through the distribution's terminal handle, never a local pid.
+    pub(crate) async fn signal(&self, signal: TerminalSignal) -> Result<(), KillError> {
+        let (answer, receiver) = oneshot::channel();
+        self.stop
+            .send(Stop::Signal(signal, answer))
+            .map_err(|error| KillError::Signal(io::Error::other(error)))?;
+        receiver
+            .await
+            .map_err(|error| KillError::Signal(io::Error::other(error)))?
+            .map_err(KillError::Signal)
+    }
+
+    /// Closing discards any unread output, including output blocked on a stopped subscriber.
+    pub(crate) async fn close(&self, control: &TerminalControl) -> Result<(), KillError> {
+        self.budget.close();
+        if !control.has_child_exited() && self.stop.send(Stop::Close).is_err() {
+            tracing::debug!("the distribution stream already closed");
+        }
+        tokio::time::timeout(Duration::from_secs(8), control.child_exited())
+            .await
+            .map_err(|error| KillError::Signal(io::Error::other(error)))
+    }
+}
+
+impl Terminals {
+    /// Attach the usual screen, filter and input queues to a PTY already started in a distribution.
+    pub fn attach<L: ScreenListener, F: OutputFilter>(
+        &self,
+        stream: WslStream,
+        rows: u16,
+        columns: u16,
+        listen: impl FnOnce(TerminalAnswers) -> L,
+        filter: F,
+    ) -> Result<SpawnedTerminal<L>, TerminalError> {
+        if self.is_draining.load(Ordering::SeqCst) {
+            return Err(TerminalError::Draining);
+        }
+        crate::screen::check_screen_size(rows, columns).map_err(TerminalError::Spawn)?;
+        let (stop, stops) = mpsc::unbounded_channel();
+        let (paused, pauses) = watch::channel(false);
+        let budget = Arc::new(Semaphore::new(OUTPUT_BYTES));
+        let remote = Remote {
+            stop,
+            paused,
+            budget: Arc::clone(&budget),
+        };
+        let waker = TerminalWaker::new().map_err(TerminalError::Spawn)?;
+        let (channels, output) = channels(
+            &Handle::current(),
+            waker,
+            None,
+            None,
+            |answers| TerminalScreen::new(rows, columns, listen(answers)),
+            Some(remote),
+        );
+        let control = Arc::clone(&channels.control);
+        let screen = Arc::clone(&channels.screen);
+        tokio::spawn(async move {
+            let (receiver, sender) = stream.split();
+            let pending = Mutex::default();
+            let Channels {
+                control,
+                screen,
+                output,
+                writes,
+                resizes,
+                paste_cuts,
+                ..
+            } = channels;
+            let result = tokio::select! {
+                result=read_reports(receiver,&pending,screen,&output,budget,filter)=>result,
+                result=write_commands(sender,&pending,Inputs{stops,pauses,writes,resizes,paste_cuts})=>result,
+            };
+            let exit = result.unwrap_or_else(|error| {
+                tracing::warn!(%error,"the distribution terminal disconnected");
+                TerminalExit::unconfirmed()
+            });
+            control.mark_exited();
+            control.report_exit(exit);
+            drop(output);
+        });
+        self.track(
+            TerminalHandle::mint(),
+            StartedLoop {
+                control,
+                screen,
+                output,
+            },
+        )
+    }
+}
+
+struct Inputs {
+    stops: mpsc::UnboundedReceiver<Stop>,
+    pauses: watch::Receiver<bool>,
+    writes: mpsc::UnboundedReceiver<crate::input::queue::QueuedWrite>,
+    resizes: mpsc::Receiver<ResizeCommand>,
+    paste_cuts: mpsc::UnboundedReceiver<PasteCutCommand>,
+}
+
+async fn write_commands(
+    mut sender: WslSender,
+    pending: &Pending,
+    mut inputs: Inputs,
+) -> io::Result<TerminalExit> {
+    let mut id = 0_u64;
+    loop {
+        let (command, waiting, bytes) = tokio::select! {
+            biased;
+            Some(stop)=inputs.stops.recv()=>match stop {
+                Stop::Signal(signal,answer)=>(Command::Signal(signal),Waiting::Signal(answer),None),
+                Stop::Close=>{
+                    sender.reply(&(id,Command::Close)).await?;
+                    return std::future::pending().await;
+                }
+            },
+            Ok(())=inputs.pauses.changed()=>(Command::Pause(*inputs.pauses.borrow_and_update()),Waiting::Pause,None),
+            Some(resize)=inputs.resizes.recv()=>(Command::Resize{rows:resize.rows,columns:resize.columns},
+                Waiting::Resize(resize),None),
+            Some(cut)=inputs.paste_cuts.recv()=>(Command::Cut(cut.key),Waiting::Cut(cut),None),
+            Some(write)=inputs.writes.recv()=>{
+                let delivery=write.into_delivery();
+                let command=Command::Write{length:delivery.bytes.len(),part:delivery.part,wait_until_written:delivery.wait_until_written};
+                (command,Waiting::Write(delivery.answer,delivery.held),Some(delivery.bytes))
+            }
+        };
+        lock(pending).insert(id, waiting);
+        sender.reply(&(id, command)).await?;
+        if let Some(bytes) = bytes {
+            sender.write_all(&bytes).await?;
+        }
+        id += 1;
+    }
+}
+
+async fn read_reports<L: ScreenListener, F: OutputFilter>(
+    mut receiver: WslReceiver,
+    pending: &Pending,
+    screen: Arc<Mutex<TerminalScreen<L>>>,
+    output: &mpsc::UnboundedSender<OutputChunk>,
+    budget: Arc<Semaphore>,
+    mut filter: F,
+) -> io::Result<TerminalExit> {
+    let mut processor = Processor::new();
+    let mut kept = Vec::new();
+    let mut bytes = Vec::new();
+    loop {
+        let (count, exit) = match receiver.read_reply::<Report>().await? {
+            Report::Answer(id, result) => {
+                let waiting = lock(pending)
+                    .remove(&id)
+                    .ok_or_else(|| io::Error::other("Unknown PTY response"))?;
+                waiting.answer(result, &screen)?;
+                continue;
+            }
+            // One coalesced send can hold the chunk just taken plus the remaining queue.
+            Report::Output(size) if size <= 2 * OUTPUT_BYTES => (size, None),
+            Report::Output(_) => {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "the terminal output exceeded its window",
+                ));
+            }
+            Report::Exit(exit) => (0, Some(exit)),
+            Report::Closed => return Ok(TerminalExit::unconfirmed()),
+        };
+        bytes.resize(count, 0);
+        receiver.read_exact(&mut bytes).await?;
+        kept.clear();
+        if exit.is_some() {
+            filter.finish(&mut kept);
+        } else {
+            filter.filter(&bytes, &mut kept);
+        }
+        for chunk in kept.chunks(OUTPUT_BYTES) {
+            let count = u32::try_from(chunk.len()).expect("a chunk fits in the terminal budget");
+            let Ok(room) = Arc::clone(&budget).acquire_many_owned(count).await else {
+                break;
+            };
+            let bytes = Bytes::copy_from_slice(chunk);
+            lock(&screen).take_output(&mut processor, bytes.clone());
+            if output.send(OutputChunk { bytes, room }).is_err() {
+                budget.close();
+            }
+        }
+        if let Some(exit) = exit {
+            return Ok(exit);
+        }
+    }
+}
+
+impl Waiting {
+    fn answer<L: ScreenListener>(
+        self,
+        result: Result<Option<PasteCut>, Failure>,
+        screen: &Mutex<TerminalScreen<L>>,
+    ) -> io::Result<()> {
+        let result = result.map_err(Failure::write_error);
+        match self {
+            Self::Write(answer, _held) => {
+                if let Some(answer) = answer {
+                    answer_write(answer, result.map(|_| ()));
+                } else if let Err(error) = result {
+                    return Err(io::Error::other(error));
+                }
+            }
+            Self::Cut(cut) => {
+                let answer = result
+                    .map_err(io::Error::other)
+                    .and_then(|answer| answer.ok_or_else(|| io::Error::other("Missing PTY cut")));
+                if cut.answer.send(answer).is_err() {
+                    tracing::debug!("paste cut caller left");
+                }
+            }
+            Self::Resize(resize) => {
+                let answer = result
+                    .map(|_| lock(screen).resize(resize.rows, resize.columns))
+                    .map_err(io::Error::other);
+                if resize.answer.send(answer).is_err() {
+                    tracing::debug!("resize caller left");
+                }
+            }
+            Self::Signal(answer) => {
+                if answer
+                    .send(result.map(|_| ()).map_err(io::Error::other))
+                    .is_err()
+                {
+                    tracing::debug!("signal caller left");
+                }
+            }
+            Self::Pause => {
+                result.map_err(io::Error::other)?;
+            }
+        }
+        Ok(())
+    }
+}

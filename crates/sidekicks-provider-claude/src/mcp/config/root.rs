@@ -33,7 +33,7 @@ pub(super) async fn read_claude_mcp_root(
 ) -> Result<ClaudeMcpRootConfig, ClaudeSettingsReadError> {
     // A root whose key cannot be worked out has no entry the read can find; the other roots are
     // read all the same, and the list names this one.
-    let project_key = resolve_claude_config_project_key(root.root.path.as_str())
+    let project_key = resolve_claude_config_project_key(&root.folder.to_string_lossy())
         .await
         .map_err(|error| {
             tracing::warn!(

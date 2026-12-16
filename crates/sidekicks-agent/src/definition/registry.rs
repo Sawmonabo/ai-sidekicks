@@ -23,9 +23,9 @@ use crate::errors::AgentDefinitionRefusal;
 use crate::skill::SkillLibrary;
 
 mod files;
-mod scan;
+pub(crate) mod scan;
 mod transfer;
-mod write;
+pub(crate) mod write;
 
 type Entries = Arc<Vec<AgentDefinitionListEntry>>;
 
@@ -55,22 +55,27 @@ impl DefinitionRegistry {
             writes: Mutex::new(()),
             entries: watch::Sender::new(Arc::default()),
         });
-        registry.refresh(&[]).await?;
         let weak = Arc::downgrade(&registry);
+        registry
+            .library
+            .agents
+            .set(weak.clone())
+            .expect("The daemon starts the saved agent registry once");
+        registry.refresh(None, &[]).await?;
         tokio::spawn(async move {
             loop {
-                let paths = tokio::select! {
+                let (distribution, paths) = tokio::select! {
                     ()=stop.cancelled()=>break,
                     notice=notices.recv()=>match notice {
                         Ok(paths)=>paths,
-                        Err(broadcast::error::RecvError::Lagged(_))=>Vec::new(),
+                        Err(broadcast::error::RecvError::Lagged(_))=>(None,Vec::new()),
                         Err(broadcast::error::RecvError::Closed)=>break,
                     }
                 };
                 let Some(registry) = weak.upgrade() else {
                     break;
                 };
-                if let Err(error) = registry.refresh(&paths).await {
+                if let Err(error) = registry.refresh(distribution.as_ref(), &paths).await {
                     tracing::error!(%error,"Could not refresh saved agents");
                 }
             }
@@ -85,7 +90,7 @@ impl DefinitionRegistry {
 
     /// Rereads both libraries before asking the providers to reload their lists.
     pub async fn reload(&self) -> Result<(), HandlerError> {
-        self.refresh(&[]).await?;
+        self.refresh(None, &[]).await?;
         self.library.refresh().await?;
         let refreshes = self
             .library
@@ -104,10 +109,16 @@ impl DefinitionRegistry {
             .await
             .map_err(store_error)?;
         let roots = self.roots().await?;
+        let guests = self.library.guest_homes().await;
         let entries = rows
             .into_iter()
             .filter(|row| {
-                row.place.project_id.is_none() || roots.iter().any(|root| root.place == row.place)
+                row.place
+                    .distribution
+                    .as_ref()
+                    .is_none_or(|place| guests.iter().any(|(p, _)| p == place))
+                    && (row.place.project_id.is_none()
+                        || roots.iter().any(|root| root.place == row.place))
             })
             .map(|row| self.entry(row))
             .collect::<Result<Vec<_>, _>>()?;
@@ -152,7 +163,16 @@ impl DefinitionRegistry {
                     .project_id
                     .and_then(|_| row.source_path.ancestors().nth(3))
                     .unwrap_or(Path::new(""));
-                filesystem_path(&memory_folder(&self.data_folder, root, &memory_name, scope))
+                let path = memory_folder(&self.data_folder, root, &memory_name, scope);
+                if row.place.distribution.is_some()
+                    && scope != sidekicks_contracts::agent::definition::AgentMemoryScope::User
+                {
+                    return FilesystemPath::new(
+                        sidekicks_platforms::PathRules::NATIVE.posix_form(&path),
+                    )
+                    .map_err(internal);
+                }
+                filesystem_path(&path)
             })
             .transpose()?;
         Ok(AgentDefinitionListEntry {
@@ -182,7 +202,7 @@ impl DefinitionRegistry {
             },
             project_id: row.place.project_id,
             source_path: filesystem_path(&row.source_path)?,
-            place: None,
+            place: row.place.distribution,
             orphaned: row.is_orphaned,
             disabled_in_provider: false,
             load_errors: row.load_errors,

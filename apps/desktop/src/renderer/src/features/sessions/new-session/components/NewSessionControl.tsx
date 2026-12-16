@@ -1,3 +1,4 @@
+import { distributionRefusal, placedPath } from "#renderer/lib/place.js";
 import { useState } from "react";
 
 import { AttachConfirm } from "#renderer/components/AttachConfirm/AttachConfirm.js";
@@ -82,6 +83,11 @@ function Picker(
             >
               <span className="meridian-new-session__row-title">
                 <WireFigure value={project.name} hoverLabel={project.name} truncate />
+                {typeof project.place === "object" ? (
+                  <span className="meridian-new-session__row-detail">
+                    <WireFigure value={placedPath(project.folderPath, project.place)} truncate />
+                  </span>
+                ) : null}
               </span>
             </button>
           ))}
@@ -109,11 +115,14 @@ function Picker(
       {refusal === undefined ? null : (
         <InlineRefusal
           code="attach-refused"
-          detail={attachFailure(refusal)}
+          detail={distributionRefusal(refusal) ?? attachFailure(refusal)}
           attempt={refusal}
           isQuiet
         />
       )}
+      {refusal?.code === "repoMount.distributionNeedsWsl2" && refusal.distro !== undefined ? (
+        <code>wsl --set-version {refusal.distro} 2</code>
+      ) : null}
       <button
         type="button"
         className="meridian-new-session__row"

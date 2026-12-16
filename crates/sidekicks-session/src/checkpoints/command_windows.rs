@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
 use futures::FutureExt as _;
@@ -16,11 +16,9 @@ use jiff::Timestamp;
 use rusqlite::Connection;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
-use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::restore::SnapshotId;
-use sidekicks_platforms::file_facts;
 use sidekicks_provider::port::command_capture::{
     CommandCapture, CommandWindowEnd, CommandWindowId as PortWindowId, CommandWindowOpenError,
     CommandWindowRefusal, CommandWindowStart,
@@ -45,14 +43,12 @@ use tokio::task::{JoinError, JoinHandle};
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::TaskTracker;
 
+use crate::checkpoints::command_windows::large::{ShadowUpdate, UpdatedShadows};
 use crate::checkpoints::command_windows::versions::checkout_path;
-use crate::checkpoints::shadows::{
-    ShadowComparison, ShadowPlaces, ShadowTaken, compare_shadow, recorded_path,
-};
+use crate::checkpoints::shadows::{ShadowPlaces, recorded_path};
 use crate::checkpoints::store::shadows::{
-    Shadow, ShadowId, VolumeFolder, current_shadows, insert_current_shadow_statement,
-    insert_volume_folder_statement, link_window_shadow_statement, retire_current_shadow_statement,
-    unlink_window_shadows_statement, volume_folders,
+    Shadow, VolumeFolder, current_shadows, insert_current_shadow_statement,
+    insert_volume_folder_statement, link_window_shadow_statement, unlink_window_shadows_statement,
 };
 use crate::checkpoints::store::{
     CommandWindowClosing, CommandWindowId, CommandWindowOpening, close_command_window_statement,
@@ -62,6 +58,8 @@ use crate::run::checkout::{RunCheckout, read_command_checkout};
 
 mod close;
 mod comparison;
+pub(super) mod inspection;
+pub(super) mod large;
 mod recovery;
 pub mod versions;
 
@@ -165,15 +163,6 @@ enum WindowPlace {
         checkout: RunCheckout,
     },
     Refused(CommandWindowRefusal),
-}
-
-/// The shadow rows an open writes, the shadows it links and the listed paths it found no file at.
-#[derive(Default)]
-struct OpenShadows {
-    statements: Vec<WriteStatement>,
-    links: Vec<ShadowId>,
-    absent_before: HashSet<PathBuf>,
-    unnamable: usize,
 }
 
 /// Why a step of a window failed.
@@ -440,14 +429,8 @@ impl WindowRecorder {
             .ok();
         let written = match &captured {
             Some(capture) => {
-                self.write_covered_open(
-                    session_id,
-                    &opening,
-                    checkout.repo_mount_id,
-                    capture,
-                    input.captured_at,
-                )
-                .await
+                self.write_covered_open(session_id, &opening, &checkout, capture, input.captured_at)
+                    .await
             }
             None => self
                 .writer
@@ -550,13 +533,13 @@ impl WindowRecorder {
     }
 
     // Writes the open of `session_id`'s window whose before-capture `capture` was taken at
-    // `captured_at` on the mount `repo_mount_id`, with the session's large-file shadows brought up
+    // `captured_at` in `checkout`, with the session's large-file shadows brought up
     // to date and linked, under its shadow lock; answers the listed paths whose take found no file.
     async fn write_covered_open(
         &self,
         session_id: SessionId,
         opening: &CommandWindowOpening,
-        repo_mount_id: RepoMountId,
+        checkout: &RunCheckout,
         capture: &CheckoutCapture,
         captured_at: Timestamp,
     ) -> Result<HashSet<PathBuf>, WindowFailure> {
@@ -566,7 +549,19 @@ impl WindowRecorder {
             .ignored_folders
             .iter()
             .filter_map(|folder| {
-                let named = checkout_path(checkout_real_path, folder);
+                let place = checkout.place.as_ref();
+                let named = if sidekicks_workspace::wsl::distribution_place(place).is_some() {
+                    folder.to_str().and_then(|name| {
+                        recorded_path(&sidekicks_workspace::wsl::join(
+                            place,
+                            checkout_real_path,
+                            name,
+                        ))
+                        .ok()
+                    })
+                } else {
+                    checkout_path(checkout_real_path, folder)
+                };
                 unnamable += usize::from(named.is_none());
                 named
             })
@@ -579,21 +574,34 @@ impl WindowRecorder {
                 recorded_path(&capture.common_folder).map_err(WindowFailure::Path)?,
             ),
             ignored_folders,
-            repo_mount_id: Some(repo_mount_id),
+            repo_mount_id: Some(checkout.repo_mount_id),
             ..opening.clone()
         };
-        let listed = capture
+        let listed: Vec<_> = capture
             .large_files
             .iter()
             .map(|file| file.path.clone())
             .chain(capture.unread_paths.iter().map(|path| path.path.clone()))
             .collect();
         let hold = self.shadow_lock.acquire(session_id).await;
-        let shadows = self
-            .open_shadows(&hold, checkout_real_path, listed, captured_at)
-            .await?;
+        let shadows = if listed.is_empty() {
+            UpdatedShadows::default()
+        } else {
+            self.update_shadows(
+                &hold,
+                checkout.place.as_ref(),
+                ShadowUpdate {
+                    checkout: checkout_real_path.to_owned(),
+                    listed,
+                    current: self.current_shadows(session_id).await?,
+                    taken_at: captured_at,
+                    link_unchanged: true,
+                },
+            )
+            .await?
+        };
         let mut statements = vec![open_command_window_statement(&opening)];
-        statements.extend(shadows.statements);
+        statements.extend(shadows.statements(session_id));
         statements.extend(
             shadows
                 .links
@@ -611,67 +619,6 @@ impl WindowRecorder {
             );
         }
         Ok(shadows.absent_before)
-    }
-
-    // Brings each listed path's shadow up to date under `hold`: a current shadow whose file is
-    // unchanged is linked, a changed one retired and taken afresh, and a path with none takes its
-    // first.
-    async fn open_shadows(
-        &self,
-        hold: &KeyHold<'_, SessionId>,
-        checkout_real_path: &Path,
-        listed: Vec<PathBuf>,
-        taken_at: Timestamp,
-    ) -> Result<OpenShadows, WindowFailure> {
-        if listed.is_empty() {
-            return Ok(OpenShadows::default());
-        }
-        let session_id = *hold.key();
-        let current = self.current_shadows(session_id).await?;
-        let places = self.shadow_places(hold).await?;
-        let checkout_real_path = checkout_real_path.to_path_buf();
-        let shadows = self
-            .packing
-            .folder_work()
-            .run_blocking(move || {
-                let mut places = lock(&places);
-                let mut shadows = OpenShadows::default();
-                for relative in listed {
-                    let Some(path) = checkout_path(&checkout_real_path, &relative) else {
-                        shadows.unnamable += 1;
-                        continue;
-                    };
-                    if let Some(shadow) = current.get(&path) {
-                        let now = file_facts(Path::new(path.as_str())).ok();
-                        if compare_shadow(shadow, now) == ShadowComparison::Unchanged {
-                            shadows.links.push(shadow.shadow_id);
-                            continue;
-                        }
-                        shadows
-                            .statements
-                            .push(retire_current_shadow_statement(session_id, &path));
-                    }
-                    match places.take_shadow(&checkout_real_path, &relative, path, taken_at) {
-                        ShadowTaken::Gone => {
-                            shadows.absent_before.insert(relative);
-                        }
-                        ShadowTaken::Taken {
-                            shadow,
-                            volume_folder,
-                        } => {
-                            shadows.links.push(shadow.shadow_id);
-                            push_taken_shadow(
-                                &mut shadows.statements,
-                                &shadow,
-                                volume_folder.as_ref(),
-                            );
-                        }
-                    }
-                }
-                shadows
-            })
-            .await?;
-        Ok(shadows)
     }
 
     // `session_id`'s current shadows by path, read under its shadow lock.
@@ -701,12 +648,7 @@ impl WindowRecorder {
         if let Some(places) = lock(&self.shadow_places).get(&session_id) {
             return Ok(Arc::clone(places));
         }
-        let folders = self
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                Ok::<_, WindowFailure>(volume_folders(reader, session_id)?)
-            })
-            .await?;
+        let folders = self.shadow_folders(hold).await?;
         let owner_folder = session_storage_folder(&self.data_folder, &session_id);
         let places = self
             .packing

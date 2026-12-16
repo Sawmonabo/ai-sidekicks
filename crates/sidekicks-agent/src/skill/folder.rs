@@ -20,7 +20,7 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::{RegularFileOpen, entry_identity, open_regular_file, real_path};
-use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_std::yaml::{YAML_INPUT_BYTES, split_front_matter, split_trimmed_front_matter};
 use walkdir::WalkDir;
 
@@ -28,6 +28,7 @@ use super::SkillLibrary;
 use super::record::Record;
 use super::refusal::{internal, not_utf8, path_refused, unreadable};
 use crate::definition::file::load_failure;
+use crate::wsl::{self, Descriptors, Work};
 
 /// Every skill is a folder containing this file.
 pub(super) const ENTRY: &str = "SKILL.md";
@@ -36,7 +37,7 @@ const CHUNK_BYTES: usize = 1024 * 1024;
 /// A row before provider evidence, with enough information to preview its call forms.
 pub(super) fn row(
     record: &Record,
-    providers: &ProviderRegistry,
+    providers: &[&ProviderDescriptor],
 ) -> Result<SkillListEntry, HandlerError> {
     let name = record
         .folder
@@ -69,7 +70,7 @@ pub(super) fn row(
         project_id: record.project,
         folder_path: FilesystemPath::new(record.folder.to_string_lossy().into_owned())
             .map_err(internal)?,
-        place: None,
+        place: record.place.clone(),
         files: Vec::new(),
         availability: record.availability(providers),
         call_forms: SkillCallForms::new(vec![]).expect("a skill can be off everywhere"),
@@ -189,7 +190,7 @@ pub(super) fn body_start(text: &str) -> usize {
 /// Read the provider's own name where it loads. Every provider still gets its own failure.
 pub(super) fn read_row(
     record: &Record,
-    providers: &ProviderRegistry,
+    providers: &[&ProviderDescriptor],
 ) -> Result<SkillListEntry, HandlerError> {
     let mut entry = row(record, providers)?;
     if record.orphaned {
@@ -200,8 +201,9 @@ pub(super) fn read_row(
     let folder_name = entry.name.as_str().to_owned();
     let mut errors = Vec::new();
     let mut preferred = false;
-    for (provider, _) in providers.drivers() {
-        let Some(rules) = providers.descriptor(provider)?.skill_files else {
+    for descriptor in providers {
+        let provider = &descriptor.provider_id();
+        let Some(rules) = descriptor.skill_files else {
             continue;
         };
         match source
@@ -288,10 +290,35 @@ impl SkillLibrary {
             .ok_or_else(|| {
                 path_refused(request.path.as_str(), SkillPathRefusedReason::NotListed)
             })?;
-        let readable = listed.readable;
+        let work = ReadFile {
+            readable: listed.readable,
+            folder: entry.folder_path,
+            request,
+        };
+        wsl::execute(&self.spawner, entry.place.as_ref(), vec![], work).await
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct ReadFile {
+    readable: bool,
+    folder: FilesystemPath,
+    request: SkillFileReadRequest,
+}
+
+impl Work for ReadFile {
+    const KIND: wsl::Kind = wsl::Kind::File;
+    type Output = SkillFileReadResponse;
+
+    async fn run(self, _: Descriptors) -> Result<Self::Output, HandlerError> {
+        let Self {
+            folder,
+            readable,
+            request,
+        } = self;
         tokio::task::spawn_blocking(move || {
             let read = if readable {
-                read_prefix(Path::new(entry.folder_path.as_str()), &request)
+                read_prefix(Path::new(folder.as_str()), &request)
             } else {
                 Err(unreadable())
             };

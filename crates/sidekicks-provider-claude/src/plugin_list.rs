@@ -295,7 +295,6 @@ pub(crate) fn read_plugin_verdict(errors: &Value) -> Option<McpPluginVerdict> {
 mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::path::Path;
-    use std::sync::Arc;
 
     use serde_json::{Value, json};
     use sidekicks_contracts::mcp::server::McpServerBindingRef;
@@ -434,7 +433,7 @@ mod tests {
         services.data_folder = root.path().join("data");
         services.provider_scratch_folder = root.path().join("scratch");
         services.home_folder = home;
-        services.base_environment = Arc::from([(
+        services.base_environment = sidekicks_platforms::LoginEnvironment::fixed([(
             "PATH".to_owned(),
             format!("{}:/usr/bin:/bin", programs.display()),
         )]);

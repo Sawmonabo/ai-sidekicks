@@ -7,16 +7,18 @@ const NO_ENDING = "No suite of the helper's link ends the service.";
 
 /** The addon over `answers`, which connect and wait as the suite scripts them. */
 export function scriptedAddon(
-  answers: Pick<ClientHelperAddon, "connect" | "waitForDaemon">,
+  answers: Pick<ClientHelperAddon["instance"], "connect" | "waitForDaemon">,
 ): ClientHelperAddon {
   return {
-    ...answers,
-    endDaemon: () => Promise.reject(new Error(NO_ENDING)),
+    instance: {
+      ...answers,
+      endDaemon: () => Promise.reject(new Error(NO_ENDING)),
+      daemonStatusFilePath: () => "status.json",
+    },
     endDaemonProcess: () => Promise.reject(new Error(NO_ENDING)),
     readProcessIdentity: () => {
       throw new Error(NO_ENDING);
     },
-    daemonStatusFilePath: () => "status.json",
     HANDSHAKE_DEADLINE_MS: 8_000,
     DAEMON_FLUSH_WAIT_MS: 1_000,
   };

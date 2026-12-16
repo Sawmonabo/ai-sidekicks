@@ -5,7 +5,7 @@ import { formatAge, formatZonedDateTime } from "#renderer/lib/wire/figures.js";
 import type { AppRoute } from "#renderer/routing/routes.js";
 import { useClockLocale } from "#renderer/services/platform/hooks/useClockLocale.js";
 import { attentionEntryPlace } from "./entry-place.js";
-import { ReleaseNotesButton } from "./ReleaseNotesButton.js";
+import { ReleaseNotesButton } from "#renderer/components/ReleaseNotesButton/ReleaseNotesButton.js";
 
 /**
  * One entry, one line: a dot (waiting amber, done a hollow ring, failed a red mark), the name, the
@@ -54,7 +54,7 @@ export function NotificationEntry(props: {
   return (
     <div className="meridian-attention__line">
       {row}
-      <ReleaseNotesButton address={releaseNotesAddress} />
+      <ReleaseNotesButton address={releaseNotesAddress} className="meridian-attention__link" />
     </div>
   );
 }

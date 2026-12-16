@@ -36,7 +36,7 @@ pub struct ReservedEnvironmentNames {
 
 /// What every environment the daemon builds for one session starts from.
 pub struct SessionEnvironment<'a> {
-    /// The login shell's environment captured at the daemon's start, never the daemon's own.
+    /// The place's login environment for this launch.
     pub base: &'a [(String, String)],
     /// The machine's `Every project` rows.
     pub every_project_rows: &'a [EnvironmentRow],
@@ -413,6 +413,7 @@ mod tests {
 
     /// A provider that sets, withholds and reserves names of its own.
     const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
+        guest_calibration: None,
         id: "first",
         name: "First",
         settings_file_word: "settings",
@@ -420,6 +421,7 @@ mod tests {
         plan_words: &[],
         built_in_tools: &[],
         command: ProviderCommand {
+            read_update: None,
             windows: None,
             unix: None,
         },

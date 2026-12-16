@@ -162,8 +162,8 @@ impl CodexConnectionEvents for CodexDetachedFrames {
     fn answered_after_timeout(&self) {}
 }
 
-// One frame read through `meter` where it is of its thread; a frame of another reads as nothing.
-fn read_thread_frame(
+/// Reads only the frames of this isolated conversation, ignoring others on the same service.
+pub(crate) fn read_thread_frame(
     meter: &mut CopyTurnMeter,
     method: &str,
     params: &RawValue,

@@ -103,9 +103,11 @@ static CODEX_REGISTRATION: LazyLock<[ProviderRegistration; 1]> = LazyLock::new(|
         .find(|registration| registration.descriptor.id == sidekicks_provider_codex::DESCRIPTOR.id)
         .expect("the table holds Codex");
     [ProviderRegistration {
+        guest_steps: codex.guest_steps,
         descriptor: codex.descriptor,
         build: codex.build,
         helper_mode_account_legs: codex.helper_mode_account_legs,
+        rule_files: codex.rule_files,
         recorded_services: codex.recorded_services,
     }]
 });

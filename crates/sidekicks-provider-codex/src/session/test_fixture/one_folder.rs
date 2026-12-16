@@ -47,7 +47,13 @@ impl SessionSpawnContextResolver for OneFolder {
         session_id: SessionId,
         provider_account_id: ProviderAccountId,
     ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn std::error::Error + Send + Sync>>> {
-        self.resolve_agent_spawn_context(session_id, provider_account_id, self.0.clone(), None)
+        self.resolve_agent_spawn_context(
+            session_id,
+            provider_account_id,
+            self.0.clone(),
+            None,
+            None,
+        )
     }
 
     fn resolve_agent_spawn_context(
@@ -56,6 +62,7 @@ impl SessionSpawnContextResolver for OneFolder {
         _provider_account_id: ProviderAccountId,
         working_directory: PathBuf,
         git_common_folder: Option<PathBuf>,
+        _workspace: Option<std::sync::Arc<sidekicks_provider::driver::agent_run::AgentWorkspace>>,
     ) -> BoxFuture<'_, Result<SessionSpawnContext, Box<dyn std::error::Error + Send + Sync>>> {
         let account_folders = self
             .accounts()
@@ -63,6 +70,7 @@ impl SessionSpawnContextResolver for OneFolder {
             .expect("the test account has its home");
         async move {
             Ok(SessionSpawnContext {
+                guest: None,
                 working_directory,
                 git_common_folder,
                 every_project_rows: Vec::new(),

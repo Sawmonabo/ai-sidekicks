@@ -29,6 +29,9 @@ impl CodexSessionEstablishment {
             .start_service(
                 &source.provider_account_id,
                 CodexConversationHome::read(&source.runtime_metadata),
+                self.resolve_spawn_context(source.session_id, &source.provider_account_id)
+                    .await?
+                    .guest,
             )
             .await?;
         let connection = service.connection()?;

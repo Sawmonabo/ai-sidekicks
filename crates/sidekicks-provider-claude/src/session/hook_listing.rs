@@ -188,12 +188,12 @@ pub(crate) async fn read_claude_hook_listing(
             // The local pair is every file Claude Code reads for its tier, so the only one present
             // holds the hook. The policy tier also takes managed sources the daemon never reads,
             // which can leave a lone managed file's hooks unloaded, so it names only a holder.
-            LOCAL_SETTINGS_SOURCE => local_files
-                .as_deref()
-                .and_then(|files| pick_source_file(files, listed, true)),
-            POLICY_SETTINGS_SOURCE => managed_files
-                .as_deref()
-                .and_then(|files| pick_source_file(files, listed, false)),
+            LOCAL_SETTINGS_SOURCE => local_files.as_deref().and_then(|files| {
+                pick_source_file(files, true, |settings| holds_listed_hook(settings, listed))
+            }),
+            POLICY_SETTINGS_SOURCE => managed_files.as_deref().and_then(|files| {
+                pick_source_file(files, false, |settings| holds_listed_hook(settings, listed))
+            }),
             // A plugin's or a session's hook, or another tier, has no file to name.
             _ => None,
         };
@@ -258,20 +258,16 @@ fn read_policy(row: &PolicyRow) -> Option<ProviderHookPolicy> {
     })
 }
 
-// The one file of a tier's `files` the hook came from: the only one present where `files` are
-// every file Claude Code reads for the tier, or else the only one that holds the hook; `None` where
-// no single file can be named.
-fn pick_source_file<'files>(
-    files: &'files [(PathBuf, Map<String, Value>)],
-    listed: &ListedHook,
+/// Names a single file for a provider-reported entry only where its attribution is certain.
+pub(super) fn pick_source_file(
+    files: &[(PathBuf, Map<String, Value>)],
     is_every_candidate: bool,
-) -> Option<&'files Path> {
+    holds: impl Fn(&Map<String, Value>) -> bool,
+) -> Option<&Path> {
     if is_every_candidate && let [(only, _)] = files {
         return Some(only);
     }
-    let mut holding = files
-        .iter()
-        .filter(|(_, settings)| holds_listed_hook(settings, listed));
+    let mut holding = files.iter().filter(|(_, settings)| holds(settings));
     let (file, _) = holding.next()?;
     holding.next().is_none().then_some(file.as_path())
 }

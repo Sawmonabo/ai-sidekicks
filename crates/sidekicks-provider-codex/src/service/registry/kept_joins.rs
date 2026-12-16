@@ -49,6 +49,10 @@ impl CodexServiceRegistry {
     /// fails.
     pub(crate) async fn join_kept_terminal_service(&self) -> Result<(), DriverError> {
         let home = self.homes.terminal_reach_home();
+        super::personal_folder::check_personal_folder(
+            &self.dependencies.data_folder,
+            &home.codex_home,
+        )?;
         if !retire_ended_kept_services(&self.dependencies.data_folder, &home.codex_home).await? {
             return Ok(());
         }

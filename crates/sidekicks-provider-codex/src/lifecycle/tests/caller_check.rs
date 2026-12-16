@@ -32,7 +32,7 @@ async fn the_caller_check_refuses_the_process_serving_a_codex_service_the_driver
 
     driver
         .registry
-        .start_terminal_service()
+        .set_terminal_reach(None, None, true)
         .await
         .expect("the driver joins the listening service");
     let check = CallerCheck::new(

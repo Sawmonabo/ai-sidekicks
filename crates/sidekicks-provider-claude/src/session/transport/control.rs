@@ -111,6 +111,8 @@ pub(crate) enum ClaudeControlRequest {
     },
     /// Reads the settings that took effect.
     GetSettings {},
+    /// Reads the active permission rules and their settings sources.
+    ListPermissionRules {},
     /// Reads the hooks the process loaded as its `/hooks` menu lists them, with the settings files
     /// it skipped and what managed settings do to them.
     GetHooksListing {},
@@ -222,6 +224,8 @@ pub(crate) enum ClaudeControlSubtype {
     McpSetServers,
     /// `get_settings`.
     GetSettings,
+    /// `list_permission_rules`.
+    ListPermissionRules,
     /// `get_hooks_listing`.
     GetHooksListing,
     /// `get_memory_dialog`.
@@ -629,6 +633,9 @@ pub(crate) struct ClaudeFlagSettings {
     /// Replaces the session's native overrides, an empty map to restore the provider's defaults.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) skill_overrides: Option<BTreeMap<String, &'static str>>,
+    /// A press on the live process applies from its next turn.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub(crate) auto_memory_enabled: Option<bool>,
     /// Whether fast output is on.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub(crate) fast_mode: Option<bool>,
@@ -733,6 +740,7 @@ impl ClaudeControlRequest {
             Self::SetPermissionMode { .. } => ClaudeControlSubtype::SetPermissionMode,
             Self::SetMaxThinkingTokens { .. } => ClaudeControlSubtype::SetMaxThinkingTokens,
             Self::McpSetServers { .. } => ClaudeControlSubtype::McpSetServers,
+            Self::ListPermissionRules {} => ClaudeControlSubtype::ListPermissionRules,
             Self::GetSettings {} => ClaudeControlSubtype::GetSettings,
             Self::GetHooksListing {} => ClaudeControlSubtype::GetHooksListing,
             Self::GetMemoryDialog {} => ClaudeControlSubtype::GetMemoryDialog,
@@ -767,6 +775,7 @@ impl ClaudeControlSubtype {
             Self::SetPermissionMode => "set_permission_mode",
             Self::SetMaxThinkingTokens => "set_max_thinking_tokens",
             Self::McpSetServers => "mcp_set_servers",
+            Self::ListPermissionRules => "list_permission_rules",
             Self::GetSettings => "get_settings",
             Self::GetHooksListing => "get_hooks_listing",
             Self::GetMemoryDialog => "get_memory_dialog",

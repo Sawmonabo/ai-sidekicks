@@ -46,6 +46,8 @@ import type {
 import type {
   MachineFolderListRequest,
   MachineFolderListResponse,
+  MachineFolderNativePathRequest,
+  MachineFolderNativePathResponse,
   RepoMountAttachRequest,
   RepoMountAttachResponse,
   RepoMountDetachResponse,
@@ -109,6 +111,11 @@ export interface RepoMethodDescriptors {
   };
   readonly "machine.folder.list": {
     readonly method: "machine.folder.list";
+    readonly procedureType: "query";
+    readonly mutating: false;
+  };
+  readonly "machine.folder.nativePath": {
+    readonly method: "machine.folder.nativePath";
     readonly procedureType: "query";
     readonly mutating: false;
   };
@@ -282,6 +289,10 @@ export interface RepoMethodTypes {
     readonly params: MachineFolderListRequest;
     readonly result: MachineFolderListResponse;
   };
+  readonly "machine.folder.nativePath": {
+    readonly params: MachineFolderNativePathRequest;
+    readonly result: MachineFolderNativePathResponse;
+  };
   readonly "workspace.bind": {
     readonly params: WorkspaceBindRequest;
     readonly result: WorkspaceBindResponse;
@@ -435,6 +446,11 @@ export const REPO_METHOD_DESCRIPTORS: RepoMethodDescriptors = /* @__PURE__ */ Ob
   }),
   "machine.folder.list": /* @__PURE__ */ Object.freeze({
     method: "machine.folder.list",
+    procedureType: "query",
+    mutating: false,
+  }),
+  "machine.folder.nativePath": /* @__PURE__ */ Object.freeze({
+    method: "machine.folder.nativePath",
     procedureType: "query",
     mutating: false,
   }),

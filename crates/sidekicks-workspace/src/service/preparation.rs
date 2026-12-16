@@ -193,19 +193,26 @@ impl WorkspaceService {
         workspace_id: WorkspaceId,
         completed: &CompletedRootPreparation,
     ) -> Result<(), WorkspaceServiceError> {
-        // Each path becomes a scope or a snapshot root, so none may need the daemon to complete it.
-        assert_absolute_execution_root(&completed.execution_root, workspace_id)?;
-        assert_absolute_execution_root(&completed.checkout_root, workspace_id)?;
-        if let Some(bound_root) = &completed.bound_root {
-            assert_absolute_execution_root(bound_root, workspace_id)?;
-        }
         let row = self.require_workspace_row(workspace_id).await?;
+        assert_absolute_execution_root(
+            &completed.execution_root,
+            workspace_id,
+            row.place.as_ref(),
+        )?;
+        assert_absolute_execution_root(&completed.checkout_root, workspace_id, row.place.as_ref())?;
+        if let Some(bound_root) = &completed.bound_root {
+            assert_absolute_execution_root(bound_root, workspace_id, row.place.as_ref())?;
+        }
         refuse_illegal_predecessor(&row, &[WorkspaceState::Preparing], "finish preparing")?;
         // Held until the write commits, so the cleanup never deletes the checkout under it; a
         // preparation that waited out a deletion there is admitted again.
         let written = self
             .occupancy
-            .hold_folder_for_write(&completed.checkout_root)
+            .hold_folder_for_write(
+                &self.resolver.git,
+                row.place.as_ref(),
+                &completed.checkout_root,
+            )
             .await
             .map_err(WorkspaceServiceError::Folder)?;
         if written.has_waited {

@@ -80,6 +80,7 @@ impl ClaudeDriver {
             .map(|tool_server| tool_server.binding.clone())
             .ok_or_else(|| DriverError::from(not_a_session_server(&server_name)))?;
         let launch = McpServerLaunch {
+            guest: live.spawn_bound_legs.guest.clone(),
             binding: binding.clone(),
             root_folder: None,
             working_folder: live.spawn_bound_legs.working_directory.clone(),
@@ -107,13 +108,14 @@ impl ClaudeDriver {
         launch: McpServerLaunch,
     ) -> Result<Option<McpServerReach>, DriverError> {
         let McpServerLaunch {
+            guest,
             binding,
             working_folder,
             environment,
             ..
         } = launch;
         let server_name = binding.server_name();
-        let (person, plugin_home) = self.resolve_mcp_entry_places().await;
+        let (person, plugin_home) = self.mcp_config_in(guest.as_deref()).await;
         let declared = ClaudeServerEntryReader::new(&person, &plugin_home)
             .read(&binding)
             .await
@@ -133,6 +135,7 @@ impl ClaudeDriver {
         let reach = match compose_sent_entry(declared, &environment, Some(project)) {
             SentEntry::Sent(ClaudeToolServerEntry::Stdio { command, args, env }) => {
                 McpServerReach::Stdio {
+                    distribution: guest.map(|guest| guest.place.clone()),
                     program: command,
                     arguments: args,
                     process_environment: environment,
@@ -142,6 +145,7 @@ impl ClaudeDriver {
             }
             SentEntry::Sent(ClaudeToolServerEntry::Http { url, headers }) => {
                 McpServerReach::Address {
+                    distribution: guest.map(|guest| guest.place.clone()),
                     address: McpServerAddress::new(&url).ok_or_else(|| {
                         unreachable("is declared at an address that does not read")
                     })?,

@@ -12,6 +12,7 @@ use sidekicks_contracts::cloud::{
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
@@ -137,7 +138,7 @@ impl CloudMethods {
         let patch = CheckedPatch::prepare(
             &self.bring_back.checkout_lock,
             self.bring_back.git.clone(),
-            folder.place,
+            folder.place.clone(),
             &root,
             diff.diff,
         )
@@ -148,7 +149,12 @@ impl CloudMethods {
             return Err(apply_failed("The task changed while bringing it back."));
         }
         let snapshot_id = self
-            .checkpoint(&patch, task.session_id, task.task_id.clone())
+            .checkpoint(
+                &patch,
+                folder.place.as_ref(),
+                task.session_id,
+                task.task_id.clone(),
+            )
             .await?;
         let result = patch.apply().await.map_err(apply_failed)?;
         let bring_back = if result.skipped.is_empty() && result.conflicts.is_empty() {
@@ -173,21 +179,51 @@ impl CloudMethods {
     async fn checkpoint(
         &self,
         patch: &CheckedPatch<'_>,
+        place: Option<&Place>,
         session: SessionId,
         task_id: CloudTaskId,
     ) -> Result<SnapshotId, HandlerError> {
         let _copies = COPIES_LOCK.read(session).await;
-        let folder = session_storage_folder(&self.bring_back.data_folder, &session);
-        let mut paths = Vec::new();
-        for path in patch.paths() {
-            let parent = resolve_real_location(path.parent().expect("a path in the checkout"))
+        let paths = if let Some(Place::Wsl(distribution)) = place {
+            let mut kept = Vec::new();
+            for path in patch.paths() {
+                let (parent, copy) = CopyStore::keep_in_distribution(
+                    self.bring_back.git.spawner(),
+                    distribution,
+                    session,
+                    &path,
+                    Some(patch.root()),
+                )
                 .await
                 .map_err(apply_failed)?;
-            if !parent.starts_with(patch.root()) {
-                return Err(apply_failed("A patch path leaves the checkout."));
+                kept.push((path, parent, copy));
             }
-            paths.push((path, parent));
-        }
+            kept
+        } else {
+            let folder = session_storage_folder(&self.bring_back.data_folder, &session);
+            let mut paths = Vec::new();
+            for path in patch.paths() {
+                let parent = resolve_real_location(path.parent().expect("a path in the checkout"))
+                    .await
+                    .map_err(apply_failed)?;
+                if !parent.starts_with(patch.root()) {
+                    return Err(apply_failed("A patch path leaves the checkout."));
+                }
+                paths.push((path, parent));
+            }
+            tokio::task::spawn_blocking(move || {
+                let copies = CopyStore::open(&folder).map_err(apply_failed)?;
+                paths
+                    .into_iter()
+                    .map(|(path, parent)| {
+                        let copy = copies.keep_file_copy(&path).map_err(apply_failed)?;
+                        Ok((path, parent, copy))
+                    })
+                    .collect::<Result<Vec<_>, HandlerError>>()
+            })
+            .await
+            .map_err(internal)??
+        };
         // A separate run key keeps this point out of the session's active turn. The event,
         // point and file rows are durable together before Git may change a single file.
         let id = mint_uuid_v7();
@@ -202,44 +238,37 @@ impl CloudMethods {
             None,
             None,
         )];
-        let snapshot = snapshot_id.clone();
-        let transactional_prelude = tokio::task::spawn_blocking(move || {
-            let copies = CopyStore::open(&folder).map_err(apply_failed)?;
-            for (path, parent) in paths {
-                let content = match copies.keep_file_copy(&path).map_err(apply_failed)? {
-                    FileCopyOutcome::Gone => CheckpointVersionContent::Created,
-                    FileCopyOutcome::Copied {
-                        hash,
-                        mode,
-                        line_count,
-                    } => CheckpointVersionContent::Copy {
-                        hash,
-                        mode: CopyMode::Permissions(mode),
-                        line_count,
-                    },
-                    FileCopyOutcome::Link | FileCopyOutcome::SpecialFile => {
-                        return Err(apply_failed(format!(
-                            "Cannot keep a copy of {}.",
-                            path.display()
-                        )));
-                    }
-                };
-                statements.push(insert_version_statement(
-                    &snapshot,
-                    &CheckpointVersion {
-                        path: stored_path(&path)?,
-                        parent_real_path: stored_path(&parent)?,
-                        leg: CheckpointVersionLeg::BringBack,
-                        content,
-                        window_id: None,
-                        tool_call_id: None,
-                    },
-                ));
-            }
-            Ok(statements)
-        })
-        .await
-        .map_err(internal)??;
+        for (path, parent, copy) in paths {
+            let content = match copy {
+                FileCopyOutcome::Gone => CheckpointVersionContent::Created,
+                FileCopyOutcome::Copied {
+                    hash,
+                    mode,
+                    line_count,
+                } => CheckpointVersionContent::Copy {
+                    hash,
+                    mode: CopyMode::Permissions(mode),
+                    line_count,
+                },
+                FileCopyOutcome::Link | FileCopyOutcome::SpecialFile => {
+                    return Err(apply_failed(format!(
+                        "Cannot keep a copy of {}.",
+                        path.display()
+                    )));
+                }
+            };
+            statements.push(insert_version_statement(
+                &snapshot_id,
+                &CheckpointVersion {
+                    path: stored_path(&path)?,
+                    parent_real_path: stored_path(&parent)?,
+                    leg: CheckpointVersionLeg::BringBack,
+                    content,
+                    window_id: None,
+                    tool_call_id: None,
+                },
+            ));
+        }
         let draft = SessionEventDraft::of_session(
             session,
             &SessionEvent::CloudTaskCheckpointed(CloudTaskCheckpointedPayload {
@@ -253,7 +282,7 @@ impl CloudMethods {
             .append(
                 draft,
                 SessionEventLinkage {
-                    transactional_prelude,
+                    transactional_prelude: statements,
                     ..SessionEventLinkage::default()
                 },
             )

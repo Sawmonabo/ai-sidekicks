@@ -16,8 +16,7 @@ use sidekicks_ipc::caller_process::provider_services::{
     ProviderServiceHold, ProviderServiceProcesses,
 };
 use sidekicks_platforms::{
-    ProcessRecord, UnixDomainStream, connect_unix_domain_socket, create_private_folder,
-    found_no_listener, real_path,
+    ProcessRecord, connect_unix_domain_socket, create_private_folder, found_no_listener, real_path,
 };
 use sidekicks_std::error_description::describe_error;
 use tokio::io::{AsyncRead, AsyncWrite};
@@ -27,7 +26,11 @@ use tokio_tungstenite::tungstenite::protocol::WebSocketConfig;
 use tokio_tungstenite::tungstenite::{Bytes, Message};
 use tokio_util::sync::CancellationToken;
 
+use crate::service::supervisor::CodexServiceDependencies;
 use crate::session::errors::CodexError;
+
+trait ServiceStream: AsyncRead + AsyncWrite + Send + Unpin {}
+impl<T: AsyncRead + AsyncWrite + Send + Unpin> ServiceStream for T {}
 
 /// The largest frame and message the daemon reads from the Codex service, in bytes: Codex's own
 /// client's figure, so nothing Codex's own tools read is refused here.
@@ -71,19 +74,19 @@ pub(crate) enum CodexSocketEvent {
 /// largest the service takes before it goes.
 pub(crate) struct CodexServiceSocketSender {
     /// The socket's sending half.
-    sink: SplitSink<WebSocketStream<UnixDomainStream>, Message>,
+    sink: SplitSink<WebSocketStream<Box<dyn ServiceStream>>, Message>,
     /// The largest message the service takes, in UTF-8 bytes.
     sent_message_byte_limit: usize,
     /// The serving process, held until both halves drop.
-    hold: Arc<ProviderServiceHold>,
+    hold: Option<Arc<ProviderServiceHold>>,
 }
 
 /// The receiving half of one open WebSocket to a Codex service.
 pub(crate) struct CodexServiceSocketReceiver {
     /// The socket's receiving half.
-    frames: SplitStream<WebSocketStream<UnixDomainStream>>,
+    frames: SplitStream<WebSocketStream<Box<dyn ServiceStream>>>,
     /// The serving process, held until both halves drop.
-    _hold: Arc<ProviderServiceHold>,
+    _hold: Option<Arc<ProviderServiceHold>>,
 }
 
 /// Why one try at a service's socket failed.
@@ -118,7 +121,7 @@ impl CodexServiceSocketSender {
 
     /// The record of the process serving the socket, `None` where the system could not read it.
     pub(crate) fn serving_process(&self) -> Option<&ProcessRecord> {
-        self.hold.serving_process()
+        self.hold.as_ref()?.serving_process()
     }
 
     /// Sends `text`, the encoded message of `method`, as one text frame. Fails with
@@ -142,6 +145,38 @@ impl CodexServiceSocketReceiver {
     /// the socket could not be read, a message past the receive limit among them.
     pub(crate) async fn receive(&mut self) -> Result<CodexSocketEvent, CodexError> {
         receive_event(&mut self.frames).await
+    }
+}
+
+/// Dials a socket in the place that owns the service. A guest holds its own listener process.
+pub(crate) async fn dial_service(
+    socket: &Path,
+    wait: CodexSocketWait,
+    dependencies: &CodexServiceDependencies,
+    cancel: &CancellationToken,
+) -> Result<(CodexServiceSocketSender, CodexServiceSocketReceiver), CodexError> {
+    let Some(guest) = &dependencies.guest else {
+        return dial_codex_service_socket(socket, wait, &dependencies.provider_services, cancel)
+            .await;
+    };
+    let dial = async {
+        let stream = sidekicks_provider::wsl::connect(
+            &dependencies.spawner,
+            &guest.place,
+            &crate::DESCRIPTOR,
+            socket,
+            matches!(wait, CodexSocketWait::UntilListening),
+        )
+        .await
+        .map_err(|error| transport_failure("the Codex service could not be reached", error))?;
+        upgrade(Box::new(stream), None).await
+    };
+    tokio::select! {
+        () = cancel.cancelled() => Err(CodexError::Transport {
+            detail: "the dial to the Codex service was canceled".to_owned(), cause: None,
+        }),
+        result = tokio::time::timeout(dependencies.startup_timeout, dial) =>
+            result.map_err(|error| transport_failure("the Codex service did not answer",error))?,
     }
 }
 
@@ -267,16 +302,22 @@ async fn dial_once(
                 error,
             ))
         })?;
-    let (web_socket, sent_message_byte_limit) = open_codex_web_socket(stream)
+    upgrade(Box::new(stream), Some(Arc::new(hold)))
         .await
-        .map_err(DialAttemptError::Failed)?;
+        .map_err(DialAttemptError::Failed)
+}
+
+async fn upgrade(
+    stream: Box<dyn ServiceStream>,
+    hold: Option<Arc<ProviderServiceHold>>,
+) -> Result<(CodexServiceSocketSender, CodexServiceSocketReceiver), CodexError> {
+    let (web_socket, sent_message_byte_limit) = open_codex_web_socket(stream).await?;
     let (sink, frames) = web_socket.split();
-    let hold = Arc::new(hold);
     Ok((
         CodexServiceSocketSender {
             sink,
             sent_message_byte_limit,
-            hold: Arc::clone(&hold),
+            hold: hold.clone(),
         },
         CodexServiceSocketReceiver {
             frames,

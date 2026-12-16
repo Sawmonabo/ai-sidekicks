@@ -8,7 +8,6 @@ use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::Duration;
 
 use futures::future::BoxFuture;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::caller_process::provider_services::ProviderServiceProcesses;
 use sidekicks_platforms::{ProcessRecord, Spawner};
@@ -60,9 +59,11 @@ use crate::transport::connection::{
     CodexConnectionHandlers, open_codex_connection,
 };
 use crate::transport::diagnostics::CodexTransportDiagnostic;
-use crate::transport::socket::{CodexSocketWait, dial_codex_service_socket};
+use crate::transport::socket::{CodexSocketWait, dial_service};
 use crate::version::CODEX_CLIENT_NAME;
 
+mod timeline;
+pub(crate) use timeline::CodexAccountTimeline;
 pub(crate) mod away;
 pub(crate) mod connection_events;
 pub(crate) mod drain;
@@ -100,7 +101,16 @@ pub(crate) trait CodexProgramResolver: Send + Sync {
 }
 
 /// What every service of one driver starts, connects and reports through.
+#[derive(Clone)]
 pub(crate) struct CodexServiceDependencies {
+    /// Stored provider installation readings for account commands with no session.
+    pub(crate) pool: Arc<sidekicks_store::database::connection::read_pool::DatabaseReadPool>,
+    /// The command override for the place that owns a launch.
+    pub(crate) command_search: Arc<sidekicks_provider::command_search::ProviderCommandSearch>,
+    /// The distribution that owns this service and its local configuration.
+    pub(crate) guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
+    /// The protected names used for launches in any place.
+    pub(crate) reserved_names: Arc<sidekicks_provider::spawn_environment::ReservedEnvironmentNames>,
     /// Runs saved handlers Codex does not run itself.
     pub(crate) agent_hooks: sidekicks_provider::port::agent_hook::AgentHookPort,
     /// The shared project packs, including each account's newly installed plugin IDs.
@@ -130,7 +140,7 @@ pub(crate) struct CodexServiceDependencies {
     /// Whether the daemon can answer the terminal service's hook commands.
     pub(crate) dispatches_hook_mode: bool,
     /// The shell the daemon quotes its hook commands for.
-    pub(crate) session_shell_kind: CodexShellKind,
+    pub(crate) session_shell_kind: Arc<dyn Fn() -> CodexShellKind + Send + Sync>,
     /// The session's recovery, told of exits, recoveries, crash loops and planned restarts.
     pub(crate) events: Arc<dyn CodexServiceEvents>,
     /// The conversations sessions moved off, which see each of their frames first.
@@ -145,6 +155,9 @@ pub(crate) struct CodexServiceDependencies {
     pub(crate) switching: Arc<CodexSwitchingAccount>,
     /// The accounts reader, which an API-key account's key is read through at each start.
     pub(crate) provider_accounts: Arc<PortRegistration<Arc<dyn ProviderAccountReader>>>,
+    /// Serializes commands that can refresh the same account on different installations.
+    pub(crate) account_home_lock:
+        Arc<PortRegistration<Arc<sidekicks_provider::account::home_lock::AccountHomeLock>>>,
     /// Where the account and switching services export, read at each launch.
     pub(crate) telemetry_target: Arc<PortRegistration<Arc<TelemetryTarget>>>,
     /// The register each launch takes its tag from, which the driver's export reader reads.
@@ -161,15 +174,6 @@ pub(crate) struct CodexServiceSocket {
     /// The home's own control socket, which a terminal joins: the same as `path`, or the link the
     /// home's terminal service is pointed at when this service listens on a socket of its own.
     pub(crate) home_socket: PathBuf,
-}
-
-/// The accounts one service runs on through its life.
-#[derive(Clone)]
-pub(crate) enum CodexAccountTimeline {
-    /// A home of one account, `None` on a home of none.
-    Fixed(Option<ProviderAccountId>),
-    /// The switching service's carried account and its changes.
-    Switching(Arc<CodexSwitchingAccount>),
 }
 
 /// One service's identity among a driver's services, for the conversation release's bookkeeping.
@@ -226,16 +230,6 @@ pub(crate) struct CodexService {
     exec_relay: OnceLock<Arc<CodexExecRelay>>,
     // What the daemon last saw of the conversations people typed in a terminal on it.
     terminal_conversations: Arc<CodexTerminalConversations>,
-}
-
-impl CodexAccountTimeline {
-    /// The account run on at `at_ms`, in Unix milliseconds.
-    pub(crate) fn account_at(&self, at_ms: u64) -> Option<ProviderAccountId> {
-        match self {
-            Self::Fixed(provider_account_id) => provider_account_id.clone(),
-            Self::Switching(switching) => switching.carried_account_at(at_ms),
-        }
-    }
 }
 
 impl CodexServiceSocket {
@@ -365,37 +359,6 @@ impl CodexService {
         self.lock_live().version.clone()
     }
 
-    /// The account the service runs on: its home's, or the one the switching service carries;
-    /// `None` on the person's own folder, the daemon's own folders for one read or sign-in, and a
-    /// switching service handed no account yet. No switch lands after the end of time.
-    pub(crate) fn provider_account_id(&self) -> Option<ProviderAccountId> {
-        self.account_at(u64::MAX)
-    }
-
-    /// The account the service ran on at `at_ms`, in Unix milliseconds: the account a switching
-    /// service carried then, else its home's; `None` where [`Self::provider_account_id`] is.
-    pub(crate) fn account_at(&self, at_ms: u64) -> Option<ProviderAccountId> {
-        self.account_timeline().account_at(at_ms)
-    }
-
-    /// The accounts the service runs on through its life, which a charge of its launch keeps past
-    /// the service's end: the switching account's changes, else its home's one account.
-    pub(crate) fn account_timeline(&self) -> CodexAccountTimeline {
-        match &self.home.kind {
-            CodexHomeKind::Switching => {
-                CodexAccountTimeline::Switching(Arc::clone(&self.dependencies.switching))
-            }
-            CodexHomeKind::Account(_)
-            | CodexHomeKind::ApiKeyAccount(_)
-            | CodexHomeKind::PersonalFolder
-            | CodexHomeKind::CapabilityRead
-            | CodexHomeKind::McpSignIn
-            | CodexHomeKind::TokenStatusRead => {
-                CodexAccountTimeline::Fixed(self.home.provider_account_id().cloned())
-            }
-        }
-    }
-
     /// The queue of every session attached to the service.
     pub(crate) fn attached_sessions(&self) -> Vec<CodexSessionInboundSender> {
         self.lock_routing().attached()
@@ -404,7 +367,7 @@ impl CodexService {
     /// The `--listen` address a launch on `socket` starts with: a bare `unix://` on the home's own
     /// control socket, the path otherwise.
     pub(crate) fn listen_address(&self, socket: &Path) -> String {
-        if socket == self.socket.home_socket {
+        if socket == self.socket.home_socket && self.dependencies.guest.is_none() {
             "unix://".to_owned()
         } else {
             format!("unix://{}", socket.display())
@@ -531,10 +494,10 @@ impl CodexService {
         events: Arc<dyn CodexConnectionEvents>,
         bound: Duration,
     ) -> Result<CodexAppServerConnection, CodexError> {
-        let (sender, receiver) = dial_codex_service_socket(
+        let (sender, receiver) = dial_service(
             socket,
             CodexSocketWait::Never,
-            &self.dependencies.provider_services,
+            &self.dependencies,
             &CancellationToken::new(),
         )
         .await?;
@@ -565,21 +528,13 @@ impl CodexService {
         }
     }
 
-    // The answer to the service's token refreshes: the switching account's renewer on the
-    // switching service, which runs on handed tokens; none elsewhere, where a refresh answers
-    // `-32601`.
+    // Only services running on handed tokens ask the daemon for a refresh.
     fn token_refresher(&self) -> Option<Arc<dyn CodexTokenRefresher>> {
-        match &self.home.kind {
-            CodexHomeKind::Switching => {
-                Some(Arc::clone(&self.dependencies.switching) as Arc<dyn CodexTokenRefresher>)
-            }
-            CodexHomeKind::Account(_)
-            | CodexHomeKind::ApiKeyAccount(_)
-            | CodexHomeKind::PersonalFolder
-            | CodexHomeKind::CapabilityRead
-            | CodexHomeKind::McpSignIn
-            | CodexHomeKind::TokenStatusRead => None,
-        }
+        (matches!(self.home.kind, CodexHomeKind::Switching)
+            || self.dependencies.guest.is_some()
+                && !self.uses_mounted_home()
+                && self.home.provider_account_id().is_some())
+        .then(|| Arc::clone(&self.dependencies.switching) as Arc<dyn CodexTokenRefresher>)
     }
 
     /// Whether the service is up or on its way back up: starting, reconnecting or restarting.

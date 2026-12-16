@@ -230,7 +230,7 @@ impl WorkspaceService {
         // which names that defect.
         let probe = match row.fs_root.as_deref() {
             Some(fs_root) if is_probe_bearing(row.state) => {
-                Some(probe_filesystem_path(fs_root, row.place.as_ref()).await)
+                Some(probe_filesystem_path(&self.resolver.git, fs_root, row.place.as_ref()).await)
             }
             Some(_) | None => None,
         };

@@ -90,7 +90,7 @@ impl<'a> PutBackTools<'a> {
 }
 
 /// A branch a put-back makes, and the commit it makes it at.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PutBackBranch {
     /// The branch's name, without `refs/heads/`.
     pub(crate) name: String,
@@ -100,7 +100,7 @@ pub(crate) struct PutBackBranch {
 
 /// What a put-back is doing, written on the kept copy's row before the tree moves, so a crash
 /// after is undone from it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct PutBackMark {
     /// The kept copy's folder.
     pub(crate) kept_folder: PathBuf,
@@ -750,6 +750,9 @@ async fn place_tree(
 /// Why a tree put back does not stand sound.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum UnsoundTreeError {
+    /// The distribution reached the checkout but could not verify its record and HEAD.
+    #[error("{0}")]
+    Distribution(String),
     /// The tree's `.git` file could not be read.
     #[error("the tree put back at {} could not be read", folder.display())]
     Read {

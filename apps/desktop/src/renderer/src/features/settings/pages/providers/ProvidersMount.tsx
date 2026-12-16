@@ -19,6 +19,7 @@ import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings"
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { ACCOUNT_LIST_READ_WORDS } from "#renderer/lib/provider-accounts/sentences.js";
 import type { Clock } from "#renderer/lib/clock.js";
+import { useDaemonRead } from "#renderer/services/daemon/hooks/useDaemonRead.js";
 import { callDaemon } from "#renderer/services/daemon/reply.js";
 import { PROVIDER_ACCOUNT_NOTICE_STREAM } from "#shared/daemon/streams.js";
 import { ProviderAccountDeliveries } from "#renderer/services/provider-accounts/deliveries.js";
@@ -53,6 +54,14 @@ export function ProvidersMount(): ReactNode {
   // The sections the service's list holds now, read by the fold as each account arrives. A ref,
   // so a provider's changed section reaches the next account without reopening the registry.
   const sections = useProviderSections();
+  // Only this page asks for fresh command readings. Its replies also reach the shared feed.
+  const refresh = useDaemonRead(
+    useCallback(
+      (signal: AbortSignal) =>
+        callDaemon(bridge, "provider.list", { checkRunning: true }, { signal }),
+      [bridge],
+    ),
+  );
   const providerSections = useLatestRef(sections);
   // The bridge is a dependency because the clock forwards to the current bridge, and the ordinal
   // because a person asking again after a refused read opens a fresh one.
@@ -100,6 +109,13 @@ export function ProvidersMount(): ReactNode {
         };
   return (
     <>
+      {refresh.reply?.status === "refused" && (
+        <InlineRefusal
+          code={refresh.reply.refusal.code}
+          detail="Couldn't check provider commands"
+          onTryAgain={refresh.retry}
+        />
+      )}
       <ProvidersPage
         registry={registry}
         requestRegistryRead={requestRegistryRead}

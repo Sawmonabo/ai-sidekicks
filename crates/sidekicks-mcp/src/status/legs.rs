@@ -7,7 +7,7 @@ use std::collections::{HashMap, HashSet};
 use std::mem;
 use std::sync::Arc;
 
-use sidekicks_contracts::mcp::server::inventory::McpServerLegStatus;
+use sidekicks_contracts::mcp::server::inventory::{McpServerFailedReason, McpServerLegStatus};
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpServerStatus};
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::id::ProviderId;
@@ -35,6 +35,7 @@ struct LegServer {
     binding_key: McpBindingKey,
     /// The last status observed; `None` when the server was switched off before any.
     status: Option<McpServerStatus>,
+    failed_reason: Option<McpServerFailedReason>,
     /// The provider switched the server off for this leg, so it is out of the aggregate.
     is_switched_off: bool,
     /// The provider's raw error text, sanitized only when it leaves.
@@ -204,6 +205,7 @@ impl McpLegs {
                 key.clone(),
                 update.reading,
                 update.failure_text.clone(),
+                update.failed_reason,
                 observed_at.clone(),
                 tools.clone(),
             )
@@ -221,6 +223,7 @@ impl McpLegs {
                     match update.reading {
                         McpServerReading::Observed(status) => {
                             server.status = Some(status);
+                            server.failed_reason = update.failed_reason;
                             server.is_switched_off = false;
                             // The newest text, so a later notice this leg decides quotes it.
                             server.failure_text.clone_from(&update.failure_text);
@@ -524,6 +527,7 @@ fn leg_server(
     binding_key: McpBindingKey,
     reading: McpServerReading,
     failure_text: Option<String>,
+    failed_reason: Option<McpServerFailedReason>,
     observed_at: WireInstant,
     tools: Option<ToolsReading>,
 ) -> LegServer {
@@ -535,6 +539,7 @@ fn leg_server(
         binding_key,
         status,
         is_switched_off,
+        failed_reason,
         failure_text,
         observed_at,
         tools,
@@ -548,7 +553,7 @@ fn leg_status(leg_id: &LegId, server: &LegServer, status: McpServerStatus) -> Mc
         binding_id: leg_id.binding_id.clone(),
         status,
         observed_at: Some(server.observed_at.clone()),
-        failed_reason: None,
+        failed_reason: server.failed_reason,
     }
 }
 

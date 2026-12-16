@@ -3,7 +3,13 @@
 // one first. Of what rides with the words, every file and skill pick from both sides is kept, and
 // the held draft's speed and repository stand, this composer's filling in only where it named none.
 
+import type { QueuedSkillPick } from "@ai-sidekicks/contracts/run/queue";
 import type { SessionDraft, SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
+
+/** Every queued pick keeps its original disk and folder across edits and restores. */
+export function skillPickKey(pick: QueuedSkillPick): string {
+  return JSON.stringify([pick.place?.distro, pick.folderPath, pick.name]);
+}
 
 /** The draft that keeps both the held draft and this composer's unsaved one. */
 export function mergeDrafts(held: SessionDraft, own: SessionDraft): SessionDraft {
@@ -26,7 +32,7 @@ function mergeExtras(held: SessionDraftExtras, own: SessionDraftExtras): Session
   const attachments = [...new Set([...(held.attachments ?? []), ...(own.attachments ?? [])])];
   const skills = [...(held.skills ?? [])];
   for (const pick of own.skills ?? []) {
-    if (!skills.some((kept) => kept.folderPath === pick.folderPath)) {
+    if (!skills.some((kept) => skillPickKey(kept) === skillPickKey(pick))) {
       skills.push(pick);
     }
   }

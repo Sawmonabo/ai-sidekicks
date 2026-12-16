@@ -1,12 +1,18 @@
-//! The Settings rows Claude Code's driver declares, `Output style` and `Advisor`, each a choice
-//! among what the installed build offers, holding the app's pick where there is one. A pick reaches
-//! sessions started later through their `--settings`, so neither row runs anything when it changes.
+//! Claude Code offers two settings to later sessions and an action on each terminal installation.
+
+use futures::{FutureExt as _, future::BoxFuture};
+use sidekicks_contracts::place::Place;
+use sidekicks_contracts::provider::settings::ProviderPlaceReading;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::settings::{ProviderAction, ProviderSettings};
+
+use crate::lifecycle::ClaudeDriver;
 
 use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::provider::declaration::{
-    PROVIDER_DECLARATION_TEXT_MAX_LEN, ProviderChoiceOption, ProviderChoiceOptions,
-    ProviderDeclarationId, ProviderDeclarationText, ProviderRow, ProviderSettingControl,
-    ProviderValueText,
+    PROVIDER_DECLARATION_TEXT_MAX_LEN, ProviderActionPlaces, ProviderActionWords,
+    ProviderChoiceOption, ProviderChoiceOptions, ProviderDeclarationId, ProviderDeclarationText,
+    ProviderRow, ProviderSettingControl, ProviderValueText,
 };
 use sidekicks_std::text_cut::cut_to_code_points;
 
@@ -16,6 +22,52 @@ use crate::session::answered_commands::{
 use crate::session::establishment::context::{
     CLAUDE_ADVISOR_ROW_ID, CLAUDE_OUTPUT_STYLE_ROW_ID, read_claude_row_choice, read_claude_row_text,
 };
+
+impl ProviderSettings for ClaudeDriver {
+    fn read_rows<'a>(
+        &'a self,
+        app_values: ProviderRowValues,
+        places: &'a [ProviderPlaceReading],
+    ) -> BoxFuture<'a, Result<Vec<ProviderRow>, DriverError>> {
+        async move {
+            let mut rows = self.read_rows(app_values).await?;
+            rows.push(ProviderRow::Action {
+                id: self.row_id(),
+                is_terminal_plugin: true,
+                label: written_text("Use Sidekicks in terminal Claude Code"),
+                line: Some(written_text(concat!(
+                    "Adds /sidekicks to Claude Code in a terminal. Turning it on installs the ",
+                    "app's plugin through Claude Code's own commands; turning it off removes it.",
+                ))),
+                words: ProviderActionWords {
+                    doing: written_text("Installing…"),
+                    undoing: written_text("Removing…"),
+                    do_failed: written_text("Couldn't install the plugin"),
+                    undo_failed: written_text("Couldn't remove the plugin"),
+                },
+                places: ProviderActionPlaces::new(self.terminal_plugin.places(places))
+                    .expect("the provider has at least one distinct command place"),
+            });
+            Ok(rows)
+        }
+        .boxed()
+    }
+
+    fn refresh_place_settings(
+        &self,
+        place: Option<Place>,
+        command: Option<String>,
+        _app_values: ProviderRowValues,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        self.terminal_plugin
+            .refresh(&self.sources, place, command)
+            .boxed()
+    }
+
+    fn terminal_plugin(&self) -> Option<&dyn ProviderAction> {
+        Some(self)
+    }
+}
 
 /// The line under the `Output style` row.
 const OUTPUT_STYLE_LINE: &str = concat!(
@@ -146,7 +198,8 @@ fn compose_option(value: &str, line: Option<&str>) -> Option<ProviderChoiceOptio
     })
 }
 
-fn row_id_of(row_id: &str) -> ProviderDeclarationId {
+/// Validates a static row identifier declared by the driver.
+pub(crate) fn row_id_of(row_id: &str) -> ProviderDeclarationId {
     ProviderDeclarationId::new(row_id.to_owned()).expect("a row's id fits the id pattern")
 }
 
@@ -155,8 +208,8 @@ fn written_text(text: &str) -> ProviderDeclarationText {
     ProviderDeclarationText::new(text.to_owned()).expect("the driver's words are short text")
 }
 
-// Text Claude Code printed, cut to a declaration's cap; `None` where it is blank or holds NUL.
-fn printed_text(text: &str) -> Option<ProviderDeclarationText> {
+/// Text Claude Code printed, cut to a declaration's cap; `None` where it is blank or holds NUL.
+pub(crate) fn printed_text(text: &str) -> Option<ProviderDeclarationText> {
     ProviderDeclarationText::new(
         cut_to_code_points(text, PROVIDER_DECLARATION_TEXT_MAX_LEN).to_owned(),
     )

@@ -201,7 +201,7 @@ async fn prepare_root(
                 .map_err(root_failure)?;
         }
         let real_root = resolve_real_path(&root.path).await.map_err(root_failure)?;
-        let keeps_all = WalkFilter::new(|_| true);
+        let keeps_all = WalkFilter::new(|path| !path.ends_with(".git"));
         return Ok(((root.path, keeps_all), real_root));
     }
     let parent = present_parent(&root.path).await.map_err(root_failure)?;

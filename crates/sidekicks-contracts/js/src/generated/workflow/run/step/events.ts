@@ -595,6 +595,10 @@ export interface WorkflowStepCompletedPayload {
    */
   publication?: WorkflowStepPublication;
   /**
+   * Non-fatal observations the step records with its output.
+   */
+  advisories?: string[];
+  /**
    * The steps this event's write readied, each with what its `pending` row stores; empty
    * where it readied none.
    */

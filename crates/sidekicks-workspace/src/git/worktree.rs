@@ -15,6 +15,7 @@ pub mod branch_list;
 pub(crate) mod branch_standing;
 pub mod carry;
 pub(crate) mod claims;
+pub(crate) mod copies;
 pub mod copy_progress;
 pub mod creation;
 pub mod errors;

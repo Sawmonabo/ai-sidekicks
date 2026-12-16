@@ -1,11 +1,23 @@
 //! Uncommitted changes, including untracked files. Only a private index receives intent-to-add
 //! entries. A plain project's index starts with the session's first captured tree.
 
-use std::io::ErrorKind;
-use std::path::Path;
+use std::io::{self, ErrorKind};
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::repo::mount::RepoMountId;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_platforms::wsl::{self, WslStream};
+use sidekicks_store::data_folder::session_storage_folder;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+use crate::git::process::{GIT_OUTPUT_MAX_BYTES, GitError};
+use crate::git::turn_snapshot::capture_folder::plain_capture_folder;
+use crate::wsl::{Request, Work, require_absolute};
 
 use sidekicks_contracts::git::local::DiffFileUnreadableReason;
 use sidekicks_contracts::place::Place;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
 
 use super::{DiffError, FilePatch, OPTIONS, files};
 use crate::git::index_objects::read_stage_entry;
@@ -13,14 +25,100 @@ use crate::git::process::{GitCall, GitRunner, background_read, strip_line_end};
 use crate::git::turn_snapshot::refs::build_session_start_ref;
 use crate::git::worktree::reads::{read_current_branch, read_tree_git_folder};
 
-/// The name of the base and each change in checkout order. For a plain project, pass its
-/// session capture folder as the Git directory.
+/// The working folder and the exact commit the private index compared against.
+pub struct WorkingChanges {
+    /// The current branch or the session start for a plain folder.
+    pub base: String,
+    /// The pinned commit, absent for plain folders and unborn branches.
+    pub head: Option<GitObjectId>,
+    /// Every path in checkout order, including those Git could only identify.
+    pub files: Vec<FilePatch>,
+}
+
+/// The session's private comparison tree in a project with no Git history.
+#[derive(Serialize, Deserialize)]
+pub struct PlainCapture {
+    /// The session holding the first capture.
+    pub session_id: SessionId,
+    /// The mount lineage that names the capture folder.
+    pub lineage_id: RepoMountId,
+}
+
+impl PlainCapture {
+    fn folder(&self, data_folder: &Path) -> PathBuf {
+        plain_capture_folder(
+            &session_storage_folder(data_folder, &self.session_id),
+            self.lineage_id,
+        )
+    }
+}
+
+/// The guest uses its own session storage and scratch folder. No Windows paths cross.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Query {
+    root: PathBuf,
+    plain: Option<PlainCapture>,
+}
+
+/// Read the working folder on the disk that owns the index. Plain projects supply the
+/// daemon data folder and identity of the comparison tree.
 pub async fn read_changes(
     git: &GitRunner,
     place: Option<&Place>,
     root: &Path,
+    plain: Option<(&Path, PlainCapture)>,
+) -> Result<WorkingChanges, DiffError> {
+    if let Some(Place::Wsl(place)) = place {
+        let request = Request(Work::Changes(Query {
+            root: root.to_owned(),
+            plain: plain.map(|(_, capture)| capture),
+        }));
+        let mut stream = wsl::open(git.spawner(), place, &request).await?;
+        let (base, head, count): (String, Option<GitObjectId>, usize) = stream.read_reply().await?;
+        let mut files = Vec::new();
+        let mut remaining = GIT_OUTPUT_MAX_BYTES;
+        for _ in 0..count {
+            let (mut file, length): (FilePatch, usize) = stream.read_reply().await?;
+            remaining = remaining
+                .checked_sub(length)
+                .ok_or(GitError::OutputTooLarge {
+                    bound: GIT_OUTPUT_MAX_BYTES,
+                })?;
+            file.patch.resize(length, 0);
+            stream.read_exact(&mut file.patch).await?;
+            files.push(file);
+        }
+        return Ok(WorkingChanges { base, head, files });
+    }
+    let capture = plain.map(|(data, capture)| capture.folder(data));
+    local_read_changes(git, place, root, capture.as_deref()).await
+}
+
+/// Send the metadata of each file separately and stream the patch bytes. Binary patches
+/// and large comparisons never need to fit in one JSON frame.
+pub(crate) async fn serve(git: &GitRunner, query: Query, mut stream: WslStream) -> io::Result<()> {
+    require_absolute(&query.root)?;
+    let data = &wsl::guest_folders(git.spawner())?.data;
+    let folder = query.plain.map(|capture| capture.folder(data));
+    let changes = local_read_changes(git, None, &query.root, folder.as_deref())
+        .await
+        .map_err(io::Error::other)?;
+    stream
+        .reply(&(changes.base, changes.head, changes.files.len()))
+        .await?;
+    for file in changes.files {
+        stream.reply(&(&file, file.patch.len())).await?;
+        stream.write_all(&file.patch).await?;
+    }
+    Ok(())
+}
+
+async fn local_read_changes(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
     plain: Option<&Path>,
-) -> Result<(String, Vec<FilePatch>), DiffError> {
+) -> Result<WorkingChanges, DiffError> {
     let scratch = tempfile::tempdir()?;
     let index = scratch.path().join("index");
     let private = |arguments: &[&str]| {
@@ -33,10 +131,10 @@ pub async fn read_changes(
         }
         call
     };
-    let (base, revision) = if plain.is_some() {
+    let (base, revision, head) = if plain.is_some() {
         let revision = build_session_start_ref();
         git.run(place, private(&["read-tree", &revision])).await?;
-        ("Session start".to_owned(), revision)
+        ("Session start".to_owned(), revision, None)
     } else {
         let folder = read_tree_git_folder(git, place, root).await?;
         let current = folder.join("index");
@@ -49,23 +147,28 @@ pub async fn read_changes(
                 private(&["rev-parse", "--verify", "--quiet", "HEAD^{commit}"]),
             )
             .await;
-        let hash = match answer {
-            Ok(answer) => answer.stdout,
+        let (hash, has_commit) = match answer {
+            Ok(answer) => (answer.stdout, true),
             // An unborn branch compares to Git's empty tree in this repository's object format.
             Err(error) if error.exit_code() == Some(1) => {
-                git.run(
-                    place,
-                    private(&["hash-object", "-t", "tree", "--stdin"]).with_input(Vec::new()),
-                )
-                .await?
-                .stdout
+                let empty = git
+                    .run(
+                        place,
+                        private(&["hash-object", "-t", "tree", "--stdin"]).with_input(Vec::new()),
+                    )
+                    .await?;
+                (empty.stdout, false)
             }
             Err(error) => return Err(error.into()),
         };
         let name = read_current_branch(git, place, root)
             .await?
             .unwrap_or_else(|| "HEAD".to_owned());
-        (name, std::str::from_utf8(&strip_line_end(hash))?.to_owned())
+        let revision = std::str::from_utf8(&strip_line_end(hash))?.to_owned();
+        let head = has_commit
+            .then(|| GitObjectId::new(revision.clone()).ok_or(DiffError::Incomplete))
+            .transpose()?;
+        (name, revision, head)
     };
     let mut excludes = Vec::new();
     let conflicts = git
@@ -152,7 +255,11 @@ pub async fn read_changes(
         changes.extend(unreadable);
         changes.sort_by(|left, right| left.path.cmp(&right.path));
     }
-    Ok((base, changes))
+    Ok(WorkingChanges {
+        base,
+        head,
+        files: changes,
+    })
 }
 
 async fn problem(file: &Path) -> Result<Option<DiffFileUnreadableReason>, std::io::Error> {

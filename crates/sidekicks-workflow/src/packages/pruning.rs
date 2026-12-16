@@ -32,10 +32,6 @@ impl CodePackages {
         pool: &DatabaseReadPool,
         definition: WorkflowDefinitionId,
     ) -> Result<(), PortError> {
-        let root = workflow_folder(&self.data_folder, &definition);
-        if !tokio::fs::try_exists(&root).await? {
-            return Ok(());
-        }
         let _hold = self.folders.acquire(definition).await;
         let keep = pool
             .read(ReadLength::Short, move |connection| {
@@ -46,8 +42,33 @@ impl CodePackages {
                 Ok::<_, PortError>(versions.collect::<rusqlite::Result<HashSet<_>>>()?)
             })
             .await?;
+        self.remove_versions(definition, &keep).await?;
+        if let Some(host) = self.tools.host() {
+            let request = crate::wsl::Request::Prune(definition, keep);
+            for (place, _) in sidekicks_platforms::wsl::statuses(host) {
+                sidekicks_platforms::wsl::request_if_running::<()>(host, &place, &request).await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes only installation folders. Run files remain until their runs are deleted.
+    pub(crate) async fn remove_versions(
+        &self,
+        definition: WorkflowDefinitionId,
+        keep: &HashSet<u64>,
+    ) -> Result<(), PortError> {
+        let root = workflow_folder(&self.data_folder, &definition);
         if keep.is_empty() {
-            tokio::fs::remove_dir_all(root).await.none_if_missing()?;
+            tokio::fs::remove_dir_all(root.join("versions"))
+                .await
+                .none_if_missing()?;
+            match tokio::fs::remove_dir(root).await.none_if_missing() {
+                Err(error) if error.kind() == std::io::ErrorKind::DirectoryNotEmpty => {}
+                result => {
+                    result?;
+                }
+            }
             return Ok(());
         }
         let Some(mut folders) = tokio::fs::read_dir(root.join("versions"))

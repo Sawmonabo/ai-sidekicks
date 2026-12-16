@@ -12,9 +12,11 @@ use sidekicks_platforms::path_from_program_output;
 use sidekicks_std::file::real_location::resolve_real_path;
 use sidekicks_std::missing_entry::{MissingEntry, is_missing_entry};
 
+use crate::clone::storage::Task;
 use crate::git::index_objects::{IndexObjectsError, list_stage_entries, read_stage_entry};
 use crate::git::process::{GitCall, GitError, GitRunner, background_read};
 use crate::git::{GIT_ENTRY_NAME, GITLINK_MODE};
+use crate::wsl::{Request, Work};
 
 /// The four filter settings `git lfs install` writes, exactly as Git LFS writes them, passed to
 /// the clone as `-c` options so its checkout fetches large files; the clone's own config gets them
@@ -70,6 +72,15 @@ pub(crate) async fn keeps_large_files(
     place: Option<&Place>,
     root: &Path,
 ) -> Result<bool, LargeFilesReadError> {
+    if let Some(Place::Wsl(place)) = place {
+        let task = Task::LargeFiles(root.into());
+        return Ok(sidekicks_platforms::wsl::request(
+            git.spawner(),
+            place,
+            &Request(Work::Clone(task)),
+        )
+        .await?);
+    }
     for repository in clone_repositories(git, place, root).await? {
         let attributes = tokio::fs::read(repository.join(".gitattributes"))
             .await
@@ -91,6 +102,15 @@ pub(crate) async fn clone_repositories(
     place: Option<&Place>,
     root: &Path,
 ) -> Result<Vec<PathBuf>, LargeFilesReadError> {
+    if let Some(Place::Wsl(place)) = place {
+        let task = Task::Repositories(root.into());
+        return Ok(sidekicks_platforms::wsl::request(
+            git.spawner(),
+            place,
+            &Request(Work::Clone(task)),
+        )
+        .await?);
+    }
     let mut repositories = Vec::new();
     // Taken from the end, with each repository's submodules pushed in reverse, so the listing
     // runs depth first in the index's order.

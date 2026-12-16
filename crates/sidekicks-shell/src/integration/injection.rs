@@ -65,6 +65,9 @@ pub enum ShellStartupError {
     Interrupted(#[source] JoinError),
 }
 
+/// The private scripts and nonce files for this daemon's shells.
+pub const SHELL_STARTUP_FOLDER_NAME: &str = "shell-startup";
+
 /// The folders every shell's start reads from.
 #[derive(Clone, Debug)]
 pub struct ShellStartupFolders {

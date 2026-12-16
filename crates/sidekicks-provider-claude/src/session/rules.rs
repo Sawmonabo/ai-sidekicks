@@ -23,7 +23,6 @@ use serde::Serialize;
 use serde_json::Value;
 use sidekicks_contracts::approval::RememberedRuleSense;
 use sidekicks_contracts::provider::tool_call::ToolCallActionKind;
-use sidekicks_contracts::wire::text::TextError;
 use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_policy::destructive_git::covers_destructive_git;
@@ -41,7 +40,11 @@ use crate::session::settings_file::{
 
 pub(crate) mod deny_list;
 mod listing;
+pub(crate) mod project;
 mod protected_paths;
+mod reading;
+
+pub use listing::serve_rule_files;
 
 // The project's own settings file Claude Code keeps on this machine, from a folder, and its exclude
 // line, read from the worktree's root.
@@ -89,15 +92,6 @@ pub(crate) enum ClaudeRulesError {
     RuleInUneditedFile {
         /// The file that keeps it.
         path: PathBuf,
-    },
-    /// A rule's text, a protected path or a file's path does not fit the settings list's bounds.
-    #[error("a rule or path read from {} does not fit the settings list", path.display())]
-    Unlistable {
-        /// The file it was read from.
-        path: PathBuf,
-        /// The bound it broke.
-        #[source]
-        failure: TextError,
     },
 }
 

@@ -29,11 +29,10 @@ use tokio_util::task::TaskTracker;
 use tracing::warn;
 
 use crate::clone::askpass::broker::{AskpassBroker, AskpassBrokerError, AskpassOwnerIdError};
+use crate::clone::askpass::relay;
 use crate::clone::card::{CloneActivity, CloneCards, clone_line, status_of_outcome};
 use crate::clone::destination::{
     DestinationState, StagedClone, StagedCloneError, StagedFolder, address_without_credentials,
-    make_staged_clone, move_staged_clone_into_place, name_staged_clone, read_destination_state,
-    remove_staged_folder,
 };
 use crate::clone::large_files::{
     LARGE_FILES_CLONE_OPTIONS, LargeFilesReadError, clone_repositories, is_large_files_installed,
@@ -41,6 +40,7 @@ use crate::clone::large_files::{
 };
 use crate::clone::progress::GitProgressReader;
 use crate::clone::service::CloneAttachedListener;
+use crate::clone::storage::Storage;
 use crate::clone::streamed_git::{StreamedGitError, run_streamed_git};
 use crate::git::process::{GitCall, GitError, GitRunner, in_folder};
 use crate::project::service::clone_record::CloneEnd;
@@ -72,6 +72,8 @@ pub(crate) struct CloneRunsDeps {
 
 /// A clone the last stop cut short whose staged folder the start's recovery removes.
 pub(crate) struct CutShortFolder {
+    /// The disk chosen for this clone.
+    pub(crate) place: Option<Place>,
     /// The cloning project, recorded interrupted.
     pub(crate) project_id: ProjectId,
     /// The folder as its record names it.
@@ -82,6 +84,8 @@ pub(crate) struct CutShortFolder {
 
 /// A clone to run: its project, the address as typed, and the destination it is moved to.
 pub(crate) struct CloneJob {
+    /// The disk chosen for this clone.
+    pub(crate) place: Option<Place>,
     /// The submission that owns this run, independent of later starts naming the same project.
     pub(crate) key: ClientUuid,
     /// The cloning project.
@@ -135,6 +139,8 @@ enum CloneRunError {
     Project(#[from] ProjectServiceError),
     #[error("git's questions could not be routed to the card")]
     AskpassOwner(#[from] AskpassOwnerIdError),
+    #[error("Git lost its connection to the clone card")]
+    AskpassRelay(#[source] io::Error),
 }
 
 impl CloneRunError {
@@ -152,6 +158,7 @@ impl CloneRunError {
             | Self::Destination(_)
             | Self::Staged(_)
             | Self::Project(_)
+            | Self::AskpassRelay(_)
             | Self::AskpassOwner(_) => {
                 warn!(
                     project_id = %project_id,
@@ -246,12 +253,13 @@ impl CloneRuns {
     pub(crate) async fn end_short(
         &self,
         project_id: ProjectId,
+        place: Option<&Place>,
         staged: Option<&StagedFolder>,
         end: CloneEnd,
     ) -> Result<CloneEnd, ProjectServiceError> {
         let mut recorded = end;
         if let Some(staged) = staged
-            && let Err(error) = remove_staged_folder(staged).await
+            && let Err(error) = Storage::new(&self.git, place).remove(staged).await
         {
             recorded = CloneEnd::Failed {
                 line: removal_failure_line(&error),
@@ -331,13 +339,14 @@ impl CloneRuns {
     // Removes one cut-short clone's staged folder, at its recorded path and, once made, at the
     // destination it may have been renamed to, then records it gone or the clone failed with why.
     async fn remove_cut_short_folder(&self, clone: CutShortFolder) {
-        let mut removed = remove_staged_folder(&clone.staged).await;
+        let storage = Storage::new(&self.git, clone.place.as_ref());
+        let mut removed = storage.remove(&clone.staged).await;
         if let (Ok(()), StagedFolder::Made(made)) = (&removed, &clone.staged) {
             let placed = StagedFolder::Made(StagedClone {
                 path: clone.destination,
                 identity: made.identity,
             });
-            removed = remove_staged_folder(&placed).await;
+            removed = storage.remove(&placed).await;
         }
         let failure = removed.err().map(|error| removal_failure_line(&error));
         if let Err(error) = self
@@ -376,7 +385,10 @@ impl CloneRuns {
                 }
             }
         };
-        match self.end_short(project_id, staged.as_ref(), end).await {
+        match self
+            .end_short(project_id, clone.place.as_ref(), staged.as_ref(), end)
+            .await
+        {
             Ok(recorded) => status_of_end(project_id, &recorded),
             Err(error) => ProjectCloneStatus::Failed {
                 project_id,
@@ -397,18 +409,20 @@ impl CloneRuns {
         staged: &mut Option<StagedFolder>,
     ) -> Result<bool, CloneRunError> {
         check_canceled(cancel)?;
-        let has_large_files = is_large_files_installed(&self.git, None).await?;
+        let place = clone.place.as_ref();
+        let storage = Storage::new(&self.git, place);
+        let has_large_files = is_large_files_installed(&self.git, place).await?;
         // The folder may have filled since the start looked; what is there now is not the clone's.
-        if read_destination_state(&clone.destination).await? == DestinationState::Taken {
+        if storage.state(&clone.destination).await? == DestinationState::Taken {
             return Err(CloneRunError::DestinationFilled);
         }
         // Recorded before it is made, so no stop leaves a folder its record does not name.
-        let named = name_staged_clone(&clone.destination)?;
+        let named = storage.name(&clone.destination).await?;
         self.projects
             .record_clone_staged(clone.project_id, &named, None)
             .await?;
         *staged = Some(StagedFolder::Named(named.clone()));
-        let made = make_staged_clone(&named).await?;
+        let made = storage.make(&named).await?;
         self.projects
             .record_clone_staged(clone.project_id, &made.path, Some(&made.identity))
             .await?;
@@ -426,7 +440,7 @@ impl CloneRuns {
         arguments.push(made.path.clone().into_os_string());
         let call = progress_at_once(GitCall::write(arguments));
         let ran = self
-            .run_git_followed(clone.project_id, None, call, cancel)
+            .run_git_followed(clone.project_id, place, call, cancel)
             .await;
         check_canceled(cancel)?;
         match ran {
@@ -438,27 +452,28 @@ impl CloneRuns {
             Err(error) => return Err(error),
         }
         if has_large_files {
-            for repository in clone_repositories(&self.git, None, &made.path).await? {
+            for repository in clone_repositories(&self.git, place, &made.path).await? {
                 check_canceled(cancel)?;
                 self.git
                     .run(
-                        None,
+                        place,
                         follow_call(&repository, &["lfs", "install", "--local"]),
                     )
                     .await?;
             }
         }
         let is_missing_large_files =
-            !has_large_files && keeps_large_files(&self.git, None, &made.path).await?;
+            !has_large_files && keeps_large_files(&self.git, place, &made.path).await?;
         check_canceled(cancel)?;
-        let placed = move_staged_clone_into_place(&made, &clone.destination)
+        let placed = storage
+            .place(&made, &clone.destination)
             .await?
             .ok_or(CloneRunError::DestinationFilled)?;
         *staged = Some(StagedFolder::Made(placed));
         check_canceled(cancel)?;
         // The last step that can fail: once attached, the folder is the project's and stays.
         self.projects
-            .attach_cloned_project(clone.project_id, &clone.destination)
+            .attach_cloned_project(clone.project_id, &clone.destination, place)
             .await?;
         Ok(is_missing_large_files)
     }
@@ -533,30 +548,47 @@ impl CloneRuns {
         cancel: &CancellationToken,
     ) -> Result<(), CloneRunError> {
         check_canceled(cancel)?;
-        let owner = {
-            let askpass = lock(&self.askpass);
-            let Some(broker) = askpass.as_ref() else {
-                return Err(CloneRunError::ServiceStopping);
+        let (call, owner, questions) = if let Some(Place::Wsl(place)) = place {
+            let (call, stream) = relay::open(&self.git, place, call)
+                .await
+                .map_err(CloneRunError::AskpassRelay)?;
+            (call, None, Some(stream))
+        } else {
+            let owner = {
+                let askpass = lock(&self.askpass);
+                let Some(broker) = askpass.as_ref() else {
+                    return Err(CloneRunError::ServiceStopping);
+                };
+                let cards = Arc::clone(&self.cards);
+                broker.register(move |question| {
+                    let cards = Arc::clone(&cards);
+                    async move { cards.ask(project_id, question).await }
+                })?
             };
-            let cards = Arc::clone(&self.cards);
-            broker.register(move |question| {
-                let cards = Arc::clone(&cards);
-                async move { cards.ask(project_id, question).await }
-            })?
+            let call = owner
+                .environment()
+                .into_iter()
+                .fold(call, |call, (name, value)| {
+                    call.with_environment(name, value)
+                });
+            (call, Some(owner), None)
         };
-        let call = owner
-            .environment()
-            .into_iter()
-            .fold(call, |call, (name, value)| {
-                call.with_environment(name, value)
-            });
         let mut reader = GitProgressReader::new(|progress| {
             self.cards.set_progress(project_id, progress);
         });
-        let exit = run_streamed_git(&self.git, place, call, cancel, &self.shutdown, |chunk| {
+        let run = run_streamed_git(&self.git, place, call, cancel, &self.shutdown, |chunk| {
             reader.read(chunk);
-        })
-        .await;
+        });
+        let exit = if let Some(stream) = questions {
+            tokio::select! {
+                exit = run => exit,
+                result = relay::follow(stream, &self.cards, project_id) => {
+                    return Err(CloneRunError::AskpassRelay(result.expect_err("only a disconnect ends the relay")));
+                }
+            }
+        } else {
+            run.await
+        };
         // Released once git has ended, which refuses any question still open.
         drop(owner);
         let exit = exit?;

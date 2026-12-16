@@ -23,7 +23,8 @@ use sidekicks_provider::driver::contract::params_and_results::{
 };
 use sidekicks_provider::driver::error_causes::read_provider_failure_words;
 use sidekicks_provider::driver::session_control::{
-    CreateSessionParams, DriverGoalResult, ProviderSessionHandle, SetSessionGoalParams,
+    CreateSessionParams, DriverGoalResult, ProviderSessionHandle, SessionGoalTarget,
+    SetSessionGoalParams,
 };
 use sidekicks_provider::runtime_binding::store::{
     CreateRuntimeBindingInput, mint_runtime_binding_id,
@@ -91,9 +92,15 @@ impl LeadOpening {
         if let Some((mut agent, folder)) = self.saved {
             // A switch opens on its destination before it changes the saved binding.
             agent.binding.provider_name = opening.provider.clone();
-            prepare_agent_tools(&sessions.deps.providers, &agent, session, &folder)
-                .await
-                .map_err(AgentResolutionError::into_refusal)?;
+            prepare_agent_tools(
+                &sessions.deps.pool,
+                &sessions.deps.providers,
+                &agent,
+                session,
+                &folder,
+            )
+            .await
+            .map_err(AgentResolutionError::into_refusal)?;
             sessions.apply_agent_settings(session, &agent, &folder);
         }
         Ok(())
@@ -109,7 +116,10 @@ impl ProviderSessions {
         driver: &dyn ProviderDriver,
         goal: String,
     ) {
-        let params = SetSessionGoalParams::new(session_id, goal);
+        let params = SetSessionGoalParams {
+            target: SessionGoalTarget::lead(session_id),
+            goal_text: goal,
+        };
         let details = match driver.set_session_goal(params).await {
             Ok(DriverGoalResult::Applied {}) => return,
             Ok(DriverGoalResult::Degraded { fallback_action }) => {
@@ -233,6 +243,7 @@ impl ProviderSessions {
             binding_id: binding_id.clone(),
             session,
             working_folder,
+            workspace: opening.workspace.clone(),
             git_common_folder: opening
                 .git_folder
                 .as_ref()

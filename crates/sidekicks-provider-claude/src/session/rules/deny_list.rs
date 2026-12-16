@@ -10,15 +10,17 @@ use std::path::{Path, PathBuf};
 
 use sidekicks_platforms::PathRules;
 
-use super::listing::{read_strict_settings, read_string_list};
 use super::protected_paths::PATH_RULE_TOOLS;
+use super::refused;
 use super::{
     CLAUDE_SHARED_SETTINGS_FILE, ClaudeRulesError, compose_path_content,
     list_claude_local_settings_files, settings_path,
 };
+use crate::session::settings_file::{ClaudeSettingsFileError, read_claude_settings_json};
 use crate::session::settings_file::{
     ClaudeSettingsSources, list_managed_settings_files, refuse_unread_settings,
 };
+use serde_json::{Map, Value};
 
 /// Every entry of `permissions.deny` and `permissions.ask` in the settings files `sources` names,
 /// in Claude Code's own precedence: the managed settings, the project's local files, its shared
@@ -93,6 +95,50 @@ fn anchor_rule_at(rule: &str, folder: &Path, path_rules: PathRules) -> String {
     }
     let folder = compose_path_content(&folder.to_string_lossy(), path_rules);
     format!("{tool}({negation}{folder}{path}")
+}
+
+/// The settings object of `file`, `None` where the daemon cannot read it, as Claude Code cannot.
+/// Refuses a file that is not strict JSON or whose root is not an object.
+async fn read_strict_settings(
+    file: &Path,
+) -> Result<Option<Map<String, Value>>, ClaudeSettingsFileError> {
+    let read =
+        read_claude_settings_json(file)
+            .await
+            .map_err(|failure| ClaudeSettingsFileError::Read {
+                path: file.to_path_buf(),
+                failure,
+            })?;
+    let Some(parsed) = read else {
+        return Ok(None);
+    };
+    let Ok(Value::Object(settings)) = parsed else {
+        return Err(refused(file));
+    };
+    Ok(Some(settings))
+}
+
+/// The string entries of `list` in the object `objects` lead to in `settings`, none where a key is
+/// missing; refuses a member on the way that is not an object, or a list that is not an array.
+fn read_string_list<'settings>(
+    settings: &'settings Map<String, Value>,
+    objects: &[&str],
+    list: &str,
+    file: &Path,
+) -> Result<Vec<&'settings str>, ClaudeSettingsFileError> {
+    let mut object = settings;
+    for key in objects {
+        match object.get(*key) {
+            Some(Value::Object(member)) => object = member,
+            Some(_) => return Err(refused(file)),
+            None => return Ok(Vec::new()),
+        }
+    }
+    match object.get(list) {
+        Some(Value::Array(entries)) => Ok(entries.iter().filter_map(Value::as_str).collect()),
+        Some(_) => Err(refused(file)),
+        None => Ok(Vec::new()),
+    }
 }
 
 #[cfg(test)]

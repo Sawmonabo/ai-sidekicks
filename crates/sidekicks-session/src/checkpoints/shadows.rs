@@ -302,6 +302,7 @@ impl ShadowPlaces {
         };
         let folder = user_folder.join(self.session_id.text().as_str());
         let row = VolumeFolder {
+            place: None,
             volume_id: volume.id.clone(),
             folder: recorded_path(&folder)?,
         };

@@ -1,0 +1,364 @@
+//! Worktree files, Git records and copy names belong to the distribution. Each operation runs
+//! the same code as a native move, with the kept copy's row writes acknowledged by Windows.
+
+use std::io;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, LazyLock};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sidekicks_contracts::place::{Place, WslPlace};
+use sidekicks_contracts::worktree::copy_progress::WorktreeCopy;
+use sidekicks_contracts::worktree::lifecycle::RemovedWorktreeId;
+use sidekicks_platforms::wsl::{self, WslStream};
+use sidekicks_std::cleanup_failures::CleanupFailures;
+use sidekicks_std::error_description::describe_error;
+use sidekicks_std::file::remove_tree_awaited;
+
+use super::claims::KeptCopyClaims;
+use super::copy_progress::WorktreeCopiesUnderWay;
+use super::kept_copy::folder_move::{FolderMoveError, FolderMoveTools, list_leftover_copies};
+use super::kept_copy::{
+    KeepFailure, KeptCopyTools, MoveAsideError, MovedAsideWorktree, WorktreeAside,
+    delete_kept_copy, measure_kept_copy, move_worktree_aside,
+};
+use super::naming::{is_named_worktree_folder, worktrees_folder};
+use super::path_holds::PathHolds;
+use super::put_back::undo::undo_put_back;
+use super::put_back::unmarked_names::remove_unmarked_names;
+use super::put_back::{PutBackMark, PutBackTools, require_sound_restored_tree};
+use super::reads::common_folder_of_record;
+use super::removed_store::restore::place_kept_tree;
+use super::removed_store::rows::{KeptCopyMount, RemovedWorktreeRow};
+use super::removed_store::{PendingKeptCopy, RemovedWorktreeStore, is_kept_folder};
+use super::staged_changes::StagedChangesWorktree;
+use super::stale_record::{StaleRecordTools, remove_stale_record_and_refs};
+use super::tree_records::{hold_records, read_index_entry_count};
+use crate::git::process::GitRunner;
+use crate::wsl::{Request, Work, distribution_place, require_absolute};
+
+mod records;
+pub(crate) use records::{Desktop, Row, exchange};
+
+static NAMES: LazyLock<Arc<PathHolds>> = LazyLock::new(Arc::default);
+
+/// Operations addressed to the distribution holding the original tree.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Task {
+    Exists(PathBuf),
+    RemoveRecord(PathBuf),
+    Clean(Option<PathBuf>, PathBuf),
+    Index(PathBuf),
+    Measure(PathBuf),
+    Delete(PathBuf, Option<PathBuf>, RemovedWorktreeId),
+    Verify(PathBuf),
+    OpenStaged(PathBuf),
+    CloseStaged(PathBuf, PathBuf),
+    Leftovers,
+    RemoveLeftover(PathBuf),
+    Keep(PathBuf, PathBuf, RemovedWorktreeId, WorktreeCopy),
+    UndoKeep(Box<MovedAsideWorktree>),
+    Restore(Box<(RemovedWorktreeRow, KeptCopyMount)>),
+    UndoRestore(PutBackMark, WorktreeCopy),
+    RemoveStale {
+        kept: PathBuf,
+        record: PathBuf,
+        original: PathBuf,
+        clear_names: bool,
+    },
+}
+
+#[derive(Serialize, Deserialize)]
+enum Kept {
+    Moved(Box<MovedAsideWorktree>),
+    Incomplete(String),
+    Held(String),
+}
+
+/// Moves a tree only after the database owner confirms both intent writes.
+pub(crate) async fn keep(
+    store: &RemovedWorktreeStore,
+    place: &WslPlace,
+    aside: WorktreeAside<'_>,
+    pending: &PendingKeptCopy<'_>,
+) -> Result<MovedAsideWorktree, MoveAsideError> {
+    let task = Task::Keep(
+        aside.tree_folder.into(),
+        aside.kept_folder.into(),
+        *aside.removed_worktree_id,
+        aside.copy.clone(),
+    );
+    match exchange(store, place, task, Row::Keeping(pending))
+        .await
+        .map_err(MoveAsideError::Distribution)?
+    {
+        Kept::Moved(moved) => Ok(*moved),
+        Kept::Incomplete(error) => Err(MoveAsideError::Incomplete(io::Error::other(error))),
+        Kept::Held(error) => Err(MoveAsideError::Failed(Box::new(CleanupFailures::new(
+            KeepFailure::Move(FolderMoveError::Held(io::Error::other(error))),
+            Vec::new(),
+            "moving the worktree",
+        )))),
+    }
+}
+
+/// A maintenance pass leaves an inactive distribution's work for its next pass.
+pub(crate) fn is_available(git: &GitRunner, place: Option<&Place>) -> bool {
+    distribution_place(place).is_none_or(|distribution| wsl::is_live(git.spawner(), distribution))
+}
+
+/// Reads an existing name with the same link-following behavior as a local folder check.
+pub(crate) async fn exists(
+    git: &GitRunner,
+    place: Option<&Place>,
+    path: &Path,
+) -> io::Result<bool> {
+    match distribution_place(place) {
+        Some(place) => request(git, place, Task::Exists(path.into())).await,
+        None => tokio::fs::try_exists(path).await,
+    }
+}
+
+/// Performs one worktree operation that requires no database callbacks.
+pub(crate) async fn request<T: DeserializeOwned>(
+    git: &GitRunner,
+    place: &WslPlace,
+    task: Task,
+) -> io::Result<T> {
+    wsl::request(git.spawner(), place, &Request(Work::Copies(task))).await
+}
+
+fn tools<'a>(git: &'a GitRunner, copies: &'a WorktreeCopiesUnderWay) -> KeptCopyTools<'a> {
+    KeptCopyTools {
+        git,
+        place: None,
+        folder_moves: FolderMoveTools {
+            copies,
+            names_in_use: &NAMES,
+        },
+    }
+}
+
+fn check_tree(root: &Path, path: &Path) -> io::Result<()> {
+    if !is_named_worktree_folder(root, path) {
+        return Err(io::Error::other("invalid worktree folder"));
+    }
+    Ok(())
+}
+
+fn check_kept(root: &Path, path: &Path) -> io::Result<()> {
+    if !is_kept_folder(root, path) {
+        return Err(io::Error::other("invalid kept worktree folder"));
+    }
+    Ok(())
+}
+
+/// Runs a single operation on the distribution's filesystem, sharing active names across streams.
+pub(crate) async fn serve(git: &GitRunner, task: Task, mut stream: WslStream) -> io::Result<()> {
+    let root = worktrees_folder(&crate::wsl::folders::home(git.spawner())?);
+    match task {
+        Task::Exists(path) => {
+            require_absolute(&path)?;
+            stream.reply(&tokio::fs::try_exists(path).await?).await
+        }
+        Task::Verify(tree) => {
+            check_tree(&root, &tree)?;
+            let outcome = require_sound_restored_tree(git, None, &tree)
+                .await
+                .map_err(|failure| describe_error(&failure));
+            stream.reply(&outcome).await
+        }
+        Task::RemoveRecord(record) => {
+            require_absolute(&record)?;
+            remove_tree_awaited(&record).await?;
+            stream.reply(&()).await
+        }
+        Task::Clean(record, tree) => {
+            check_tree(&root, &tree)?;
+            if let Some(record) = &record {
+                require_absolute(record)?;
+            }
+            super::service::cleanup::remove_record_and_folder(record, &tree, Vec::new()).await?;
+            stream.reply(&()).await
+        }
+        Task::Index(record) => {
+            require_absolute(&record)?;
+            stream.reply(&read_index_entry_count(&record).await?).await
+        }
+        Task::Measure(kept) => {
+            check_kept(&root, &kept)?;
+            stream
+                .reply(&measure_kept_copy(&kept).await.map_err(io::Error::other)?)
+                .await
+        }
+        Task::Delete(kept, common, id) => {
+            check_kept(&root, &kept)?;
+            if let Some(common) = &common {
+                require_absolute(common)?;
+            }
+            delete_kept_copy(git, None, &kept, common.as_deref(), &id)
+                .await
+                .map_err(io::Error::other)?;
+            stream.reply(&()).await
+        }
+        Task::OpenStaged(folder) => {
+            require_absolute(&folder)?;
+            stream
+                .reply(&StagedChangesWorktree::open_in_distribution(git, &root, &folder).await?)
+                .await
+        }
+        Task::CloseStaged(holder, repository) => {
+            require_absolute(&repository)?;
+            StagedChangesWorktree::close_in_distribution(git, &root, holder, repository).await?;
+            stream.reply(&()).await
+        }
+        Task::Leftovers => {
+            stream
+                .reply(&list_leftover_copies(&NAMES, &root).await?)
+                .await
+        }
+        Task::RemoveLeftover(folder) => {
+            let parent = folder
+                .parent()
+                .ok_or_else(|| io::Error::other("a leftover folder has no parent"))?;
+            let allowed=parent.strip_prefix(&root).is_ok_and(|relative| {
+                matches!(relative.components().collect::<Vec<_>>().as_slice(),[std::path::Component::Normal(name)] if !name.to_string_lossy().starts_with('.'))
+            })||is_kept_folder(&root,parent);
+            if allowed
+                && !NAMES.is_held(&folder)
+                && folder.file_name().is_some_and(|name| {
+                    super::leftover_name::is_leftover_name(
+                        name,
+                        None,
+                        super::leftover_name::LeftoverKind::Copying,
+                    )
+                })
+            {
+                remove_tree_awaited(&folder).await?;
+            }
+            stream.reply(&()).await
+        }
+        Task::Keep(tree, kept, id, copy) => {
+            check_tree(&root, &tree)?;
+            check_kept(&root, &kept)?;
+            records::serve(stream, async move |desktop, copies| {
+                let aside = WorktreeAside {
+                    tree_folder: &tree,
+                    kept_folder: &kept,
+                    removed_worktree_id: &id,
+                    copy: &copy,
+                };
+                match move_worktree_aside(tools(git, &copies), aside, &desktop).await {
+                    Ok(moved) => Ok(Kept::Moved(Box::new(moved))),
+                    Err(MoveAsideError::Incomplete(error)) => {
+                        Ok(Kept::Incomplete(error.to_string()))
+                    }
+                    Err(MoveAsideError::Failed(error)) if error.cleanup_failures().is_empty() => {
+                        match (*error).into_parts() {
+                            (KeepFailure::Move(FolderMoveError::Held(error)), _, _) => {
+                                Ok(Kept::Held(error.to_string()))
+                            }
+                            (failure, _, _) => Err(io::Error::other(failure)),
+                        }
+                    }
+                    Err(error) => Err(io::Error::other(error)),
+                }
+            })
+            .await
+        }
+        Task::UndoKeep(moved) => {
+            records::serve(stream, async move |_, copies| {
+                moved
+                    .undo(tools(git, &copies))
+                    .await
+                    .map_err(io::Error::other)
+            })
+            .await
+        }
+        Task::Restore(inputs) => {
+            let (kept, mount) = *inputs;
+            check_kept(&root, Path::new(kept.kept_path.as_str()))?;
+            check_tree(&root, Path::new(kept.original_path.as_str()))?;
+            require_absolute(Path::new(mount.canonical_root.as_str()))?;
+            records::serve(stream, async move |desktop, copies| {
+                let claims = KeptCopyClaims::Windows(desktop.clone());
+                let tools = PutBackTools {
+                    kept: tools(git, &copies),
+                    claims: &claims,
+                };
+                let placed = place_kept_tree(tools, &kept, &mount, &desktop)
+                    .await
+                    .map_err(io::Error::other)?;
+                match desktop
+                    .record(&placed.target_folder, placed.new_branch.clone())
+                    .await?
+                {
+                    Ok(recorded) => Ok(recorded),
+                    Err(failure) => {
+                        let undo = placed
+                            .undo(tools, &desktop)
+                            .await
+                            .err()
+                            .into_iter()
+                            .collect();
+                        Err(io::Error::other(CleanupFailures::new(
+                            io::Error::other(failure),
+                            undo,
+                            "recording the put-back tree",
+                        )))
+                    }
+                }
+            })
+            .await
+        }
+        Task::UndoRestore(mark, copy) => {
+            check_kept(&root, &mark.kept_folder)?;
+            check_tree(&root, &mark.target_folder)?;
+            records::serve(stream, async move |desktop, copies| {
+                let claims = KeptCopyClaims::Windows(desktop);
+                let tools = PutBackTools {
+                    kept: tools(git, &copies),
+                    claims: &claims,
+                };
+                undo_put_back(tools, &mark, &copy)
+                    .await
+                    .map_err(io::Error::other)
+            })
+            .await
+        }
+        Task::RemoveStale {
+            kept,
+            record,
+            original,
+            clear_names,
+        } => {
+            check_kept(&root, &kept)?;
+            check_tree(&root, &original)?;
+            require_absolute(&record)?;
+            records::serve(stream, async move |desktop, _| {
+                let claims = KeptCopyClaims::Windows(desktop);
+                let tools = StaleRecordTools {
+                    claims: &claims,
+                    names_in_use: &NAMES,
+                };
+                let common = common_folder_of_record(&record)
+                    .ok_or_else(|| io::Error::other("missing common Git folder"))?;
+                let hold = hold_records(common).await?;
+                remove_stale_record_and_refs(tools, git, None, &kept, &record, &original, &hold)
+                    .await
+                    .map_err(io::Error::other)?;
+                if clear_names {
+                    remove_unmarked_names(
+                        tools,
+                        &original,
+                        record.parent().expect("a record has a common folder"),
+                        &hold,
+                    )
+                    .await
+                    .map_err(io::Error::other)?;
+                }
+                Ok(())
+            })
+            .await
+        }
+    }
+}

@@ -1,0 +1,21 @@
+.meridian-provider-command h4 {
+  margin: var(--meridian-space-2) 0 0;
+}
+.meridian-provider-command__place,
+.meridian-provider-command__setting {
+  display: flex;
+  flex-direction: column;
+  align-items: stretch;
+  gap: var(--meridian-space-2);
+  min-width: 0;
+}
+.meridian-provider-command__place input {
+  flex: 1;
+  min-width: 0;
+  font-family: var(--meridian-font-mono);
+}
+.meridian-provider-command__place pre {
+  margin: var(--meridian-space-1) 0;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}

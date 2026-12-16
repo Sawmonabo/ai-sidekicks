@@ -94,10 +94,6 @@ struct Listeners {
 /// The provider members of the settings file, the only ones a change through
 /// [`MachineSettingsFile::update_provider`] can reach and the ones `machine.settings.update` never
 /// does.
-#[expect(
-    dead_code,
-    reason = "the provider.update handler reads and writes each member"
-)]
 pub(crate) struct ProviderSettingsMembers<'settings> {
     /// The values set on each provider's declared Settings rows.
     pub(crate) settings: &'settings mut ProviderSettingValues,
@@ -182,7 +178,6 @@ impl MachineSettingsFile {
     /// those members. Fails with [`MachineSettingsFileError::Folder`] or
     /// [`MachineSettingsFileError::Write`] when the change cannot be written, and as [`Self::read`]
     /// does.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the provider.update handler"))]
     pub(crate) async fn update_provider(
         &self,
         change: impl FnOnce(ProviderSettingsMembers<'_>) + Send,

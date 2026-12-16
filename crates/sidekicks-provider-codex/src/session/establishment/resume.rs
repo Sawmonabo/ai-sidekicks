@@ -61,11 +61,13 @@ impl CodexSessionEstablishment {
                 .fresh_thread_settings(&self.dependencies.services)
                 .await?;
             settings.skill_pack = service.load_skill_pack(task.record.session_id).await?;
-            let tool_servers = self.open_tool_servers(
-                &service,
-                task.record.session_id,
-                task.record.callback_tools(),
-            )?;
+            let tool_servers = self
+                .open_tool_servers(
+                    &service,
+                    task.record.session_id,
+                    task.record.callback_tools(),
+                )
+                .await?;
             crate::hooks::agents::prepare(
                 &mut settings,
                 &service,

@@ -4,6 +4,7 @@
 use std::path::PathBuf;
 use std::sync::LazyLock;
 
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::{ProjectId, ProjectState};
 use sidekicks_platforms::EntryIdentity;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -17,7 +18,7 @@ use crate::schema::CloneOutcome;
 static CUT_SHORT_CLONES_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT id, clone_outcome = '{running}', folder_path, clone_staging_folder,
-       clone_staging_identity
+       clone_staging_identity, place
   FROM projects
  WHERE state = '{}' AND (clone_outcome = '{running}' OR clone_staging_folder IS NOT NULL)",
         <&'static str>::from(ProjectState::Cloning),
@@ -29,6 +30,8 @@ static CUT_SHORT_CLONES_SQL: LazyLock<String> = LazyLock::new(|| {
 /// recorded running, or one whose staged folder a recovery left unremoved.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CutShortClone {
+    /// The disk on which the clone was staged.
+    pub(crate) place: Option<Place>,
     /// The cloning project.
     pub(crate) project_id: ProjectId,
     /// Whether it is still recorded running.
@@ -55,6 +58,7 @@ impl ProjectRecords {
                         let staged_identity =
                             optional_text_column(row, 4, |text| text.parse::<EntryIdentity>())?;
                         Ok(CutShortClone {
+                            place: optional_text_column(row, 5, super::stored_json)?,
                             project_id: text_column(row, 0, |text| ProjectId::new(&text))?,
                             is_running: row.get(1)?,
                             folder_path: PathBuf::from(row.get::<_, String>(2)?),

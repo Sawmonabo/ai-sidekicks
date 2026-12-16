@@ -6,7 +6,10 @@
 use std::io;
 use std::path::{Path, PathBuf};
 
-use sidekicks_platforms::PathRules;
+use crate::git::process::GitRunner;
+use crate::wsl::{Request, Work};
+use sidekicks_contracts::place::Place;
+use sidekicks_platforms::{DistributionPath, PathRules};
 use sidekicks_std::file::real_location::resolve_real_location;
 
 /// The key every folder comparison uses: `folder` resolved, or for a folder that no longer exists
@@ -20,4 +23,54 @@ pub async fn canonical_folder_path(folder: &Path) -> io::Result<PathBuf> {
         .comparable_components(&resolved)
         .into_iter()
         .collect())
+}
+
+/// The key of an already resolved folder in a background listing. An idle distribution stays idle.
+pub(crate) async fn listed_folder_key(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+) -> io::Result<PathBuf> {
+    let Some(Place::Wsl(place)) = place else {
+        return canonical_folder_path(folder).await;
+    };
+    let path: Option<String> = sidekicks_platforms::wsl::request_if_running(
+        git.spawner(),
+        place,
+        &Request(Work::Key(folder.into())),
+    )
+    .await?;
+    Ok(DistributionPath {
+        distro: place.distro.as_str().to_owned(),
+        linux_path: path.unwrap_or_else(|| folder.to_string_lossy().into_owned()),
+    }
+    .windows_path())
+}
+
+/// A key for locks and caches shared across places. Never open the Windows form of a Linux key.
+pub async fn folder_key(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+) -> io::Result<PathBuf> {
+    folder_key_with_spawner(git.spawner(), place, folder).await
+}
+
+/// Computes the same key for process owners without a Git runner.
+pub async fn folder_key_with_spawner(
+    spawner: &sidekicks_platforms::Spawner,
+    place: Option<&Place>,
+    folder: &Path,
+) -> io::Result<PathBuf> {
+    let Some(Place::Wsl(place)) = place else {
+        return canonical_folder_path(folder).await;
+    };
+    let linux_path =
+        sidekicks_platforms::wsl::request(spawner, place, &Request(Work::Key(folder.to_owned())))
+            .await?;
+    Ok(DistributionPath {
+        distro: place.distro.as_str().to_owned(),
+        linux_path,
+    }
+    .windows_path())
 }

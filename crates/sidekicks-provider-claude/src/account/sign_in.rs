@@ -2,12 +2,9 @@
 //! on that home's folders, its sign-in address and each wait for a pasted code read from its
 //! output, the code the person pastes written to its input and nowhere else, and the status read
 //! that names who signed in once it ended. Neither inherits a variable that would sign the process
-//! in ahead of the home's own sign-in, which no process on an account's home does, nor a custom
-//! sign-in host Claude Code refuses.
+//! in ahead of the home's own sign-in. Claude Code decides whether a custom host is accepted.
 
 use std::io;
-use std::path::Path;
-use std::process::{ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -15,46 +12,44 @@ use futures::FutureExt as _;
 use futures::channel::mpsc as prompt_channel;
 use futures::future::BoxFuture;
 use memchr::memmem;
-use process_wrap::tokio::ChildWrapper;
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::provider::account::record::{
-    PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAuthMode,
+    PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN, ProviderAccountId, ProviderAuthMode,
 };
 use sidekicks_contracts::provider::account::sign_in::{
     PROVIDER_SIGN_IN_CODE_MAX_LEN, ProviderSignInArm,
 };
 use sidekicks_contracts::sign_in_attempt::SignInAttemptCancelStatus;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_platforms::{ChildEnd, NO_BROWSER_OPENER, can_open_browser, wrap_child_command};
+use sidekicks_ipc::redaction::sanitize_sign_in_failure_reason;
+use sidekicks_platforms::{ChildEnd, PathRules};
 use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::account::resolver::credential_home_folders;
-use sidekicks_provider::child_ending::{ChildEnding, stop_child};
+use sidekicks_provider::child_ending::ChildEnding;
 use sidekicks_provider::driver::contract::account::{
     ProviderSignInEnd, ProviderSignInHandle, ProviderSignInInput, ProviderSignInObservation,
     read_sign_in_address,
 };
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
-use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use sidekicks_provider::driver::error_causes::provider_failure_refusal;
+use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::terminal_text::strip_terminal_controls;
 use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _, BufReader, Take};
-use tokio::process::{ChildStderr, ChildStdin, ChildStdout};
 use tokio::sync::{mpsc, oneshot};
 
 use crate::DESCRIPTOR;
 use crate::account::ClaudeAccountLegs;
-use crate::account::credentials::{
-    CUSTOM_SIGN_IN_HOST_VARIABLE, ClaudeCustomSignInBase, read_custom_sign_in_base,
-};
+use crate::account::credentials::CUSTOM_SIGN_IN_HOST_VARIABLE;
+use crate::account::sign_in::process::{Input, Output, SignInChild, SignInProcess};
 use crate::session::settings_file::ClaudeSettingsReadError;
-use crate::spawn::command::compose_claude_command;
-use crate::spawn::environment::{
-    ClaudeAccountFolders, ClaudeProcessHome, compose_claude_scratch_folder,
-};
 use crate::spawn::launch::control_only::{
     CLAUDE_SUBSCRIPTION_SOURCE, ClaudeSignInSources, probe_claude_sign_in,
 };
 use crate::spawn::one_shot_command::{
     compose_claude_subcommand_arguments, compose_claude_subcommand_settings,
 };
+
+mod process;
 
 /// The arguments after the Claude Code command that start its claude.ai sign-in.
 const CLAUDE_SIGN_IN_ARGUMENTS: [&str; 3] = ["auth", "login", "--claudeai"];
@@ -80,9 +75,6 @@ const SIGN_IN_BOUND: Duration = Duration::from_mins(15);
 
 /// How long a flow asked to stop has before it is killed.
 const STOP_GRACE: Duration = Duration::from_secs(5);
-
-/// The variable naming the program Claude Code opens its sign-in page with.
-const BROWSER_VARIABLE: &str = "BROWSER";
 
 /// The most of one error output line held, far above the refusal line's length; a longer line is
 /// read in pieces of this length.
@@ -128,7 +120,7 @@ type CancelAnswer = oneshot::Sender<io::Result<SignInAttemptCancelStatus>>;
 
 // What one turn of the flow's wait saw.
 enum FlowEvent {
-    Exited(io::Result<ExitStatus>),
+    Exited(io::Result<bool>),
     Output(io::Result<usize>),
     ErrorLine(io::Result<usize>),
     Input(Option<FlowInput>),
@@ -139,10 +131,10 @@ enum FlowEvent {
 
 // A started flow, run to its end on its own task.
 struct Flow {
-    child: Box<dyn ChildWrapper>,
-    input: ChildStdin,
-    output: ChildStdout,
-    errors: Take<BufReader<ChildStderr>>,
+    child: SignInChild,
+    input: Input,
+    output: Output,
+    errors: Take<BufReader<Output>>,
     ending: ChildEnding,
     scan: OutputScan,
     prompts: prompt_channel::Sender<()>,
@@ -176,6 +168,9 @@ enum ClaudeSignInError {
     /// It wrote an address that is not on Claude Code's own sign-in host.
     #[error("Claude Code's sign-in wrote an address on a host it does not sign in at")]
     AddressRefused,
+    /// A caller tried to observe a sign-in that did not finish.
+    #[error("no completed Claude Code sign-in was available")]
+    NoFinishedSignIn,
     /// The flow has ended and takes no more input.
     #[error("Claude Code's sign-in has ended")]
     Ended,
@@ -187,69 +182,117 @@ enum ClaudeSignInError {
     Unended(#[source] io::Error),
 }
 
-// What a sign-in on the person's environment removes, and the hosts its address may name.
-struct SignInScope {
-    removed: Vec<&'static str>,
-    hosts: Vec<String>,
-}
-
-/// Starts `claude auth login --claudeai` on `home`'s folders and answers once it wrote its sign-in
-/// address; on the device-code arm its browser opener is a program that opens nothing, so the
-/// person reaches the address and pastes the code back from any device. On the browser arm the
-/// person's own opener stays only where a browser opened from the daemon reaches the person (no
-/// SSH login, and a display or a graphical session); elsewhere the opener opens nothing too and
-/// the handle says the provider opened no browser, so the client opens the address. Fails with the
-/// resolve's error as the environment cannot be composed, and with `DriverError::Internal` where
-/// the command cannot start or writes no address on Claude Code's own host within the wait, the
-/// command then stopped.
+/// Returns the provider's verification address and stops the command if no trusted address
+/// arrives in time. A distribution leaves opening the page to the client.
 pub(super) async fn start_claude_sign_in(
     legs: &ClaudeAccountLegs,
+    provider_account_id: ProviderAccountId,
     home: CredentialHome,
     arm: ProviderSignInArm,
 ) -> Result<ProviderSignInHandle, DriverError> {
-    let folders = claude_home_folders(&home);
-    let scope = SignInScope::read(&legs.sources.0.base_environment);
-    let executable = legs
+    let folders = credential_home_folders(Some(&DESCRIPTOR), &home);
+    let command = legs.resolve_account_command(&folders).await?;
+    let executable = &command.executable;
+    let (account_home, working_folder) = legs
         .sources
-        .resolve_build_on(
-            ClaudeProcessHome::Account { folders: &folders },
-            &scope.removed,
-        )
-        .await?;
-    let working_folder = compose_claude_scratch_folder(
-        &legs.sources.0.provider_scratch_folder,
-        Path::new(&folders.config_folder),
-    );
-    let account_home = Path::new(&folders.config_folder);
-    Ok(start_flow(
-        legs,
-        &executable,
-        account_home,
+        .command_folders(executable, &folders)
+        .await
+        .map_err(ClaudeSignInError::WorkingFolder)?;
+    let settings = compose_claude_subcommand_settings(&executable.environment, Some(&account_home))
+        .await
+        .map_err(ClaudeSignInError::SettingsCopy)?;
+    let SignInProcess {
+        child,
+        input,
+        output,
+        errors,
+        is_browser_opened_by_provider,
+    } = SignInProcess::start(
+        &legs.sources.0,
+        executable,
+        compose_claude_subcommand_arguments(&settings, &CLAUDE_SIGN_IN_ARGUMENTS),
         &working_folder,
         arm,
-        &scope.hosts,
     )
-    .await?)
+    .await
+    .map_err(ClaudeSignInError::Start)?;
+    let (prompts, code_prompts) = prompt_channel::channel(PROMPT_CAPACITY);
+    let (inputs, received) = mpsc::channel(INPUT_CAPACITY);
+    let (end, completion) = oneshot::channel();
+    let mut flow = Flow {
+        child,
+        input,
+        output,
+        errors: BufReader::new(errors).take(ERROR_LINE_CAP),
+        ending: ChildEnding::new(STOP_GRACE),
+        scan: OutputScan::default(),
+        prompts,
+        inputs: received,
+        end,
+    };
+    let rules = if executable.guest.is_some() {
+        PathRules::Posix
+    } else {
+        PathRules::NATIVE
+    };
+    let custom = rules
+        .environment_value(&executable.environment, CUSTOM_SIGN_IN_HOST_VARIABLE)
+        .and_then(|value| url::Url::parse(value).ok());
+    let mut hosts = vec![CLAUDE_SIGN_IN_HOST];
+    if let Some(host) = custom.as_ref().and_then(url::Url::host_str) {
+        hosts.push(host);
+    }
+    let address = match tokio::time::timeout(ADDRESS_WAIT, flow.read_address()).await {
+        Ok(Ok(line)) => read_sign_in_address(strip_terminal_controls(&line).trim(), &hosts)
+            .ok_or_else(|| DriverError::from(ClaudeSignInError::AddressRefused)),
+        Ok(Err(error)) => Err(error),
+        Err(_) => Err(ClaudeSignInError::NoAddress.into()),
+    };
+    let verification_uri = match address {
+        Ok(address) => address,
+        Err(error) => {
+            flow.child.stop().await;
+            return Err(error);
+        }
+    };
+    let finished = Arc::clone(&legs.finished_sign_ins);
+    tokio::spawn(flow.run());
+    Ok(ProviderSignInHandle {
+        verification_uri,
+        user_code: None,
+        expires_at: None,
+        is_browser_opened_by_provider,
+        code_prompts: Box::pin(code_prompts),
+        input: Box::new(ClaudeSignInInput { inputs }),
+        completion: async move {
+            let outcome = completion
+                .await
+                .unwrap_or(ProviderSignInEnd::Failed { reason: None });
+            if outcome == ProviderSignInEnd::Finished {
+                lock(&finished).insert(provider_account_id, command);
+            } else if let Some(folder) = command.temporary {
+                folder.remove().await;
+            }
+            outcome
+        }
+        .boxed(),
+    })
 }
 
-/// Reads who signed in on `home` after a sign-in there, through a process that keeps nothing run
-/// on the home with the same variables removed, as Claude Code's own `auth status` reads it. Fails
-/// with the driver's error where the process cannot answer or its reply cannot be read.
+/// Reads who signed in through the same build and configuration that completed the flow.
+/// A new account is admitted only after the provider identifies it.
 pub(super) async fn observe_claude_sign_in(
     legs: &ClaudeAccountLegs,
-    home: CredentialHome,
+    provider_account_id: ProviderAccountId,
 ) -> Result<ProviderSignInObservation, DriverError> {
-    let folders = claude_home_folders(&home);
-    let scope = SignInScope::read(&legs.sources.0.base_environment);
-    let executable = legs
-        .sources
-        .resolve_build_on(
-            ClaudeProcessHome::Account { folders: &folders },
-            &scope.removed,
-        )
-        .await?;
-    // No account: the probe runs no turn, and a new account is not admitted yet.
-    let sources = probe_claude_sign_in(&legs.launcher, &executable, None, None).await?;
+    let command = lock(&legs.finished_sign_ins)
+        .remove(&provider_account_id)
+        .ok_or(ClaudeSignInError::NoFinishedSignIn)?;
+    let answer = probe_claude_sign_in(&legs.launcher, &command.executable, None, None).await;
+    if let Some(folder) = command.temporary {
+        folder.remove().await;
+    }
+    let sources = answer?;
     Ok(ProviderSignInObservation::read_now(
         read_claude_sign_in_mode(&sources),
         sources.has_email(),
@@ -260,30 +303,6 @@ impl From<ClaudeSignInError> for DriverError {
     fn from(error: ClaudeSignInError) -> Self {
         Self::Internal(Box::new(error))
     }
-}
-
-impl SignInScope {
-    // A custom sign-in host Claude Code refuses; an accepted one stays, and its host is a sign-in
-    // host beside Claude Code's own.
-    fn read(environment: &[(String, String)]) -> Self {
-        let mut removed = Vec::new();
-        let mut hosts = vec![CLAUDE_SIGN_IN_HOST.to_owned()];
-        match read_custom_sign_in_base(environment) {
-            ClaudeCustomSignInBase::Unset => {}
-            ClaudeCustomSignInBase::Approved(base) => hosts.extend(
-                url::Url::parse(base)
-                    .ok()
-                    .and_then(|base| base.host_str().map(str::to_owned)),
-            ),
-            ClaudeCustomSignInBase::Refused => removed.push(CUSTOM_SIGN_IN_HOST_VARIABLE),
-        }
-        Self { removed, hosts }
-    }
-}
-
-// The folders of the account whose home is `home`.
-fn claude_home_folders(home: &CredentialHome) -> ClaudeAccountFolders {
-    ClaudeAccountFolders::from(&credential_home_folders(Some(&DESCRIPTOR), home))
 }
 
 // The kind of sign-in the sources name, as `claude auth status` reads them: a claude.ai
@@ -305,119 +324,10 @@ fn read_claude_sign_in_mode(sources: &ClaudeSignInSources) -> Option<ProviderAut
     }
 }
 
-// Starts the flow on `account_home` on the spawner's thread, reads its address and hands the rest
-// of the flow to a task of its own; a flow that writes no usable address is stopped.
-async fn start_flow(
-    legs: &ClaudeAccountLegs,
-    executable: &ResolvedProviderExecutable,
-    account_home: &Path,
-    working_folder: &Path,
-    arm: ProviderSignInArm,
-    hosts: &[String],
-) -> Result<ProviderSignInHandle, ClaudeSignInError> {
-    tokio::fs::create_dir_all(working_folder)
-        .await
-        .map_err(ClaudeSignInError::WorkingFolder)?;
-    let settings = compose_claude_subcommand_settings(&executable.environment, Some(account_home))
-        .await
-        .map_err(ClaudeSignInError::SettingsCopy)?;
-    let mut command = compose_claude_command(
-        &executable.start,
-        &compose_claude_subcommand_arguments(&settings, &CLAUDE_SIGN_IN_ARGUMENTS),
-        &executable.environment,
-        working_folder,
-    );
-    command
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    let base_environment = Arc::clone(&legs.sources.0.base_environment);
-    let daemon_pid = std::process::id();
-    // The browser check reads files and makes a system call, so it runs on the spawner's thread,
-    // just before the start.
-    let (spawned, is_browser_opened_by_provider) = legs
-        .sources
-        .0
-        .spawner
-        .run(move || {
-            let is_browser_opened_by_provider =
-                arm == ProviderSignInArm::Browser && can_open_browser(&base_environment);
-            if !is_browser_opened_by_provider {
-                command.env(BROWSER_VARIABLE, NO_BROWSER_OPENER);
-            }
-            (
-                wrap_child_command(command, daemon_pid).spawn(),
-                is_browser_opened_by_provider,
-            )
-        })
-        .await
-        .map_err(ClaudeSignInError::Start)?;
-    let mut child = spawned.map_err(ClaudeSignInError::Start)?;
-    let input = child.stdin().take().expect("the sign-in's input is piped");
-    let mut output = child
-        .stdout()
-        .take()
-        .expect("the sign-in's output is piped");
-    let errors = child
-        .stderr()
-        .take()
-        .expect("the sign-in's error output is piped");
-    let mut scan = OutputScan::default();
-    let read = tokio::time::timeout(ADDRESS_WAIT, read_address_line(&mut output, &mut scan)).await;
-    let address = match read {
-        Ok(Ok(Some(line))) => {
-            read_sign_in_address(strip_terminal_controls(&line).trim(), &hosts_of(hosts))
-                .ok_or(ClaudeSignInError::AddressRefused)
-        }
-        Ok(Ok(None)) | Err(_) => Err(ClaudeSignInError::NoAddress),
-        Ok(Err(error)) => Err(ClaudeSignInError::Output(error)),
-    };
-    let verification_uri = match address {
-        Ok(address) => address,
-        Err(error) => {
-            stop_child(&mut *child, STOP_GRACE).await;
-            return Err(error);
-        }
-    };
-    let (prompts, code_prompts) = prompt_channel::channel(PROMPT_CAPACITY);
-    let (inputs, received) = mpsc::channel(INPUT_CAPACITY);
-    let (end, completion) = oneshot::channel();
-    let flow = Flow {
-        child,
-        input,
-        output,
-        errors: BufReader::new(errors).take(ERROR_LINE_CAP),
-        ending: ChildEnding::new(STOP_GRACE),
-        scan,
-        prompts,
-        inputs: received,
-        end,
-    };
-    tokio::spawn(flow.run());
-    Ok(ProviderSignInHandle {
-        verification_uri,
-        user_code: None,
-        expires_at: None,
-        is_browser_opened_by_provider,
-        code_prompts: Box::pin(code_prompts),
-        input: Box::new(ClaudeSignInInput { inputs }),
-        completion: async move {
-            completion
-                .await
-                .unwrap_or(ProviderSignInEnd::Failed { reason: None })
-        }
-        .boxed(),
-    })
-}
-
-fn hosts_of(hosts: &[String]) -> Vec<&str> {
-    hosts.iter().map(String::as_str).collect()
-}
-
 // Reads the flow's output until the address line ended, answering its text without the marker,
 // or `None` where the output ended or outgrew its cap first.
 async fn read_address_line(
-    output: &mut ChildStdout,
+    output: &mut Output,
     scan: &mut OutputScan,
 ) -> io::Result<Option<Vec<u8>>> {
     let mut chunk = [0_u8; OUTPUT_CHUNK];
@@ -474,6 +384,52 @@ impl OutputScan {
 }
 
 impl Flow {
+    // Drain stderr alongside stdout so a provider refusal can never block the address. Nothing
+    // from the child reaches a log, and only a scrubbed refusal can leave this driver.
+    async fn read_address(&mut self) -> Result<Vec<u8>, DriverError> {
+        let mut last_error = None;
+        let mut line = Vec::new();
+        let mut errors_open = true;
+        {
+            let address = read_address_line(&mut self.output, &mut self.scan);
+            tokio::pin!(address);
+            loop {
+                tokio::select! {
+                    result = &mut address => {
+                        if let Some(address) = result.map_err(ClaudeSignInError::Output)? {
+                            return Ok(address);
+                        }
+                        break;
+                    }
+                    result = self.errors.read_until(b'\n', &mut line), if errors_open => {
+                        errors_open = result.map_err(ClaudeSignInError::Output)? != 0;
+                        keep_error_line(&line, &mut last_error);
+                        line.clear();
+                        self.errors.set_limit(ERROR_LINE_CAP);
+                    }
+                }
+            }
+        }
+        if errors_open {
+            self.drain_errors(line, &mut last_error).await;
+        }
+        let Some(reason) = last_error else {
+            return Err(ClaudeSignInError::NoAddress.into());
+        };
+        let reason = sanitize_sign_in_failure_reason(
+            reason.as_str(),
+            PROVIDER_SIGN_IN_FAILURE_REASON_MAX_LEN,
+        );
+        Err(provider_failure_refusal(
+            &DESCRIPTOR.provider_id(),
+            "Claude Code could not start the sign-in",
+            RefusalCode::ProviderUnavailable,
+            Some(&reason),
+            ClaudeSignInError::NoAddress,
+        )
+        .into())
+    }
+
     // Reports each wait for a code, writes each code, and stops the flow on a cancel, at its bound
     // or once its handle is dropped, then answers how it ended. A cancel always ends the flow: one
     // whose stop could not be asked is answered once the kill past the grace ended it, and with
@@ -545,7 +501,7 @@ impl Flow {
                         answer_cancel(answer, Err(kind.into()));
                         None
                     } else if asked_end.is_none() && unanswered_cancels.is_empty() {
-                        match self.ending.ask(&mut *self.child, ChildEnd::Stop) {
+                        match self.child.ask(&mut self.ending, ChildEnd::Stop) {
                             Ok(()) => {
                                 answer_cancel(answer, Ok(SignInAttemptCancelStatus::Canceled));
                                 Some(ProviderSignInEnd::Canceled)
@@ -573,7 +529,7 @@ impl Flow {
                 FlowEvent::Bound => Some(ProviderSignInEnd::Expired),
                 // No one waits for the end: the flow is stopped as a cancel stops it.
                 FlowEvent::Abandoned => Some(ProviderSignInEnd::Canceled),
-                FlowEvent::KillDue => match self.ending.ask(&mut *self.child, ChildEnd::Kill) {
+                FlowEvent::KillDue => match self.child.ask(&mut self.ending, ChildEnd::Kill) {
                     Ok(()) => {
                         (!unanswered_cancels.is_empty()).then_some(ProviderSignInEnd::Canceled)
                     }
@@ -596,7 +552,7 @@ impl Flow {
                 && asked_end.is_none()
             {
                 // A cancel asked the stop already, which this asks no second time.
-                if let Err(error) = self.ending.ask(&mut *self.child, ChildEnd::Stop) {
+                if let Err(error) = self.child.ask(&mut self.ending, ChildEnd::Stop) {
                     tracing::debug!(
                         error = &error as &(dyn std::error::Error + 'static),
                         "Claude Code's sign-in could not be asked to stop"
@@ -609,7 +565,7 @@ impl Flow {
             self.drain_errors(error_line, &mut last_error).await;
         }
         let end = asked_end.unwrap_or(match status {
-            Ok(status) if status.success() => ProviderSignInEnd::Finished,
+            Ok(true) => ProviderSignInEnd::Finished,
             // A flow a cancel was asked of ended unfinished: it is canceled.
             Ok(_) | Err(_) if !unanswered_cancels.is_empty() => ProviderSignInEnd::Canceled,
             Ok(_) | Err(_) => ProviderSignInEnd::Failed { reason: last_error },
@@ -678,7 +634,7 @@ fn answer_cancel(answer: CancelAnswer, status: io::Result<SignInAttemptCancelSta
 
 // Writes `code` and a line end to the flow's input.
 async fn write_code(
-    input: &mut ChildStdin,
+    input: &mut Input,
     code: &FreeFormText<PROVIDER_SIGN_IN_CODE_MAX_LEN>,
 ) -> io::Result<()> {
     input.write_all(code.as_str().as_bytes()).await?;

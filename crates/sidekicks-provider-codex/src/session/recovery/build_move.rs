@@ -20,8 +20,6 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::session::controls::events::SessionNotice;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::CAN_LINK_A_SOCKET;
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ProviderBuildChange};
 use sidekicks_provider::spawned_version::parse_cli_version_report;
@@ -117,8 +115,14 @@ impl CodexServiceRecovery {
     pub(crate) fn move_to_provider_build(self: &Arc<Self>, change: &ProviderBuildChange) {
         for service in self.dependencies.services.services() {
             if service.kind() == CodexServiceKind::Joined
+                || service
+                    .dependencies()
+                    .guest
+                    .as_ref()
+                    .map(|guest| &guest.place)
+                    != change.place.as_ref()
                 || service.attached_sessions().is_empty()
-                || !is_behind_build(&service, &change.to_version)
+                || !is_behind_build(&service, change.to_version.as_str())
             {
                 continue;
             }
@@ -481,6 +485,7 @@ impl CodexServiceRecovery {
             .flatten();
         match (change, started_by) {
             (Some(left), Some(started_by)) => Some(ProviderBuildChange {
+                place: left.place,
                 from_version: left.from_version,
                 to_version: started_by.to_version,
             }),
@@ -595,21 +600,10 @@ impl CodexServiceRecovery {
         let Some(change) = change.filter(|_| is_resumed) else {
             return;
         };
-        let (Ok(from_version), Ok(to_version)) = (
-            FreeFormText::new(change.from_version.clone()),
-            FreeFormText::new(change.to_version.clone()),
-        ) else {
-            return;
-        };
         self.post_notice(
             service,
             session_id,
-            SessionNotice::ProviderUpdated {
-                session_id,
-                provider: DESCRIPTOR.provider_id(),
-                from_version,
-                to_version,
-            },
+            DESCRIPTOR.update_notice(session_id, change),
         )
         .await;
     }
@@ -673,7 +667,9 @@ impl RestartMark {
                     state.restarting.insert(service_id, under_way);
                 }
                 // The second this restart started already serves the joined change's build.
-                Some(home_service) if !is_behind_build(&home_service, &joined.to_version) => {
+                Some(home_service)
+                    if !is_behind_build(&home_service, joined.to_version.as_str()) =>
+                {
                     self.is_removed = true;
                     break (restarted, under_way.waiters);
                 }

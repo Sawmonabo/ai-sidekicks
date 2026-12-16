@@ -13,7 +13,7 @@ use sidekicks_platforms::{FileFacts, file_facts};
 use sidekicks_std::file::time_precision::COARSEST_TIME_PRECISION;
 
 /// The facts of every ref file and ref folder of one repository that exists, by path.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(super) struct RefState {
     /// Each path read, with its facts.
     entries: BTreeMap<PathBuf, FileFacts>,

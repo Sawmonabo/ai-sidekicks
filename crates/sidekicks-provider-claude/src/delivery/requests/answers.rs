@@ -31,8 +31,8 @@ use sidekicks_workspace::git::GIT_ENTRY_NAME;
 use crate::hooks::pause::ClaudeHookAnswer;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::permissions::{
-    ClaudePermissionsError, ClaudeProjectRuleFolders, hold_claude_permission_sends,
-    keep_claude_project_rule, keep_claude_rule_in_flag_settings, read_claude_session_rules,
+    ClaudePermissionsError, hold_claude_permission_sends, keep_claude_rule_in_flag_settings,
+    read_claude_session_rules,
 };
 use crate::session::rules::{
     ClaudeProjectFolder, ClaudeRepository, ClaudeRulesError, compose_claude_project_allow_update,
@@ -82,6 +82,8 @@ pub(crate) struct ClaudeHeldAsk {
 /// What a made rule is kept with: the session's rules in force, the working folders' repositories,
 /// the home folder of the place the sessions run in and how it spells paths.
 pub(crate) struct ClaudeAnswerRules {
+    /// Opens the session's guest when its files are in a distribution.
+    pub(crate) spawner: sidekicks_platforms::Spawner,
     /// The approval pipeline's read of the rules in force.
     pub(crate) session_rules: Arc<PortRegistration<Arc<dyn SessionRulePort>>>,
     /// The daemon's reads of the working folders' repositories.
@@ -97,6 +99,9 @@ pub(crate) struct ClaudeAnswerRules {
 /// Why a made rule could not be kept.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ClaudeAnswerRuleError {
+    /// The distribution could not write the project rule.
+    #[error(transparent)]
+    Guest(#[from] sidekicks_provider::driver::contract::error::DriverError),
     /// The session's rules in force could not be read.
     #[error("the session's standing rules could not be read")]
     SessionRulesUnreadable(#[source] Box<dyn Error + Send + Sync>),
@@ -313,36 +318,20 @@ impl ClaudeAnswerRules {
             self.keep_in_flag_settings(live, &made.rule).await?;
             return Ok(());
         }
-        let repositories = self.repositories.require_port()?;
-        let own_path = &live.spawn_bound_legs.working_directory;
-        let readings = try_join_all(
-            made.project_folders
-                .iter()
-                .chain(std::iter::once(own_path))
-                .map(|folder| read_claude_repository(&**repositories, folder)),
-        )
-        .await
-        .map_err(ClaudeAnswerRuleError::RepositoryUnreadable)?;
-        let mut folders: Vec<ClaudeProjectFolder<'_>> = made
-            .project_folders
-            .iter()
-            .chain(std::iter::once(own_path))
-            .zip(&readings)
-            .map(|(working_folder, reading)| {
-                claude_project_folder(working_folder, reading.as_ref())
-            })
-            .collect();
-        let own_folder = folders.pop().expect("the own folder was read last");
-        keep_claude_project_rule(
-            &made.rule,
-            &ClaudeProjectRuleFolders {
-                project_folders: &folders,
-                own_folder: &own_folder,
-                home_folder: &self.home_folder,
-            },
-            self.path_rules,
-        )
-        .await?;
+        let guest = live.spawn_bound_legs.guest.as_deref();
+        let edit = crate::session::rules::project::Edit::Grant {
+            own_path: live.spawn_bound_legs.working_directory.clone(),
+            project_folders: made.project_folders.clone(),
+            home_folder: guest
+                .map_or(&self.home_folder, |home| &home.user_home)
+                .clone(),
+            rule: made.rule.clone(),
+        };
+        if let Some(guest) = guest {
+            edit.send(&self.spawner, guest).await?;
+        } else {
+            edit.apply(&**self.repositories.require_port()?).await?;
+        }
         // A Sandboxed session's commands take no host from a repository's settings file, so every
         // live process of the project gets the rule in its flag settings too. The rule stands once
         // its files hold it: a process that misses it is recorded, and takes it with its session's
@@ -376,7 +365,12 @@ impl ClaudeAnswerRules {
         let standing = read_claude_session_rules(&self.session_rules, live.session_id)
             .await
             .map_err(ClaudeAnswerRuleError::SessionRulesUnreadable)?;
-        keep_claude_rule_in_flag_settings(&turn, live, rule, &standing, self.path_rules).await?;
+        let path_rules = if live.spawn_bound_legs.guest.is_some() {
+            PathRules::Posix
+        } else {
+            self.path_rules
+        };
+        keep_claude_rule_in_flag_settings(&turn, live, rule, &standing, path_rules).await?;
         drop(turn);
         self.waiting_changes.report(live).await;
         Ok(())

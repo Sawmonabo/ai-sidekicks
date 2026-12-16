@@ -4,6 +4,7 @@
 
 import { createContext, useContext, type Context } from "react";
 
+import type { WslPlace } from "@ai-sidekicks/contracts/place";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 
 import { RereadableRefusalError, refuse } from "#renderer/lib/refusal/contract.js";
@@ -21,6 +22,11 @@ export const ProviderSectionsContext: Context<ProviderSectionsReading | undefine
  */
 export function useProviderSections(): readonly ProviderSection[] {
   return servedSections(useContext(ProviderSectionsContext)).sections;
+}
+
+/** A stopped distribution must stay stopped until a person chooses Check or Install. */
+export function useStoppedDistributions(): readonly WslPlace[] {
+  return servedSections(useContext(ProviderSectionsContext)).stoppedDistributions ?? [];
 }
 
 function servedSections(

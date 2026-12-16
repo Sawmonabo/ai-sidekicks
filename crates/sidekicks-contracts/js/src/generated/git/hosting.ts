@@ -582,4 +582,4 @@ export interface GitCheckLogReadResponse {
   runUrl?: HostingAddress;
 }
 
-export { validateReviewSubmitVerdict } from "../checks/git/hosting.js";
+export { validateGitHostKind, validateReviewSubmitVerdict } from "../checks/git/hosting.js";

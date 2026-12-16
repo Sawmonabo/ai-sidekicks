@@ -44,6 +44,13 @@ export const PROVIDER_ACCOUNT_NOTICE_STREAM: Subscription<"provider.account.subs
 export const SESSION_IMPORT_STREAM: Subscription<"session.import.subscribe"> =
   "session.import.subscribe";
 
+/** A single provider installation, scoped to the command's place. */
+export const PROVIDER_INSTALL_STREAM: Subscription<"provider.install.subscribe"> =
+  "provider.install.subscribe";
+/** A single provider command's update progress in its place. */
+export const PROVIDER_UPDATE_STREAM: Subscription<"provider.installUpdate.subscribe"> =
+  "provider.installUpdate.subscribe";
+
 /** The subscription name for the machine's providers: each one's whole section as it changes. */
 export const PROVIDER_NOTICE_STREAM: Subscription<"provider.subscribe"> = "provider.subscribe";
 
@@ -58,6 +65,13 @@ export const ATTENTION_STREAM: Subscription<"attention.subscribe"> = "attention.
 
 /** The subscription name for the machine's projects: the whole list, then again on each change. */
 export const PROJECT_LIST_STREAM: Subscription<"project.subscribe"> = "project.subscribe";
+
+/** The complete command list for one Git action, including a retry. */
+export const GIT_ACTION_STREAM: Subscription<"git.action.subscribe"> = "git.action.subscribe";
+
+/** A checkout changed under a session. */
+export const WORKING_FOLDER_STREAM: Subscription<"session.workingFolder.subscribe"> =
+  "session.workingFolder.subscribe";
 
 /** The full state of one project's clone, including progress and any question awaiting an answer. */
 export const PROJECT_CLONE_STREAM: Subscription<"project.clone.subscribe"> =
@@ -140,11 +154,15 @@ export type DaemonStream =
   | typeof MCP_NOTICE_STREAM
   | typeof SESSION_IMPORT_STREAM
   | typeof PROVIDER_ACCOUNT_NOTICE_STREAM
+  | typeof PROVIDER_INSTALL_STREAM
+  | typeof PROVIDER_UPDATE_STREAM
   | typeof PROVIDER_NOTICE_STREAM
   | typeof WORKFLOW_NOTICE_STREAM
   | typeof SESSION_LIST_STREAM
   | typeof ATTENTION_STREAM
   | typeof PROJECT_LIST_STREAM
+  | typeof WORKING_FOLDER_STREAM
+  | typeof GIT_ACTION_STREAM
   | typeof PROJECT_CLONE_STREAM
   | typeof TERMINAL_LIST_STREAM
   | typeof TERMINAL_OUTPUT_STREAM

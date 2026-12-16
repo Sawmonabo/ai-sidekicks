@@ -522,7 +522,7 @@ async fn the_start_removes_an_unborn_chat_s_folder_only_while_no_other_chat_hold
     let (namesake, holder, alone) = (new_session(), new_session(), new_session());
     let held = fixture
         .managed_workspaces
-        .create(namesake)
+        .create(namesake, None)
         .await
         .expect("the namesake's workspace is made");
     fixture.execute(&format!(
@@ -531,7 +531,7 @@ async fn the_start_removes_an_unborn_chat_s_folder_only_while_no_other_chat_hold
     ));
     let lone = fixture
         .managed_workspaces
-        .create(alone)
+        .create(alone, None)
         .await
         .expect("the lone chat's workspace is made");
 

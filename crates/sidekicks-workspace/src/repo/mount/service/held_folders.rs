@@ -5,10 +5,11 @@
 use std::borrow::Cow;
 
 use rusqlite::{Connection, named_params};
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::text_column;
+use sidekicks_store::database::stored_column::{place_column, text_column};
 
 use super::managed_mount_deletion_statements;
 
@@ -35,7 +36,7 @@ const SELECT_HELD_MANAGED_FOLDERS_SQL: &str = "SELECT hold.repo_mount_id,
           mount.managed_session_id,
           EXISTS (SELECT 1 FROM managed_folder_holds AS other
                    WHERE other.repo_mount_id = hold.repo_mount_id
-                     AND other.session_id <> hold.session_id)
+                     AND other.session_id <> hold.session_id), mount.place
      FROM managed_folder_holds AS hold
      JOIN repo_mounts AS mount ON mount.id = hold.repo_mount_id
     WHERE hold.session_id = @session_id
@@ -50,6 +51,8 @@ pub struct HeldManagedFolder {
     pub founding_session_id: SessionId,
     /// Whether another chat holds the folder too, so this chat's purge keeps it.
     pub is_held_by_another: bool,
+    /// The filesystem that owns the folder, even after the founding session is gone.
+    pub place: Option<Place>,
 }
 
 /// Every managed folder `session_id` holds, read through its holds' session index with one probe
@@ -67,6 +70,7 @@ pub fn read_held_managed_folders(
                     repo_mount_id: text_column(row, 0, |text| RepoMountId::new(&text))?,
                     founding_session_id: text_column(row, 1, |text| SessionId::new(&text))?,
                     is_held_by_another: row.get(2)?,
+                    place: place_column(row, 3)?,
                 })
             },
         )?

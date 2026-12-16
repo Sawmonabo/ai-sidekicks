@@ -38,7 +38,7 @@ use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, text_column,
 };
 
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::folder_key;
 use crate::git::process::{GitError, GitRunner};
 use crate::git::worktree::creation::rebuild::is_rebuild_leftover;
 use crate::git::worktree::fetch::read_counts_as_of;
@@ -225,13 +225,17 @@ impl WorktreeStatusReader {
         let mut records: Vec<(PathBuf, Option<RecordWithFolder>)> = Vec::new();
         for record in rows.records {
             records.push((
-                canonical_folder_path(&record.folder)
+                folder_key(git, place, &record.folder)
                     .await
                     .map_err(WorktreeStatusReadError::Folder)?,
                 Some(record),
             ));
         }
-        let occupancy = self.deps.occupancy.read(&rows.repo_mount_id).await?;
+        let occupancy = self
+            .deps
+            .occupancy
+            .read(git, place, &rows.repo_mount_id)
+            .await?;
 
         // Trees git lists, in its order; the checkout itself is the separate root row, a bare
         // repository's own record has no folder to stand in, and a tree a rebuild cut short left
@@ -245,7 +249,7 @@ impl WorktreeStatusReader {
             {
                 continue;
             }
-            let folder = canonical_folder_path(&tree.path)
+            let folder = folder_key(git, place, &tree.path)
                 .await
                 .map_err(WorktreeStatusReadError::Folder)?;
             let record = records

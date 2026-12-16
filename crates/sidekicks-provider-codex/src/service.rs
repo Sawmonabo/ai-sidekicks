@@ -22,7 +22,7 @@ mod config_warnings;
 pub(super) mod home;
 pub(super) mod hook_listing;
 mod managed_daemon;
-mod process;
+pub(super) mod process;
 pub(super) mod program;
 pub(super) mod record;
 pub(super) mod registry;

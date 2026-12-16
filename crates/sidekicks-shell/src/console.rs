@@ -14,6 +14,14 @@ use sidekicks_std::standard_error::write_error_line;
 /// The word the daemon's own program is started with to run a `console` mode.
 pub const CONSOLE_MODE: &str = "console";
 
+/// The daemon command a terminal uses to enter its console mode.
+pub fn command(program: String) -> sidekicks_terminal::CommandLine {
+    sidekicks_terminal::CommandLine {
+        program,
+        arguments: vec![CONSOLE_MODE.to_owned()],
+    }
+}
+
 /// Runs the `console` mode on the arguments after its word: `<pid>` sends the console of process
 /// `pid` a break, `input <pid>` writes the count of input events waiting on it to standard output.
 /// Exits 0 once done, 1 with why on standard error for other arguments or a refused call.

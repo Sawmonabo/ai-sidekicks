@@ -20,9 +20,13 @@ import {
   PREVIEW_SERVER_STREAM,
   MCP_NOTICE_STREAM,
   PRESENCE_EVENT_STREAM,
+  GIT_ACTION_STREAM,
+  WORKING_FOLDER_STREAM,
   PROJECT_CLONE_STREAM,
   PROJECT_LIST_STREAM,
   PROVIDER_ACCOUNT_NOTICE_STREAM,
+  PROVIDER_INSTALL_STREAM,
+  PROVIDER_UPDATE_STREAM,
   PROVIDER_NOTICE_STREAM,
   RUN_QUEUE_EVENT_STREAM,
   RUN_STATE_EVENT_STREAM,
@@ -143,11 +147,15 @@ export type MachineNoticeStreamName =
   | typeof MCP_NOTICE_STREAM
   | typeof SESSION_IMPORT_STREAM
   | typeof PROVIDER_ACCOUNT_NOTICE_STREAM
+  | typeof PROVIDER_INSTALL_STREAM
+  | typeof PROVIDER_UPDATE_STREAM
   | typeof PROVIDER_NOTICE_STREAM
   | typeof WORKFLOW_NOTICE_STREAM
   | typeof SESSION_LIST_STREAM
   | typeof ATTENTION_STREAM
   | typeof PROJECT_LIST_STREAM
+  | typeof GIT_ACTION_STREAM
+  | typeof WORKING_FOLDER_STREAM
   | typeof PROJECT_CLONE_STREAM;
 
 /** One stream this table routes: every daemon stream the app opens but the settings feed. */
@@ -182,6 +190,12 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
     [PROVIDER_ACCOUNT_NOTICE_STREAM]: Object.freeze({
       scope: "machine-notices",
     } satisfies SessionEventStream),
+    [PROVIDER_INSTALL_STREAM]: Object.freeze({
+      scope: "machine-notices",
+    } satisfies SessionEventStream),
+    [PROVIDER_UPDATE_STREAM]: Object.freeze({
+      scope: "machine-notices",
+    } satisfies SessionEventStream),
     [PROVIDER_NOTICE_STREAM]: Object.freeze({
       scope: "machine-notices",
     } satisfies SessionEventStream),
@@ -195,6 +209,12 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
       scope: "machine-notices",
     } satisfies SessionEventStream),
     [PROJECT_LIST_STREAM]: Object.freeze({
+      scope: "machine-notices",
+    } satisfies SessionEventStream),
+    [GIT_ACTION_STREAM]: Object.freeze({
+      scope: "machine-notices",
+    } satisfies SessionEventStream),
+    [WORKING_FOLDER_STREAM]: Object.freeze({
       scope: "machine-notices",
     } satisfies SessionEventStream),
     [PROJECT_CLONE_STREAM]: Object.freeze({

@@ -56,6 +56,12 @@ export function ServerLegs(props: {
                 label={MCP_SERVER_STATUS_WORDS[leg.status]}
                 tone={toneForServerStatus(leg.status)}
               />
+              {leg.failedReason === "commandNotRunnable" && typeof entry?.place === "object" ? (
+                <span>
+                  Its command names a Windows program, which cannot run in {entry.place.distro}. Use
+                  the program&apos;s name without its folder.
+                </span>
+              ) : null}
               {leg.observedAt === undefined ? null : (
                 <>
                   <span className="meridian-settings-page__aside">· updated</span>

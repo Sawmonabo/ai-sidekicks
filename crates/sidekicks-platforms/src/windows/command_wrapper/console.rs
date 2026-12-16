@@ -1,7 +1,7 @@
 //! The nested Windows console and its byte relay to the executor's terminal.
 
 use std::ffi::OsStr;
-use std::io::{self, ErrorKind, PipeReader, PipeWriter, Write as _};
+use std::io::{self, ErrorKind, PipeReader, PipeWriter, Read as _, Write as _};
 use std::os::windows::io::{
     AsHandle as _, AsRawHandle, FromRawHandle as _, OwnedHandle, RawHandle,
 };
@@ -87,6 +87,41 @@ struct ConsoleMode {
 }
 
 type ReleasePseudoConsole = unsafe extern "system" fn(HPCON) -> i32;
+
+/// Captures a short read-only command whose redirected output was empty. The job closes on
+/// cancellation, releasing the console and the blocking pipe read even if the command hangs.
+pub(crate) async fn capture_command_console(
+    spawner: &crate::Spawner,
+    command: Command,
+    limit: u64,
+) -> io::Result<(ExitStatus, Vec<u8>)> {
+    let (mut console, input, output, launched) = spawner
+        .run(move || {
+            let (console, input, output) = PseudoConsole::open(WindowSize {
+                num_cols: 512,
+                ..REDIRECTED_SIZE
+            })?;
+            let launched = launch::start(&command, None, console.handle)?;
+            Ok::<_, io::Error>((console, input, output, launched))
+        })
+        .await??;
+    let drain = tokio::task::spawn_blocking(move || {
+        let mut bytes = Vec::new();
+        output.take(limit).read_to_end(&mut bytes)?;
+        Ok::<_, io::Error>(bytes)
+    });
+    // SAFETY: the thread belongs to this process launch and is still suspended.
+    if unsafe { ResumeThread(launched.thread.as_raw_handle()) } == u32::MAX {
+        return Err(io::Error::last_os_error());
+    }
+    let _released = console.finish_attachment();
+    let status = crate::windows::lasting_child::wait_for_exit(Arc::new(launched.process)).await?;
+    drop(launched.job);
+    drop(input);
+    drop(console);
+    let output = drain.await.map_err(io::Error::other)??;
+    Ok((status, output))
+}
 
 /// Runs an executable in a private `ConPTY` sized to the outer console. Reports the native
 /// command id, the command's exit status, and when forwarded input or output reaches its

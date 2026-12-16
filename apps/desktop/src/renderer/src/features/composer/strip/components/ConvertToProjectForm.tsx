@@ -86,7 +86,21 @@ export function ConvertToProjectForm(props: ConvertToProjectFormProps): React.JS
       <div className="meridian-composer-convert__line">
         <AttachWarning id={warningId} count={1} />
       </div>
-      {refusal === undefined ? null : <InlineRefusal {...refusal} />}
+      {refusal === undefined ? null : refusal.reason === "folderInAnotherPlace" &&
+        refusal.place !== undefined ? (
+        <InlineRefusal
+          code={refusal.code}
+          attempt={refusal}
+          isQuiet
+          detail={
+            refusal.place === "windows"
+              ? "This chat runs on Windows, so its project folder must be on Windows too."
+              : `This chat runs in ${refusal.place.distro}, so its project folder must be in ${refusal.place.distro} too.`
+          }
+        />
+      ) : (
+        <InlineRefusal {...refusal} />
+      )}
       <button
         type="button"
         className="meridian-clickable-word"

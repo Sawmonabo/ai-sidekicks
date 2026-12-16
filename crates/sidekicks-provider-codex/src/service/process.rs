@@ -31,7 +31,7 @@ use sidekicks_provider::process_exit::compose_process_exit;
 use sidekicks_provider::service_log::{open_provider_service_log, read_provider_service_log_tail};
 use sidekicks_std::output_tail::{OUTPUT_CHUNK_BYTES, OutputTail};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite};
-use tokio::process::{ChildStderr, ChildStdout, Command};
+use tokio::process::Command;
 use tokio::sync::{oneshot, watch};
 use tokio::time::{Instant, timeout_at};
 use tokio_tungstenite::tungstenite::{self, Message};
@@ -55,6 +55,8 @@ const CODEX_CONTROL_SOCKET_RESPONSE_TIMEOUT: Duration = Duration::from_secs(2);
 /// environment variable but never its value, which may be a token.
 #[derive(Clone, PartialEq, Eq)]
 pub(crate) struct CodexProcessLaunch {
+    /// The distribution that resolved the executable. None runs on the daemon's machine.
+    pub(crate) distribution: Option<sidekicks_contracts::place::WslPlace>,
     /// The native Codex program, absolute, never the npm launcher, which would leave its native
     /// child unpinned: `resolve_codex_native_program` gives it.
     pub(crate) program: PathBuf,
@@ -77,7 +79,7 @@ pub(crate) type CodexServiceExit = Shared<BoxFuture<'static, Result<ProcessExit,
 /// drops, with the tail of what it printed kept for its exit.
 pub(crate) struct ManagedCodexService {
     process_id: Option<u32>,
-    ends: ChildEnds,
+    ends: Arc<ChildEnds>,
     exit: CodexServiceExit,
 }
 
@@ -145,6 +147,17 @@ pub(crate) fn codex_lasting_service_environment_entry() -> String {
 }
 
 impl CodexProcessLaunch {
+    /// A distribution runs the same command and complete environment as the native service.
+    pub(crate) fn into_guest(self) -> sidekicks_provider::wsl::GuestCommand {
+        sidekicks_provider::wsl::GuestCommand {
+            program: self.program,
+            arguments: self.arguments,
+            environment: self.environment,
+            working_folder: self.working_folder,
+            files: Vec::new(),
+        }
+    }
+
     /// The command that runs the launch, on its own environment alone.
     pub(crate) fn into_command(self) -> Command {
         let mut command = Command::new(self.program);
@@ -158,6 +171,32 @@ impl CodexProcessLaunch {
 }
 
 impl ManagedCodexService {
+    /// A Linux service held and reaped by its distribution. A guest pid must never be
+    /// mistaken for a local pid when the supervisor checks process identity.
+    pub(crate) fn from_guest(
+        child: sidekicks_provider::wsl::GuestChild,
+        telemetry: Option<CodexLaunchTelemetry>,
+    ) -> Self {
+        let (exit, received) = oneshot::channel();
+        tokio::spawn(async move {
+            let (waited, read) =
+                tokio::join!(child.exit, read_output_tail(child.output, child.error));
+            let result = waited
+                .map_err(io::Error::other)
+                .and_then(|result| result)
+                .and_then(|status| read.map(|tail| compose_process_exit(status, tail)));
+            drop(telemetry);
+            if exit.send(result).is_err() {
+                tracing::debug!("the Codex service's handle dropped before its exit");
+            }
+        });
+        Self {
+            process_id: None,
+            ends: child.ends,
+            exit: share_service_exit(received),
+        }
+    }
+
     /// The process's id, or `None` when the system gave it none.
     pub(crate) fn process_id(&self) -> Option<u32> {
         self.process_id
@@ -200,7 +239,7 @@ pub(crate) async fn start_managed_codex_service(
     tokio::spawn(own_managed_child(child, record, ends_received, exit));
     Ok(ManagedCodexService {
         process_id,
-        ends,
+        ends: Arc::new(ends),
         exit: share_service_exit(exit_received),
     })
 }
@@ -461,6 +500,7 @@ impl fmt::Debug for CodexProcessLaunch {
             .collect();
         formatter
             .debug_struct("CodexProcessLaunch")
+            .field("distribution", &self.distribution)
             .field("program", &self.program)
             .field("arguments", &self.arguments)
             .field("environment", &variables)
@@ -555,8 +595,8 @@ async fn own_managed_child(
 
 // Reads both outputs to their ends into one tail, chunk by chunk as each arrives.
 async fn read_output_tail(
-    mut standard_output: ChildStdout,
-    mut standard_error: ChildStderr,
+    mut standard_output: impl AsyncRead + Unpin,
+    mut standard_error: impl AsyncRead + Unpin,
 ) -> io::Result<OutputTail<PROVIDER_FAILURE_DETAIL_MAX_LEN>> {
     let mut tail = OutputTail::new();
     let mut output_chunk = vec![0; OUTPUT_CHUNK_BYTES];

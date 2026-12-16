@@ -415,7 +415,7 @@ impl TestCodexSession {
                 folder,
                 folder.join("session-token"),
             )),
-            base_environment: Arc::from([]),
+            base_environment: sidekicks_platforms::LoginEnvironment::fixed([]),
             reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(&[&DESCRIPTOR])),
             helper_roles_folder: folder.join("roles"),
             tool_server_route: Arc::new(PortRegistration::new("tool server route")),

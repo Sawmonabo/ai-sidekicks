@@ -127,7 +127,37 @@ impl CodexServiceRegistry {
             sender_session_id: delivery.sender_session_id,
             body,
         };
-        let Some(service) = self.terminal_home_service() else {
+        let mut candidates = self.terminal_services();
+        if candidates.len() > 1 {
+            let mut matched = Vec::new();
+            for service in candidates {
+                let holds_thread = if let Some(away) = service.away_for() {
+                    service
+                        .terminal_conversations()
+                        .recall(away)
+                        .is_some_and(|sessions| {
+                            sessions
+                                .iter()
+                                .any(|session| session.thread_id.as_str() == thread_id)
+                        })
+                } else {
+                    service.is_serving()
+                        && service
+                            .terminal_sessions()
+                            .await?
+                            .iter()
+                            .any(|loaded| loaded == thread_id)
+                };
+                if holds_thread {
+                    matched.push(service);
+                }
+            }
+            if matched.len() != 1 {
+                return Ok(given_up(thread_id));
+            }
+            candidates = matched;
+        }
+        let Some(service) = candidates.pop() else {
             return Ok(given_up(thread_id));
         };
         let Some(away) = service.away_for() else {
@@ -309,7 +339,7 @@ async fn await_turn_end_again(
     thread_id: &str,
     turn_id: &str,
 ) -> TurnEndReread {
-    let mut stored = registry.wait_on_stored_turn(thread_id, turn_id);
+    let mut stored = registry.wait_on_stored_turn(&service, thread_id, turn_id);
     'service: loop {
         let mut availability = service.watch_availability();
         loop {
@@ -326,13 +356,15 @@ async fn await_turn_end_again(
                     CodexServiceRest::Up => {}
                     CodexServiceRest::Unanswered(reports) => break RoundEnd::Reported(reports),
                     CodexServiceRest::ShutDown => return TurnEndReread::ShutDown,
-                    CodexServiceRest::Down => match registry.terminal_home_service() {
-                        Some(next) if !Arc::ptr_eq(&next, &service) => {
-                            service = next;
-                            continue 'service;
+                    CodexServiceRest::Down => {
+                        match registry.home_service(&service.home().codex_home) {
+                            Some(next) if !Arc::ptr_eq(&next, &service) => {
+                                service = next;
+                                continue 'service;
+                            }
+                            Some(_) | None => return TurnEndReread::DownForGood,
                         }
-                        Some(_) | None => return TurnEndReread::DownForGood,
-                    },
+                    }
                 }
                 match read_on_home_service(&service, thread_id, turn_id).await {
                     Ok(Some(end)) => return TurnEndReread::Ended(end),

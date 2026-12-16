@@ -63,14 +63,14 @@ methods! {
             mutating: false,
             params: GitActionPreviewRequest,
             result: GitActionPreviewResponse,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, GitReadFailed, GitActionUnavailable],
         },
         /// Runs a ship act, or resumes one at its failed command.
         GitActionExecute = mutation "git.action.execute" {
             mutating: true,
             params: GitActionExecuteRequest,
             result: GitActionExecuteResponse,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound, GitReadFailed, GitActionUnavailable],
         },
         /// Follows a ship act's commands.
         GitActionSubscribe = subscription "git.action.subscribe" {
@@ -78,7 +78,7 @@ methods! {
             params: GitActionSubscribeRequest,
             result: SubscribeAcknowledgmentResponse,
             emission: GitActFrame,
-            refusals: [],
+            refusals: [GitActionUnavailable],
         },
         /// Generates a commit message.
         GitCommitMessageGenerate = mutation "git.commitMessage.generate" {

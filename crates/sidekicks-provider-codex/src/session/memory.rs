@@ -1,7 +1,6 @@
 //! A Codex session's Memory read, answered from the home its conversation runs in.
 
 use std::collections::HashMap;
-use std::io;
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -18,27 +17,95 @@ use crate::account::memory::{
     CodexMemorySettings, CodexMemoryStore, read_effective_config, read_memory_feature_switch,
     resolve_codex_memory_store,
 };
-use crate::config_read::{CodexConfigLayerSource, CodexConfigOrigin, read_codex_config};
+use crate::config_read::{
+    CodexConfigLayerSource, CodexConfigOrigin, read_codex_config, read_codex_requirements,
+};
 use crate::lifecycle::{CodexDriver, internal};
 use crate::service::home::{CodexHomeKind, CodexServiceHome};
 use crate::thread::settings::memories::{
-    CODEX_MEMORIES_FEATURE_KEY, CODEX_USE_MEMORIES_KEY, compose_codex_memory_config,
+    CODEX_LEGACY_MEMORIES_FEATURE_KEY, CODEX_MEMORIES_FEATURE, CODEX_MEMORIES_FEATURE_KEY,
+    CODEX_USE_MEMORIES_KEY,
 };
 use crate::thread::view::CodexThreadPaths;
 
+mod conversation_modes;
 mod home_flag;
 
-// What Codex's effective config sets of `memories.use_memories`; an absent or `null` key is
-// unset, and every other key is left unread.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct CodexMemorySwitchConfig {
-    memories: Option<CodexUseMemoriesTable>,
+    features: Option<MemoryFeatures>,
+    memories: Option<MemoryKeys>,
 }
 
-// The memory table, as far as whether a conversation is given the memories.
 #[derive(Deserialize)]
-struct CodexUseMemoriesTable {
+struct MemoryFeatures {
+    memories: Option<bool>,
+    memory_tool: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+struct MemoryKeys {
     use_memories: Option<bool>,
+    generate_memories: Option<bool>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct MemoryRequirements {
+    feature_requirements: Option<HashMap<String, bool>>,
+}
+
+impl MemoryRequirements {
+    fn pinned(&self, key: &str) -> Option<bool> {
+        let requirements = self.feature_requirements.as_ref()?;
+        if key == CODEX_MEMORIES_FEATURE_KEY {
+            return requirements
+                .get(CODEX_MEMORIES_FEATURE)
+                .or_else(|| requirements.get(key))
+                .copied();
+        }
+        requirements.get(key).copied()
+    }
+}
+
+impl CodexMemorySwitchConfig {
+    fn feature(&self) -> Option<bool> {
+        let features = self.features.as_ref()?;
+        features.memory_tool.or(features.memories)
+    }
+
+    fn feature_key(&self) -> &'static str {
+        if self
+            .features
+            .as_ref()
+            .is_some_and(|features| features.memory_tool.is_some())
+        {
+            CODEX_LEGACY_MEMORIES_FEATURE_KEY
+        } else {
+            CODEX_MEMORIES_FEATURE_KEY
+        }
+    }
+}
+
+// A thread's session flags win over the project and user settings. Managed overrides still
+// win, and config/read omits origins for requirement-pinned keys.
+fn held_setting(
+    origins: &HashMap<String, CodexConfigOrigin>,
+    requirements: &MemoryRequirements,
+    key: &str,
+    configured: Option<bool>,
+) -> Option<bool> {
+    requirements.pinned(key).or_else(|| {
+        configured.filter(|_| {
+            origins.get(key).is_none_or(|origin| {
+                matches!(
+                    origin.name.kind.as_str(),
+                    CodexConfigLayerSource::LEGACY_MANAGED_FILE_KIND
+                        | CodexConfigLayerSource::LEGACY_MANAGED_MDM_KIND
+                )
+            })
+        })
+    })
 }
 
 impl CodexDriver {
@@ -48,7 +115,6 @@ impl CodexDriver {
     /// other store where that folder exists. One `config/read` for the session's folder and one
     /// feature list; no conversation is started; the home's service is started where it is down.
     /// Fails as that start or either read fails.
-    #[expect(dead_code, reason = "the driver interface's memory read calls it")]
     pub(crate) async fn read_session_memory(
         &self,
         session: &InspectedSession,
@@ -59,6 +125,11 @@ impl CodexDriver {
         let read =
             read_codex_config::<Value>(&connection, Some(session.working_folder.as_path()), false)
                 .await?;
+        let requirements = read_codex_requirements::<MemoryRequirements>(&connection)
+            .await?
+            .unwrap_or_default();
+        let config: CodexMemorySwitchConfig =
+            read_effective_config(read.config.clone()).map_err(internal)?;
         // A loaded conversation's feature is Codex's answer for it, the key it was sent included;
         // one the service no longer holds reads as a session with none loaded.
         let conversation_feature = match &live {
@@ -73,14 +144,28 @@ impl CodexDriver {
         };
         let is_feature_on = match conversation_feature {
             Some(is_on) => is_on,
-            None => feature_at_next_start(
-                session.auto_memory,
-                read_memory_feature_switch(&connection, None).await?,
-            ),
+            None => {
+                let held = requirements.pinned(CODEX_MEMORIES_FEATURE_KEY).or_else(|| {
+                    held_setting(
+                        &read.origins,
+                        &requirements,
+                        config.feature_key(),
+                        config.feature(),
+                    )
+                });
+                match held.or(session.auto_memory).or(config.feature()) {
+                    Some(enabled) => enabled,
+                    None => read_memory_feature_switch(&connection, None).await?,
+                }
+            }
         };
-        let uses_memories =
-            read_uses_memories(read.config.clone(), &read.origins, session.auto_memory)
-                .map_err(internal)?;
+        let configured = config.memories.and_then(|memory| memory.use_memories);
+        let uses_memories = read_uses_memories(
+            &read.origins,
+            &requirements,
+            configured,
+            session.auto_memory,
+        );
         let settings = CodexMemorySettings::read(read.config, is_feature_on).map_err(internal)?;
         compose_codex_memory_read(
             session.session_id,
@@ -93,38 +178,16 @@ impl CodexDriver {
     }
 }
 
-// The feature a session with no loaded conversation starts its next one with: the key its switch
-// sends in that conversation's own `config`, else the home's answer `is_home_feature_on`.
-fn feature_at_next_start(auto_memory: Option<bool>, is_home_feature_on: bool) -> bool {
-    sent_memory_key(auto_memory, CODEX_MEMORIES_FEATURE_KEY).unwrap_or(is_home_feature_on)
-}
-
-// Whether the session's conversation is given memories. A value a legacy managed layer sets wins;
-// otherwise the key the switch sends in each conversation's own `config`, which `config/read` on
-// the home never shows, and else the home's value. Fails with the path of a value of a type Codex
-// does not read.
 fn read_uses_memories(
-    config: Value,
     origins: &HashMap<String, CodexConfigOrigin>,
+    requirements: &MemoryRequirements,
+    configured: Option<bool>,
     auto_memory: Option<bool>,
-) -> io::Result<bool> {
-    let config: CodexMemorySwitchConfig = read_effective_config(config)?;
-    let home_value = config.memories.and_then(|memories| memories.use_memories);
-    let is_held_by_codex = origins.get(CODEX_USE_MEMORIES_KEY).is_some_and(|origin| {
-        origin.name.kind == CodexConfigLayerSource::LEGACY_MANAGED_FILE_KIND
-            || origin.name.kind == CodexConfigLayerSource::LEGACY_MANAGED_MDM_KIND
-    });
-    let sent = sent_memory_key(auto_memory, CODEX_USE_MEMORIES_KEY).filter(|_| !is_held_by_codex);
-    // Codex reads an unset `memories.use_memories` as true; `config/read` leaves it unset.
-    Ok(sent.or(home_value).unwrap_or(true))
-}
-
-// The value of `key` the switch `auto_memory` sends in each conversation's own `config`.
-fn sent_memory_key(auto_memory: Option<bool>, key: &str) -> Option<bool> {
-    // The legacy name never decides the keys read here, so it is left out.
-    compose_codex_memory_config(auto_memory, false)
-        .get(key)
-        .and_then(Value::as_bool)
+) -> bool {
+    held_setting(origins, requirements, CODEX_USE_MEMORIES_KEY, configured)
+        .or(auto_memory)
+        .or(configured)
+        .unwrap_or(true)
 }
 
 // The Memory section of `session_id` in `home` under `settings`: a file row per path `kept`
@@ -215,7 +278,7 @@ mod tests {
     use sidekicks_provider::driver::session_inspector::InspectedSession;
     use sidekicks_provider::driver::test_registry::new_session_id;
 
-    use super::{compose_codex_memory_read, feature_at_next_start, read_uses_memories};
+    use super::{MemoryRequirements, compose_codex_memory_read, read_uses_memories};
     use crate::account::memory::CodexMemorySettings;
     use crate::service::home::{CodexConversationHome, CodexHomeKind, CodexServiceHome};
     use crate::thread::view::CodexThreadPaths;
@@ -324,9 +387,13 @@ mod tests {
     ) -> SessionMemoryReadResponse {
         let config = json!({});
         let auto_memory = is_on.then_some(true);
-        let is_feature_on = feature_at_next_start(auto_memory, false);
-        let uses_memories = read_uses_memories(config.clone(), &HashMap::new(), auto_memory)
-            .expect("the config reads");
+        let is_feature_on = auto_memory.unwrap_or_default();
+        let uses_memories = read_uses_memories(
+            &HashMap::new(),
+            &MemoryRequirements::default(),
+            None,
+            auto_memory,
+        );
         let settings = CodexMemorySettings::read(config, is_feature_on).expect("the config reads");
         let is_enabled = is_feature_on && uses_memories;
         compose_codex_memory_read(new_session_id(), home, settings, is_enabled, kept)

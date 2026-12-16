@@ -1,6 +1,7 @@
 // What main takes from Windows.
 
 import { windowsClipboardHost } from "../bridge/native/clipboard/windows.js";
+import { WindowsInstalledEditors } from "../bridge/native/editors/windows.js";
 import type { MainOperatingSystem } from "./contract.js";
 import { pcMainOperatingSystem } from "./pc.js";
 
@@ -9,7 +10,7 @@ import { pcMainOperatingSystem } from "./pc.js";
  * folder to flush.
  */
 export const WINDOWS_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
-  ...pcMainOperatingSystem("Windows"),
+  ...pcMainOperatingSystem((run) => new WindowsInstalledEditors(run)),
   platform: "win32",
   microphoneSettings: "ms-settings:privacy-microphone",
   flushesFolderAfterRename: false,

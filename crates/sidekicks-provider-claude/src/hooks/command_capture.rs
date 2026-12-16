@@ -15,7 +15,6 @@ use std::sync::{Arc, Mutex};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::tool_call::ToolCallId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::RUNS_COMMAND_WRAPPER;
 use sidekicks_provider::command::channel::records::NotedWrapperCalls;
 use sidekicks_provider::port::command_capture::{
     CommandCapture, CommandWindowEnd, CommandWindowId, CommandWindowOpenError, CommandWindowStart,
@@ -39,15 +38,17 @@ pub(crate) const CLAUDE_MONITOR_TOOL_NAME: &str = "Monitor";
 
 // The tools whose commands run with no wrapper here: the shell tool only where the wrapper does not
 // run.
-const CLAUDE_UNWRAPPED_COMMAND_TOOLS: &[&str] = if RUNS_COMMAND_WRAPPER {
-    &[CLAUDE_POWERSHELL_TOOL_NAME, CLAUDE_MONITOR_TOOL_NAME]
-} else {
-    &[
-        CLAUDE_SHELL_TOOL_NAME,
-        CLAUDE_POWERSHELL_TOOL_NAME,
-        CLAUDE_MONITOR_TOOL_NAME,
-    ]
-};
+fn unwrapped_tools(wrapped: bool) -> &'static [&'static str] {
+    if wrapped {
+        &[CLAUDE_POWERSHELL_TOOL_NAME, CLAUDE_MONITOR_TOOL_NAME]
+    } else {
+        &[
+            CLAUDE_SHELL_TOOL_NAME,
+            CLAUDE_POWERSHELL_TOOL_NAME,
+            CLAUDE_MONITOR_TOOL_NAME,
+        ]
+    }
+}
 
 /// A command a pre-tool hook's call runs, followed by its tool-use id from the hook on.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -153,14 +154,9 @@ pub(crate) struct ClaudeCommandWindows {
     next_note: AtomicU64,
 }
 
-// Whether a call of `tool_name` runs its command with no wrapper here.
-fn runs_with_no_wrapper(tool_name: &str) -> bool {
-    CLAUDE_UNWRAPPED_COMMAND_TOOLS.contains(&tool_name)
-}
-
 /// The post-tool hooks' matcher: every tool whose command runs with no wrapper here.
-pub(crate) fn compose_command_capture_matcher() -> String {
-    format!("^({})$", CLAUDE_UNWRAPPED_COMMAND_TOOLS.join("|"))
+pub(crate) fn compose_command_capture_matcher(wrapped: bool) -> String {
+    format!("^({})$", unwrapped_tools(wrapped).join("|"))
 }
 
 /// The command a pre-tool hook's call of `tool_name` runs, by the call `tool_use_id` of the helper
@@ -176,10 +172,11 @@ pub(crate) fn read_claude_command_target(
     tool_use_id: Option<&str>,
     agent_id: Option<&str>,
     run_in_background: Option<bool>,
+    wrapped: bool,
 ) -> Option<ClaudeCommandTarget> {
-    let leg = if runs_with_no_wrapper(tool_name) {
+    let leg = if unwrapped_tools(wrapped).contains(&tool_name) {
         ClaudeCommandLeg::Hook
-    } else if RUNS_COMMAND_WRAPPER && tool_name == CLAUDE_SHELL_TOOL_NAME {
+    } else if wrapped && tool_name == CLAUDE_SHELL_TOOL_NAME {
         ClaudeCommandLeg::Wrapper {
             is_background: run_in_background == Some(true),
         }

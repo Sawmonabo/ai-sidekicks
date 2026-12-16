@@ -111,6 +111,8 @@ pub(crate) enum ClaudeLaunchError {
     TurnErrored {
         /// The `result` text.
         text: String,
+        /// The account failure the process reported for this turn, if any.
+        account_error: Option<sidekicks_contracts::jsonrpc::refusal::RefusalCode>,
     },
     /// The one-turn turn was stopped.
     #[error("the one-turn Claude Code turn was stopped")]
@@ -220,15 +222,19 @@ impl ClaudeProcessLauncher {
         if self.lock().stop_deadline.is_some() {
             return Err(ClaudeLaunchError::Stopping);
         }
-        if let Some(account_home) = self.read_account_home(&launch.environment) {
-            ensure_agent_memory_link(&self.data_folder, &crate::DESCRIPTOR, &account_home)
-                .await
-                .map_err(ClaudeLaunchError::MemoryLink)?;
-            if let Some(own_setup) = &self.own_setup {
-                own_setup
-                    .sync_project_trust(&account_home, &launch.environment)
-                    .await?;
-                own_setup.hand_over(&account_home).await?;
+        if let Some(account_home) = self.read_account_home(&launch) {
+            // A distribution prepares its own local home and memory link. Never hand Windows
+            // settings over to a Linux configuration folder.
+            if launch.guest.is_none() {
+                ensure_agent_memory_link(&self.data_folder, &crate::DESCRIPTOR, &account_home)
+                    .await
+                    .map_err(ClaudeLaunchError::MemoryLink)?;
+                if let Some(own_setup) = &self.own_setup {
+                    own_setup
+                        .sync_project_trust(&account_home, &launch.environment)
+                        .await?;
+                    own_setup.hand_over(&account_home).await?;
+                }
             }
             // A config switch runs on the person's own config folder, never an account's home, so
             // only the daemon's own document is pinned.
@@ -317,11 +323,15 @@ impl ClaudeProcessLauncher {
         Ok(self.control_only_folder.clone())
     }
 
-    // The account's home a process started in `environment` reads as its config folder, the folder
-    // the process itself reads, so a read on a folder made for it alone is no account's.
-    fn read_account_home(&self, environment: &[(String, String)]) -> Option<PathBuf> {
-        claude_config_folder(environment, PathRules::NATIVE)
-            .filter(|config_folder| is_account_home(&self.data_folder, config_folder))
+    // Read the account's settings copy only when this launch actually uses an account's home.
+    fn read_account_home(&self, launch: &ClaudeProcessLaunch) -> Option<PathBuf> {
+        match &launch.guest {
+            Some(guest) => claude_config_folder(&launch.environment, PathRules::Posix)
+                .filter(|folder| is_account_home(&guest.data, folder))
+                .map(|folder| guest.host_path(&folder)),
+            None => claude_config_folder(&launch.environment, PathRules::NATIVE)
+                .filter(|folder| is_account_home(&self.data_folder, folder)),
+        }
     }
 
     fn lock(&self) -> MutexGuard<'_, LiveProcesses> {

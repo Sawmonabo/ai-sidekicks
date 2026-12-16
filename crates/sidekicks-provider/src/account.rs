@@ -9,6 +9,7 @@
 //! the folder of its own each account read runs in, the background observer that reads each
 //! account's limits, and the machine's wake helper it books each window reset's wake on.
 
+pub mod command;
 pub mod credential_home;
 pub mod errors;
 pub mod home_lock;

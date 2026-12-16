@@ -38,7 +38,7 @@ pub(crate) const CURATED_CREDENTIAL_ENV_VARS: &[&str] = &["GITHUB_TOKEN", "NPM_T
 const GATE_ROUNDS: usize = 3;
 
 /// Whether a denied path is a folder, covering everything under it, or one file.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum CredentialDenyPathKind {
     /// A folder and everything under it.
     Folder,
@@ -47,7 +47,7 @@ pub enum CredentialDenyPathKind {
 }
 
 /// One path the curated list denies, absolute.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CredentialDenyPath {
     /// The path: canonical where it exists, its expanded absolute form where it is missing.
     pub path: PathBuf,
@@ -256,6 +256,17 @@ impl ExecutionPostureService {
     /// curated file is `session_token_path`, the daemon's absolute session token file: whoever
     /// reads it is admitted on the daemon's socket, so no agent's command may.
     pub fn new(home: &Path, session_token_path: PathBuf) -> Self {
+        Self::protecting(
+            home,
+            CredentialDenyPath {
+                path: session_token_path,
+                kind: CredentialDenyPathKind::File,
+            },
+        )
+    }
+
+    /// A guest protects the daemon's entire mounted data folder in addition to local credentials.
+    pub(crate) fn protecting(home: &Path, protected: CredentialDenyPath) -> Self {
         Self {
             deny_entries: [
                 CredentialDenyPath {
@@ -266,10 +277,7 @@ impl ExecutionPostureService {
                     path: home.join(".aws"),
                     kind: CredentialDenyPathKind::Folder,
                 },
-                CredentialDenyPath {
-                    path: session_token_path,
-                    kind: CredentialDenyPathKind::File,
-                },
+                protected,
             ],
             private_folders: SetOnce::new(),
             postures: Mutex::default(),

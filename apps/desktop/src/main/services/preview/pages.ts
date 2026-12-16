@@ -17,7 +17,10 @@ import { HostedPage } from "./page.js";
 
 interface PageOptions {
   readonly link: DaemonLink;
-  readonly windows: Pick<OpenWindows, "windowWithId" | "documentOfWindow" | "forwardPreviewChord">;
+  readonly windows: Pick<
+    OpenWindows,
+    "windowWithId" | "documentOfWindow" | "forwardPreviewChord" | "forwardPreviewConditions"
+  >;
   readonly onFailure: (message: string) => void;
 }
 
@@ -187,6 +190,9 @@ export class PreviewPages implements BrowserPlacementBridge {
     const { onFailure } = this.#options;
     const page = new HostedPage({
       client: () => this.#client,
+      onConditions: (reading) => {
+        this.#options.windows.forwardPreviewConditions(reading);
+      },
       onChord: (chord) => {
         this.#options.windows.forwardPreviewChord(chord);
       },
@@ -245,6 +251,9 @@ export class PreviewPages implements BrowserPlacementBridge {
         return page.capture(request.action === "freeze");
       case "hold":
         page.hold();
+        break;
+      case "resumeMotion":
+        page.resumeMotion();
         break;
       case "resume":
         page.resume();

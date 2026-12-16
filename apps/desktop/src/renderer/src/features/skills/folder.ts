@@ -1,11 +1,10 @@
+import { placedPath } from "#renderer/lib/place.js";
 import type { SkillListEntry } from "@ai-sidekicks/contracts/skill";
 import { formatCount } from "#renderer/lib/wire/figures.js";
 
 /** The place belongs to the folder, even when a second distribution has the same path. */
 export function folderLabel(folder: Pick<SkillListEntry, "folderPath" | "place">): string {
-  return folder.place === undefined
-    ? folder.folderPath
-    : `${folder.folderPath} · ${folder.place.distro}`;
+  return placedPath(folder.folderPath, folder.place);
 }
 
 /** The file count names everything carried by the folder, binary files included. */

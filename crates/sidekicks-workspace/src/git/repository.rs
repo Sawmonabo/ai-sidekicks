@@ -14,7 +14,15 @@ use crate::git::worktree::reads::{
 
 /// Reads the repository's own remotes without starting Git or loading the user's global
 /// configuration or resolving SSH aliases. Fails when a configuration cannot be read.
-pub async fn has_github_remote(root: &Path) -> io::Result<bool> {
+pub async fn has_github_remote(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+) -> io::Result<bool> {
+    if let Some(Place::Wsl(place)) = place {
+        let request = crate::wsl::Request(crate::wsl::Work::GithubRemote(root.into()));
+        return sidekicks_platforms::wsl::request(git.spawner(), place, &request).await;
+    }
     let entry = root.join(GIT_ENTRY_NAME);
     let folder = read_record_named_by(&entry).await?.unwrap_or(entry);
     let config = match tokio::fs::read_to_string(folder.join("commondir")).await {

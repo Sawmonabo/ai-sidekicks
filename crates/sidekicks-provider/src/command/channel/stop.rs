@@ -5,6 +5,7 @@
 
 use std::collections::{BTreeMap, HashMap};
 use std::io;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::future::try_join_all;
@@ -23,6 +24,7 @@ pub const COMMAND_STOP_WAIT: Duration = Duration::from_secs(5);
 #[derive(Clone, Debug, Default)]
 pub struct StoppedCommandParties {
     processes: Vec<PinnedProcess>,
+    guest: Option<tokio::sync::watch::Receiver<Option<Result<(), Arc<io::Error>>>>>,
 }
 
 /// A command's wrapper and the parties under it, read with their processes pinned, so a party let
@@ -117,15 +119,37 @@ impl CommandChannel {
         self.send_unless_let_go(parties.wrapper, &DaemonRequest::Stop {})
             .await?;
         processes.push(parties.wrapper_process);
-        Ok(StoppedCommandParties { processes })
+        Ok(StoppedCommandParties {
+            processes,
+            guest: None,
+        })
     }
 }
 
 impl StoppedCommandParties {
+    pub(super) fn watch_guest(mut stream: sidekicks_platforms::wsl::WslStream) -> Self {
+        let (result, watched) = tokio::sync::watch::channel(None);
+        tokio::spawn(async move {
+            tokio::select! {
+                ended = stream.read_reply::<()>() => {
+                    result.send_replace(Some(ended.map_err(Arc::new)));
+                }
+                () = result.closed() => {}
+            }
+        });
+        Self {
+            processes: Vec::new(),
+            guest: Some(watched),
+        }
+    }
+
     /// The parties whose processes are `processes`, as a test's stop answers them.
     #[cfg(any(test, feature = "test-support"))]
     pub fn of_processes(processes: Vec<PinnedProcess>) -> Self {
-        Self { processes }
+        Self {
+            processes,
+            guest: None,
+        }
     }
 
     /// The ids of the parties' processes, sorted, for a test to read which parties a stop reached.
@@ -139,6 +163,17 @@ impl StoppedCommandParties {
     /// Waits for every party's process to end, together and with no bound of its own; an end
     /// before the wait counts. Fails with the system's error when an end cannot be watched.
     pub async fn wait_for_end(&self) -> io::Result<()> {
+        if let Some(guest) = &self.guest {
+            let mut watched = guest.clone();
+            let result = watched
+                .wait_for(Option::is_some)
+                .await
+                .map_err(io::Error::other)?;
+            return result
+                .clone()
+                .expect("the process wait settled")
+                .map_err(io::Error::other);
+        }
         try_join_all(self.processes.iter().map(PinnedProcess::wait_for_end)).await?;
         Ok(())
     }

@@ -93,6 +93,10 @@ export interface SessionGoalUpdatedPayload {
    */
   goal: SessionGoal;
   /**
+   * True for an active update that followed an uncompleted goal of the same agent.
+   */
+  replaced: boolean;
+  /**
    * Where it now stands.
    */
   status: SessionGoalStatus;

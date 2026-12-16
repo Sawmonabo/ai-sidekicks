@@ -26,7 +26,7 @@ use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_platforms::{path_from_program_output, resolve_path_against};
 use sidekicks_std::missing_entry::is_missing_entry;
 
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::folder_key;
 use crate::git::process::{
     GIT_FATAL_EXIT_CODE, GitCall, GitError, GitRunner, background_read, strip_carriage_return,
     strip_line_end,
@@ -683,17 +683,17 @@ pub(crate) async fn read_linked_tree_record(
         path_of(common_folder)?,
         path_of(top_level)?,
     );
-    let top_level_key = canonical_folder_path(&top_level)
+    let top_level_key = folder_key(git, place, &top_level)
         .await
         .map_err(LinkedTreeRecordError::Resolve)?;
-    let tree_key = canonical_folder_path(tree_folder)
+    let tree_key = folder_key(git, place, tree_folder)
         .await
         .map_err(LinkedTreeRecordError::Resolve)?;
     if top_level_key != tree_key {
         return Ok(None);
     }
-    let is_linked_record =
-        record_folder.parent() == Some(common_folder.join(LINKED_RECORDS_FOLDER_NAME).as_path());
+    let is_linked_record = record_folder.parent()
+        == Some(crate::wsl::join(place, &common_folder, LINKED_RECORDS_FOLDER_NAME).as_path());
     Ok(is_linked_record.then_some(record_folder))
 }
 

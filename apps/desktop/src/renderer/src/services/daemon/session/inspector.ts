@@ -14,8 +14,8 @@ import { callDaemon, type DaemonReply } from "../reply.js";
 export type InspectorSection = "memory" | "hooks" | "rules";
 
 class InspectorRequests {
-  readonly opened = new Emitter<InspectorSection>("inspector section");
-  readonly changed = new Emitter<void>("auto memory");
+  readonly opened: Emitter<InspectorSection> = new Emitter<InspectorSection>("inspector section");
+  readonly changed: Emitter<void> = new Emitter<void>("auto memory");
   pending: InspectorSection | undefined;
 
   public open(section: InspectorSection): void {

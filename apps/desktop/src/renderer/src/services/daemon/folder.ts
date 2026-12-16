@@ -11,7 +11,10 @@ import { callDaemon, type DaemonReply } from "./reply.js";
 import { heldIdAsWireId } from "./wire/identifiers.js";
 
 /** A choice in the recent projects list, or a mount read before the project feed catches up. */
-export type ProjectFolder = Pick<ProjectListEntry, "projectId" | "name" | "folderPath" | "vcsType">;
+export type ProjectFolder = Pick<
+  ProjectListEntry,
+  "projectId" | "name" | "folderPath" | "vcsType" | "place"
+>;
 
 /** A draft's project. Without a required checkout the machine's default applies. */
 export interface ProjectDestination {

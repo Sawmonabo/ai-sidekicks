@@ -160,7 +160,7 @@ impl RemovalFixture {
     /// the kept folder holds only a part of what the copy makes.
     pub(super) async fn cut_before_move(&self, tree: &WorktreeRow) -> RemovedWorktreeId {
         let removed_worktree_id = new_removed_worktree_id();
-        let kept_folder = kept_folder_for(tree, &removed_worktree_id);
+        let kept_folder = kept_folder_for(tree, None, &removed_worktree_id);
         self.kept
             .store
             .pending_kept_copy(KeptWorktreeRecord {
@@ -206,7 +206,7 @@ impl RemovalFixture {
     /// recorded; answers the kept copy and git's record of the tree.
     pub(super) async fn cut_after_move(&self, tree: &WorktreeRow) -> (RemovedWorktreeId, PathBuf) {
         let removed_worktree_id = new_removed_worktree_id();
-        let kept_folder = kept_folder_for(tree, &removed_worktree_id);
+        let kept_folder = kept_folder_for(tree, None, &removed_worktree_id);
         let tree_folder = PathBuf::from(tree.fs_root.as_str());
         let copy = WorktreeCopy::Removing {
             worktree_id: tree.id,

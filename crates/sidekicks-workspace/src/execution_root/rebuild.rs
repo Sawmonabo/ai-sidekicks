@@ -166,7 +166,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
         // again, and only this tree, standing there again as git lists it, is bound as it stands;
         // any other folder that stands, or that cannot be read, is never written in, a failed read
         // recorded as the workspace's last error.
-        let is_gone = match is_folder_gone(&fs_root).await {
+        let is_gone = match is_folder_gone(&self.git, workspace.place.as_ref(), &fs_root).await {
             Ok(is_gone) => is_gone,
             Err(cause) => {
                 return Err(self
@@ -198,7 +198,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             })
             // A git too old to print `prunable` judges nothing, so the folder's own `.git` must
             // stand too.
-            && !is_folder_gone(&fs_root.join(GIT_ENTRY_NAME))
+            && !is_folder_gone(&self.git,workspace.place.as_ref(),&crate::wsl::join(workspace.place.as_ref(),&fs_root,GIT_ENTRY_NAME))
                 .await
                 .map_err(ExecutionRootError::Folder)?;
         let step = if is_gone || is_leftover {
@@ -230,7 +230,11 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
             RootMaterialization::RebuiltWorktree(rebuilt),
         )
         .await?;
-        if let Err(error) = self.folder_watch.rearm_folder(&rebuilt_root).await {
+        if let Err(error) = self
+            .folder_watch
+            .rearm_folder(workspace.place.as_ref(), &rebuilt_root)
+            .await
+        {
             tracing::warn!(
                 error = &error as &(dyn Error + 'static),
                 "a rebuilt worktree's folder could not be watched again; its slow tick watches it \

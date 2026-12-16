@@ -1,17 +1,5 @@
-//! The `repo_mounts` table's attach, read and detach, and a chat's managed mount rows. An attached
-//! mount belongs to the machine and serves one project: attach stamps the daemon's machine id and
-//! the root's place, writes no workspace and appends no event. A managed mount is a chat's
-//! workspace folder, written at that chat's create with the chat's hold on it, held by every chat
-//! working in it, and deleted with its last holder; it also keeps the count of the files in it.
-//!
-//! - A repository is attached once per machine and place: its identity is its git common folder,
-//!   kept on the mount as `metadata.commonDir` and compared inside the insert, with the active-root
-//!   index as the backstop for one root; the read before it only refuses early.
-//! - Attach resolves first and inserts second, so the project writer can write the project row and
-//!   its mount in one write.
-//! - Detach checks for running agents in the project, archives and flips the mount in one write,
-//!   then appends `workspace.archived` events, so a crash leaves the rows durable and the events
-//!   missing. A managed mount is never detached.
+//! The writer and reader of repository mounts. A project, its mount and every workspace
+//! rooted there keep the same place.
 
 use std::borrow::Cow;
 use std::io;
@@ -49,7 +37,7 @@ use sidekicks_store::events::session::appender::SessionEventEmitError;
 use crate::event_emitter::WorkspaceEventEmitter;
 use crate::git::worktree::occupancy::MountOccupancyReader;
 use crate::projector::{HealthProjectionError, RepoMountHealthRow};
-use crate::repo::errors::{RepoRefusal, refuse_distribution};
+use crate::repo::errors::RepoRefusal;
 use crate::repo::mount::attach_notice::ProjectAttachNotice;
 use crate::repo::mount::health::{MountHealthProbeError, probe_repo_mount_health};
 use crate::repo::root_resolver::{RepoRootResolver, vcs_type_of};
@@ -129,7 +117,7 @@ const SELECT_FOLDER_HOLDERS_SQL: &str = "SELECT hold.session_id
 
 // A chat's document count, written only when it moved, so an unchanged count changes no row.
 const UPDATE_DOCUMENT_COUNT_SQL: &str = "UPDATE repo_mounts SET document_count = @count
-    WHERE managed_session_id = @session_id AND document_count <> @count";
+    WHERE managed_session_id = @session_id AND place IS @place AND document_count <> @count";
 
 // The managed mount made for a chat, whose id names its folder.
 const SELECT_MANAGED_MOUNT_ID_SQL: &str =
@@ -257,6 +245,8 @@ pub(crate) struct RepoAttachTarget {
 /// with no second resolution.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ResolvedFolder {
+    /// Where both roots were resolved.
+    pub place: Option<Place>,
     /// The resolved root.
     pub canonical_root: PathBuf,
     /// The top level, each link resolved, of the working tree the folder sits in.
@@ -329,7 +319,7 @@ pub struct RepoMountService {
     writer: Arc<DatabaseWriter>,
     reads: Arc<DatabaseReadPool>,
     events: Arc<WorkspaceEventEmitter>,
-    resolver: RepoRootResolver,
+    pub(crate) resolver: RepoRootResolver,
     machine_id: MachineId,
     occupancy: MountOccupancyReader,
     // Raised once a project's mount is attached, detached or replaced.
@@ -418,7 +408,7 @@ impl RepoMountService {
         resolved: &ResolvedFolder,
     ) -> Result<RepoAttachTarget, RepoMountServiceError> {
         let canonical_root = wire_root(&resolved.canonical_root)?;
-        let place = None;
+        let place = resolved.place.clone();
         if let Some(holder) = self
             .find_active_mount_of_repository(
                 &resolved.canonical_root,
@@ -467,14 +457,18 @@ impl RepoMountService {
         // Held until the write commits, so the cleanup never deletes the root under the mount.
         let written = self
             .occupancy
-            .hold_folder_for_write(Path::new(target.canonical_root.as_str()))
+            .hold_folder_for_write(
+                &self.resolver.git,
+                target.place.as_ref(),
+                Path::new(target.canonical_root.as_str()),
+            )
             .await
             .map_err(RepoMountServiceError::Folder)?;
         // A root the cleanup deleted meanwhile is resolved again, as the attach first resolved it.
         if written.has_waited {
             let resolution = self
                 .resolver
-                .resolve_project_root(Path::new(target.local_path.as_str()))
+                .resolve_project_root(target.place.as_ref(), Path::new(target.local_path.as_str()))
                 .await?;
             if resolution.canonical_root != Path::new(target.canonical_root.as_str())
                 || resolution.common_folder != target.common_folder
@@ -526,23 +520,31 @@ impl RepoMountService {
         })
     }
 
-    /// The folder at `request`'s path resolved the way attach resolves it, attaching nothing and
-    /// reading no mount: its canonical root and its working tree. Refuses a path the resolver
-    /// refuses, and a WSL place (`repoMount.distributionNotFound`, no distribution being reachable
-    /// here).
+    /// The process owner used to reach folders in their distribution.
+    pub fn spawner(&self) -> &sidekicks_platforms::Spawner {
+        self.resolver.git.spawner()
+    }
+
+    /// Resolves a picked folder on its own disk without attaching it or writing a row.
     pub async fn resolve_folder(
         &self,
         request: &RepoMountAttachRequest,
     ) -> Result<ResolvedFolder, RepoMountServiceError> {
-        refuse_distribution(request.place.as_ref())?;
+        let (local_path, place) = crate::wsl::locate(
+            self.resolver.git.spawner(),
+            &request.local_path,
+            request.place.as_ref(),
+        )
+        .await?;
         let resolution = self
             .resolver
-            .resolve_project_root(Path::new(request.local_path.as_str()))
+            .resolve_project_root(place.as_ref(), Path::new(local_path.as_str()))
             .await?;
         Ok(ResolvedFolder {
+            place,
             canonical_root: resolution.canonical_root,
             working_tree_root: resolution.working_tree_root,
-            local_path: request.local_path.clone(),
+            local_path,
             common_folder: resolution.common_folder,
         })
     }
@@ -644,6 +646,7 @@ impl RepoMountService {
     pub(crate) async fn record_document_count(
         &self,
         session_id: SessionId,
+        place: Option<&Place>,
         count: u64,
     ) -> Result<Vec<SessionId>, RepoMountServiceError> {
         let count = i64::try_from(count).unwrap_or(i64::MAX);
@@ -656,6 +659,7 @@ impl RepoMountService {
                         Cow::Borrowed("@count"),
                         rusqlite::types::Value::Integer(count),
                     ),
+                    (Cow::Borrowed("@place"), place_value(place)),
                     text_binding("@session_id", session_id.text().as_str()),
                 ]),
                 expected_row_count: None,

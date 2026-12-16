@@ -28,3 +28,4 @@ pub mod service;
 pub mod test_rows;
 pub mod trust_envelope;
 pub mod working_folder;
+pub mod wsl;

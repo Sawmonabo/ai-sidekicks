@@ -1,20 +1,15 @@
-//! The environment every provider's process starts from, captured once per start. Where the system
-//! has a login shell, it runs once, in the home folder, as a login and interactive shell in a
-//! session of its own, and runs the daemon's own `environment` mode, which prints the environment
-//! the shell hands it between two marker lines, so proxy, certificate and locale settings and a
-//! provider installed later are present with no terminal open. A shell that fails, stalls past
-//! five seconds, prints past what an environment can hold or prints no markers is ended with its
-//! whole group, and the start goes on with the account's default environment: the start never
-//! waits on a shell. Where the system has none, the daemon's own environment is the base. Either
-//! way, a host app's own session id is left out, so no process the daemon starts names its session.
+//! A capture belongs to one daemon or distribution. Startup can fall back to account defaults.
+//! Refresh replaces the shared environment only after a complete capture.
 
+use std::io;
 use std::path::Path;
 use std::time::Duration;
 
 use memchr::memmem;
 use sidekicks_platforms::{
-    BaseEnvironmentSource, PathRules, SessionCommand, Spawner, base_environment_source,
-    name_as_login_shell, quote_powershell_literal, start_session_child, windows_drive_mounts,
+    BaseEnvironmentSource, LoginEnvironmentSender, PathRules, SessionCommand, Spawner,
+    base_environment_source, name_as_login_shell, quote_powershell_literal, start_session_child,
+    windows_drive_mounts,
 };
 use sidekicks_provider::spawn_environment::remove_environment_names;
 use sidekicks_std::random_hex::random_hex;
@@ -75,50 +70,113 @@ struct DefaultEnvironment {
     temporary_folder: Option<String>,
 }
 
-/// Captures the base environment of every provider's process as name-value pairs, unless `stop`
-/// is canceled first. Never fails for a shell that fails, stalls, prints no markers or is
-/// abandoned: it says why in the service log and answers the account's default environment,
-/// `HOME` from `home_folder`, `SHELL` where the account names one, `USER` and `LOGNAME`, `PATH` as
-/// `/usr/bin:/bin`, and `TMPDIR` where the system keeps one per account. Every variable a
-/// provider's host app sets about its own session is left out. Fails with the system's error only
-/// when the account cannot be read.
+#[derive(Clone, Copy)]
+enum Capture {
+    Startup,
+    Refresh,
+}
+
+/// Reads the initial login environment, using account defaults on shell failure. Fails when
+/// the account cannot be read.
 pub(crate) async fn capture_provider_base_environment(
     spawner: &Spawner,
     home_folder: &Path,
     stop: &CancellationToken,
-) -> std::io::Result<Vec<(String, String)>> {
-    let (account_name, shell, temporary_folder) = match base_environment_source()? {
-        BaseEnvironmentSource::ServiceEnvironment => return Ok(service_environment()),
+) -> io::Result<Vec<(String, String)>> {
+    capture(spawner, home_folder, stop, Capture::Startup).await
+}
+
+/// Replaces the login environment for future launches. A failed capture keeps the old value
+/// and returns its cause to the installer.
+pub(crate) async fn refresh_provider_base_environment(
+    spawner: &Spawner,
+    home_folder: &Path,
+    stop: &CancellationToken,
+    sender: &LoginEnvironmentSender,
+) -> io::Result<()> {
+    // One place per process. Overlapping installs must publish in capture order.
+    static REFRESH: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+    let Some(_hold) = stop.run_until_cancelled(REFRESH.lock()).await else {
+        return Err(io::ErrorKind::Interrupted.into());
+    };
+    let captured = capture(spawner, home_folder, stop, Capture::Refresh).await;
+    publish_capture(captured, stop, sender)
+}
+
+fn publish_capture(
+    captured: io::Result<Vec<(String, String)>>,
+    stop: &CancellationToken,
+    sender: &LoginEnvironmentSender,
+) -> io::Result<()> {
+    let pairs = captured.inspect_err(|error| {
+        tracing::warn!(
+            error = error as &(dyn std::error::Error + 'static),
+            "The login environment could not be refreshed. Keeping the previous capture."
+        );
+    })?;
+    if stop.is_cancelled() {
+        return Err(io::ErrorKind::Interrupted.into());
+    }
+    drop(sender.send_replace(pairs.into()));
+    Ok(())
+}
+
+async fn capture(
+    spawner: &Spawner,
+    home_folder: &Path,
+    stop: &CancellationToken,
+    purpose: Capture,
+) -> io::Result<Vec<(String, String)>> {
+    let mut pairs = match tokio::task::spawn_blocking(base_environment_source).await?? {
+        BaseEnvironmentSource::AccountEnvironment(pairs) => pairs,
         BaseEnvironmentSource::LoginShell {
             account_name,
             shell,
             temporary_folder,
-        } => (account_name, shell, temporary_folder),
+        } => {
+            let account = DefaultEnvironment {
+                home_folder: home_folder.to_string_lossy().into_owned(),
+                shell: shell
+                    .as_ref()
+                    .map(|path| path.to_string_lossy().into_owned()),
+                account_name,
+                temporary_folder,
+            };
+            let outcome = match shell {
+                Some(shell) => {
+                    run_login_shell(spawner, &shell, home_folder, LOGIN_SHELL_DEADLINE, stop).await
+                }
+                None => CaptureOutcome::Failed("is missing from the account".to_owned()),
+            };
+            purpose.environment(outcome, account)?
+        }
     };
-    let account = DefaultEnvironment {
-        home_folder: home_folder.to_string_lossy().into_owned(),
-        shell: shell
-            .as_deref()
-            .map(|shell| shell.to_string_lossy().into_owned()),
-        account_name,
-        temporary_folder,
-    };
-    let Some(shell) = shell else {
-        tracing::warn!(
-            "The account names no login shell, so providers start with the account's default \
-             environment."
-        );
-        return Ok(account.pairs());
-    };
-    let mut pairs =
-        capture_login_shell_environment(spawner, &shell, LOGIN_SHELL_DEADLINE, stop, account).await;
     leave_out_host_session_names(&mut pairs);
     Ok(pairs)
 }
 
-/// The service's own environment as name-value pairs, each read lossily as Unicode and without a
-/// host app's own session id: the base of every provider's process where the system has no login
-/// shell or the start is told to take it.
+impl Capture {
+    fn environment(
+        self,
+        outcome: CaptureOutcome,
+        account: DefaultEnvironment,
+    ) -> io::Result<Vec<(String, String)>> {
+        match outcome {
+            CaptureOutcome::Captured(pairs) => Ok(pairs),
+            CaptureOutcome::Failed(reason) => match self {
+                Self::Startup => {
+                    tracing::warn!(
+                        "The login shell {reason}. Using the account's default environment."
+                    );
+                    Ok(account.pairs())
+                }
+                Self::Refresh => Err(io::Error::other(format!("The login shell {reason}."))),
+            },
+        }
+    }
+}
+
+/// The service's own environment without host session identifiers, for an isolated start.
 pub(crate) fn service_environment() -> Vec<(String, String)> {
     let mut pairs: Vec<(String, String)> = std::env::vars_os()
         .map(|(name, value)| {
@@ -143,27 +201,6 @@ fn leave_out_host_session_names(pairs: &mut Vec<(String, String)>) {
     remove_environment_names(pairs, &names, PathRules::NATIVE);
 }
 
-// Runs the capture with `shell` and answers what it printed, the search path without the Windows
-// drives inside WSL, or `account`'s default environment with the reason in the service log.
-async fn capture_login_shell_environment(
-    spawner: &Spawner,
-    shell: &Path,
-    deadline: Duration,
-    stop: &CancellationToken,
-    account: DefaultEnvironment,
-) -> Vec<(String, String)> {
-    let home_folder = Path::new(&account.home_folder);
-    let reason = match run_login_shell(spawner, shell, home_folder, deadline, stop).await {
-        CaptureOutcome::Captured(pairs) => return leave_out_windows_drives(pairs),
-        CaptureOutcome::Failed(reason) => reason,
-    };
-    tracing::warn!(
-        shell = %shell.display(),
-        "The login shell {reason}, so providers start with the account's default environment."
-    );
-    account.pairs()
-}
-
 async fn run_login_shell(
     spawner: &Spawner,
     shell: &Path,
@@ -179,7 +216,21 @@ async fn run_login_shell(
             ));
         }
     };
-    run_capture(spawner, shell, &program, home_folder, deadline, stop).await
+    match run_capture(spawner, shell, &program, home_folder, deadline, stop).await {
+        CaptureOutcome::Captured(pairs) => {
+            match tokio::task::spawn_blocking(move || leave_out_windows_drives(pairs))
+                .await
+                .map_err(io::Error::other)
+                .and_then(std::convert::identity)
+            {
+                Ok(pairs) => CaptureOutcome::Captured(pairs),
+                Err(error) => CaptureOutcome::Failed(format!(
+                    "returned a search path whose drive mounts could not be read ({error})"
+                )),
+            }
+        }
+        failure @ CaptureOutcome::Failed(_) => failure,
+    }
 }
 
 // Runs one capture: `shell` runs `program`'s `environment` mode in `home_folder`.
@@ -400,13 +451,13 @@ async fn read_capture(
         };
         // Only the bytes that could start the end marker across a chunk's edge are searched again.
         let searched_from = text.len().saturating_sub(end.len() - 1);
-        text.extend_from_slice(&chunk[..read]);
+        text.extend_from_slice(&chunk[..read.min(MAX_CAPTURE_BYTES - text.len())]);
         if memmem::find(&text[searched_from..], end.as_bytes()).is_some()
             && let Some(pairs) = read_between_markers(&text, markers)
         {
             return CaptureOutcome::Captured(pairs);
         }
-        if text.len() > MAX_CAPTURE_BYTES {
+        if text.len() == MAX_CAPTURE_BYTES {
             return CaptureOutcome::Failed("printed more than an environment can hold".to_owned());
         }
     }
@@ -437,23 +488,11 @@ fn read_between_markers(text: &[u8], markers: &CaptureMarkers) -> Option<Vec<(St
     )
 }
 
-// A Windows program reached under a drive mount inside WSL cannot run its Linux dependencies, so
-// the search path drops every folder at or under one. A mount table that cannot be read is logged
-// and leaves the search path whole.
-fn leave_out_windows_drives(mut pairs: Vec<(String, String)>) -> Vec<(String, String)> {
-    let mounts = match windows_drive_mounts() {
-        Ok(mounts) => mounts,
-        Err(error) => {
-            tracing::warn!(
-                error = &error as &(dyn std::error::Error + 'static),
-                "The Windows drives' mounts could not be read, so the search path keeps every \
-                 folder."
-            );
-            return pairs;
-        }
-    };
+// Programs on a Windows drive cannot run a Linux provider's dependencies inside WSL.
+fn leave_out_windows_drives(mut pairs: Vec<(String, String)>) -> io::Result<Vec<(String, String)>> {
+    let mounts = windows_drive_mounts()?;
     if mounts.is_empty() {
-        return pairs;
+        return Ok(pairs);
     }
     for (name, value) in &mut pairs {
         if name == "PATH" {
@@ -468,7 +507,7 @@ fn leave_out_windows_drives(mut pairs: Vec<(String, String)>) -> Vec<(String, St
                 .join(":");
         }
     }
-    pairs
+    Ok(pairs)
 }
 
 impl DefaultEnvironment {
@@ -501,8 +540,8 @@ mod tests {
     use tokio_util::sync::CancellationToken;
 
     use super::{
-        CaptureMarkers, CaptureOutcome, DefaultEnvironment, MAX_CAPTURE_BYTES, capture_launch,
-        capture_login_shell_environment, leave_out_host_session_names, read_capture, run_capture,
+        Capture, CaptureMarkers, CaptureOutcome, DefaultEnvironment, MAX_CAPTURE_BYTES,
+        capture_launch, leave_out_host_session_names, read_capture, run_capture,
     };
     use crate::provider_table::PROVIDERS;
 
@@ -581,7 +620,7 @@ mod tests {
     fn login_shell() -> Option<PathBuf> {
         match base_environment_source().expect("the account reads") {
             BaseEnvironmentSource::LoginShell { shell, .. } => shell,
-            BaseEnvironmentSource::ServiceEnvironment => None,
+            BaseEnvironmentSource::AccountEnvironment(_) => None,
         }
     }
 
@@ -680,29 +719,43 @@ mod tests {
         }
     }
 
-    #[test]
-    fn a_shell_that_prints_no_markers_leaves_the_account_s_default_environment() {
+    #[tokio::test]
+    async fn a_missing_capture_uses_defaults_only_on_startup() {
         // This test program, given a shell's switches, prints nothing on its output and exits.
         let shell = std::env::current_exe().expect("the test program's path is read");
-        let runtime = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(1)
-            .enable_all()
-            .build()
-            .expect("the runtime is built");
-        let spawner = Spawner::new(runtime.handle().clone()).expect("the spawner starts");
-        let account = DefaultEnvironment {
+        let spawner = Spawner::new(tokio::runtime::Handle::current()).expect("the spawner starts");
+        let scratch = tempfile::tempdir().expect("a scratch folder");
+        let account = || DefaultEnvironment {
             home_folder: "/home/ada".to_owned(),
             shell: Some("/bin/zsh".to_owned()),
             account_name: "ada".to_owned(),
             temporary_folder: Some("/tmp/ada".to_owned()),
         };
-        let pairs = runtime.block_on(capture_login_shell_environment(
+        let outcome = super::run_login_shell(
             &spawner,
             &shell,
+            scratch.path(),
             Duration::from_secs(30),
             &CancellationToken::new(),
-            account,
-        ));
+        )
+        .await;
+        let sender = sidekicks_platforms::LoginEnvironmentSender::new([].into());
+        let login = sidekicks_platforms::LoginEnvironment::new(&sender);
+        let places = crate::daemon::process::providers::native_session_places(&login);
+        let stop = CancellationToken::new();
+        let path = vec![("PATH".to_owned(), "/installed/bin".to_owned())];
+        super::publish_capture(Ok(path.clone()), &stop, &sender).unwrap();
+        let error = super::publish_capture(
+            Capture::Refresh.environment(outcome, account()),
+            &stop,
+            &sender,
+        )
+        .unwrap_err();
+        assert_eq!(places[0].login_shell.snapshot().as_ref(), path);
+        assert!(error.to_string().contains("printed no environment"));
+        let pairs = Capture::Startup
+            .environment(CaptureOutcome::Failed(error.to_string()), account())
+            .unwrap();
         let expected = [
             ("HOME", "/home/ada"),
             ("SHELL", "/bin/zsh"),

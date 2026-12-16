@@ -54,6 +54,7 @@ async fn probe(
 ) -> Result<Vec<McpProbeReading>, DriverError> {
     probe_claude_mcp_servers(
         &ClaudeMcpProbeSources {
+            guest: None,
             starts,
             environment,
             provider_account_id: test_provider_account_id(),

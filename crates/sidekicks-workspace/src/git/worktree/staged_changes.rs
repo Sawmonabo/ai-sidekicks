@@ -20,6 +20,7 @@ use sidekicks_std::cleanup_failures::CleanupFailures;
 use sidekicks_std::missing_entry::MissingEntry;
 use sidekicks_std::random_hex::random_hex;
 
+use super::copies::{self, Task};
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::process::{
     GitCall, GitError, GitRunner, in_folder, read_git_common_folder, strip_line_end,
@@ -28,6 +29,7 @@ use crate::git::worktree::folder_names::read_folder_names;
 use crate::git::worktree::tree_records::{
     TreeRecordRemovalError, hold_records, remove_records_naming,
 };
+use crate::wsl::{distribution_place, join};
 
 // A dotted sibling of the project folders, which a slug never names and no sweep reads.
 const STAGED_CHANGES_SEGMENT: &str = ".staged-changes";
@@ -111,6 +113,38 @@ impl StagedChangesWorktrees {
         let without_cleanup = |failure: StagedChangesError| {
             CleanupFailures::<StagedChangesError>::new(failure, Vec::new(), OPENING)
         };
+        if let Some(distribution) = distribution_place(place) {
+            let common = read_git_common_folder(&self.git, place, working_folder, None)
+                .await
+                .map_err(|error| without_cleanup(error.into()))?;
+            let _records = super::tree_records::hold_records_in(&self.git, place, &common)
+                .await
+                .map_err(|source| {
+                    without_cleanup(StagedChangesError::RecordsHold {
+                        path: common,
+                        source,
+                    })
+                })?;
+            let (holder, repository_root): (PathBuf, PathBuf) = copies::request(
+                &self.git,
+                distribution,
+                Task::OpenStaged(working_folder.into()),
+            )
+            .await
+            .map_err(|source| {
+                without_cleanup(StagedChangesError::Folder {
+                    path: working_folder.into(),
+                    source,
+                })
+            })?;
+            return Ok(StagedChangesWorktree {
+                folder: join(place, &holder, TREE_FOLDER_NAME),
+                holder,
+                repository_root,
+                place: place.cloned(),
+                git: self.git.clone(),
+            });
+        }
         let toplevel = self
             .git
             .run(
@@ -322,6 +356,24 @@ impl StagedChangesWorktree {
     /// Removes the worktree and its own record from the repository. Every step runs whatever
     /// failed before it; fails with the first failure, carrying the rest.
     pub async fn close(self) -> Result<(), CleanupFailures<StagedChangesError>> {
+        if let Some(distribution) = distribution_place(self.place.as_ref()) {
+            return copies::request(
+                &self.git,
+                distribution,
+                Task::CloseStaged(self.holder, self.repository_root),
+            )
+            .await
+            .map_err(|source| {
+                CleanupFailures::new(
+                    StagedChangesError::Remove {
+                        path: self.folder,
+                        source,
+                    },
+                    Vec::new(),
+                    "staged worktree removal",
+                )
+            });
+        }
         let mut failures = self.remove(true).await.into_iter();
         match failures.next() {
             Some(first) => Err(CleanupFailures::new(
@@ -335,6 +387,55 @@ impl StagedChangesWorktree {
 }
 
 impl StagedChangesWorktree {
+    /// Runs the first staged review cleanup lazily in the distribution that owns the repository.
+    pub(crate) async fn open_in_distribution(
+        git: &GitRunner,
+        root: &Path,
+        folder: &Path,
+    ) -> io::Result<(PathBuf, PathBuf)> {
+        static SWEPT: tokio::sync::OnceCell<()> = tokio::sync::OnceCell::const_new();
+        let worktrees = StagedChangesWorktrees::new(root, git.clone());
+        SWEPT
+            .get_or_init(|| async {
+                for failure in worktrees.sweep_left_worktrees().await {
+                    tracing::warn!(error=%failure,"a staged review folder could not be cleaned");
+                }
+            })
+            .await;
+        let staged = worktrees
+            .open_staged_worktree(None, folder)
+            .await
+            .map_err(io::Error::other)?;
+        Ok((staged.holder, staged.repository_root))
+    }
+
+    /// Removes the detached review checkout and its own records, keeping a failed cleanup for retry.
+    pub(crate) async fn close_in_distribution(
+        git: &GitRunner,
+        root: &Path,
+        holder: PathBuf,
+        repository_root: PathBuf,
+    ) -> io::Result<()> {
+        if holder.parent() != Some(root.join(STAGED_CHANGES_SEGMENT).as_path())
+            || !holder.file_name().is_some_and(|name| {
+                name.len() == WORKTREE_NAME_BYTES * 2
+                    && name.as_encoded_bytes().iter().all(u8::is_ascii_hexdigit)
+            })
+        {
+            return Err(io::Error::other("invalid staged worktree holder"));
+        }
+        StagedChangesWorktree {
+            folder: holder.join(TREE_FOLDER_NAME),
+            holder,
+            repository_root,
+            place: None,
+            git: git.clone(),
+        }
+        .close()
+        .await
+        .map_err(io::Error::other)
+    }
+
     // Makes the worktree at `HEAD` and applies `staged_patch` to its index and files.
     async fn fill(&self, staged_patch: Vec<u8>) -> Result<(), StagedChangesError> {
         let place = self.place.as_ref();

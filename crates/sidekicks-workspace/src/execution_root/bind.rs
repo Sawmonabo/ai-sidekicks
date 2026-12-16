@@ -271,7 +271,7 @@ impl<W: Watcher + Send + 'static> ExecutionRootService<W> {
                 .map_err(|failure| unreadable(Box::new(failure)))?;
             let checkout_root = self
                 .resolver
-                .read_working_tree_root(&folder)
+                .read_working_tree_root(workspace.place.as_ref(), &folder)
                 .await
                 .map_err(|failure| unreadable(Box::new(failure)))?
                 .ok_or_else(|| unreadable("git names no working tree around the folder".into()))?;

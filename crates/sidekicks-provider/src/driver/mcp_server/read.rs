@@ -11,7 +11,7 @@ use sidekicks_contracts::mcp::server::requests::{McpConfigFile, McpRootReadFailu
 use sidekicks_contracts::mcp::server::{
     McpApprovalMode, McpServerBindingRef, McpServerName, McpToolName,
 };
-use sidekicks_contracts::place::PlacedPath;
+use sidekicks_contracts::place::{PlacedPath, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 
 use crate::driver::mcp_server::status::{McpListedTool, McpServerReading};
@@ -250,6 +250,96 @@ pub struct McpProbeReading {
     pub failure_text: Option<String>,
     /// The server's tools.
     pub tools: Vec<McpListedTool>,
+}
+
+impl McpServerDeclaration {
+    /// Whether the entry is a command that a session in a distribution cannot run.
+    pub fn names_windows_program(&self) -> bool {
+        matches!(&self.config, McpServerConfigView::Stdio {command, args, ..} if
+            super::names_windows_program(command, args.as_deref().unwrap_or_default()))
+    }
+}
+
+impl McpServersReadRequest {
+    /// Splits a refresh into native and distribution reads. Addresses, accounts and connectors
+    /// always stay with the daemon. A project and its private bindings stay together.
+    pub fn take_distributions(&mut self) -> Vec<(WslPlace, Self)> {
+        let mut groups: Vec<(WslPlace, Self)> = Vec::new();
+        for root in std::mem::take(&mut self.attached_roots) {
+            let Some(place) = &root.place else {
+                self.attached_roots.push(root);
+                continue;
+            };
+            if let Some((_, group)) = groups.iter_mut().find(|(current, _)| current == place) {
+                group.attached_roots.push(root);
+                continue;
+            }
+            let mut group = self.clone();
+            group.provider_account_ids.clear();
+            group.attached_roots.clear();
+            group
+                .emulated_local_bindings
+                .retain(|binding| binding_distribution(binding) == Some(place));
+            if let McpProbeScope::Bindings(bindings) = &mut group.probe {
+                bindings.retain(|binding| binding_distribution(binding) == Some(place));
+            }
+            let place = place.clone();
+            group.attached_roots.push(root);
+            groups.push((place, group));
+        }
+        self.emulated_local_bindings
+            .retain(|binding| binding_distribution(binding).is_none());
+        if let McpProbeScope::Bindings(bindings) = &mut self.probe {
+            bindings.retain(|binding| binding_distribution(binding).is_none());
+        }
+        groups
+    }
+}
+
+/// The distribution that owns a project or local binding. Account and plugin bindings have
+/// no project on the wire and take their launch place from the session.
+pub fn binding_distribution(binding: &McpServerBindingRef) -> Option<&WslPlace> {
+    match binding {
+        McpServerBindingRef::Project { place, .. } | McpServerBindingRef::Local { place, .. } => {
+            place.as_ref()
+        }
+        _ => None,
+    }
+}
+
+impl ProviderMcpServersReading {
+    /// Adds the provider's declarations and root precedence from a distribution. A root-free
+    /// binding has one identity, so a second copy contributes only its own project switches.
+    pub fn include_distribution(&mut self, reading: Self) {
+        self.roots.extend(reading.roots);
+        self.failed_roots.extend(reading.failed_roots);
+        for row in reading.declarations {
+            if let Some(existing) = self
+                .declarations
+                .iter_mut()
+                .find(|kept| kept.binding == row.binding)
+            {
+                existing.superseded_in.extend(row.superseded_in);
+                existing.disabled_in.extend(row.disabled_in);
+            } else {
+                self.declarations.push(row);
+            }
+        }
+        for observation in reading.probe_readings {
+            if !self
+                .probe_readings
+                .iter()
+                .any(|prior| prior.binding == observation.binding)
+            {
+                self.probe_readings.push(observation);
+            }
+        }
+        for file in reading.refused_config_files {
+            if !self.refused_config_files.contains(&file) {
+                self.refused_config_files.push(file);
+            }
+        }
+    }
 }
 
 impl McpProbeScope {

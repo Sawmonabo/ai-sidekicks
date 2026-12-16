@@ -42,7 +42,7 @@ type DrainsUnderWay = Arc<Mutex<HashMap<LastingServiceRecordFile, LastingService
 
 /// The drains under way of one driver's lasting services, one per record file, and the one
 /// call-off the registry's shutdown makes.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct LastingServiceDrains {
     under_way: DrainsUnderWay,
     call_off: CancellationToken,

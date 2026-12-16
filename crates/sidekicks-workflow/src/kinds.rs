@@ -40,7 +40,7 @@ mod browser;
 pub(crate) mod code;
 pub(crate) mod developer;
 pub(crate) mod execute;
-mod files;
+pub(crate) mod files;
 pub(crate) mod flow;
 mod human;
 mod items;

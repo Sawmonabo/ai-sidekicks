@@ -66,17 +66,33 @@ impl SessionDirectoryProviderPort {
     /// first. A session in no project with an attached folder (a chat among them) attributes at
     /// no root, among the provider's root-free bindings. Fails when the stored root is no path the
     /// wire carries.
-    pub(super) fn compose_function_legs(
+    pub(super) async fn compose_function_legs(
         &self,
         session_id: SessionId,
         provider: ProviderId,
         root: Option<&AttachedProjectRoot>,
+        workspace: Option<&sidekicks_provider::driver::agent_run::AgentWorkspace>,
         tool_servers: &[SessionToolServer],
     ) -> Result<SessionFunctionLegsFor, SessionDirectoryProviderPortError> {
+        let place = match (workspace, root) {
+            (Some(workspace), _) => workspace.place.clone(),
+            (None, Some(root)) => root.place.clone(),
+            (None, None) => {
+                self.deps
+                    .pool
+                    .read(ReadLength::Short, move |reader| {
+                        read_working_folder(reader, &session_id)
+                            .map(|folder| folder.place)
+                            .map_err(SessionDirectoryProviderPortError::from)
+                    })
+                    .await?
+            }
+        };
         let attribution = McpSessionAttribution::new(
             Arc::clone(&self.deps.mcp_attribution),
             provider.clone(),
             root,
+            sidekicks_workspace::wsl::distribution_place(place.as_ref()),
             tool_servers,
         )
         .map_err(SessionDirectoryProviderPortError::McpRootPath)?;
@@ -149,12 +165,16 @@ impl SessionDirectoryProviderPort {
             .project_records
             .read_project_root_of_session(session_id)
             .await?;
-        Ok(Some(self.compose_function_legs(
-            session_id,
-            leg.provider_name,
-            root.as_ref(),
-            leg.spawn_config.tool_servers.as_deref().unwrap_or_default(),
-        )?))
+        Ok(Some(
+            self.compose_function_legs(
+                session_id,
+                leg.provider_name,
+                root.as_ref(),
+                None,
+                leg.spawn_config.tool_servers.as_deref().unwrap_or_default(),
+            )
+            .await?,
+        ))
     }
 }
 
@@ -242,8 +262,9 @@ impl McpServerStatusSink for ReportedToolServerKeeper {
     // A read that fails is logged, and the process starts with the provider's own lists alone.
     fn read_servers_off_for_runs(&self) -> BoxFuture<'static, Vec<McpServerBindingRef>> {
         let (tool_servers, provider) = (Arc::clone(&self.tool_servers), self.provider.clone());
+        let unavailable = self.producer.read_servers_off_for_runs();
         async move {
-            tool_servers
+            let mut off = tool_servers
                 .read_off_for_runs(&provider)
                 .await
                 .unwrap_or_else(|error| {
@@ -253,7 +274,9 @@ impl McpServerStatusSink for ReportedToolServerKeeper {
                         "the servers off for the app's runs could not be read for a process's start"
                     );
                     Vec::new()
-                })
+                });
+            off.extend(unavailable.await);
+            off
         }
         .boxed()
     }

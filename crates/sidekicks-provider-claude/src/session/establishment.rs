@@ -176,12 +176,12 @@ impl ClaudeSessionEstablishment {
         };
         let output_speed = params.output_speed.map(FreeFormText::into_string);
         let (runtime_metadata, spawned_version) = self
-            .spawn_on_command_channel(session_id, async |command_channel| {
+            .spawn_on_command_channel(request, async |request, context, command_channel| {
                 let start = self
                     .compose_start(
                         claim,
                         request,
-                        command_channel,
+                        (context, command_channel),
                         provider_session_id.clone(),
                         ClaudeConversationStart::New {
                             provider_session_id: provider_session_id.clone(),
@@ -207,21 +207,41 @@ impl ClaudeSessionEstablishment {
     // closed should the spawn fail, and one the session held from an earlier spawn is kept.
     async fn spawn_on_command_channel<Spawn, Spawned>(
         &self,
-        session_id: SessionId,
+        request: ClaudeSpawnRequest,
         spawn: Spawn,
     ) -> Result<Spawned, ClaudeEstablishmentError>
     where
         Spawn: AsyncFnOnce(
+            ClaudeSpawnRequest,
+            crate::spawn::legs::ClaudeSpawnContext,
             Option<Arc<ClaudeCommandChannel>>,
         ) -> Result<Spawned, ClaudeEstablishmentError>,
     {
+        let session_id = request.session_id;
+        let context = context::resolve_claude_spawn_context(
+            &self.sources,
+            None,
+            request.session_id,
+            request.provider_account_id.clone(),
+            &request.row_values,
+        )
+        .await?
+        .in_conversation_home(request.conversation_home.as_deref());
         let channels = &self.sources.command_channels;
         let opening = channels
-            .open(session_id)
+            .open(
+                session_id,
+                context
+                    .guest
+                    .as_deref()
+                    .map(|guest| (&self.sources.spawner, guest)),
+            )
             .await
             .map_err(ClaudeEstablishmentError::CommandChannel)?;
         // Keep the process bring-up off the stack of every caller that can trigger a relaunch.
         let spawned = Box::pin(spawn(
+            request,
+            context,
             opening
                 .as_ref()
                 .map(|opening| Arc::clone(opening.channel())),
@@ -250,22 +270,16 @@ impl ClaudeSessionEstablishment {
         &self,
         claim: ClaudeSlotClaim,
         request: ClaudeSpawnRequest,
-        command_channel: Option<Arc<ClaudeCommandChannel>>,
+        (context, command_channel): (
+            crate::spawn::legs::ClaudeSpawnContext,
+            Option<Arc<ClaudeCommandChannel>>,
+        ),
         provider_session_id: String,
         conversation: ClaudeConversationStart,
         (session_mode, output_speed): (SessionMode, Option<String>),
         establishment: ClaudeUsageEstablishment,
     ) -> Result<ClaudeSessionStart, ClaudeEstablishmentError> {
         let sources = &self.sources;
-        let context = context::resolve_claude_spawn_context(
-            sources,
-            None,
-            request.session_id,
-            request.provider_account_id.clone(),
-            &request.row_values,
-        )
-        .await?
-        .in_conversation_home(request.conversation_home.as_deref());
         let step_bound = context.step_bound;
         let host = sources.ports.callback_tool_host.require_port()?;
         let session_id = request.session_id;
@@ -363,13 +377,13 @@ impl ClaudeSessionEstablishment {
         }
         if let Some(agent) = &mut legs.agent_settings {
             agent
-                .apply_memory_switch(true)
+                .apply_memory_switch(true, legs.guest.as_deref())
                 .await
                 .map_err(ClaudeEstablishmentError::AgentMemory)?;
         }
         if let Some(policy) = &mut legs.subagent_policy {
             policy
-                .enable_memory()
+                .enable_memory(legs.guest.as_deref())
                 .await
                 .map_err(ClaudeEstablishmentError::AgentMemory)?;
         }

@@ -1,6 +1,6 @@
 //! A provider's own files never carry the switches, icon or attachment record.
 
-use std::path::Path;
+use crate::wsl;
 
 use sidekicks_contracts::agent::definition::AgentDefinitionOrigin;
 use sidekicks_contracts::skill::{
@@ -24,7 +24,7 @@ impl SkillLibrary {
         if entry.origin == AgentDefinitionOrigin::Plugin {
             return Err(write_refused(SkillWriteRefusedReason::PluginReadOnly));
         }
-        let record = read_records(&self.reads)
+        let record = read_records(&self.reads, entry.place.as_ref())
             .await?
             .remove(Self::folder(&entry))
             .filter(|record| record.id == id)
@@ -45,9 +45,13 @@ impl SkillLibrary {
             .write(vec![record.save()])
             .await
             .map_err(internal)?;
-        let availability = record.availability(&self.providers);
-        self.reload(&mut roots, Refresh::Files(vec![record.folder]))
-            .await?;
+        let availability = record.availability(&self.descriptors);
+        self.reload(
+            &mut roots,
+            record.place.as_ref(),
+            Refresh::Files(vec![record.folder]),
+        )
+        .await?;
         Ok(SkillAvailabilityUpdateResponse { availability })
     }
 
@@ -57,9 +61,19 @@ impl SkillLibrary {
         request: SkillRecordReattachRequest,
     ) -> Result<SkillEntryResponse, HandlerError> {
         let mut roots = self.roots.lock().await;
-        let path = Path::new(request.folder_path.as_str());
-        self.reload(&mut roots, Refresh::Files(vec![path.to_owned()]))
-            .await?;
+        let place = self.entry(request.skill_id)?.place;
+        let path = wsl::picked(request.folder_path.as_str(), place.as_ref()).ok_or_else(|| {
+            path_refused(
+                request.folder_path.as_str(),
+                SkillPathRefusedReason::NotListed,
+            )
+        })?;
+        self.reload(
+            &mut roots,
+            place.as_ref(),
+            Refresh::Files(vec![path.to_owned()]),
+        )
+        .await?;
         let (_, mut record) = self.editable(request.skill_id).await?;
         if !record.orphaned {
             return Err(write_refused(SkillWriteRefusedReason::NotOrphaned));
@@ -70,7 +84,8 @@ impl SkillLibrary {
             .iter()
             .find(|row| {
                 !row.orphaned
-                    && row.folder_path == request.folder_path
+                    && row.place == place
+                    && Self::folder(row) == path
                     && row.origin_provider == record.provider
                     && row.origin != AgentDefinitionOrigin::Plugin
             })
@@ -87,13 +102,17 @@ impl SkillLibrary {
         self.writer
             .write(vec![
                 replaced.discard(),
-                RECORDS.reattach(record.id.text().as_str(), path),
+                RECORDS.reattach(record.id.text().as_str(), &path),
                 record.save(),
             ])
             .await
             .map_err(internal)?;
-        self.reload(&mut roots, Refresh::Files(vec![record.folder]))
-            .await?;
+        self.reload(
+            &mut roots,
+            record.place.as_ref(),
+            Refresh::Files(vec![record.folder]),
+        )
+        .await?;
         Ok(SkillEntryResponse {
             skill: self.entry(record.id)?,
         })
@@ -107,9 +126,17 @@ impl SkillLibrary {
         let mut roots = self.roots.lock().await;
         let (_, record) = self.editable(request.skill_id).await?;
         if !record.orphaned
-            || tokio::fs::try_exists(record.folder.join(super::folder::ENTRY))
-                .await
-                .map_err(internal)?
+            || wsl::execute(
+                &self.spawner,
+                record.place.as_ref(),
+                vec![],
+                wsl::Exists(wsl::child(
+                    record.place.as_ref(),
+                    &record.folder,
+                    super::folder::ENTRY,
+                )),
+            )
+            .await?
         {
             return Err(write_refused(SkillWriteRefusedReason::NotOrphaned));
         }
@@ -117,8 +144,12 @@ impl SkillLibrary {
             .write(vec![record.discard()])
             .await
             .map_err(internal)?;
-        self.reload(&mut roots, Refresh::Files(vec![record.folder]))
-            .await?;
+        self.reload(
+            &mut roots,
+            record.place.as_ref(),
+            Refresh::Files(vec![record.folder]),
+        )
+        .await?;
         Ok(SkillRecordDiscardResponse {
             discarded: sidekicks_contracts::wire::True::default(),
         })

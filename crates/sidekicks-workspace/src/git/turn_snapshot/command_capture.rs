@@ -26,7 +26,7 @@ use crate::git::turn_snapshot::capture::{
     GitFloorReports, LargeFile, SparseListingPartition, UnreadPath, join_nul_terminated_listing,
     split_nul_terminated_listing_bytes,
 };
-use crate::git::turn_snapshot::capture_folder::CaptureFolder;
+use crate::git::turn_snapshot::capture_folder::{CaptureFolder, plain_capture_folder};
 use crate::git::turn_snapshot::capture_steps::{
     CaptureStepError, DiffTreeReadError, SnapshotCheckout, at,
 };
@@ -39,7 +39,7 @@ use crate::git::turn_snapshot::repack::{CapturePacking, CapturedCommit};
 pub mod before_images;
 
 /// One capture of a command's checkout, committed into the owner's capture folder.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct CommandCapture {
     /// The tree of the checkout's project state.
     pub tree: GitObjectId,
@@ -74,7 +74,7 @@ pub struct CommandCaptureAfter {
 }
 
 /// One side of a changed path: its entry in a tree.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct TreeEntry {
     /// The entry's git mode, the number its six octal digits write (`0o100644` for a file).
     pub mode: u32,
@@ -83,7 +83,7 @@ pub struct TreeEntry {
 }
 
 /// How one path differs between a command's two capture trees.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum TreeChange {
     /// The path is only in the after tree.
     Added {
@@ -123,15 +123,15 @@ pub enum TreeChange {
 /// daemon run's shared record.
 pub struct CommandCaptureService {
     /// The daemon's git.
-    git: GitRunner,
+    pub(super) git: GitRunner,
     /// The run setup gate's lock, keyed by each checkout's canonical folder, held while a capture
     /// stages into the checkout's kept index.
-    checkout_lock: Arc<KeyedLock<PathBuf>>,
+    pub(super) checkout_lock: Arc<KeyedLock<PathBuf>>,
     /// The capture folders' packing, through which each capture folder opens, which learns each
     /// capture folder a capture makes and which every capture's borrowed objects go through.
-    packing: Arc<CapturePacking>,
+    pub(super) packing: Arc<CapturePacking>,
     /// The daemon run's record of the old gits already reported.
-    floor_reports: Arc<GitFloorReports>,
+    pub(super) floor_reports: Arc<GitFloorReports>,
 }
 
 impl CommandCaptureService {
@@ -180,7 +180,7 @@ impl CommandCaptureService {
 
     // One capture and, at the after-capture (`before_tree` given), the changes since the before
     // tree, read once the checkout is released; each failure logged once with its phase.
-    async fn capture(
+    pub(super) async fn capture(
         &self,
         place: Option<&Place>,
         input: &CheckoutCaptureInput,
@@ -191,6 +191,28 @@ impl CommandCaptureService {
         } else {
             CommandCapturePhase::Before
         };
+        if let Some(distribution) = crate::wsl::distribution_place(place) {
+            let response: Result<(CommandCapture, Vec<TreeChange>), CaptureStep> = self
+                .request_capture(
+                    distribution,
+                    input,
+                    super::distribution::Capture::Command(before_tree.cloned()),
+                )
+                .await
+                .unwrap_or_else(|failure| {
+                    Err(report_failure(
+                        phase,
+                        CaptureStep::OpenCaptureFolder,
+                        CaptureStepError::CheckoutUnresolved(failure),
+                    ))
+                });
+            let (mut capture, changes) = response?;
+            if input.is_plain {
+                // Windows groups plain-folder windows with their owner's local capture store.
+                capture.common_folder = plain_capture_folder(&input.owner_folder, input.lineage_id);
+            }
+            return Ok((capture, changes));
+        }
         let started = hold_checkout(
             &self.git,
             place,

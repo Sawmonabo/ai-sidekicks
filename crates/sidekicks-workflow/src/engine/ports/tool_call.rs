@@ -25,6 +25,8 @@ pub struct StepToolTarget<'step> {
     pub binding: &'step WorkflowToolBinding,
     /// The workflow project that limits which declarations the server may use.
     pub project: Option<sidekicks_contracts::project::ProjectId>,
+    /// The working folder's native location or distribution.
+    pub place: Option<&'step sidekicks_contracts::place::Place>,
     /// Where this step's commands run.
     pub working_folder: &'step std::path::Path,
     /// Project values for the provider's MCP entry.

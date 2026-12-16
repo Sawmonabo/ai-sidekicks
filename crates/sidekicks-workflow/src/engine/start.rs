@@ -745,6 +745,10 @@ impl WorkflowRunStarter {
                         project_id.or(scope_reads.project)
                     },
                     working_folder: prepared.folder.path().to_path_buf(),
+                    place: checked
+                        .project_root
+                        .map_or(checked.session.place, |root| root.place),
+                    guest_folder: matches!(&prepared.folder, RunFolder::Own(_)).then(Arc::default),
                     is_bound: prepared.binding.is_some(),
                     provider: checked.provider,
                     page: self.browser.page(

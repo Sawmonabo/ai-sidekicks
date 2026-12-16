@@ -52,6 +52,7 @@ pub(crate) struct CodexRenewalFailed(#[source] Arc<DriverError>);
 
 /// The switching service's renewer, holding the account legs weakly: the legs hold the switching
 /// account it is attached to, so a strong hold would keep both alive for good.
+#[derive(Clone)]
 pub(crate) struct CodexTokenRenewer {
     legs: Weak<CodexAccountLegs>,
 }

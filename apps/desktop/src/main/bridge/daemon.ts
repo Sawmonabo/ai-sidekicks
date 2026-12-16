@@ -61,7 +61,7 @@ export function answerFilePathAsk(
   return {
     kind: "filePaths.minted",
     askId: ask.askId,
-    fileRefs: mintTokensForPaths(services.filePathRefs, window, ask.method, ask.value),
+    fileRefs: mintTokensForPaths(services.filePathRefs, window, ask.method, ask.value, ask.params),
   };
 }
 

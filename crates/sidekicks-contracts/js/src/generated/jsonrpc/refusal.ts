@@ -93,6 +93,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "daemon.repairing": "unavailable",
   "daemon.writeRefused": "unavailable",
   "device.statement.notFound": "notFound",
+  "git.action.unavailable": "failedPrecondition",
   "git.generateFailed": "unavailable",
   "git.generateRefused": "failedPrecondition",
   "git.host.invalid": "invalidArgument",
@@ -398,6 +399,7 @@ export type RefusalCode =
   | "daemon.repairing"
   | "daemon.writeRefused"
   | "device.statement.notFound"
+  | "git.action.unavailable"
   | "git.generateFailed"
   | "git.generateRefused"
   | "git.host.invalid"

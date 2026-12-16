@@ -11,7 +11,7 @@
 //! of a file there, and the settings copy. Any other file, link or folder at such a name, as a
 //! session or an installer makes one, is left as it stands, and their own folder is never written.
 
-use std::collections::BTreeSet;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::ffi::OsString;
 use std::fs;
@@ -34,6 +34,7 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::mcp::config::trust::sync_claude_project_trust;
 use crate::session::rules::CLAUDE_USER_SETTINGS_FILE;
+use crate::spawn::environment::claude_config_folder;
 
 // The person's instructions, linked, or imported where the system refuses a file link.
 const INSTRUCTIONS_FILE: &str = "CLAUDE.md";
@@ -59,7 +60,7 @@ const IMPORT_LINE_MODE: u32 = 0o600;
 /// account folder handed over to since the daemon's start, with the one watch that hands each over
 /// again when the person's files change.
 pub(crate) struct ClaudeOwnSetup {
-    own_folder: Option<PathBuf>,
+    login: Option<sidekicks_platforms::LoginEnvironment>,
     data_folder: PathBuf,
     pool: Arc<DatabaseReadPool>,
     // Held across each hand-over and refresh, so two never write one account folder at once.
@@ -84,8 +85,9 @@ pub(crate) struct ClaudeOwnSetupError {
 // runs.
 #[derive(Default)]
 struct HandedOverFolders {
-    account_folders: BTreeSet<PathBuf>,
-    watch: Option<AbortOnDropHandle<()>>,
+    // Each account changes source at its next launch. A running account keeps its own links.
+    account_folders: BTreeMap<PathBuf, PathBuf>,
+    watch: Option<(PathBuf, AbortOnDropHandle<()>)>,
 }
 
 // What stands at one name of an account folder, never followed through a link: a link the
@@ -104,12 +106,14 @@ impl ClaudeOwnSetup {
         self.handed_over.lock().await
     }
 
-    /// The setup in `own_folder`, the person's config folder, `None` where no home is known, handed
-    /// to an account folder at each start of a process on it and again whenever the person's files
-    /// change. Holds no watch until the first hand-over.
-    pub(crate) fn new(own_folder: Option<PathBuf>, services: &DriverServices) -> Self {
+    /// Reads the person's config folder at each start. Isolated processes pass no login and
+    /// never copy the person's settings.
+    pub(crate) fn new(
+        login: Option<sidekicks_platforms::LoginEnvironment>,
+        services: &DriverServices,
+    ) -> Self {
         Self {
-            own_folder,
+            login,
             data_folder: services.data_folder.clone(),
             pool: Arc::clone(&services.pool),
             handed_over: tokio::sync::Mutex::default(),
@@ -138,14 +142,14 @@ impl ClaudeOwnSetup {
         self: &Arc<Self>,
         account_folder: &Path,
     ) -> Result<(), ClaudeOwnSetupError> {
-        let Some(own_folder) = self.own_folder.clone() else {
+        let Some(login) = self.login.clone() else {
             return Ok(());
         };
         // On a task of its own, so a caller that stops waiting never frees the lock while the
         // hand-over still writes.
         let own_setup = Arc::clone(self);
         let place = account_folder.to_path_buf();
-        tokio::spawn(async move { own_setup.hand_over_holding_lock(&own_folder, &place).await })
+        tokio::spawn(async move { own_setup.hand_over_holding_lock(&login, &place).await })
             .await
             .map_err(|failure| failure_at(account_folder)(io::Error::other(failure)))?
     }
@@ -154,17 +158,25 @@ impl ClaudeOwnSetup {
     // account folder at once.
     async fn hand_over_holding_lock(
         self: &Arc<Self>,
-        own_folder: &Path,
+        login: &sidekicks_platforms::LoginEnvironment,
         account_folder: &Path,
     ) -> Result<(), ClaudeOwnSetupError> {
         let mut handed_over = self.handed_over.lock().await;
+        let Some(own_folder) = claude_config_folder(&login.snapshot(), PathRules::NATIVE) else {
+            return Ok(());
+        };
         // Started before the hand-over, so a change made while it runs is told.
-        self.keep_watch(own_folder, &mut handed_over).await;
-        let is_standing = hand_over_on_blocking_thread(own_folder, account_folder).await?;
-        if is_standing {
+        self.keep_watch(&own_folder, &mut handed_over).await;
+        let previous = handed_over
+            .account_folders
+            .get(account_folder)
+            .unwrap_or(&own_folder);
+        if hand_over_on_blocking_thread(&own_folder, account_folder, previous).await? {
             handed_over
                 .account_folders
-                .insert(account_folder.to_path_buf());
+                .insert(account_folder.to_path_buf(), own_folder);
+        } else {
+            handed_over.account_folders.remove(account_folder);
         }
         Ok(())
     }
@@ -175,7 +187,7 @@ impl ClaudeOwnSetup {
         if handed_over
             .watch
             .as_ref()
-            .is_some_and(|watch| !watch.is_finished())
+            .is_some_and(|(root, watch)| root == own_folder && !watch.is_finished())
         {
             return;
         }
@@ -186,11 +198,12 @@ impl ClaudeOwnSetup {
         };
         match <FileWatch>::start(vec![root]).await {
             Ok((watch, _feed)) => {
-                handed_over.watch = Some(AbortOnDropHandle::new(tokio::spawn(refresh_on_changes(
+                let task = tokio::spawn(refresh_on_changes(
                     Arc::downgrade(self),
                     own_folder.to_path_buf(),
                     watch,
-                ))));
+                ));
+                handed_over.watch = Some((own_folder.to_path_buf(), AbortOnDropHandle::new(task)));
             }
             Err(FileWatchError::RootUnresolved { source, .. })
                 if source.kind() == io::ErrorKind::NotFound => {}
@@ -207,9 +220,14 @@ impl ClaudeOwnSetup {
     // and a folder gone is dropped.
     async fn refresh(&self, own_folder: &Path) {
         let mut handed_over = self.handed_over.lock().await;
-        let account_folders: Vec<PathBuf> = handed_over.account_folders.iter().cloned().collect();
+        let account_folders: Vec<PathBuf> = handed_over
+            .account_folders
+            .iter()
+            .filter(|(_, root)| root.as_path() == own_folder)
+            .map(|(account, _)| account.clone())
+            .collect();
         for account_folder in account_folders {
-            match hand_over_on_blocking_thread(own_folder, &account_folder).await {
+            match hand_over_on_blocking_thread(own_folder, &account_folder, own_folder).await {
                 Ok(true) => {}
                 Ok(false) => {
                     handed_over.account_folders.remove(&account_folder);
@@ -228,9 +246,11 @@ impl ClaudeOwnSetup {
 async fn hand_over_on_blocking_thread(
     own_folder: &Path,
     account_folder: &Path,
+    previous: &Path,
 ) -> Result<bool, ClaudeOwnSetupError> {
     let (own_folder, place) = (own_folder.to_path_buf(), account_folder.to_path_buf());
-    run_on_blocking_thread(move || Ok(hand_over_claude_own_setup(&own_folder, &place)))
+    let previous = previous.to_path_buf();
+    run_on_blocking_thread(move || Ok(hand_over_claude_own_setup(&own_folder, &place, &previous)))
         .await
         .map_err(io::Error::from)
         .map_err(failure_at(account_folder))?
@@ -242,6 +262,7 @@ async fn hand_over_on_blocking_thread(
 fn hand_over_claude_own_setup(
     own_folder: &Path,
     account_folder: &Path,
+    previous: &Path,
 ) -> Result<bool, ClaudeOwnSetupError> {
     match fs::symlink_metadata(account_folder) {
         Ok(metadata) if metadata.is_dir() => {}
@@ -256,22 +277,18 @@ fn hand_over_claude_own_setup(
     let place = |name: &str| account_folder.join(name);
     let instructions = own_folder.join(INSTRUCTIONS_FILE);
     place_instructions(
-        own_folder,
+        previous,
         instructions.is_file().then_some(&*instructions),
         &place(INSTRUCTIONS_FILE),
     )
     .map_err(failure_at(&place(INSTRUCTIONS_FILE)))?;
     for name in LINKED_FOLDERS {
         let folder = own_folder.join(name);
-        place_link(
-            own_folder,
-            folder.is_dir().then_some(&*folder),
-            &place(name),
-        )
-        .map_err(failure_at(&place(name)))?;
+        place_link(previous, folder.is_dir().then_some(&*folder), &place(name))
+            .map_err(failure_at(&place(name)))?;
     }
     place_skills(
-        own_folder,
+        previous,
         &own_folder.join(SKILLS_FOLDER),
         &place(SKILLS_FOLDER),
     )
@@ -588,7 +605,7 @@ mod tests {
         fs::create_dir(&account).expect("the account folder is made");
 
         let is_standing =
-            hand_over_claude_own_setup(&own, &account).expect("the first hand-over runs");
+            hand_over_claude_own_setup(&own, &account, &own).expect("the first hand-over runs");
         assert!(is_standing);
 
         // The person removes a folder, adds a skill and edits their settings; a session makes a
@@ -614,7 +631,7 @@ mod tests {
         let own_before = snapshot(&own);
         let outside_before = snapshot_without(root.path(), "account");
 
-        hand_over_claude_own_setup(&own, &account).expect("the second hand-over runs");
+        hand_over_claude_own_setup(&own, &account, &own).expect("the second hand-over runs");
 
         assert_eq!(snapshot(&own), own_before);
         assert_eq!(snapshot_without(root.path(), "account"), outside_before);

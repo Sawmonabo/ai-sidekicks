@@ -335,6 +335,7 @@ async fn session_reading(
         Arc::new(McpAttributionTable::default()),
         provider,
         None,
+        None,
         &tool_servers,
     )
     .expect("a session in no root attributes");

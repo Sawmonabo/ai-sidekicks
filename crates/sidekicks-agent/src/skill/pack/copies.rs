@@ -47,8 +47,9 @@ pub(super) fn installed_ids(root: &Path) -> io::Result<BTreeSet<String>> {
 pub(super) fn publish(
     folder: &Path,
     pack: &SkillPack,
-    entries: &[&SkillListEntry],
+    entries: &[SkillListEntry],
     sigil: &str,
+    mounted: Option<&Path>,
 ) -> io::Result<()> {
     let temporary = folder.with_file_name(format!(".{}.building", pack.name));
     let previous = folder.with_file_name(format!(".{}.previous", pack.name));
@@ -63,7 +64,7 @@ pub(super) fn publish(
         remove_tree(&temporary)?;
     }
     fs::create_dir(&temporary)?;
-    generate(&temporary, pack, entries, sigil)?;
+    generate(&temporary, pack, entries, sigil, mounted)?;
     let replacing = folder.try_exists()?;
     if replacing {
         fs::rename(folder, &previous)?;
@@ -83,8 +84,9 @@ pub(super) fn publish(
 fn generate(
     root: &Path,
     pack: &SkillPack,
-    entries: &[&SkillListEntry],
+    entries: &[SkillListEntry],
     sigil: &str,
+    mounted: Option<&Path>,
 ) -> io::Result<()> {
     let mut sources = Vec::new();
     for plugin in pack.plugins.keys() {
@@ -108,7 +110,7 @@ fn generate(
     )?;
     let entries: HashMap<_, _> = entries
         .iter()
-        .map(|entry| (entry.folder_path.as_str(), *entry))
+        .map(|entry| (entry.folder_path.as_str(), entry))
         .collect();
     for grant in &pack.grants {
         let Some(plugin) = &grant.plugin else {
@@ -127,7 +129,7 @@ fn generate(
             .join("skills")
             .join(component(name)?);
         fs::create_dir(&directory)?;
-        copy_skill(entry, name, &directory)?;
+        copy_skill(entry, name, &directory, mounted)?;
     }
     Ok(())
 }
@@ -144,8 +146,27 @@ fn component(name: &str) -> io::Result<&Path> {
     }
 }
 
-fn copy_skill(skill: &SkillListEntry, name: &str, folder: &Path) -> io::Result<()> {
-    let source = Path::new(skill.folder_path.as_str());
+fn copy_skill(
+    skill: &SkillListEntry,
+    name: &str,
+    folder: &Path,
+    mounted: Option<&Path>,
+) -> io::Result<()> {
+    let shared;
+    let source = if let Some(mount) = mounted
+        && skill.place.is_none()
+    {
+        let name = skill
+            .folder_path
+            .as_str()
+            .rsplit(['/', '\\'])
+            .next()
+            .ok_or_else(|| io::Error::other("A shared skill has no folder name"))?;
+        shared = mount.join("skills").join(component(name)?);
+        &shared
+    } else {
+        Path::new(skill.folder_path.as_str())
+    };
     for file in &skill.files {
         let path = Path::new(file.path.as_str());
         let RegularFileOpen::Opened(mut input) = open_regular_file(source, path)? else {

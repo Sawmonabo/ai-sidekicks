@@ -51,9 +51,11 @@ use crate::service::telemetry_switches::compose_command_telemetry_switches;
 use crate::session::errors::CodexError;
 
 pub(crate) mod account_home_read;
+mod distribution;
+pub(crate) use distribution::personal_folder;
 mod kept_joins;
 pub(crate) mod personal_folder;
-mod steps;
+pub(crate) mod steps;
 pub(crate) mod terminal_sessions;
 mod transient;
 
@@ -75,7 +77,7 @@ pub(crate) const CODEX_SWITCHING_HOME_FOLDER: &str = "codex-switching";
 /// its own folder in, removed after the sign-in.
 const CODEX_MCP_SIGN_IN_FOLDER: &str = "codex-sign-in";
 
-/// Resolves which Codex home a session's account runs in, and the one home terminal reach runs on.
+/// Resolves an account's Codex folder and the native terminal's personal folder.
 pub(crate) trait CodexHomeResolver: Send + Sync {
     /// The home of `provider_account_id`'s account, never a folder outside the account's home, of
     /// the API-key kind where the account signs in with a pasted key. Fails with
@@ -86,12 +88,14 @@ pub(crate) trait CodexHomeResolver: Send + Sync {
         provider_account_id: &'call ProviderAccountId,
     ) -> BoxFuture<'call, Result<CodexServiceHome, DriverError>>;
 
-    /// The person's own Codex folder, the one home the terminal service runs on.
-    fn terminal_reach_home(&self) -> CodexServiceHome;
+    /// The native terminal's home and whether Codex uses its default, read together so a
+    /// login refresh cannot cause an explicit override to be created.
+    fn terminal_folder(&self) -> (CodexServiceHome, bool);
 
-    /// Whether the terminal start makes that folder where it is missing: only the default one
-    /// under the person's home, which Codex makes itself; a folder `CODEX_HOME` names is Codex's.
-    fn may_make_terminal_reach_home(&self) -> bool;
+    /// The person's own Codex folder used for native provider reads.
+    fn terminal_reach_home(&self) -> CodexServiceHome {
+        self.terminal_folder().0
+    }
 }
 
 /// One service per credential home, made on first use and kept while the driver lives.
@@ -102,6 +106,8 @@ pub(crate) struct CodexServiceRegistry {
     services: Arc<Mutex<RegisteredServices>>,
     // The waits on stored turns in the person's own Codex folder, which its reads read.
     stored_turn_waits: Mutex<StoredTurnWaits>,
+    terminal_changes:
+        sidekicks_std::keyed_lock::KeyedLock<Option<sidekicks_contracts::place::WslPlace>>,
 }
 
 #[derive(Default)]
@@ -135,6 +141,7 @@ impl CodexServiceRegistry {
             dependencies,
             services: Arc::default(),
             stored_turn_waits: Mutex::default(),
+            terminal_changes: sidekicks_std::keyed_lock::KeyedLock::new(),
         }
     }
 
@@ -194,7 +201,16 @@ impl CodexServiceRegistry {
     // The service registered on `home`, made when none is: the terminal service on the person's
     // own folder, the daemon's own lasting one on an account's home or the switching home.
     fn service_on_home(&self, home: CodexServiceHome) -> Arc<CodexService> {
-        let home_socket = home_socket_path(&home.codex_home);
+        let socket = home_socket_path(&home.codex_home);
+        self.register_home(home, socket, Arc::clone(&self.dependencies))
+    }
+
+    fn register_home(
+        &self,
+        home: CodexServiceHome,
+        home_socket: PathBuf,
+        dependencies: Arc<CodexServiceDependencies>,
+    ) -> Arc<CodexService> {
         let kind = own_service_kind(&home.kind);
         let config_overrides = home_config_overrides(&home.kind);
         let mut services = self.lock();
@@ -209,7 +225,7 @@ impl CodexServiceRegistry {
                         home_socket,
                     },
                     kind,
-                    Arc::clone(&self.dependencies),
+                    dependencies,
                     config_overrides,
                 );
                 Arc::clone(slot.insert(service))
@@ -249,13 +265,6 @@ impl CodexServiceRegistry {
         self.service_on_own_folder(codex_home, CodexHomeKind::McpSignIn)
     }
 
-    /// A service of its own for one status read of a pasted API key, on `codex_home`, a folder of
-    /// the daemon's own the caller made, keeping the key it is handed in memory alone and never
-    /// one the registry holds; made but not started. The caller stops it and removes the folder.
-    pub(crate) fn token_status_service(&self, codex_home: PathBuf) -> Arc<CodexService> {
-        self.service_on_own_folder(codex_home, CodexHomeKind::TokenStatusRead)
-    }
-
     /// The folder under the data folder of the lasting services' records.
     pub(crate) fn service_record_folder(&self) -> PathBuf {
         service_record_folder(&self.dependencies.data_folder)
@@ -281,93 +290,6 @@ impl CodexServiceRegistry {
             Arc::clone(&self.dependencies),
             config_overrides,
         )
-    }
-    /// Whether terminal reach is on, read from the service: the person's own folder's service is
-    /// the one terminal reach names, and it is up or on its way back up. One that failed to start,
-    /// ended in a crash loop or was stopped reads as off.
-    pub(crate) fn is_terminal_service_on(&self) -> bool {
-        self.terminal_reach_service().is_some()
-    }
-
-    /// The service on the person's own folder while terminal reach is on, read as
-    /// [`Self::is_terminal_service_on`] reads it; `None` while it is off.
-    pub(crate) fn terminal_reach_service(&self) -> Option<Arc<CodexService>> {
-        self.terminal_home_service()
-            .filter(|service| service.is_serving())
-    }
-
-    /// The service on the folder terminal reach names, running or not: one that went down still
-    /// tells how long the terminals joined to it have been without it.
-    pub(crate) fn terminal_home_service(&self) -> Option<Arc<CodexService>> {
-        self.lock()
-            .by_home
-            .values()
-            .find(|service| is_terminal_reach_home(service.home()))
-            .cloned()
-    }
-
-    /// Starts the terminal service on the person's own Codex folder as the switch turns terminal
-    /// reach on: the folder's service until now leaves it at once and is retired once free, as
-    /// the switch-off retires one; Codex's default folder is made first where it is missing. A
-    /// start that fails takes the new service off the folder again, stopped, so no service is left
-    /// on the folder. Fails as the folder's make or the start does.
-    pub(crate) async fn start_terminal_service(&self) -> Result<(), DriverError> {
-        let home = self.homes.terminal_reach_home();
-        // The service's record is named from the folder's resolved path, and a first start may
-        // come before Codex ever made the folder.
-        if self.homes.may_make_terminal_reach_home() {
-            let folder = home.codex_home.clone();
-            tokio::task::spawn_blocking(move || std::fs::create_dir_all(&folder))
-                .await
-                .map_err(io::Error::other)
-                .and_then(|made| made)
-                .map_err(|error| DriverError::Internal(Box::new(error)))?;
-        }
-        if let Some(previous) = self.leave_home(&home.codex_home) {
-            self.retire_once_free(previous);
-        }
-        let service = self.service_on_home(home);
-        let Err(error) = service
-            .ensure_started(self.dependencies.startup_timeout)
-            .await
-        else {
-            return Ok(());
-        };
-        let is_registered = {
-            let mut services = self.lock();
-            let codex_home = &service.home().codex_home;
-            let is_registered = services
-                .by_home
-                .get(codex_home)
-                .is_some_and(|registered| Arc::ptr_eq(registered, &service));
-            if is_registered {
-                services.by_home.remove(codex_home);
-            }
-            is_registered
-        };
-        if is_registered {
-            service.stop().await;
-        }
-        Err(error.into())
-    }
-
-    /// Takes the terminal service off the person's own Codex folder as the switch turns terminal
-    /// reach off and answers at once, so no planned restart takes its place; the service is
-    /// retired on the driver's tracked tasks once no terminal session is inside it and no command
-    /// a session left on it runs, the terminal service ended with it. A folder with no terminal
-    /// service is left as it is. Answers the retirement's task.
-    pub(crate) fn stop_terminal_service(&self) -> Option<JoinHandle<()>> {
-        let home = self.homes.terminal_reach_home();
-        let is_terminal = self
-            .lock()
-            .by_home
-            .get(&home.codex_home)
-            .is_some_and(|service| is_terminal_reach_home(service.home()));
-        if !is_terminal {
-            return None;
-        }
-        self.leave_home(&home.codex_home)
-            .map(|service| self.retire_once_free(service))
     }
 
     /// Takes the service on `provider_account_id`'s own home off it and stops it on the driver's
@@ -518,17 +440,26 @@ impl CodexServiceRegistry {
         service: &Arc<CodexService>,
     ) -> Result<Arc<CodexService>, CodexError> {
         let home = service.home().clone();
-        let home_socket = home_socket_path(&home.codex_home);
+        let guest = service.dependencies().guest.as_ref();
+        let home_socket = service.home_socket_path().to_owned();
         let kind = own_service_kind(&home.kind);
         let is_terminal = kind == CodexServiceKind::Terminal;
-        let can_move_link = is_terminal && CAN_LINK_A_SOCKET;
+        let can_move_link = is_terminal && guest.is_none() && CAN_LINK_A_SOCKET;
         // The person's terminals reach a terminal service only through the home's own path.
-        let is_beside = !is_terminal || CAN_LINK_A_SOCKET;
+        let is_beside = !is_terminal || can_move_link;
         let path = if is_beside {
-            own_socket_path(&home.codex_home).map_err(|error| CodexError::Transport {
-                detail: "The second Codex service's socket could not be named.".to_owned(),
-                cause: Some(Box::new(error)),
-            })?
+            let path =
+                own_socket_path(&home.codex_home).map_err(|error| CodexError::Transport {
+                    detail: "The second Codex service's socket could not be named.".to_owned(),
+                    cause: Some(Box::new(error)),
+                })?;
+            if guest.is_some() {
+                let path =
+                    home_socket.with_file_name(path.file_name().expect("a socket has a name"));
+                PathBuf::from(sidekicks_platforms::PathRules::NATIVE.posix_form(&path))
+            } else {
+                path
+            }
         } else {
             service.when_free_to_stop().await?;
             service.stop().await;
@@ -536,7 +467,8 @@ impl CodexServiceRegistry {
         };
         if home.kind == CodexHomeKind::Switching {
             // Outside the start's bound, since a held switch waits for outstanding answers.
-            self.dependencies
+            service
+                .dependencies()
                 .switching
                 .wait_for_held_switch_to_land()
                 .await;
@@ -548,8 +480,12 @@ impl CodexServiceRegistry {
                 home_socket: home_socket.clone(),
             },
             kind,
-            Arc::clone(&self.dependencies),
-            home_config_overrides(&home.kind),
+            Arc::new(service.dependencies().clone()),
+            if guest.is_some() && !is_terminal {
+                home_config_overrides(&CodexHomeKind::Switching)
+            } else {
+                home_config_overrides(&home.kind)
+            },
         );
         // The terminals joined to the home move with it; the replacement's own clock never stands
         // for them, since it is registered only once up.
@@ -565,7 +501,10 @@ impl CodexServiceRegistry {
             replacement.stop().await;
             return Err(error);
         }
-        if !is_terminal && let Err(error) = mark_own_record_replaced(service).await {
+        if !is_terminal
+            && guest.is_none()
+            && let Err(error) = mark_own_record_replaced(service).await
+        {
             replacement.stop().await;
             return Err(error);
         }
@@ -749,12 +688,8 @@ impl CodexHomeResolver for OneHome {
         Box::pin(async move { Ok(home) })
     }
 
-    fn terminal_reach_home(&self) -> CodexServiceHome {
-        self.0.clone()
-    }
-
-    fn may_make_terminal_reach_home(&self) -> bool {
-        false
+    fn terminal_folder(&self) -> (CodexServiceHome, bool) {
+        (self.0.clone(), false)
     }
 }
 

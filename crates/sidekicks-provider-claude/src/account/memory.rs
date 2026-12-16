@@ -1,8 +1,5 @@
-//! Where Claude Code keeps the person's own memory, and where the memory import copies it: each
-//! project's memory under their own `projects/<folder>/memory/` into the same folder of the
-//! account's home, since Claude Code names a project's folder from its path alone, the same in
-//! every home, and each agent's notes under their own `agent-memory/<name>/` into the daemon's one
-//! agent-memory folder, which every account's agents share.
+//! The import copies each project memory folder under the name Claude Code gave it. Agents'
+//! notes go into the daemon's shared agent-memory folder.
 
 use std::fs;
 use std::io;
@@ -31,9 +28,10 @@ pub(super) fn claude_memory_import_stores(
     legs: &ClaudeAccountLegs,
     home: &CredentialHome,
 ) -> io::Result<Vec<MemoryImportStore>> {
-    let Some(own_folder) =
-        claude_config_folder(&legs.sources.0.base_environment, PathRules::NATIVE)
-    else {
+    let Some(own_folder) = claude_config_folder(
+        &legs.sources.0.base_environment.snapshot(),
+        PathRules::NATIVE,
+    ) else {
         return Ok(Vec::new());
     };
     let mut stores = Vec::new();

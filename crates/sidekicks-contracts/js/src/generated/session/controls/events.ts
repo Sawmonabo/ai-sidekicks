@@ -102,6 +102,17 @@ export type SessionNoticePostedPayload =
     }
   | (
       | {
+          kind: "workflowCommand";
+          /**
+           * The session.
+           */
+          sessionId: SessionId;
+          /**
+           * The result, including a refusal in the service's words.
+           */
+          message: string;
+        }
+      | {
           kind: "conversationReloaded";
           /**
            * The session.
@@ -192,6 +203,10 @@ export type SessionNoticePostedPayload =
            */
           sessionId: SessionId;
           /**
+           * The provider that reported the level unavailable.
+           */
+          provider: ProviderId;
+          /**
            * The level that cannot run.
            */
           level: PermissionLevel;
@@ -229,6 +244,10 @@ export type SessionNoticePostedPayload =
            * The version it runs.
            */
           toVersion: string;
+          /**
+           * The provider's official release notes for this build.
+           */
+          releaseNotesAddress: string;
         }
       | {
           kind: "providerRestarted";
@@ -474,6 +493,10 @@ export interface AgentRunStepLimitReachedPayload {
    * The run.
    */
   runId: RunId;
+  /**
+   * The version at the crossing, which guards Continue against a later interruption.
+   */
+  runVersion: number;
   /**
    * The bound reached.
    */

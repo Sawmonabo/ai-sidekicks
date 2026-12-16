@@ -14,9 +14,11 @@ import { useCallback, useSyncExternalStore } from "react";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { mountedTranscript } from "#renderer/registries/transcript/registry.js";
 import { TextBox } from "#renderer/components/TextBox/TextBox.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { DraftStore } from "#renderer/store/drafts.js";
 import type { SessionStore } from "#renderer/store/session/store.js";
 import type { Clock } from "#renderer/lib/clock.js";
+import { goalCommand } from "../../command-list/goal.js";
 import { instantOf } from "../../draft-line/send/delivery.js";
 import { leaveMessageEdit } from "../../draft-line/returned-words.js";
 import { STEER_FORMS, SteerForms } from "../forms.js";
@@ -35,6 +37,8 @@ export interface SteerBoxProps {
   readonly clock: Clock;
   /** The daemon's handle for the child the box steers. */
   readonly childHandle: string;
+  /** A provider's own helper shares its parent's process and has no agent of its own. */
+  readonly agent?: { readonly id: string; readonly bridge: PlatformBridge } | undefined;
   /** The agent the box steers, as the transcript names it: `Steer <name>`. */
   readonly agentName: string | null;
   readonly dispatcher: RunControlDispatcher;
@@ -45,7 +49,7 @@ export interface SteerBoxProps {
 
 /** The box that sends a steer to one child. */
 export function SteerBox(props: SteerBoxProps): React.JSX.Element {
-  const { sessionStore, childHandle, agentName, dispatcher, draftStore, clock } = props;
+  const { sessionStore, childHandle, agentName, agent, dispatcher, draftStore, clock } = props;
   const { sessionId, heldValues, sentMessages, composerRequests } = sessionStore;
   const label = agentName === null ? "Steer" : `Steer ${agentName}`;
   const editing = useSyncExternalStore(composerRequests.subscribe, composerRequests.editSnapshot);
@@ -68,6 +72,10 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
       const clientIdempotencyKey = crypto.randomUUID();
       const current = composerRequests.editSnapshot();
       const edit = current?.queueItemId === undefined ? undefined : current;
+      const command =
+        edit === undefined && agent !== undefined
+          ? goalCommand(agent.bridge, sessionId, agent.id, content)
+          : undefined;
       const key = edit?.rowKey ?? clientIdempotencyKey;
       const sentAt = instantOf(clock);
       const undoEdit =
@@ -75,16 +83,28 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
           ? undefined
           : sentMessages.edit(key, content, sentAt, edit.queueItemId, clientIdempotencyKey);
       activeDraft.clear(draftKey);
-      if (edit === undefined) {
-        sentMessages.press({ key, content, sentAt });
-      } else {
+      if (edit !== undefined) {
         composerRequests.publishEdit(undefined);
+      } else if (command === undefined) {
+        sentMessages.press({ key, content, sentAt });
       }
       mountedTranscript.perform("jumpToLatest", event.currentTarget.ownerDocument);
       forms.press(childHandle);
       void forms
         .sendOrderOf(childHandle)
         .after(async () => {
+          if (command !== undefined) {
+            const reply = await command();
+            if (reply.status === "refused") {
+              forms.returnRefused(
+                childHandle,
+                { store: draftStore, key: draftKey },
+                content,
+                reply.refusal,
+              );
+            }
+            return;
+          }
           const outcome = await dispatcher.steer({
             sessionId,
             childHandle,
@@ -108,6 +128,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
     },
     [
       clock,
+      agent,
       activeDraft,
       sentMessages,
       composerRequests,
@@ -154,11 +175,7 @@ export function SteerBox(props: SteerBoxProps): React.JSX.Element {
         <SendIconButton type="submit" size="compact" isEmpty={body.trim().length === 0} />
       </div>
       {localRefusal === undefined ? null : (
-        <InlineRefusal
-          code={localRefusal.code}
-          detail={localRefusal.detail}
-          attempt={localRefusal}
-        />
+        <InlineRefusal {...localRefusal} attempt={localRefusal} />
       )}
     </form>
   );

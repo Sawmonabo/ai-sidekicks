@@ -8,6 +8,7 @@ use std::path::Path;
 
 use sidekicks_contracts::place::Place;
 
+use super::disk::{self, Task};
 use crate::git::process::{GitCall, GitRunner, background_read, in_folder, read_git_common_folder};
 use crate::git::worktree::naming::WorktreeName;
 use crate::git::worktree::reads::{
@@ -48,7 +49,10 @@ pub(super) async fn remove_unrecorded_tree(
     folder: &Path,
 ) -> Vec<Box<dyn Error + Send + Sync>> {
     let mut failures: Vec<Box<dyn Error + Send + Sync>> = Vec::new();
-    match tokio::fs::try_exists(folder).await {
+    match crate::wsl::entry_kind(git, place, folder)
+        .await
+        .map(|kind| kind.is_some())
+    {
         Ok(true) => {
             // Forced twice: once past the tree's changes, once past the lock a git ended before it
             // finished leaves on the record.
@@ -153,9 +157,23 @@ pub(super) async fn delete_branch_left_at_base(
 /// folder holding anything is not git's alone, so it stays. Answers each step's failure for the
 /// caller to carry.
 pub(super) async fn remove_tree_being_added(
+    git: &GitRunner,
+    place: Option<&Place>,
     folder: &Path,
     record_folder: &Path,
 ) -> Vec<Box<dyn Error + Send + Sync>> {
+    if let Some(Place::Wsl(place)) = place {
+        return match disk::request::<Vec<String>>(
+            git,
+            place,
+            Task::UndoAdding(folder.into(), record_folder.into()),
+        )
+        .await
+        {
+            Ok(errors) => errors.into_iter().map(Into::into).collect(),
+            Err(error) => vec![error.into()],
+        };
+    }
     match tokio::fs::remove_dir(folder).await {
         Ok(()) => {}
         Err(failure)
@@ -180,6 +198,16 @@ pub(super) async fn remove_tree_without_git(
     repository: &Path,
     folder: &Path,
 ) -> Result<bool, Vec<Box<dyn Error + Send + Sync>>> {
+    if let Some(Place::Wsl(place)) = place {
+        return disk::request::<Result<bool, Vec<String>>>(
+            git,
+            place,
+            Task::Remove(repository.into(), folder.into()),
+        )
+        .await
+        .map_err(|error| vec![error.into()])?
+        .map_err(|errors| errors.into_iter().map(Into::into).collect());
+    }
     let common_folder = read_git_common_folder(git, place, repository, None)
         .await
         .map_err(|read_failure| vec![read_failure.into()])?;

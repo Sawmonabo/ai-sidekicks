@@ -1,3 +1,4 @@
+import { placedPath } from "#renderer/lib/place.js";
 import type { ProjectListEntry } from "@ai-sidekicks/contracts/project";
 import type { SessionListEntry } from "@ai-sidekicks/contracts/session/directory";
 import { compareInstants, parseInstant } from "#renderer/lib/instant.js";
@@ -36,7 +37,9 @@ export function sessionDirectoryRows(
   const matching = (rows: readonly SessionListEntry[]): SessionListEntry[] =>
     rows
       .map((row) => {
-        const path = row.shape === "project" ? byId.get(row.projectId)?.folderPath : undefined;
+        const project = row.shape === "project" ? byId.get(row.projectId) : undefined;
+        const path =
+          project === undefined ? undefined : placedPath(project.folderPath, project.place);
         return { row, rank: searchRank(row, path, needle) };
       })
       .filter(({ rank }) => rank !== Infinity)

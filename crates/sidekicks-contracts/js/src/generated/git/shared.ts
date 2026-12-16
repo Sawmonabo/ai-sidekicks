@@ -21,4 +21,8 @@ export type ChangeRequestNumber = number;
  */
 export type HostingAddress = string;
 
-export { validateChangeRequestNumber, validateHostingAddress } from "../checks/git/shared.js";
+export {
+  validateChangeRequestNumber,
+  validateGitShortObjectId,
+  validateHostingAddress,
+} from "../checks/git/shared.js";

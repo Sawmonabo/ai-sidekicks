@@ -11,7 +11,6 @@ use sidekicks_contracts::attention::provider_build::{
 use sidekicks_contracts::attention::{AttentionId, InformationalSeverity};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::settings::ProviderVersion;
-use sidekicks_contracts::web_address::HttpsAddress;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::build_record::{BuildRecordReaders, RecordedProviderBuild, listed_builds};
 use sidekicks_provider::driver::{ProviderDescriptor, ProviderDescriptorLookup};
@@ -91,10 +90,9 @@ fn provider_build_item(
         None => format!("{} available", to_version.as_str()),
     };
     // Only a build the command moved to has notes to open; the address is the new build's.
-    let release_notes_address = from_version.as_ref().map(|_| {
-        HttpsAddress::new(&(descriptor.release_notes_address)(to_version.as_str()))
-            .expect("a driver's release notes are an https: address")
-    });
+    let release_notes_address = from_version
+        .as_ref()
+        .map(|_| descriptor.release_notes_for(&to_version));
     let id = provider_build_moment_id(&build.provider, &build.version);
     Ok(AttentionProviderBuildItem {
         id: id.clone(),

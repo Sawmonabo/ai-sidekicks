@@ -88,6 +88,39 @@ pub(crate) struct CodexAskOwners {
     pub(crate) questions: Arc<PortRegistration<Arc<dyn QuestionPort>>>,
 }
 
+/// Keep the grant in every folder, restoring earlier files if a later write fails.
+pub(crate) async fn save_project_rule(
+    project_rules: &Arc<dyn CodexProjectRules>,
+    codex_home: &Path,
+    project_folders: &[std::path::PathBuf],
+    rule: &ProviderAskRule,
+) -> Result<(), Box<dyn Error + Send + Sync>> {
+    let holds = hold_codex_project_rule_files(project_folders).await?;
+    write_into_project_folders(
+        project_folders,
+        rule,
+        |project_folder, rule| {
+            let project_rules = Arc::clone(project_rules);
+            let codex_home = codex_home.to_owned();
+            let hold = holds.hold_project_rule_file(project_folder);
+            async move {
+                project_rules
+                    .write(&codex_home, project_folder, rule, &hold)
+                    .await
+            }
+            .boxed()
+        },
+        |project_folder, _rule, change| {
+            let project_rules = Arc::clone(project_rules);
+            let hold = holds.hold_project_rule_file(project_folder);
+            async move { project_rules.take_back(change, &hold).await }.boxed()
+        },
+        Vec::new(),
+    )
+    .await?;
+    Ok(())
+}
+
 /// Writes a project's rule into one of the project's working folders, or takes back what it wrote.
 pub(crate) trait CodexProjectRules: Send + Sync {
     /// Writes `rule` into `project_folder`'s own rule file, the file `hold` holds, answering what
@@ -294,34 +327,24 @@ impl CodexAskHandOff {
             let rule_not_kept = |source: Box<dyn Error + Send + Sync>| {
                 DriverError::Internal(Box::new(ProviderRuleNotKeptError { source }))
             };
-            let project_rules = &self.dependencies.project_rules;
-            let codex_home = &service.home().codex_home;
-            let holds = hold_codex_project_rule_files(&made_rule.project_folders)
+            if let Some(guest) = &service.dependencies().guest {
+                crate::rules::settings::ProjectEdit::Grant {
+                    project_folders: made_rule.project_folders.clone(),
+                    rule: made_rule.rule.clone(),
+                }
+                .send(&service, guest)
                 .await
                 .map_err(|error| rule_not_kept(Box::new(error)))?;
-            write_into_project_folders(
-                &made_rule.project_folders,
-                &made_rule.rule,
-                |project_folder, rule| {
-                    let project_rules = Arc::clone(project_rules);
-                    let codex_home = codex_home.clone();
-                    let hold = holds.hold_project_rule_file(project_folder);
-                    async move {
-                        project_rules
-                            .write(&codex_home, project_folder, rule, &hold)
-                            .await
-                    }
-                    .boxed()
-                },
-                |project_folder, _rule, change| {
-                    let project_rules = Arc::clone(project_rules);
-                    let hold = holds.hold_project_rule_file(project_folder);
-                    async move { project_rules.take_back(change, &hold).await }.boxed()
-                },
-                Vec::new(),
-            )
-            .await
-            .map_err(|error| rule_not_kept(Box::new(error)))?;
+            } else {
+                save_project_rule(
+                    &self.dependencies.project_rules,
+                    &service.home().codex_home,
+                    &made_rule.project_folders,
+                    &made_rule.rule,
+                )
+                .await
+                .map_err(rule_not_kept)?;
+            }
         }
         Ok(())
     }

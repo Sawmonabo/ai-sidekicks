@@ -1,0 +1,373 @@
+//! One workspace request per stream on the distribution's private channel. The Windows
+//! service keeps the records. Resolution, Git and folder admission run on the owning disk.
+
+use std::io;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::place::{DistroName, Place, WindowsPlace, WslPlace};
+use sidekicks_contracts::repo::folders::{
+    MachineFolderListFolderRequest, RepoMountRootResolutionReason,
+};
+use sidekicks_contracts::repo::mount::VcsType;
+use sidekicks_platforms::wsl::{self, Operation, WslStream};
+use sidekicks_platforms::{PathRules, Spawner, distribution_of};
+use sidekicks_std::file::bounded_read::read_within_ceiling;
+use sidekicks_std::file::real_location::resolve_real_location;
+
+use crate::folder::list::{FolderListError, FolderListService};
+use crate::git::process::{GitRunner, transport};
+use crate::repo::errors::RepoRefusal;
+use crate::repo::root_resolver::{
+    RepoRootResolver, has_visible_git_entry, refusal_of_filesystem_failure,
+};
+use crate::trust_envelope::{WorkspaceExecutionRootCandidate, validate_execution_root};
+
+pub(crate) mod folders;
+
+/// Operations dispatched by the Linux helper on its workspace streams.
+#[derive(Serialize, Deserialize)]
+#[serde(transparent)]
+pub struct Request(pub(crate) Work);
+
+impl Operation for Request {
+    const SERVICE: &'static str = "workspace";
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Work {
+    Git(transport::Command),
+    GithubRemote(PathBuf),
+    PatchIndex(PathBuf),
+    Copies(crate::git::worktree::copies::Task),
+    Snapshot(crate::git::turn_snapshot::distribution::Task),
+    Setup(crate::git::worktree::setup::distribution::Task),
+    RealPath(PathBuf),
+    Creation(crate::git::worktree::creation::disk::Task),
+    Askpass,
+    Managed(crate::managed::Task),
+    Clone(crate::clone::storage::Task),
+    Changes(crate::git::diff::working::Query),
+    Translate(PathBuf),
+    NativePath(PathBuf),
+    List(MachineFolderListFolderRequest),
+    Resolve(PathBuf),
+    Repository(PathBuf),
+    Tree(PathBuf),
+    Trees(PathBuf),
+    GitEntry(PathBuf),
+    Check(PathBuf),
+    Key(PathBuf),
+    Kind(PathBuf),
+    Admit {
+        anchor: PathBuf,
+        vcs_type: VcsType,
+        directory: Option<PathBuf>,
+        provenance_roots: Vec<PathBuf>,
+    },
+}
+
+/// Serves one request using the distribution's own Git runner and home folder.
+pub async fn serve(
+    git: &GitRunner,
+    arguments: serde_json::Value,
+    mut stream: WslStream,
+) -> io::Result<()> {
+    let Request(work) = serde_json::from_value(arguments)?;
+    let resolver = RepoRootResolver::new(git.clone());
+    match work {
+        Work::Changes(query) => crate::git::diff::working::serve(git, query, stream).await,
+        Work::Clone(task) => crate::clone::storage::serve(git, task, stream).await,
+        Work::Managed(task) => crate::managed::serve(git, task, stream).await,
+        Work::Askpass => crate::clone::askpass::relay::serve(git, stream).await,
+        Work::Creation(task) => {
+            crate::git::worktree::creation::disk::serve(git, task, stream).await
+        }
+        Work::Copies(task) => crate::git::worktree::copies::serve(git, task, stream).await,
+        Work::Setup(task) => {
+            crate::git::worktree::setup::distribution::serve(git.spawner(), task, stream).await
+        }
+        Work::Snapshot(task) => {
+            crate::git::turn_snapshot::distribution::serve(git, task, stream).await
+        }
+        Work::RealPath(path) => {
+            require_absolute(&path)?;
+            stream
+                .reply(&sidekicks_std::file::real_location::resolve_real_path(&path).await?)
+                .await
+        }
+        Work::GithubRemote(path) => {
+            require_absolute(&path)?;
+            stream
+                .reply(&crate::git::repository::has_github_remote(git, None, &path).await?)
+                .await
+        }
+        Work::PatchIndex(path) => {
+            require_absolute(&path)?;
+            crate::git::apply::serve(git, &path, stream).await
+        }
+        Work::Git(command) => transport::serve(git, command, stream).await,
+        Work::NativePath(path) => {
+            require_absolute(&path)?;
+            let (translated, account) = tokio::try_join!(
+                folders::windows_path(git.spawner(), path),
+                folders::login_name(),
+            )?;
+            stream.reply(&(translated, account)).await
+        }
+        Work::Translate(path) => {
+            require_absolute(&path)?;
+            let resolved = resolve_real_location(&path).await?;
+            let translated = folders::windows_path(git.spawner(), resolved).await?;
+            stream.reply(&translated).await
+        }
+        Work::List(request) => {
+            let listing = FolderListService::new(folders::home(git.spawner())?, git.clone());
+            let result = match listing.local_listing(request).await {
+                Ok(listing) => Ok(listing),
+                Err(FolderListError::Refused(refusal)) => Err(refusal),
+                Err(error) => return Err(io::Error::other(error)),
+            };
+            stream.reply(&result).await
+        }
+        Work::Resolve(path) => {
+            let root = resolver.resolve_local_root(&path).await;
+            stream.reply(&root).await
+        }
+        Work::Repository(path) => {
+            require_absolute(&path)?;
+            stream.reply(&resolver.local_identity(&path).await).await
+        }
+        Work::Tree(path) => {
+            require_absolute(&path)?;
+            stream
+                .reply(&resolver.local_working_tree_root(&path).await)
+                .await
+        }
+        Work::Trees(path) => {
+            require_absolute(&path)?;
+            stream
+                .reply(&resolver.local_working_trees(&path).await)
+                .await
+        }
+        Work::GitEntry(path) => {
+            require_absolute(&path)?;
+            stream.reply(&has_visible_git_entry(&path).await).await
+        }
+        Work::Key(path) => {
+            require_absolute(&path)?;
+            stream
+                .reply(&crate::folder::canonical_path::canonical_folder_path(&path).await?)
+                .await
+        }
+        Work::Kind(path) => {
+            require_absolute(&path)?;
+            stream.reply(&local_kind(&path).await?).await
+        }
+        Work::Check(path) => {
+            require_absolute(&path)?;
+            read_within_ceiling(&path, |folder| std::fs::read_dir(folder).map(drop)).await?;
+            stream.reply(&()).await
+        }
+        Work::Admit {
+            anchor,
+            vcs_type,
+            directory,
+            provenance_roots,
+        } => {
+            require_absolute(&anchor)?;
+            for path in &provenance_roots {
+                require_absolute(path)?;
+            }
+            let candidate = WorkspaceExecutionRootCandidate {
+                mount_canonical_root: &anchor,
+                vcs_type,
+                directory: directory.as_deref(),
+                attached_mount_roots: std::slice::from_ref(&anchor),
+                provenance_roots: &provenance_roots,
+            };
+            stream
+                .reply(&validate_execution_root(&resolver, candidate).await)
+                .await
+        }
+    }
+}
+
+pub(crate) fn require_absolute(path: &Path) -> io::Result<()> {
+    if path.is_absolute() {
+        Ok(())
+    } else {
+        Err(io::Error::new(
+            io::ErrorKind::InvalidInput,
+            "a workspace path must be absolute",
+        ))
+    }
+}
+
+pub(crate) async fn repository<T: DeserializeOwned>(
+    git: &GitRunner,
+    place: &WslPlace,
+    work: Work,
+) -> Result<T, RepoRefusal> {
+    wsl::request(git.spawner(), place, &Request(work))
+        .await
+        .map_err(|error| refusal_of_filesystem_failure(&error))?
+}
+
+pub(crate) async fn distribution(
+    spawner: &Spawner,
+    requested: &WslPlace,
+) -> Result<WslPlace, RepoRefusal> {
+    let rows = wsl::distributions(spawner)
+        .await
+        .map_err(|error| refusal_of_filesystem_failure(&error))?;
+    let name = requested.distro.as_str();
+    let row = rows
+        .into_iter()
+        .find(|row| {
+            PathRules::Windows.environment_name_key(row.place.distro.as_str())
+                == PathRules::Windows.environment_name_key(name)
+        })
+        .ok_or_else(|| RepoRefusal::DistributionNotFound {
+            distro: requested.distro.clone(),
+        })?;
+    if row.version != 2 {
+        return Err(RepoRefusal::DistributionNeedsWsl2 {
+            distro: row.place.distro,
+        });
+    }
+    Ok(row.place)
+}
+
+/// The native project place on this computer. A distribution always has its own place.
+pub fn native_place() -> Option<Place> {
+    PathRules::NATIVE
+        .has_drive_letters()
+        .then_some(Place::Windows(WindowsPlace::Value))
+}
+
+/// The distribution where a path is kept, absent for native paths.
+pub fn distribution_place(place: Option<&Place>) -> Option<&WslPlace> {
+    match place {
+        Some(Place::Wsl(distribution)) => Some(distribution),
+        _ => None,
+    }
+}
+
+/// Joins one name without letting a Windows host insert a backslash into a Linux path.
+pub fn join(place: Option<&Place>, folder: &Path, name: &str) -> PathBuf {
+    if distribution_place(place).is_some() {
+        return format!(
+            "{}/{}",
+            folder.to_string_lossy().trim_end_matches('/'),
+            name
+        )
+        .into();
+    }
+    folder.join(name)
+}
+
+/// The path and its actual disk. A Windows drive reached through a Linux mount stays on Windows.
+pub async fn locate(
+    spawner: &Spawner,
+    path: &FilesystemPath,
+    requested: Option<&WslPlace>,
+) -> Result<(FilesystemPath, Option<Place>), RepoRefusal> {
+    let mut path = path.clone();
+    let mut requested = requested.cloned();
+    if native_place().is_some()
+        && let Some(unc) = distribution_of(Path::new(path.as_str()))
+    {
+        let distro = DistroName::new(unc.distro).ok_or_else(invalid_path)?;
+        let place = WslPlace { distro };
+        if requested.as_ref().is_some_and(|other| other != &place) {
+            return Err(invalid_path());
+        }
+        requested = Some(place);
+        path = FilesystemPath::new(unc.linux_path).map_err(|_| invalid_path())?;
+    }
+    let Some(requested) = requested else {
+        if !PathRules::NATIVE.names_complete_location(path.as_str()) {
+            return Err(invalid_path());
+        }
+        return Ok((path, native_place()));
+    };
+    let place = distribution(spawner, &requested).await?;
+    if !PathRules::Posix.names_complete_location(path.as_str()) {
+        return Err(invalid_path());
+    }
+    let windows: String = wsl::request(
+        spawner,
+        &place,
+        &Request(Work::Translate(path.as_str().into())),
+    )
+    .await
+    .map_err(|error| refusal_of_filesystem_failure(&error))?;
+    match distribution_of(Path::new(&windows)) {
+        Some(unc) if unc.distro.eq_ignore_ascii_case(place.distro.as_str()) => {
+            Ok((path, Some(Place::Wsl(place))))
+        }
+        None if PathRules::Windows.names_complete_location(&windows) => {
+            let drive = FilesystemPath::new(windows).map_err(|_| invalid_path())?;
+            Ok((drive, native_place()))
+        }
+        _ => Err(invalid_path()),
+    }
+}
+
+fn invalid_path() -> RepoRefusal {
+    RepoRefusal::RootResolutionFailed {
+        reason: RepoMountRootResolutionReason::NotAbsolute,
+        detail: None,
+    }
+}
+
+/// Follows links in the distribution where the path is valid.
+pub async fn real_path(git: &GitRunner, place: Option<&Place>, path: &Path) -> io::Result<PathBuf> {
+    match place {
+        Some(Place::Wsl(place)) => {
+            wsl::request(git.spawner(), place, &Request(Work::RealPath(path.into()))).await
+        }
+        _ => sidekicks_std::file::real_location::resolve_real_path(path).await,
+    }
+}
+
+/// The entry itself, without following a symbolic link.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+pub enum EntryKind {
+    /// A regular file.
+    File,
+    /// A directory.
+    Folder,
+    /// A symbolic link.
+    Link,
+    /// A device, pipe, socket or other special entry.
+    Other,
+}
+
+/// Looks up one name on the disk of its project. A missing name has no kind.
+pub async fn entry_kind(
+    git: &GitRunner,
+    place: Option<&Place>,
+    path: &Path,
+) -> io::Result<Option<EntryKind>> {
+    match place {
+        Some(Place::Wsl(place)) => {
+            wsl::request(git.spawner(), place, &Request(Work::Kind(path.into()))).await
+        }
+        _ => local_kind(path).await,
+    }
+}
+
+async fn local_kind(path: &Path) -> io::Result<Option<EntryKind>> {
+    read_within_ceiling(path, |path| match std::fs::symlink_metadata(path) {
+        Ok(entry) if entry.is_file() => Ok(Some(EntryKind::File)),
+        Ok(entry) if entry.is_dir() => Ok(Some(EntryKind::Folder)),
+        Ok(entry) if entry.is_symlink() => Ok(Some(EntryKind::Link)),
+        Ok(_) => Ok(Some(EntryKind::Other)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    })
+    .await
+}

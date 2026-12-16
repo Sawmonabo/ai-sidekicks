@@ -263,7 +263,7 @@ pub(crate) async fn move_codex_session_to_fork(
     let service = Arc::clone(&task.record.service);
     let connection = service.connection()?;
     let _claim = service.begin_thread_claim();
-    let mut tool_servers = open_fork_tool_servers(task.record, dependencies)?;
+    let mut tool_servers = open_fork_tool_servers(task.record, dependencies).await?;
     let moved = async {
         let forked = request_codex_fork(
             task.record,
@@ -522,7 +522,7 @@ pub(super) async fn fork_onto_settings(
     // Frames of the fork that arrive before it is registered are held for it.
     let _claim = service.begin_thread_claim();
     let boundary = before_turn_id.map_or(CodexForkBoundary::Whole, CodexForkBoundary::BeforeTurn);
-    let mut tool_servers = open_fork_tool_servers(task.record, dependencies)?;
+    let mut tool_servers = open_fork_tool_servers(task.record, dependencies).await?;
     let moved = async {
         let mut settings = task
             .record
@@ -690,7 +690,7 @@ async fn move_record_to_fork(
 
 // The daemon's tool servers opened for a fork of the record's session, which replaces the
 // conversation's entries once Codex is sent them.
-fn open_fork_tool_servers(
+async fn open_fork_tool_servers(
     record: &CodexSessionRecord,
     dependencies: &CodexForkDependencies,
 ) -> Result<Option<CodexDaemonToolServers>, CodexError> {
@@ -702,6 +702,7 @@ fn open_fork_tool_servers(
         record.session_id,
         record.callback_tools(),
     )
+    .await
 }
 
 // Rolls back the tool servers a fork opened and the record did not take, so the session's own

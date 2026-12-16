@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use sidekicks_platforms::{ProcessRecord, UnixDomainStream, unix_domain_peer_process};
 use sidekicks_std::mutex_lock::lock;
@@ -48,6 +48,12 @@ pub struct ProviderServiceHold {
     process_id: u32,
     /// The serving process's record, `None` where the system could not read it.
     serving_process: Option<ProcessRecord>,
+}
+
+/// The guest process's service connections, shared by guest provider sockets and local listeners.
+pub fn guest_services() -> &'static Arc<ProviderServiceProcesses> {
+    static SERVICES: LazyLock<Arc<ProviderServiceProcesses>> = LazyLock::new(Arc::default);
+    &SERVICES
 }
 
 impl ProviderServiceProcesses {

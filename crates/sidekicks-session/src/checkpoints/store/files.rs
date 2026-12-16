@@ -85,7 +85,9 @@ const ALSO_CHANGED: &str = concat!(
      JOIN checkpoint_versions AS versions ON versions.checkpoint_id = checkpoints.checkpoint_id
      JOIN checkpoint_versions AS changes ON changes.path = versions.path
      JOIN session_checkpoints AS other ON other.checkpoint_id = changes.checkpoint_id
+     JOIN sessions AS other_session ON other_session.id = other.session_id
      WHERE other.session_id <> @sessionId
+       AND other_session.place IS (SELECT place FROM sessions WHERE id = @sessionId)
        AND changes.recorded_at >= (SELECT created_at FROM session_checkpoints
                                   WHERE session_id = @sessionId AND run_id = @runId
                                     AND epoch = @epoch AND position = @position LIMIT 1)
@@ -95,7 +97,10 @@ const ALSO_CHANGED: &str = concat!(
 );
 
 /// A file restore's before-images and the windows and other sessions that can rule them out.
+#[derive(serde::Serialize, serde::Deserialize)]
 pub(in crate::checkpoints) struct FilePlan {
+    /// The place where the checked paths have meaning.
+    pub(in crate::checkpoints) place: Option<sidekicks_contracts::place::Place>,
     /// The session that owns the images.
     pub(in crate::checkpoints) session_id: SessionId,
     /// The working folder to resolve the recorded absolute paths against.
@@ -105,7 +110,7 @@ pub(in crate::checkpoints) struct FilePlan {
     /// One earliest version per path, in path order.
     pub(in crate::checkpoints) versions: Vec<StoredCheckpointVersion>,
     /// Large files, including those superseded at a later capture.
-    pub(in crate::checkpoints) shadows: HashMap<ShadowId, rusqlite::Result<Shadow>>,
+    pub(in crate::checkpoints) shadows: HashMap<ShadowId, Result<Shadow, String>>,
     /// The folders this session owns on other volumes.
     pub(in crate::checkpoints) volumes: Vec<VolumeFolder>,
     /// Paths touched while a command moved the branch.
@@ -232,7 +237,11 @@ pub(in crate::checkpoints) fn read_file_plan(
     } else {
         for version in &versions {
             if let CheckpointVersionContent::Shadow { shadow_id, .. } = &version.version.content {
-                shadows.insert(*shadow_id, read_shadow(&snapshot, session_id, *shadow_id));
+                shadows.insert(
+                    *shadow_id,
+                    read_shadow(&snapshot, session_id, *shadow_id)
+                        .map_err(|error| error.to_string()),
+                );
             }
         }
         if !shadows.is_empty() {
@@ -240,6 +249,7 @@ pub(in crate::checkpoints) fn read_file_plan(
         }
     }
     Ok(FilePlan {
+        place: folder.place,
         session_id,
         checkout,
         checkout_root,

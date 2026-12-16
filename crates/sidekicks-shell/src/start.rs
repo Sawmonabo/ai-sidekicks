@@ -57,7 +57,7 @@ pub(crate) struct ShellStartInput<'a> {
     /// Whether `Simplify for a screen reader` is on.
     pub(crate) is_screen_reader_mode_on: bool,
     /// The variables each provider reads as the screen-reader switch, from its driver's descriptor.
-    pub(crate) screen_reader_environment_names: &'a [&'static str],
+    pub(crate) screen_reader_environment_names: &'a [&'a str],
     /// The folders every shell's start writes its scripts and nonce file in.
     pub(crate) startup_folders: &'a ShellStartupFolders,
     /// The session's working folder, which the shell starts in.
@@ -104,6 +104,7 @@ pub(crate) enum ShellStartPlanError {
 pub(crate) async fn check_working_folder(
     session_id: &SessionId,
     session: SessionWorkingFolder,
+    spawner: &sidekicks_platforms::Spawner,
 ) -> Result<PathBuf, HandlerError> {
     let refuse = |cause: &str| {
         HandlerError::Refused(
@@ -125,8 +126,15 @@ pub(crate) async fn check_working_folder(
         ));
     };
     let gone = "The session's working folder is gone from disk, so no shell can start in it.";
-    match tokio::fs::metadata(&folder).await {
-        Ok(facts) if facts.is_dir() => Ok(folder),
+    let reading = if let Some(sidekicks_contracts::place::Place::Wsl(place)) = &session.place {
+        crate::wsl::is_directory(spawner, place, &folder).await
+    } else {
+        tokio::fs::metadata(&folder)
+            .await
+            .map(|facts| facts.is_dir())
+    };
+    match reading {
+        Ok(true) => Ok(folder),
         Ok(_) => Err(refuse(gone)),
         Err(error) if error.kind() == io::ErrorKind::NotFound => Err(refuse(gone)),
         Err(error) => Err(HandlerError::Internal(Box::new(error))),

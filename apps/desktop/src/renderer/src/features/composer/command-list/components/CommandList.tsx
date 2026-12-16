@@ -10,9 +10,12 @@ import { REVIEW_TARGETS } from "../console/session.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import type { ComposerProps, DraftComposerProps } from "#renderer/registries/composer/registry.js";
 import { agentDefinitionFeedFor } from "#renderer/services/daemon/definitions.js";
+import { projectListFeedFor } from "#renderer/services/daemon/project-list.js";
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { skillListFeedFor } from "#renderer/services/daemon/skills.js";
 import { useAgentDefinitions } from "#renderer/store/agents/hooks/useAgentDefinitions.js";
+import { useSharedFeedsState } from "#renderer/store/hooks/useSharedFeedsState.js";
+import { projectLists } from "#renderer/store/projects/list.js";
 import { listedSessionOf } from "#renderer/store/session/directory/state.js";
 import { useSessionDirectory } from "#renderer/store/session/directory/useSessionDirectory.js";
 import { useSkillListState } from "#renderer/store/skills/hooks/useSkillListState.js";
@@ -102,6 +105,11 @@ export function CommandChoices(
   });
   const skills = useSkillListState(skillListFeedFor(bridge), isOpen);
   const agents = useAgentDefinitions(agentDefinitionFeedFor(bridge), isOpen);
+  const drafts = useSharedFeedsState(
+    projectLists,
+    projectListFeedFor(bridge),
+    isOpen && target === undefined && props.projectId !== undefined,
+  );
   const directory = useSessionDirectory(
     sessionDirectoryFeedFor(bridge),
     isOpen && target !== undefined,
@@ -276,7 +284,12 @@ export function CommandChoices(
   }
   const onlySkills = text.startsWith("/skills ");
   if (rest.length > 0 && !onlySkills) return null;
+  const project =
+    target === undefined && drafts.status === "served"
+      ? drafts.projects.find((entry) => entry.projectId === projectId)
+      : undefined;
   const entries = composeCommandList({
+    place: session?.place ?? project?.place,
     runnableCommands: readComposerCommands(route, commandLineHandlers).runnableCommands,
     list,
     skills: skills.state.status === "served" ? skills.state.skills : [],

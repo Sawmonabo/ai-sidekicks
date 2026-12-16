@@ -3,10 +3,10 @@
 
 mod ingest_artifacts;
 mod parse;
-mod read;
+pub(crate) mod read;
 mod save_artifact;
 mod template;
-mod write;
+pub(crate) mod write;
 
 use std::io::{self, Read};
 use std::path::{Component, Path};

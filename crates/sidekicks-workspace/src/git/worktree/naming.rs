@@ -96,6 +96,8 @@ pub(crate) struct WorktreeName {
 /// What every plan for one session's tree on one project shares.
 #[derive(Clone, Debug)]
 pub(crate) struct WorktreeNameBase {
+    /// The place supplies the path separator for the final name.
+    pub(crate) place: Option<sidekicks_contracts::place::Place>,
     /// The project's or the machine's pattern.
     pub(crate) pattern: BranchNamePattern,
     /// The session's short id.
@@ -143,6 +145,8 @@ impl WorktreeNaming {
     /// from. Fails when the project's naming or the machine's pattern cannot be read.
     pub(crate) async fn base_for(
         &self,
+        git: &crate::git::process::GitRunner,
+        place: Option<&sidekicks_contracts::place::Place>,
         repo_mount_id: &RepoMountId,
         session_id: &SessionId,
     ) -> Result<WorktreeNameBase, WorktreeNamingError> {
@@ -151,10 +155,14 @@ impl WorktreeNaming {
             Some(pattern) => pattern,
             None => self.sources.read_machine_branch_pattern().await?,
         };
+        let root = super::creation::disk::root(git, place, &self.worktrees_folder)
+            .await
+            .map_err(|error| WorktreeNamingError(Box::new(error)))?;
         Ok(WorktreeNameBase {
+            place: place.cloned(),
             pattern,
             session_short_id: short_id_of(session_id.text().as_str()),
-            project_folder: self.worktrees_folder.join(project.slug),
+            project_folder: crate::wsl::join(place, &root, &project.slug),
         })
     }
 
@@ -212,11 +220,15 @@ impl WorktreeNamePlan {
         } else {
             format!("-{ordinal}")
         };
-        let folder_path = self.base.project_folder.join(format!(
-            "{}-{}",
-            self.base.session_short_id,
-            with_suffix(&self.folder_tail, &suffix)
-        ));
+        let folder_path = crate::wsl::join(
+            self.base.place.as_ref(),
+            &self.base.project_folder,
+            &format!(
+                "{}-{}",
+                self.base.session_short_id,
+                with_suffix(&self.folder_tail, &suffix)
+            ),
+        );
         match &self.branch {
             PlannedBranch::Supplied(branch_name) => WorktreeName {
                 branch_name: format!("{branch_name}{suffix}"),
@@ -246,10 +258,11 @@ impl WorktreeNamePlan {
     /// check's refusal when the folder is not a path the wire takes.
     pub(crate) fn describe_at(&self, ordinal: u32) -> Result<NewWorktreeSuggestion, TextError> {
         let (fixed_part, _after) = split_pattern(&self.base.pattern, &self.base.session_short_id);
-        let folder_before = self
-            .base
-            .project_folder
-            .join(format!("{}-", self.base.session_short_id));
+        let folder_before = crate::wsl::join(
+            self.base.place.as_ref(),
+            &self.base.project_folder,
+            &format!("{}-", self.base.session_short_id),
+        );
         // The plan's own tail is read before any suffix, which would make an empty one `-2`.
         let suggested_tail = match &self.branch {
             PlannedBranch::Tail(tail) if !tail.is_empty() => {

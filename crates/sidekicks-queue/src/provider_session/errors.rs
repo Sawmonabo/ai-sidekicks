@@ -22,6 +22,7 @@ use sidekicks_provider::runtime_binding::resume::RuntimeBindingNotResumable;
 use sidekicks_provider::runtime_binding::store::RuntimeBindingStoreError;
 use sidekicks_session::agent_tree::sweep::AgentTreeSweepError;
 use sidekicks_session::changes::refuse_unchangeable_session;
+use sidekicks_session::directory::lookups::SessionWriteError;
 use sidekicks_session::run::agent::RunAgentReadError;
 use sidekicks_session::run::binding_cursors::RunBindingCursorError;
 use sidekicks_session::run::start_request::DaemonStopRefusal;
@@ -313,6 +314,28 @@ pub enum ProviderSessionError {
         #[source]
         moved_back: DriverError,
     },
+    /// The provider restored its previous switch after the store failed.
+    #[error("the auto memory switch for session {session_id} was not stored")]
+    AutoMemoryNotStored {
+        /// The session.
+        session_id: SessionId,
+        /// Why the store failed.
+        #[source]
+        cause: SessionWriteError,
+    },
+    /// The store failed and the provider could not restore its switch.
+    #[error(
+        "the auto memory switch for session {session_id} was not stored ({stored}) or restored"
+    )]
+    AutoMemoryNotMovedBack {
+        /// The session.
+        session_id: SessionId,
+        /// Why the store failed.
+        stored: SessionWriteError,
+        /// Why the move back failed.
+        #[source]
+        moved_back: DriverError,
+    },
     /// SQLite refused a read, or a stored value does not read as its type.
     #[error("a read of the session's bindings, mode, level or kept schedules failed")]
     Read(#[from] rusqlite::Error),
@@ -341,7 +364,11 @@ impl ProviderSessionError {
     /// failure of its own keep; every other refusal goes out bare.
     pub fn answer(&self, underneath: impl Fn() -> Box<dyn Error + Send + Sync>) -> HandlerError {
         let refusal = match self {
-            Self::Provider(refusal) => refusal.copy_with_source(underneath),
+            Self::Provider(refusal)
+            | Self::AutoMemoryNotStored {
+                cause: SessionWriteError::Refused(refusal),
+                ..
+            } => refusal.copy_with_source(underneath),
             Self::LevelNotStored {
                 cause: NoticeWriteError::Refused(refusal),
                 ..
@@ -394,6 +421,11 @@ impl ProviderSessionError {
                 ..
             }
             | Self::ModeNotMovedBack { .. }
+            | Self::AutoMemoryNotStored {
+                cause: SessionWriteError::Write(_),
+                ..
+            }
+            | Self::AutoMemoryNotMovedBack { .. }
             | Self::Read(_)
             | Self::Pool(_) => return HandlerError::Internal(underneath()),
         };

@@ -81,10 +81,17 @@ impl ClaudeProjectToolServers {
 pub(crate) async fn list_claude_session_config_homes(
     sources: &ClaudeSpawnSources,
     own_environment: &[(String, String)],
+    guest: Option<&sidekicks_provider::wsl::GuestHome>,
 ) -> ClaudeSessionConfigHomes {
+    if let Some(guest) = guest {
+        return ClaudeSessionConfigHomes {
+            person: ClaudePersonConfigFiles::in_distribution(guest, &guest.environment).await,
+            own: ClaudePersonConfigFiles::in_distribution(guest, own_environment).await,
+        };
+    }
     let home = &sources.home_folder;
     ClaudeSessionConfigHomes {
-        person: ClaudePersonConfigFiles::resolve(&sources.base_environment, home).await,
+        person: ClaudePersonConfigFiles::resolve(&sources.base_environment.snapshot(), home).await,
         own: ClaudePersonConfigFiles::resolve(own_environment, home).await,
     }
 }
@@ -126,7 +133,11 @@ pub(crate) async fn read_claude_session_tool_servers(
     }
     if let Some(Some(mut config)) = person_config {
         if config.get(MCP_SERVERS_MEMBER).is_some_and(Value::is_object) {
-            read.person_config = Some(homes.person.person_config.clone());
+            let config = &homes.person.person_config;
+            read.person_config = Some(sidekicks_platforms::distribution_of(config).map_or_else(
+                || config.clone(),
+                |location| PathBuf::from(location.linux_path),
+            ));
         }
         if let Some(project_key) = &project_key {
             match ClaudePersonConfigFile::deserialize(&config) {

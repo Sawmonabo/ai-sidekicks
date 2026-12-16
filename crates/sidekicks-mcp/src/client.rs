@@ -218,6 +218,7 @@ impl McpClient {
             session_id,
             server_name,
             binding: None,
+            distribution: None,
             http: self.http.clone(),
             prompt_watchers: Arc::clone(&self.prompt_watchers),
             task_watches: Arc::clone(&self.task_watches),

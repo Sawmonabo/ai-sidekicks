@@ -3,38 +3,46 @@
 //! whose reading fails still answers, with both `null` and the failure in the service log, and so
 //! does one whose wake helper status cannot be read, with no `wakeHelper`.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use jiff::Timestamp;
 use sidekicks_contracts::daemon::status::{
     DAEMON_STATUS_TEXT_MAX_LEN, DaemonHostedAccount, DaemonMemoryReading, DaemonProcessState,
-    DaemonProcessorReading, DaemonStatusRead, DaemonStatusReadResponse,
+    DaemonProcessorReading, DaemonStatusRead, DaemonStatusReadResponse, DaemonWslDistribution,
+    DaemonWslDistributionStatus,
 };
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::negotiation::CURRENT_PROTOCOL_VERSION;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::process_identity::ProcessIdentity;
 use sidekicks_contracts::provider::account::methods::ProviderWakeHelperState;
 use sidekicks_contracts::release_manifest::ReleaseVersion;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_contracts::wire::number::Percent;
 use sidekicks_contracts::wire::text::BoundedText;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
+use sidekicks_platforms::{PathRules, Spawner, wsl};
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::account::wake_helper::{MachineWakeHelper, wake_helper_state};
 use sidekicks_recovery::status::RecoveryStatusTracker;
 use sidekicks_store::credential_store::items::SecretItems;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::database::stored_column::{place_column, unsigned_integer_column};
 use sidekicks_store::machine::identity_key::MachineIdentity;
 
 use crate::daemon::process_tree_usage::ProcessTreeUsageReader;
 
 /// The running daemon's facts the status read reports.
 pub(crate) struct StatusMethodsDeps {
+    /// The live distribution connections, observed without starting any of them.
+    pub(crate) spawner: Spawner,
     /// The daemon's own process as the system knows it, read once at its start.
     pub(crate) process_identity: ProcessIdentity,
     /// Where the daemon is in its own life at the moment of the call.
@@ -78,7 +86,11 @@ pub(crate) fn register_status_methods(
 
 // The status at this call; a failed processor and memory reading reads as `null` for both.
 async fn read_status(deps: &StatusMethodsDeps) -> Result<DaemonStatusReadResponse, HandlerError> {
-    let usage = match deps.usage_reader.read(std::process::id()).await {
+    let usage = match deps
+        .usage_reader
+        .read_combined(std::process::id(), &deps.spawner)
+        .await
+    {
         Ok(usage) => Some(usage),
         Err(error) => {
             tracing::warn!(
@@ -136,12 +148,62 @@ async fn read_status(deps: &StatusMethodsDeps) -> Result<DaemonStatusReadRespons
         memory,
         recovery,
         relay: None,
-        wsl: None,
+        wsl: read_distributions(deps).await?,
         secrets_file,
         machine_key: deps.machine_identity.machine_key().await,
         wake_helper: read_wake_helper(deps).await?,
         hosted_account: DaemonHostedAccount::SignedOut { cause: None },
     })
+}
+
+// Count kept sessions even when this process has never opened their distribution.
+async fn read_distributions(
+    deps: &StatusMethodsDeps,
+) -> Result<Option<UniqueList<DaemonWslDistribution, 1, { usize::MAX }>>, HandlerError> {
+    if PathRules::NATIVE != PathRules::Windows {
+        return Ok(None);
+    }
+    let mut statuses = wsl::statuses(&deps.spawner)
+        .into_iter()
+        .filter(|(_, status)| !matches!(status, DaemonWslDistributionStatus::Stopped {}))
+        .map(|(place, status)| (place.distro, (status, 0_u64)))
+        .collect::<BTreeMap<_, _>>();
+    let readings = deps
+        .reads
+        .read(ReadLength::Short, move |reader| {
+            let mut query = reader.prepare(
+                "SELECT place, count(*) FROM sessions WHERE place IS NOT NULL GROUP BY place",
+            )?;
+            let mut rows = query.query([])?;
+            while let Some(row) = rows.next()? {
+                if let Some(Place::Wsl(place)) = place_column(row, 0)? {
+                    let (_, count) = statuses
+                        .entry(place.distro)
+                        .or_insert((DaemonWslDistributionStatus::Stopped {}, 0));
+                    *count += unsigned_integer_column(row, 1)?;
+                }
+            }
+            Ok::<_, Box<dyn std::error::Error + Send + Sync>>(statuses)
+        })
+        .await
+        .map_err(HandlerError::Internal)?;
+    if readings.is_empty() {
+        return Ok(None);
+    }
+    let lines = readings
+        .into_iter()
+        .map(|(distro, (status, count))| {
+            Ok(DaemonWslDistribution {
+                distro,
+                status,
+                session_count: SafeInt::new(count)
+                    .ok_or_else(|| internal("too many sessions in one distribution"))?,
+            })
+        })
+        .collect::<Result<Vec<_>, HandlerError>>()?;
+    Ok(Some(
+        UniqueList::new(lines).expect("one line per distribution"),
+    ))
 }
 
 // The wake helper's status while any account's wake switch is on; none on a system with no

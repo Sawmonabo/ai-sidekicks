@@ -20,6 +20,7 @@ import {
   WORKFLOW_RUN_HANDLE_UNDECLARED_CODE,
   WORKFLOW_CODE_PACKAGES_NOT_LOCKED_CODE,
 } from "@ai-sidekicks/contracts/workflow/run/control";
+import { PROVIDER_ACCOUNT_IN_USE_CODE } from "@ai-sidekicks/contracts/provider/account/methods";
 import { PROJECT_CLONE_REFUSED_CODE } from "@ai-sidekicks/contracts/repo/clone";
 import { readGuardedProperty } from "../wire/errors.js";
 
@@ -69,6 +70,14 @@ export interface RefusalFolder {
 
 /** Every member a producer may carry on a refusal beyond the core three; each is optional. */
 export interface RefusalExtensions {
+  /** Holders of an account the registry cannot remove yet. */
+  readonly accountHolders?:
+    | { readonly heldBy: "sessions"; readonly sessionIds: readonly string[] }
+    | { readonly heldBy: "waitingSteps" };
+  /** A refused folder or command names the distribution it needs. */
+  readonly distro?: string;
+  /** The chat's own place when converting to a project across places is refused. */
+  readonly place?: "windows" | { readonly distro: string };
   /** Every refused graph rule, in the service's order. */
   readonly workflowFindings?: readonly WorkflowDefinitionFinding[];
   /** The steps a start refusal named, resolved against the version the person is starting. */
@@ -115,13 +124,25 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
       : code === PROJECT_CLONE_REFUSED_CODE
         ? "line"
         : "cause";
-  const cause = readCause(readGuardedProperty(source, causeKey));
+  const rawCause = readGuardedProperty(source, causeKey);
+  const cause = readCause(rawCause);
+  const accountHolders = readAccountHolders(code, source);
+  const distro = readDistribution(code, source);
+  const place = readConversionPlace(code, source);
   const folder = readFolder(code, source);
   const provider = readProvider(code, source);
   const workflowFindings = readWorkflowFindings(code, source, "findings");
   const workflowNodes = readWorkflowNodes(code, source, "nodeIds");
   const skillPath = readSkillPath(code, source, "path");
-  const providerFailureDetail = readCause(readGuardedProperty(source, "providerFailureDetail"));
+  const providerFailureDetail =
+    code === "session.sideQuestion.refused"
+      ? sideQuestionRefusal(rawCause)
+      : readCause(
+          readGuardedProperty(
+            source,
+            code === "session.goal.notApplied" ? "fallbackAction" : "providerFailureDetail",
+          ),
+        );
   const reason = readListedReason(readGuardedProperty(source, "reason"));
   // One read of `runningHolder`, so a getter answering differently cannot mix two runs.
   const runningHolder = readGuardedProperty(source, "runningHolder");
@@ -137,6 +158,9 @@ export function wireDetailsExtension(code: string, source: unknown): RefusalExte
     ...(providerFailureDetail === undefined ? {} : { providerFailureDetail }),
     ...(reason === undefined ? {} : { reason }),
     ...(holder === undefined ? {} : { holder }),
+    ...(accountHolders === undefined ? {} : { accountHolders }),
+    ...(distro === undefined ? {} : { distro }),
+    ...(place === undefined ? {} : { place }),
     ...(folder === undefined ? {} : { folder }),
     ...(provider === undefined ? {} : { provider }),
     ...(skillPath === undefined ? {} : { skillPath }),
@@ -187,6 +211,48 @@ function readRemedy(remedy: unknown): WireRefusalRemedy | undefined {
   return typeof kind === "string" && typeof accountId === "string"
     ? { kind, accountId }
     : undefined;
+}
+
+function sideQuestionRefusal(cause: unknown): string | undefined {
+  if (readGuardedProperty(cause, "cause") !== "refused") return undefined;
+  const sentence = readCause(readGuardedProperty(cause, "sentence"));
+  const explanation = readCause(readGuardedProperty(cause, "explanation"));
+  return sentence && explanation && sentence !== explanation
+    ? `${sentence}\n${explanation}`
+    : (sentence ?? explanation);
+}
+
+function readAccountHolders(code: unknown, source: unknown): RefusalExtensions["accountHolders"] {
+  if (code !== PROVIDER_ACCOUNT_IN_USE_CODE) return undefined;
+  const heldBy = readGuardedProperty(source, "heldBy");
+  if (heldBy === "waitingSteps") return { heldBy };
+  if (heldBy !== "sessions") return undefined;
+  const sessionIds = readGuardedProperty(source, "sessionIds");
+  return Array.isArray(sessionIds) ? { heldBy, sessionIds } : undefined;
+}
+
+function readDistribution(code: unknown, source: unknown): string | undefined {
+  switch (code) {
+    case "repoMount.distributionNotFound":
+    case "repoMount.distributionNeedsWsl2":
+    case "provider.distributionNotFound":
+    case "provider.distributionNeedsWsl2":
+      return readCause(readGuardedProperty(source, "distro"));
+    default:
+      return undefined;
+  }
+}
+
+function readConversionPlace(code: unknown, source: unknown): RefusalExtensions["place"] {
+  if (code !== "session.conversion.refused") {
+    return undefined;
+  }
+  const place = readGuardedProperty(source, "place");
+  if (place === "windows") {
+    return place;
+  }
+  const distro = readCause(readGuardedProperty(place, "distro"));
+  return distro === undefined ? undefined : { distro };
 }
 
 /** A cause where it is a string, or `undefined`. */
@@ -327,6 +393,10 @@ const REFUSAL_EXTENSION_READERS: {
     code: unknown,
   ) => Required<RefusalExtensions>[Member] | undefined;
 } = {
+  accountHolders: (candidate, code) =>
+    readAccountHolders(code, readGuardedProperty(candidate, "accountHolders")),
+  distro: (candidate, code) => readDistribution(code, candidate),
+  place: (candidate, code) => readConversionPlace(code, candidate),
   workflowFindings: (candidate, code) => readWorkflowFindings(code, candidate, "workflowFindings"),
   workflowNodes: (candidate, code) => readWorkflowNodes(code, candidate, "workflowNodes"),
   retry: carriedRetryHint,

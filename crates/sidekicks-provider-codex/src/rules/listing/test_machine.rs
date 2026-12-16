@@ -64,7 +64,7 @@ impl Machine {
         let account_homes: Vec<CodexRuleAccountHome> = ["a", "b"]
             .into_iter()
             .map(|name| CodexRuleAccountHome {
-                account_id: account(name),
+                account_id: Some(account(name)),
                 home_folder: root.join(format!("home-{name}")),
             })
             .collect();

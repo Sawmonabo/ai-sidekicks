@@ -26,6 +26,7 @@ export function ChildRunView(props: {
   readonly parentStore: SessionStore;
   readonly disclosure: ChildRunDisclosure;
   readonly row: ChildRunTreeRow;
+  readonly isLatestRun: boolean;
   readonly rows: readonly ChildRunTreeRow[];
   readonly hueTokenName: string | undefined;
   readonly definition: React.ComponentProps<typeof AgentMark>["definition"];
@@ -43,7 +44,13 @@ export function ChildRunView(props: {
   const started = parseInstant(head.startedAt).epochMilliseconds;
   const page = disclosure.expansionFor(childRunId);
   const { readPage } = disclosure;
-  const sessionStore = useChildTranscript(props.parentStore, child, disclosure, page);
+  const sessionStore = useChildTranscript(
+    props.parentStore,
+    child,
+    disclosure,
+    page,
+    props.isLatestRun,
+  );
   const [isFollowing, setFollowing] = useState(() => !isRunSettled(child.state));
   const [isFocused, setFocused] = useState(false);
   const root = useRef<HTMLDivElement>(null);

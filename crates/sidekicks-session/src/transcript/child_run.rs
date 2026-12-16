@@ -54,11 +54,13 @@ use crate::transcript::window::{
 const PARENT_RUN_ID_PAYLOAD_KEY: &str = "parentRunId";
 
 // A run's rows: its own events, the events filed under it, and its children's creation rows, each
-// a search of its own index, merged in log order. A settings report names its agent alone.
+// a search of its own index, merged in log order. Some reports name only an agent.
 // File it with that agent's newest run at the report, skipping helpers that share its process.
 static RUN_ROWS_AFTER_SQL: LazyLock<String> = LazyLock::new(|| {
     let queued = SessionEventType::AgentRunQueued.as_str();
     let notice = SessionEventType::SessionNoticePosted.as_str();
+    let updated = SessionEventType::SessionGoalUpdated.as_str();
+    let cleared = SessionEventType::SessionGoalCleared.as_str();
     let helper = <&'static str>::from(ChildRunProvenance::ProviderSubagent);
     let agent = queued_run_agent_sql("start");
     let readable_start = readable_event_sql("start");
@@ -77,10 +79,12 @@ static RUN_ROWS_AFTER_SQL: LazyLock<String> = LazyLock::new(|| {
             AND run_id IN (SELECT run_id FROM runs WHERE parent_run_id = @run_id)
          UNION ALL
          SELECT * FROM session_events AS report
-          WHERE report.session_id = @session_id AND report.type = '{notice}'
+          WHERE report.session_id = @session_id
             AND report.sequence > @after_position AND {readable_report}
             AND report.run_id IS NULL AND report.target_run_id IS NULL
-            AND json_extract(report.payload, '$.kind') = 'settingsIgnored'
+            AND (report.type IN ('{updated}', '{cleared}')
+              OR (report.type = '{notice}' AND json_extract(report.payload, '$.kind')
+                  IN ('settingsIgnored', 'goalNotMet', 'goalCheckUnfinished')))
             AND @run_id = (
                SELECT start.run_id FROM session_events AS start
                JOIN runs ON runs.run_id = start.run_id

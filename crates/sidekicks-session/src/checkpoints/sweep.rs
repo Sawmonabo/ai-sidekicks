@@ -38,7 +38,7 @@ use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, text_column,
 };
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
-use sidekicks_workspace::folder::canonical_path::canonical_folder_path;
+use sidekicks_workspace::folder::canonical_path::folder_key;
 use sidekicks_workspace::git::turn_snapshot::capture_folder::plain_capture_folder;
 use sidekicks_workspace::git::turn_snapshot::repack::{
     CaptureFolderPass, CaptureFolderSweep, CapturePacking, SnapshotPoint,
@@ -53,7 +53,7 @@ use crate::checkpoints::sweep::orphans::OrphanWalks;
 use crate::checkpoints::volume_folders::{VolumeFolderRemoval, remove_volume_folder};
 use crate::run::turn_capture::TurnCapture;
 
-mod orphans;
+pub(super) mod orphans;
 
 /// How often the sweep runs after its first pass at the daemon's start.
 pub const CHECKPOINT_SWEEP_INTERVAL: Duration = Duration::from_hours(1);
@@ -425,15 +425,24 @@ impl CheckpointSweep {
             if stop.is_cancelled() {
                 break;
             }
-            let removed_folder = folder.clone();
-            let removing = self
-                .deps
-                .packing
-                .folder_work()
-                .run_blocking(move || remove_volume_folder(&removed_folder));
-            match removing.await {
+            let removed = if let Some(Place::Wsl(distribution)) = folder.place.as_ref() {
+                Ok(super::distribution::remove_owed(
+                    self.deps.packing.git().spawner(),
+                    distribution,
+                    &folder,
+                )
+                .await)
+            } else {
+                let removed_folder = folder.clone();
+                self.deps
+                    .packing
+                    .folder_work()
+                    .run_blocking(move || remove_volume_folder(&removed_folder))
+                    .await
+            };
+            match removed {
                 Ok(Ok(VolumeFolderRemoval::Removed)) => {
-                    deletes.push(delete_owed_folder_statement(&folder.folder));
+                    deletes.push(delete_owed_folder_statement(&folder));
                 }
                 Ok(Ok(VolumeFolderRemoval::VolumeAbsent)) => {}
                 Ok(Err(error)) => tracing::warn!(
@@ -557,7 +566,7 @@ impl CheckpointSweep {
                 read_pair_rows(reader).map_err(CheckpointSweepError::from)
             })
             .await?;
-        let mut canonical: HashMap<String, Option<PathBuf>> = HashMap::new();
+        let mut canonical: HashMap<(Option<Place>, String), Option<PathBuf>> = HashMap::new();
         let mut pairs: Vec<Pair> = Vec::new();
         let mut positions: HashMap<PairKey, usize> = HashMap::new();
         let mut unplaced: HashMap<SessionId, HashSet<String>> = HashMap::new();
@@ -572,26 +581,39 @@ impl CheckpointSweep {
                     Some(row.session_id),
                 ),
             };
-            let spelling = row.common_folder.unwrap_or_else(|| {
-                plain_capture_folder(&owner_folder, row.lineage_id)
-                    .to_string_lossy()
-                    .into_owned()
-            });
-            if !canonical.contains_key(&spelling) {
-                let resolved = match canonical_folder_path(Path::new(&spelling)).await {
-                    Ok(resolved) => Some(resolved),
-                    Err(error) => {
-                        tracing::warn!(
-                            common_folder = spelling.as_str(),
-                            error = &error as &(dyn Error + 'static),
-                            "a recorded repository's git folder does not resolve"
-                        );
-                        None
-                    }
-                };
-                canonical.insert(spelling.clone(), resolved);
+            let place = row.place.as_ref();
+            if let Some(Place::Wsl(distribution)) = place
+                && !sidekicks_platforms::wsl::is_live(
+                    self.deps.packing.git().spawner(),
+                    distribution,
+                )
+            {
+                continue;
             }
-            let common_folder = canonical.get(&spelling).cloned().flatten();
+            let plain = plain_capture_folder(&owner_folder, row.lineage_id);
+            let spelling = row
+                .common_folder
+                .unwrap_or_else(|| plain.to_string_lossy().into_owned());
+            let common_place = place.filter(|_| Path::new(&spelling) != plain);
+            let lookup = (row.place.clone(), spelling.clone());
+            if !canonical.contains_key(&lookup) {
+                let resolved =
+                    match folder_key(self.deps.packing.git(), common_place, Path::new(&spelling))
+                        .await
+                    {
+                        Ok(resolved) => Some(resolved),
+                        Err(error) => {
+                            tracing::warn!(
+                                common_folder = spelling.as_str(),
+                                error = &error as &(dyn Error + 'static),
+                                "a recorded repository's git folder does not resolve"
+                            );
+                            None
+                        }
+                    };
+                canonical.insert(lookup.clone(), resolved);
+            }
+            let common_folder = canonical.get(&lookup).cloned().flatten();
             let Some(common_folder) = common_folder else {
                 if row.source == FROM_WINDOW {
                     unplaced.entry(row.session_id).or_default().insert(spelling);

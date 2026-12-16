@@ -399,7 +399,7 @@ mod tests {
             provider_scratch_folder: root.path().join("scratch"),
             home_folder: root.path().join("home"),
             // A home of the test's own, so the sign-out hands over no one's own setup.
-            base_environment: Arc::from([
+            base_environment: sidekicks_platforms::LoginEnvironment::fixed([
                 (
                     "PATH".to_owned(),
                     format!("{}:/usr/bin:/bin", programs.display()),

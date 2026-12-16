@@ -3,6 +3,10 @@
 
 import * as addon from "@ai-sidekicks/client-sdk";
 
+import { isolatedServiceHome } from "../service/start.js";
 import { serveClientHelper } from "./helper.js";
 
-serveClientHelper(process.parentPort, addon);
+serveClientHelper(process.parentPort, {
+  ...addon,
+  instance: new addon.DaemonInstance(isolatedServiceHome(process.env)),
+});

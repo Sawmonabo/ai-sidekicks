@@ -67,7 +67,9 @@ pub fn assign_call_forms(providers: &ProviderRegistry, skills: &mut [SkillListEn
                 let mut ordinal = 1;
                 let mut candidate = packed_name(plugin, skill.name.as_str());
                 let key = |project, name: &String| (skill.place.as_ref(), project, name.clone());
-                while used.contains(&key(None, &candidate))
+                while (skill.origin == AgentDefinitionOrigin::Ours
+                    && used.contains(&(None, None, candidate.clone())))
+                    || used.contains(&key(None, &candidate))
                     || used.contains(&key(skill.project_id, &candidate))
                 {
                     ordinal += 1;

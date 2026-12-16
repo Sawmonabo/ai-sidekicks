@@ -11,6 +11,7 @@ pub mod connection;
 pub mod damage;
 pub mod handed_mark;
 pub mod schema;
+pub mod session_place;
 pub mod session_scope;
 pub mod sql_list;
 pub mod statement;

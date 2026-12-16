@@ -112,7 +112,7 @@ pub(crate) struct CodexCallChecksDependencies {
     pub(crate) background_work: Arc<BackgroundWorkForms>,
     /// The shells Codex may start a command's line with, whose `-lc` wrapper a call's line is
     /// read without.
-    pub(crate) line_shells: Arc<[PathBuf]>,
+    pub(crate) shells: Arc<crate::shells::CodexShellLookup>,
     /// The run each call belongs to, and its limits.
     pub(crate) runs: Arc<dyn CodexCallRuns>,
     /// The driver's tasks, which its shutdown waits for; a held call's card is taken back on one.
@@ -248,7 +248,7 @@ impl CodexCallChecks {
                 | Value::Object(_) => None,
             })
             .filter(|command| !command.is_empty());
-        let line_shells = &self.dependencies.line_shells;
+        let line_shells = &self.dependencies.shells.snapshot().line_shells;
         let Some(action) = read_hook_action(input, command.as_deref(), line_shells) else {
             return Ok(None);
         };
@@ -582,7 +582,9 @@ mod tests {
             session_rules,
             shell_lines: Arc::new(ShellLineReadingBound::new(4096)),
             background_work: Arc::new(BackgroundWorkForms::of_providers(&[&DESCRIPTOR])),
-            line_shells: Arc::new([]),
+            shells: Arc::new(crate::shells::CodexShellLookup::new(
+                sidekicks_platforms::LoginEnvironment::fixed([]),
+            )),
             runs: Arc::new(runs),
             tasks: TaskTracker::new(),
         }));

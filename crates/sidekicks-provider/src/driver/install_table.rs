@@ -15,6 +15,8 @@ use crate::output_validation::is_canonical_semver;
 /// Windows, and macOS and Linux together. `None` where the provider ships no build for that
 /// system.
 pub struct ProviderCommand {
+    /// The installer owning a resolved command and the person's own update preferences.
+    pub read_update: Option<crate::installation::ReadUpdate>,
     /// On Windows.
     pub windows: Option<ProviderCommandLookup>,
     /// On macOS and Linux.

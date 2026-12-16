@@ -3,6 +3,7 @@
 // names. The feed folds changes that arrived during a list read into its answer. A lost feed
 // is a failed read, since an empty list would say there are no providers.
 
+import type { WslPlace } from "@ai-sidekicks/contracts/place";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
 
 import type { Unsubscribe } from "#shared/preload-api.js";
@@ -15,7 +16,7 @@ import { SharedFeed, type Feed, type FeedFold } from "../shared-feed.js";
  */
 export type ProviderSectionsState =
   | { readonly status: "reading" }
-  | { readonly status: "served"; readonly sections: readonly ProviderSection[] }
+  | ({ readonly status: "served"; readonly sections: readonly ProviderSection[] } & ProviderPlaces)
   | { readonly status: "failed" };
 
 /**
@@ -23,8 +24,8 @@ export type ProviderSectionsState =
  * stands, or word that the feed could not be read and nothing it holds is to be trusted.
  */
 export type ProviderSectionsFrame =
-  | { readonly kind: "list"; readonly sections: readonly ProviderSection[] }
-  | { readonly kind: "section"; readonly section: ProviderSection }
+  | ({ readonly kind: "list"; readonly sections: readonly ProviderSection[] } & ProviderPlaces)
+  | ({ readonly kind: "section"; readonly section: ProviderSection } & ProviderPlaces)
   | { readonly kind: "lost" };
 
 /** Open the service's provider feed, handing each frame on, until the handle releases it. */
@@ -53,19 +54,26 @@ export class ProviderSectionsStore extends SharedFeed<
   }
 }
 
+interface ProviderPlaces {
+  readonly stoppedDistributions?: readonly WslPlace[];
+}
+
 /** The state after one frame. */
 function stateAfter(
   state: ProviderSectionsState,
   frame: ProviderSectionsFrame,
 ): ProviderSectionsState {
+  if (frame.kind === "lost") return { status: "failed" };
+  const places =
+    frame.stoppedDistributions === undefined
+      ? {}
+      : { stoppedDistributions: frame.stoppedDistributions };
   switch (frame.kind) {
     case "list":
-      return { status: "served", sections: frame.sections };
-    case "lost":
-      return { status: "failed" };
+      return { status: "served", sections: frame.sections, ...places };
     case "section":
       return state.status === "served"
-        ? { ...state, sections: withSection(state.sections, frame.section) }
+        ? { status: "served", sections: withSection(state.sections, frame.section), ...places }
         : state;
   }
 }

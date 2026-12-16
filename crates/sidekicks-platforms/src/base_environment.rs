@@ -1,9 +1,35 @@
-//! Where the environment every provider's process starts from comes from on this system: on macOS
-//! and Linux the login shell's, captured once per start, with the account's default environment
-//! where the capture fails; on Windows, which has no login shell, the service's own.
+//! The login environment shared by launches in this place. On macOS and Linux it comes from
+//! the login shell, on Windows from the account.
 
 use std::io;
 use std::path::PathBuf;
+use std::sync::Arc;
+
+use tokio::sync::watch;
+
+/// Publishes a complete capture after an install in this place.
+pub type LoginEnvironmentSender = watch::Sender<Arc<[(String, String)]>>;
+
+/// The latest successful capture. Only the snapshot for one launch may span an await.
+#[derive(Clone)]
+pub struct LoginEnvironment(watch::Receiver<Arc<[(String, String)]>>);
+
+impl LoginEnvironment {
+    /// Follows the daemon's captures without retaining a previous environment.
+    pub fn new(sender: &LoginEnvironmentSender) -> Self {
+        Self(sender.subscribe())
+    }
+
+    /// A single capture for a standalone helper or an isolated launch.
+    pub fn fixed(values: impl Into<Arc<[(String, String)]>>) -> Self {
+        Self(watch::channel(values.into()).1)
+    }
+
+    /// Takes one consistent environment without holding up a later capture.
+    pub fn snapshot(&self) -> Arc<[(String, String)]> {
+        Arc::clone(&self.0.borrow())
+    }
+}
 
 /// Where the provider base environment comes from.
 pub enum BaseEnvironmentSource {
@@ -18,8 +44,8 @@ pub enum BaseEnvironmentSource {
         /// login gets none.
         temporary_folder: Option<String>,
     },
-    /// The service's own environment.
-    ServiceEnvironment,
+    /// The current account environment where there is no login shell.
+    AccountEnvironment(Vec<(String, String)>),
 }
 
 /// Where this system's provider base environment comes from, read at each call. Fails with the
@@ -48,5 +74,6 @@ pub fn base_environment_source() -> io::Result<BaseEnvironmentSource> {
         })
     }
     #[cfg(target_os = "windows")]
-    Ok(BaseEnvironmentSource::ServiceEnvironment)
+    crate::windows::login_shell::account_environment()
+        .map(BaseEnvironmentSource::AccountEnvironment)
 }

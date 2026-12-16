@@ -11,9 +11,12 @@ use std::sync::Arc;
 
 use futures_util::FutureExt as _;
 use tokio::net::windows::named_pipe::{NamedPipeServer, ServerOptions};
-use windows_sys::Win32::System::JobObjects::JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+use windows_sys::Win32::System::JobObjects::{
+    JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE, JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+};
 use windows_sys::Win32::System::Threading::{
-    CREATE_NO_WINDOW, PROC_THREAD_ATTRIBUTE_HANDLE_LIST, PROC_THREAD_ATTRIBUTE_JOB_LIST,
+    CREATE_NO_WINDOW, CREATE_SUSPENDED, PROC_THREAD_ATTRIBUTE_HANDLE_LIST,
+    PROC_THREAD_ATTRIBUTE_JOB_LIST, ResumeThread,
 };
 
 use crate::lasting_child::LastingCommand;
@@ -64,6 +67,22 @@ impl PipeChildProcess {
 /// parent's copies of the child's ends close when this returns, whether the start succeeded or
 /// not. Fails with the system's error from the pipes, the job or the start.
 pub fn start_pipe_child(command: LastingCommand) -> io::Result<PipeChild> {
+    start(command, Protocol::DevTools)
+}
+
+/// Starts WSL with private standard streams and a kill-on-close job. Interop programs it starts
+/// belong to the person and may outlive the channel.
+pub(crate) fn start_wsl(command: LastingCommand) -> io::Result<PipeChild> {
+    start(command, Protocol::Wsl)
+}
+
+#[derive(Clone, Copy)]
+enum Protocol {
+    DevTools,
+    Wsl,
+}
+
+fn start(command: LastingCommand, protocol: Protocol) -> io::Result<PipeChild> {
     let (writer, child_reader_end) = create_pipe(Direction::ToChild)?;
     let (reader, child_writer_end) = create_pipe(Direction::FromChild)?;
     let child_reader = duplicate_inheritable(child_reader_end.as_handle())?;
@@ -79,11 +98,14 @@ pub fn start_pipe_child(command: LastingCommand) -> io::Result<PipeChild> {
     drop(command.error_output);
 
     // A handle's value is what Chromium reads back as an unsigned integer.
-    let pipe_argument = format!(
-        "--remote-debugging-io-pipes={},{}",
-        child_reader.as_raw_handle() as usize,
-        child_writer.as_raw_handle() as usize
-    );
+    let pipe_argument = match protocol {
+        Protocol::DevTools => Some(format!(
+            "--remote-debugging-io-pipes={},{}",
+            child_reader.as_raw_handle() as usize,
+            child_writer.as_raw_handle() as usize
+        )),
+        Protocol::Wsl => None,
+    };
     let mut program = wide_text(command.program.as_os_str())?;
     program.push(0);
     let mut command_line = compose_checked_command_line(
@@ -92,13 +114,33 @@ pub fn start_pipe_child(command: LastingCommand) -> io::Result<PipeChild> {
             .arguments
             .iter()
             .map(OsStr::new)
-            .chain(std::iter::once(OsStr::new(&pipe_argument))),
+            .chain(pipe_argument.as_deref().map(OsStr::new)),
     )?;
     let environment = compose_environment_block(&command.environment)?;
     let mut working_folder = wide_text(command.working_folder.as_os_str())?;
     working_folder.push(0);
 
-    let job = create_kill_on_close_job(JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+    let (streams, limits, flags) = match protocol {
+        Protocol::DevTools => (
+            [
+                standard_stream.as_handle(),
+                standard_stream.as_handle(),
+                error_output.as_handle(),
+            ],
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            CREATE_NO_WINDOW,
+        ),
+        Protocol::Wsl => (
+            [
+                child_reader.as_handle(),
+                child_writer.as_handle(),
+                error_output.as_handle(),
+            ],
+            JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE | JOB_OBJECT_LIMIT_SILENT_BREAKAWAY_OK,
+            CREATE_NO_WINDOW | CREATE_SUSPENDED,
+        ),
+    };
+    let job = create_kill_on_close_job(limits)?;
     let jobs = [job.as_handle()];
     let inherited = [
         standard_stream.as_handle(),
@@ -121,12 +163,8 @@ pub fn start_pipe_child(command: LastingCommand) -> io::Result<PipeChild> {
                 thread_security: None,
             },
             &attributes,
-            CREATE_NO_WINDOW,
-            Some([
-                standard_stream.as_handle(),
-                standard_stream.as_handle(),
-                error_output.as_handle(),
-            ]),
+            flags,
+            Some(streams),
         )
     };
     drop(attributes);
@@ -134,9 +172,15 @@ pub fn start_pipe_child(command: LastingCommand) -> io::Result<PipeChild> {
     drop(child_writer);
     let LaunchedProcess {
         process,
-        thread: _thread,
+        thread,
         id,
     } = launched?;
+    if matches!(protocol, Protocol::Wsl) {
+        // SAFETY: the thread is the primary thread of the suspended process inside our job.
+        if unsafe { ResumeThread(thread.as_raw_handle()) } == u32::MAX {
+            return Err(io::Error::last_os_error());
+        }
+    }
     Ok(PipeChild {
         process: PipeChildProcess {
             process: Arc::new(process),

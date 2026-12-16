@@ -36,6 +36,7 @@ import {
   APPEARANCE_VALUE_CHANNEL,
   MACHINE_CLOCK_CHANNEL,
   PREVIEW_CHORD_CHANNEL,
+  PREVIEW_CONDITIONS_CHANNEL,
   NAVIGATION_REQUEST_CHANNEL,
   REOPEN_WINDOW_CHANNEL,
 } from "#shared/bridge-channels.js";
@@ -712,6 +713,14 @@ export class OpenWindows {
     }
     this.#pushedAppearance = painted;
     this.#sendToConsoleDocument(APPEARANCE_VALUE_CHANNEL, painted);
+  }
+
+  /** Route a page's local readings to its pane without exposing the debugger. */
+  public forwardPreviewConditions(
+    reading: import("#shared/preview.js").PreviewPlacement &
+      import("#shared/preview.js").PreviewConditions,
+  ): void {
+    this.#sendToConsoleDocument(PREVIEW_CONDITIONS_CHANNEL, reading);
   }
 
   /** A native page passes only a claimed key to the renderer that owns its pane. */

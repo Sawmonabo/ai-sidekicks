@@ -32,6 +32,7 @@ CREATE TABLE agent_definitions (
   scope                  TEXT NOT NULL DEFAULT 'global'  -- global, or one project's own
                          CHECK(scope IN ('global', 'project')),
   scope_ref              TEXT NOT NULL DEFAULT '',  -- the project record's id at 'project'; '' at 'global'
+  distro                 TEXT,
   source_path            TEXT NOT NULL,  -- the file the definition lives in; on an orphaned row, the last path the file was known at
   orphaned               INTEGER NOT NULL DEFAULT 0  -- 1 while the file is renamed or deleted outside the app
                          CHECK(orphaned IN (0, 1)),
@@ -62,5 +63,5 @@ CREATE TABLE agent_definitions (
 -- Unique within one origin (and plugin) and one scope (and project) over the stored fold, so the
 -- guarantee is the full-Unicode one and a provider's own `reviewer` sits beside ours.
 CREATE UNIQUE INDEX idx_agent_definitions_name_folded
-  ON agent_definitions(origin, plugin_name, scope, scope_ref, name_folded) WHERE orphaned = 0 AND load_errors = '[]';
+  ON agent_definitions(origin, plugin_name, scope, scope_ref, coalesce(distro, ''), name_folded) WHERE orphaned = 0 AND load_errors = '[]';
 ";

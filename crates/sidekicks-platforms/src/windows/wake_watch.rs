@@ -253,6 +253,7 @@ unsafe extern "system" fn on_power_event(
         _ => false,
     };
     if is_wake && let Some(wakes) = &*lock_wakes() {
+        crate::wsl::woke();
         wakes.notify_one();
     }
     ERROR_SUCCESS

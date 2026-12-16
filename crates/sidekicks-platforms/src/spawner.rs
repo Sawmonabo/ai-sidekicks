@@ -19,6 +19,7 @@ type Job = Box<dyn FnOnce() + Send>;
 #[derive(Clone)]
 pub struct Spawner {
     jobs: mpsc::Sender<Job>,
+    pub(crate) distributions: std::sync::Arc<crate::wsl::Registry>,
 }
 
 impl Spawner {
@@ -34,7 +35,10 @@ impl Spawner {
                     job();
                 }
             })?;
-        Ok(Self { jobs })
+        Ok(Self {
+            jobs,
+            distributions: std::sync::Arc::default(),
+        })
     }
 
     /// Runs `job` on the spawner thread and answers what it returned. Fails when the thread has

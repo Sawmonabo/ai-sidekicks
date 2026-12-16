@@ -85,6 +85,7 @@ async fn a_former_service_its_record_no_longer_pins_leaves_no_tree_running() {
         return;
     };
     let launch = CodexProcessLaunch {
+        distribution: None,
         program: std::env::current_exe().expect("the test program names itself"),
         arguments: stand_in_arguments(ROOT_STAND_IN),
         environment: vec![(

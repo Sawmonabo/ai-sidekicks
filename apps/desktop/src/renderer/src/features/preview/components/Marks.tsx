@@ -6,6 +6,7 @@ import {
   type PreviewMark,
   type PreviewPoint,
 } from "@ai-sidekicks/contracts/preview/methods";
+import type { PreviewPicture } from "#shared/preview.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
 import type { PageMarks } from "../hooks/usePageMarks.js";
 import { AddressLineButton } from "./AddressLineButton.js";
@@ -47,46 +48,59 @@ export function MarksToolbar({ marks }: MarksProps): React.JSX.Element | null {
 }
 
 /** The docked tools remain visible beside the picture but outside its drawing coordinates. */
-export function MarksOverlay({ marks }: MarksProps): React.JSX.Element | null {
+export function MarksOverlay({
+  marks,
+  motion,
+}: MarksProps & { readonly motion: PreviewPicture | undefined }): React.JSX.Element | null {
   const { sheet, tool } = marks;
-  if (!sheet || !tool) return null;
-  const { page, tools, image } = sheet.picture;
+  const picture = sheet && tool ? sheet.picture : motion;
+  if (!picture) return null;
+  const { page, tools, image } = picture;
   return (
-    <div className="meridian-preview-sheet">
+    <div className="meridian-preview-sheet" style={!tool ? { pointerEvents: "none" } : undefined}>
       <div
         className="meridian-preview-sheet__page"
-        style={{ width: percent(page.width), height: percent(page.height) }}
+        style={{
+          left: percent(page.x),
+          top: percent(page.y),
+          width: percent(page.width),
+          height: percent(page.height),
+        }}
       >
         <FrozenImage bytes={image} />
-        <Drawing marks={marks} sheet={sheet} tool={tool} />
+        {sheet && tool ? <Drawing marks={marks} sheet={sheet} tool={tool} /> : null}
       </div>
       {tools ? (
         <div
           className="meridian-preview-sheet__tools"
           style={
-            page.width < 1
-              ? { left: percent(page.width), top: 0 }
-              : { top: percent(page.height), left: 0 }
+            page.x > 0
+              ? { width: percent(page.x), top: 0, left: 0 }
+              : page.width < 1 && page.height >= page.width
+                ? { left: percent(page.width), top: 0 }
+                : { top: percent(page.height), left: 0 }
           }
         >
           <FrozenImage bytes={tools} />
         </div>
       ) : null}
-      <div className="meridian-preview-sheet__bar">
-        {tool === "stroke" ? <PenHue marks={marks} /> : null}
-        {sheet.marks.length > 0 ? (
-          <>
-            <AddressLineButton
-              label="Clear marks"
-              disabled={marks.busy}
-              onActivate={() => {
-                marks.replace([]);
-              }}
-            />
-            <AddressLineButton label="Send marks" disabled={marks.busy} onActivate={marks.send} />
-          </>
-        ) : null}
-      </div>
+      {sheet && tool ? (
+        <div className="meridian-preview-sheet__bar">
+          {tool === "stroke" ? <PenHue marks={marks} /> : null}
+          {sheet.marks.length > 0 ? (
+            <>
+              <AddressLineButton
+                label="Clear marks"
+                disabled={marks.busy}
+                onActivate={() => {
+                  marks.replace([]);
+                }}
+              />
+              <AddressLineButton label="Send marks" disabled={marks.busy} onActivate={marks.send} />
+            </>
+          ) : null}
+        </div>
+      ) : null}
     </div>
   );
 }

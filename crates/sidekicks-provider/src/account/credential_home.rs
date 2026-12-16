@@ -185,6 +185,11 @@ pub fn is_account_home(data_folder: &Path, folder: &Path) -> bool {
     folder.parent() == Some(&*account_homes_folder(data_folder))
 }
 
+/// An account's home on a disk holding a provider's local files.
+pub fn home_path(data_folder: &Path, account_id: &ProviderAccountId) -> PathBuf {
+    account_homes_folder(data_folder).join(account_id.as_str())
+}
+
 // The folder of account homes under `data_folder`.
 fn account_homes_folder(data_folder: &Path) -> PathBuf {
     data_folder.join(ACCOUNT_HOMES_FOLDER_NAME)
@@ -202,7 +207,7 @@ pub(super) fn create_credential_home(
 ) -> io::Result<CredentialHome> {
     let homes = account_homes_folder(data_folder);
     create_missing_private_folders(&homes)?;
-    let home = CredentialHome(homes.join(account_id.as_str()));
+    let home = CredentialHome(home_path(data_folder, account_id));
     create_new_private_folder(home.path())?;
     if let Err(error) = furnish_credential_home(data_folder, descriptor, &home) {
         remove_tree(home.path())?;
@@ -505,7 +510,18 @@ pub async fn ensure_agent_memory_link(
     descriptor: &'static ProviderDescriptor,
     home: &Path,
 ) -> Result<(), sidekicks_std::file::BlockingStepError> {
+    ensure_memory_link_in_place(data_folder, data_folder, descriptor, home).await
+}
+
+/// Links a local account home to the single copy of agent memory on the daemon's disk.
+pub(crate) async fn ensure_memory_link_in_place(
+    data_folder: &Path,
+    shared_data: &Path,
+    descriptor: &'static ProviderDescriptor,
+    home: &Path,
+) -> Result<(), sidekicks_std::file::BlockingStepError> {
     let data_folder = data_folder.to_owned();
+    let shared_data = shared_data.to_owned();
     let home = home.to_owned();
     run_on_blocking_thread(move || {
         // Two simultaneous launches must not both try to replace the same stale link.
@@ -514,7 +530,7 @@ pub async fn ensure_agent_memory_link(
         if !is_account_home(&data_folder, &home) || !fs::symlink_metadata(&home)?.is_dir() {
             return Err(io::ErrorKind::NotADirectory.into());
         }
-        link_agent_memory(&data_folder, Some(descriptor), &home)
+        link_agent_memory(&shared_data, Some(descriptor), &home)
     })
     .await
 }

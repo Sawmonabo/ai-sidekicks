@@ -90,7 +90,12 @@ impl<'sources> ClaudeServerEntryReader<'sources> {
                 server_name,
                 ..
             } => {
-                let project_key = resolve_claude_config_project_key(scope_ref.as_str()).await?;
+                let folder = sidekicks_platforms::wsl::host_path(
+                    sidekicks_provider::driver::mcp_server::read::binding_distribution(binding),
+                    Path::new(scope_ref.as_str()),
+                );
+                let project_key =
+                    resolve_claude_config_project_key(&folder.to_string_lossy()).await?;
                 let config = &person.person_config;
                 Ok(declared(entry_at(
                     self.read_file(config, read_json_file_naming_failure::<Value>(config))
@@ -108,7 +113,11 @@ impl<'sources> ClaudeServerEntryReader<'sources> {
                 server_name,
                 ..
             } => {
-                let servers_file = Path::new(scope_ref.as_str()).join(SERVERS_FILE);
+                let servers_file = sidekicks_platforms::wsl::host_path(
+                    sidekicks_provider::driver::mcp_server::read::binding_distribution(binding),
+                    Path::new(scope_ref.as_str()),
+                )
+                .join(SERVERS_FILE);
                 let read_servers_file = read_json_file_naming_failure::<Value>(&servers_file);
                 Ok(declared(entry_at(
                     self.read_file(&servers_file, read_servers_file).await?,

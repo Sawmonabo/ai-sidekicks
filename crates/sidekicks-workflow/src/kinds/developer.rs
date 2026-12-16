@@ -20,7 +20,7 @@ use sidekicks_workspace::git::process::GitRunner;
 
 pub(crate) mod callback_tool;
 pub(crate) mod git;
-mod http;
+pub(crate) mod http;
 pub(crate) mod mcp_tool;
 mod repo_diff;
 mod run_tests;

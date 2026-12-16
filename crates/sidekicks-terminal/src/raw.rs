@@ -22,6 +22,7 @@ impl OutputFilter for KeepAllOutput {
 impl EventListener for NoListener {}
 
 impl ScreenListener for NoListener {
+    const KEEPS_SCREEN: bool = false;
     fn find_questions(&mut self, _output: &[u8], _ends: &mut Vec<usize>) {}
 
     fn answer_question(&mut self) {}

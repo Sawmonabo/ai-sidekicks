@@ -6,9 +6,13 @@
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, Weak};
 
 use sidekicks_platforms::find_executables;
+use tokio::sync::Mutex;
 
+use super::version::GitBuild;
+use super::{GitError, GitRunner};
 use crate::git::GIT_ENTRY_NAME;
 use crate::git::worktree::reads::LINKED_RECORDS_FOLDER_NAME;
 
@@ -71,6 +75,49 @@ const STRIPPED_GIT_ENVIRONMENT_NAMES: [&str; 19] = [
 /// from, and no prompt, which would wait on a terminal the daemon lacks until the timeout.
 const PINNED_GIT_ENVIRONMENT: [(&str, &str); 3] =
     [("LC_ALL", "C"), ("LANG", "C"), GIT_TERMINAL_PROMPT_OFF];
+
+/// A weak key lets an old capture, including its secrets, go as soon as its last call ends.
+pub(super) struct GitLookup {
+    environment: Weak<[(String, String)]>,
+    path: Option<Arc<Path>>,
+    build_record: Arc<Mutex<Option<GitBuild>>>,
+}
+
+/// The executable, build facts and environment from one lookup, held for a single operation.
+pub(super) struct GitLaunch {
+    pub(super) path: Arc<Path>,
+    pub(super) login: Arc<[(String, String)]>,
+    pub(super) build_record: Arc<Mutex<Option<GitBuild>>>,
+}
+
+impl GitRunner {
+    /// Resolves git once per login environment. A missing command fails when first needed.
+    pub(super) async fn local_executable(&self) -> Result<GitLaunch, GitError> {
+        let mut cached = self.lookup.lock().await;
+        let login = self.login_environment.snapshot();
+        let environment = Arc::downgrade(&login);
+        if cached
+            .as_ref()
+            .is_none_or(|entry| !entry.environment.ptr_eq(&environment))
+        {
+            let values = Arc::clone(&login);
+            let path = tokio::task::spawn_blocking(move || find_git_executable(&values))
+                .await
+                .map_err(|error| GitError::Start(io::Error::other(error)))?;
+            *cached = Some(GitLookup {
+                environment,
+                path: path.map(Arc::from),
+                build_record: Arc::default(),
+            });
+        }
+        let lookup = cached.as_ref().expect("git was looked up for this capture");
+        Ok(GitLaunch {
+            path: lookup.path.clone().ok_or(GitError::NotFound)?,
+            login,
+            build_record: Arc::clone(&lookup.build_record),
+        })
+    }
+}
 
 /// The first absolute `git` along `environment`'s search path, the person's own (the login
 /// shell's on macOS and Linux); a relative entry is passed over, since it would name the daemon's

@@ -1,0 +1,79 @@
+//! The distribution owns its shell pids. Only terminal ids are returned to the daemon for close.
+
+use std::collections::{HashMap, HashSet};
+use std::io;
+use std::path::Path;
+use std::sync::{Arc, LazyLock, Mutex, Weak};
+
+use sidekicks_contracts::terminal::TerminalId;
+use sidekicks_std::mutex_lock::lock;
+use sidekicks_terminal::{TerminalHandle, Terminals};
+
+use super::folder::end_processes_inside;
+use crate::orphan::nonce_search::is_carried;
+
+static SHELLS: LazyLock<Mutex<HashMap<TerminalId, Shell>>> = LazyLock::new(Mutex::default);
+
+struct Shell {
+    terminals: Weak<Terminals>,
+    handle: TerminalHandle,
+    nonce: String,
+}
+
+/// Registers a shell before acknowledging its open so a folder hold cannot miss it.
+pub(crate) fn register(
+    id: TerminalId,
+    terminals: &Arc<Terminals>,
+    handle: TerminalHandle,
+    nonce: String,
+) {
+    lock(&SHELLS).insert(
+        id,
+        Shell {
+            terminals: Arc::downgrade(terminals),
+            handle,
+            nonce,
+        },
+    );
+}
+
+/// Keeps only the nonce of a shell that left detached processes behind.
+pub(crate) async fn retire(id: &TerminalId, nonce: String) -> io::Result<()> {
+    if !is_carried(nonce).await? {
+        lock(&SHELLS).remove(id);
+    }
+    Ok(())
+}
+
+/// Ends the distribution's descendants working in the folder and identifies live shells inside it.
+pub(crate) async fn close_folder(folder: &Path) -> io::Result<HashSet<TerminalId>> {
+    let mut live = HashMap::new();
+    let mut ended = HashSet::new();
+    let mut nonces = HashSet::new();
+    for (id, shell) in lock(&SHELLS).iter() {
+        if let Some(pid) = shell
+            .terminals
+            .upgrade()
+            .and_then(|terminals| terminals.process_id(shell.handle))
+        {
+            live.insert(pid, id.clone());
+        } else {
+            ended.insert(id.clone());
+        }
+        nonces.insert(shell.nonce.clone());
+    }
+    if nonces.is_empty() {
+        return Ok(HashSet::new());
+    }
+    let roots = live.keys().map(|pid| (*pid, None)).collect();
+    let result = end_processes_inside(roots, nonces, folder)
+        .await
+        .map_err(io::Error::other)?;
+    lock(&SHELLS)
+        .retain(|id, shell| !ended.contains(id) || result.carried_nonces.contains(&shell.nonce));
+    Ok(result
+        .roots_inside
+        .into_iter()
+        .filter_map(|pid| live.remove(&pid))
+        .collect())
+}

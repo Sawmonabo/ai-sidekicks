@@ -3,7 +3,7 @@
 
 // The Preview page host's link between the daemon and the desktop's main process: debug targets, debugger traffic, held sizes, menus and what raises them, input at the machine, downloads, staged files, menu acts, cookies, site data and its carry at quit, and the sign-in page.
 
-import type { SiteOrigin } from "../browser.js";
+import type { InstalledChromiumReading, SiteOrigin } from "../browser.js";
 import type { EmptyPayload } from "../method-descriptor.js";
 import type {
   PreviewInputMessageId,
@@ -581,6 +581,11 @@ export const PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS: PreviewPageLinkMethodDescript
 
 /** The methods of {@link PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS}, each with its kind. */
 export interface PreviewPageHostMethodDescriptors {
+  readonly "preview.page.chromium.read": {
+    readonly method: "preview.page.chromium.read";
+    readonly procedureType: "query";
+    readonly mutating: false;
+  };
   readonly "preview.page.view.open": {
     readonly method: "preview.page.view.open";
     readonly procedureType: "mutation";
@@ -629,6 +634,10 @@ export interface PreviewPageHostMethodDescriptors {
 }
 /** The params, result and emission types of each method of {@link PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS}. */
 export interface PreviewPageHostMethodTypes {
+  readonly "preview.page.chromium.read": {
+    readonly params: EmptyPayload;
+    readonly result: InstalledChromiumReading;
+  };
   readonly "preview.page.view.open": {
     readonly params: PreviewPageRequest;
     readonly result: PreviewPageTargetReportRequest;
@@ -672,6 +681,11 @@ export interface PreviewPageHostMethodTypes {
  */
 export const PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS: PreviewPageHostMethodDescriptors =
   /* @__PURE__ */ Object.freeze({
+    "preview.page.chromium.read": /* @__PURE__ */ Object.freeze({
+      method: "preview.page.chromium.read",
+      procedureType: "query",
+      mutating: false,
+    }),
     "preview.page.view.open": /* @__PURE__ */ Object.freeze({
       method: "preview.page.view.open",
       procedureType: "mutation",

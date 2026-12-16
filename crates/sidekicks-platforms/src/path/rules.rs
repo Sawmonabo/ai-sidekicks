@@ -36,6 +36,36 @@ impl PathRules {
         Self::Posix
     };
 
+    /// The noninteractive shell a provider's published installer script expects.
+    pub fn installer_shell(self) -> (&'static str, &'static [&'static str]) {
+        match self {
+            Self::Windows => (
+                "powershell.exe",
+                &[
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-ExecutionPolicy",
+                    "Bypass",
+                    "-Command",
+                ],
+            ),
+            Self::Posix => ("/bin/sh", &["-c"]),
+        }
+    }
+
+    /// The operating system's own package ownership query, before the file argument.
+    pub fn package_owner_command(
+        self,
+        manager: &str,
+    ) -> Option<(&'static str, &'static [&'static str])> {
+        match (self, manager) {
+            (Self::Posix, "dpkg-query") => Some(("/usr/bin/dpkg-query", &["-S"])),
+            (Self::Posix, "rpm") => Some(("/usr/bin/rpm", &["-qf"])),
+            (Self::Posix, "apk") => Some(("/sbin/apk", &["info", "--who-owns"])),
+            _ => None,
+        }
+    }
+
     /// The separator the system writes between a path's components.
     pub fn separator(self) -> char {
         match self {

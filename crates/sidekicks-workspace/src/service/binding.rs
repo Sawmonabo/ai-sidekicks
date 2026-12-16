@@ -90,7 +90,11 @@ impl WorkspaceService {
         let written = loop {
             let written = self
                 .occupancy
-                .hold_folder_for_write(&admitted.checkout_root)
+                .hold_folder_for_write(
+                    &self.resolver.git,
+                    mount.place.as_ref(),
+                    &admitted.checkout_root,
+                )
                 .await
                 .map_err(WorkspaceServiceError::Folder)?;
             if !written.has_waited {

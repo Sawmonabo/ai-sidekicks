@@ -28,6 +28,7 @@ use crate::session::cost::{TokensPerRun, UsdMicros};
 use crate::session::id::SessionId;
 use crate::turn::ProviderTurnId;
 use crate::typescript::{Definition, TypeScriptModule};
+use crate::web_address::HttpsAddress;
 use crate::wire::instant::WireInstant;
 use crate::wire::integer::SafeInt;
 use crate::wire::text::{ComposedText, FreeFormText, NonEmptyText};
@@ -311,6 +312,8 @@ pub enum SessionNotice {
     LevelUnavailable {
         /// The session.
         session_id: SessionId,
+        /// The provider that reported the level unavailable.
+        provider: ProviderId,
         /// The level that cannot run.
         level: PermissionLevel,
     },
@@ -336,6 +339,8 @@ pub enum SessionNotice {
         from_version: ProviderVersion,
         /// The version it runs.
         to_version: ProviderVersion,
+        /// The provider's official release notes for this build.
+        release_notes_address: HttpsAddress<{ usize::MAX }>,
     },
     /// A provider process a crash ended the session's turn on, or its crash loop stopped, runs
     /// again, brought back by the daemon's own restart, the next send's start or the person's

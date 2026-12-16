@@ -6003,6 +6003,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "42b8cfee0e339a0337359f3c88165702ac6e600dc01c0cc9579a92d62b08477a"
 dependencies = [
  "bitflags 2.13.2",
+ "serde",
 ]
 
 [[package]]
@@ -9038,7 +9039,6 @@ dependencies = [
  "flexi_logger",
  "futures",
  "getrandom 0.4.3",
- "h2",
  "hkdf 0.13.0",
  "hyper-util",
  "instant-acme",
@@ -9163,6 +9163,7 @@ dependencies = [
  "rmcp",
  "rstest",
  "rusqlite",
+ "rustls-platform-verifier",
  "secrecy",
  "serde",
  "serde_json",
@@ -9182,6 +9183,7 @@ dependencies = [
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
+ "tokio-rustls",
  "tokio-util",
  "tracing",
  "url",
@@ -9197,10 +9199,13 @@ dependencies = [
  "base16ct 1.0.0",
  "base64 0.23.1",
  "block2",
+ "bytes",
  "command-fds",
  "dispatch2",
  "futures-util",
  "getrandom 0.4.3",
+ "h2",
+ "http",
  "icu_datetime",
  "icu_locale_core",
  "interprocess",
@@ -9256,6 +9261,7 @@ dependencies = [
  "memchr",
  "proptest",
  "rstest",
+ "serde",
  "serde_json",
  "shlex",
  "sidekicks-contracts",
@@ -9283,6 +9289,7 @@ dependencies = [
  "lru 0.19.0",
  "memchr",
  "mockall",
+ "notify",
  "opentelemetry-proto",
  "process-wrap",
  "proptest",
@@ -9659,6 +9666,8 @@ version = "0.0.0"
 dependencies = [
  "alacritty_terminal",
  "bytes",
+ "futures",
+ "serde",
  "sidekicks-platforms",
  "sidekicks-std",
  "tempfile",
@@ -9746,6 +9755,7 @@ dependencies = [
  "serde",
  "serde_json",
  "sha2 0.11.1",
+ "shlex",
  "sidekicks-contracts",
  "sidekicks-ipc",
  "sidekicks-platforms",

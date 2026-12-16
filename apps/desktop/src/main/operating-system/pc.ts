@@ -1,6 +1,6 @@
 // What main takes alike from Windows and Linux: the system's own title strip, an app that quits
 // with its last window and keeps no menu-bar icon, the system locale's region and clock, About in a
-// Help menu, and no form of the installed editors yet.
+// Help menu.
 
 import { SystemLocaleClockReader } from "../bridge/machine-clock/reader.js";
 import { resolveResourceFile } from "../services/resource-file.js";
@@ -19,16 +19,13 @@ export type PcMainOperatingSystem = Omit<
 /** The About panel's icon, which the package's `resources/` folder carries. */
 const ABOUT_ICON_FILE = "icon.png";
 
-/**
- * The parts Windows and Linux share, `systemName` naming the system as a person reads it in the
- * installed editors' refusal.
- */
-export function pcMainOperatingSystem(systemName: string): PcMainOperatingSystem {
+/** The shared window and menu behavior, each system supplying its editor discovery. */
+export function pcMainOperatingSystem(
+  installedEditors: MainOperatingSystem["installedEditors"],
+): PcMainOperatingSystem {
   return {
     machineClock: new SystemLocaleClockReader(),
-    installedEditors: () => {
-      throw new Error(`The installed editors cannot be read on ${systemName} yet.`);
-    },
+    installedEditors,
     titleBar: { titleBarStyle: "default" },
     keepsRunningWithNoWindow: false,
     applicationMenu: {

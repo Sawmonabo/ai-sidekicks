@@ -281,6 +281,13 @@ async fn connect_kept_service(
     deadline: Instant,
 ) -> Option<(Arc<CodexService>, Vec<KeptConnection>)> {
     let joined = async {
+        if !registry
+            .can_rejoin(params.session_id)
+            .await
+            .map_err(CodexError::Driver)?
+        {
+            return Ok(None);
+        }
         let service = registry
             .service_for_conversation(
                 &params.provider_account_id,

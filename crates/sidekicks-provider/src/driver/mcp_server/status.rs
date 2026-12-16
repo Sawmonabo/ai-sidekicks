@@ -67,6 +67,8 @@ pub struct McpServerStatusEmission {
 /// replaces its predecessor's without touching a live leg's rows.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct McpServerStatusUpdate {
+    /// The cause the daemon can identify from the server declaration and session place.
+    pub failed_reason: Option<sidekicks_contracts::mcp::server::inventory::McpServerFailedReason>,
     /// The session.
     pub session_id: SessionId,
     /// The binding the producer was bound to.
@@ -195,6 +197,7 @@ impl McpServerStatusUpdate {
         Self {
             session_id,
             binding_id,
+            failed_reason: None,
             server_name: emission.server_name,
             reading: emission.reading,
             failure_text: emission.failure_text,

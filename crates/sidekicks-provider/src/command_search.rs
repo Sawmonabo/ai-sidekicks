@@ -15,7 +15,11 @@ use std::process::ExitStatus;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use crate::driver::contract::error::DriverError;
+use crate::installation::command_override;
 use semver::Version;
+use sidekicks_contracts::place::Place;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_platforms::{
     PathRules, ProgramFolder, Spawner, file_facts, find_executables, program_install_folders,
     real_path, user_programs_folder,
@@ -23,6 +27,7 @@ use sidekicks_platforms::{
 use sidekicks_std::child_run::ChildRunError;
 use sidekicks_std::missing_entry::is_gone;
 use sidekicks_std::mutex_lock::lock;
+use sidekicks_workspace::machine_settings::MachineSettingsReader;
 use tokio::sync::OnceCell;
 
 use crate::driver::ProviderDescriptor;
@@ -32,16 +37,17 @@ use crate::spawn_environment::{place_folder_first_on_search_path, remove_environ
 use crate::spawned_version::parse_cli_version_report;
 
 /// How long one build may take to print its version before it ranks below every build that did.
-const VERSION_READ_DEADLINE: Duration = Duration::from_secs(5);
+pub(crate) const VERSION_READ_DEADLINE: Duration = Duration::from_secs(5);
 
 /// The most bytes one stream of a build's `--version` may print; the answer is one short line.
-const VERSION_OUTPUT_BOUND: usize = 64 * 1024;
+pub(crate) const VERSION_OUTPUT_BOUND: usize = 64 * 1024;
 
 /// The search a provider's command falls back to once the spawn environment's `PATH` holds none.
 /// It keeps each build's version for the daemon's life once a read of it printed: a build replaced
 /// at the same path, with another modification time or length, is read again, and so is one whose
 /// read timed out or could not start.
 pub struct ProviderCommandSearch {
+    settings: Option<Arc<dyn MachineSettingsReader>>,
     spawner: Spawner,
     // Per canonical path, one entry, so a replaced build takes its place.
     versions: Mutex<HashMap<PathBuf, FoundBuildVersion>>,
@@ -86,7 +92,46 @@ impl ProviderCommandSearch {
         Self {
             spawner,
             versions: Mutex::new(HashMap::new()),
+            settings: None,
         }
+    }
+
+    /// Resolve overrides from the same source that handles Settings edits.
+    #[must_use]
+    pub fn with_settings(mut self, settings: Arc<dyn MachineSettingsReader>) -> Self {
+        self.settings = Some(settings);
+        self
+    }
+
+    /// The path to launch in one place, or automatic lookup. A read error fails the launch.
+    pub async fn override_for(
+        &self,
+        provider: &ProviderId,
+        place: Option<&Place>,
+    ) -> Result<Option<String>, DriverError> {
+        let Some(settings) = &self.settings else {
+            return Ok(None);
+        };
+        let file = settings
+            .read_machine_settings()
+            .await
+            .map_err(DriverError::Internal)?;
+        Ok(
+            command_override(&file.provider_command_paths, provider, place)
+                .map(|path| path.as_str().to_owned()),
+        )
+    }
+
+    /// The configured native command, or the driver's name for automatic lookup.
+    pub async fn native_command(
+        &self,
+        descriptor: &ProviderDescriptor,
+    ) -> Result<String, DriverError> {
+        let provider = descriptor.provider_id();
+        if let Some(path) = self.override_for(&provider, None).await? {
+            return typed_command(&provider, path);
+        }
+        Ok(auto_command(descriptor).to_owned())
     }
 
     /// The newest build `command` names in `folders`, searched in order, or `None` where none holds
@@ -232,6 +277,30 @@ impl ProviderCommandSearch {
     }
 }
 
+/// The native program name when a provider is set to auto-detect.
+pub fn auto_command(descriptor: &ProviderDescriptor) -> &'static str {
+    descriptor
+        .command_lookup(PathRules::NATIVE)
+        .and_then(|lookup| lookup.names.first())
+        .copied()
+        .unwrap_or_default()
+}
+
+/// A typed path is never searched for as a program name.
+pub fn typed_command(provider: &ProviderId, path: String) -> Result<String, DriverError> {
+    if sidekicks_platforms::is_path_command(&path) {
+        return Ok(path);
+    }
+    Err(crate::driver::error_causes::ExecutableUnresolvable {
+        provider: provider.clone(),
+        requested_command: path,
+        is_typed_path: true,
+        is_build_found: false,
+        cause: io::Error::new(io::ErrorKind::InvalidInput, "The command needs a path."),
+    }
+    .into())
+}
+
 /// The folders a provider's command is looked for in once the spawn environment's `PATH` holds
 /// none, in search order: the provider's own installer's folders from `descriptor`, then the
 /// folders the system's package manager, npm and the Node managers use, each moved by its variable
@@ -338,10 +407,8 @@ fn list_builds(
     hits
 }
 
-// The folders one entry stands for: the folder itself, or the child folder of each installed
-// version, newest version first. A version manager that is not installed has no folder, which is
-// no reason to log.
-fn expand_folder(folder: ProgramFolder) -> Vec<PathBuf> {
+/// The concrete search folders, a version manager’s newest version first.
+pub(crate) fn expand_folder(folder: ProgramFolder) -> Vec<PathBuf> {
     let (versions, child) = match folder {
         ProgramFolder::Folder(folder) => return vec![folder],
         ProgramFolder::EachVersion { versions, child } => (versions, child),

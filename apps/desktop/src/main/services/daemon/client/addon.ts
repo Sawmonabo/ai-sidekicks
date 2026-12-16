@@ -41,22 +41,24 @@ export interface ClientHelperConnectAnswer {
  * a process's identity, the status file's place, and the client's two bounds.
  */
 export interface ClientHelperAddon {
-  connect(
-    presentsToken: boolean,
-    onState: (state: string) => void,
-  ): Promise<ClientHelperConnectAnswer>;
-  waitForDaemon(
-    presentsToken: boolean,
-    onState: (state: string) => void,
-    onRepairing: (details: DaemonRepairingDetails) => void,
-  ): Promise<ClientHelperConnectAnswer>;
-  endDaemon(request: DaemonEndingRequest, presentsToken: boolean): Promise<DaemonEndingOutcome>;
+  readonly instance: {
+    connect(
+      presentsToken: boolean,
+      onState: (state: string) => void,
+    ): Promise<ClientHelperConnectAnswer>;
+    waitForDaemon(
+      presentsToken: boolean,
+      onState: (state: string) => void,
+      onRepairing: (details: DaemonRepairingDetails) => void,
+    ): Promise<ClientHelperConnectAnswer>;
+    endDaemon(request: DaemonEndingRequest, presentsToken: boolean): Promise<DaemonEndingOutcome>;
+    /** Throws when this instance has no run folder. */
+    daemonStatusFilePath(): string;
+  };
   /** Takes the identity as the JSON the addon reads. */
   endDaemonProcess(processIdentityJson: string): Promise<DaemonEndingOutcome>;
   /** The identity as JSON, or `null` when no process holds the id; throws the system's error. */
   readProcessIdentity(processId: number): string | null;
-  /** Throws when this system has no run folder. */
-  daemonStatusFilePath(): string;
   readonly HANDSHAKE_DEADLINE_MS: number;
   readonly DAEMON_FLUSH_WAIT_MS: number;
 }

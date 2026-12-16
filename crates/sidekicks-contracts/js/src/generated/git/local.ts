@@ -96,6 +96,10 @@ export type GitDiffReadRequest =
        * The change request.
        */
       changeRequestNumber: ChangeRequestNumber;
+      /**
+       * One commit of the request.
+       */
+      commitId?: GitObjectId;
     }
   | {
       scope: "workflowRun";
@@ -392,6 +396,10 @@ export type GitActionExecuteRequest =
        */
       formValues: CommitFormValues;
       /**
+       * Pins the preview's checkout, tip and arguments across the confirmation.
+       */
+      previewKey: string;
+      /**
        * The failed command to resume at.
        */
       retryFromCommand?: GitActRetryPoint;
@@ -403,6 +411,10 @@ export type GitActionExecuteRequest =
        */
       sessionId: SessionId;
       /**
+       * Pins the preview's checkout, tip and arguments across the confirmation.
+       */
+      previewKey: string;
+      /**
        * The failed command to resume at.
        */
       retryFromCommand?: GitActRetryPoint;
@@ -413,6 +425,10 @@ export type GitActionExecuteRequest =
        * The session.
        */
       sessionId: SessionId;
+      /**
+       * Pins the preview's checkout, tip and arguments across the confirmation.
+       */
+      previewKey: string;
       /**
        * The failed command to resume at.
        */
@@ -429,6 +445,10 @@ export type GitActionExecuteRequest =
        */
       formValues: ChangeRequestFormValues;
       /**
+       * Pins the preview's checkout, tip and arguments across the confirmation.
+       */
+      previewKey: string;
+      /**
        * The failed command to resume at.
        */
       retryFromCommand?: GitActRetryPoint;
@@ -440,6 +460,21 @@ export type GitActionExecuteRequest =
  */
 export type GitSettledPayload =
   | {
+      cause: "failed";
+      /**
+       * The session.
+       */
+      sessionId: SessionId;
+      /**
+       * The failed action.
+       */
+      action: string;
+      /**
+       * The last error line after removing credentials.
+       */
+      detail: string;
+    }
+  | {
       cause: "committed";
       /**
        * The session.
@@ -449,6 +484,14 @@ export type GitSettledPayload =
        * The commit.
        */
       commitId: GitObjectId;
+      /**
+       * Git's own abbreviation.
+       */
+      shortId: GitShortObjectId;
+      /**
+       * The subject as committed, including any hook edits.
+       */
+      subject: string;
       /**
        * The agent's run that made it.
        */
@@ -487,6 +530,10 @@ export type GitSettledPayload =
        */
       sessionId: SessionId;
       /**
+       * The service whose request vocabulary the conversation uses.
+       */
+      hostKind: GitHostKind;
+      /**
        * Its number.
        */
       requestNumber: ChangeRequestNumber;
@@ -505,6 +552,10 @@ export type GitSettledPayload =
        * The session.
        */
       sessionId: SessionId;
+      /**
+       * The service whose request vocabulary the conversation uses.
+       */
+      hostKind: GitHostKind;
       /**
        * The change request.
        */
@@ -569,6 +620,18 @@ export interface GitBranchContextReadResponse {
    * The repository's default branch.
    */
   defaultBranch: string;
+  /**
+   * The subject and body of the branch tip seed the editable request.
+   */
+  proposedTitle: string;
+  /**
+   * The branch tip's body.
+   */
+  proposedDescription: string;
+  /**
+   * Whether there is a remote to push to or pull from.
+   */
+  hasRemote: boolean;
   /**
    * Its upstream.
    */
@@ -744,6 +807,10 @@ export interface GitActRetryPoint {
  */
 export interface GitActionPreviewResponse {
   /**
+   * The checkout, tip and commands that pressing the button will authorize.
+   */
+  previewKey: string;
+  /**
    * The commands.
    *
    * @minItems 1
@@ -792,6 +859,10 @@ export interface GitActCommand {
    * Where it stands.
    */
   state: GitActCommandState;
+  /**
+   * A failed command can run again only when the write itself failed.
+   */
+  retryable: boolean;
   /**
    * Its output.
    */

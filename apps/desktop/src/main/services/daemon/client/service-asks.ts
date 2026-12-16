@@ -20,7 +20,7 @@ export async function answerServiceAsk(
         return {
           kind: "daemon.ended",
           askId: ask.askId,
-          outcome: await addon.endDaemon(ask.request, ask.presentsToken),
+          outcome: await addon.instance.endDaemon(ask.request, ask.presentsToken),
         };
       case "daemon.endProcess":
         return {

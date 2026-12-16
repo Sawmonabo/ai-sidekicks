@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::free_form_string::{FILE_PATH_MAX_LEN, FilesystemPath};
 use crate::machine::id::MachineId;
-use crate::place::{Place, WslPlace};
+use crate::place::{DistroName, Place, WslPlace};
 use crate::project::{ProjectId, ProjectName};
 use crate::repo::mount::{RepoMountHealth, RepoMountId, RepoMountState, VcsType, WorkspaceId};
 use crate::session::id::SessionId;
@@ -92,6 +92,54 @@ pub struct RepoMountListEntry {
 pub struct RepoMountListResponse {
     /// Every folder.
     pub mounts: Vec<RepoMountListEntry>,
+}
+
+/// A file token's session and path, resolved by the service for opening a native application.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct MachineFolderNativePathRequest {
+    /// The session that named the file.
+    pub session_id: SessionId,
+    /// The file in the session's place.
+    pub path: FilesystemPath,
+}
+
+/// An editor's target inside a distribution.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct DistributionFile {
+    /// The installed name of the distribution.
+    pub distro: DistroName,
+    /// Its login name.
+    pub user: String,
+    /// The Linux path to open.
+    pub path: FilesystemPath,
+}
+
+/// The desktop application's native path and, for distribution-aware editors, its Linux target.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct MachineFolderNativePathResponse {
+    /// The path a native application opens.
+    pub path: FilesystemPath,
+    /// The target for an editor with WSL support.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "DistributionFile")]
+    pub wsl: Option<DistributionFile>,
+    /// Reveal the parent when a name has characters Explorer cannot select.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "True")]
+    pub reveal_parent: Option<True>,
 }
 
 /// `machine.folder.list` for one folder: where to browse (Windows itself when absent, or a WSL 2
@@ -579,6 +627,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<MachineFolderPathSegment>(),
         Definition::read::<MachineFolderTopEntry>(),
         Definition::read::<MachineFolderListResponse>(),
+        Definition::read::<MachineFolderNativePathRequest>(),
+        Definition::read::<DistributionFile>(),
+        Definition::read::<MachineFolderNativePathResponse>(),
         Definition::read::<RepoMountAttachRequest>(),
         Definition::read::<RepoMountAttachResponse>(),
         Definition::read::<RepoMountRequest>(),

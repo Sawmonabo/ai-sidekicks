@@ -5,13 +5,16 @@ use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use sidekicks_platforms::{process_table, tree_under};
+use futures::future::try_join_all;
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::daemon::status::DaemonWslDistributionStatus;
+use sidekicks_platforms::{Spawner, process_table, tree_under, wsl};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::processor_bound::processor_count;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, System};
 
 /// One reading over a process and every process under it.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct ProcessTreeUsage {
     /// A share of the whole machine's processor, from 0 to 100.
     pub(crate) processor_percent: f64,
@@ -25,6 +28,17 @@ pub(crate) enum ProcessTreeUsageError {
     /// The blocking task that reads the tree ended before it gave a reading.
     #[error("the process tree reading ended before it finished")]
     Interrupted(#[source] tokio::task::JoinError),
+    /// A running distribution failed to read its own process tree.
+    #[error("a WSL process tree could not be read")]
+    Guest(#[source] std::io::Error),
+}
+
+/// The guest's process tree only. A caller cannot choose a PID outside the server's tree.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct ReadGuestUsage;
+
+impl wsl::Operation for ReadGuestUsage {
+    const SERVICE: &'static str = "usage";
 }
 
 /// Reads a process tree's processor and memory use when asked, each process's processor share
@@ -55,6 +69,36 @@ impl ProcessTreeUsageReader {
                 last_readings: HashMap::new(),
             })),
         }
+    }
+
+    /// Reads this daemon and the processes below each live guest. A status request never
+    /// launches a distribution.
+    pub(crate) async fn read_combined(
+        &self,
+        root_pid: u32,
+        spawner: &Spawner,
+    ) -> Result<ProcessTreeUsage, ProcessTreeUsageError> {
+        let local = self.read(root_pid);
+        let guests = try_join_all(wsl::statuses(spawner).into_iter().filter_map(
+            |(place, status)| {
+                matches!(status, DaemonWslDistributionStatus::Running {}).then_some(async move {
+                    wsl::request_if_running::<ProcessTreeUsage>(spawner, &place, &ReadGuestUsage)
+                        .await
+                })
+            },
+        ));
+        let (local, guests) = tokio::join!(local, guests);
+        let mut usage = local?;
+        for guest in guests
+            .map_err(ProcessTreeUsageError::Guest)?
+            .into_iter()
+            .flatten()
+        {
+            usage.processor_percent =
+                (usage.processor_percent + guest.processor_percent).min(100.0);
+            usage.resident_bytes = usage.resident_bytes.saturating_add(guest.resident_bytes);
+        }
+        Ok(usage)
     }
 
     /// Reads `root_pid` and every process under it on a blocking thread. Fails when that thread

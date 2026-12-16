@@ -66,6 +66,8 @@ pub struct OpenedToolServerRoute {
     entries: Vec<ToolServerRouteEntry>,
     /// Keeps the entries admitted.
     _hold: Box<dyn Send + Sync>,
+    /// Holds the loopback listener in a distribution for exactly the spawn's admission.
+    listener: Option<crate::wsl::ProviderLoopback>,
 }
 
 /// The daemon's tool servers at an address, registered through a `PortRegistration`. Until it is
@@ -97,7 +99,38 @@ impl OpenedToolServerRoute {
             browser: None,
             entries,
             _hold: hold,
+            listener: None,
         }
+    }
+
+    /// Forwards the conversation's authenticated tools to one guest loopback port. Only the
+    /// route minted by the daemon itself supplies the destination.
+    pub async fn forward_to(
+        &mut self,
+        spawner: &sidekicks_platforms::Spawner,
+        guest: &crate::wsl::GuestHome,
+    ) -> std::io::Result<()> {
+        let Some(first) = self.entries.first() else {
+            return Ok(());
+        };
+        let invalid_route = || std::io::Error::other("the daemon's tool route is not on loopback");
+        let address = url::Url::parse(&first.url).map_err(std::io::Error::other)?;
+        let port = address.port_or_known_default().ok_or_else(invalid_route)?;
+        if address.scheme() != "http" || address.host_str() != Some("127.0.0.1") {
+            return Err(invalid_route());
+        }
+        let listener = crate::wsl::ProviderLoopback::open(spawner, &guest.place, port).await?;
+        for entry in &mut self.entries {
+            let mut url = url::Url::parse(&entry.url).map_err(std::io::Error::other)?;
+            if url.origin() != address.origin() || entry.http_headers.is_empty() {
+                return Err(invalid_route());
+            }
+            url.set_port(Some(listener.port()))
+                .map_err(|()| invalid_route())?;
+            entry.url = url.into();
+        }
+        self.listener = Some(listener);
+        Ok(())
     }
 
     /// The entry of `server_name`, when the spawn opened one.

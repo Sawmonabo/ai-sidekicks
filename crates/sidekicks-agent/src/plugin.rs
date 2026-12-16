@@ -35,6 +35,8 @@ use tokio_util::task::AbortOnDropHandle;
 
 use crate::definition::watch::{RegistryFileWatch, RegistryNotice, RegistryRoot};
 
+pub(crate) mod distribution;
+
 const PAGE_SIZE: usize = 100;
 
 /// The daemon's provider catalog and the installed files published to saved agents and skills.
@@ -77,7 +79,7 @@ impl PluginLibrary {
             let Some(provider) = driver.plugins() else {
                 continue;
             };
-            let paths = provider.watch_paths();
+            let paths = provider.watch_paths(None);
             let mut watcher = RegistryFileWatch::default();
             let mut changes = watcher
                 .register(
@@ -167,7 +169,7 @@ impl PluginLibrary {
         let _hold = self.operations.acquire(id.clone()).await;
         let driver = self.providers.lookup(id)?;
         let provider = plugins(&driver)?;
-        let revision = provider.revision().await?;
+        let revision = provider.revision(None).await?;
         if (!force || revision.is_none())
             && revision == self.revisions.lock().await.get(id).copied()
         {
@@ -185,7 +187,7 @@ impl PluginLibrary {
         configured: Option<(PluginToken, PluginOptionValues)>,
     ) -> Result<Vec<PluginSummary>, HandlerError> {
         let revision = if changed {
-            driver.revision().await?
+            driver.revision(None).await?
         } else {
             None
         };
@@ -200,7 +202,7 @@ impl PluginLibrary {
         } else {
             Ok(())
         };
-        let installed = driver.installed().await?;
+        let installed = driver.installed(None).await?;
         self.roots.send_if_modified(|current| {
             if !changed
                 && current

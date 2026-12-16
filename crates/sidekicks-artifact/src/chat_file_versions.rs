@@ -28,7 +28,7 @@ use std::collections::{HashMap, VecDeque};
 use std::error::Error;
 use std::fs::File;
 use std::io::{self, Read};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::SystemTime;
 
@@ -37,12 +37,12 @@ use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rusqlite::{OptionalExtension as _, named_params};
 use sidekicks_contracts::artifacts::manifest::ArtifactType;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::repo::folders::RepoMountOrigin;
-use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::ComposedText;
-use sidekicks_platforms::WallClock;
+use sidekicks_platforms::{Spawner, WallClock};
 use sidekicks_provider::port::file_tool_write::{
     FileToolWriteClaim, FileToolWriteOpened, FileToolWriteOutcome, FileToolWritePort,
     FileToolWriteSettled,
@@ -73,7 +73,10 @@ use crate::validation::{
     SpooledPayload, Utf8Check, file_name_metadata, keep_leading_bytes, validate_and_store,
 };
 
+use self::folder::ChatFolder;
 use self::tool_claims::{ClaimedVersion, claimed_version};
+
+mod folder;
 
 mod tool_claims;
 
@@ -84,21 +87,6 @@ const FOLDER_MEDIA_TYPE: &str = "inode/directory";
 const NEWEST_CONTENT_HASH_SQL: &str = "SELECT content_hash FROM artifact_manifests
   WHERE repo_mount_id = @repoMountId AND workspace_path = @workspacePath
   ORDER BY version_number DESC LIMIT 1";
-
-// The managed mount of the chat folder its chat's id names.
-const FOLDER_MOUNT_SQL: &str = "SELECT id FROM repo_mounts WHERE managed_session_id = @folderName";
-
-// The managed mount of the chat folder its chat's id names, when the session holds it.
-const HELD_FOLDER_MOUNT_SQL: &str = "SELECT mount.id FROM repo_mounts AS mount
-  JOIN managed_folder_holds AS hold ON hold.repo_mount_id = mount.id
-  WHERE mount.managed_session_id = @folderName AND hold.session_id = @sessionId";
-
-/// A chat folder: its managed mount, and the chat whose id names it on disk.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct ChatFolder {
-    repo_mount_id: RepoMountId,
-    name: SessionId,
-}
 
 /// One path of one chat folder.
 type WorkspacePath = (ChatFolder, ComposedText);
@@ -125,7 +113,7 @@ struct HeldWrites {
     /// The reports waiting on a path's calls or being recorded since they settled.
     due_reports: usize,
     /// The newest caught-up instant, stored once the last due report is recorded.
-    deferred_caught_up: Option<SystemTime>,
+    deferred_caught_up: HashMap<Option<WslPlace>, SystemTime>,
 }
 
 /// One write to record as a path's next version.
@@ -134,6 +122,8 @@ enum PathWrite {
     OnDisk(ManagedWorkspaceWriteKind),
     /// A tool's claim rebuilt in the disk file's form.
     ToolResult(bytes::Bytes),
+    /// A distribution's bytes already spooled to compare a tool's claim.
+    Spooled(Box<SpooledFile>),
 }
 
 /// Why a chat's write was not recorded as a version.
@@ -160,7 +150,7 @@ pub struct ChatFileVersions {
     folder_usage: RepoFolderUsage,
     payloads: Arc<PayloadStore>,
     spool_folder: PathBuf,
-    workspaces_folder: PathBuf,
+    spawner: Spawner,
     clock: Arc<dyn WallClock>,
     held_writes: Mutex<HeldWrites>,
     /// Held per path while its next version is written, so its numbers follow its writes.
@@ -196,7 +186,7 @@ struct SpoolCopy {
 }
 
 impl ChatFileVersions {
-    /// Versions of the writes in the chat folders under `workspaces_folder`, appended through
+    /// Versions of the writes in the local and distributed chat folders, appended through
     /// `appender`, read through `reads`, a folder's holders read through the daemon's
     /// `occupancy` reader, stored into `payloads` and spooled in `spool_folder`, which must be on
     /// the store's volume; each caught-up instant is stored through `watermark`.
@@ -210,7 +200,7 @@ impl ChatFileVersions {
         occupancy: MountOccupancyReader,
         payloads: Arc<PayloadStore>,
         spool_folder: PathBuf,
-        workspaces_folder: PathBuf,
+        spawner: Spawner,
         clock: Arc<dyn WallClock>,
         watermark: Arc<dyn ManagedWritesWatermark>,
     ) -> Self {
@@ -220,7 +210,7 @@ impl ChatFileVersions {
             reads,
             payloads,
             spool_folder,
-            workspaces_folder,
+            spawner,
             clock,
             held_writes: Mutex::default(),
             path_lock: KeyedLock::new(),
@@ -245,7 +235,9 @@ impl ChatFileVersions {
                         );
                     }
                 }
-                ManagedWorkspaceReport::CaughtUp(instant) => self.keep_caught_up(instant).await,
+                ManagedWorkspaceReport::CaughtUp(distribution, instant) => {
+                    self.keep_caught_up(distribution, instant).await
+                }
             }
         }
     }
@@ -254,18 +246,20 @@ impl ChatFileVersions {
     /// is recorded: at once when none waits behind an open tool call, else at the settle that
     /// records the last one, a later instant replacing it meanwhile. A call that never settles
     /// leaves it unstored, so the next start walks from the instant stored before.
-    pub async fn keep_caught_up(&self, instant: SystemTime) {
+    pub async fn keep_caught_up(&self, distribution: Option<WslPlace>, instant: SystemTime) {
         let is_due_now = {
             let mut held_writes = self.lock_held_writes();
             if held_writes.due_reports == 0 {
                 true
             } else {
-                held_writes.deferred_caught_up = Some(instant);
+                held_writes
+                    .deferred_caught_up
+                    .insert(distribution.clone(), instant);
                 false
             }
         };
         if is_due_now {
-            self.watermark.store(instant).await;
+            self.watermark.store(distribution, instant).await;
         }
     }
 
@@ -277,17 +271,9 @@ impl ChatFileVersions {
         &self,
         write: ManagedWorkspaceWrite,
     ) -> Result<(), ChatFileVersionError> {
-        let Some(path) = workspace_path_text(&write.relative_path) else {
+        let Some(key) = self.reported_path(&write).await? else {
             return Ok(());
         };
-        let Some(repo_mount_id) = self.read_folder_mount(write.session_id, None).await? else {
-            return Ok(());
-        };
-        let folder = ChatFolder {
-            repo_mount_id,
-            name: write.session_id,
-        };
-        let key = (folder, path);
         let _path_hold = self.path_lock.acquire(key.clone()).await;
         {
             let mut guard = self.lock_held_writes();
@@ -300,7 +286,7 @@ impl ChatFileVersions {
                 return Ok(());
             }
         }
-        let holder = self.earliest_live_holder(folder).await?;
+        let holder = self.earliest_live_holder(&key.0).await?;
         Ok(self
             .record_version(&key, holder, PathWrite::OnDisk(write.kind))
             .await?)
@@ -400,31 +386,13 @@ impl ChatFileVersions {
             let Some(claim) = self.resolve_claim(key, session_id, claim).await? else {
                 continue;
             };
-            let file_path = self.file_path_of(key);
             let is_explained = index + 1 < call_count || is_call_still_held;
-            let claimed =
-                tokio::task::spawn_blocking(move || claim.version_of(&file_path, is_explained))
-                    .await
-                    .map_err(ArtifactError::from)?
-                    .map_err(ArtifactError::from)?;
-            match claimed {
-                ClaimedVersion::Disk => {
-                    self.record_version(
-                        key,
-                        session_id,
-                        PathWrite::OnDisk(ManagedWorkspaceWriteKind::File),
-                    )
-                    .await?;
-                }
-                ClaimedVersion::Rebuilt(bytes) => {
-                    self.record_version(key, session_id, PathWrite::ToolResult(bytes.into()))
-                        .await?;
-                }
-                ClaimedVersion::Nothing => {}
+            if let Some(write) = self.check_claim(key, claim, is_explained).await? {
+                self.record_version(key, session_id, write).await?;
             }
         }
         if is_report_due {
-            let holder = self.earliest_live_holder(key.0).await?;
+            let holder = self.earliest_live_holder(&key.0).await?;
             self.record_version(
                 key,
                 holder,
@@ -474,13 +442,72 @@ impl ChatFileVersions {
             let mut held_writes = self.lock_held_writes();
             held_writes.due_reports -= 1;
             if held_writes.due_reports == 0 {
-                held_writes.deferred_caught_up.take()
+                std::mem::take(&mut held_writes.deferred_caught_up)
             } else {
-                None
+                return;
             }
         };
-        if let Some(instant) = caught_up {
-            self.watermark.store(instant).await;
+        for (distribution, instant) in caught_up {
+            self.watermark.store(distribution, instant).await;
+        }
+    }
+
+    // Checks distribution writes against the streamed copy, then keeps that copy only on a match.
+    async fn check_claim(
+        &self,
+        key: &WorkspacePath,
+        claim: ResolvedClaim,
+        is_explained: bool,
+    ) -> Result<Option<PathWrite>, ArtifactError> {
+        let mut spooled = None;
+        let path = if let Some(distribution) = &key.0.distribution {
+            let Some(file) = self.spool_report(key, distribution).await? else {
+                return Ok(None);
+            };
+            let path = file.spool_path.clone();
+            spooled = Some(file);
+            path
+        } else {
+            key.0.root.join(key.1.as_str())
+        };
+        let checked = tokio::task::spawn_blocking(move || claim.version_of(&path, is_explained))
+            .await
+            .map_err(ArtifactError::from)
+            .and_then(|result| result.map_err(ArtifactError::from));
+        if matches!(checked, Ok(ClaimedVersion::Disk)) {
+            return Ok(Some(match spooled {
+                Some(file) => PathWrite::Spooled(Box::new(file)),
+                None => PathWrite::OnDisk(ManagedWorkspaceWriteKind::File),
+            }));
+        }
+        if let Some(file) = spooled {
+            if let Err(error) = checked {
+                return Err(remove_spool(file.spool_path, error).await);
+            }
+            remove_unneeded_spool(file.spool_path).await?;
+        }
+        match checked? {
+            ClaimedVersion::Rebuilt(bytes) => Ok(Some(PathWrite::ToolResult(bytes.into()))),
+            ClaimedVersion::Nothing => Ok(None),
+            ClaimedVersion::Disk => unreachable!("a matching copy was retained"),
+        }
+    }
+
+    async fn spool_report(
+        &self,
+        key: &WorkspacePath,
+        distribution: &WslPlace,
+    ) -> Result<Option<SpooledFile>, ArtifactError> {
+        let source = sidekicks_workspace::managed::open_reported_file(
+            &self.spawner,
+            distribution,
+            key.0.name,
+            key.1.as_str(),
+        )
+        .await?;
+        match source {
+            Some(source) => self.spool(source).await.map(Some),
+            None => Ok(None),
         }
     }
 
@@ -492,7 +519,15 @@ impl ChatFileVersions {
         session_id: SessionId,
         write: PathWrite,
     ) -> Result<(), ArtifactError> {
-        let newest_content_hash = self.read_newest_content_hash(key).await?;
+        let newest_content_hash = match self.read_newest_content_hash(key).await {
+            Ok(hash) => hash,
+            Err(error) => {
+                return Err(match write {
+                    PathWrite::Spooled(file) => remove_spool(file.spool_path, error).await,
+                    _ => error,
+                });
+            }
+        };
         let (spooled, media_type) = match write {
             PathWrite::OnDisk(ManagedWorkspaceWriteKind::Folder) => {
                 if newest_content_hash.is_some() {
@@ -501,18 +536,27 @@ impl ChatFileVersions {
                 let spooled = self.spool(&[][..]).await?;
                 (spooled, Some(FOLDER_MEDIA_TYPE))
             }
+            PathWrite::Spooled(file) => (*file, None),
             PathWrite::OnDisk(ManagedWorkspaceWriteKind::File) => {
-                let file_path = self.file_path_of(key);
-                let opened = tokio::task::spawn_blocking(move || match File::open(&file_path) {
-                    Ok(file) => Ok(Some(file)),
-                    Err(error) if is_missing_entry(&error) => Ok(None),
-                    Err(error) => Err(error),
-                })
-                .await??;
-                let Some(file) = opened else {
-                    return Ok(());
-                };
-                (self.spool(file).await?, None)
+                if let Some(distribution) = &key.0.distribution {
+                    let Some(spooled) = self.spool_report(key, distribution).await? else {
+                        return Ok(());
+                    };
+                    (spooled, None)
+                } else {
+                    let file_path = key.0.root.join(key.1.as_str());
+                    let opened =
+                        tokio::task::spawn_blocking(move || match File::open(&file_path) {
+                            Ok(file) => Ok(Some(file)),
+                            Err(error) if is_missing_entry(&error) => Ok(None),
+                            Err(error) => Err(error),
+                        })
+                        .await??;
+                    let Some(file) = opened else {
+                        return Ok(());
+                    };
+                    (self.spool(file).await?, None)
+                }
             }
             PathWrite::ToolResult(bytes) => (self.spool(bytes.reader()).await?, None),
         };
@@ -606,41 +650,11 @@ impl ChatFileVersions {
         }
     }
 
-    // The managed mount of the chat folder `folder_name` names, when one does and, with a
-    // `holder`, that chat holds it.
-    async fn read_folder_mount(
-        &self,
-        folder_name: SessionId,
-        holder: Option<SessionId>,
-    ) -> Result<Option<RepoMountId>, ArtifactError> {
-        self.reads
-            .read(ReadLength::Short, move |connection| {
-                let folder_name = folder_name.text();
-                let read_mount_id =
-                    |row: &rusqlite::Row<'_>| text_column(row, 0, |text| RepoMountId::new(&text));
-                let mount_id = match holder {
-                    Some(holder) => connection.prepare_cached(HELD_FOLDER_MOUNT_SQL)?.query_row(
-                        named_params! {
-                            "@folderName": folder_name.as_str(),
-                            "@sessionId": holder.text().as_str(),
-                        },
-                        read_mount_id,
-                    ),
-                    None => connection.prepare_cached(FOLDER_MOUNT_SQL)?.query_row(
-                        named_params! { "@folderName": folder_name.as_str() },
-                        read_mount_id,
-                    ),
-                };
-                Ok(mount_id.optional()?)
-            })
-            .await
-    }
-
     // The chat a write only the watch reports is recorded on: the folder's earliest live holder,
     // as the folder's origin names it.
     async fn earliest_live_holder(
         &self,
-        folder: ChatFolder,
+        folder: &ChatFolder,
     ) -> Result<SessionId, ChatFileVersionError> {
         match self.folder_usage.read_origin(&folder.repo_mount_id).await? {
             RepoMountOrigin::Managed { session_id, .. } => Ok(session_id),
@@ -648,48 +662,6 @@ impl ChatFileVersions {
                 unreachable!("a mount a chat folder's name finds is a managed mount")
             }
         }
-    }
-
-    // Where `key`'s file sits on disk.
-    fn file_path_of(&self, key: &WorkspacePath) -> PathBuf {
-        self.workspaces_folder
-            .join(key.0.name.to_string())
-            .join(key.1.as_str())
-    }
-
-    // The path `path` names in a chat folder the session holds, read from the folder's name, the
-    // first part under the workspaces folder; none for a path in no folder it holds.
-    async fn workspace_path_of(
-        &self,
-        session_id: SessionId,
-        path: &Path,
-    ) -> Result<Option<WorkspacePath>, ArtifactError> {
-        let Ok(relative_path) = path.strip_prefix(&self.workspaces_folder) else {
-            return Ok(None);
-        };
-        let mut components = relative_path.components();
-        let Some(Component::Normal(folder_name)) = components.next() else {
-            return Ok(None);
-        };
-        let Some(name) = folder_name
-            .to_str()
-            .and_then(|text| SessionId::new(text).ok())
-        else {
-            return Ok(None);
-        };
-        let Some(path) = workspace_path_text(components.as_path()) else {
-            return Ok(None);
-        };
-        let Some(repo_mount_id) = self.read_folder_mount(name, Some(session_id)).await? else {
-            return Ok(None);
-        };
-        Ok(Some((
-            ChatFolder {
-                repo_mount_id,
-                name,
-            },
-            path,
-        )))
     }
 
     fn lock_held_writes(&self) -> MutexGuard<'_, HeldWrites> {
@@ -781,12 +753,6 @@ fn copy_into_spool(mut source: impl Read, spool_path: &Path) -> io::Result<Spool
 // Deletes a spool whose bytes equal the newest version's.
 async fn remove_unneeded_spool(spool_path: PathBuf) -> Result<(), ArtifactError> {
     Ok(tokio::task::spawn_blocking(move || std::fs::remove_file(spool_path)).await??)
-}
-
-// A path inside a workspace as a version's group names it, `/` between its parts; none for the
-// workspace itself.
-fn workspace_path_text(relative_path: &Path) -> Option<ComposedText> {
-    ComposedText::new(relative_path.to_string_lossy().into_owned())
 }
 
 #[cfg(test)]

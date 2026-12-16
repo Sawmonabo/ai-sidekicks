@@ -21,9 +21,11 @@ export function useChildTranscript(
   child: ChildRunLink,
   disclosure: ChildRunDisclosure,
   page: ChildRunExpansion,
+  isLatestRun: boolean,
 ): SessionStore {
   const { childHandle, childRunId } = child;
-  const agentId = child.kind === "run" ? child.agentId : undefined;
+  // Like a page, the stream files agent-only reports with the newest run of that agent.
+  const agentId = isLatestRun && child.kind === "run" ? child.agentId : undefined;
   const { readPage } = disclosure;
   const store = useMemo(() => {
     const stores = parent.heldValues.valueOf(CHILD_STORES, () => new Map<string, SessionStore>());
@@ -56,13 +58,21 @@ export function useChildTranscript(
   }, [page, parent, readPage, childRunId]);
 
   useLayoutEffect(() => {
-    const belongs = (event: ProjectedSessionEvent): boolean =>
-      event.runStamp?.runId === childRunId ||
-      payloadOf(event, "agent.run.queued")?.parentRunId === childRunId ||
-      (agentId !== undefined &&
-        event.kind === "session.notice.posted" &&
-        event.payload?.["kind"] === "settingsIgnored" &&
-        event.payload["agentId"] === agentId);
+    const belongs = (event: ProjectedSessionEvent): boolean => {
+      if (event.runStamp?.runId === childRunId) return true;
+      if (payloadOf(event, "agent.run.queued")?.parentRunId === childRunId) return true;
+      if (event.runStamp !== undefined || agentId === undefined) return false;
+      if (event.payload?.["agentId"] !== agentId) return false;
+      if (event.kind === "session.goal.updated" || event.kind === "session.goal.cleared") {
+        return true;
+      }
+      const notice = payloadOf(event, "session.notice.posted");
+      return (
+        notice?.kind === "settingsIgnored" ||
+        notice?.kind === "goalNotMet" ||
+        notice?.kind === "goalCheckUnfinished"
+      );
+    };
     const readThrough =
       page.joinedThrough === undefined ? -1 : decodeEventCursor(page.joinedThrough);
     let events = page.entries;

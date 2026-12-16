@@ -134,7 +134,7 @@ impl CodexSessionEstablishment {
         let home = CodexConversationHome::read(&params.runtime_metadata);
         let service = Arc::clone(
             started.insert(
-                self.start_service(&params.provider_account_id, home)
+                self.start_service(&params.provider_account_id, home, composed.guest)
                     .await?,
             ),
         );
@@ -144,11 +144,12 @@ impl CodexSessionEstablishment {
         let session_id = params.session_id;
         let thread_id = params.resume_handle.clone();
         let is_loaded = loaded.contains(&thread_id);
-        let is_moved = self
-            .dependencies
-            .tool_server_route
-            .port()
-            .is_some_and(|route| route.has_moved_for(session_id));
+        let is_moved = service.dependencies().guest.is_some()
+            || self
+                .dependencies
+                .tool_server_route
+                .port()
+                .is_some_and(|route| route.has_moved_for(session_id));
         let callback_tools = crate::agent_list::CodexCallbackTools::new(
             params.callback_tools.as_deref(),
             &params.agent_pack,
@@ -168,7 +169,8 @@ impl CodexSessionEstablishment {
                 callback_tools,
             )?
         } else {
-            self.open_tool_servers(&service, session_id, callback_tools)?
+            self.open_tool_servers(&service, session_id, callback_tools)
+                .await?
         };
         crate::hooks::agents::prepare(
             &mut composed.thread_settings,
@@ -481,7 +483,7 @@ impl CodexSessionEstablishment {
             }
             // A moved conversation's entries were opened fresh, never adopted.
             if is_loaded && !is_moved {
-                self.reopen_tool_servers(record, service)?;
+                self.reopen_tool_servers(record, service).await?;
             }
             is_loaded = false;
         }
@@ -489,7 +491,7 @@ impl CodexSessionEstablishment {
 
     // Replaces the record's adopted entries with ones opened for its conversation loaded anew, so
     // the addresses an earlier start of the daemon gave the session are answered no longer.
-    fn reopen_tool_servers(
+    async fn reopen_tool_servers(
         &self,
         record: &mut CodexSessionRecord,
         service: &Arc<CodexService>,
@@ -499,8 +501,9 @@ impl CodexSessionEstablishment {
         };
         let callback_tools = adopted.callback_tools.clone();
         adopted.rollback();
-        record.daemon_tool_servers =
-            self.open_tool_servers(service, record.session_id, callback_tools)?;
+        record.daemon_tool_servers = self
+            .open_tool_servers(service, record.session_id, callback_tools)
+            .await?;
         Ok(())
     }
 

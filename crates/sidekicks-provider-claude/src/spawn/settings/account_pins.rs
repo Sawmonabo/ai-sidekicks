@@ -10,7 +10,7 @@ use std::path::Path;
 
 use serde::{Serialize, Serializer};
 use serde_json::{Map, Value};
-use sidekicks_platforms::PathRules;
+use sidekicks_platforms::{PathRules, distribution_of};
 
 use crate::DESCRIPTOR;
 use crate::session::rules::CLAUDE_USER_SETTINGS_FILE;
@@ -59,7 +59,14 @@ impl ClaudeSpawnSettings {
                 path: copy_file,
                 failure,
             })?;
-        self.pin_to_account(environment, copy.as_ref());
+        // Linux names are case-sensitive. Never promote a differently cased variable into
+        // a credential setting when the host reads the distribution's settings over UNC.
+        let rules = if distribution_of(account_home).is_some() {
+            PathRules::Posix
+        } else {
+            PathRules::NATIVE
+        };
+        self.pin_to_account(environment, copy.as_ref(), rules);
         Ok(())
     }
 
@@ -71,12 +78,13 @@ impl ClaudeSpawnSettings {
         &mut self,
         environment: &[(String, String)],
         copy: Option<&Map<String, Value>>,
+        rules: PathRules,
     ) {
         for name in CLAUDE_SIGN_IN_AND_ROUTING_VARIABLES
             .iter()
             .chain(DESCRIPTOR.credential_home_environment_names)
         {
-            let value = PathRules::NATIVE
+            let value = rules
                 .environment_value(environment, name)
                 .unwrap_or_default();
             self.env.insert(Cow::Borrowed(*name), value.to_owned());

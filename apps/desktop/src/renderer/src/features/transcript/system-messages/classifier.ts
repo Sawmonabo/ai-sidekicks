@@ -30,6 +30,11 @@ export class SystemMessageClassifier {
     }
   }
 
+  /** A change of context can reveal previously hidden rows, including another agent's goals. */
+  public recognizes(row: ProjectedTranscriptRow): boolean {
+    return this.#kindOf(row) !== undefined;
+  }
+
   /** Read a system message for this conversation, leaving other rows to their own renderers. */
   public classify(
     row: ProjectedTranscriptRow,
@@ -64,8 +69,10 @@ export function systemMessageLinesOf(
   systemMessage: SystemMessageReading,
   isSummaryOpen: boolean,
 ): readonly string[] {
+  const { label, commit, aside } = systemMessage;
   return [
-    systemMessage.label,
+    commit === undefined ? label : `${label} · ${commit.shortId} · ${commit.subject}`,
+    ...(aside === undefined ? [] : [aside.question, aside.answer]),
     ...(systemMessage.detail === undefined ? [] : [systemMessage.detail]),
     ...(systemMessage.lastLines === undefined ? [] : [systemMessage.lastLines]),
     ...(isSummaryOpen && systemMessage.summary !== undefined ? [systemMessage.summary] : []),

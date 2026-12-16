@@ -22,7 +22,7 @@ pub struct Volume {
 /// macOS the volume's UUID, uppercase and hyphenated; on Linux the mount's source, root and file
 /// system type, plus the instance id for tmpfs; on Windows the volume GUID path
 /// (`\\?\Volume{…}\`).
-#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq, Hash)]
 pub struct VolumeId(String);
 
 /// Text that is no [`VolumeId`]: an empty one.

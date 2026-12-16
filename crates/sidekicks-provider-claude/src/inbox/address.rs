@@ -4,7 +4,7 @@
 //! folders whose name is shaped like its own, or to a pipe named `cc-msg-<32 hex>`. The driver
 //! answers them over the places the daemon's start registers.
 
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 
 use sha2::{Digest as _, Sha256};
 use sidekicks_contracts::free_form_string::FilesystemPath;
@@ -51,46 +51,15 @@ const NAME_STEM_LENGTH: usize = 16;
 /// The suffix of every socket name the daemon mints.
 const SOCKET_SUFFIX: &str = ".sock";
 
-/// What Claude Code's socket folder in one POSIX place is derived from.
-pub(crate) struct PlaceInboxEnvironment<'a> {
-    /// The place's login-shell environment captured at the daemon's start, never the daemon's own
-    /// composed one, which points Claude Code's temporary folder elsewhere.
-    pub(crate) login_shell: &'a [(String, String)],
-    /// The person's user id in that place.
-    pub(crate) user_id: u32,
-}
-
-/// Each session's inbox address, and the daemon's own, in every place: a socket named
-/// `<16 lowercase hex>.sock` in Claude Code's default socket folder, or on native Windows the pipe
-/// `\\.\pipe\cc-msg-<32 lowercase hex>`. The socket name matches Claude Code's `[0-9a-f]{1,16}`
-/// sender pattern, starts with a letter so it never equals or reads as a process id, carries no
-/// `<pid>-` prefix Claude Code's own cleanup removes, and is fixed-length, so every address fits
-/// the socket address field.
-pub(crate) struct ClaudeSessionInboxAddresser {
-    /// Each listed POSIX place's socket folder, the computer's own system as `None`.
-    folders: Vec<(Option<Place>, String)>,
-}
-
-/// Claude Code's inbox addresses over the places the daemon's start registers, composed once they
-/// are; a POSIX place carries the user id its socket folder names, a native Windows place's pipe
-/// needs none.
+/// Claude Code's inbox addresses use its socket folder for POSIX places and pipes on Windows.
 pub(crate) struct ClaudeRegisteredPlacesAddresser {
     places: Arc<PortRegistration<Arc<[SessionPlace]>>>,
-    addresser: OnceLock<ClaudeSessionInboxAddresser>,
 }
 
-impl ClaudeSessionInboxAddresser {
-    /// The addresser for `places`, each POSIX place with its environment; a native Windows place
-    /// needs none, since its inbox is a pipe.
-    pub(crate) fn new<'a>(
-        places: impl IntoIterator<Item = (Option<Place>, PlaceInboxEnvironment<'a>)>,
-    ) -> Self {
-        Self {
-            folders: places
-                .into_iter()
-                .map(|(place, environment)| (place, socket_folder(&environment)))
-                .collect(),
-        }
+impl ClaudeRegisteredPlacesAddresser {
+    /// Each address uses the current login environment for the registered place.
+    pub(crate) fn new(places: Arc<PortRegistration<Arc<[SessionPlace]>>>) -> Self {
+        Self { places }
     }
 
     fn address_in(&self, place: Option<&Place>, digest: &[u8]) -> FilesystemPath {
@@ -101,10 +70,15 @@ impl ClaudeSessionInboxAddresser {
             ),
             None | Some(Place::Wsl(_)) => {
                 let folder = self
-                    .folders
-                    .iter()
-                    .find(|(listed, _)| listed.as_ref() == place)
-                    .map_or(DEFAULT_SOCKET_FOLDER, |(_, folder)| folder.as_str());
+                    .places
+                    .port()
+                    .and_then(|places| places.iter().find(|listed| listed.place.as_ref() == place))
+                    .and_then(|listed| {
+                        listed
+                            .user_id
+                            .map(|id| socket_folder(&listed.login_shell.snapshot(), id))
+                    })
+                    .unwrap_or_else(|| DEFAULT_SOCKET_FOLDER.to_owned());
                 format!("{folder}/{}", socket_name(digest))
             }
         };
@@ -112,7 +86,7 @@ impl ClaudeSessionInboxAddresser {
     }
 }
 
-impl SessionInboxAddresser for ClaudeSessionInboxAddresser {
+impl SessionInboxAddresser for ClaudeRegisteredPlacesAddresser {
     fn session_inbox_address(
         &self,
         session_id: &SessionId,
@@ -163,9 +137,8 @@ fn socket_name(digest: &[u8]) -> String {
 /// Claude Code's default socket folder in one place: its runtime folder (else `/tmp`) plus
 /// `/cc-socks`, kept only where Claude Code answers into it, else `/tmp/cc-socks-<user id>`. The
 /// folder is compared as text and never resolved through links, as Claude Code compares it.
-fn socket_folder(environment: &PlaceInboxEnvironment<'_>) -> String {
+fn socket_folder(environment: &[(String, String)], user_id: u32) -> String {
     let base = environment
-        .login_shell
         .iter()
         .find(|(name, value)| name == RUNTIME_FOLDER_VARIABLE && !value.is_empty())
         .map_or(TEMPORARY_FOLDER, |(_, value)| value.as_str());
@@ -174,7 +147,7 @@ fn socket_folder(environment: &PlaceInboxEnvironment<'_>) -> String {
         trimmed => trimmed,
     };
     let candidate = format!("{base}/{SOCKET_FOLDER_NAME}");
-    let user_folder = format!("/run/user/{}/{SOCKET_FOLDER_NAME}", environment.user_id);
+    let user_folder = format!("/run/user/{user_id}/{SOCKET_FOLDER_NAME}");
     if [
         DEFAULT_SOCKET_FOLDER,
         PRIVATE_TEMPORARY_SOCKET_FOLDER,
@@ -184,54 +157,5 @@ fn socket_folder(environment: &PlaceInboxEnvironment<'_>) -> String {
     {
         return candidate;
     }
-    format!(
-        "{TEMPORARY_FOLDER}/{SOCKET_FOLDER_NAME}-{}",
-        environment.user_id
-    )
-}
-
-impl ClaudeRegisteredPlacesAddresser {
-    /// The addresser over the places registered on `places`, until then answering every place as
-    /// one the start did not list.
-    pub(crate) fn new(places: Arc<PortRegistration<Arc<[SessionPlace]>>>) -> Self {
-        Self {
-            places,
-            addresser: OnceLock::new(),
-        }
-    }
-
-    fn answer<T>(&self, answer: impl FnOnce(&ClaudeSessionInboxAddresser) -> T) -> T {
-        if let Some(addresser) = self.addresser.get() {
-            return answer(addresser);
-        }
-        let Some(places) = self.places.port() else {
-            return answer(&ClaudeSessionInboxAddresser::new(std::iter::empty()));
-        };
-        answer(self.addresser.get_or_init(|| {
-            ClaudeSessionInboxAddresser::new(places.iter().filter_map(|place| {
-                let user_id = place.user_id?;
-                Some((
-                    place.place.clone(),
-                    PlaceInboxEnvironment {
-                        login_shell: &place.login_shell,
-                        user_id,
-                    },
-                ))
-            }))
-        }))
-    }
-}
-
-impl SessionInboxAddresser for ClaudeRegisteredPlacesAddresser {
-    fn session_inbox_address(
-        &self,
-        session_id: &SessionId,
-        place: Option<&Place>,
-    ) -> FilesystemPath {
-        self.answer(|addresser| addresser.session_inbox_address(session_id, place))
-    }
-
-    fn daemon_inbox_address(&self, place: Option<&Place>) -> FilesystemPath {
-        self.answer(|addresser| addresser.daemon_inbox_address(place))
-    }
+    format!("{TEMPORARY_FOLDER}/{SOCKET_FOLDER_NAME}-{user_id}")
 }

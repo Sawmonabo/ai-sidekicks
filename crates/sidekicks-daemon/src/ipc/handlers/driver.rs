@@ -61,7 +61,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::orchestration::session_directory::SessionDirectory;
 
+pub(crate) mod installation;
 pub(crate) mod lead;
+pub(crate) mod rules;
 pub(crate) mod settings;
 
 /// What the driver methods read and act through.

@@ -191,6 +191,7 @@ impl ClaudeSessionGoal {
             session_id: self.session_id,
             agent_id: self.agent_id,
             goal: SessionGoal { text },
+            replaced: false,
             status,
             reason,
         })

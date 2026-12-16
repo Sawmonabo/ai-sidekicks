@@ -60,6 +60,7 @@ impl StepDispatch {
             }) as Arc<dyn AgentStepTools>
         });
         AgentStepScope {
+            processes: Arc::clone(&self.ports.processes),
             redaction: Arc::clone(&scope.redaction),
             tools,
             caller: None,
@@ -88,6 +89,7 @@ impl StepDispatch {
         self.ports.agent_steps.reattach(
             &step.step,
             AgentStepScope {
+                processes: Arc::clone(&self.ports.processes),
                 redaction: Arc::clone(&live.scope.redaction),
                 tools,
                 caller: None,

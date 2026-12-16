@@ -76,7 +76,6 @@ use sidekicks_session::search::files::service::FileSearchService;
 use sidekicks_session::service::SessionService;
 use sidekicks_session::tags::SessionTagService;
 use sidekicks_session::usage_record::UsageRecord;
-use sidekicks_shell::console::CONSOLE_MODE;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::port_registration::PortRegistration;
 use sidekicks_std::scheduler::Scheduler;
@@ -184,8 +183,6 @@ pub(crate) struct SessionServiceStart {
     pub(crate) attachments: Arc<ArtifactAttachmentResolver>,
     /// The artifact store's spool folder, on the store's volume.
     pub(crate) spool_folder: PathBuf,
-    /// The folder of the chats' managed workspaces.
-    pub(crate) workspaces_folder: PathBuf,
     /// The daemon's one occupancy reader, which reads who holds a chat's folder.
     pub(crate) occupancy: MountOccupancyReader,
     /// The chats' writes the managed workspaces' watch reports.
@@ -379,7 +376,6 @@ pub(crate) fn build_session_services(
         publisher,
         attachments,
         spool_folder,
-        workspaces_folder,
         occupancy,
         workspace_writes,
         managed_writes_watermark,
@@ -395,7 +391,10 @@ pub(crate) fn build_session_services(
         stop,
     } = start;
     // The fallible steps first, so a failure leaves no follow or task begun.
-    let terminals = Arc::new(Terminals::new(spawner, console_helper(daemon_program)?));
+    let terminals = Arc::new(Terminals::new(
+        spawner.clone(),
+        console_helper(daemon_program)?,
+    ));
     let highlighter = Arc::new(
         CodeHighlighter::start(CodeHighlighterOptions::for_this_machine())
             .map_err(SessionServiceStartError::Highlighter)?,
@@ -412,6 +411,7 @@ pub(crate) fn build_session_services(
         data_folder.clone(),
     ));
     let edit_checkpoints = Arc::new(EditCheckpoints::new(
+        git.spawner().clone(),
         Arc::clone(&reads),
         Arc::clone(&writer),
         data_folder.clone(),
@@ -646,7 +646,7 @@ pub(crate) fn build_session_services(
         occupancy,
         payloads,
         spool_folder,
-        workspaces_folder,
+        spawner,
         clock,
         managed_writes_watermark,
     ));
@@ -823,10 +823,7 @@ fn console_helper(daemon_program: PathBuf) -> Result<CommandLine, SessionService
         .into_os_string()
         .into_string()
         .map_err(|path| SessionServiceStartError::ConsoleHelperProgram { path: path.into() })?;
-    Ok(CommandLine {
-        program,
-        arguments: vec![CONSOLE_MODE.to_owned()],
-    })
+    Ok(sidekicks_shell::console::command(program))
 }
 
 #[cfg(test)]

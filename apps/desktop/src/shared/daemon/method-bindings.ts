@@ -107,6 +107,11 @@ import {
   type ProviderDriverMethodTypes,
 } from "@ai-sidekicks/contracts/provider/driver/methods";
 import {
+  PROVIDER_INSTALL_METHOD_DESCRIPTORS,
+  type ProviderInstallMethodDescriptors,
+  type ProviderInstallMethodTypes,
+} from "@ai-sidekicks/contracts/provider/install";
+import {
   PROVIDER_METHOD_DESCRIPTORS,
   type ProviderMethodDescriptors,
   type ProviderMethodTypes,
@@ -275,9 +280,10 @@ type WindowMethodTables = BrowserMethodDescriptors &
   Omit<PresenceMethodDescriptors, "presence.heartbeat.send"> &
   ProviderAccountMethodDescriptors &
   ProviderDriverMethodDescriptors &
+  ProviderInstallMethodDescriptors &
   ProviderMethodDescriptors &
   QuestionMethodDescriptors &
-  RepoMethodDescriptors &
+  Omit<RepoMethodDescriptors, "machine.folder.nativePath"> &
   RunControlMethodDescriptors &
   SessionControlMethodDescriptors &
   SessionDirectoryMethodDescriptors &
@@ -326,9 +332,10 @@ export type WindowMethodTypes = BrowserMethodTypes &
   Omit<PresenceMethodTypes, "presence.heartbeat.send"> &
   ProviderAccountMethodTypes &
   ProviderDriverMethodTypes &
+  ProviderInstallMethodTypes &
   ProviderMethodTypes &
   QuestionMethodTypes &
-  RepoMethodTypes &
+  Omit<RepoMethodTypes, "machine.folder.nativePath"> &
   RunControlMethodTypes &
   SessionControlMethodTypes &
   SessionDirectoryMethodTypes &
@@ -351,6 +358,10 @@ export type WindowMethodTypes = BrowserMethodTypes &
   WorkflowStepMethodTypes &
   WorkflowSecretMethodTypes &
   WorkflowSubscriptionMethodTypes;
+
+// Only main resolves a held file reference for a native editor or Explorer.
+const { "machine.folder.nativePath": _nativePath, ...WINDOW_REPO_METHOD_DESCRIPTORS } =
+  REPO_METHOD_DESCRIPTORS;
 
 // A window's writes to a shell go through the client's one queue for that shell, never as a call.
 const { "terminal.write": _shellWrite, ...WINDOW_TERMINAL_METHOD_DESCRIPTORS } =
@@ -436,9 +447,10 @@ export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDesc
     "presence.subscribe": PRESENCE_METHOD_DESCRIPTORS["presence.subscribe"],
     ...PROVIDER_ACCOUNT_METHOD_DESCRIPTORS,
     ...PROVIDER_DRIVER_METHOD_DESCRIPTORS,
+    ...PROVIDER_INSTALL_METHOD_DESCRIPTORS,
     ...PROVIDER_METHOD_DESCRIPTORS,
     ...QUESTION_METHOD_DESCRIPTORS,
-    ...REPO_METHOD_DESCRIPTORS,
+    ...WINDOW_REPO_METHOD_DESCRIPTORS,
     ...RUN_CONTROL_METHOD_DESCRIPTORS,
     ...SESSION_CONTROL_METHOD_DESCRIPTORS,
     ...SESSION_DIRECTORY_METHOD_DESCRIPTORS,

@@ -253,6 +253,53 @@ impl BunPin {
     }
 }
 
+/// The guest has no scheduler. Its first consumer installs the pinned program once.
+pub(crate) struct GuestBun {
+    install: BunInstall,
+    isolated: bool,
+    program: tokio::sync::OnceCell<PathBuf>,
+}
+
+impl GuestBun {
+    /// The guest install is local to this distribution, including its download staging folder.
+    pub(crate) fn new(tools: &Path, isolated: bool) -> io::Result<Self> {
+        Ok(Self {
+            install: BunInstall::for_release(tools).map_err(io::Error::other)?,
+            isolated,
+            program: tokio::sync::OnceCell::new(),
+        })
+    }
+}
+
+impl BunProgram for GuestBun {
+    fn bun_program(&self) -> BoxFuture<'_, Result<PathBuf, BunUnavailable>> {
+        Box::pin(async move {
+            let path = self
+                .program
+                .get_or_try_init(|| async {
+                    if self.isolated {
+                        self.install
+                            .skip_download()
+                            .await
+                            .map_err(|error| BunUnavailable {
+                                refusal: error.to_string(),
+                            })?;
+                        self.install.bun_program().await
+                    } else {
+                        self.install
+                            .install(&CancellationToken::new())
+                            .await
+                            .map_err(|error| BunUnavailable {
+                                refusal: describe_error(&error),
+                            })
+                    }
+                })
+                .await?;
+            Ok(path.clone())
+        })
+    }
+}
+
 impl BunInstall {
     /// The install of this build's pinned bun into `tools_folder`, fetched from bun's releases
     /// over `https` alone. Fails when the client cannot be built.

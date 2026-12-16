@@ -13,6 +13,7 @@ pub(crate) mod fork;
 pub(crate) mod goal;
 pub(crate) mod group;
 pub(crate) mod import;
+pub(crate) mod inspector;
 pub(crate) mod limits;
 pub(crate) mod links;
 pub(crate) mod list;

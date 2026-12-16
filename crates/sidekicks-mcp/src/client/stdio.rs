@@ -14,7 +14,7 @@
 use std::error::Error;
 use std::io;
 use std::path::PathBuf;
-use std::process::{ExitStatus, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -27,19 +27,21 @@ use sidekicks_platforms::{
     ChildEnd, PathRules, Spawner, ask_child_to_stop, find_executables, read_child_exit,
     wrap_group_child_command,
 };
+use sidekicks_provider::child_ending::ChildEnds;
+use sidekicks_provider::driver::mcp_server::names_windows_program;
 use sidekicks_provider::process_exit::compose_process_exit;
 use sidekicks_provider::spawn_environment::{
     ProviderEnvironmentRequest, SpawnEnvironmentError, build_conversation_command_environment,
     remove_environment_names,
 };
+use sidekicks_provider::wsl::{self, GuestCommand};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
 use sidekicks_std::utf8_stream::Utf8StreamDecoder;
 use sidekicks_workflow::secrets::redaction::{RunRedaction, StreamScrubber};
 use tokio::io::AsyncRead;
 use tokio::process::Command;
-use tokio::sync::{mpsc, watch};
-use tokio::task::JoinHandle;
+use tokio::sync::watch;
 
 use crate::client::connection::{
     McpConnectionError, McpConnectionScope, McpConnectionStart, McpServerConnection,
@@ -93,7 +95,7 @@ pub(crate) enum McpServerBaseEnvironment<'a> {
 /// A running stdio server's process, waited on by a task of its own that takes each end asked of
 /// it and publishes how it ended. Dropped, the process is killed.
 pub(crate) struct StdioProcess {
-    ends: mpsc::Sender<ChildEnd>,
+    ends: Arc<ChildEnds>,
     end: watch::Receiver<Option<ProcessEnd>>,
 }
 
@@ -110,7 +112,12 @@ impl McpServerConnection {
         scope: McpConnectionScope,
     ) -> Result<Self, McpConnectionError> {
         let mut start = McpConnectionStart::stdio(server.startup_timeout, None);
-        let environment = compose_server_environment(base, &server.environment)?;
+        let rules = if scope.distribution.is_some() {
+            PathRules::Posix
+        } else {
+            PathRules::NATIVE
+        };
+        let environment = compose_server_environment(base, &server.environment, rules)?;
         // A server can echo its entry's values in a failure, split over several writes.
         let scrubber = RunRedaction::new(
             &server
@@ -122,6 +129,44 @@ impl McpServerConnection {
                 .collect::<Vec<_>>(),
         )
         .stream();
+        if let Some((place, _)) = scope.distribution.as_ref() {
+            if names_windows_program(&server.program.to_string_lossy(), &server.arguments) {
+                return Err(McpConnectionError::Start(io::Error::new(
+                    io::ErrorKind::Unsupported,
+                    "The tool server names a Windows program.",
+                )));
+            }
+            let working_folder = server.working_folder.ok_or_else(|| {
+                McpConnectionError::Start(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    "No working folder for the tool server.",
+                ))
+            })?;
+            let command = GuestCommand {
+                program: server.program,
+                arguments: server.arguments,
+                environment,
+                working_folder,
+                files: Vec::new(),
+            };
+            let child = wsl::launch(spawner, place, command, None)
+                .await
+                .map_err(McpConnectionError::Start)?;
+            let process = StdioProcess::observed(
+                child.ends,
+                Some(child.error),
+                &scope,
+                scrubber,
+                async move { child.exit.await.map_err(io::Error::other)? },
+            );
+            start.hold(process);
+            let raw = RawReplyCopy::default();
+            let transport = AsyncRwTransport::new_client(
+                RawLineTee::new(child.output, raw.clone()),
+                child.input,
+            );
+            return Self::open(transport, raw, scope, start).await;
+        }
         let daemon_pid = std::process::id();
         let mut child = spawner
             .run(move || {
@@ -181,6 +226,23 @@ impl StdioProcess {
         scope: &McpConnectionScope,
         scrubber: StreamScrubber,
     ) -> Self {
+        let (ends, asked) = ChildEnds::new();
+        Self::observed(
+            Arc::new(ends),
+            error_output,
+            scope,
+            scrubber,
+            supervise_child(child, asked),
+        )
+    }
+
+    fn observed(
+        ends: Arc<ChildEnds>,
+        error_output: Option<impl AsyncRead + Unpin + Send + 'static>,
+        scope: &McpConnectionScope,
+        scrubber: StreamScrubber,
+        exit: impl Future<Output = io::Result<sidekicks_platforms::ChildExit>> + Send + 'static,
+    ) -> Self {
         let tail = Arc::new(Mutex::new(ErrorOutputTail::new()));
         let reader = error_output.map(|error_output| {
             tokio::spawn(read_error_output(
@@ -190,9 +252,24 @@ impl StdioProcess {
                 scrubber,
             ))
         });
-        let (ends, asked) = mpsc::channel(2);
         let (published, end) = watch::channel(None);
-        tokio::spawn(supervise_child(child, asked, reader, tail, published));
+        tokio::spawn(async move {
+            let status = exit.await;
+            if let Some(mut reader) = reader
+                && tokio::time::timeout(ERROR_OUTPUT_DRAIN, &mut reader)
+                    .await
+                    .is_err()
+            {
+                // Other holders can outlive the process. Keep the tail up to this point.
+                reader.abort();
+            }
+            let tail = std::mem::replace(&mut *lock(&tail), ErrorOutputTail::new());
+            published.send_replace(Some(
+                status
+                    .map(|exit| compose_process_exit(exit, tail))
+                    .map_err(Arc::new),
+            ));
+        });
         Self { ends, end }
     }
 
@@ -211,7 +288,7 @@ impl StdioProcess {
 
     /// Kills the process's group and waits for its end.
     pub(super) async fn kill(&self) -> ProcessEnd {
-        self.ask(ChildEnd::Kill).await;
+        self.ends.ask(ChildEnd::Kill);
         self.end().await
     }
 
@@ -225,20 +302,13 @@ impl StdioProcess {
             {
                 return;
             }
-            self.ask(end).await;
+            self.ends.ask(end);
         }
         if let Err(error) = self.end().await {
             tracing::warn!(
                 error = &*error as &(dyn Error + 'static),
                 "a closed tool server's end could not be read"
             );
-        }
-    }
-
-    // Asks the waiting task for `end`; a task that has finished already has published the end.
-    async fn ask(&self, end: ChildEnd) {
-        if self.ends.send(end).await.is_err() {
-            tracing::debug!("a tool server's process had ended before it was asked to");
         }
     }
 }
@@ -283,15 +353,14 @@ fn find_server_program(
 fn compose_server_environment(
     base: McpServerBaseEnvironment<'_>,
     server_environment: &[(String, String)],
+    rules: PathRules,
 ) -> Result<Vec<(String, String)>, SpawnEnvironmentError> {
     let (mut environment, rules) = match base {
         McpServerBaseEnvironment::Conversation(request) => (
             build_conversation_command_environment(request)?,
             request.session.rules,
         ),
-        McpServerBaseEnvironment::ProviderProcess(environment) => {
-            (environment.to_vec(), PathRules::NATIVE)
-        }
+        McpServerBaseEnvironment::ProviderProcess(environment) => (environment.to_vec(), rules),
     };
     environment.retain(|(_, value)| !value.starts_with("()"));
     let server_names: Vec<&str> = server_environment
@@ -304,20 +373,17 @@ fn compose_server_environment(
 }
 
 /// Waits on `child` until it ends, sending each end `asked` brings and killing it when `asked`
-/// closes; then reads the error output on for a moment and publishes the end with its tail.
+/// closes.
 async fn supervise_child(
     mut child: Box<dyn ChildWrapper>,
-    mut asked: mpsc::Receiver<ChildEnd>,
-    reader: Option<JoinHandle<()>>,
-    tail: Arc<Mutex<ErrorOutputTail>>,
-    published: watch::Sender<Option<ProcessEnd>>,
-) {
+    mut asked: watch::Receiver<Option<ChildEnd>>,
+) -> io::Result<sidekicks_platforms::ChildExit> {
     let mut asked_end = None;
     let mut is_dropped = false;
     let status = loop {
         let next = tokio::select! {
             status = child.wait() => Ok(status),
-            end = asked.recv(), if !is_dropped => Err(end),
+            change = asked.changed(), if !is_dropped => Err(change.ok().and_then(|()| *asked.borrow_and_update())),
         };
         let end = match next {
             Ok(status) => break status,
@@ -340,28 +406,7 @@ async fn supervise_child(
             ),
         }
     };
-    if let Some(mut reader) = reader
-        && tokio::time::timeout(ERROR_OUTPUT_DRAIN, &mut reader)
-            .await
-            .is_err()
-    {
-        // What the process started may hold the output open; what it wrote by now is kept.
-        reader.abort();
-    }
-    let tail = std::mem::replace(&mut *lock(&tail), ErrorOutputTail::new());
-    published.send_replace(Some(compose_end(status, asked_end, tail)));
-}
-
-fn compose_end(
-    status: io::Result<ExitStatus>,
-    asked_end: Option<ChildEnd>,
-    tail: ErrorOutputTail,
-) -> ProcessEnd {
-    let status = status.map_err(Arc::new)?;
-    Ok(compose_process_exit(
-        read_child_exit(&status, asked_end),
-        tail,
-    ))
+    Ok(read_child_exit(&status?, asked_end))
 }
 
 /// Reads `error_output` to its end, chunk by chunk, into `tail` and line by line into the service

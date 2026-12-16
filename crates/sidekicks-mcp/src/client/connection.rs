@@ -115,6 +115,11 @@ pub(crate) struct McpConnectionScope {
     pub(crate) server_name: McpServerName,
     /// The exact binding of a standing connection, so a same-named entry cannot take its calls.
     pub(crate) binding: Option<sidekicks_contracts::mcp::server::McpServerBindingRef>,
+    /// A guest connection stays in the distribution in which the session opened it.
+    pub(crate) distribution: Option<(
+        sidekicks_contracts::place::WslPlace,
+        sidekicks_platforms::Spawner,
+    )>,
     /// The client's one HTTP client, which a server at an address is reached through.
     pub(crate) http: reqwest::Client,
     /// The listeners of each session's prompts.

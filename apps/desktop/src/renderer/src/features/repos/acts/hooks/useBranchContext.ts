@@ -1,0 +1,59 @@
+import { useMemo } from "react";
+import type { GitBranchContextReadResponse } from "@ai-sidekicks/contracts/git/local";
+import type { SessionId } from "@ai-sidekicks/contracts/session/id";
+
+import { WORKING_FOLDER_STREAM } from "#shared/daemon/streams.js";
+import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { openReopeningSubscription } from "#renderer/services/transport/reopening-subscription.js";
+import { useSessionReadTriggers } from "#renderer/store/reads/hooks/useSessionReadTriggers.js";
+import {
+  useWindowTriggeredRead,
+  type AlwaysOpenWindowTriggeredReadHold,
+} from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
+import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
+import type { ReadTriggerTarget } from "#renderer/store/reads/triggers.js";
+import type { SessionStore } from "#renderer/store/session/store.js";
+
+/** Refresh the branch from checkout and session events without replacing the displayed diff. */
+export function useBranchContext(
+  bridge: PlatformBridge,
+  session: SessionStore,
+  sessionId: SessionId,
+): AlwaysOpenWindowTriggeredReadHold<GitBranchContextReadResponse> {
+  const clock = useClock();
+  const { read, state } = useWindowTriggeredRead(
+    bridge.transportReconnect,
+    session,
+    sessionId,
+    () =>
+      new PushDrivenRead<GitBranchContextReadResponse>({
+        clock,
+        origin: "git-status",
+        read: async (signal) =>
+          unwrapDaemonReply(
+            await callDaemon(bridge, "git.branchContext.read", { sessionId }, { signal }),
+          ),
+        subscribe: (changed) =>
+          openReopeningSubscription({
+            signal: bridge.transportReconnect,
+            subject: WORKING_FOLDER_STREAM,
+            clock,
+            open: (deliver, ended) =>
+              bridge.daemon.subscribe(WORKING_FOLDER_STREAM, { sessionId }, deliver, ended),
+            onFrame: changed,
+            onReopened: changed,
+          }),
+      }),
+  );
+  const triggers = useMemo<ReadTriggerTarget>(
+    () => ({
+      triggeringEventKinds: new Set(["git.settled"]),
+      requestRead: (reason) => read.refresh(reason),
+    }),
+    [read],
+  );
+  useSessionReadTriggers(triggers, session);
+  return { read, state };
+}

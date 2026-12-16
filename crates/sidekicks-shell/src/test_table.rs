@@ -84,7 +84,7 @@ pub async fn table_fixture(gate: watch::Receiver<bool>) -> TableFixture {
             }
             .boxed()
         }),
-        base_environment: Vec::new(),
+        base_environment: sidekicks_platforms::LoginEnvironment::fixed([]),
         reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(&[])),
         screen_reader_environment_names: Vec::new(),
         startup_folders: ShellStartupFolders {

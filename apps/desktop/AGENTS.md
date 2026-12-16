@@ -171,7 +171,7 @@ The mechanical gates; each one's file set and lifts are in [Desktop Structure §
 2. No `setInterval` in renderer source.
 3. No `export default` outside the package-root tool configs.
 4. No module-level `let` in shipped renderer source.
-5. Within test workers, `tests/helpers/electron/child/spawner.ts` owns `spawn` and registers the kill on `onTestFinished`. The Vitest coordinator's `vitest/electron-display.ts` owns the display processes for the whole project. In the app, `src/main/services/daemon/service/start.ts` starts the background service detached so it outlives the app.
+5. Within test workers, `tests/helpers/electron/child/spawner.ts` owns `spawn` and registers the kill on `onTestFinished`. The Vitest coordinator's `vitest/electron-display.ts` owns the display processes for the whole project. In the app, `src/main/operating-system/detached.ts` launches the service and the chosen editor so each can outlive the app.
 6. No `toMatchScreenshot` matcher.
 7. A `.css` import follows [Styling](#styling).
 8. No directory `import.meta.glob` under `src/`.

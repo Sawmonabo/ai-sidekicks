@@ -7,6 +7,7 @@ use serde::{Deserialize, Serialize};
 use crate::free_form_string::FilesystemPath;
 use crate::place::Place;
 use crate::provider::account::record::ProviderAccountId;
+use crate::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use crate::provider::id::ProviderId;
 use crate::provider::settings::{
     PROVIDER_RULE_DECISION_MAX_LEN, PROVIDER_RULE_TEXT_MAX_LEN, PROVIDER_STANDING_RULE_ID_MAX_LEN,
@@ -16,6 +17,57 @@ use crate::wire::text::{FreeFormText, branded_text};
 
 /// A protected-path pattern or a standing rule's text.
 type RuleText = FreeFormText<PROVIDER_RULE_TEXT_MAX_LEN>;
+
+/// A settings file the provider skipped and its own reason, with credential text removed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct ProviderIgnoredSettings {
+    /// The file where the provider named one.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FilesystemPath")]
+    pub file: Option<FilesystemPath>,
+    /// The path a local editor can open, including the distribution for a guest file.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FilesystemPath")]
+    pub open_path: Option<FilesystemPath>,
+    /// Where the file belongs on a machine with distributions.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Place")]
+    pub place: Option<Place>,
+    /// The account whose read failed when the provider named no file.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "ProviderAccountId")]
+    pub account_id: Option<ProviderAccountId>,
+    /// The reason the provider gave.
+    pub message: FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>,
+}
+
+/// When a provider follows a change to its standing rules.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase")]
+#[schemars(inline)]
+pub enum ProviderRuleEffect {
+    /// A running conversation picks up the edit.
+    NextToolCall,
+    /// A conversation keeps the rules it opened with.
+    NewConversations,
+}
 
 /// One path an agent is refused on this provider, and where it came from: the credential files
 /// the app always protects, or a deny rule in the provider's own configuration, the person's, a
@@ -30,6 +82,14 @@ type RuleText = FreeFormText<PROVIDER_RULE_TEXT_MAX_LEN>;
 pub enum ProviderProtectedPath {
     /// A credential file the app always protects.
     BuiltIn {
+        /// Where the credential file is protected on a machine with distributions.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "Place")]
+        place: Option<Place>,
         /// The path pattern.
         pattern: RuleText,
     },
@@ -84,6 +144,10 @@ pub struct ProviderProtectedPathListResponse {
     pub provider: ProviderId,
     /// Its protected paths.
     pub entries: Vec<ProviderProtectedPath>,
+    /// Which permission levels enforce the paths.
+    pub enforcement: RuleText,
+    /// The files the provider ignored.
+    pub ignored: Vec<ProviderIgnoredSettings>,
 }
 
 branded_text! {
@@ -142,8 +206,22 @@ pub struct ProviderStandingRule {
     )]
     #[schemars(with = "Place")]
     pub place: Option<Place>,
-    /// The file the rule sits in.
-    pub source_path: FilesystemPath,
+    /// The file the rule sits in, absent for managed settings without a file.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "FilesystemPath")]
+    pub source_path: Option<FilesystemPath>,
+    /// How the provider describes the rule.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "RuleText")]
+    pub description: Option<RuleText>,
     /// The provider's word for what the rule does.
     pub decision: FreeFormText<PROVIDER_RULE_DECISION_MAX_LEN>,
     /// The rule as its file holds it.
@@ -160,9 +238,13 @@ pub struct ProviderStandingRuleListResponse {
     pub provider: ProviderId,
     /// Its rules.
     pub rules: Vec<ProviderStandingRule>,
+    /// The files the provider ignored.
+    pub ignored: Vec<ProviderIgnoredSettings>,
+    /// When the provider follows a revoke.
+    pub effect: ProviderRuleEffect,
 }
 
-/// Remove one standing rule where the provider keeps it; it applies from the next tool call.
+/// Remove one standing rule where the provider keeps it; the listing says when the change applies.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]

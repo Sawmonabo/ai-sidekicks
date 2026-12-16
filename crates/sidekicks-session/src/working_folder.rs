@@ -31,6 +31,7 @@ use futures::future::BoxFuture;
 use notify::{RecommendedWatcher, Watcher};
 use rusqlite::{Connection, OptionalExtension, named_params};
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::repo::folders::RepoMountRootResolutionReason;
 use sidekicks_contracts::repo::mount::{RepoMountId, WorkspaceId, WorkspaceState};
 use sidekicks_contracts::session::directory::{
@@ -48,7 +49,7 @@ use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use sidekicks_store::database::stored_column::{closed_word, text_column};
+use sidekicks_store::database::stored_column::{closed_word, place_column, text_column};
 use sidekicks_store::database::writer::{DatabaseWriter, WriteError};
 use sidekicks_store::events::log_service::EventLogService;
 use sidekicks_store::events::session::appender::{SessionEventAppender, SessionEventEmitError};
@@ -56,7 +57,8 @@ use sidekicks_store::events::session::version::SESSION_EVENT_VERSION;
 use sidekicks_workspace::execution_root::{
     AdmittedMove, ExecutionRootError, ExecutionRootService, WorkspacePreparationHold,
 };
-use sidekicks_workspace::folder::canonical_path::canonical_folder_path;
+use sidekicks_workspace::folder::canonical_path::folder_key;
+use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::worktree::event_emitter::WorktreeEventEmitter;
 use sidekicks_workspace::git::worktree::moved_tree::PendingFolderMoves;
 use sidekicks_workspace::git::worktree::occupancy::REPOSITORY_STANDING_STATEMENT_CAPACITY;
@@ -75,10 +77,10 @@ mod sweep;
 
 /// The statements the working folders' reads keep prepared on each read connection: a session's
 /// pending move, every pending move, a session's workspace, a session's live run, the removed tree
-/// it works in, the standing reads a sweep makes through the occupancy's statements, and the
+/// it works in, its mount’s place, the standing reads a sweep makes through the occupancy's statements, and the
 /// unreleased runs a sweep reads, a read the worktree service shares.
 pub const SESSION_WORKING_FOLDERS_STATEMENT_CAPACITY: usize =
-    5 + REPOSITORY_STANDING_STATEMENT_CAPACITY + UNRELEASED_RUNS_STATEMENT_CAPACITY;
+    6 + REPOSITORY_STANDING_STATEMENT_CAPACITY + UNRELEASED_RUNS_STATEMENT_CAPACITY;
 
 // Names the rewrite of the pending moves into a moved tree when more than one fails.
 const TREE_MOVE_OPERATION: &str = "the pending moves into a moved worktree";
@@ -93,7 +95,7 @@ static SELECT_SESSION_WORKSPACE_SQL: LazyLock<String> = LazyLock::new(|| {
         "SELECT workspace.id, workspace.state, workspace.repo_mount_id,
         mount.origin = '{attached}',
         coalesce(workspace.fs_root,
-                 json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'))
+                 json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}')),mount.place
    FROM workspaces AS workspace
    JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
   WHERE workspace.session_id = @session_id AND workspace.state <> '{archived}'
@@ -213,6 +215,7 @@ impl From<ExecutionRootError> for SessionWorkingFolderError {
 /// The session's live workspace, as a move reads it.
 #[derive(Clone, Debug)]
 struct SessionWorkspace {
+    place: Option<Place>,
     id: WorkspaceId,
     state: WorkspaceState,
     // Where it works now: its root, else the checkout it last had.
@@ -275,7 +278,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             disposition,
             path: request.path.clone(),
         };
-        if is_working_in(&workspace, folder).await? {
+        if is_working_in(self.execution_roots.git(), &workspace, folder).await? {
             self.store_pending(session_id, None).await?;
             return Ok(response(SessionWorkingFolderDisposition::Applied));
         }
@@ -400,7 +403,7 @@ impl<W: Watcher + Send + Sync + 'static> SessionWorkingFolders<W> {
             return Ok(PendingTake::Dropped);
         }
         let folder = Path::new(pending.path.as_str());
-        if is_working_in(&workspace, folder).await? {
+        if is_working_in(self.execution_roots.git(), &workspace, folder).await? {
             return Ok(PendingTake::Done);
         }
         Ok(PendingTake::Move(Box::new(
@@ -525,16 +528,18 @@ impl<W: Watcher + Send + Sync + 'static> PendingFolderMoves for SessionWorkingFo
     /// answered together.
     fn follow_tree_move<'a>(
         &'a self,
+        place: Option<&'a Place>,
         old_root: &'a Path,
         new_root: &'a Path,
     ) -> BoxFuture<'a, Result<(), Box<dyn Error + Send + Sync>>> {
         async move {
             let new_path = FilesystemPath::new(new_root.to_string_lossy().into_owned())?;
-            let old_folder = canonical(old_root).await?;
+            let git = self.execution_roots.git();
+            let old_folder = canonical(git, place, old_root).await?;
             let mut outcomes = Vec::new();
-            for (session_id, pending, _) in self.read_every_pending().await? {
+            for (session_id, pending, _) in self.read_every_pending(place).await? {
                 // A move names a whole tree, so only a move into the tree's own folder follows it.
-                match canonical(&pending).await {
+                match canonical(git, place, &pending).await {
                     Ok(folder) if folder == old_folder => {}
                     Ok(_) => continue,
                     Err(failure) => {
@@ -566,6 +571,7 @@ fn read_session_workspace(
             |row| {
                 Ok((
                     SessionWorkspace {
+                        place: place_column(row, 5)?,
                         id: text_column(row, 0, |text| WorkspaceId::new(&text))?,
                         state: text_column(row, 1, closed_word)?,
                         folder: row.get::<_, Option<String>>(4)?.map(PathBuf::from),
@@ -581,6 +587,7 @@ fn read_session_workspace(
 // A `preparing` or `rootLost` workspace is not yet working in its folder, so asking for it again
 // moves it there, which repairs it.
 async fn is_working_in(
+    git: &GitRunner,
     workspace: &SessionWorkspace,
     requested: &Path,
 ) -> Result<bool, SessionWorkingFolderError> {
@@ -588,11 +595,16 @@ async fn is_working_in(
         return Ok(false);
     };
     Ok(workspace.state == WorkspaceState::Ready
-        && canonical(folder).await? == canonical(requested).await?)
+        && canonical(git, workspace.place.as_ref(), folder).await?
+            == canonical(git, workspace.place.as_ref(), requested).await?)
 }
 
-async fn canonical(folder: &Path) -> Result<PathBuf, SessionWorkingFolderError> {
-    canonical_folder_path(folder)
+async fn canonical(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+) -> Result<PathBuf, SessionWorkingFolderError> {
+    folder_key(git, place, folder)
         .await
         .map_err(SessionWorkingFolderError::Folder)
 }

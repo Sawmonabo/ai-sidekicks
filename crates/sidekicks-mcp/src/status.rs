@@ -321,11 +321,16 @@ impl McpServerStatusTracker {
 impl McpLegStatusSink {
     /// Applies a driver's emission for this leg, `binding` being the effective binding the leg
     /// serves the server from.
-    pub(crate) fn observe(&self, binding: &McpServerBindingRef, emission: McpServerStatusEmission) {
-        self.tracker.observe(
-            binding,
-            McpServerStatusUpdate::new(self.leg.session_id, self.leg.binding_id.clone(), emission),
-        );
+    pub(crate) fn observe(
+        &self,
+        binding: &McpServerBindingRef,
+        emission: McpServerStatusEmission,
+        failed_reason: Option<sidekicks_contracts::mcp::server::inventory::McpServerFailedReason>,
+    ) {
+        let mut update =
+            McpServerStatusUpdate::new(self.leg.session_id, self.leg.binding_id.clone(), emission);
+        update.failed_reason = failed_reason;
+        self.tracker.observe(binding, update);
     }
 }
 

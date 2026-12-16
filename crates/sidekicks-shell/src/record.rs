@@ -226,14 +226,14 @@ impl ShellRecord {
         &self,
         handle: TerminalHandle,
         screen: ShellScreen,
-        mark_nonce: ShellMarkNonce,
-        spawn_nonce: String,
+        mark_nonce: Option<ShellMarkNonce>,
+        spawn_nonce: Option<String>,
     ) {
         let mut state = self.lock_state();
         state.handle = Some(handle);
         state.screen = Some(screen);
-        state.mark_nonce = Some(mark_nonce);
-        state.spawn_nonce = Some(spawn_nonce);
+        state.mark_nonce = mark_nonce;
+        state.spawn_nonce = spawn_nonce;
     }
 
     /// Gives a record no terminal started the spawn nonce a started shell's carries.

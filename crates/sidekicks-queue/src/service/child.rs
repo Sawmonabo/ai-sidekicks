@@ -570,11 +570,12 @@ impl RunQueue {
             let mut agent = resolve_agent(
                 &self.pool,
                 &self.providers,
-                AgentResolutionTarget::Run(definition),
+                AgentResolutionTarget::Run(session_id, definition),
                 binding,
             )
             .await
-            .map_err(AgentResolutionError::into_refusal)?;
+            .map_err(AgentResolutionError::into_refusal)?
+            .agent;
             agent.ancestry = ancestry;
             agent
         };

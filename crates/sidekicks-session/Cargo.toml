@@ -26,7 +26,7 @@ garde.workspace = true
 getrandom.workspace = true
 hmac.workspace = true
 ignore.workspace = true
-jiff.workspace = true
+jiff = { workspace = true, features = ["serde"] }
 lru.workspace = true
 memchr.workspace = true
 notify.workspace = true

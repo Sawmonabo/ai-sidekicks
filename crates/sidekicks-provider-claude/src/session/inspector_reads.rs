@@ -22,10 +22,6 @@ use crate::session::state::LiveClaudeSession;
 use crate::session::transport::control::ClaudeControlRequest;
 
 /// The memory a session's last process and its last context read showed.
-#[cfg_attr(
-    not(test),
-    expect(dead_code, reason = "the driver interface's memory read makes it")
-)]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct ClaudeKeptMemory {
     /// The memory files the last context read named.
@@ -34,12 +30,11 @@ pub(crate) struct ClaudeKeptMemory {
     pub(crate) stores: Vec<FilesystemPath>,
     /// Claude Code's own `Auto memory` answer from the last process; never `listedAtNextStart`.
     pub(crate) auto_memory: SessionAutoMemoryReading,
-    /// The session's switch the last process started with; `None` where it was never set.
-    pub(crate) started_with_switch: Option<bool>,
+    /// The switch most recently applied to the process; `None` where it was never set.
+    pub(crate) applied_switch: Option<bool>,
 }
 
 /// The hooks a session's last process listed.
-#[expect(dead_code, reason = "the driver interface's hooks read calls it")]
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum ClaudeKeptHookListing {
     /// No process since the daemon started.
@@ -55,8 +50,9 @@ struct ClaudeKeptInspection {
     process: ProviderProcessIdentity,
     files: Vec<FilesystemPath>,
     stores: Vec<FilesystemPath>,
-    #[expect(dead_code, reason = "the driver interface's memory read reads it")]
-    started_with_switch: Option<bool>,
+    applied_switch: Option<bool>,
+    needs_memory_relaunch: bool,
+    initial_memory: Option<bool>,
     /// The last process's `Auto memory` answer, `None` while it is under way.
     auto_memory: watch::Sender<Option<SessionAutoMemoryReading>>,
     /// The last process's listing, `None` while it is under way; never `NoProcess`.
@@ -91,7 +87,9 @@ impl ClaudeInspectorReads {
                     process: live.process_identity,
                     files,
                     stores,
-                    started_with_switch: live.spawn_bound_legs.auto_memory,
+                    applied_switch: live.spawn_bound_legs.auto_memory,
+                    needs_memory_relaunch: false,
+                    initial_memory: None,
                     auto_memory: watch::Sender::new(None),
                     hook_listing: watch::Sender::new(None),
                 },
@@ -105,16 +103,52 @@ impl ClaudeInspectorReads {
         tokio::spawn(async move {
             tokio::join!(
                 biased;
-                reads.ask_auto_memory(&live),
+                reads.ask_auto_memory(&live, live.spawn_bound_legs.auto_memory, false),
                 reads.list_hooks(&live, &sources)
             );
         });
     }
 
-    // The one `Auto memory` answer of a process, asked after its start; it always settles the
-    // entry's answer, an answer the daemon cannot read settling as unread. The control request's
-    // own deadline bounds the send.
-    async fn ask_auto_memory(&self, live: &LiveClaudeSession) {
+    /// Whether a live setting also changed launch-only notes, grants or inherited variables.
+    pub(crate) fn needs_memory_relaunch(&self, live: &LiveClaudeSession) -> bool {
+        lock(&self.sessions)
+            .get(&live.session_id)
+            .is_some_and(|kept| kept.process == live.process_identity && kept.needs_memory_relaunch)
+    }
+
+    /// The answer before the first live change, to undo a change from an unset switch.
+    pub(crate) fn initial_memory(&self, live: &LiveClaudeSession) -> Option<bool> {
+        lock(&self.sessions)
+            .get(&live.session_id)
+            .filter(|kept| kept.process == live.process_identity)
+            .and_then(|kept| kept.initial_memory)
+    }
+
+    /// An unreadable dialog gets another attempt when the section opens. A startup request
+    /// still in progress supplies this opening's answer itself.
+    pub(crate) async fn retry_unread_memory(&self, live: &LiveClaudeSession) {
+        let retry = lock(&self.sessions)
+            .get(&live.session_id)
+            .filter(|kept| {
+                kept.process == live.process_identity
+                    && matches!(
+                        kept.auto_memory.borrow().as_ref(),
+                        Some(SessionAutoMemoryReading::Unread { .. })
+                    )
+            })
+            .map(|kept| (kept.applied_switch, kept.needs_memory_relaunch));
+        if let Some((switch, needs_relaunch)) = retry {
+            self.ask_auto_memory(live, switch, needs_relaunch).await;
+        }
+    }
+
+    /// Refreshes the kept dialog after startup or a live press. A failed read settles as unread.
+    pub(crate) async fn ask_auto_memory(
+        &self,
+        live: &LiveClaudeSession,
+        switch: Option<bool>,
+        needs_relaunch: bool,
+    ) {
         let answer = match live
             .channel
             .send_control_request(ClaudeControlRequest::GetMemoryDialog {})
@@ -137,9 +171,17 @@ impl ClaudeInspectorReads {
         };
         // A later process's entry keeps its own answer.
         if let Some(kept) = lock(&self.sessions)
-            .get(&live.session_id)
+            .get_mut(&live.session_id)
             .filter(|kept| kept.process == live.process_identity)
         {
+            if kept.initial_memory.is_none()
+                && switch == live.spawn_bound_legs.auto_memory
+                && let SessionAutoMemoryReading::Read { enabled, .. } = &answer
+            {
+                kept.initial_memory = Some(*enabled);
+            }
+            kept.applied_switch = switch;
+            kept.needs_memory_relaunch = needs_relaunch;
             kept.auto_memory.send_replace(Some(answer));
         }
     }
@@ -225,7 +267,6 @@ impl ClaudeInspectorReads {
     /// The memory `session_id`'s last process and context read showed; `None` with no process
     /// since the daemon started. It waits only while that process's `Auto memory` answer is under
     /// way, which the control request's deadline bounds; it never asks for one.
-    #[expect(dead_code, reason = "the driver interface's memory read calls it")]
     pub(crate) async fn kept_memory(&self, session_id: SessionId) -> Option<ClaudeKeptMemory> {
         loop {
             let (process, mut answer) = lock(&self.sessions)
@@ -250,14 +291,13 @@ impl ClaudeInspectorReads {
                 files: kept.files.clone(),
                 stores: kept.stores.clone(),
                 auto_memory,
-                started_with_switch: kept.started_with_switch,
+                applied_switch: kept.applied_switch,
             });
         }
     }
 
     /// The hooks `session_id`'s last process listed. It waits only while that listing is under
     /// way, which the control request's deadline bounds; it never sends a listing.
-    #[expect(dead_code, reason = "the driver interface's hooks read calls it")]
     pub(crate) async fn kept_hook_listing(&self, session_id: SessionId) -> ClaudeKeptHookListing {
         loop {
             let Some(mut listing) = lock(&self.sessions)

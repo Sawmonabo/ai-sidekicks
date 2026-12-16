@@ -37,7 +37,6 @@ use sidekicks_contracts::wire::text::{FreeFormText, TextError};
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_std::keyed_lock::{KeyHold, KeyedLock};
-use sidekicks_std::missing_entry::is_missing_entry;
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
 use sidekicks_std::text_cut::cut_to_code_points;
 use sidekicks_store::database::statement::{
@@ -551,7 +550,7 @@ impl ProjectService {
             None => (ProjectState::Active, None),
         };
         let slug = self
-            .free_slug(hold, &slug_base_of(row.name.as_str()))
+            .free_slug(hold, row.place, &slug_base_of(row.name.as_str()))
             .await?;
         let setup = ProjectSetup {
             files_to_copy: Vec::new(),
@@ -582,17 +581,27 @@ impl ProjectService {
     async fn free_slug(
         &self,
         _hold: &KeyHold<'_, ()>,
+        place: Option<&Place>,
         base: &str,
     ) -> Result<String, ProjectServiceError> {
+        let root =
+            crate::git::worktree::creation::disk::root(&self.git, place, &self.worktrees_folder)
+                .await
+                .map_err(ProjectServiceError::SlugFolder)?;
         let mut ordinal = 1;
         loop {
             let candidate = slug_candidate(base, ordinal);
-            if !self.records.is_slug_taken(candidate.clone()).await? {
-                match tokio::fs::symlink_metadata(self.worktrees_folder.join(&candidate)).await {
-                    Err(error) if is_missing_entry(&error) => return Ok(candidate),
-                    Err(error) => return Err(ProjectServiceError::SlugFolder(error)),
-                    Ok(_) => {}
-                }
+            if !self.records.is_slug_taken(candidate.clone()).await?
+                && crate::wsl::entry_kind(
+                    &self.git,
+                    place,
+                    &crate::wsl::join(place, &root, &candidate),
+                )
+                .await
+                .map_err(ProjectServiceError::SlugFolder)?
+                .is_none()
+            {
+                return Ok(candidate);
             }
             ordinal += 1;
         }

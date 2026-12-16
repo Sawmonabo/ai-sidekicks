@@ -125,8 +125,9 @@ static PREVIEW_SQL: LazyLock<String> = LazyLock::new(|| {
 // What a run's deleted event and its answer carry, read before its write: the run's pinned
 // version and session never change, nor does the git common folder its execution context names.
 const SELECT_RUN_TO_DELETE: &str = "SELECT run.id, run.session_id, version.definition_id,
-    run.workflow_version_id, context.git_common_dir, context.released_at, mount.lineage_id, mount.place
+    run.workflow_version_id, context.git_common_dir, context.released_at, mount.lineage_id, COALESCE(mount.place, session.place)
   FROM workflow_runs AS run
+  JOIN sessions AS session ON session.id=run.session_id
   JOIN workflow_versions AS version ON version.id = run.workflow_version_id
   LEFT JOIN run_execution_contexts AS context ON context.run_id = run.id
   LEFT JOIN workspaces AS workspace ON workspace.id = context.workspace_id

@@ -52,7 +52,7 @@ pub(super) async fn sign_out_codex_home(
     }
     let held = legs
         .registry
-        .hold_service_on_home(account_service_home(provider_account_id, codex_home))
+        .hold_credential_service(account_service_home(provider_account_id, codex_home))
         .await?;
     let signed_out = log_out(held.service()).await;
     held.release().await;
@@ -227,7 +227,7 @@ mod tests {
         let mut services = codex_test_driver_services();
         services.data_folder = root.path().join("data");
         services.home_folder = root.path().join("home");
-        services.base_environment = Arc::from([(
+        services.base_environment = sidekicks_platforms::LoginEnvironment::fixed([(
             "PATH".to_owned(),
             format!("{}:/usr/bin:/bin", programs.display()),
         )]);

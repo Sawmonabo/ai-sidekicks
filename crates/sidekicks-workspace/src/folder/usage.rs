@@ -30,7 +30,8 @@ use sidekicks_store::database::stored_column::{
     closed_word, optional_text_column, place_column, text_column,
 };
 
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::listed_folder_key;
+use crate::git::process::GitRunner;
 use crate::git::worktree::occupancy::{MountOccupancyReader, OccupancyReadError, StandingSession};
 use crate::git::worktree::rows::LIVE_WORKTREE_STATE_PREDICATE;
 use crate::repo::errors::RepoRefusal;
@@ -156,7 +157,10 @@ impl RepoFolderUsage {
 
     /// Every attached mount, each project's standing worktrees right after its folder, with how
     /// many sessions stand in each folder. Fails as a read or a folder's key fails.
-    pub async fn list(&self) -> Result<Vec<RepoMountListEntry>, RepoFolderUsageError> {
+    pub async fn list(
+        &self,
+        mounts: &RepoMountService,
+    ) -> Result<Vec<RepoMountListEntry>, RepoFolderUsageError> {
         let listed = self
             .reads
             .read(ReadLength::Short, |connection| {
@@ -177,10 +181,18 @@ impl RepoFolderUsage {
             .await?;
         let mut entries = Vec::new();
         for ListedMount { mount, worktrees } in listed {
-            let standing_by_folder = self.occupancy.read(&mount.id).await?.standing_by_folder;
+            let git = &mounts.resolver.git;
+            let place = mount.place.as_ref();
+            let standing_by_folder = self
+                .occupancy
+                .read(git, place, &mount.id)
+                .await?
+                .standing_by_folder;
             let project_id = mount.project_id;
             entries.push(RepoMountListEntry {
                 using_session_count: using_session_count(
+                    git,
+                    place,
                     &standing_by_folder,
                     &mount.canonical_root,
                 )
@@ -191,7 +203,13 @@ impl RepoFolderUsage {
             });
             for (worktree_id, path) in worktrees {
                 entries.push(RepoMountListEntry {
-                    using_session_count: using_session_count(&standing_by_folder, &path).await?,
+                    using_session_count: using_session_count(
+                        git,
+                        place,
+                        &standing_by_folder,
+                        &path,
+                    )
+                    .await?,
                     origin: RepoMountOrigin::Worktree {
                         worktree_id,
                         project_id: project_id
@@ -400,10 +418,12 @@ fn origin_of(mount: &MountOriginRow) -> RepoMountOrigin {
 
 // The sessions standing in `folder`, keyed as the occupancy keys its folders.
 async fn using_session_count(
+    git: &GitRunner,
+    place: Option<&Place>,
     standing_by_folder: &HashMap<PathBuf, Vec<StandingSession>>,
     folder: &FilesystemPath,
 ) -> Result<SafeInt<0>, RepoFolderUsageError> {
-    let key = canonical_folder_path(Path::new(folder.as_str()))
+    let key = listed_folder_key(git, place, Path::new(folder.as_str()))
         .await
         .map_err(RepoFolderUsageError::Folder)?;
     let count = standing_by_folder.get(&key).map_or(0, Vec::len);

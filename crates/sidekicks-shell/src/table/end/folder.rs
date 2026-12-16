@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 
 use futures::future::{BoxFuture, join_all};
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::HandlerError;
@@ -22,7 +23,7 @@ use sidekicks_platforms::{
     DOES_SHELL_MODE_KEEP_ITS_FOLDER, end_processes, process_table, tree_under,
 };
 use sidekicks_std::settle_all::{SettleFailures, settle_all};
-use sidekicks_workspace::folder::canonical_path::canonical_folder_path;
+use sidekicks_workspace::folder::canonical_path::{canonical_folder_path, folder_key_with_spawner};
 use sidekicks_workspace::git::worktree::removal::{FolderProcessHold, FolderProcessOwner};
 use sidekicks_workspace::trust_envelope::is_contained_within;
 use sysinfo::{Pid, ProcessRefreshKind, ProcessesToUpdate, UpdateKind};
@@ -60,11 +61,10 @@ pub(crate) enum FolderShellsCloseError {
     NotEnded(#[from] SettleFailures<HandlerError>),
 }
 
-// What a close's kills answer: the shells that work inside themselves, left running for the caller
-// to close, and the nonces some process still carried.
-struct FolderKillOutcome {
-    roots_inside: HashSet<u32>,
-    carried_nonces: HashSet<String>,
+/// The shells left for the caller to close and the nonces carried by their descendants.
+pub(super) struct FolderKillOutcome {
+    pub(super) roots_inside: HashSet<u32>,
+    pub(super) carried_nonces: HashSet<String>,
 }
 
 // One process of a tree, with its parent and its working folder; `None` where the process ended
@@ -95,9 +95,15 @@ impl ShellTable {
         &self,
         folder: &Path,
     ) -> Result<FolderShellsClosed, FolderShellsCloseError> {
-        let folder_key = canonical_folder_path(folder)
-            .await
-            .map_err(FolderShellsCloseError::Folder)?;
+        let distribution = sidekicks_platforms::distribution_of(folder);
+        let folder_key = if distribution.is_some() {
+            // A distribution's removal already supplies the canonical key. Never resolve it on Windows.
+            folder.to_owned()
+        } else {
+            canonical_folder_path(folder)
+                .await
+                .map_err(FolderShellsCloseError::Folder)?
+        };
         let (released, released_reader) = watch::channel(());
         let (sequence, opening): (u64, Vec<_>) = {
             let sessions = self.shared.lock_sessions();
@@ -132,6 +138,38 @@ impl ShellTable {
                 while waiting.changed().await.is_ok() {}
             }
         }
+        let picked = if let Some(distribution) = distribution {
+            let inside =
+                crate::wsl::close_folder(self.shared.deps.terminals.spawner(), distribution)
+                    .await
+                    .map_err(FolderShellsCloseError::ProcessesNotEnded)?;
+            self.shared
+                .lock_sessions()
+                .values()
+                .flat_map(|session| session.shells.values())
+                .filter(|shell| inside.contains(&shell.terminal_id))
+                .cloned()
+                .collect()
+        } else {
+            self.end_native_processes(&folder_key).await?
+        };
+        let ended = join_all(
+            picked
+                .iter()
+                .filter_map(|shell| self.shared.end_shell(shell)),
+        )
+        .await;
+        for shell in &picked {
+            self.shared.forget_if_idle(&shell.session_id);
+        }
+        settle_all(ended, "closing the shells working in the folder")?;
+        Ok(hold)
+    }
+
+    async fn end_native_processes(
+        &self,
+        folder_key: &Path,
+    ) -> Result<Vec<Arc<ShellRecord>>, FolderShellsCloseError> {
         let terminals = &self.shared.deps.terminals;
         let shells: Vec<(Arc<ShellRecord>, u32)> = self
             .shared
@@ -148,7 +186,7 @@ impl ShellTable {
             .collect();
         let ended_nonces = self.shared.lock_ended_nonces().clone();
         if shells.is_empty() && ended_nonces.is_empty() {
-            return Ok(hold);
+            return Ok(Vec::new());
         }
         let roots = shells
             .iter()
@@ -165,27 +203,16 @@ impl ShellTable {
         let FolderKillOutcome {
             roots_inside,
             carried_nonces,
-        } = end_processes_inside(roots, nonces, &folder_key).await?;
+        } = end_processes_inside(roots, nonces, folder_key).await?;
         // An ended shell's nonce no process carries any more has nothing left to find.
         self.shared
             .lock_ended_nonces()
             .retain(|nonce| !ended_nonces.contains(nonce) || carried_nonces.contains(nonce));
-        let picked: Vec<Arc<ShellRecord>> = shells
+        Ok(shells
             .into_iter()
             .filter(|(_, process_id)| roots_inside.contains(process_id))
             .map(|(shell, _)| shell)
-            .collect();
-        let ended = join_all(
-            picked
-                .iter()
-                .filter_map(|shell| self.shared.end_shell(shell)),
-        )
-        .await;
-        for shell in &picked {
-            self.shared.forget_if_idle(&shell.session_id);
-        }
-        settle_all(ended, "closing the shells working in the folder")?;
-        Ok(hold)
+            .collect())
     }
 
     // Whether the session works outside the folder whose key is `folder_key`: `false` for a
@@ -197,7 +224,13 @@ impl ShellTable {
         let Some(working_folder) = session.working_folder else {
             return true;
         };
-        match canonical_folder_path(&working_folder).await {
+        match folder_key_with_spawner(
+            self.shared.deps.terminals.spawner(),
+            session.place.as_ref(),
+            &working_folder,
+        )
+        .await
+        {
             Ok(key) => !is_contained_within(&key, folder_key),
             Err(_) => false,
         }
@@ -213,9 +246,10 @@ impl TableShared {
         self: &Arc<Self>,
         session_id: &SessionId,
         folder: &Path,
+        place: Option<&Place>,
         open_sequence: u64,
     ) -> Result<bool, HandlerError> {
-        let folder_key = canonical_folder_path(folder)
+        let folder_key = folder_key_with_spawner(self.deps.terminals.spawner(), place, folder)
             .await
             .map_err(|error| HandlerError::Internal(Box::new(error)))?;
         let mut close_begun = {
@@ -267,12 +301,8 @@ impl FolderProcessOwner for ShellTable {
     }
 }
 
-// Ends, under each of the shells `roots` and each process outside their trees that carries one of
-// `nonces`, every process working in the folder whose key is `folder_key` or inside it, with every
-// process under it, and answers the shells that work inside themselves, which are left running with
-// their trees for the caller to close, and the nonces a process carried. A shell given with the
-// folder it was told to start in is judged by that folder rather than its process's own.
-async fn end_processes_inside(
+/// Ends descendants working inside the folder and returns the roots for the shell owner to end.
+pub(super) async fn end_processes_inside(
     roots: Vec<(u32, Option<PathBuf>)>,
     nonces: HashSet<String>,
     folder_key: &Path,

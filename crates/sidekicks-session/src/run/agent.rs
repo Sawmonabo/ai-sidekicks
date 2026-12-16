@@ -17,7 +17,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::wire::id::IdError;
 use sidekicks_provider::runtime_binding::store::RuntimeBinding;
-use sidekicks_provider::runtime_binding::store::read_newest_resumable_binding_on_provider;
+use sidekicks_provider::runtime_binding::store::read_newest_binding_on_provider;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
@@ -276,10 +276,11 @@ fn read_following_lead(
     if lead.binding.provider_name != *provider || lead.binding.provider_account_id.is_some() {
         return Ok(None);
     }
-    let conversation = read_newest_resumable_binding_on_provider(
+    let conversation = read_newest_binding_on_provider(
         reader,
         &read_agent_run_ids(reader, &session_id, &lead.agent_id, read_bound)?,
         provider,
+        true,
     )?;
     Ok(Some(ProviderSessionLead {
         session_id,

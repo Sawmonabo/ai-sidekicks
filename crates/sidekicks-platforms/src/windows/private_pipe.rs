@@ -21,12 +21,7 @@ pub(crate) fn create_private_pipe(
     prefix: &str,
     options: &mut ServerOptions,
 ) -> io::Result<(NamedPipeServer, String)> {
-    let mut random = [0_u8; PIPE_NAME_RANDOM_BYTES];
-    getrandom::fill(&mut random).map_err(io::Error::other)?;
-    let mut name = format!("{prefix}{}-", std::process::id());
-    for byte in random {
-        write!(name, "{byte:02x}").expect("a string takes any text written to it");
-    }
+    let name = random_pipe_name(prefix)?;
     let descriptor = UserOnlyDescriptor::new()?;
     let mut attributes = SECURITY_ATTRIBUTES {
         nLength: u32::try_from(size_of::<SECURITY_ATTRIBUTES>())
@@ -43,4 +38,15 @@ pub(crate) fn create_private_pipe(
             .create_with_security_attributes_raw(&name, (&raw mut attributes).cast())
     }?;
     Ok((pipe, name))
+}
+
+/// A process-scoped name for a new pipe. The listener still claims it exclusively.
+pub(crate) fn random_pipe_name(prefix: &str) -> io::Result<String> {
+    let mut random = [0_u8; PIPE_NAME_RANDOM_BYTES];
+    getrandom::fill(&mut random).map_err(io::Error::other)?;
+    let mut name = format!("{prefix}{}-", std::process::id());
+    for byte in random {
+        write!(name, "{byte:02x}").expect("a string takes any text written to it");
+    }
+    Ok(name)
 }

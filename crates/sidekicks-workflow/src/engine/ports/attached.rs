@@ -57,6 +57,8 @@ pub trait AgentStepTools: Send + Sync {
 
 /// Who asked for a run and which pinned tools that run can reach.
 pub struct AgentStepScope {
+    /// Measures agent processes on the server where the workflow runs.
+    pub processes: Arc<dyn super::StepProcessLauncher>,
     /// Shared with every nested call, so a reply cannot expose a resolved workflow secret.
     pub redaction: Arc<RunRedaction>,
     /// Set when this agent runs as another agent's tool.

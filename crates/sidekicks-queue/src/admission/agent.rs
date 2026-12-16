@@ -140,9 +140,15 @@ impl QueueAdmission {
             .await?;
         let session = &mut prepared.create_params;
         session.output_schema = task.and_then(|task| task.output_schema.clone());
-        prepare_agent_tools(&self.deps.providers, &agent, session, &working_folder)
-            .await
-            .map_err(AgentResolutionError::into_refusal)?;
+        prepare_agent_tools(
+            &self.deps.pool,
+            &self.deps.providers,
+            &agent,
+            session,
+            &working_folder,
+        )
+        .await
+        .map_err(AgentResolutionError::into_refusal)?;
         Ok(Dispatch {
             agent,
             account,

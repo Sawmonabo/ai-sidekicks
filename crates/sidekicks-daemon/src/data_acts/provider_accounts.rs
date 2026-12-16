@@ -105,13 +105,20 @@ pub(crate) async fn helper_mode_services(
     )
     .await
     .map_err(ModeAccountsError::Environment)?;
+    let settings = Arc::new(
+        crate::daemon::machine_settings::file::MachineSettingsFile::new(
+            crate::daemon::machine_settings::file::machine_settings_file_path(&folders.home_folder),
+        ),
+    );
     Ok(HelperModeServices {
-        command_search: Arc::new(ProviderCommandSearch::new(spawner.clone())),
+        command_search: Arc::new(
+            ProviderCommandSearch::new(spawner.clone()).with_settings(settings),
+        ),
         spawner,
         data_folder: folders.data_folder.clone(),
         provider_scratch_folder: provider_scratch_folder(&folders.data_folder),
         home_folder: folders.home_folder.clone(),
-        base_environment: Arc::from(base_environment),
+        base_environment: sidekicks_platforms::LoginEnvironment::fixed(base_environment),
         reserved_names: Arc::new(ReservedEnvironmentNames::of_providers(PROVIDERS)),
     })
 }

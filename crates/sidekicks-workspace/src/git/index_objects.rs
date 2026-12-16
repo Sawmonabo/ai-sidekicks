@@ -84,7 +84,7 @@ pub(crate) async fn list_stage_entries(
     location: Vec<OsString>,
     options: &[&str],
     index_file: Option<&Path>,
-    on_entry: impl FnMut(&[u8]),
+    on_entry: impl FnMut(&[u8]) + Send,
 ) -> Result<(), IndexObjectsError> {
     let keeps_sparse_folders = git
         .version(place, GitFeature::LsFilesSparse)

@@ -1,12 +1,13 @@
 // What main takes from Linux.
 
 import { linuxClipboardHost } from "../bridge/native/clipboard/linux.js";
+import { LinuxInstalledEditors } from "../bridge/native/editors/linux.js";
 import type { MainOperatingSystem } from "./contract.js";
 import { pcMainOperatingSystem } from "./pc.js";
 
 /** Linux: what it shares with Windows, and a rename that needs its folder flushed to reach disk. */
 export const LINUX_MAIN_OPERATING_SYSTEM: MainOperatingSystem = {
-  ...pcMainOperatingSystem("Linux"),
+  ...pcMainOperatingSystem(() => new LinuxInstalledEditors()),
   platform: "linux",
   flushesFolderAfterRename: true,
   clipboardHost: linuxClipboardHost,

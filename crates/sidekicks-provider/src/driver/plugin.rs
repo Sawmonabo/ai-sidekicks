@@ -1,7 +1,9 @@
 //! Provider-owned plugin installation and discovery. Only the provider knows its catalog,
 //! installation paths, connection state and how changes reach an account.
 
+use crate::wsl::GuestHome;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use serde_json::json;
@@ -24,7 +26,7 @@ use crate::account::registry::RegisteredAccount;
 pub mod inventory;
 
 /// Files reported by a provider for one enabled installation. Paths belong to the provider.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PluginRoot {
     /// The provider's plugin id.
     pub id: PluginToken,
@@ -69,16 +71,22 @@ impl ProviderPluginAccess for super::contract::MockProviderDriver {}
 /// Provider actions carried out for one installation, serialized with its file watcher.
 pub trait ProviderPlugins: Send + Sync {
     /// Files whose changes require an installed-list refresh.
-    fn watch_paths(&self) -> Vec<PathBuf>;
+    fn watch_paths(&self, guest: Option<&GuestHome>) -> Vec<PathBuf>;
 
     /// The settings and installed revisions that affect loading. Ignore unrelated writes.
-    fn revision(&self) -> BoxFuture<'_, Result<Option<u64>, DriverError>>;
+    fn revision(
+        &self,
+        guest: Option<Arc<GuestHome>>,
+    ) -> BoxFuture<'_, Result<Option<u64>, DriverError>>;
 
     /// Reads the catalog and its marketplaces on opening the browser.
     fn catalog(&self) -> BoxFuture<'_, Result<PluginCatalogListResponse, DriverError>>;
 
     /// Reads only the installed list. Never fetches the full remote catalog.
-    fn installed(&self) -> BoxFuture<'_, Result<InstalledPlugins, DriverError>>;
+    fn installed(
+        &self,
+        guest: Option<Arc<GuestHome>>,
+    ) -> BoxFuture<'_, Result<InstalledPlugins, DriverError>>;
 
     /// Resolves an id against the provider's list before inspecting its contents.
     fn read(&self, id: PluginToken) -> BoxFuture<'_, Result<PluginReadResponse, DriverError>>;

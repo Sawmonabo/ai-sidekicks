@@ -96,7 +96,7 @@ pub(crate) const SPARSE_SEED_INDEX_LOCK_ATTEMPTS: u32 = 4;
 pub(crate) const SPARSE_SEED_INDEX_LOCK_RETRY_DELAY: Duration = Duration::from_millis(25);
 
 /// The checkout one capture records, every field resolved by the caller.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct CheckoutCaptureInput {
     /// The folder of the capture's owner, whose capture folders hold its captures: a session's
     /// storage folder, or the folder a workflow run's caller names.
@@ -129,7 +129,7 @@ impl CheckoutCaptureInput {
 }
 
 /// A listed file over [`LARGE_FILE_BYTES`], left out of a capture.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub struct LargeFile {
     /// The file's path within the checkout, as git listed it.
     pub path: PathBuf,
@@ -139,12 +139,13 @@ pub struct LargeFile {
 
 /// A listed path whose size could not be read, so the capture left it out rather than hash a file
 /// that may be over the bound.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Debug)]
 pub struct UnreadPath {
     /// The path within the checkout, as git listed it, read as UTF-8 with any other byte replaced
     /// where this system cannot name it.
     pub path: PathBuf,
     /// Why its size could not be read.
+    #[serde(with = "super::distribution::read_failure")]
     pub error: io::Error,
 }
 

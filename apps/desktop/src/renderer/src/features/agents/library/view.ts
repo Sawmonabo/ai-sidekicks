@@ -3,6 +3,7 @@ import type {
   AgentDefinitionId,
 } from "@ai-sidekicks/contracts/agent/definition";
 import type { ProviderSection } from "@ai-sidekicks/contracts/provider/settings";
+import { placedPath } from "#renderer/lib/place.js";
 import { callbackToolLabel } from "#renderer/lib/callback-tool-label.js";
 import { providerNameOf } from "#renderer/store/providers/name.js";
 import { catalogOrigin } from "#renderer/store/catalog-origin.js";
@@ -37,9 +38,7 @@ export function matchesDefinition(
 
 /** The source path is display text only, including its distribution when it has one. */
 export function definitionPath(entry: AgentDefinitionListEntry): string {
-  return entry.place === undefined
-    ? entry.sourcePath
-    : `${entry.place.distro} · ${entry.sourcePath}`;
+  return placedPath(entry.sourcePath, entry.place);
 }
 
 /** A shift press follows the visible ordering; hidden selections survive a narrower search. */

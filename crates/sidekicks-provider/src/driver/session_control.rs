@@ -30,6 +30,7 @@ use sidekicks_contracts::provider::driver::length_limits::{
 use sidekicks_contracts::provider::driver::recovery::RecoveryCondition;
 use sidekicks_contracts::provider::driver::runtime_binding::RuntimeBindingId;
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
+use sidekicks_contracts::provider::settings::ProviderVersion;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::run::subagent::SubagentId;
@@ -142,6 +143,16 @@ pub enum SessionAccountPin {
     FollowsCurrent,
     /// It stays on the account it was started on, as its agent definition or workflow step names.
     Pinned,
+}
+
+impl SessionAccountPin {
+    /// A named account stays pinned, while an absent one follows the current account.
+    pub const fn for_binding(account: Option<&ProviderAccountId>) -> Self {
+        match account {
+            Some(_) => Self::Pinned,
+            None => Self::FollowsCurrent,
+        }
+    }
 }
 
 /// What the daemon hands a driver to resume a session in a fresh process. A resume is a fresh
@@ -438,33 +449,34 @@ pub enum DriverGoalResult {
     },
 }
 
-/// Params of `set_session_goal` (gated on `sessionGoals`): the condition the person typed after
-/// `/goal`, carried by the session's lead conversation whether or not its process is live. The goal
-/// events are the durable truth, so neither goal operation returns the goal, and a resume never
-/// sets it again.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct SetSessionGoalParams {
-    /// The session.
+/// The live conversation a native goal command belongs to. Only a lead can start a
+/// session's first turn. An independent conversation must already belong to this session.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SessionGoalTarget {
+    /// The session that owns the conversation.
     pub session_id: SessionId,
-    /// The condition as typed.
-    pub goal_text: String,
+    /// The agent's own conversation, absent for the session's lead.
+    pub independent_agent: Option<AgentId>,
 }
 
-/// Params of `clear_session_goal` (gated on `sessionGoals`): the session whose lead conversation
-/// drops its goal, whether or not its process is live.
+/// The condition the person typed after `/goal` and the conversation it was sent to.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct ClearSessionGoalParams {
-    /// The session.
-    pub session_id: SessionId,
+pub struct SetSessionGoalParams {
+    /// The addressed conversation.
+    pub target: SessionGoalTarget,
+    /// The condition as typed.
+    pub goal_text: String,
 }
 
 /// The provider build a driver's sessions move from and to, as each build printed its version.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ProviderBuildChange {
+    /// Only sessions in this distribution move. Absent for the native command.
+    pub place: Option<sidekicks_contracts::place::WslPlace>,
     /// The version the sessions ran on.
-    pub from_version: String,
+    pub from_version: ProviderVersion,
     /// The version they move to.
-    pub to_version: String,
+    pub to_version: ProviderVersion,
 }
 
 /// One provider conversation a session opened, by handle and account, and the recovery data kept
@@ -813,20 +825,13 @@ impl StartingLevel {
     }
 }
 
-impl SetSessionGoalParams {
-    /// The params of setting `goal_text` on `session_id`'s lead conversation.
-    pub fn new(session_id: SessionId, goal_text: String) -> Self {
+impl SessionGoalTarget {
+    /// Addresses the lead, even if its first conversation has yet to open.
+    pub fn lead(session_id: SessionId) -> Self {
         Self {
             session_id,
-            goal_text,
+            independent_agent: None,
         }
-    }
-}
-
-impl ClearSessionGoalParams {
-    /// The params of clearing the goal on `session_id`'s lead conversation.
-    pub fn new(session_id: SessionId) -> Self {
-        Self { session_id }
     }
 }
 

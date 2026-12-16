@@ -11,6 +11,9 @@ pub trait ProjectFolderHealth: Send + Sync {
     /// before its first read.
     fn is_folder_gone(&self, repo_mount_id: RepoMountId) -> bool;
 
+    /// Whether the most recent distribution inventory no longer includes this place.
+    fn is_distribution_removed(&self, place: &sidekicks_contracts::place::WslPlace) -> bool;
+
     /// A receiver of each project whose folder a read found gone or back, from now on; on a lag,
     /// every project is to be read again, since a change was missed.
     fn on_folder_change(&self) -> broadcast::Receiver<ProjectId>;

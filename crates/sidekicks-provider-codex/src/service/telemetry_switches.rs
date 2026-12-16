@@ -71,6 +71,8 @@ pub(crate) struct TelemetrySwitches {
 /// What a launch exporting to the daemon holds for as long as its process exports: its place in
 /// the driver's export register, the guard of its own token and the port its exports go to.
 pub(crate) struct CodexLaunchTelemetry {
+    /// A guest listener kept until this launch's exports have stopped.
+    pub(crate) listener: Option<sidekicks_provider::wsl::ProviderLoopback>,
     /// The launch's tag, whose drop takes the launch out of the register.
     pub(crate) tag: CodexExportTag,
     /// The guard of the token its exports present.
@@ -182,6 +184,7 @@ pub(crate) fn restore_daemon_export(
     };
     bearer.keep_during_reads(tag.read_guard());
     Some(CodexLaunchTelemetry {
+        listener: None,
         tag,
         bearer,
         export_port: kept.export_port,
@@ -226,6 +229,7 @@ fn compose_daemon_export(
         config_overrides: compose_daemon_export_overrides(target),
         environment,
         launch: Some(CodexLaunchTelemetry {
+            listener: None,
             tag,
             bearer,
             export_port: target.port(),

@@ -30,8 +30,8 @@ export async function cookiesOf(partition: Session, domain?: string): Promise<Pr
     domain: cookie.domain ?? "",
     path: cookie.path ?? "/",
     expires: cookie.expirationDate ?? -1,
-    httpOnly: cookie.httpOnly,
-    secure: cookie.secure,
+    httpOnly: cookie.httpOnly ?? false,
+    secure: cookie.secure ?? false,
     sameSite:
       cookie.sameSite === "strict"
         ? "Strict"

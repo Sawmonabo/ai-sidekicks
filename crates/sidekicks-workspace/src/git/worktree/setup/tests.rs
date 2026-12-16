@@ -65,6 +65,7 @@ impl WorktreeSetupSources for SavedSetup {
     fn read_command_environment<'a>(
         &'a self,
         _worktree_id: &'a WorktreeId,
+        _place: Option<&'a sidekicks_contracts::place::Place>,
     ) -> BoxFuture<'a, Result<Vec<(String, String)>, WorktreeSetupError>> {
         async { Ok(std::env::vars().collect()) }.boxed()
     }

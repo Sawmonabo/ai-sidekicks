@@ -7,6 +7,7 @@ import { agentDefinitionFeedFor } from "#renderer/services/daemon/definitions.js
 import { sessionDirectoryFeedFor } from "#renderer/services/daemon/session/list-feed.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { isAvailableInPlace } from "#renderer/store/catalog-origin.js";
 import { agentDefinitions } from "#renderer/store/agents/definitions.js";
 import { useSessionAgentList } from "#renderer/store/agents/hooks/useSessionAgentList.js";
 import { useSharedFeedsState } from "#renderer/store/hooks/useSharedFeedsState.js";
@@ -47,7 +48,7 @@ export function useChildMarks(
           session === undefined ||
           entry.orphaned ||
           entry.disabledInProvider ||
-          entry.place !== undefined ||
+          !isAvailableInPlace(entry, session.place) ||
           (entry.scope === "project" &&
             (session.shape !== "project" || entry.projectId !== session.projectId))
         )

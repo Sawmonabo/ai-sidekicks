@@ -74,7 +74,7 @@ use crate::row_guards::{
     CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH, ROOT_COMMIT_METADATA_PATH,
     probe_filesystem_path,
 };
-use crate::trust_envelope::{components_equal, is_contained_within};
+use crate::trust_envelope::{is_contained_within, same_location};
 
 pub(crate) mod current_verdict;
 pub(crate) mod first_verdict;
@@ -112,7 +112,7 @@ static SELECT_ATTACHED_MOUNT_SQL: LazyLock<String> =
 static SELECT_MOUNT_CHECKOUTS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
         "SELECT DISTINCT workspace.repo_mount_id,
-        json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}')
+        json_extract(workspace.metadata, '{CHECKOUT_ROOT_METADATA_PATH}'), mount.place
    FROM workspaces AS workspace
    JOIN repo_mounts AS mount ON mount.id = workspace.repo_mount_id
   WHERE mount.state = '{}' AND workspace.state <> '{}'
@@ -154,12 +154,13 @@ pub(crate) async fn probe_repo_mount_health(
     resolver: &RepoRootResolver,
     mount_row: &RepoMountHealthRow<'_>,
 ) -> Result<RepoMountHealth, MountHealthProbeError> {
-    let probe = probe_filesystem_path(mount_row.canonical_root, mount_row.place).await;
+    let probe =
+        probe_filesystem_path(&resolver.git, mount_row.canonical_root, mount_row.place).await;
     let Some(anchor) = mount_row.common_dir_anchor.filter(|_| probe.is_reachable) else {
         return Ok(compute_repo_mount_health(mount_row, &probe, None)?);
     };
     let identity = match resolver
-        .read_repository_identity(mount_row.canonical_root)
+        .read_repository_identity(mount_row.place, mount_row.canonical_root)
         .await
     {
         // The root opened, then its resolve or a git call got no answer in time, or the resolve was
@@ -176,7 +177,7 @@ pub(crate) async fn probe_repo_mount_health(
         }
         Err(refusal) => return Err(MountHealthProbeError::GitUnanswered(refusal)),
         Ok(None) => RepoMountIdentityObservation::NotARepository,
-        Ok(Some(common_folder)) if components_equal(&common_folder, anchor) => {
+        Ok(Some(common_folder)) if same_location(mount_row.place, &common_folder, anchor) => {
             RepoMountIdentityObservation::Anchored
         }
         Ok(Some(_)) => RepoMountIdentityObservation::Other,
@@ -358,6 +359,7 @@ pub struct RepoMountHealthReprobe {
     passes: KeyedLock<RepoMountId>,
     pass_requests: AtomicU64,
     mounts: Mutex<HashMap<RepoMountId, MountMemory>>,
+    distributions: Mutex<Option<HashSet<sidekicks_contracts::place::WslPlace>>>,
     // Each project whose folder a pass found gone, or back.
     folder_changes: broadcast::Sender<ProjectId>,
     git_changes: broadcast::Sender<RepoMountId>,
@@ -383,20 +385,30 @@ impl RepoMountHealthReprobe {
             passes: KeyedLock::new(),
             pass_requests: AtomicU64::new(0),
             mounts: Mutex::new(HashMap::new()),
+            distributions: Mutex::new(None),
             folder_changes: broadcast::channel(FOLDER_CHANGE_CAPACITY).0,
             git_changes: broadcast::channel(FOLDER_CHANGE_CAPACITY).0,
         }
     }
 
-    /// Probes every attached mount at the service's start; a mount whose probe runs out of time
+    // Startup and wake must not boot a distribution solely to refresh a background verdict.
+    fn awake_mounts(&self, mounts: Vec<AttachedMount>) -> Vec<RepoMountId> {
+        let states = sidekicks_platforms::wsl::statuses(self.resolver.git.spawner());
+        mounts.into_iter().filter(|mount| match &mount.place {
+            Some(Place::Wsl(place)) => states.iter().any(|(known, status)| {
+                place == known && matches!(status, sidekicks_contracts::daemon::status::DaemonWslDistributionStatus::Running {})
+            }),
+            _ => true,
+        }).map(|mount| mount.id).collect()
+    }
+
+    /// Probes attached mounts in active places. A mount whose probe runs out of time
     /// reads `unreachable`. Fails as [`reprobe`](Self::reprobe) does.
     pub async fn start_probe(&self) -> Result<(), ReprobeError> {
         let mounts = self.read_attached_mounts().await?;
-        self.probe_each(
-            mounts.into_iter().map(|mount| mount.id).collect(),
-            ProbeTimeoutReading::Unreachable,
-        )
-        .await
+        self.read_distributions(&mounts).await;
+        self.probe_each(self.awake_mounts(mounts), ProbeTimeoutReading::Unreachable)
+            .await
     }
 
     /// Re-probes every attached mount, forgetting what it kept of mounts no longer attached.
@@ -405,14 +417,12 @@ impl RepoMountHealthReprobe {
     /// that did not reach a session among them.
     pub async fn reprobe(&self) -> Result<(), ReprobeError> {
         let mounts = self.read_attached_mounts().await?;
+        self.read_distributions(&mounts).await;
         let attached: HashSet<RepoMountId> = mounts.iter().map(|mount| mount.id).collect();
         self.lock_mounts()
             .retain(|repo_mount_id, _| attached.contains(repo_mount_id));
-        self.probe_each(
-            attached.into_iter().collect(),
-            ProbeTimeoutReading::NoVerdict,
-        )
-        .await
+        self.probe_each(self.awake_mounts(mounts), ProbeTimeoutReading::NoVerdict)
+            .await
     }
 
     /// Re-probes only the attached mounts whose root, or a checkout a live workspace on it works
@@ -428,16 +438,25 @@ impl RepoMountHealthReprobe {
                 ))
             })
             .await?;
+        let change = sidekicks_platforms::distribution_of(folder);
+        let contains_change = |place: Option<&Place>, root: &Path| match (place, &change) {
+            (Some(Place::Wsl(place)), Some(path)) => {
+                place.distro.as_str() == path.distro
+                    && crate::trust_envelope::linux_suffix(
+                        &path.linux_path,
+                        &root.to_string_lossy(),
+                    )
+                    .is_some()
+            }
+            (Some(Place::Wsl(_)), None) | (_, Some(_)) => false,
+            _ => is_contained_within(folder, root),
+        };
         let mut repo_mount_ids: Vec<RepoMountId> = mounts
             .into_iter()
-            .filter(|mount| is_contained_within(folder, &mount.canonical_root))
-            .map(|mount| mount.id)
-            .chain(
-                checkouts
-                    .into_iter()
-                    .filter(|(_, checkout_root)| is_contained_within(folder, checkout_root))
-                    .map(|(repo_mount_id, _)| repo_mount_id),
-            )
+            .map(|mount| (mount.id, mount.canonical_root, mount.place))
+            .chain(checkouts)
+            .filter(|(_, root, place)| contains_change(place.as_ref(), root))
+            .map(|(repo_mount_id, _, _)| repo_mount_id)
             .collect();
         repo_mount_ids.sort_unstable();
         repo_mount_ids.dedup();
@@ -818,13 +837,14 @@ fn read_attached_mount(
 
 fn read_mount_checkouts(
     connection: &Connection,
-) -> Result<Vec<(RepoMountId, PathBuf)>, MountHealthReadError> {
+) -> Result<Vec<(RepoMountId, PathBuf, Option<Place>)>, MountHealthReadError> {
     Ok(connection
         .prepare_cached(&SELECT_MOUNT_CHECKOUTS_SQL)?
         .query_map([], |row| {
             Ok((
                 text_column(row, 0, |text| RepoMountId::new(&text))?,
                 PathBuf::from(row.get::<_, String>(1)?),
+                place_column(row, 2)?,
             ))
         })?
         .collect::<rusqlite::Result<_>>()?)

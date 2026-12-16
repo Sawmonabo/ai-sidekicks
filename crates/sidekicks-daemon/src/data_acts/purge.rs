@@ -346,16 +346,22 @@ impl SessionPurge {
         for folder in &targets.held_folders {
             if !folder.is_held_by_another {
                 deps.managed_workspaces
-                    .delete_folder(folder.founding_session_id)
+                    .delete_folder(folder.founding_session_id, folder.place.as_ref())
                     .await?;
             }
         }
         let mut workflow_run_ids = Vec::with_capacity(targets.workflow_runs.len());
-        for (run_id, definition_id) in targets.workflow_runs {
+        for (run_id, definition_id, place) in targets.workflow_runs {
             let folder = workflow_run_folder(&deps.data_folder, &definition_id, &run_id);
-            remove_captured_run_folder(&deps.packing, folder)
-                .await
-                .map_err(|(_, error)| SessionPurgeError::CaptureFolders(error))?;
+            remove_captured_run_folder(
+                &deps.packing,
+                folder,
+                place.as_ref(),
+                definition_id,
+                run_id,
+            )
+            .await
+            .map_err(|(_, error)| SessionPurgeError::CaptureFolders(error))?;
             workflow_run_ids.push(run_id);
         }
         let storage_folder = session_storage_folder(&deps.data_folder, &session_id);

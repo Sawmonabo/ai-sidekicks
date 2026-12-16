@@ -10,6 +10,8 @@ publish.workspace = true
 [dependencies]
 alacritty_terminal.workspace = true
 bytes.workspace = true
+futures.workspace = true
+serde.workspace = true
 sidekicks-platforms.workspace = true
 sidekicks-std.workspace = true
 thiserror.workspace = true

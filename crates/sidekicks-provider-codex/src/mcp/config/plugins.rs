@@ -117,8 +117,10 @@ impl CodexPluginServer {
         }
         if let Some(Value::String(folder)) = entry.get(CWD_MEMBER)
             && !Path::new(folder).is_absolute()
+            && !(sidekicks_platforms::distribution_of(&self.plugin_root).is_some()
+                && folder.starts_with('/'))
         {
-            let folder = self.plugin_root.join(folder).display().to_string();
+            let folder = sidekicks_platforms::wsl::process_path(&self.plugin_root.join(folder));
             entry.insert(CWD_MEMBER.to_owned(), Value::String(folder));
         }
         entry.insert(ENTRY_SWITCH_MEMBER.to_owned(), Value::Bool(true));

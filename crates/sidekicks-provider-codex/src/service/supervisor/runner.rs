@@ -585,7 +585,19 @@ impl ServiceRunner {
                         "a Codex service redial failed"
                     );
                     // A socket whose state cannot be read is redialed, never started over.
-                    let is_listening = is_listening(&socket).await.unwrap_or_else(|error| {
+                    let listening = if let Some(guest) = &dialing.dependencies.guest {
+                        sidekicks_provider::wsl::inspect_socket(
+                            &dialing.dependencies.spawner,
+                            &guest.place,
+                            &socket,
+                            None,
+                        )
+                        .await
+                        .map(|(listening, _)| listening)
+                    } else {
+                        is_listening(&socket).await
+                    };
+                    let is_listening = listening.unwrap_or_else(|error| {
                         tracing::warn!(
                             error = &error as &(dyn std::error::Error + 'static),
                             "whether the Codex service's socket listens could not be read"
@@ -629,6 +641,10 @@ impl ServiceRunner {
 // daemon's place with no terminal starting another in between; a service answering on the socket
 // by then keeps the folder, and the start lock is let go. A stop Codex refuses is reported.
 fn check_joined_service_free(service: &Arc<CodexService>, dial: u64) {
+    // A joined distribution service belongs to its user. It must never run a host stop command.
+    if service.dependencies.guest.is_some() {
+        return;
+    }
     let Ok(connection) = service.connection() else {
         return;
     };
@@ -826,6 +842,10 @@ async fn stop_process(
 // really was: a clean exit removed Codex's own link already, a killed one left it dangling, and a
 // link the daemon moved onto another service's socket is left.
 async fn clear_home_socket_link(service: &CodexService, physical_socket: Option<PathBuf>) {
+    // The distribution checks its own link under the Linux start lock.
+    if service.dependencies.guest.is_some() {
+        return;
+    }
     let Some(physical_socket) = physical_socket else {
         return;
     };

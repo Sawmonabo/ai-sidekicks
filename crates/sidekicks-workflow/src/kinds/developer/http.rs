@@ -3,13 +3,17 @@
 
 use std::io::{self, Cursor};
 
+use crate::engine::ports::{PortError, step_http_client};
+use crate::wsl::{self, Request, read_bytes};
 use futures::TryStreamExt as _;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue, LOCATION};
-use reqwest::{Method, Response, StatusCode, Url};
+use reqwest::{Method, StatusCode, Url};
 use secrecy::ExposeSecret as _;
 use serde_json::{Value, json};
 use sidekicks_contracts::workflow::kind::WorkflowNodeSideEffects;
 use sidekicks_contracts::workflow::run::step::record::WORKFLOW_STEP_PAYLOAD_INLINE_BYTE_CAP;
+use sidekicks_platforms::wsl::WslStream;
+use tokio::io::AsyncWriteExt as _;
 use tokio::io::{AsyncRead, AsyncReadExt as _};
 use tokio_util::io::StreamReader;
 
@@ -116,21 +120,10 @@ async fn send(context: &StepContext, params: &Parameters) -> Items {
         if redirect == 0 {
             context.write_log(&format!("{method} {url}"));
         }
-        let mut request = context
-            .http
-            .request(method.clone(), url.clone())
-            .headers(headers.clone());
-        if let Some(auth) = auth {
-            request = request.bearer_auth(auth);
-        }
-        if let Some(body) = body {
-            request = request.json(body);
-        }
-        let response = request
-            .send()
+        let response = send_once(context, &method, &url, &headers, auth, body)
             .await
-            .map_err(|error| failed(error.without_url()))?;
-        let status = response.status();
+            .map_err(failed)?;
+        let status = response.status;
         if status.is_success() {
             return receive(context, response, split, method == Method::HEAD).await;
         }
@@ -141,9 +134,8 @@ async fn send(context: &StepContext, params: &Parameters) -> Items {
             _ => return Err(failed(format!("HTTP {status}"))),
         };
         let next = response
-            .headers()
-            .get(LOCATION)
-            .and_then(|value| value.to_str().ok())
+            .location
+            .as_deref()
             .and_then(|location| url.join(location).ok())
             .ok_or_else(|| failed(format!("HTTP {status} has no valid redirect location.")))?;
         if url.origin() != next.origin() {
@@ -162,7 +154,70 @@ async fn send(context: &StepContext, params: &Parameters) -> Items {
     Err(failed(format!("HTTP exceeded {MAX_REDIRECTS} redirects.")))
 }
 
-async fn receive(context: &StepContext, response: Response, split: bool, head: bool) -> Items {
+struct Response {
+    status: StatusCode,
+    location: Option<String>,
+    media_type: String,
+    stream: Box<dyn AsyncRead + Unpin + Send>,
+}
+
+async fn send_once(
+    context: &StepContext,
+    method: &Method,
+    url: &Url,
+    headers: &HeaderMap,
+    auth: Option<&str>,
+    body: Option<&Value>,
+) -> Result<Response, PortError> {
+    let mut request = context
+        .http
+        .request(method.clone(), url.clone())
+        .headers(headers.clone());
+    if let Some(auth) = auth {
+        request = request.bearer_auth(auth);
+    }
+    if let Some(body) = body {
+        request = request.json(body);
+    }
+    let Some(mut stream) = wsl::open(context, Request::Http).await? else {
+        return execute(request).await;
+    };
+    // Redirects are decided by the daemon. Only send the headers authorized for this origin.
+    let built = request.build().map_err(reqwest::Error::without_url)?;
+    let headers = built
+        .headers()
+        .iter()
+        .map(|(name, value)| (name.as_str(), value.as_bytes()))
+        .collect::<Vec<_>>();
+    let bytes = built.body().and_then(reqwest::Body::as_bytes);
+    stream
+        .reply(&(
+            method.as_str(),
+            url.as_str(),
+            headers,
+            bytes.map(<[u8]>::len),
+        ))
+        .await?;
+    if let Some(bytes) = bytes {
+        stream.write_all(bytes).await?;
+    }
+    let (status, location, media_type): (u16, Option<String>, String) = stream.read_reply().await?;
+    Ok(Response {
+        status: StatusCode::from_u16(status)?,
+        location,
+        media_type,
+        stream: Box::new(stream),
+    })
+}
+
+async fn execute(request: reqwest::RequestBuilder) -> Result<Response, PortError> {
+    let response = request.send().await.map_err(reqwest::Error::without_url)?;
+    let status = response.status();
+    let location = response
+        .headers()
+        .get(LOCATION)
+        .and_then(|value| value.to_str().ok())
+        .map(str::to_owned);
     let media_type = response
         .headers()
         .get(CONTENT_TYPE)
@@ -172,6 +227,60 @@ async fn receive(context: &StepContext, response: Response, split: bool, head: b
             || "text/plain".to_owned(),
             |value| value.trim().to_ascii_lowercase(),
         );
+    let stream = StreamReader::new(Box::pin(
+        response
+            .bytes_stream()
+            .map_err(|error| io::Error::other(error.without_url())),
+    ));
+    Ok(Response {
+        status,
+        location,
+        media_type,
+        stream: Box::new(stream),
+    })
+}
+
+type HttpRequest = (String, String, Vec<(String, Vec<u8>)>, Option<usize>);
+
+/// A single redirect hop in the distribution. Canceling the step closes the request stream.
+pub(crate) async fn serve(mut stream: WslStream) -> io::Result<()> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    let (method, url, headers, length): HttpRequest = stream.read_reply().await?;
+    let client = if let Some(client) = CLIENT.get() {
+        client
+    } else {
+        let client = step_http_client().map_err(io::Error::other)?;
+        CLIENT.get_or_init(|| client)
+    };
+    let method = Method::from_bytes(method.as_bytes()).map_err(io::Error::other)?;
+    let mut request = client.request(method, url);
+    for (name, value) in headers {
+        let name = HeaderName::from_bytes(name.as_bytes()).map_err(io::Error::other)?;
+        let mut value = HeaderValue::from_bytes(&value).map_err(io::Error::other)?;
+        value.set_sensitive(true);
+        request = request.header(name, value);
+    }
+    if let Some(length) = length {
+        request = request.body(read_bytes(&mut stream, length).await?);
+    }
+    let (mut reader, mut writer) = stream.split();
+    tokio::select! {
+        _=reader.read_u8()=>Err(io::ErrorKind::Interrupted.into()),
+        result=async{
+            let mut response=execute(request).await.map_err(io::Error::other)?;
+            writer.reply(&(response.status.as_u16(),response.location,response.media_type)).await?;
+            if response.status.is_success(){tokio::io::copy(&mut response.stream,&mut writer).await?;}
+            Ok(())
+        }=>result
+    }
+}
+
+async fn receive(context: &StepContext, response: Response, split: bool, head: bool) -> Items {
+    let Response {
+        media_type,
+        mut stream,
+        ..
+    } = response;
     let is_json = media_type == "application/json" || media_type.ends_with("+json");
     let is_text = media_type.starts_with("text/")
         || media_type.ends_with("+xml")
@@ -179,11 +288,6 @@ async fn receive(context: &StepContext, response: Response, split: bool, head: b
             media_type.as_str(),
             "application/xml" | "application/javascript" | "application/x-www-form-urlencoded"
         );
-    let mut stream = StreamReader::new(Box::pin(
-        response
-            .bytes_stream()
-            .map_err(|error| io::Error::other(error.without_url())),
-    ));
     if !head && !is_json && !is_text {
         return attachment(context, media_type, stream).await;
     }

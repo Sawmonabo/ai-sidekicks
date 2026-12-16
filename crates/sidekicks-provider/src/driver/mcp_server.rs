@@ -13,3 +13,26 @@ pub mod session_switch;
 pub mod sign_in_folder;
 pub mod status;
 pub mod write;
+
+/// A server naming a Windows installation or executable cannot start inside a distribution.
+/// A bare command without a Windows extension is looked up on the Linux search path there.
+pub fn names_windows_program(command: &str, arguments: &[String]) -> bool {
+    fn names_program(path: &str) -> bool {
+        let path = path.trim_matches(['"', '\'']);
+        sidekicks_platforms::PathRules::Windows.names_complete_location(path)
+            || (!path.contains("://")
+                && path.rsplit_once('.').is_some_and(|(_, extension)| {
+                    ["exe", "cmd", "bat"]
+                        .iter()
+                        .any(|suffix| suffix.eq_ignore_ascii_case(extension))
+                }))
+    }
+    names_program(command)
+        || arguments.iter().any(|argument| {
+            let value = argument
+                .strip_prefix('-')
+                .and_then(|flag| flag.split_once('='))
+                .map_or(argument.as_str(), |(_, value)| value);
+            names_program(value)
+        })
+}

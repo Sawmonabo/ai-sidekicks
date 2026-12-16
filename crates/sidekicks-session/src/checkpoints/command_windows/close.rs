@@ -8,15 +8,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use jiff::Timestamp;
-use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::place::Place;
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::repo::git_reads::GitObjectId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::{FILE_CHANGE_TIMES_MAY_MISS_WRITES, file_facts};
 use sidekicks_provider::port::command_capture::CommandWindowEnd;
 use sidekicks_std::keyed_lock::KeyHold;
-use sidekicks_std::missing_entry::is_gone;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::data_folder::session_storage_folder;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -26,34 +23,24 @@ use sidekicks_workspace::git::turn_snapshot::command_capture::CommandCaptureAfte
 use sidekicks_workspace::git::turn_snapshot::command_capture::before_images::BeforeImage;
 use sidekicks_workspace::git::turn_snapshot::repack::CapturedCommit;
 
-use super::versions::{
-    PlannedContent, WindowChanges, WindowReading, checkout_path, read_window_changes,
-};
-use super::{
-    BeforeCapture, OpenWindow, WindowFailure, WindowRecorder, push_taken_shadow,
-    uncovered_close_statements,
-};
+use super::inspection::{Inspection, Report};
+use super::large::ShadowUpdate;
+use super::versions::{PlannedContent, WindowReading};
+use super::{BeforeCapture, OpenWindow, WindowFailure, WindowRecorder, uncovered_close_statements};
 use crate::checkpoints::copies::{
     COPIES_LOCK, CopyStore, FileCopyError, mark_unnamed_keep_session,
 };
-use crate::checkpoints::put_back::clone_lines;
 use crate::checkpoints::schema::{
     CheckpointVersionContent, CheckpointVersionLeg, CopyMode, NotKeptReason,
 };
-use crate::checkpoints::shadows::{
-    ShadowComparison, ShadowTaken, compare_shadow, compare_shadow_prefix,
-};
 use crate::checkpoints::store::shadows::{
-    Shadow, ShadowContent, delete_unused_shadow_statement, retire_current_shadow_statement,
+    delete_unused_shadow_statement, retire_current_shadow_statement,
     unlink_window_shadows_statement, unused_shadows, window_shadows,
 };
 use crate::checkpoints::store::{
     CheckpointVersion, CommandWindowClosing, CommandWindowId, close_command_window_statement,
     insert_version_statement, recorded_paths,
 };
-
-// Combined old and new bytes one window can read to resolve ambiguous shadow timestamps.
-const SHADOW_EVIDENCE_BYTES: usize = 64 * 1024;
 
 /// What a before-image's copy kept.
 pub(super) enum KeptImage {
@@ -133,7 +120,7 @@ impl WindowRecorder {
         };
         let place = window.checkout.place.as_ref();
         // The service logs a failed capture with its step.
-        let Ok(after) = self
+        let Ok(mut after) = self
             .captures
             .capture_after(place, &input, &before.tree)
             .await
@@ -150,7 +137,7 @@ impl WindowRecorder {
             tracing::warn!(%session_id, %error, "could not record command changes for workflow review");
         }
         let recorded = self
-            .record_close(window_id, &window, before, &after, input.captured_at)
+            .record_close(window_id, &window, before, &mut after, input.captured_at)
             .await;
         // The capture's objects sit in its folder whether or not its rows were written.
         self.packing.pack(place, &after.capture.objects).await;
@@ -187,7 +174,7 @@ impl WindowRecorder {
         window_id: CommandWindowId,
         window: &OpenWindow,
         before: &BeforeCapture,
-        after: &CommandCaptureAfter,
+        after: &mut CommandCaptureAfter,
         captured_at: Timestamp,
     ) -> Result<(), WindowFailure> {
         let session_id = window.session_id;
@@ -208,51 +195,6 @@ impl WindowRecorder {
                 ))
             })
             .await?;
-        let checkout = before.checkout_real_path.clone();
-        let linked = self
-            .packing
-            .folder_work()
-            .run_blocking(move || {
-                let mut remaining_bytes = SHADOW_EVIDENCE_BYTES;
-                linked
-                    .into_iter()
-                    .map(|shadow| {
-                        let now = match file_facts(Path::new(shadow.path.as_str())) {
-                            Ok(facts) => Some(facts),
-                            Err(error) if is_gone(&error) => None,
-                            Err(error) => {
-                                tracing::warn!(
-                                    %error,
-                                    "a shadow's current file facts could not be read"
-                                );
-                                return (shadow, ShadowComparison::Unverified);
-                            }
-                        };
-                        let comparison = match compare_shadow(&shadow, now) {
-                        ShadowComparison::Unchanged
-                            if FILE_CHANGE_TIMES_MAY_MISS_WRITES
-                                && matches!(&shadow.content, ShadowContent::NotKept { .. }) =>
-                        {
-                            ShadowComparison::Unverified
-                        }
-                        ShadowComparison::Unverified => compare_shadow_prefix(
-                            &shadow,
-                            &checkout,
-                            &mut remaining_bytes,
-                        )
-                        .unwrap_or_else(|error| {
-                            tracing::warn!(%error, "a shadow's byte evidence could not be read");
-                            ShadowComparison::Unverified
-                        }),
-                        comparison @ (ShadowComparison::Unchanged | ShadowComparison::Changed) => {
-                            comparison
-                        }
-                    };
-                        (shadow, comparison)
-                    })
-                    .collect::<Vec<(Shadow, ShadowComparison)>>()
-            })
-            .await?;
         let after_left_out: Vec<PathBuf> = after
             .capture
             .large_files
@@ -266,27 +208,23 @@ impl WindowRecorder {
                     .map(|path| path.path.clone()),
             )
             .collect();
-        let mut reading = read_window_changes(&WindowChanges {
-            checkout_real_path: &before.checkout_real_path,
-            linked_shadows: &linked,
-            absent_before: &window.absent_before,
-            changes: &after.changes,
-            after_left_out: &after_left_out,
-            recorded: &recorded,
-        });
-        // A workspace bound below the repository root owns only its own subtree.
-        if window.checkout.execution_root != window.checkout.checkout_root {
-            let execution_root = window.checkout.execution_root.clone();
-            let root = self
-                .packing
-                .folder_work()
-                .run_blocking(move || sidekicks_platforms::real_path(&execution_root))
-                .await?
-                .map_err(WindowFailure::Path)?;
-            reading
-                .versions
-                .retain(|version| Path::new(version.path.as_str()).starts_with(&root));
-        }
+        let checkout = &window.checkout;
+        let Report { reading, counts } = self
+            .inspect(
+                checkout.place.as_ref(),
+                Inspection {
+                    checkout: before.checkout_real_path.clone(),
+                    execution_root: (checkout.execution_root != checkout.checkout_root)
+                        .then(|| checkout.execution_root.clone()),
+                    linked,
+                    absent_before: window.absent_before.clone(),
+                    changes: std::mem::take(&mut after.changes),
+                    after_left_out,
+                    recorded,
+                },
+            )
+            .await
+            .map_err(WindowFailure::Path)?;
         if !reading.unnamable.is_empty() {
             tracing::warn!(
                 window_id = window_id.text().as_str(),
@@ -305,45 +243,6 @@ impl WindowRecorder {
                 &reading,
             )
             .await;
-        let changed: HashSet<_> = reading
-            .versions
-            .iter()
-            .filter_map(|version| {
-                if let PlannedContent::Shadow(id) = &version.content {
-                    Some(*id)
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let clones: Vec<_> = linked
-            .iter()
-            .filter_map(|(shadow, _)| {
-                if let ShadowContent::Cloned { clone_path, .. } = &shadow.content
-                    && changed.contains(&shadow.shadow_id)
-                {
-                    Some((shadow.shadow_id, PathBuf::from(clone_path.as_str())))
-                } else {
-                    None
-                }
-            })
-            .collect();
-        let mut counts = HashMap::new();
-        if !clones.is_empty() {
-            counts = self
-                .packing
-                .folder_work()
-                .run_blocking(move || {
-                    clones.into_iter().filter_map(|(id, path)| match clone_lines(&path, id) {
-                    Ok(lines) => Some((id, lines)),
-                    Err(error) => {
-                        tracing::warn!(%error, "the preview could not count a clone's lines");
-                        None
-                    }
-                }).collect()
-                })
-                .await?;
-        }
         let mut statements: Vec<WriteStatement> = reading
             .versions
             .iter()
@@ -375,7 +274,7 @@ impl WindowRecorder {
             .close_shadows(
                 &hold,
                 &before.checkout_real_path,
-                &linked,
+                window.checkout.place.as_ref(),
                 reading,
                 captured_at,
             )
@@ -407,7 +306,7 @@ impl WindowRecorder {
         &self,
         hold: &KeyHold<'_, SessionId>,
         checkout_real_path: &Path,
-        linked: &[(Shadow, ShadowComparison)],
+        place: Option<&Place>,
         reading: WindowReading,
         taken_at: Timestamp,
     ) -> Result<Vec<WriteStatement>, WindowFailure> {
@@ -417,56 +316,28 @@ impl WindowRecorder {
         }
         let current = self.current_shadows(session_id).await?;
         let mut statements = Vec::new();
-        for retired in &reading.retired_shadows {
-            let path = linked
-                .iter()
-                .find(|(shadow, _)| shadow.shadow_id == *retired)
-                .map(|(shadow, _)| &shadow.path);
-            if let Some(path) = path
-                && current
-                    .get(path)
-                    .is_some_and(|shadow| shadow.shadow_id == *retired)
-            {
-                statements.push(retire_current_shadow_statement(session_id, path));
+        let retired: HashSet<_> = reading.retired_shadows.into_iter().collect();
+        for shadow in current.values() {
+            if retired.contains(&shadow.shadow_id) {
+                statements.push(retire_current_shadow_statement(session_id, &shadow.path));
             }
         }
-        if reading.fresh_shadows.is_empty() {
-            return Ok(statements);
+        if !reading.fresh_shadows.is_empty() {
+            let updates = self
+                .update_shadows(
+                    hold,
+                    place,
+                    ShadowUpdate {
+                        checkout: checkout_real_path.to_owned(),
+                        current,
+                        listed: reading.fresh_shadows,
+                        taken_at,
+                        link_unchanged: false,
+                    },
+                )
+                .await?;
+            statements.extend(updates.statements(session_id));
         }
-        let places = self.shadow_places(hold).await?;
-        let checkout_real_path = checkout_real_path.to_path_buf();
-        let fresh = reading.fresh_shadows;
-        let taken = self
-            .packing
-            .folder_work()
-            .run_blocking(move || {
-                let mut places = lock(&places);
-                let mut statements = Vec::new();
-                for relative in fresh {
-                    let Some(path) = checkout_path(&checkout_real_path, &relative) else {
-                        continue;
-                    };
-                    let current_path: Option<FilesystemPath> =
-                        current.contains_key(&path).then(|| path.clone());
-                    if let ShadowTaken::Taken {
-                        shadow,
-                        volume_folder,
-                    } = places.take_shadow(&checkout_real_path, &relative, path, taken_at)
-                    {
-                        if let Some(current_path) = current_path {
-                            statements
-                                .push(retire_current_shadow_statement(session_id, &current_path));
-                        }
-                        push_taken_shadow(&mut statements, &shadow, volume_folder.as_ref());
-                    } else if let Some(current_path) = current_path {
-                        // The file is gone, so its path keeps no current shadow.
-                        statements.push(retire_current_shadow_statement(session_id, &current_path));
-                    }
-                }
-                statements
-            })
-            .await?;
-        statements.extend(taken);
         Ok(statements)
     }
 
@@ -578,10 +449,13 @@ impl WindowRecorder {
     pub(super) async fn reclaim_unused_shadows(&self, session_id: SessionId) -> bool {
         let hold = self.shadow_lock.acquire(session_id).await;
         let reclaimed = async {
-            let unused = self
+            let (unused, place) = self
                 .pool
                 .read(ReadLength::Short, move |reader| {
-                    Ok::<_, WindowFailure>(unused_shadows(reader, session_id)?)
+                    Ok::<_, WindowFailure>((
+                        unused_shadows(reader, session_id)?,
+                        crate::directory::lookups::read_session_place(reader, &session_id)?,
+                    ))
                 })
                 .await?;
             if unused.is_empty() {
@@ -591,23 +465,31 @@ impl WindowRecorder {
                 .iter()
                 .map(|shadow| delete_unused_shadow_statement(shadow.shadow_id))
                 .collect();
-            self.writer.write(deletes).await?;
-            let places = self.shadow_places(&hold).await?;
-            self.packing
-                .folder_work()
-                .run_blocking(move || {
-                    let places = lock(&places);
-                    for shadow in &unused {
-                        if let Err(error) = places.remove_shadow_clone(shadow) {
-                            tracing::warn!(
-                                shadow_id = shadow.shadow_id.text().as_str(),
-                                error = &error as &(dyn Error + 'static),
-                                "an unused shadow's clone could not be removed"
-                            );
-                        }
-                    }
-                })
-                .await?;
+            if let Some(distribution) = sidekicks_workspace::wsl::distribution_place(place.as_ref())
+            {
+                let git = self.packing.git();
+                if !sidekicks_platforms::wsl::is_live(git.spawner(), distribution) {
+                    return Ok(());
+                }
+                let folders = self.shadow_folders(&hold).await?;
+                self.writer.write(deletes).await?;
+                crate::checkpoints::distribution::reclaim(
+                    git,
+                    distribution,
+                    session_id,
+                    folders,
+                    unused,
+                )
+                .await
+                .map_err(WindowFailure::ShadowPlaces)?;
+            } else {
+                let places = self.shadow_places(&hold).await?;
+                self.writer.write(deletes).await?;
+                self.packing
+                    .folder_work()
+                    .run_blocking(move || super::large::reclaim(&lock(&places), &unused))
+                    .await?;
+            }
             Ok::<_, WindowFailure>(())
         }
         .await;

@@ -267,6 +267,10 @@ export interface WorkflowCollectionParamSpec {
    */
   fields: WorkflowParamSpec[];
   /**
+   * Whether the collection must contain at least one entry.
+   */
+  required?: boolean;
+  /**
    * Whether the field list repeats.
    */
   multiple?: boolean;

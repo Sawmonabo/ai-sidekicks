@@ -180,6 +180,9 @@ function SessionPreview({
       }
       acts={acts}
       pageHost={native.host}
+      conditions={native.conditions}
+      motion={native.picture}
+      fill={() => perform("fill")}
       feedback={paneActs}
       root={native.root}
       inspect={() => {

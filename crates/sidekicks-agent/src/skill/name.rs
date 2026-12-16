@@ -21,8 +21,9 @@ use super::SkillLibrary;
 use super::call_form::assign_call_forms;
 use super::folder::row;
 use super::record::Record;
-use super::refusal::{internal, path_refused};
+use super::refusal::path_refused;
 use super::roots::Root;
+use crate::wsl;
 
 /// A name longer than one provider takes. A scan warns while a create or rename refuses.
 pub(super) fn over_limit(
@@ -62,6 +63,7 @@ pub(super) fn fold(name: &str) -> Result<String, HandlerError> {
 
 /// Picks a new folder in this scope. A rename is never silently suffixed.
 pub(super) async fn destination(
+    library: &SkillLibrary,
     roots: &[Root],
     project: Option<ProjectId>,
     typed: &str,
@@ -78,16 +80,26 @@ pub(super) async fn destination(
             )
         })?;
     let name = fold(typed)?;
-    let mut target = root.path.join(&name);
+    let mut target = wsl::child(root.place.as_ref(), &root.path, &name);
     let mut ordinal = 1;
     while creating
         && (held
             .iter()
-            .any(|entry| SkillLibrary::folder(entry) == target)
-            || tokio::fs::try_exists(&target).await.map_err(internal)?)
+            .any(|entry| entry.place == root.place && SkillLibrary::folder(entry) == target)
+            || wsl::execute(
+                &library.spawner,
+                root.place.as_ref(),
+                vec![],
+                wsl::Exists(target.clone()),
+            )
+            .await?)
     {
         ordinal += 1;
-        target = root.path.join(format!("{name}-{ordinal}"));
+        target = wsl::child(
+            root.place.as_ref(),
+            &root.path,
+            &format!("{name}-{ordinal}"),
+        );
     }
     Ok(target)
 }
@@ -131,12 +143,14 @@ impl SkillLibrary {
         &self,
         request: SkillCallFormReadRequest,
     ) -> Result<SkillCallFormReadResponse, HandlerError> {
-        let roots = self.roots.lock().await;
         let previous = request.skill_id.map(|id| self.entry(id)).transpose()?;
         let project = previous
             .as_ref()
             .map_or(request.project_id, |entry| entry.project_id);
+        let place = self.project_place(project).await?;
+        let roots = self.roots.lock().await;
         let folder = destination(
+            self,
             &roots,
             project,
             request.name.as_str(),
@@ -145,7 +159,10 @@ impl SkillLibrary {
         )
         .await?;
         let unsuffixed = fold(request.name.as_str())?;
-        let mut preview = row(&Record::new(folder, None, project), &self.providers)?;
+        let mut preview = row(
+            &Record::new(folder, place, None, project),
+            &self.descriptors,
+        )?;
         if let Some(existing) = previous {
             preview.skill_id = existing.skill_id;
             preview.availability = existing.availability;

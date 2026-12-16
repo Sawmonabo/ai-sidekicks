@@ -6,11 +6,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::agent::definition::AgentMemoryScope;
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_platforms::real_path;
-use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_store::data_folder::data_folder;
 use sidekicks_workspace::project::records::AttachedProjectRoot;
 use walkdir::WalkDir;
@@ -23,8 +24,9 @@ use crate::definition::watch::RegistryRoot;
 use sidekicks_provider::driver::agent_run::memory::MEMORY_FILE;
 
 /// A skill root and its owner. The rank is the driver's order for names that occur twice.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, serde::Serialize, serde::Deserialize)]
 pub(super) struct Root {
+    pub(super) place: Option<WslPlace>,
     /// Where the folders live.
     pub(super) path: PathBuf,
     /// Absent for a home folder.
@@ -59,7 +61,7 @@ pub(super) struct Locations {
 
 impl Locations {
     /// Collects the facts once, without guessing any provider's paths.
-    pub(super) fn new(providers: &ProviderRegistry, personal: &Path) -> Result<Self, HandlerError> {
+    pub(super) fn new(providers: &[&ProviderDescriptor], personal: &Path) -> Self {
         let mut roots = vec![Location {
             provider: None,
             suffix: OWN_ROOT,
@@ -68,9 +70,10 @@ impl Locations {
         let mut home = roots.clone();
         let mut settings = Vec::new();
         let mut agents = vec![".ai-sidekicks/agents"];
-        for (provider, _) in providers.drivers() {
-            agents.extend_from_slice(providers.descriptor(provider)?.agent_roots);
-            if let Some(files) = providers.descriptor(provider)?.skill_files {
+        for descriptor in providers {
+            let provider = descriptor.provider_id();
+            agents.extend_from_slice(descriptor.agent_roots);
+            if let Some(files) = descriptor.skill_files {
                 let location = |&suffix: &&'static str| Location {
                     provider: Some(provider.clone()),
                     suffix,
@@ -84,14 +87,14 @@ impl Locations {
         let data = data_folder(personal);
         let project_memory = [AgentMemoryScope::Project, AgentMemoryScope::Local]
             .map(|scope| memory_root(&data, Path::new(""), scope));
-        Ok(Self {
+        Self {
             project_memory,
             user_memory: memory_root(&data, personal, AgentMemoryScope::User),
             home,
             roots,
             settings,
             agents,
-        })
+        }
     }
 
     /// The project watcher keeps these paths even when a project ignores local settings.
@@ -107,19 +110,20 @@ impl Locations {
     }
 
     /// No project folder is created by discovery.
-    pub(super) fn home_watch(&self, home: &Path) -> Vec<RegistryRoot> {
+    pub(super) fn home_watch(&self, home: &Path, shared: bool) -> Vec<RegistryRoot> {
         self.home
             .iter()
             .map(|root| &root.suffix)
             .chain(&self.agents)
+            .filter(|suffix| shared || !suffix.starts_with(".ai-sidekicks/"))
             .map(|suffix| RegistryRoot {
                 path: home.join(suffix),
                 is_created_when_missing: true,
             })
-            .chain([RegistryRoot {
+            .chain(shared.then(|| RegistryRoot {
                 path: self.user_memory.clone(),
                 is_created_when_missing: true,
-            }])
+            }))
             .collect()
     }
 
@@ -237,6 +241,7 @@ impl Locations {
         };
         for (rank, location) in locations.iter().enumerate() {
             out.push(Root {
+                place: None,
                 path: base.join(location.suffix),
                 project,
                 provider: location.provider.clone(),
@@ -273,6 +278,7 @@ impl Locations {
         for (rank, location) in self.roots.iter().enumerate() {
             if location.provider.is_some() && path.ends_with(location.suffix) && path.is_dir() {
                 out.push(Root {
+                    place: None,
                     path: path.to_owned(),
                     project: Some(id),
                     provider: location.provider.clone(),
@@ -325,4 +331,5 @@ pub(super) fn folders(root: &Root) -> Result<Vec<PathBuf>, HandlerError> {
 }
 
 /// Personal settings folders of the currently selected accounts.
-pub(super) type AccountHomes = HashMap<ProviderId, PathBuf>;
+pub(super) type AccountHomes =
+    HashMap<ProviderId, sidekicks_contracts::provider::account::record::ProviderAccountId>;

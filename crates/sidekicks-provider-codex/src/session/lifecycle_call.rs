@@ -57,6 +57,13 @@ pub(crate) enum CodexLifecycleCall {
         /// Where when the conversation takes the set goes; `Applied` once its fork runs.
         reply: oneshot::Sender<McpSessionSwitch>,
     },
+    /// Changes the memory settings the next conversation takes.
+    MoveMemory {
+        /// An unset value restores provider defaults after a failed store.
+        switch: Option<bool>,
+        /// Answered once a fork is owed.
+        reply: oneshot::Sender<()>,
+    },
     /// Changes the next turn's compaction point.
     MoveCompaction {
         /// The chosen bound, or none to use the model's default.

@@ -1,9 +1,18 @@
-//! The account's login shell on Windows, which has none.
+//! Windows supplies the account environment directly, without a login shell.
 
 use std::io;
+use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::io::AsRawHandle as _;
 use std::path::{Path, PathBuf};
 
+use windows_sys::Win32::Foundation::{FALSE, TRUE};
+use windows_sys::Win32::Security::{TOKEN_DUPLICATE, TOKEN_QUERY};
+use windows_sys::Win32::System::Environment::{CreateEnvironmentBlock, DestroyEnvironmentBlock};
+
 use crate::session_child::SessionCommand;
+use crate::windows::pinned_process::current_process;
+use crate::windows::process_user::open_process_token;
+use crate::windows::wide_text::read_wide_string;
 
 /// The account's login shell: always `None`, since Windows names none. Never fails.
 pub fn login_shell() -> io::Result<Option<PathBuf>> {
@@ -13,3 +22,37 @@ pub fn login_shell() -> io::Result<Option<PathBuf>> {
 /// Leaves `command` as it is: Windows has no login shell, and a program's command line has no
 /// separate name to set.
 pub fn name_as_login_shell(_command: &mut SessionCommand, _shell: &Path) {}
+
+/// Rereads the account's variables over the service's inherited environment. Fails if the
+/// process token or the account environment cannot be read or the block cannot be freed.
+pub(crate) fn account_environment() -> io::Result<Vec<(String, String)>> {
+    let token = open_process_token(current_process(), TOKEN_QUERY | TOKEN_DUPLICATE)?;
+    let mut block = std::ptr::null_mut();
+    // SAFETY: the token is live with both rights required for a primary token.
+    if unsafe { CreateEnvironmentBlock(&raw mut block, token.as_raw_handle(), TRUE) } == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    let mut cursor = block.cast::<u16>();
+    let mut pairs = Vec::new();
+    loop {
+        // SAFETY: the block contains NUL-terminated wide strings and a final empty entry.
+        let entry = unsafe { read_wide_string(cursor) };
+        if entry.is_empty() {
+            break;
+        }
+        // SAFETY: the next entry starts immediately after this string and its terminator.
+        cursor = unsafe { cursor.add(entry.encode_wide().count() + 1) };
+        let text = entry.to_string_lossy();
+        // A per-drive working directory has a leading equals sign as part of its name.
+        let start = usize::from(text.starts_with('='));
+        if let Some(offset) = text[start..].find('=') {
+            let at = start + offset;
+            pairs.push((text[..at].to_owned(), text[at + 1..].to_owned()));
+        }
+    }
+    // SAFETY: this is the block returned by CreateEnvironmentBlock. All entries were copied.
+    if unsafe { DestroyEnvironmentBlock(block) } == FALSE {
+        return Err(io::Error::last_os_error());
+    }
+    Ok(pairs)
+}

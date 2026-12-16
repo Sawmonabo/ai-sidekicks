@@ -226,7 +226,25 @@ impl CheckpointFiles {
             .cloned()
             .ok_or(PutBackError::NoCheckout)?;
         let destination = destination.unwrap_or_else(|| checkout.clone());
-        let _held = self.checkout_lock.acquire(destination.clone()).await;
+        let git = self.turn_capture.snapshots().packing().git();
+        let key = sidekicks_workspace::folder::canonical_path::folder_key(
+            git,
+            plan.place.as_ref(),
+            &destination,
+        )
+        .await?;
+        let _held = self.checkout_lock.acquire(key).await;
+        if let Some(place) = sidekicks_workspace::wsl::distribution_place(plan.place.as_ref()) {
+            return Ok(super::distribution::restore(
+                git,
+                place,
+                &plan,
+                checkout,
+                destination,
+                include_also_changed,
+            )
+            .await?);
+        }
         let data_folder = self.data_folder.clone();
         self.folder_work
             .run_blocking(move || {
@@ -412,7 +430,7 @@ impl FilePlan {
             .get(&id)
             .ok_or_else(|| io::Error::other("The file's clone is missing"))?
             .as_ref()
-            .map_err(|error| io::Error::other(error.to_string()))?;
+            .map_err(|error| io::Error::other(error.clone()))?;
         let ShadowContent::Cloned {
             clone_path,
             volume_id,

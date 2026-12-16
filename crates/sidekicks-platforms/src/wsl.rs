@@ -1,4 +1,4 @@
-//! WSL facts every system reads the same way: the WSL 2 distribution a Windows path names and the
+//! Windows discovery, distribution channels and the WSL 2 distribution a Windows path names with the
 //! path inside it, and the Windows drive path a `/mnt/<drive>` path names. A distribution's folders
 //! are reached from Windows at `\\wsl.localhost\<distro>\` or `\\wsl$\<distro>\`, so the path's
 //! form says which distribution holds it and where.
@@ -13,11 +13,173 @@
 //! `CollapsePath` in `src/linux/init/wslpath.cpp`, the drive folders `config.cpp` mounts, and
 //! `EscapePathForNt` in `escape.cpp`.
 
+use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
+
+use futures_util::future::BoxFuture;
+use serde::{Deserialize, Serialize};
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_contracts::release_manifest::{ReleaseVersion, Sha256Hex};
 
 use typed_path::{WindowsComponent, WindowsPath, WindowsPrefix};
 
 use crate::path::rules::PathRules;
+
+mod client;
+mod guest;
+pub mod loopback;
+mod stream;
+#[cfg(windows)]
+mod windows;
+
+#[cfg(windows)]
+pub(crate) use client::woke;
+pub use client::{
+    configure, data_relative, distributions, is_live, observe, open, request, request_if_running,
+    running_distributions, statuses, stop,
+};
+pub use guest::{
+    guest_environment, guest_folders, prepare_guest, runtime_folders, serve, stop_recorded_server,
+};
+pub use stream::{MAX_FRAME_BYTES, WslReceiver, WslSender, WslStream};
+
+/// Whether this spawner can launch distributions on behalf of a configured Windows daemon.
+pub fn is_host(spawner: &crate::Spawner) -> bool {
+    cfg!(windows) && spawner.distributions.host.get().is_some()
+}
+
+/// The path Windows opens for a file in a distribution, unchanged for a native file.
+pub fn host_path(distribution: Option<&WslPlace>, path: &Path) -> PathBuf {
+    match distribution {
+        Some(place) => DistributionPath {
+            distro: place.distro.as_str().to_owned(),
+            linux_path: path.to_string_lossy().into_owned(),
+        }
+        .windows_path(),
+        None => path.to_owned(),
+    }
+}
+
+/// The path to pass to a program running where the given file lives. A distribution's
+/// network share is a Windows-only spelling of the Linux path.
+pub fn process_path(path: &Path) -> String {
+    distribution_of(path).map_or_else(
+        || path.to_string_lossy().into_owned(),
+        |location| location.linux_path,
+    )
+}
+
+/// The Linux daemon mode that serves only its parent over its standard streams.
+pub const SERVER_MODE: &str = "wsl";
+
+/// The private server command used when the control stream does not drain.
+pub const STOP_SERVER: &str = "stop";
+
+/// One installed distribution runtime whose binary completed its private handshake.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InstalledRuntime {
+    /// The release carrying this runtime.
+    pub version: ReleaseVersion,
+    /// The digest naming its verified folder.
+    pub digest: Sha256Hex,
+    /// The resolved guest home the distribution supplied at installation.
+    pub home: String,
+}
+
+/// The host's durable runtime records. Replacement clears the old entry before staging bytes.
+pub trait RuntimeStore: Send + Sync {
+    /// The last successful installation for this distribution.
+    fn installed(&self, place: WslPlace) -> BoxFuture<'_, io::Result<Option<InstalledRuntime>>>;
+
+    /// Clears the previous installation or records a successful one.
+    fn record(
+        &self,
+        place: WslPlace,
+        runtime: Option<InstalledRuntime>,
+    ) -> BoxFuture<'_, io::Result<()>>;
+}
+
+/// The daemon's private distribution storage and the release it is starting.
+pub struct RuntimeConfig {
+    /// The host data folder the guest reads through the private mount.
+    pub data: PathBuf,
+    /// Whether the daemon owns an isolated fixture home.
+    pub is_isolated: bool,
+    /// The release supplied by the host.
+    pub version: ReleaseVersion,
+    /// Durable installation facts owned by the host.
+    pub store: Arc<dyn RuntimeStore>,
+}
+
+/// A typed request family handled by one guest service.
+pub trait Operation: Serialize {
+    /// The service's HTTP path component, shared by its caller and dispatcher.
+    const SERVICE: &'static str;
+}
+
+/// A distribution reported by Windows, including those still using WSL 1.
+#[derive(Clone, Debug)]
+pub struct Distribution {
+    /// The exact name used to launch the distribution.
+    pub place: WslPlace,
+    /// Whether using it would avoid a cold boot.
+    pub is_running: bool,
+    /// The WSL generation hosting the distribution.
+    pub version: u8,
+    /// Whether WSL selected this as the default distribution.
+    pub is_default: bool,
+}
+
+/// The distribution's local storage and its private view of the Windows store.
+#[derive(Clone, Debug)]
+pub struct GuestFolders {
+    /// The local Linux data folder.
+    pub data: PathBuf,
+    /// Where Windows data is mounted for the account.
+    pub mounted_data: PathBuf,
+}
+
+#[derive(Default)]
+pub(crate) struct Registry {
+    host: OnceLock<client::Host>,
+    running: OnceLock<tokio::sync::watch::Sender<Vec<WslPlace>>>,
+    guest: OnceLock<(GuestFolders, crate::LoginEnvironment)>,
+}
+
+const STREAM_WINDOW: u32 = 1024 * 1024;
+const CONNECTION_WINDOW: u32 = 16 * STREAM_WINDOW;
+const FRAME_BUDGET: usize = 32 * 1024 * 1024;
+const CONTROL: &str = "control";
+const OBSERVE: &str = "observe";
+const READY_PREFIX: &str = "sidekicks-wsl ";
+const MOUNT_FOLDER: &str = "windows";
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct Ready {
+    protocol_version: String,
+    pid: u32,
+}
+
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum Control {
+    Stop,
+}
+
+fn invalid_data(error: impl Into<Box<dyn std::error::Error + Send + Sync>>) -> io::Error {
+    io::Error::new(io::ErrorKind::InvalidData, error)
+}
+
+/// The mounted drive roots offered by the Windows folder picker. Fails if the system cannot
+/// report its drives.
+pub fn drive_roots() -> io::Result<Vec<PathBuf>> {
+    #[cfg(windows)]
+    return windows::drive_roots();
+    #[cfg(not(windows))]
+    Ok(Vec::new())
+}
 
 /// A folder inside a WSL distribution, read from its Windows form: the distribution's name and
 /// the folder's Linux path.

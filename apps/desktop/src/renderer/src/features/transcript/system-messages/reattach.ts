@@ -1,3 +1,4 @@
+import { distributionRefusal, placedPath } from "#renderer/lib/place.js";
 import type { AgentId } from "@ai-sidekicks/contracts/agent/definition";
 import type { RepoMountId } from "@ai-sidekicks/contracts/repo/mount";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -27,7 +28,11 @@ export async function reattachFolder(
   if (reply.refusal.code === "repoMount.alreadyAttached") {
     const read = await callDaemon(bridge, "repoMount.read", mount);
     if (read.status === "served") {
-      const conflict = await nameReattachRefusal(bridge, reply.refusal, read.value.localPath);
+      const conflict = await nameReattachRefusal(
+        bridge,
+        reply.refusal,
+        placedPath(read.value.localPath, read.value.place),
+      );
       if (conflict?.code === "repoMount.alreadyAttached") {
         return `Couldn't re-attach · ${conflict.folder} is already attached to ${conflict.projectName ?? "a chat"}`;
       }
@@ -42,6 +47,8 @@ export async function folderRefusalLine(
   refusal: ExtendedRefusal,
   action: "move" | "re-attach",
 ): Promise<string> {
+  const distribution = distributionRefusal(refusal);
+  if (distribution !== undefined) return distribution;
   const named = await nameReattachRefusal(bridge, refusal);
   const cause =
     named?.code === "repoMount.reattachConflict"

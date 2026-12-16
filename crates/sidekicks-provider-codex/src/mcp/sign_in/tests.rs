@@ -140,6 +140,7 @@ impl CodexProgramResolver for LoginAnsweringProgram {
         let listener = bind_socket_listener(&socket).expect("the stand-in listens");
         tokio::spawn(answer_logins(listener, home.codex_home.clone()));
         let resolved = ResolvedProviderExecutable {
+            guest: None,
             requested_command: "codex".to_owned(),
             resolved_executable_path: self.program.clone(),
             start: ProgramStart {

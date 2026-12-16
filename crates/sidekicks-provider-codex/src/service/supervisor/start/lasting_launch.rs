@@ -21,7 +21,7 @@ use crate::service::supervisor::start::{CodexServiceProcess, StartFailure, start
 use crate::service::telemetry_switches::CodexLaunchTelemetry;
 use crate::session::errors::CodexError;
 use crate::transport::connection::{CodexAppServerConnection, open_codex_connection};
-use crate::transport::socket::{CodexSocketWait, dial_codex_service_socket};
+use crate::transport::socket::{CodexSocketWait, dial_service};
 use crate::version::CODEX_CLIENT_NAME;
 
 /// A lasting service launched and answering on its socket, kept in its record: its process, the
@@ -167,9 +167,7 @@ pub(in crate::service::supervisor) async fn connect(
     let dependencies = service.dependencies();
     let startup_timeout = dependencies.startup_timeout;
     let opening = async {
-        let (sender, receiver) =
-            dial_codex_service_socket(socket, wait, &dependencies.provider_services, cancel)
-                .await?;
+        let (sender, receiver) = dial_service(socket, wait, dependencies, cancel).await?;
         service.start_connection(sender.serving_process().cloned());
         open_codex_connection(
             sender,

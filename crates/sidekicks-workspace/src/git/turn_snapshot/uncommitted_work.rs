@@ -46,6 +46,7 @@ use crate::git::turn_snapshot::service::SCRATCH_INDEX_NAME_BYTES;
 /// The captures of one owner for one repository in one mount lineage that may hold a tree's
 /// uncommitted work: the runs that worked in the tree, whose snapshot refs sit in the owner's
 /// capture folder of that repository and lineage.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(crate) struct TreeRunCaptures {
     /// The owner's folder, a session's storage folder.
     pub(crate) owner_folder: PathBuf,
@@ -58,6 +59,7 @@ pub(crate) struct TreeRunCaptures {
 }
 
 /// One run that worked in a tree.
+#[derive(serde::Serialize, serde::Deserialize, Clone)]
 pub(crate) struct TreeRun {
     /// The key its snapshot refs are named for.
     pub(crate) key: RunContextKey,
@@ -101,6 +103,23 @@ pub(crate) async fn put_back_uncommitted_work(
     captures: &[TreeRunCaptures],
     kept: &BTreeSet<PathBuf>,
 ) -> Result<bool, UncommittedWorkError> {
+    if let Some(distribution) = crate::wsl::distribution_place(place) {
+        let mut captures = captures.to_vec();
+        for capture in &mut captures {
+            capture.owner_folder =
+                sidekicks_platforms::wsl::data_relative(git.spawner(), &capture.owner_folder)
+                    .map_err(UncommittedWorkError::CaptureFolder)?;
+        }
+        let task = super::distribution::Task::Recover {
+            tree: tree.into(),
+            head: head.into(),
+            captures,
+            kept: kept.clone(),
+        };
+        return super::distribution::request(git, distribution, task)
+            .await
+            .map_err(UncommittedWorkError::CaptureFolder);
+    }
     let Some((capture_folder, capture)) =
         find_newest_capture_on(git, place, packing, head, captures).await?
     else {

@@ -127,7 +127,7 @@ pub(crate) struct WorktreeAside<'a> {
 }
 
 /// What a tree's kept copy records about it, known before the folder moves.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub(crate) struct KeptWorktreeState {
     /// The commit HEAD named.
     pub(crate) head_commit: GitObjectId,
@@ -139,7 +139,7 @@ pub(crate) struct KeptWorktreeState {
 
 /// A tree moved aside, whose record and payload refs the caller removes once the move is kept,
 /// with its undo.
-#[derive(Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub(crate) struct MovedAsideWorktree {
     /// What the kept copy records.
     pub(crate) state: KeptWorktreeState,
@@ -213,6 +213,9 @@ pub(crate) enum KeptCopyCleanupError {
 /// Why a tree was not moved aside.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum MoveAsideError {
+    /// The distribution could not complete the move.
+    #[error(transparent)]
+    Distribution(io::Error),
     /// It failed before the tree moved, or the move refused: what it made is removed and its row
     /// deleted, unless that cleanup failed too, whose failures it carries.
     #[error(transparent)]

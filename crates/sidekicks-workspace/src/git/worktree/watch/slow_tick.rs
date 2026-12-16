@@ -16,7 +16,7 @@ use crate::git::worktree::uncommitted::{IgnoredFiles, read_uncommitted_paths};
 
 /// One listed path and what its entry holds: its length and modified time, `None` for a path
 /// status lists that names nothing (a deleted file).
-pub(super) type StatusEntry = (PathBuf, Option<(u64, SystemTime)>);
+pub(crate) type StatusEntry = (PathBuf, Option<(u64, SystemTime)>);
 
 /// Why a tick's reading could not be taken.
 #[derive(Debug, thiserror::Error)]
@@ -27,9 +27,6 @@ pub(super) enum StatusDigestError {
     /// A listed path's entry could not be read for another reason than naming nothing.
     #[error("a changed file in the working folder could not be read")]
     Entry(#[source] io::Error),
-    /// The entry reads did not finish.
-    #[error("the reads of a working folder's changed files did not finish")]
-    Interrupted(#[source] tokio::task::JoinError),
 }
 
 /// What a tick compares: every path `git status` lists in `folder` at `place` with its entry, in
@@ -40,9 +37,30 @@ pub(super) async fn read_status_digest(
     place: Option<&Place>,
     folder: &Path,
 ) -> Result<Vec<StatusEntry>, StatusDigestError> {
-    if vcs_type == VcsType::None {
-        let folder = folder.to_path_buf();
-        return tokio::task::spawn_blocking(move || {
+    let paths = if vcs_type == VcsType::None {
+        None
+    } else {
+        let mut paths = read_uncommitted_paths(git, place, folder, IgnoredFiles::LeftOut)
+            .await
+            .map_err(StatusDigestError::Status)?;
+        paths.sort();
+        Some(paths)
+    };
+    let result = if let Some(Place::Wsl(place)) = place {
+        crate::file_watch::wsl::digest(git.spawner(), place, folder.to_owned(), paths).await
+    } else {
+        read_entries(folder.to_owned(), paths).await
+    };
+    result.map_err(StatusDigestError::Entry)
+}
+
+/// Read native file facts for a Git status or the whole plain tree.
+pub(crate) async fn read_entries(
+    folder: PathBuf,
+    paths: Option<Vec<PathBuf>>,
+) -> io::Result<Vec<StatusEntry>> {
+    tokio::task::spawn_blocking(move || {
+        let Some(paths) = paths else {
             let mut digest = Vec::new();
             let coverage = super::ignored_paths::TreeCoverage::plain();
             let root = folder.clone();
@@ -62,18 +80,8 @@ pub(super) async fn read_status_digest(
                 digest.push((entry.into_path(), Some((facts.len(), facts.modified()?))));
             }
             digest.sort_unstable();
-            Ok(digest)
-        })
-        .await
-        .map_err(StatusDigestError::Interrupted)?
-        .map_err(StatusDigestError::Entry);
-    }
-    let mut paths = read_uncommitted_paths(git, place, folder, IgnoredFiles::LeftOut)
-        .await
-        .map_err(StatusDigestError::Status)?;
-    paths.sort();
-    let folder = folder.to_path_buf();
-    tokio::task::spawn_blocking(move || {
+            return Ok(digest);
+        };
         paths
             .into_iter()
             .map(|path| {
@@ -86,7 +94,5 @@ pub(super) async fn read_status_digest(
             })
             .collect::<io::Result<Vec<_>>>()
     })
-    .await
-    .map_err(StatusDigestError::Interrupted)?
-    .map_err(StatusDigestError::Entry)
+    .await?
 }

@@ -27,9 +27,14 @@ use crate::session::errors::CodexError;
 use crate::transport::connection::CodexAppServerConnection;
 
 fn managed(service: &CodexService) -> bool {
-    service.home().codex_home != service.dependencies().personal_home
+    let home = service.home();
+    let dependencies = service.dependencies();
+    // The mounted account home belongs to Windows. A guest sign-in or renewal may use its
+    // credential store, but must never replace its plugin choices with the Linux terminal's.
+    !service.uses_mounted_home()
+        && home.codex_home != dependencies.personal_home
         && matches!(
-            service.home().kind,
+            home.kind,
             CodexHomeKind::Account(_) | CodexHomeKind::ApiKeyAccount(_) | CodexHomeKind::Switching
         )
 }

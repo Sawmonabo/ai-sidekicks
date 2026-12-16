@@ -2,6 +2,7 @@ import type { Rectangle, WebContents } from "electron";
 import { MAX_MESSAGE_BYTES } from "@ai-sidekicks/contracts/jsonrpc/framing";
 import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
 import type { PreviewDebuggerTargetId } from "@ai-sidekicks/contracts/preview/page-host";
+import type { PreviewConditions } from "#shared/preview.js";
 import { describeFailure } from "#shared/failure-message.js";
 import type { MainDaemonClient } from "../daemon/client/process.js";
 
@@ -24,6 +25,7 @@ interface DebuggerOptions {
   readonly pageId: PreviewPageId;
   readonly client: () => MainDaemonClient | undefined;
   readonly bounds: () => Rectangle;
+  readonly onConditions: () => void;
   readonly onInput: (id: number) => void;
   readonly onFailure: (message: string) => void;
 }
@@ -35,6 +37,7 @@ export class PageDebugger {
   readonly #sessions = new Set<string>();
   #target: PreviewDebuggerTargetId | undefined;
   #held: Emulation | undefined;
+  readonly #offline = new Set<string>();
   #outstanding = 0;
   readonly #pending: { message: string; bytes: number }[] = [];
   #sending = false;
@@ -47,6 +50,7 @@ export class PageDebugger {
       if (method === "Target.detachedFromTarget") {
         const detached = String(params["sessionId"]);
         this.#sessions.delete(detached);
+        if (this.#offline.delete(detached)) this.#options.onConditions();
         if (this.#held?.session === detached) this.#setHeld(undefined);
       }
       if (method === "Target.attachedToTarget") {
@@ -63,6 +67,7 @@ export class PageDebugger {
     channel.on("detach", () => {
       this.#target = undefined;
       this.#sessions.clear();
+      this.#offline.clear();
       this.#setHeld(undefined);
     });
   }
@@ -143,12 +148,30 @@ export class PageDebugger {
     if (method === "Emulation.setDeviceMetricsOverride") {
       const held = { asked: params, session: sessionId, scale: 1 };
       await this.#fit(held);
-      this.#setHeld(held);
+      if (this.#sessions.has(sessionId)) this.#setHeld(held);
       return {};
     }
     if (method === "Emulation.clearDeviceMetricsOverride") {
       await this.fill();
       return {};
+    }
+    if (
+      method === "Network.emulateNetworkConditions" ||
+      method === "Network.emulateNetworkConditionsByRule"
+    ) {
+      const response = await channel.sendCommand(method, params, sessionId);
+      if (this.#sessions.has(sessionId)) {
+        if (params["offline"] === true) this.#offline.add(sessionId);
+        else this.#offline.delete(sessionId);
+        this.#options.onConditions();
+      }
+      return response;
+    }
+    if (
+      this.held &&
+      (method === "Input.synthesizeScrollGesture" || method === "Input.synthesizePinchGesture")
+    ) {
+      throw new Error("This gesture is unavailable while Preview is fitted to a requested size.");
     }
     if (method.startsWith("Input.")) this.#options.onInput(id);
     const scale = this.#held?.scale ?? 1;
@@ -167,7 +190,7 @@ export class PageDebugger {
         {},
         held.session,
       );
-      this.#setHeld(undefined);
+      if (this.#held === held) this.#setHeld(undefined);
     }
   }
 
@@ -178,6 +201,17 @@ export class PageDebugger {
       });
   }
 
+  /** Only the requested size reaches the pane. Scale and session ids stay in main. */
+  public get conditions(): PreviewConditions {
+    const asked = this.#held?.asked;
+    return {
+      offline: this.#offline.size > 0,
+      ...(asked === undefined
+        ? {}
+        : { size: { width: Number(asked["width"]), height: Number(asked["height"]) } }),
+    };
+  }
+
   get held(): boolean {
     return this.#held !== undefined;
   }
@@ -185,6 +219,7 @@ export class PageDebugger {
   #setHeld(next: Emulation | undefined): void {
     const prior = this.held;
     this.#held = next;
+    this.#options.onConditions();
     if (prior !== this.held) {
       const { pageId, client, onFailure } = this.#options;
       void client()

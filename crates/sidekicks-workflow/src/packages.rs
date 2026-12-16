@@ -26,6 +26,9 @@ pub const QUICK_THREAD_BYTES: u64 = 32 * 1024 * 1024;
 
 /// The daemon's installed Bun, recorded installer children and current package cache limit.
 pub trait PackageTools: Send + Sync {
+    /// Host transport for guest cache and installation maintenance.
+    fn host(&self) -> Option<&sidekicks_platforms::Spawner>;
+
     /// Waits for the daemon's pinned Bun. Fails when the install is unavailable.
     fn bun(&self) -> BoxFuture<'_, Result<PathBuf, PortError>>;
 
@@ -44,8 +47,8 @@ pub trait PackageTools: Send + Sync {
 /// One service per daemon, shared by the version store, the executors and Runtime settings.
 pub struct CodePackages {
     data_folder: PathBuf,
-    tools: Arc<dyn PackageTools>,
-    folders: KeyedLock<WorkflowDefinitionId>,
+    pub(crate) tools: Arc<dyn PackageTools>,
+    pub(crate) folders: KeyedLock<WorkflowDefinitionId>,
     bun: Mutex<()>,
     python: Mutex<()>,
 }
@@ -157,6 +160,10 @@ pub(crate) fn test_packages(data_folder: PathBuf) -> Arc<CodePackages> {
 
 #[cfg(test)]
 impl PackageTools for crate::engine::ports::RefusingPorts {
+    fn host(&self) -> Option<&sidekicks_platforms::Spawner> {
+        None
+    }
+
     fn bun(&self) -> BoxFuture<'_, Result<PathBuf, PortError>> {
         Box::pin(async { Err("unexpected Bun request".into()) })
     }

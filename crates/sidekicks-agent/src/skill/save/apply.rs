@@ -5,7 +5,9 @@ use std::fs;
 use std::io::{self, Seek as _, Write as _};
 use std::path::{Path, PathBuf};
 
+use crate::wsl::{self, Descriptors, Work};
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::place::WslPlace;
 use sidekicks_contracts::skill::SkillWriteRefusedReason;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_ipc::registry::HandlerError;
@@ -52,14 +54,19 @@ struct Step {
 
 impl SkillLibrary {
     /// Finishes a committed creation, or undoes an interrupted edit, before the first walk.
-    pub(in crate::skill) async fn recover_writes(&self) -> Result<(), HandlerError> {
+    pub(in crate::skill) async fn recover_writes(
+        &self,
+        place: Option<&WslPlace>,
+    ) -> Result<(), HandlerError> {
+        let distro = place.map(|p| p.distro.as_str().to_owned());
         let pending = self
             .reads
-            .read(ReadLength::Short, |connection| {
-                let mut read = connection
-                    .prepare_cached("SELECT id, operation, committed FROM skill_writes")?;
+            .read(ReadLength::Short, move |connection| {
+                let mut read = connection.prepare_cached(
+                    "SELECT id, operation, committed FROM skill_writes WHERE place IS ?1",
+                )?;
                 let rows = read
-                    .query_map([], |row| {
+                    .query_map([distro], |row| {
                         Ok((
                             row.get::<_, String>(0)?,
                             text_column(row, 1, |text| serde_json::from_str::<Journal>(&text))?,
@@ -72,18 +79,86 @@ impl SkillLibrary {
             .await
             .map_err(internal)?;
         for (id, journal, committed) in pending {
-            self.finish(id, journal, committed).await?;
+            self.finish(place, id, journal, committed).await?;
         }
         Ok(())
     }
 
     /// Commits the record with its file disposition, so a restart knows which names to keep.
-    pub(super) async fn apply(
+    pub(super) async fn apply(&self, plan: Apply) -> Result<(), HandlerError> {
+        let place = plan.record.place.clone();
+        let id = plan.id.clone();
+        let journal = plan.journal.clone();
+        let data = serde_json::to_string(&journal).map_err(internal)?;
+        self.writer
+            .write(vec![statement(
+                "INSERT INTO skill_writes(id,operation,place) VALUES (?,?,?)",
+                vec![
+                    id.clone().into(),
+                    data.into(),
+                    place.as_ref().map(|p| p.distro.as_str().to_owned()).into(),
+                ],
+            )])
+            .await
+            .map_err(internal)?;
+        let result = async {
+            let record = wsl::execute(&self.spawner, place.as_ref(), vec![], plan).await?;
+            let commit = statement(
+                "UPDATE skill_writes SET committed=1 WHERE id=?",
+                vec![id.clone().into()],
+            );
+            self.writer
+                .write(vec![record.save(), commit])
+                .await
+                .map_err(internal)?;
+            Ok::<_, HandlerError>(())
+        }
+        .await;
+        let complete = self
+            .finish(place.as_ref(), id, journal, result.is_ok())
+            .await;
+        match (result, complete) {
+            (Err(error), Err(cleanup)) => Err(internal(format!(
+                "{error}. Could not undo the file changes. {cleanup}"
+            ))),
+            (result, complete) => result.and(complete),
+        }
+    }
+
+    async fn finish(
         &self,
-        before: Option<Original>,
-        mut record: Record,
-        changes: Vec<Change>,
+        place: Option<&WslPlace>,
+        id: String,
+        journal: Journal,
+        committed: bool,
     ) -> Result<(), HandlerError> {
+        wsl::execute(&self.spawner, place, vec![], Finish { journal, committed }).await?;
+        self.writer
+            .write(vec![statement(
+                "DELETE FROM skill_writes WHERE id=?",
+                vec![id.into()],
+            )])
+            .await
+            .map_err(internal)?;
+        Ok(())
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Apply {
+    id: String,
+    journal: Journal,
+    record: Record,
+    before: Option<Original>,
+    changes: Vec<Change>,
+}
+
+impl Apply {
+    pub(super) fn plan(
+        before: Option<Original>,
+        record: Record,
+        changes: Vec<Change>,
+    ) -> Result<Self, HandlerError> {
         let id = mint_uuid_v7().to_string();
         let parent = record.folder.parent().expect("a skill has a root");
         let temporary = parent.join(format!("{PREFIX}{id}"));
@@ -102,7 +177,7 @@ impl SkillLibrary {
                     .skip(1)
                     .take_while(|path| *path != folder)
                 {
-                    if tokio::fs::try_exists(parent).await.map_err(internal)? {
+                    if parent.try_exists().map_err(internal)? {
                         break;
                     }
                     missing.push(parent.to_owned());
@@ -126,64 +201,56 @@ impl SkillLibrary {
                 })
                 .collect(),
         };
-        let data = serde_json::to_string(&journal).map_err(internal)?;
-        self.writer
-            .write(vec![statement(
-                "INSERT INTO skill_writes(id,operation) VALUES (?,?)",
-                vec![id.clone().into(), data.into()],
-            )])
-            .await
-            .map_err(internal)?;
-        let work = journal.clone();
-        let result = async {
-            let record = tokio::task::spawn_blocking(move || {
-                work.prepare(changes, before.as_ref())?;
-                if let Some(hash) = record.last_update.take() {
-                    let (_, revision) = inventory(&record)?;
-                    record.last_update = Some(format!("{}:{}", hash, revision.as_str()));
-                }
-                Ok::<_, HandlerError>(record)
-            })
-            .await
-            .map_err(internal)??;
-            let commit = statement(
-                "UPDATE skill_writes SET committed=1 WHERE id=?",
-                vec![id.clone().into()],
-            );
-            self.writer
-                .write(vec![record.save(), commit])
-                .await
-                .map_err(internal)?;
-            Ok::<_, HandlerError>(())
-        }
-        .await;
-        let complete = self.finish(id, journal, result.is_ok()).await;
-        match (result, complete) {
-            (Err(error), Err(cleanup)) => Err(internal(format!(
-                "{error}. Could not undo the file changes. {cleanup}"
-            ))),
-            (result, complete) => result.and(complete),
-        }
+        Ok(Self {
+            id,
+            journal,
+            record,
+            before,
+            changes,
+        })
     }
+}
 
-    async fn finish(
-        &self,
-        id: String,
-        journal: Journal,
-        committed: bool,
-    ) -> Result<(), HandlerError> {
-        tokio::task::spawn_blocking(move || journal.finish(committed))
+impl Work for Apply {
+    const KIND: wsl::Kind = wsl::Kind::Apply;
+    type Output = Record;
+
+    async fn run(self, _: Descriptors) -> Result<Record, HandlerError> {
+        let Self {
+            journal: work,
+            mut record,
+            before,
+            changes,
+            ..
+        } = self;
+        tokio::task::spawn_blocking(move || {
+            work.prepare(changes, before.as_ref())?;
+            if let Some(hash) = record.last_update.take() {
+                let (_, revision) = inventory(&record)?;
+                record.last_update = Some(format!("{}:{}", hash, revision.as_str()));
+            }
+            Ok::<_, HandlerError>(record)
+        })
+        .await
+        .map_err(internal)?
+    }
+}
+
+#[derive(Serialize, Deserialize)]
+pub(crate) struct Finish {
+    journal: Journal,
+    committed: bool,
+}
+
+impl Work for Finish {
+    const KIND: wsl::Kind = wsl::Kind::Finish;
+    type Output = ();
+
+    async fn run(self, _: Descriptors) -> Result<(), HandlerError> {
+        tokio::task::spawn_blocking(move || self.journal.finish(self.committed))
             .await
             .map_err(internal)?
-            .map_err(internal)?;
-        self.writer
-            .write(vec![statement(
-                "DELETE FROM skill_writes WHERE id=?",
-                vec![id.into()],
-            )])
-            .await
-            .map_err(internal)?;
-        Ok(())
+            .map_err(internal)
     }
 }
 

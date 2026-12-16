@@ -30,6 +30,7 @@ use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::random_hex::random_hex;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
+use super::distribution::Capture;
 use crate::git::process::{GitCall, GitRunner};
 use crate::git::turn_snapshot::capture::{
     CheckoutCaptureInput, EXCLUDE_PER_DIRECTORY_GITIGNORE, GitFloorReports, SparseListingPartition,
@@ -39,7 +40,7 @@ use crate::git::turn_snapshot::capture_folder::{CaptureFolder, plain_capture_fol
 use crate::git::turn_snapshot::capture_steps::{
     CaptureStepError, SnapshotCheckout, at, index_lock_path, joined,
 };
-use crate::git::turn_snapshot::command_capture::capture_checkout;
+use crate::git::turn_snapshot::command_capture::{CommandCaptureService, capture_checkout};
 use crate::git::turn_snapshot::diagnostics::{CaptureDiagnostic, CaptureStep};
 use crate::git::turn_snapshot::held_checkout::{CaptureStartFailure, HeldCheckout, hold_checkout};
 use crate::git::turn_snapshot::refs::{
@@ -47,6 +48,7 @@ use crate::git::turn_snapshot::refs::{
 };
 use crate::git::turn_snapshot::repack::{CapturePacking, CapturedCommit};
 use crate::git::turn_snapshot::retention::RunContextKey;
+use crate::wsl::distribution_place;
 
 pub mod prune;
 pub mod recovery;
@@ -62,7 +64,7 @@ pub(crate) const SCRATCH_INDEX_NAME_BYTES: usize = 16;
 const GIT_BELOW_FLOOR_CAUSE: &str = "the daemon's git is older than this capture needs";
 
 /// What one snapshot records, every field resolved by the caller.
-#[derive(Clone, Debug)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug)]
 pub struct TurnSnapshotCaptureInput {
     /// The checkout captured and its owner, as the run's execution context records them; its
     /// `captured_at` is a turn's end for a turn and the instant the caller names for a workflow
@@ -73,7 +75,7 @@ pub struct TurnSnapshotCaptureInput {
 }
 
 /// What one capture did. It never fails its caller: a failure is reported, not retried.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum TurnSnapshotCaptureOutcome {
     /// This call wrote the snapshot's ref.
     Captured {
@@ -121,7 +123,7 @@ pub struct WrittenTurnSnapshot {
 pub struct SnapshotPack {
     packing: Arc<CapturePacking>,
     place: Option<Place>,
-    captured: CapturedCommit,
+    pub(super) captured: CapturedCommit,
 }
 
 impl SnapshotPack {
@@ -135,7 +137,7 @@ impl SnapshotPack {
 
 /// What one read of a workflow run's checkout did. It never fails its caller: a failure is
 /// reported, not retried.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Debug, PartialEq, Eq)]
 pub enum CheckoutTreeOutcome {
     /// The checkout was read; no ref names it.
     Captured {
@@ -157,7 +159,7 @@ pub enum CheckoutTreeOutcome {
 }
 
 // A run's capture committed in its capture folder, before any ref names it.
-struct CommittedCheckout {
+pub(super) struct CommittedCheckout {
     tree: GitObjectId,
     snapshot_commit: GitObjectId,
     // The one base resolved at the start: both the tree's base and the commit's parent.
@@ -186,16 +188,9 @@ impl CommittedCheckout {
 /// writes into it. Keeps nothing between calls; the old gits it meets go in the daemon run's shared
 /// record.
 pub struct TurnSnapshotService {
-    git: GitRunner,
-    /// Where the prune and the read of a run's refs read its context row.
+    /// Database reads stay with the daemon even when the distribution owns the checkout.
     reads: Arc<DatabaseReadPool>,
-    /// The run setup gate's lock, keyed by each checkout's canonical folder, so every spelling of
-    /// one tree takes one lock.
-    checkout_lock: Arc<KeyedLock<PathBuf>>,
-    /// The packing every capture's borrowed objects go through.
-    packing: Arc<CapturePacking>,
-    /// The daemon run's record of the old gits already reported.
-    floor_reports: Arc<GitFloorReports>,
+    recorder: CommandCaptureService,
 }
 
 impl TurnSnapshotService {
@@ -210,17 +205,14 @@ impl TurnSnapshotService {
         floor_reports: Arc<GitFloorReports>,
     ) -> Self {
         Self {
-            git,
             reads,
-            checkout_lock,
-            packing,
-            floor_reports,
+            recorder: CommandCaptureService::new(git, checkout_lock, packing, floor_reports),
         }
     }
 
     /// The packing each snapshot's pack runs through, whose file work the stop ends.
     pub fn packing(&self) -> &CapturePacking {
-        &self.packing
+        &self.recorder.packing
     }
 
     /// Records the checkout's project state at a workflow run's point as
@@ -232,9 +224,107 @@ impl TurnSnapshotService {
         place: Option<&Place>,
         input: &TurnSnapshotCaptureInput,
     ) -> TurnSnapshotCaptureOutcome {
-        self.pack_written(self.write_turn_snapshot(place, input).await)
+        self.recorder
+            .pack_written(self.write_turn_snapshot(place, input).await)
     }
 
+    /// Records the first files of this session and lineage before any copy or provider run.
+    /// Its create-only ref is outside every run's own prefix, so deleting a run keeps it.
+    pub(crate) async fn capture_session_start(
+        &self,
+        place: Option<&Place>,
+        checkout: &CheckoutCaptureInput,
+        common_folder: Option<&Path>,
+    ) -> std::io::Result<()> {
+        if let Some(distribution) = distribution_place(place) {
+            return self
+                .recorder
+                .request_capture(
+                    distribution,
+                    checkout,
+                    Capture::Start(
+                        common_folder
+                            .filter(|_| !checkout.is_plain)
+                            .map(Path::to_path_buf),
+                    ),
+                )
+                .await;
+        }
+        self.recorder
+            .capture_session_start(place, checkout, common_folder)
+            .await
+    }
+
+    /// Records the checkout's project state (tracked plus non-ignored untracked files, a file over
+    /// the size bound left out) as a snapshot commit at the ref of the input's point, a turn's end
+    /// or a workflow run's point, in the owner's capture folder, running git for the project at
+    /// `place`, answering once the ref is written, with the pack of what the snapshot borrows from
+    /// the repository left to the caller. Never fails: every failure is logged and answered
+    /// `Failed` with its step and cause, since a snapshot never holds up a run; a git lacking a
+    /// feature is logged once per place and feature.
+    pub async fn write_turn_snapshot(
+        &self,
+        place: Option<&Place>,
+        input: &TurnSnapshotCaptureInput,
+    ) -> WrittenTurnSnapshot {
+        if let Some(distribution) = distribution_place(place) {
+            let answer: std::io::Result<(TurnSnapshotCaptureOutcome, Option<CapturedCommit>)> =
+                self.recorder
+                    .request_capture(distribution, &input.checkout, Capture::Write(input.point))
+                    .await;
+            match answer {
+                Ok((outcome, captured)) => WrittenTurnSnapshot {
+                    outcome,
+                    pack: captured.map(|captured| SnapshotPack {
+                        captured,
+                        packing: Arc::clone(&self.recorder.packing),
+                        place: place.cloned(),
+                    }),
+                },
+                Err(failure) => WrittenTurnSnapshot {
+                    outcome: TurnSnapshotCaptureOutcome::Failed {
+                        snapshot_ref: build_snapshot_ref(&input.point),
+                        failed_step: CaptureStep::OpenCaptureFolder,
+                        cause: failure.to_string(),
+                    },
+                    pack: None,
+                },
+            }
+        } else {
+            self.recorder.write_turn_snapshot(place, input).await
+        }
+    }
+
+    /// Reads the checkout of the workflow run `workflow_run_id` as a point would record it, the
+    /// same tree for the same project state, into the owner's capture folder, running git for the
+    /// project at `place`, and packs what it borrows from the repository as a point's capture is
+    /// packed; it writes no ref, so nothing can repoint it. It answers the tree, the commit naming
+    /// it, whose trailers name the files left out, and the base it stands on, which a sweep needs
+    /// to keep the tree readable once the repository drops that base. Never fails: every failure
+    /// is logged and answered `Failed` with its step and cause.
+    pub async fn capture_checkout_tree(
+        &self,
+        place: Option<&Place>,
+        workflow_run_id: WorkflowRunId,
+        checkout: &CheckoutCaptureInput,
+    ) -> CheckoutTreeOutcome {
+        if let Some(distribution) = distribution_place(place) {
+            return self
+                .recorder
+                .request_capture(distribution, checkout, Capture::Tree(workflow_run_id))
+                .await
+                .unwrap_or_else(|failure| CheckoutTreeOutcome::Failed {
+                    failed_step: CaptureStep::OpenCaptureFolder,
+                    cause: failure.to_string(),
+                });
+        }
+        self.recorder
+            .capture_checkout_tree(place, workflow_run_id, checkout)
+            .await
+    }
+}
+
+impl CommandCaptureService {
     /// Records the first files of this session and lineage before any copy or provider run.
     /// Its create-only ref is outside every run's own prefix, so deleting a run keeps it.
     pub(crate) async fn capture_session_start(
@@ -284,14 +374,8 @@ impl TurnSnapshotService {
         outcome
     }
 
-    /// Records the checkout's project state (tracked plus non-ignored untracked files, a file over
-    /// the size bound left out) as a snapshot commit at the ref of the input's point, a turn's end
-    /// or a workflow run's point, in the owner's capture folder, running git for the project at
-    /// `place`, answering once the ref is written, with the pack of what the snapshot borrows from
-    /// the repository left to the caller. Never fails: every failure is logged and answered
-    /// `Failed` with its step and cause, since a snapshot never holds up a run; a git lacking a
-    /// feature is logged once per place and feature.
-    pub async fn write_turn_snapshot(
+    /// Writes a snapshot without consulting the database.
+    pub(super) async fn write_turn_snapshot(
         &self,
         place: Option<&Place>,
         input: &TurnSnapshotCaptureInput,
@@ -382,14 +466,8 @@ impl TurnSnapshotService {
         }
     }
 
-    /// Reads the checkout of the workflow run `workflow_run_id` as a point would record it, the
-    /// same tree for the same project state, into the owner's capture folder, running git for the
-    /// project at `place`, and packs what it borrows from the repository as a point's capture is
-    /// packed; it writes no ref, so nothing can repoint it. It answers the tree, the commit naming
-    /// it, whose trailers name the files left out, and the base it stands on, which a sweep needs
-    /// to keep the tree readable once the repository drops that base. Never fails: every failure
-    /// is logged and answered `Failed` with its step and cause.
-    pub async fn capture_checkout_tree(
+    /// Reads and packs the current tree on the checkout's disk.
+    pub(super) async fn capture_checkout_tree(
         &self,
         place: Option<&Place>,
         workflow_run_id: WorkflowRunId,
@@ -435,7 +513,7 @@ impl TurnSnapshotService {
     // The start every capture of a run shares and its steps through the commit, under the
     // checkout's hold, which the caller lets go; a failure is logged once and answered with its
     // step and cause.
-    async fn hold_and_commit(
+    pub(super) async fn hold_and_commit(
         &self,
         place: Option<&Place>,
         run_key: Option<RunContextKey>,

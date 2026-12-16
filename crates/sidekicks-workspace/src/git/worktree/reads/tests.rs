@@ -6,9 +6,8 @@ use sidekicks_platforms::{Spawner, real_path};
 use sidekicks_std::file::atomic_write::write_file_atomically;
 
 use super::{read_listed_worktrees, unquote_git_text};
-use crate::git::process::environment::find_git_executable;
 use crate::git::process::test_repository::{git_in, make_test_repository};
-use crate::git::process::{GitLimits, GitRunner, test_git_runner};
+use crate::git::process::{GitCall, GitError, GitLimits, GitRunner, test_git_runner};
 use crate::repo::errors::RepoRefusal;
 use crate::repo::root_resolver::RepoRootResolver;
 
@@ -98,18 +97,25 @@ async fn a_worktree_list_without_nul_records_is_read_by_lines_and_a_split_path_r
         return;
     }
     let search_path = [("PATH".to_owned(), programs.to_string_lossy().into_owned())];
+    let login = sidekicks_platforms::LoginEnvironmentSender::new([].into());
     let git = GitRunner::new(
         Spawner::new(tokio::runtime::Handle::current()).expect("the spawner thread starts"),
-        Some(find_git_executable(&search_path).expect("the fake git is on the search path")),
-        Vec::new().into(),
+        sidekicks_platforms::LoginEnvironment::new(&login),
         GitLimits::DAEMON,
     );
+    assert!(matches!(
+        git.run(None, GitCall::read(["--version"])).await,
+        Err(GitError::NotFound)
+    ));
+    drop(login.send_replace(search_path.into()));
     std::fs::remove_file(&calls).expect("the probe call's line is cleared");
 
     let listed = read_listed_worktrees(&git, None, &main, None)
         .await
         .expect("the newline form reads");
-    let trees = RepoRootResolver::new(git).list_working_trees(&main).await;
+    let trees = RepoRootResolver::new(git)
+        .list_working_trees(None, &main)
+        .await;
 
     let paths: Vec<&Path> = listed.iter().map(|tree| tree.path.as_path()).collect();
     assert_eq!(paths, [main.as_path(), root.join("with").as_path()]);

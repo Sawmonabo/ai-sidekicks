@@ -9,6 +9,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
+use crate::ipc::handlers::driver::installation::Installations;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use serde_json::{Map, Value};
@@ -23,7 +24,9 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::caller_process::contract::CallerProcessReader;
 use sidekicks_ipc::caller_process::provider_services::ProviderServiceProcesses;
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_platforms::{PathRules, Spawner, current_user_id, is_owned_by_user};
+use sidekicks_platforms::{
+    LoginEnvironment, LoginEnvironmentSender, PathRules, Spawner, current_user_id, is_owned_by_user,
+};
 use sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound;
 use sidekicks_provider::account::home_lock::AccountHomeLock;
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
@@ -109,6 +112,8 @@ mod test_start;
 
 /// What the providers' build takes from the steps before it.
 pub(crate) struct ProviderStart {
+    /// The same settings file used by the command checks and the provider launches.
+    pub(crate) settings: Arc<crate::daemon::machine_settings::file::MachineSettingsFile>,
     /// The one thread every child process is spawned from.
     pub(crate) spawner: Spawner,
     /// The daemon's data folder.
@@ -129,8 +134,8 @@ pub(crate) struct ProviderStart {
     pub(crate) attachments: Arc<dyn AttachmentResolver>,
     /// The daemon's git, which the staged reviews' worktrees are made with.
     pub(crate) git: GitRunner,
-    /// The login shell's environment captured at the start.
-    pub(crate) base_environment: Arc<[(String, String)]>,
+    /// The shared login environment, replaced on a successful install.
+    pub(crate) login_environment: LoginEnvironmentSender,
     /// The one bound on shell-line reads.
     pub(crate) shell_lines: Arc<ShellLineReadingBound>,
     /// The program's one scheduler.
@@ -149,6 +154,8 @@ pub(crate) struct ProviderStart {
 /// The providers the daemon runs: their registry, the ports their drivers read, the capability
 /// refresh and the provider services the daemon holds a connection to.
 pub(crate) struct Providers {
+    /// Settings and the running drivers share these command checks.
+    pub(crate) installations: Arc<Installations>,
     /// Every driver, in the table's order.
     pub(crate) registry: Arc<ProviderRegistry>,
     /// The ports every driver reads, registered once their owners exist.
@@ -274,7 +281,7 @@ struct WeakProviderSessions(Weak<ProviderSessions>);
 
 /// The drivers' repository reads, answered by the repository resolver, and their owner reads, as
 /// the operating system tells.
-struct ResolvedRepositories(RepoRootResolver);
+pub(crate) struct ResolvedRepositories(pub(crate) RepoRootResolver);
 
 /// Why no session's inbox addresses can be composed.
 #[derive(Debug, thiserror::Error)]
@@ -356,9 +363,12 @@ pub(crate) fn build_providers(
         attachments: start.attachments,
         staged_changes: staged_changes.clone(),
         execution_postures: Arc::clone(&execution_postures),
-        base_environment: start.base_environment,
+        base_environment: LoginEnvironment::new(&start.login_environment),
         reserved_names: Arc::clone(&reserved_names),
-        command_search: Arc::new(ProviderCommandSearch::new(start.spawner.clone())),
+        command_search: Arc::new(
+            ProviderCommandSearch::new(start.spawner.clone())
+                .with_settings(Arc::clone(&start.settings) as _),
+        ),
         pending_compactions: PendingCompactionRegistry::default(),
         processes: Arc::clone(&processes),
         child_records: start.child_records,
@@ -385,15 +395,26 @@ pub(crate) fn build_providers(
     // A recorded build's write wakes the attention projection's followers, which list it.
     let capabilities = Arc::new(DriverCapabilitiesWriter::new(
         start.reads,
-        start.writer,
-        start.build_record_readers,
+        Arc::clone(&start.writer),
+        Arc::clone(&start.build_record_readers),
     ));
     let (refresher, refreshing) =
         CapabilityRefresher::start(Arc::clone(&registry), Arc::clone(&capabilities));
+    let refresher = Arc::new(refresher);
+    let installations = Installations::new(
+        &services,
+        Arc::clone(&registry),
+        start.writer,
+        Arc::clone(&refresher),
+        start.settings,
+        start.login_environment.clone(),
+        start.build_record_readers,
+    );
     Providers {
+        installations,
         registry,
         ports,
-        refresher: Arc::new(refresher),
+        refresher,
         capabilities,
         refreshing,
         provider_services,
@@ -446,10 +467,10 @@ pub(crate) async fn hydrate_capabilities(providers: &Providers) {
 
 /// The places the daemon runs sessions in: this computer's own system alone, its login shell's
 /// environment `base_environment` and the current user's id.
-pub(crate) fn native_session_places(base_environment: &[(String, String)]) -> Arc<[SessionPlace]> {
+pub(crate) fn native_session_places(base_environment: &LoginEnvironment) -> Arc<[SessionPlace]> {
     Arc::from([SessionPlace {
         place: None,
-        login_shell: base_environment.to_vec(),
+        login_shell: base_environment.clone(),
         user_id: current_user_id(),
     }])
 }
@@ -579,7 +600,7 @@ impl RepositoryReader for ResolvedRepositories {
         working_folder: &'a Path,
     ) -> BoxFuture<'a, Result<Option<RepositoryReading>, DomainError>> {
         async move {
-            match self.0.resolve_canonical_root(working_folder).await {
+            match self.0.resolve_canonical_root(None, working_folder).await {
                 Ok(resolution) => Ok(Some(RepositoryReading {
                     root: resolution.canonical_root,
                     common_git_folder: resolution.common_folder,

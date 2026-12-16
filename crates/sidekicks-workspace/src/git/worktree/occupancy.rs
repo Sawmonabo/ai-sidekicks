@@ -1,7 +1,7 @@
 //! Who stands in which folder, and which session has an agent running there. A live workspace
 //! stands where its checkout is, else at its root, and one with neither stands nowhere; an agent
 //! runs where a run's execution context is still unreleased. Every folder is keyed by
-//! [`canonical_folder_path`].
+//! [`folder_key`].
 //!
 //! - One read says who stands where, in three scopes: one mount's sessions, which every list and
 //!   count reads; every mount of one repository, which the sweep out of a removed tree reads; and
@@ -29,12 +29,14 @@ use sidekicks_store::database::connection::read_pool::{
 };
 use sidekicks_store::database::stored_column::{optional_text_column, text_column};
 
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::folder::canonical_path::folder_key;
+use crate::git::process::GitRunner;
 use crate::git::worktree::path_holds::{PathHold, PathHolds};
 use crate::git::worktree::rows::live_worktree_state_predicate;
 use crate::row_guards::{CHECKOUT_ROOT_METADATA_PATH, COMMON_DIR_METADATA_PATH};
 use crate::service::{SELECT_ATTACHED_MOUNT_ROOTS_SQL, read_paths};
 use crate::trust_envelope::is_contained_within;
+use sidekicks_contracts::place::Place;
 
 /// The statements the occupancy reader prepares on a pooled connection: one mount's standing
 /// sessions and running sessions, every mount's standing workspaces and every attached mount's
@@ -57,7 +59,9 @@ static STANDING_IN_REPOSITORY_SQL: LazyLock<String> = LazyLock::new(|| {
     ))
 });
 
-static STANDING_EVERYWHERE_SQL: LazyLock<String> = LazyLock::new(|| standing_workspaces_sql("1"));
+static STANDING_EVERYWHERE_SQL: LazyLock<String> = LazyLock::new(|| {
+    standing_workspaces_sql("w.repo_mount_id IN (SELECT id FROM repo_mounts WHERE place IS @place)")
+});
 
 static STANDING_FOLDER_OF_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
@@ -93,6 +97,7 @@ pub fn repository_mounts_of(mount: &str) -> String {
     format!(
         "SELECT other.id FROM repo_mounts AS other, repo_mounts AS named
   WHERE named.id = {mount}
+    AND named.place IS other.place
     AND (other.id = named.id
          OR json_extract(other.metadata, '{COMMON_DIR_METADATA_PATH}')
             = json_extract(named.metadata, '{COMMON_DIR_METADATA_PATH}'))"
@@ -157,7 +162,7 @@ pub(crate) struct StandingSession {
 }
 
 /// Who stands in, and who runs in, each folder of one repository mount, keyed by
-/// [`canonical_folder_path`].
+/// [`folder_key`].
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct MountOccupancy {
     /// The sessions standing in each folder, oldest workspace first.
@@ -220,6 +225,8 @@ impl MountOccupancyReader {
     /// nothing.
     pub(crate) async fn read(
         &self,
+        git: &GitRunner,
+        place: Option<&Place>,
         repo_mount_id: &RepoMountId,
     ) -> Result<MountOccupancy, OccupancyReadError> {
         let mount = repo_mount_id.to_string();
@@ -247,7 +254,7 @@ impl MountOccupancyReader {
             if standing.is_run_owned {
                 continue;
             }
-            let folder = keys.key_of(standing.folder).await?;
+            let folder = keys.key_of(git, place, standing.folder).await?;
             occupancy
                 .standing_by_folder
                 .entry(folder)
@@ -259,7 +266,7 @@ impl MountOccupancyReader {
                 });
         }
         for (folder, session_id) in rows.running {
-            let folder = keys.key_of(folder).await?;
+            let folder = keys.key_of(git, place, folder).await?;
             occupancy
                 .running_by_folder
                 .entry(folder)
@@ -275,16 +282,20 @@ impl MountOccupancyReader {
     /// pool's or SQLite's failure.
     pub(crate) async fn is_stood_in(
         &self,
+        git: &GitRunner,
+        place: Option<&Place>,
         tree_folder: &Path,
         tree_key: &Path,
         keys: &mut FolderKeys,
     ) -> Result<bool, OccupancyReadError> {
+        let stored_place = sidekicks_store::database::statement::place_value(place);
         let (standing, mount_roots) = self
             .reads
-            .read(ReadLength::Short, |connection| {
+            .read(ReadLength::Short, move |connection| {
+                let params = named_params! {"@place":stored_place};
                 Ok::<_, OccupancyReadError>((
-                    read_standing(connection, STANDING_EVERYWHERE_SQL.as_str(), [])?,
-                    read_paths(connection, &SELECT_ATTACHED_MOUNT_ROOTS_SQL, &[])?,
+                    read_standing(connection, STANDING_EVERYWHERE_SQL.as_str(), params)?,
+                    read_paths(connection, &SELECT_ATTACHED_MOUNT_ROOTS_SQL, params)?,
                 ))
             })
             .await?;
@@ -293,7 +304,10 @@ impl MountOccupancyReader {
             .map(|workspace| workspace.folder)
             .chain(mount_roots);
         for folder in folders {
-            if keys.is_within_tree(folder, tree_folder, tree_key).await {
+            if keys
+                .is_within_tree(git, place, folder, tree_folder, tree_key)
+                .await
+            {
                 return Ok(true);
             }
         }
@@ -315,22 +329,36 @@ impl MountOccupancyReader {
     /// the caller keeps until its write commits; while the cleanup deletes a folder at or around
     /// it, waits for that deletion to end, the hold standing. Fails when `folder` cannot be
     /// resolved.
-    pub(crate) async fn hold_folder_for_write(&self, folder: &Path) -> io::Result<FolderWriteHold> {
-        self.hold_for_write(folder, PathHolds::is_held_within).await
+    pub(crate) async fn hold_folder_for_write(
+        &self,
+        git: &GitRunner,
+        place: Option<&Place>,
+        folder: &Path,
+    ) -> io::Result<FolderWriteHold> {
+        self.hold_for_write(git, place, folder, PathHolds::is_held_within)
+            .await
     }
 
     /// [`Self::hold_folder_for_write`] for a root that stands for every folder its write moves a
     /// workspace into inside it, so it also waits out a deletion of a folder inside it.
-    pub(crate) async fn hold_root_for_write(&self, root: &Path) -> io::Result<FolderWriteHold> {
-        self.hold_for_write(root, PathHolds::is_held_across).await
+    pub(crate) async fn hold_root_for_write(
+        &self,
+        git: &GitRunner,
+        place: Option<&Place>,
+        root: &Path,
+    ) -> io::Result<FolderWriteHold> {
+        self.hold_for_write(git, place, root, PathHolds::is_held_across)
+            .await
     }
 
     async fn hold_for_write(
         &self,
+        git: &GitRunner,
+        place: Option<&Place>,
         folder: &Path,
         is_deleted: fn(&PathHolds, &Path) -> bool,
     ) -> io::Result<FolderWriteHold> {
-        let folder_key = canonical_folder_path(folder).await?;
+        let folder_key = folder_key(git, place, folder).await?;
         // Kept through the wait, so a later cleanup of the folder defers rather than deleting it
         // between the wait's end and the write.
         let hold = self.folders_being_written_into.hold(&folder_key);
@@ -401,7 +429,7 @@ fn read_standing(
 /// for a whole pass, so each folder is resolved once across the pass's trees.
 #[derive(Default)]
 pub(crate) struct FolderKeys {
-    by_stored: HashMap<PathBuf, FolderKey>,
+    by_stored: HashMap<(Option<Place>, PathBuf), FolderKey>,
 }
 
 // A stored folder's key, or for one whose resolve failed, the deepest folder of its path that
@@ -414,15 +442,22 @@ enum FolderKey {
 
 impl FolderKeys {
     // `stored`'s key; fails when it cannot be resolved.
-    async fn key_of(&mut self, stored: PathBuf) -> Result<PathBuf, OccupancyReadError> {
-        if let Some(FolderKey::Resolved(key)) = self.by_stored.get(&stored) {
+    async fn key_of(
+        &mut self,
+        git: &GitRunner,
+        place: Option<&Place>,
+        stored: PathBuf,
+    ) -> Result<PathBuf, OccupancyReadError> {
+        if let Some(FolderKey::Resolved(key)) =
+            self.by_stored.get(&(place.cloned(), stored.clone()))
+        {
             return Ok(key.clone());
         }
-        let key = canonical_folder_path(&stored)
+        let key = crate::folder::canonical_path::listed_folder_key(git, place, &stored)
             .await
             .map_err(OccupancyReadError::Folder)?;
         self.by_stored
-            .insert(stored, FolderKey::Resolved(key.clone()));
+            .insert((place.cloned(), stored), FolderKey::Resolved(key.clone()));
         Ok(key)
     }
 
@@ -431,15 +466,18 @@ impl FolderKeys {
     /// compared by its stored path and by its nearest key against both, and warned of once.
     pub(crate) async fn is_within_tree(
         &mut self,
+        git: &GitRunner,
+        place: Option<&Place>,
         stored: PathBuf,
         tree_folder: &Path,
         tree_key: &Path,
     ) -> bool {
-        let key = if let Some(key) = self.by_stored.get(&stored) {
+        let key = if let Some(key) = self.by_stored.get(&(place.cloned(), stored.clone())) {
             key.clone()
         } else {
-            let key = lenient_key_of(&stored).await;
-            self.by_stored.insert(stored.clone(), key.clone());
+            let key = lenient_key_of(git, place, &stored).await;
+            self.by_stored
+                .insert((place.cloned(), stored.clone()), key.clone());
             key
         };
         match key {
@@ -456,8 +494,8 @@ impl FolderKeys {
 
 // `stored`'s key, or where its resolve fails, the key of the deepest folder of its path that
 // resolves joined with the rest, `stored` itself when none does.
-async fn lenient_key_of(stored: &Path) -> FolderKey {
-    let failure = match canonical_folder_path(stored).await {
+async fn lenient_key_of(git: &GitRunner, place: Option<&Place>, stored: &Path) -> FolderKey {
+    let failure = match folder_key(git, place, stored).await {
         Ok(key) => return FolderKey::Resolved(key),
         Err(failure) => failure,
     };
@@ -469,7 +507,7 @@ async fn lenient_key_of(stored: &Path) -> FolderKey {
     );
     for parent in stored.ancestors().skip(1) {
         // A parent that fails too is passed over for the next one up.
-        if let Ok(key) = canonical_folder_path(parent).await {
+        if let Ok(key) = folder_key(git, place, parent).await {
             let rest = stored
                 .strip_prefix(parent)
                 .expect("a path's ancestor is a prefix of it");

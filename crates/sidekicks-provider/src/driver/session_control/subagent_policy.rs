@@ -105,13 +105,18 @@ impl SubagentDefinition {
 
 impl SubagentPolicy {
     /// Reads a newly enabled helper's index, keeping the instructions captured at launch.
-    pub async fn enable_memory(&mut self) -> std::io::Result<()> {
+    pub async fn enable_memory(
+        &mut self,
+        guest: Option<&crate::wsl::GuestHome>,
+    ) -> std::io::Result<()> {
         if let Self::Enabled { definitions, .. } = self {
             for memory in definitions
                 .iter_mut()
                 .filter_map(|helper| helper.memory.as_mut())
             {
-                memory.enable().await?;
+                memory
+                    .enable(guest.map(|home| (&home.place, home.mounted_data.as_path())))
+                    .await?;
             }
         }
         Ok(())

@@ -127,11 +127,12 @@ impl AgentStepRunner for RunQueue {
             let mut agent = resolve_agent(
                 &deps.pool,
                 &deps.providers,
-                AgentResolutionTarget::Run(params.definition),
+                AgentResolutionTarget::Run(session_id, params.definition),
                 params.binding,
             )
             .await
-            .map_err(|error| AgentStepRefusal(error.into_step_error()))?;
+            .map_err(|error| AgentStepRefusal(error.into_step_error()))?
+            .agent;
             let (parent, reached_by) = if let Some(parent) = scope.caller {
                 let caller = admission.workflow_caller(session_id, parent)?;
                 agent.ancestry = caller.agent.ancestry.clone();
@@ -479,10 +480,34 @@ impl WorkflowTurn {
         let peak = if let Some(place) = self.admission.starting_place(self.run_id)
             && let Some(process_id) = self.driver.agent_process_id(self.agent.agent_id)
         {
-            place
-                .observe_process_peak(process_id)
+            let workspace = self
+                .prepared
+                .get()
+                .and_then(|opening| opening.workspace.as_deref());
+            if let Some(sidekicks_contracts::place::Place::Wsl(guest)) =
+                workspace.and_then(|workspace| workspace.place.as_ref())
+            {
+                // A read failure must not bypass close_agent_run or release of the reservation.
+                async {
+                    use sidekicks_workflow::engine::ports::StepAdmissionTicket as _;
+                    let reading = sidekicks_platforms::wsl::request_if_running::<Option<u64>>(
+                        self.scope.processes.spawner()?,
+                        guest,
+                        &sidekicks_workflow::wsl::Request::ProcessPeak(process_id),
+                    )
+                    .await?;
+                    if let Some(bytes) = reading.flatten() {
+                        place.observe_peak_bytes(bytes)?;
+                    }
+                    Ok::<(), PortError>(())
+                }
                 .await
-                .map_err(PortError::from)
+            } else {
+                place
+                    .observe_process_peak(process_id)
+                    .await
+                    .map_err(PortError::from)
+            }
         } else {
             Ok(())
         };

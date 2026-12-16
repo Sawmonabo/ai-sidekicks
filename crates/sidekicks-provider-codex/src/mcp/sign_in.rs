@@ -48,11 +48,13 @@ use crate::config_read::read_codex_config;
 use crate::mcp::config::plugins::{CodexPluginServer, read_plugin_server_entries};
 use crate::mcp::config::server_entry::{URL_MEMBER, read_owner_client_secret};
 use crate::service::registry::CodexServiceRegistry;
-use crate::service::registry::personal_folder::read::PersonalFolderRead;
 use crate::service::supervisor::CodexService;
 use crate::thread::settings::MCP_SERVERS_KEY;
 use crate::transport::connection::read_codex_object;
 use crate::transport::login_notices::{LoginNotice, LoginNotices};
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_provider::driver::mcp_server::read::binding_distribution;
+use sidekicks_provider::wsl::GuestHome;
 
 mod callback;
 mod login_failure;
@@ -120,7 +122,8 @@ pub(super) struct CodexServerEntryReader<'sources> {
     registry: &'sources CodexServiceRegistry,
     home_folder: &'sources Path,
     // Each root's merged config as a sign-in reads it, by the root it was read at.
-    configs: HashMap<PathBuf, CodexSignInConfig>,
+    configs: HashMap<(Option<WslPlace>, PathBuf), CodexSignInConfig>,
+    guest: Option<Arc<GuestHome>>,
     plugins: Option<Vec<CodexPluginServer>>,
 }
 
@@ -201,7 +204,7 @@ pub(crate) async fn sign_in_with_codex_client(
             })
         })?;
     let callback_settings = entries
-        .read_callback_settings(request.root_folder.as_deref())
+        .read_callback_settings(&request.binding, request.root_folder.as_deref())
         .await?;
     let settings = compose_sign_in_settings(&name, entry, callback_settings)
         .map_err(|error| CodexSignInError::FolderUnmade(Box::new(error)))?;
@@ -296,7 +299,7 @@ pub(crate) async fn read_codex_sign_in_entry(
     let address = read_entry_address(entry.as_ref(), &request.binding)?;
     let entry = entry.expect("an entry whose address read is present");
     let settings = entries
-        .read_callback_settings(request.root_folder.as_deref())
+        .read_callback_settings(&request.binding, request.root_folder.as_deref())
         .await?;
     Ok(McpSignInEntryReading {
         address,
@@ -371,8 +374,15 @@ impl<'sources> CodexServerEntryReader<'sources> {
             registry,
             home_folder,
             configs: HashMap::new(),
+            guest: None,
             plugins: None,
         }
+    }
+
+    /// Selects the session's own home for a root-free entry on a distribution.
+    pub(super) fn for_session(mut self, guest: Option<Arc<GuestHome>>) -> Self {
+        self.guest = guest;
+        self
     }
 
     /// Reads a plugin's file or Codex's merged settings at the root, else home. Returns `None`
@@ -393,17 +403,11 @@ impl<'sources> CodexServerEntryReader<'sources> {
                 if self.plugins.is_none() {
                     self.plugins = Some(
                         self.registry
-                            .read_on_personal_folder(
-                                PersonalFolderRead::Config,
-                                |service| async move {
-                                    let connection = service.connection()?;
-                                    read_plugin_server_entries(
-                                        &connection,
-                                        &service.home().codex_home,
-                                    )
+                            .read_personal_config(self.guest.as_ref(), |service| async move {
+                                let connection = service.connection()?;
+                                read_plugin_server_entries(&connection, &service.home().codex_home)
                                     .await
-                                },
-                            )
+                            })
                             .await?,
                     );
                 }
@@ -417,7 +421,7 @@ impl<'sources> CodexServerEntryReader<'sources> {
             | McpServerBindingRef::Project { .. }
             | McpServerBindingRef::Local { .. }
             | McpServerBindingRef::Managed { .. } => self
-                .read_config(root_folder)
+                .read_config(binding, root_folder)
                 .await?
                 .servers
                 .as_ref()
@@ -435,23 +439,46 @@ impl<'sources> CodexServerEntryReader<'sources> {
     // sets, which a plugin's server takes as every other server does.
     async fn read_callback_settings(
         &mut self,
+        binding: &McpServerBindingRef,
         root_folder: Option<&Path>,
     ) -> Result<&CodexCallbackSettings, DriverError> {
-        Ok(&self.read_config(root_folder).await?.callback_settings)
+        Ok(&self
+            .read_config(binding, root_folder)
+            .await?
+            .callback_settings)
     }
 
     // The person's config as Codex's read at `root_folder`, else at the home folder, merges it,
     // read once per folder.
     async fn read_config(
         &mut self,
+        binding: &McpServerBindingRef,
         root_folder: Option<&Path>,
     ) -> Result<&CodexSignInConfig, DriverError> {
-        let cwd = root_folder.unwrap_or(self.home_folder).to_path_buf();
-        if !self.configs.contains_key(&cwd) {
-            let folder = cwd.as_path();
+        let distribution =
+            binding_distribution(binding).or_else(|| self.guest.as_ref().map(|guest| &guest.place));
+        let folder = match (binding, distribution) {
+            (
+                McpServerBindingRef::Project { scope_ref, .. }
+                | McpServerBindingRef::Local { scope_ref, .. },
+                Some(_),
+            ) => Path::new(scope_ref.as_str()),
+            _ => root_folder.unwrap_or_else(|| {
+                self.guest
+                    .as_ref()
+                    .map_or(self.home_folder, |guest| guest.user_home.as_path())
+            }),
+        };
+        let key = (distribution.cloned(), folder.to_owned());
+        if !self.configs.contains_key(&key) {
+            let guest = match (distribution, &self.guest) {
+                (Some(place), Some(guest)) if place == &guest.place => Some(Arc::clone(guest)),
+                (Some(place), _) => Some(self.registry.mcp_home(place).await?),
+                (None, _) => None,
+            };
             let read = self
                 .registry
-                .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
+                .read_personal_config(guest.as_ref(), |service| async move {
                     let connection = service.connection()?;
                     read_codex_config::<Map<String, Value>>(&connection, Some(folder), false).await
                 })
@@ -464,11 +491,11 @@ impl<'sources> CodexServerEntryReader<'sources> {
                     .cloned(),
                 callback_settings: CodexCallbackSettings::read(&read.config),
             };
-            self.configs.insert(cwd.clone(), config);
+            self.configs.insert(key.clone(), config);
         }
         Ok(self
             .configs
-            .get(&cwd)
+            .get(&key)
             .expect("the folder's config was read just above"))
     }
 }

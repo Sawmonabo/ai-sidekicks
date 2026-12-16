@@ -12,12 +12,15 @@ import { webAddressFault } from "@ai-sidekicks/contracts/web-address/rule";
 import { PageKeys } from "./keys.js";
 import type {
   PreviewChord,
+  PreviewPlacement,
+  PreviewConditions,
   PreviewPaneRect,
   PreviewPicture,
   PreviewBounds,
 } from "#shared/preview.js";
 import { createPreviewView, showSignInWindow } from "#main/windows/factory.js";
 import type { MainDaemonClient } from "../daemon/client/process.js";
+import { observeDock } from "./dock.js";
 import { PageDebugger } from "./debugger.js";
 import { installPageMenu } from "./menu.js";
 
@@ -28,6 +31,7 @@ interface PageOptions {
   readonly client: () => MainDaemonClient | undefined;
   readonly onFailure: (message: string) => void;
   readonly onClosed: () => void;
+  readonly onConditions: (reading: PreviewPlacement & PreviewConditions) => void;
   readonly onChord: (chord: PreviewChord) => void;
 }
 
@@ -48,7 +52,12 @@ export class HostedPage {
   #relayed: PreviewInputMessageId | undefined;
   #closed = false;
   #frozen = false;
+  #motion = false;
+  #marking = false;
   #capture = 0;
+  #dock: Rectangle | undefined;
+  #stopDock: (() => void) | undefined;
+  #detached = false;
   readonly #keys = new PageKeys();
   readonly ready: Promise<void>;
 
@@ -62,7 +71,8 @@ export class HostedPage {
       pageId,
       client,
       onFailure,
-      bounds: () => this.#view.getBounds(),
+      bounds: () => this.#pageBounds(),
+      onConditions: () => this.#conditions(),
       onInput: (id) => {
         this.#relayed = String(id) as PreviewInputMessageId;
       },
@@ -114,10 +124,30 @@ export class HostedPage {
     });
     contents.on("devtools-opened", () => {
       const tools = contents.devToolsWebContents;
-      if (tools)
-        this.#keys.listenToTools(tools, () => {
-          this.toggleTools();
-        });
+      if (!tools) return;
+      this.#keys.listenToTools(tools, () => this.toggleTools());
+      if (this.#detached) return;
+      this.#stopDock?.();
+      this.#stopDock = observeDock(
+        tools,
+        (bounds) => {
+          this.#dock = bounds;
+          this.debugger.refit();
+        },
+        () => {
+          if (this.#closed || !contents.isDevToolsOpened()) return;
+          this.#detached = true;
+          onFailure("Couldn’t measure the docked tools. Opening them in a separate window.");
+          contents.closeDevTools();
+          contents.openDevTools({ mode: "detach" });
+        },
+      );
+    });
+    contents.on("devtools-closed", () => {
+      this.#stopDock?.();
+      this.#stopDock = undefined;
+      this.#dock = undefined;
+      if (!this.#closed) this.debugger.refit();
     });
     contents.once("destroyed", () => {
       if (this.#closed) return;
@@ -177,6 +207,32 @@ export class HostedPage {
     );
   }
 
+  #pageBounds(): Rectangle {
+    const { width, height } = this.#view.getBounds();
+    const dock = this.#dock;
+    if (!dock) return { x: 0, y: 0, width, height };
+    const x = Math.max(0, Math.min(width - 1, dock.x));
+    const y = Math.max(0, Math.min(height - 1, dock.y));
+    return {
+      x,
+      y,
+      width: Math.min(width - x, dock.width),
+      height: Math.min(height - y, dock.height),
+    };
+  }
+
+  #conditions(): void {
+    if (!this.#placement) return;
+    const { windowId, paneId, sessionId, pageId } = this.#placement.address;
+    this.#options.onConditions({
+      windowId,
+      paneId,
+      sessionId,
+      pageId,
+      ...this.debugger.conditions,
+    });
+  }
+
   public place(placement: Placement): void {
     const { window, document, address } = placement;
     if (this.#placement?.window !== window) {
@@ -189,23 +245,31 @@ export class HostedPage {
       document.once("destroyed", this.release);
     }
     this.#placement = placement;
-    if (address.bindings) this.#keys.update(address.bindings);
+    if (address.bindings) {
+      this.#keys.update(address.bindings);
+      this.#conditions();
+    }
+    if (this.#motion && this.#frozen) return;
     const factor = document.getZoomFactor();
     const clip = rounded(address.visible ?? address.bounds, factor);
     const bounds = rounded(address.bounds, factor);
     this.#clip.setVisible(address.visible !== null && !this.#frozen);
     this.#clip.setBounds(clip);
+    const priorBounds = this.#view.getBounds();
     this.#view.setBounds({ ...bounds, x: bounds.x - clip.x, y: bounds.y - clip.y });
     this.#view.setVisible(address.visible !== null && !this.#frozen);
     if (this.contents.getZoomFactor() !== address.zoomFactor)
       this.contents.setZoomFactor(address.zoomFactor);
-    this.debugger.refit();
+    if (priorBounds.width !== bounds.width || priorBounds.height !== bounds.height)
+      this.debugger.refit();
   }
 
   public readonly release = (): void => {
     const prior = this.#placement;
     if (!prior) return;
     this.#placement = undefined;
+    this.#motion = false;
+    this.#marking = false;
     this.#capture++;
     this.#frozen = false;
     const { window, document } = prior;
@@ -220,14 +284,19 @@ export class HostedPage {
 
   public toggleTools(): void {
     if (this.contents.isDevToolsOpened()) this.contents.closeDevTools();
-    else this.contents.openDevTools({ mode: "bottom" });
+    else this.contents.openDevTools({ mode: this.#detached ? "detach" : "bottom" });
   }
 
   public async capture(forMarks: boolean): Promise<PreviewPicture | undefined> {
+    if (!forMarks && (this.#frozen || this.#marking)) return undefined;
+    this.#motion = !forMarks;
+    this.#marking = forMarks;
     const sequence = ++this.#capture;
     const placement = this.#placement;
     if (!placement || this.#closed || placement.address.visible === null) return undefined;
-    const tools = this.contents.devToolsWebContents;
+    const tools = this.#dock === undefined ? undefined : this.contents.devToolsWebContents;
+    const part = this.#pageBounds();
+    const bounds = this.#view.getBounds();
     const [page, inspector] = await Promise.all([
       this.contents.capturePage(),
       tools?.capturePage().catch((error: unknown) => {
@@ -240,20 +309,19 @@ export class HostedPage {
       return undefined;
     if (page.isEmpty()) throw new Error("The page hasn’t painted yet.");
     const size = page.getSize();
-    const bounds = this.#view.getBounds();
     const zoom = this.contents.getZoomFactor();
     const image = page.toPNG();
     const docked =
       inspector !== undefined &&
       !inspector.isEmpty() &&
-      (size.height < bounds.height || size.width < bounds.width);
+      (part.height < bounds.height || part.width < bounds.width);
     const viewport = {
-      x: 0,
-      y: 0,
-      width: size.width / bounds.width,
-      height: size.height / bounds.height,
+      x: part.x / bounds.width,
+      y: part.y / bounds.height,
+      width: part.width / bounds.width,
+      height: part.height / bounds.height,
     };
-    this.hold();
+    this.hold(!forMarks);
     return {
       image,
       width: size.width / zoom,
@@ -263,13 +331,23 @@ export class HostedPage {
     };
   }
 
-  public hold(): void {
+  public hold(motion = false): void {
+    this.#capture++;
+    this.#motion = motion;
+    this.#marking = !motion;
     this.#frozen = true;
     this.#view.setVisible(false);
     this.#clip.setVisible(false);
   }
 
+  /** A completed drag must never resume a page held for marking. */
+  public resumeMotion(): void {
+    if (this.#motion) this.resume();
+  }
+
   public resume(): void {
+    this.#motion = false;
+    this.#marking = false;
     this.#capture++;
     this.#frozen = false;
     if (this.#placement) this.place(this.#placement);
@@ -279,6 +357,7 @@ export class HostedPage {
     if (this.#closed) return;
     this.#closed = true;
     this.release();
+    this.#stopDock?.();
     this.debugger.disconnect();
     if (this.#signIn && !this.#signIn.isDestroyed()) this.#signIn.destroy();
     if (!this.contents.isDestroyed()) this.contents.close({ waitForBeforeUnload: false });

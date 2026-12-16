@@ -582,7 +582,7 @@ pub struct ProviderHookError {
     pub message: ComposedText,
 }
 
-/// One folder's hooks, with the errors and warnings the provider reported for it.
+/// One folder's hooks, provider errors and warnings, including notes on unreadable rows.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ProviderHookSource {
@@ -592,7 +592,7 @@ pub struct ProviderHookSource {
     pub hooks: Vec<SessionProviderHook>,
     /// The errors reported for it.
     pub errors: Vec<ProviderHookError>,
-    /// The warnings reported for it.
+    /// Provider warnings and any rows the driver could not read.
     pub warnings: Vec<ComposedText>,
 }
 

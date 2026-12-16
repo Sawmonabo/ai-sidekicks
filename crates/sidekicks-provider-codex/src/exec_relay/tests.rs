@@ -111,7 +111,11 @@ impl FakeExecutor {
 async fn initialized_executor() -> (Arc<CodexExecutor>, FakeExecutor) {
     let (input, sent) = tokio::io::duplex(1 << 16);
     let (output, read) = tokio::io::duplex(1 << 16);
-    let executor = CodexExecutor::over(read, input, Some(this_process()));
+    let executor = CodexExecutor::over(
+        read,
+        input,
+        Some(super::executor::ExecutorProcess::Local(this_process())),
+    );
     let mut fake = FakeExecutor {
         sent: BufReader::new(sent).lines(),
         output,

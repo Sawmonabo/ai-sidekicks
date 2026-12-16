@@ -2,8 +2,10 @@
 //! hooks, and to apply the session's `Auto memory` switch.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use serde_json::{Map, Value};
+use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 
@@ -35,9 +37,13 @@ pub struct InspectedSession {
 pub struct UpdateAutoMemoryParams {
     /// The session the switch belongs to.
     pub session: InspectedSession,
-    /// Whether the switch is turned on.
+    /// Lead whose transcript receives notices about a managed setting.
+    pub agent_id: AgentId,
+    /// The switch the person requested.
     pub is_enabled: bool,
+    /// Restore the previous setting after a store failure, including an unset switch.
+    pub is_rollback: bool,
     /// Every conversation the session opened on this provider, newest first, the ones it left
     /// included, each with the recovery data that names the home holding it.
-    pub conversations: Vec<SessionConversation>,
+    pub conversations: Arc<[SessionConversation]>,
 }

@@ -21,6 +21,7 @@ use sidekicks_contracts::agent::definition::binding::AgentProviderBinding;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::plan::PlanHandOffStep;
 use sidekicks_contracts::project::{ProjectId, ProjectState};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -44,7 +45,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::settle_all::settle_all;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
-use sidekicks_store::database::stored_column::{closed_word, text_column};
+use sidekicks_store::database::stored_column::{closed_word, place_column, text_column};
 use sidekicks_store::events::session::appender::{SessionEventDraft, SessionEventLinkage};
 use sidekicks_workspace::clone::service::CloneAttachedListener;
 use sidekicks_workspace::schema::MountOrigin;
@@ -138,7 +139,7 @@ fn never_born_sql(session_id_sql: &str) -> String {
 // its planning chat's `sessions` row, which a chat never born lacks.
 static SELECT_UNBORN_CHATS_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT mount.managed_session_id FROM repo_mounts AS mount
+        "SELECT mount.managed_session_id, mount.place FROM repo_mounts AS mount
   WHERE mount.origin = '{managed}' AND {}
     AND NOT EXISTS (SELECT 1 FROM managed_folder_holds AS hold
                      WHERE hold.repo_mount_id = mount.id
@@ -272,9 +273,9 @@ impl SessionCreation {
     /// the next start or a retry of its create.
     pub async fn finish_stopped_creates(&self) -> Result<(), SessionCreateError> {
         let mut outcomes = Vec::new();
-        for session_id in self.read_unborn_chats().await? {
+        for (session_id, place) in self.read_unborn_chats().await? {
             outcomes.push(
-                self.remove_unborn_chat_workspace(session_id)
+                self.remove_unborn_chat_workspace(session_id, place.as_ref())
                     .await
                     .map_err(|failure| finish_failure(session_id, failure)),
             );
@@ -502,13 +503,14 @@ impl SessionCreation {
     async fn remove_unborn_chat_workspace(
         &self,
         session_id: SessionId,
+        place: Option<&Place>,
     ) -> Result<(), SessionCreateError> {
         if lock(&self.chats_being_created).contains(&session_id)
             || !self.is_never_born(session_id).await?
         {
             return Ok(());
         }
-        self.managed_workspaces.delete(session_id).await?;
+        self.managed_workspaces.delete(session_id, place).await?;
         Ok(())
     }
 
@@ -585,12 +587,19 @@ impl SessionCreation {
             .await
     }
 
-    async fn read_unborn_chats(&self) -> Result<Vec<SessionId>, SessionCreateError> {
+    async fn read_unborn_chats(
+        &self,
+    ) -> Result<Vec<(SessionId, Option<Place>)>, SessionCreateError> {
         self.reads
             .read(ReadLength::Short, move |connection| {
                 Ok(connection
                     .prepare_cached(&SELECT_UNBORN_CHATS_SQL)?
-                    .query_map([], |row| text_column(row, 0, |text| SessionId::new(&text)))?
+                    .query_map([], |row| {
+                        Ok((
+                            text_column(row, 0, |text| SessionId::new(&text))?,
+                            place_column(row, 1)?,
+                        ))
+                    })?
                     .collect::<rusqlite::Result<Vec<_>>>()?)
             })
             .await

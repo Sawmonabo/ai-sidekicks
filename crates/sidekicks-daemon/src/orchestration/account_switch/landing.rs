@@ -98,6 +98,7 @@ impl AccountSwitch {
             &SessionEvent::SessionNoticePosted(SessionNoticePostedPayload::Notice(
                 SessionNotice::LevelUnavailable {
                     session_id,
+                    provider: binding.provider_name.clone(),
                     level: PermissionLevel::Reviewed,
                 },
             )),

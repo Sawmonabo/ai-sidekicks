@@ -129,10 +129,11 @@ impl CodexServiceRegistry {
     /// Codex folder, among the waits every read of a stored turn there reads.
     pub(crate) fn wait_on_stored_turn(
         self: &Arc<Self>,
+        service: &CodexService,
         thread_id: &str,
         turn_id: &str,
     ) -> StoredTurnWait {
-        let folder = self.homes.terminal_reach_home().codex_home;
+        let folder = service.home().codex_home.clone();
         let (reading, receiver) = watch::channel(None);
         let mut waits = lock(&self.stored_turn_waits);
         let folder_waits = waits.folders.entry(folder.clone()).or_default();
@@ -184,11 +185,16 @@ impl CodexServiceRegistry {
             })
             .await;
         let folder = hold.key().codex_home.clone();
-        let is_reached = folder == self.homes.terminal_reach_home().codex_home;
+        let reached = self
+            .home_service(&folder)
+            .filter(|service| service.home().kind == CodexHomeKind::PersonalFolder);
         let mut service = None;
         let mut connection = None;
-        if is_reached {
-            let started = match self.transient_service(hold) {
+        if let Some(reached) = &reached {
+            let guest = reached.dependencies().guest.as_ref();
+            let linux_home = guest.map(|guest| super::personal_folder(guest));
+            let started = match self.transient_service(hold, guest.zip(linux_home.as_deref()), None)
+            {
                 Ok(made) => {
                     let started = self.start_transient(made.service()).await;
                     let made_connection = started.and_then(|()| made.service().connection());
@@ -208,7 +214,7 @@ impl CodexServiceRegistry {
         }
         let (read, reports, turns) = self.list_stored_turns(&folder);
         let outcomes = join_all(turns.iter().map(|turn| async {
-            if !is_reached {
+            if reached.is_none() {
                 return StoredTurnOutcome::Unreachable;
             }
             read_stored_turn(connection.as_deref(), turn).await
@@ -228,7 +234,7 @@ impl CodexServiceRegistry {
     // Starts the read that lists `folder`'s turns: its place among the folder's reads, the report
     // count of the service on the folder taken now, and every turn waited on there now.
     fn list_stored_turns(&self, folder: &Path) -> (u64, Option<ServiceReports>, Vec<WaitedTurn>) {
-        let reports = self.terminal_home_service().map(|service| ServiceReports {
+        let reports = self.home_service(folder).map(|service| ServiceReports {
             service: Arc::downgrade(&service),
             count: service.unanswered_reports(),
         });

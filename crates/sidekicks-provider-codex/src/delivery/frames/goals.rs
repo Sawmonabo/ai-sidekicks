@@ -107,6 +107,7 @@ fn read_goal_update(
         agent_id: record.lead_agent_id,
         goal: SessionGoal { text },
         status: session_goal_status(status),
+        replaced: false,
         reason: None,
     })
 }

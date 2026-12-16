@@ -39,6 +39,7 @@ const paneAction: z.ZodMiniType<PreviewPaneAction> = z.strictObject({
     "fill",
     "freeze",
     "motion",
+    "resumeMotion",
     "hold",
     "resume",
     "release",

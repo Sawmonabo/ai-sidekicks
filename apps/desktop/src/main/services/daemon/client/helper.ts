@@ -109,7 +109,7 @@ export function serveClientHelper(
 /** Where the service's status file is, or why this system has none. */
 function statusFileOf(addon: ClientHelperAddon): { path: string } | { error: string } {
   try {
-    return { path: addon.daemonStatusFilePath() };
+    return { path: addon.instance.daemonStatusFilePath() };
   } catch (failure) {
     return { error: describeFailure(failure) };
   }
@@ -270,12 +270,12 @@ class ClientHelper {
       }
     };
     const connected = await (waitsForStart
-      ? this.#addon.waitForDaemon(presentsToken, onState, (details) => {
+      ? this.#addon.instance.waitForDaemon(presentsToken, onState, (details) => {
           if (isCurrent()) {
             this.#parentPort.postMessage({ kind: "link.repairing", details });
           }
         })
-      : this.#addon.connect(presentsToken, onState));
+      : this.#addon.instance.connect(presentsToken, onState));
     if (!isCurrent()) {
       // Main closed the link while this connect ran: its client goes unused.
       await connected.client?.close();

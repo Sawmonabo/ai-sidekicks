@@ -11,7 +11,7 @@ use sidekicks_contracts::machine::settings::ProviderRowValues;
 use sidekicks_contracts::mcp::server::config::McpServerConfigInput;
 use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerName, McpWritableBindingRef};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
-use sidekicks_contracts::provider::declaration::{ProviderRow, ProviderSessionOption};
+use sidekicks_contracts::provider::declaration::ProviderSessionOption;
 use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, ProviderModel};
 use sidekicks_contracts::provider::driver::commands::ProviderCommandBindingGroup;
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
@@ -19,6 +19,9 @@ use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
 use sidekicks_contracts::run::queue::QueuedSkillPick;
 use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::inspector::{
+    SessionAutoMemoryUpdateResponse, SessionHookListResponse, SessionMemoryReadResponse,
+};
 use sidekicks_contracts::wire::text::{FreeFormText, NonEmptyText};
 use sidekicks_provider::cloud::ProviderCloudTasks;
 use sidekicks_provider::command::channel::stop::StoppedCommandParties;
@@ -30,10 +33,13 @@ use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::account::ProviderAccountLegs;
 use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::generation::{
+    GenerationLimits, GenerationReply, GenerationRequest, GenerationTarget,
+};
 use sidekicks_provider::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
 use sidekicks_provider::driver::contract::params_and_results::{
-    ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, LeadBindingCheckParams,
-    LeadReadParams, ListModelsParams, ListModesParams, ListProviderCommandsParams, ObservedBinding,
+    CompactContextParams, GetCapabilitiesResult, LeadBindingCheckParams, LeadReadParams,
+    ListModelsParams, ListModesParams, ListProviderCommandsParams, ObservedBinding,
     ProviderCommandsSubscription, ProviderReportedLevel, RespondToRequestParams,
     SessionProcessState, StandaloneTerminalSession, StartRunParams,
 };
@@ -68,15 +74,16 @@ use sidekicks_provider::driver::run_control::{
     TakenMessages, WithdrawQueuedMessageParams, WithdrawQueuedMessageResult,
 };
 use sidekicks_provider::driver::session_control::{
-    AnswerSessionCommandParams, AskSideQuestionParams, ClearSessionGoalParams, CloseSessionParams,
-    CreateSessionParams, DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult,
-    EndKeptTurnsParams, ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding,
-    MoveSessionToForkParams, MoveSessionToForkResult, NameSessionParams, ProviderBuildChange,
-    ProviderCommandsListener, ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams,
-    RevokeRuleParams, SetSessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
+    AnswerSessionCommandParams, AskSideQuestionParams, CloseSessionParams, CreateSessionParams,
+    DriverGoalResult, DriverHandoverBriefResult, DriverResumeResult, EndKeptTurnsParams,
+    ExportHandoverBriefParams, ForkSessionParams, KeptTurnsEnding, MoveSessionToForkParams,
+    MoveSessionToForkResult, NameSessionParams, ProviderBuildChange, ProviderCommandsListener,
+    ProviderSessionHandle, PurgeSessionParams, ResumeSessionParams, RevokeRuleParams,
+    SessionGoalTarget, SetSessionGoalParams, SettleHeldToolCallsParams, StartingLevel,
     StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
     UpdateSessionModeParams,
 };
+use sidekicks_provider::driver::session_inspector::{InspectedSession, UpdateAutoMemoryParams};
 use sidekicks_provider::driver::session_messages::{
     SessionMessageDelivery, SessionMessageSent, SessionWaitWording,
 };
@@ -119,6 +126,20 @@ const CLAUDE_MESSAGE_HANDING: MessageHanding = MessageHanding {
 const NO_HELD_TURN_REASON: &str = "Claude Code holds no turn for a safety check.";
 
 impl ProviderDriver for ClaudeDriver {
+    fn generation_limits(
+        &self,
+        target: GenerationTarget,
+    ) -> BoxFuture<'_, Result<GenerationLimits, DriverError>> {
+        self.read_generation_limits(target).boxed()
+    }
+
+    fn generate_text(
+        &self,
+        request: GenerationRequest,
+    ) -> BoxFuture<'_, Result<GenerationReply, DriverError>> {
+        self.run_generation(request).boxed()
+    }
+
     fn cloud_tasks(&self) -> Option<ProviderCloudTasks> {
         Some(ProviderCloudTasks::Sessions(self.sources.clone()))
     }
@@ -133,6 +154,27 @@ impl ProviderDriver for ClaudeDriver {
 
     fn telemetry_export_reader(&self) -> Option<Arc<dyn TelemetryExportReader>> {
         Some(Arc::clone(&self.exports) as _)
+    }
+
+    fn read_session_memory(
+        &self,
+        session: InspectedSession,
+    ) -> BoxFuture<'_, Result<SessionMemoryReadResponse, DriverError>> {
+        async move { self.read_session_memory(&session).await }.boxed()
+    }
+
+    fn list_session_hooks(
+        &self,
+        session: InspectedSession,
+    ) -> BoxFuture<'_, Result<SessionHookListResponse, DriverError>> {
+        async move { self.list_session_hooks(&session).await }.boxed()
+    }
+
+    fn update_auto_memory(
+        &self,
+        params: UpdateAutoMemoryParams,
+    ) -> BoxFuture<'_, Result<SessionAutoMemoryUpdateResponse, DriverError>> {
+        async move { self.update_auto_memory(&params).await }.boxed()
     }
 
     fn create_session(
@@ -416,19 +458,15 @@ impl ProviderDriver for ClaudeDriver {
         &self,
         params: SetSessionGoalParams,
     ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>> {
-        async move {
-            self.send_goal(params.session_id, Some(&params.goal_text))
-                .await
-        }
-        .boxed()
+        async move { self.send_goal(params.target, Some(&params.goal_text)).await }.boxed()
     }
 
     // A goal can be cleared while the lead works or by starting a resting session.
     fn clear_session_goal(
         &self,
-        params: ClearSessionGoalParams,
+        params: SessionGoalTarget,
     ) -> BoxFuture<'_, Result<DriverGoalResult, DriverError>> {
-        self.send_goal(params.session_id, None).boxed()
+        self.send_goal(params, None).boxed()
     }
 
     fn close_session(&self, params: CloseSessionParams) -> BoxFuture<'_, Result<(), DriverError>> {
@@ -669,26 +707,6 @@ impl ProviderDriver for ClaudeDriver {
 
     fn reported_level(&self, session_id: &SessionId) -> Option<ProviderReportedLevel> {
         self.reported_level(*session_id)
-    }
-
-    fn read_rows(
-        &self,
-        app_values: ProviderRowValues,
-    ) -> BoxFuture<'_, Result<Vec<ProviderRow>, DriverError>> {
-        self.read_rows(app_values).boxed()
-    }
-
-    // Both rows follow Claude Code's own values until the app stores one.
-    fn row_defaults(&self) -> ProviderRowValues {
-        ProviderRowValues::default()
-    }
-
-    // Both rows reach sessions started later through the values each start is handed.
-    fn apply_row_value(
-        &self,
-        _params: ApplyRowValueParams,
-    ) -> BoxFuture<'_, Result<(), DriverError>> {
-        ready(Ok(())).boxed()
     }
 
     fn session_options(&self) -> BoxFuture<'_, Result<Vec<ProviderSessionOption>, DriverError>> {

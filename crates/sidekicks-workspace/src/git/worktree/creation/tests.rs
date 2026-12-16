@@ -309,6 +309,7 @@ async fn a_carry_while_another_session_runs_in_the_checkout_is_refused_and_leave
     lock(&fixture.live_runs.answers).extend([
         Vec::new(),
         vec![LiveRunFolder {
+            place: None,
             session_id: running_session_id,
             holder: running_holder,
             folder: fixture.repository.join("nested"),
@@ -487,6 +488,7 @@ async fn an_undo_leaves_a_folder_that_appeared_at_the_name_after_the_free_check(
 pub(super) fn plan_for(fixture: &CreationFixture, tail: &str) -> WorktreeNamePlan {
     WorktreeNamePlan::for_tail(
         WorktreeNameBase {
+            place: None,
             pattern: title_only_pattern(),
             session_short_id: fixture.session_short_id(),
             project_folder: fixture.project_folder(),

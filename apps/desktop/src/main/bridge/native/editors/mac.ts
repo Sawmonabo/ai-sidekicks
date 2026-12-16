@@ -2,12 +2,11 @@
 // one run of `osascript`, says which editors this machine has; a file opens with `open -a`, or at
 // a line through the command the app bundle ships, Xcode's `xed`, or a JetBrains IDE's `--line`.
 
-import { access } from "node:fs/promises";
 import path from "node:path";
 
 import * as z from "zod/mini";
 
-import { isMissingPath } from "#main/services/missing-path.js";
+import { firstExisting } from "./installed.js";
 import type { EditorDefinition, MacLineLaunch } from "#shared/editor-catalog.js";
 import type { EditorLaunch, InstalledEditorLocations, InstalledEditors } from "./installed.js";
 import type { ProgramRunner } from "./program-runner.js";
@@ -118,19 +117,4 @@ async function lineLaunch(
       };
     }
   }
-}
-
-async function firstExisting(candidates: readonly string[]): Promise<string | undefined> {
-  for (const candidate of candidates) {
-    try {
-      await access(candidate);
-      return candidate;
-    } catch (failure) {
-      // Not shipped at this place by this install: the next candidate, or the plain open, follows.
-      if (!isMissingPath(failure)) {
-        throw failure;
-      }
-    }
-  }
-  return undefined;
 }

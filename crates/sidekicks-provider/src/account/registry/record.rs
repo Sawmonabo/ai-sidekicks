@@ -5,6 +5,7 @@
 use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension, Row};
+use sidekicks_contracts::place::{Place, WindowsPlace};
 use sidekicks_contracts::provider::account::record::{
     MemoryImportOutcomeKind, ObservedHealthState, ObservedProviderAccount, ProviderAccount,
     ProviderAccountHealthState, ProviderAccountId, ProviderAccountMemoryImportOutcome,
@@ -13,6 +14,7 @@ use sidekicks_contracts::provider::account::record::{
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::list::UniqueList;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 
@@ -28,7 +30,7 @@ const ACCOUNT_COLUMNS_SQL: &str = "
          wake_for_window_start_enabled, observed_auth_mode, display_label,
          observed_account_email, observed_account_plan, observed_account_org_id,
          observed_account_org_name, logged_in_at, last_refresh_observed_at,
-         memory_import_outcome, memory_import_count, memory_imported_at
+         memory_import_outcome, memory_import_count, memory_imported_at, distribution_homes
     FROM provider_accounts
    WHERE removal_intent = 0";
 
@@ -77,8 +79,7 @@ pub fn query_registered_account(
 impl RegisteredAccount {
     /// The account as `provider.account.*` sends it: an observed health state with its time, or
     /// `indeterminate` with the time where one was observed. No rule of the provider's sign-in
-    /// lifetime is held here, so the re-login estimate is unknown, and no computer place is
-    /// named, so `homePlaces` is absent.
+    /// lifetime is held here, so the re-login estimate is unknown.
     pub fn to_provider_account(&self) -> ProviderAccount {
         macro_rules! account_arm {
             ($arm:ident { $($health:tt)* }) => {
@@ -93,7 +94,11 @@ impl RegisteredAccount {
                     observed_account_org_name: self.observed_identity.org_name.clone(),
                     observed_account_plan: self.observed_identity.plan.clone(),
                     is_default: self.is_default,
-                    home_places: None,
+                    home_places: (!self.distribution_homes.is_empty()).then(|| {
+                        let mut places = vec![Place::Windows(WindowsPlace::Value)];
+                        places.extend(self.distribution_homes.iter().cloned().map(Place::Wsl));
+                        UniqueList::new(places).expect("a home list always starts with Windows")
+                    }),
                     $($health)*
                     observed_auth_mode: self.observed_auth_mode,
                     signed_in_at: self.signed_in_at.clone(),
@@ -145,6 +150,7 @@ fn read_account(row: &Row<'_>) -> rusqlite::Result<RegisteredAccount> {
             ProviderId::new(text).ok_or(StoredValueRefused("provider id"))
         })?,
         credential_home: CredentialHome::from_stored(row.get(2)?),
+        distribution_homes: text_column(row, 22, |value| serde_json::from_str(&value))?,
         credential_generation: super::credential_generation(3, row.get(3)?)?,
         billing_mode: text_column(row, 4, closed_word)?,
         is_default: row.get(5)?,

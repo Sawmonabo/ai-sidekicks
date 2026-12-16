@@ -4,6 +4,7 @@ use std::collections::BTreeSet;
 use std::path::Path;
 
 use aho_corasick::{AhoCorasick, MatchKind};
+use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::skill::{
     SkillListEntry, SkillScanFinding, SkillScanRequest, SkillScanResponse, SkillScanTool,
 };
@@ -15,35 +16,76 @@ use super::SkillLibrary;
 use super::folder::{checked_file, read_chunks};
 use super::name::over_limit;
 use super::refusal::internal;
+use crate::wsl::{self, Descriptors, Work};
 
 impl SkillLibrary {
     /// Computes the warnings for a widening. No result or choice is written.
     pub async fn scan(&self, request: SkillScanRequest) -> Result<SkillScanResponse, HandlerError> {
-        let target = self.providers.descriptor(&request.provider)?;
+        self.providers.descriptor(&request.provider)?;
         let entry = self.entry(request.skill_id)?;
-        let listed = self.list();
+        let place = entry.place.clone();
+        let listed=self.list().skills.iter()
+            .filter(|skill| !skill.orphaned && (skill.place==place ||
+                (skill.project_id.is_none() && skill.origin==sidekicks_contracts::agent::definition::AgentDefinitionOrigin::Ours))
+                && (skill.project_id.is_none() || skill.project_id == entry.project_id))
+            .map(|row|(row.name.clone(),row.call_forms.clone())).collect();
+        wsl::execute(
+            &self.spawner,
+            place.as_ref(),
+            self.descriptors.clone(),
+            Scan {
+                entry,
+                listed,
+                request,
+            },
+        )
+        .await
+    }
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct Scan {
+    request: SkillScanRequest,
+    entry: SkillListEntry,
+    listed: Vec<(
+        FreeFormText<FILE_PATH_MAX_LEN>,
+        sidekicks_contracts::skill::SkillCallForms,
+    )>,
+}
+
+impl Work for Scan {
+    const KIND: wsl::Kind = wsl::Kind::Scan;
+    type Output = SkillScanResponse;
+    async fn run(self, providers: Descriptors) -> Result<Self::Output, HandlerError> {
+        let Self {
+            entry,
+            listed,
+            request,
+        } = self;
+        let target = providers
+            .iter()
+            .copied()
+            .find(|p| p.provider_id() == request.provider)
+            .ok_or_else(|| internal("Missing provider for skill scan"))?;
         let mut vocabulary = Vec::new();
         let mut findings = Vec::new();
         if let Some(details) = over_limit(entry.name.as_str(), &request.provider, target) {
             findings.push(SkillScanFinding::NameTooLong(details));
         }
-        for (provider, _) in self.providers.drivers() {
+        for other in providers {
+            let provider = &other.provider_id();
             if provider == &request.provider {
                 continue;
             }
-            let other = self.providers.descriptor(provider)?;
+
             for &(tool, word) in other.built_in_tools {
                 if !target.built_in_tools.iter().any(|(own, _)| *own == tool) {
                     vocabulary.push((tool.to_owned(), Some(word)));
                 }
             }
-            for skill in listed.skills.iter().filter(|skill| !skill.orphaned) {
-                vocabulary.push((
-                    format!("{}{}", other.skill_call_sigil, skill.name.as_str()),
-                    None,
-                ));
-                if let Some(form) = skill
-                    .call_forms
+            for (name, forms) in &listed {
+                vocabulary.push((format!("{}{}", other.skill_call_sigil, name.as_str()), None));
+                if let Some(form) = forms
                     .as_slice()
                     .iter()
                     .find(|form| form.provider == *provider)

@@ -54,6 +54,9 @@ pub(crate) enum DaemonStopReason {
 /// Why a step of the stop failed; every other step still ran.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum DaemonStopFailure {
+    /// A distribution's server did not stop cleanly.
+    #[error("the WSL server did not stop cleanly")]
+    Wsl(#[source] std::io::Error),
     /// The crash monitor could not be ended, or its socket stayed.
     #[error(transparent)]
     CrashMonitor(#[from] CrashMonitorEndFailure),
@@ -431,7 +434,7 @@ pub(crate) async fn stop_work(
                             "chat watermark",
                             session
                                 .chat_versions
-                                .keep_caught_up(repo.workspaces.whole_since()),
+                                .keep_caught_up(None, repo.workspaces.whole_since()),
                         )
                         .await
                     {
@@ -634,6 +637,10 @@ pub(crate) async fn stop_work(
         {
             failures.push(failure);
         }
+    }
+    // Guest files and git remain available until the last capture and workspace work settle.
+    if let Err(error) = sidekicks_platforms::wsl::stop(&process.spawner, remaining()).await {
+        failures.push(DaemonStopFailure::Wsl(error));
     }
     // After the workspace work, whose start pass hands a stop's hand-offs to the create's port.
     drop(process.plan_hand_off.take());

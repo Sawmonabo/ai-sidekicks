@@ -241,7 +241,7 @@ impl LostFolderCheck {
         if workspace.state == WorkspaceState::Preparing && workspace.fs_root.is_some() {
             return Ok(());
         }
-        if probe_filesystem_path(&root, workspace.place.as_ref())
+        if probe_filesystem_path(&self.git, &root, workspace.place.as_ref())
             .await
             .is_reachable
         {
@@ -272,7 +272,7 @@ impl LostFolderCheck {
         let project_folder = match project_folder {
             Some(folder) => {
                 if folder == root
-                    || !probe_filesystem_path(&folder, workspace.place.as_ref())
+                    || !probe_filesystem_path(&self.git, &folder, workspace.place.as_ref())
                         .await
                         .is_reachable
                 {

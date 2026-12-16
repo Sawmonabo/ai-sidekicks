@@ -22,7 +22,7 @@ function matches(bindings: readonly KeybindingPress[], press: Press): boolean {
   const keyboard = {
     ...press,
     getModifierState: (key: string) => modifiers[key] === true,
-  } as KeyboardEvent;
+  } as Parameters<typeof matchKeybindingPress>[0];
   return bindings.some((binding) => matchKeybindingPress(keyboard, binding));
 }
 

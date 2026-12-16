@@ -59,6 +59,7 @@ struct ComposedRoleFile {
 /// file-system failure fails as an internal driver error.
 pub(crate) async fn write_codex_helper_roles(
     roles_folder: &Path,
+    guest: Option<(&sidekicks_provider::wsl::GuestHome, &Path)>,
     session_id: SessionId,
     definitions: &[SubagentDefinition],
 ) -> Result<Vec<CodexHelperRole>, DriverError> {
@@ -91,13 +92,25 @@ pub(crate) async fn write_codex_helper_roles(
     let kept: HashSet<String> = file_names.iter().cloned().collect();
     let folder = session_folder.clone();
     run_blocking(move || remove_stale_entries(&folder, &kept)).await?;
+    let session_folder = match guest {
+        Some((guest, data)) => guest
+            .mounted_path(data, &session_folder)
+            .map_err(|error| DriverError::Internal(Box::new(error)))?,
+        None => session_folder,
+    };
     Ok(definitions
         .iter()
         .zip(file_names)
         .map(|(definition, file_name)| CodexHelperRole {
             name: definition.name.clone(),
             description: definition.description.clone(),
-            config_file: session_folder.join(file_name),
+            config_file: if guest.is_some() {
+                sidekicks_platforms::PathRules::NATIVE
+                    .posix_form(&session_folder.join(file_name))
+                    .into()
+            } else {
+                session_folder.join(file_name)
+            },
         })
         .collect())
 }

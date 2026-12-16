@@ -17,8 +17,9 @@ use super::{
     OpenPrompt, PromptAnswer, RowWrapper, RunningCommandSets, UnpairedWrapper, WrapperCommand,
     WrapperExit, WrapperFacts, is_channel_row, row_runs,
 };
+use crate::command::channel::PartyId;
+use crate::command::channel::endpoint::CommandEndpoint;
 use crate::command::channel::stop::{COMMAND_STOP_WAIT, StoppedCommandParties};
-use crate::command::channel::{CommandChannel, PartyId};
 use crate::command::waiting_checks::WaitingState;
 
 impl RunningCommandSets {
@@ -161,7 +162,7 @@ impl RunningCommandSets {
         &self,
         session_id: SessionId,
         apart_run: Option<RunId>,
-        channel: &Arc<CommandChannel>,
+        channel: &Arc<CommandEndpoint>,
     ) {
         self.lock()
             .entry(session_id)
@@ -193,7 +194,7 @@ impl RunningCommandSets {
         &self,
         session_id: SessionId,
         command_id: &CommandId,
-    ) -> Option<(Arc<CommandChannel>, PartyId)> {
+    ) -> Option<(Arc<CommandEndpoint>, PartyId)> {
         let sessions = self.lock();
         let commands = sessions.get(&session_id)?;
         let row = commands.row(command_id)?;
@@ -230,14 +231,13 @@ impl RunningCommandSets {
                 commands.run_channel(run)
             })
         };
-        let Some((parties, channel)) =
-            channel.and_then(|channel| Some((channel.read_command_parties(party)?, channel)))
-        else {
+        let Some(channel) = channel else {
             return Ok(StoppedCommandParties::default());
         };
-        channel
-            .stop_command_parties(parties, COMMAND_STOP_WAIT)
-            .await
+        match channel.prepare_stop(party).await? {
+            Some(parties) => parties.stop(COMMAND_STOP_WAIT).await,
+            None => Ok(StoppedCommandParties::default()),
+        }
     }
 
     /// Forgets the wrapper `party`, whose command ended or whose process did, so a later process

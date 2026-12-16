@@ -29,6 +29,7 @@ CREATE UNIQUE INDEX skill_folder ON skill_records(coalesce(place, ''), source_pa
 
 CREATE TABLE skill_writes (
   id TEXT NOT NULL PRIMARY KEY,
+  place TEXT,
   operation TEXT NOT NULL CHECK(json_valid(operation)),
   committed INTEGER NOT NULL DEFAULT 0 CHECK(committed IN (0, 1))
 ) STRICT;";

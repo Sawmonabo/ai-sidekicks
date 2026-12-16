@@ -26,18 +26,17 @@ use sidekicks_ipc::registry::{
 };
 use sidekicks_session::run::agent::{RunAgentReadError, RunAgentReader};
 use sidekicks_session::run::checkout::read_run_checkout;
-use sidekicks_store::data_folder::{session_storage_folder, workflow_run_folder};
+use sidekicks_store::data_folder::workflow_run_folder;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::stored_column::text_column;
 use sidekicks_workflow::runs::files::read_step_files;
 use sidekicks_workspace::git::diff::branch::{BranchPair, local_branches, read_branch};
-use sidekicks_workspace::git::diff::working::read_changes;
+use sidekicks_workspace::git::diff::working::{PlainCapture, read_changes};
 use sidekicks_workspace::git::diff::{DiffError, FilePatch};
 use sidekicks_workspace::git::process::GitRunner;
 use sidekicks_workspace::git::process::hosting::{GitHosting, HostingError};
-use sidekicks_workspace::git::turn_snapshot::capture_folder::plain_capture_folder;
 use sidekicks_workspace::git::turn_snapshot::retention::RunContextKey;
 use sidekicks_workspace::git::turn_snapshot::service::TurnSnapshotService;
 use sidekicks_workspace::git::turn_snapshot::service::run_refs::RunDiffError;
@@ -167,15 +166,20 @@ impl Review {
         let plain = repository.vcs_type == VcsType::None;
         let (head, base, commits, patches) = match request {
             GitDiffReadRequest::Changes { .. } => {
-                let plain_folder = plain.then(|| {
-                    plain_capture_folder(
-                        &session_storage_folder(&self.data_folder, &session_id),
-                        repository.lineage_id,
-                    )
-                });
-                let (base, changes) =
-                    read_changes(&self.git, place, root, plain_folder.as_deref()).await?;
-                ("Working folder".to_owned(), base, None, changes)
+                let capture = plain.then_some((
+                    self.data_folder.as_path(),
+                    PlainCapture {
+                        session_id,
+                        lineage_id: repository.lineage_id,
+                    },
+                ));
+                let changes = read_changes(&self.git, place, root, capture).await?;
+                (
+                    "Working folder".to_owned(),
+                    changes.base,
+                    None,
+                    changes.files,
+                )
             }
             GitDiffReadRequest::Branch {
                 base, commit_id, ..

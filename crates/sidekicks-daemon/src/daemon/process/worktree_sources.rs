@@ -8,6 +8,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use sidekicks_contracts::machine::settings::BranchNamePattern;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::ProjectSetup;
 use sidekicks_contracts::repo::mount::RepoMountId;
 use sidekicks_contracts::session::id::SessionId;
@@ -50,8 +51,8 @@ pub(crate) struct WorktreeSources {
     pub(crate) worktrees: Arc<WorktreeService>,
     /// The machine's settings: its branch-name pattern and its `Every project` rows.
     pub(crate) settings: Arc<dyn MachineSettingsReader>,
-    /// The login shell's environment captured at the start, which every command starts from.
-    pub(crate) base_environment: Arc<[(String, String)]>,
+    /// The current login environment, which every command starts from.
+    pub(crate) base_environment: sidekicks_platforms::LoginEnvironment,
     /// The names no environment row may set.
     pub(crate) reserved_names: Arc<ReservedEnvironmentNames>,
 }
@@ -164,6 +165,7 @@ impl WorktreeSetupSources for WorktreeSources {
     fn read_command_environment<'a>(
         &'a self,
         worktree_id: &'a WorktreeId,
+        place: Option<&'a Place>,
     ) -> BoxFuture<'a, Result<Vec<(String, String)>, WorktreeSetupError>> {
         async move {
             let project = self.read_worktree_project(*worktree_id).await?;
@@ -172,12 +174,21 @@ impl WorktreeSetupSources for WorktreeSources {
                 .read_machine_settings()
                 .await
                 .map_err(WorktreeSetupError::Read)?;
+            // A distribution layers the project's own rows over its own login environment.
+            let native;
+            let (base, rules) = match place {
+                Some(Place::Wsl(_)) => (&[][..], PathRules::Posix),
+                Some(Place::Windows(_)) | None => {
+                    native = self.base_environment.snapshot();
+                    (native.as_ref(), PathRules::NATIVE)
+                }
+            };
             Ok(build_project_command_environment(&SessionEnvironment {
-                base: &self.base_environment,
+                base,
                 every_project_rows: &settings.environment_rows,
                 project_rows: &project.environment_rows,
                 reserved_names: &self.reserved_names,
-                rules: PathRules::NATIVE,
+                rules,
             }))
         }
         .boxed()

@@ -10,6 +10,7 @@ import type {
 } from "../artifacts/attachment-reference.js";
 import type { CloudTaskLink } from "../cloud.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
+import type { WslPlace } from "../place.js";
 import type { PlanId } from "../plan.js";
 import type { CompactionNotApplied } from "../provider/driver/compaction.js";
 import type { ProviderId } from "../provider/id.js";
@@ -1379,6 +1380,10 @@ export interface QueuedSkillPick {
    * The skill's folder.
    */
   folderPath: string;
+  /**
+   * The distribution that owns the selected folder. Shared files have no distribution.
+   */
+  place?: WslPlace;
 }
 /**
  * Sends one message to the lead, whether a turn is running or not (`agent.queueItem.create`). A
@@ -1456,6 +1461,20 @@ export interface PlanMessage {
   sourceSessionId?: SessionId;
 }
 /**
+ * One held answer in the person's message. Its prompt stays visible when the question
+ * has left the loaded window. The answer itself lives only in the message.
+ */
+export interface QuestionAnswerPage {
+  /**
+   * The question as asked.
+   */
+  prompt: string;
+  /**
+   * Newlines within this answer, excluding the separator between answers.
+   */
+  lineBreaks: number;
+}
+/**
  * The `user.message.sent` payload: the person's message as a transcript row, written when the
  * daemon accepts the send. `origin` marks the words a voice call heard, `answers_question_id` is
  * the answered mark of the question a message answers, `plan_message` marks a message the daemon
@@ -1503,6 +1522,10 @@ export interface UserMessageSentPayload {
    * The question it answers; absent on every other message.
    */
   answersQuestionId?: QuestionId;
+  /**
+   * The prompts that belong with a held answer. Queued answers quote them in their words.
+   */
+  answerPages?: QuestionAnswerPage[];
   /**
    * The plan it carries out, on a message the daemon sent for a plan's verdict; absent on every
    * other message.
@@ -1820,6 +1843,7 @@ export {
   validateAgentQueueItemSupersededPayload,
   validatePlanMessage,
   validatePlanMessageKind,
+  validateQuestionAnswerPage,
   validateQueueItemDeliveryFailureCause,
   validateQueueItemHandBackReason,
   validateQueueItemId,

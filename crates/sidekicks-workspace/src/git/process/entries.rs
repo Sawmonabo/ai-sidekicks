@@ -5,7 +5,9 @@ use std::process::Stdio;
 
 use sidekicks_contracts::place::Place;
 use sidekicks_platforms::read_bounded_to_end;
+use sidekicks_platforms::wsl::WslStream;
 use sidekicks_std::child_run::end_failed_tree;
+use tokio::io::AsyncWriteExt as _;
 use tokio::io::{AsyncBufReadExt as _, AsyncRead, AsyncReadExt as _, BufReader};
 
 use super::{GitCall, GitError, GitRunner, exited_failure};
@@ -24,19 +26,32 @@ impl GitRunner {
         place: Option<&Place>,
         call: GitCall,
         separator: u8,
-        mut on_entry: impl FnMut(&[u8]),
+        mut on_entry: impl FnMut(&[u8]) + Send,
     ) -> Result<String, GitError> {
         if call.input.is_some() {
             return Err(GitError::NotStartable);
         }
-        let executable = self.executable_for(place)?;
+        if let Some(Place::Wsl(place)) = place {
+            return super::transport::entries(self, place, call, separator, &mut on_entry).await;
+        }
+        self.local_entries(call, separator, EntryTarget::Local(&mut on_entry))
+            .await
+    }
+
+    pub(super) async fn local_entries(
+        &self,
+        call: GitCall,
+        separator: u8,
+        mut on_entry: EntryTarget<'_>,
+    ) -> Result<String, GitError> {
+        let executable = self.local_executable().await?;
         let timeout = call.timeout.map_or(self.limits.timeout, |timeout| {
             timeout.min(self.limits.timeout)
         });
-        let prepared = self.prepare(executable, call).await?;
+        let prepared = self.prepare(&executable, call).await?;
         let mut child = self
             .start_git(
-                executable,
+                &executable,
                 prepared.arguments,
                 prepared.environment,
                 false,
@@ -72,13 +87,18 @@ impl GitRunner {
     }
 }
 
+pub(super) enum EntryTarget<'a> {
+    Local(&'a mut (dyn FnMut(&[u8]) + Send)),
+    Distribution(&'a mut WslStream),
+}
+
 // Hands each `separator`-ended entry of `stream` to `on_entry`, the last one also when git ends it
 // with no separator. Fails with `OutputTooLarge` for an entry past `bound`, else the read's error.
 async fn read_entries(
     stream: impl AsyncRead + Unpin,
     separator: u8,
     bound: usize,
-    on_entry: &mut impl FnMut(&[u8]),
+    on_entry: &mut EntryTarget<'_>,
 ) -> Result<(), GitError> {
     let mut reader = BufReader::new(stream);
     let mut entry = Vec::new();
@@ -97,7 +117,16 @@ async fn read_entries(
         } else if entry.len() > bound {
             return Err(GitError::OutputTooLarge { bound });
         }
-        on_entry(&entry);
+        match on_entry {
+            EntryTarget::Local(consume) => consume(&entry),
+            EntryTarget::Distribution(stream) => {
+                stream
+                    .write_u64(entry.len() as u64)
+                    .await
+                    .map_err(GitError::Read)?;
+                stream.write_all(&entry).await.map_err(GitError::Read)?;
+            }
+        }
     }
 }
 

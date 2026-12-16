@@ -143,7 +143,7 @@ impl CodexDriver {
                     .grants
                     .iter()
                     .find(|grant| &grant.source == pick)
-                    .ok_or_else(|| DriverError::SkillNotListed(pick.clone()))?;
+                    .ok_or_else(|| DriverError::SkillNotListed(Box::new(pick.clone())))?;
                 let expected_plugin = grant
                     .plugin
                     .as_ref()
@@ -163,7 +163,7 @@ impl CodexDriver {
                                     == Some(Path::new(pick.folder_path.as_str())))
                     })
                     .map(|(skill, _)| skill.clone())
-                    .ok_or_else(|| DriverError::SkillNotListed(pick.clone()))
+                    .ok_or_else(|| DriverError::SkillNotListed(Box::new(pick.clone())))
             })
             .collect()
     }

@@ -10,10 +10,14 @@ use std::process::Stdio;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use notify::Watcher;
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::{PROJECT_SETUP_COMMAND_MAX_LEN, ProjectSetup};
 use sidekicks_contracts::repo::workspace::WORKSPACE_LAST_ERROR_MAX_LEN;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
+use sidekicks_contracts::worktree::lifecycle::WorktreeId;
 use sidekicks_contracts::worktree::setup::{
     WORKTREE_SETUP_OUTPUT_MAX_LEN, WorktreeSetupStage, WorktreeSetupStep, WorktreeSetupStepState,
 };
@@ -21,6 +25,7 @@ use sidekicks_platforms::{
     ChildTree, Spawner, async_pipe_reader, read_child_exit, shell_line_command, start_child_tree,
 };
 use sidekicks_std::error_description::describe_error;
+use sidekicks_std::file::real_location::{resolve_real_location, resolve_real_path};
 use sidekicks_std::file::tree_copy::{TreeCopyPolicy, copy_tree};
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
@@ -29,6 +34,10 @@ use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 use tokio_util::task::AbortOnDropHandle;
 
+use super::{
+    MadeWorktree, REMOVED_END_REASON, RunnerShared, SHELL_UNREAD_REASON, STOPPED_END_REASON,
+    distribution,
+};
 use crate::last_error::normalize_workspace_last_error;
 use crate::trust_envelope::{components_equal, is_contained_within};
 
@@ -72,6 +81,7 @@ pub(super) struct CardStep {
 }
 
 /// How a step that ran ended: the failure's words, or none, and the tail of what it printed.
+#[derive(Serialize, Deserialize)]
 pub(super) struct StepOutcome {
     pub(super) error: Option<String>,
     pub(super) output: Option<FreeFormText<WORKTREE_SETUP_OUTPUT_MAX_LEN>>,
@@ -281,6 +291,15 @@ pub(super) async fn copy_setup_file(
     ) else {
         return StepOutcome::failed("The file to copy is outside the repository");
     };
+    // A parent link may leave the checkout even when the written name stays inside it.
+    for (entry, root) in [(&source, repository_root), (&destination, tree)] {
+        let parent = entry.parent().expect("the checked entry is below its root");
+        match tokio::try_join!(resolve_real_location(parent), resolve_real_path(root)) {
+            Ok((parent, root)) if is_contained_within(&parent, &root) => {}
+            Ok(_) => return StepOutcome::failed("The file to copy is outside the repository"),
+            Err(error) => return StepOutcome::failed(describe_error(&error)),
+        }
+    }
     let copied = tokio::task::spawn_blocking(move || {
         copy_tree(&source, &destination, TreeCopyPolicy::KeepExisting, None)
     })
@@ -302,16 +321,16 @@ fn resolve_inside(root: &Path, path: &str) -> Option<PathBuf> {
 /// A setup command under way, kept on its card so a removal or the daemon's stop can end it.
 pub(super) struct RunningCommand {
     end: Mutex<Option<CommandEnd>>,
-    is_end_asked: CancellationToken,
+    pub(super) is_end_asked: CancellationToken,
     ended: watch::Sender<Option<Result<(), Arc<io::Error>>>>,
 }
 
 // Why and how a command is ended: its step's failure, and how long it has after it is asked to
 // stop before every process it started is ended.
-#[derive(Clone, Copy)]
-struct CommandEnd {
-    reason: &'static str,
-    grace: Duration,
+#[derive(Clone, Serialize, Deserialize)]
+pub(super) struct CommandEnd {
+    pub(super) reason: String,
+    pub(super) grace: Duration,
 }
 
 /// Why a setup command could not be ended.
@@ -337,8 +356,10 @@ impl RunningCommand {
         reason: &'static str,
         grace: Duration,
     ) -> Result<(), SetupCommandEndError> {
-        lock(&self.end).get_or_insert(CommandEnd { reason, grace });
-        self.is_end_asked.cancel();
+        self.ask_end(CommandEnd {
+            reason: reason.to_owned(),
+            grace,
+        });
         let mut ended = self.ended.subscribe();
         let outcome = ended
             .wait_for(Option::is_some)
@@ -350,8 +371,13 @@ impl RunningCommand {
             .map_err(SetupCommandEndError)
     }
 
-    fn asked_end(&self) -> Option<CommandEnd> {
-        *lock(&self.end)
+    pub(super) fn ask_end(&self, end: CommandEnd) {
+        lock(&self.end).get_or_insert(end);
+        self.is_end_asked.cancel();
+    }
+
+    pub(super) fn asked_end(&self) -> Option<CommandEnd> {
+        lock(&self.end).clone()
     }
 
     fn finish(&self, outcome: io::Result<()>) {
@@ -376,22 +402,93 @@ enum CommandWait {
     EndAsked,
 }
 
-/// Runs `command` in its tree with standard input empty and its standard output and error read
-/// into one tail; it leads a process tree of its own, so its exit, its time limit and an end each
-/// end every process it started that is still in that tree. Answers how its step ends once the
-/// command has exited and its output has closed or a second has passed, or once it was ended; the
-/// output's reader is dropped then, so a process that left the tree and writes later fails where
-/// the system closes the read end at once.
-pub(super) async fn run_command(
-    command: SetupCommand<'_>,
-    running: &RunningCommand,
-) -> StepOutcome {
-    let outcome = run_started_command(command, running).await;
-    running.finish(outcome.1);
-    outcome.0
+impl<W: Watcher + Send + 'static> RunnerShared<W> {
+    /// Keeps the running command on the card until the owning place has ended its children.
+    pub(super) async fn run_command_step(
+        &self,
+        worktree_id: WorktreeId,
+        card_id: u64,
+        made: &MadeWorktree,
+        line: &str,
+        time_limit: Option<Duration>,
+        tree_key: &Path,
+    ) -> StepOutcome {
+        let environment = match self
+            .deps
+            .sources
+            .read_command_environment(&worktree_id, made.place.as_ref())
+            .await
+        {
+            Ok(environment) => environment,
+            Err(error) => return StepOutcome::failed(describe_error(&error)),
+        };
+        // Kept on the card before it starts, so the stop and a removal reach it from its start.
+        let running = {
+            let mut state = self.lock();
+            if state.is_stopped {
+                return StepOutcome::failed(STOPPED_END_REASON);
+            }
+            if state.closing_folders.is_held_within(tree_key) {
+                return StepOutcome::failed(REMOVED_END_REASON);
+            }
+            let Some(card) = state.held_card(&worktree_id, card_id) else {
+                return StepOutcome::failed(REMOVED_END_REASON);
+            };
+            Arc::clone(card.running_command.insert(Arc::new(RunningCommand::new())))
+        };
+        let (outcome, ended) = match made.place.as_ref() {
+            Some(Place::Wsl(place)) => {
+                let result = distribution::command(
+                    &self.deps.spawner,
+                    place,
+                    &made.tree_path,
+                    line,
+                    time_limit,
+                    &environment,
+                    &running,
+                )
+                .await;
+                match result {
+                    Ok(outcome) => (outcome, Ok(())),
+                    Err(error) => (StepOutcome::failed(describe_error(&error)), Err(error)),
+                }
+            }
+            Some(Place::Windows(_)) | None => match self.command_shell() {
+                Ok(shell) => {
+                    run_started_command(
+                        SetupCommand {
+                            spawner: &self.deps.spawner,
+                            shell,
+                            line,
+                            tree: &made.tree_path,
+                            environment,
+                            time_limit,
+                        },
+                        &running,
+                    )
+                    .await
+                }
+                Err(error) => (
+                    StepOutcome::failed(format!("{SHELL_UNREAD_REASON}: {error}")),
+                    Ok(()),
+                ),
+            },
+        };
+        running.finish(ended);
+        if let Some(card) = self.lock().held_card(&worktree_id, card_id)
+            && card
+                .running_command
+                .as_ref()
+                .is_some_and(|held| Arc::ptr_eq(held, &running))
+        {
+            card.running_command = None;
+        }
+        outcome
+    }
 }
 
-async fn run_started_command(
+/// Runs a command and ends its whole child tree on exit, timeout or cancellation.
+pub(super) async fn run_started_command(
     command: SetupCommand<'_>,
     running: &RunningCommand,
 ) -> (StepOutcome, io::Result<()>) {
@@ -479,7 +576,7 @@ async fn run_started_command(
                 .expect("an end is set before it is asked");
             let ended = end_asked(&mut tree, end.grace, &output_closed).await;
             linger_for_output(&output_closed).await;
-            (take_outcome(Some(end.reason.to_owned()), &output), ended)
+            (take_outcome(Some(end.reason), &output), ended)
         }
     };
     // Drops the output's reader, so a process that left the tree and still holds the output fails

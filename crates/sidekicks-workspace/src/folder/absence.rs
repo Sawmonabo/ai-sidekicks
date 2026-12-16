@@ -5,14 +5,15 @@
 use std::io;
 use std::path::Path;
 
-use sidekicks_std::file::bounded_read::read_within_ceiling;
+use crate::git::process::GitRunner;
+use sidekicks_contracts::place::Place;
 
 /// Whether nothing stands at `folder`: `true` for no entry, `false` for an entry of any kind. Fails
 /// with the read's own failure, a refused read or the read ceiling's `TimedOut`.
-pub(crate) async fn is_folder_gone(folder: &Path) -> io::Result<bool> {
-    match read_within_ceiling(folder, |folder| std::fs::symlink_metadata(folder).map(drop)).await {
-        Ok(()) => Ok(false),
-        Err(failure) if failure.kind() == io::ErrorKind::NotFound => Ok(true),
-        Err(failure) => Err(failure),
-    }
+pub(crate) async fn is_folder_gone(
+    git: &GitRunner,
+    place: Option<&Place>,
+    folder: &Path,
+) -> io::Result<bool> {
+    Ok(crate::wsl::entry_kind(git, place, folder).await?.is_none())
 }

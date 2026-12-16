@@ -11,6 +11,14 @@ use std::io;
 use sidekicks_platforms::{list_user_process_ids, read_process_start};
 use sidekicks_provider::driver::child_records::SPAWN_NONCE_ENVIRONMENT_NAME;
 
+/// Whether an ended shell still has a descendant to consider on a folder close.
+pub(crate) async fn is_carried(nonce: String) -> Result<bool, tokio::task::JoinError> {
+    tokio::task::spawn_blocking(move || {
+        !find_processes_carrying_nonces(&HashSet::from([nonce.as_str()])).is_empty()
+    })
+    .await
+}
+
 /// Reads the environment of each process this user runs, once, and answers which of `nonces`
 /// each carries, by process id; empty where the system shows no other process's environment.
 /// Blocks on the reads; a process or a listing that cannot be read is logged and skipped.

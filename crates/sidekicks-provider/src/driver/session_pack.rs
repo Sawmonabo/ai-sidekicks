@@ -15,7 +15,7 @@ use crate::driver::native_helpers::PackAgent;
 use crate::driver::session_control::SubagentDefinition;
 
 /// A listed skill and the name the target provider uses in its own inventory.
-#[derive(Debug)]
+#[derive(Debug, serde::Serialize, serde::Deserialize)]
 pub struct SkillGrant {
     /// The original folder and name, unchanged across providers.
     pub source: QueuedSkillPick,
@@ -30,7 +30,7 @@ pub struct SkillGrant {
 }
 
 /// The skill block of a shared provider pack. Its files are daemon-owned copies.
-#[derive(Debug, Default)]
+#[derive(Debug, Default, serde::Serialize, serde::Deserialize)]
 pub struct SkillPack {
     /// The local marketplace file for the pack.
     pub marketplace: PathBuf,
@@ -39,6 +39,7 @@ pub struct SkillPack {
     /// The stable location for each origin's plugin, including empty ones.
     pub plugins: BTreeMap<String, PathBuf>,
     /// The installed or reserved plugin IDs, shared across projects on this provider.
+    #[serde(skip)]
     pub installed: Arc<RwLock<BTreeSet<String>>>,
     /// Native folders switched off in the app.
     pub disabled_paths: Vec<PathBuf>,

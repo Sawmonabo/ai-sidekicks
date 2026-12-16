@@ -1,0 +1,162 @@
+//! The interactive command and its pipes. A distribution owns its own stop and kill deadlines.
+
+use std::io;
+use std::path::Path;
+use std::process::Stdio;
+use std::sync::Arc;
+
+use process_wrap::tokio::ChildWrapper;
+use sidekicks_contracts::provider::account::sign_in::ProviderSignInArm;
+use sidekicks_platforms::{
+    ChildEnd, ChildExit, NO_BROWSER_OPENER, can_open_browser, wrap_child_command,
+};
+use sidekicks_provider::child_ending::{ChildEnding, ChildEnds, stop_child};
+use sidekicks_provider::driver::HelperModeServices;
+use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use sidekicks_provider::wsl::{self, GuestCommand};
+use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::time::Instant;
+use tokio_util::task::AbortOnDropHandle;
+
+use super::STOP_GRACE;
+use crate::spawn::command::compose_claude_command;
+
+/// The variable naming the program Claude Code opens its sign-in page with.
+const BROWSER_VARIABLE: &str = "BROWSER";
+
+/// A pipe whose owner may be a local process or the distribution server.
+pub(super) type Output = Box<dyn AsyncRead + Send + Unpin>;
+
+/// The command's standard input for pasted codes.
+pub(super) type Input = Box<dyn AsyncWrite + Send + Unpin>;
+
+/// A child held until its exit, including when its address is refused.
+pub(super) enum SignInChild {
+    /// The daemon owns the child and escalates a failed stop.
+    Native(Box<dyn ChildWrapper>),
+    /// The server owns the child tree for the lifetime of this stream.
+    Guest {
+        ends: Arc<ChildEnds>,
+        exit: AbortOnDropHandle<io::Result<ChildExit>>,
+    },
+}
+
+/// The streams and browser decision of a started sign-in.
+pub(super) struct SignInProcess {
+    pub(super) child: SignInChild,
+    pub(super) input: Input,
+    pub(super) output: Output,
+    pub(super) errors: Output,
+    pub(super) is_browser_opened_by_provider: bool,
+}
+
+impl SignInProcess {
+    /// Runs the provider directly in its own environment. A distribution always leaves opening
+    /// the verification address to the client on Windows.
+    pub(super) async fn start(
+        sources: &HelperModeServices,
+        executable: &ResolvedProviderExecutable,
+        arguments: Vec<String>,
+        working_folder: &Path,
+        arm: ProviderSignInArm,
+    ) -> io::Result<Self> {
+        if let Some(guest) = &executable.guest {
+            let mut environment = executable.environment.clone();
+            environment.retain(|(key, _)| key != BROWSER_VARIABLE);
+            environment.push((BROWSER_VARIABLE.to_owned(), guest.no_browser_opener.clone()));
+            let command = GuestCommand {
+                program: executable.start.program.clone(),
+                environment,
+                arguments,
+                working_folder: working_folder.to_owned(),
+                files: Vec::new(),
+            };
+            let child = wsl::launch(&sources.spawner, &guest.place, command, None).await?;
+            return Ok(Self {
+                child: SignInChild::Guest {
+                    ends: child.ends,
+                    exit: child.exit,
+                },
+                input: Box::new(child.input),
+                output: Box::new(child.output),
+                errors: Box::new(child.error),
+                is_browser_opened_by_provider: false,
+            });
+        }
+        let mut command = compose_claude_command(
+            &executable.start,
+            &arguments,
+            &executable.environment,
+            working_folder,
+        );
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let base = sources.base_environment.snapshot();
+        let daemon_pid = std::process::id();
+        // The browser check reads files and makes a system call, so it runs on the spawner.
+        let (spawned, is_browser_opened_by_provider) = sources
+            .spawner
+            .run(move || {
+                let opens = arm == ProviderSignInArm::Browser && can_open_browser(&base);
+                if !opens {
+                    command.env(BROWSER_VARIABLE, NO_BROWSER_OPENER);
+                }
+                (wrap_child_command(command, daemon_pid).spawn(), opens)
+            })
+            .await?;
+        let mut child = spawned?;
+        Ok(Self {
+            input: Box::new(child.stdin().take().expect("the sign-in's input is piped")),
+            output: Box::new(
+                child
+                    .stdout()
+                    .take()
+                    .expect("the sign-in's output is piped"),
+            ),
+            errors: Box::new(
+                child
+                    .stderr()
+                    .take()
+                    .expect("the sign-in's errors are piped"),
+            ),
+            child: SignInChild::Native(child),
+            is_browser_opened_by_provider,
+        })
+    }
+}
+
+impl SignInChild {
+    /// Whether the command exited successfully. The flow also drains both pipes while waiting.
+    pub(super) async fn wait(&mut self) -> io::Result<bool> {
+        match self {
+            Self::Native(child) => child.wait().await.map(|status| status.success()),
+            Self::Guest { exit, .. } => {
+                let status = exit.await.map_err(io::Error::other)??;
+                Ok(status.signal_number.is_none() && status.exit_code == 0)
+            }
+        }
+    }
+
+    /// Requests the end once. The owner of the process handles escalation.
+    pub(super) fn ask(&mut self, ending: &mut ChildEnding, end: ChildEnd) -> io::Result<()> {
+        match self {
+            Self::Native(child) => ending.ask(&mut **child, end),
+            Self::Guest { ends, .. } => {
+                ends.ask(end);
+                Ok(())
+            }
+        }
+    }
+
+    /// Stops a child whose address never arrived or was refused.
+    pub(super) async fn stop(&mut self) {
+        match self {
+            Self::Native(child) => stop_child(&mut **child, STOP_GRACE).await,
+            Self::Guest { ends, exit } => {
+                let _status = ends.stop_until(exit, Instant::now() + STOP_GRACE).await;
+            }
+        }
+    }
+}

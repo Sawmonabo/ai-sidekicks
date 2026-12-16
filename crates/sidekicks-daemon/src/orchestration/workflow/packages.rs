@@ -28,25 +28,39 @@ const TOOL_OUTPUT_BYTES: usize = 8 * 1024 * 1024;
 
 struct Tools {
     bun: Arc<dyn BunProgram>,
-    configuration: Arc<ConfigurationStore>,
+    configuration: Option<Arc<ConfigurationStore>>,
     records: Arc<dyn DaemonChildRecords>,
     spawner: Spawner,
-    base_environment: Arc<[(String, String)]>,
+    base_environment: sidekicks_platforms::LoginEnvironment,
 }
 
 /// The one package service shared by workflow writes, the run engine and cache controls.
 pub(super) fn code_packages(start: &MethodInputsStart<'_>) -> Arc<CodePackages> {
     let tools = Tools {
         bun: Arc::clone(&start.bun) as _,
-        configuration: Arc::clone(&start.configuration),
+        configuration: Some(Arc::clone(&start.configuration)),
         records: Arc::clone(&start.orphan_guard) as _,
         spawner: start.spawner.clone(),
-        base_environment: Arc::clone(&start.base_environment),
+        base_environment: start.base_environment.clone(),
     };
     Arc::new(CodePackages::new(
         start.data_folder.to_owned(),
         Arc::new(tools),
     ))
+}
+
+/// Uses local package locks and tools. The caller sends its current cache limit per install.
+pub(super) fn guest_packages(
+    services: &sidekicks_provider::driver::command_sandbox::GuestStepServices,
+) -> CodePackages {
+    let tools = Tools {
+        bun: Arc::clone(&services.bun),
+        configuration: None,
+        records: Arc::clone(&services.records),
+        spawner: services.spawner.clone(),
+        base_environment: services.environment.clone(),
+    };
+    CodePackages::new(services.data_folder.clone(), Arc::new(tools))
 }
 
 /// Registers the cache read and clear methods. Fails on duplicate registration.
@@ -74,6 +88,10 @@ pub(super) fn register(
 }
 
 impl PackageTools for Tools {
+    fn host(&self) -> Option<&Spawner> {
+        self.configuration.as_ref().map(|_| &self.spawner)
+    }
+
     fn bun(&self) -> BoxFuture<'_, Result<PathBuf, PortError>> {
         async move {
             Ok(tokio::time::timeout(Duration::from_mins(1), self.bun.bun_program()).await??)
@@ -81,7 +99,10 @@ impl PackageTools for Tools {
     }
 
     fn cache_limit(&self) -> Option<SafeInt<1>> {
-        self.configuration.current().package_cache_limit_bytes
+        self.configuration
+            .as_ref()?
+            .current()
+            .package_cache_limit_bytes
     }
 
     fn run(
@@ -90,7 +111,7 @@ impl PackageTools for Tools {
         cancel: CancellationToken,
     ) -> BoxFuture<'_, Result<ChildTreeOutput, PortError>> {
         async move {
-            for (name, value) in self.base_environment.iter() {
+            for (name, value) in self.base_environment.snapshot().iter() {
                 if ["PATH", "SystemRoot", "COMSPEC", "PATHEXT", "LANG"].iter()
                     .any(|key| name.eq_ignore_ascii_case(key))
                 {

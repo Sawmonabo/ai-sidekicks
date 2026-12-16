@@ -3,7 +3,11 @@
 
 import { ipcRenderer, webFrame, webUtils } from "electron";
 
-import { BRIDGE_CHANNELS, PREVIEW_CHORD_CHANNEL } from "#shared/bridge-channels.js";
+import {
+  BRIDGE_CHANNELS,
+  PREVIEW_CHORD_CHANNEL,
+  PREVIEW_CONDITIONS_CHANNEL,
+} from "#shared/bridge-channels.js";
 import { readLastUsedWindowIdSwitch } from "#shared/window/last-used.js";
 import {
   type ClipboardSnapshot,
@@ -36,6 +40,16 @@ export function createPreloadApi(argv: readonly string[]): PreloadApi {
     ),
     machineSettings: createMachineSettingsBridge(ipcRenderer, subscriptions),
     browser: {
+      onConditions: (listener) => {
+        const deliver = (
+          _event: Electron.IpcRendererEvent,
+          reading: Parameters<typeof listener>[0],
+        ): void => listener(reading);
+        ipcRenderer.on(PREVIEW_CONDITIONS_CHANNEL, deliver);
+        return () => {
+          ipcRenderer.off(PREVIEW_CONDITIONS_CHANNEL, deliver);
+        };
+      },
       onChord: (listener) => {
         const deliver = (
           _event: Electron.IpcRendererEvent,

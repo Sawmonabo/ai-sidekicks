@@ -219,7 +219,7 @@ export function foldAppliedBatch(
       transcriptTail: hasAppended ? liveTailAfter(transcript) : current.transcriptTail,
       lastAdmittedEvents: admittedEvents,
       // Like the register, from the admitted rows, not the transcript they may not join.
-      standingEvents: mergeStandingEvents(current.standingEvents, admittedEvents),
+      standingEvents: mergeStandingEvents(current.standingEvents, admittedEvents, "stream"),
       shape: shapeAfter(current.shape, admittedEvents),
       cursor: dependencies.reconciler.cursor,
       streamAfterCursor,

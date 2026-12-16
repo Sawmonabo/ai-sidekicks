@@ -183,6 +183,32 @@ export interface BrowserSiteDataClearResponse {
   cleared: true;
 }
 /**
+ * An installed Chromium, never fetched.
+ */
+export interface InstalledChromiumReading {
+  /**
+   * Which one.
+   */
+  source: BrowserInstalledChromiumSource;
+  /**
+   * Always `null`: only a fetched Chromium has a fetch time.
+   */
+  fetchedAt: null;
+  /**
+   * Its version.
+   */
+  version: string;
+  /**
+   * Why the headless Chromium cannot start here, or `null`.
+   */
+  cannotStart: BrowserChromiumCannotStart | null;
+  /**
+   * The version a fetch is fetching now, whoever started it, a sign-in included;
+   * absent when no fetch runs.
+   */
+  fetchingVersion?: string;
+}
+/**
  * The fetch started; its progress is a flow row. A fetch asked for during one joins it.
  */
 export interface BrowserChromiumFetchResponse {

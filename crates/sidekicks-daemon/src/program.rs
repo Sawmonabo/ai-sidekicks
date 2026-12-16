@@ -2,7 +2,7 @@
 //! was started by and then from its arguments. A link named for the clone's askpass, the command
 //! wrapper or the command askpass runs that, before any runtime starts; otherwise the first words
 //! choose a helper mode, `shell <daemon pid>`, `console <pid>`, `console input <pid>`, `environment
-//! <marker>`, `index`, `minidump <socket>`, `database copy`, `database restore <backup folder>`,
+//! <marker>`, `wsl [stop <process>]`, `index`, `minidump <socket>`, `database copy`, `database restore <backup folder>`,
 //! `data erase`, `secrets move files|keychain`, `secrets check keychain`, `database shell`,
 //! `ingest measure|draw` or `hook provider --provider <id> --event <event> [--hooks <file>]`.
 //! With no words it runs in the person's login session. `system-service` runs the Mac's system
@@ -93,6 +93,18 @@ pub fn run_daemon_program(run_sqlite_shell: SqliteShell) -> ExitCode {
     let words: Vec<&str> = words.iter().map(String::as_str).collect();
     match words.as_slice() {
         [] => run_service(&ServiceStart::LoginSession),
+        [sidekicks_platforms::wsl::SERVER_MODE] => crate::daemon::wsl::run(),
+        [
+            sidekicks_platforms::wsl::SERVER_MODE,
+            sidekicks_platforms::wsl::STOP_SERVER,
+            record,
+        ] => match sidekicks_platforms::wsl::stop_recorded_server(record) {
+            Ok(()) => ExitCode::SUCCESS,
+            Err(error) => {
+                write_error_line(&format!("The WSL service could not stop: {error}"));
+                ExitCode::FAILURE
+            }
+        },
         [SYSTEM_SERVICE_MODE] => run_service(&ServiceStart::SystemService),
         [SHELL_MODE, daemon_pid] => run_shell_mode(daemon_pid),
         [CONSOLE_MODE, rest @ ..] => run_console_mode(rest),

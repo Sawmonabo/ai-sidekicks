@@ -27,6 +27,9 @@ pub struct ScrollbackRead {
 /// terminal that the screen copy leaves unanswered. Every call runs under the screen's lock while
 /// output is drawn, so none may block or call back into the terminal synchronously.
 pub trait ScreenListener: EventListener + Clone + Send + 'static {
+    /// A PTY serving only bytes leaves the screen to the process receiving them.
+    const KEEPS_SCREEN: bool = true;
+
     /// Reads `output`, the next bytes the screen copy draws, for the questions the screen copy
     /// leaves unanswered, appending to `ends` the offset just past each one in `output`, in order;
     /// a question split across chunks ends in the chunk that completes it.

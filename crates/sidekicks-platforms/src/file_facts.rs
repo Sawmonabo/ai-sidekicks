@@ -11,7 +11,7 @@ pub const FILE_CHANGE_TIMES_MAY_MISS_WRITES: bool = cfg!(target_os = "linux");
 
 /// A file's facts from one read: which entry it is, its size, how many names it has, and when its
 /// contents and its metadata last changed, each time in nanoseconds since the Unix epoch.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(serde::Serialize, serde::Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FileFacts {
     /// Which entry the file is, the link's target when the path names a link.
     pub identity: EntryIdentity,

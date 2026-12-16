@@ -9,8 +9,8 @@ use std::sync::Arc;
 
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
-use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::machine::settings::{ProviderRowValue, ProviderRowValues};
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::declaration::{
     ProviderDeclarationId, ProviderDeclarationText, ProviderPlaceSwitch, ProviderPlaceSwitches,
@@ -21,11 +21,11 @@ use sidekicks_contracts::provider::driver::commands::{
     ProviderCommandBindingGroup, ProviderCommandEntry,
 };
 use sidekicks_contracts::provider::driver::compaction::CompactionAnswer;
+use sidekicks_contracts::provider::settings::ProviderPlaceReading;
 use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::known_names::{KnownNamesParams, ProviderKnownNames};
@@ -33,6 +33,7 @@ use sidekicks_provider::driver::contract::params_and_results::{
     ApplyRowValueParams, CompactContextParams, GetCapabilitiesResult, ListModelsParams,
     ListProviderCommandsParams,
 };
+use sidekicks_provider::driver::contract::settings::ProviderSettings;
 use sidekicks_provider::driver::mcp_server::read::{
     McpServersReadRequest, ProviderMcpServersReading,
 };
@@ -41,6 +42,7 @@ use sidekicks_provider::driver::session_control::{
     AnswerSessionCommandParams, AskSideQuestionParams, RevokeRuleParams, StartingLevel,
     StartingLevelParams, UpdatePermissionLevelParams, UpdateSessionModeParams,
 };
+use sidekicks_provider::installation::same_place;
 
 use super::CodexDriver;
 use crate::DESCRIPTOR;
@@ -259,27 +261,51 @@ impl CodexDriver {
         let Some(project_folder) = &params.project_folder else {
             return Ok(());
         };
-        // The home the service runs on and the rule folders Codex reports there for the folder.
+        let rule = &params.rule;
         let read = |service: Arc<CodexService>| async move {
             let connection = service.connection()?;
-            let cwd = Some(project_folder.as_path());
-            let rule_folders = read_codex_rule_folders(&connection, cwd).await?;
-            Ok::<_, DriverError>((service.home().codex_home.clone(), rule_folders))
+            let rule_folders =
+                read_codex_rule_folders(&connection, Some(project_folder.as_path())).await?;
+            if let Some(guest) = &service.dependencies().guest {
+                return crate::rules::settings::ProjectEdit::Revoke {
+                    rule_folders,
+                    project_folder: project_folder.clone(),
+                    rule: rule.clone(),
+                }
+                .send(&service, guest)
+                .await;
+            }
+            self.project_rules
+                .revoke(
+                    &rule_folders,
+                    &service.home().codex_home,
+                    project_folder,
+                    rule,
+                )
+                .await
+                .map_err(|error| DriverError::Internal(Box::new(error)))
         };
-        let (codex_home, rule_folders) =
-            if let Some(conversation) = self.sessions.views.conversation(params.session_id) {
-                read(conversation.service).await?
-            } else {
-                let Some(leg) = self.read_session_leg(params.session_id).await? else {
-                    return Ok(());
-                };
-                let account = &leg.spawn_config.provider_account_id;
-                Box::pin(self.registry.read_on_account_home(account, read)).await?
-            };
-        self.project_rules
-            .revoke(&rule_folders, &codex_home, project_folder, &params.rule)
-            .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))
+        if let Some(conversation) = self.sessions.views.conversation(params.session_id) {
+            return read(conversation.service).await;
+        }
+        let Some(leg) = self.read_session_leg(params.session_id).await? else {
+            return Ok(());
+        };
+        let account = &leg.spawn_config.provider_account_id;
+        if let Some(resolver) = self.spawn_contexts.port()
+            && let Some(guest) = resolver
+                .resolve_spawn_context(params.session_id, account.clone())
+                .await
+                .map_err(DriverError::Internal)?
+                .guest
+        {
+            return Box::pin(
+                self.registry
+                    .read_in_distribution(&guest, Some(account), read),
+            )
+            .await;
+        }
+        Box::pin(self.registry.read_on_account_home(account, read)).await
     }
 
     /// The models of the account the params name, else of Codex's current account, each with its
@@ -425,76 +451,6 @@ impl CodexDriver {
         })
     }
 
-    /// The terminal-reach switch, one per place the computer has, each read from that place's
-    /// terminal service: on while it is up or on its way back up. The computer has one place, the
-    /// one a computer without a WSL 2 distribution names none for.
-    pub(crate) fn read_rows(&self, _app_values: &ProviderRowValues) -> Vec<ProviderRow> {
-        let switch = ProviderPlaceSwitch {
-            place: None,
-            enabled: self.registry.is_terminal_service_on(),
-        };
-        vec![ProviderRow::Setting {
-            id: terminal_reach_row_id(),
-            label: written_text(TERMINAL_REACH_ROW_LABEL),
-            line: Some(written_text(TERMINAL_REACH_ROW_LINE)),
-            control: ProviderSettingControl::Switch {
-                places: ProviderPlaceSwitches::new(vec![switch])
-                    .expect("one place is within the bounds"),
-            },
-        }]
-    }
-
-    /// Terminal reach on in the computer's own place, where the app stored no value.
-    pub(crate) fn row_defaults() -> ProviderRowValues {
-        let switches = ProviderPlaceSwitches::new(vec![ProviderPlaceSwitch {
-            place: None,
-            enabled: true,
-        }])
-        .expect("one place is within the bounds");
-        Record::new(BTreeMap::from([(
-            terminal_reach_row_id(),
-            ProviderRowValue::Places(switches),
-        )]))
-        .expect("a row id is never the prototype key")
-    }
-
-    /// Turns terminal reach on or off in `params.place`: on starts the terminal service on the
-    /// person's own folder unless it is on already, and the switch reads on only once it started;
-    /// off answers once the service left the folder, which retires it once no terminal session is
-    /// inside it, a service a stopped daemon left there joined first so it is retired too. Another
-    /// row is none of Codex's. Fails with `provider.place.notOffered` for a place the computer does
-    /// not have, and as the folder's make, the start, the join or the home's resolve fails.
-    pub(crate) async fn apply_row_value(
-        &self,
-        params: ApplyRowValueParams,
-    ) -> Result<(), DriverError> {
-        if params.row_id != terminal_reach_row_id() {
-            return Ok(());
-        }
-        if params.place.is_some() {
-            return Err(DomainError::new(
-                "Codex reaches terminals in no other place on this computer.".to_owned(),
-                RefusalCode::ProviderPlaceNotOffered,
-            )
-            .into());
-        }
-        if !matches!(params.value, Some(ProviderValue::Switch(true))) {
-            let joined = if self.registry.terminal_home_service().is_none() {
-                self.registry.join_kept_terminal_service().await
-            } else {
-                Ok(())
-            };
-            // The retirement runs on the driver's tracked tasks once the folder is free; a join
-            // that failed is taken off the folder too.
-            drop(self.registry.stop_terminal_service());
-            return joined;
-        }
-        if self.registry.is_terminal_service_on() {
-            return Ok(());
-        }
-        self.registry.start_terminal_service().await
-    }
-
     // Every entry of the session's command list, from the live session's list or a fresh read on
     // a service on its account's home over the folder its runs work in.
     async fn read_command_entries(
@@ -518,6 +474,92 @@ impl CodexDriver {
             .into_iter()
             .flat_map(|group| group.entries)
             .collect())
+    }
+}
+
+impl ProviderSettings for CodexDriver {
+    fn read_rows<'a>(
+        &'a self,
+        _app_values: ProviderRowValues,
+        places: &'a [ProviderPlaceReading],
+    ) -> BoxFuture<'a, Result<Vec<ProviderRow>, DriverError>> {
+        async move {
+            let switches = places
+                .iter()
+                .map(|reading| {
+                    let distribution = match &reading.place {
+                        Some(Place::Wsl(place)) => Some(place),
+                        _ => None,
+                    };
+                    ProviderPlaceSwitch {
+                        place: reading.place.clone(),
+                        enabled: self.registry.terminal_reach_service(distribution).is_some(),
+                    }
+                })
+                .collect();
+            Ok(vec![ProviderRow::Setting {
+                id: terminal_reach_row_id(),
+                label: written_text(TERMINAL_REACH_ROW_LABEL),
+                line: Some(written_text(TERMINAL_REACH_ROW_LINE)),
+                control: ProviderSettingControl::Switch {
+                    places: ProviderPlaceSwitches::new(switches)
+                        .expect("the command readings name at least one distinct place"),
+                },
+            }])
+        }
+        .boxed()
+    }
+
+    /// Terminal reach on in the computer's own place, where the app stored no value.
+    fn row_defaults(&self) -> ProviderRowValues {
+        let switches = ProviderPlaceSwitches::new(vec![ProviderPlaceSwitch {
+            place: None,
+            enabled: true,
+        }])
+        .expect("one place is within the bounds");
+        Record::new(BTreeMap::from([(
+            terminal_reach_row_id(),
+            ProviderRowValue::Places(switches),
+        )]))
+        .expect("a row id is never the prototype key")
+    }
+
+    fn refresh_place_settings(
+        &self,
+        place: Option<Place>,
+        command: Option<String>,
+        app_values: ProviderRowValues,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        async move {
+            let enabled = match app_values.as_map().get(&terminal_reach_row_id()) {
+                Some(ProviderRowValue::Places(switches)) => switches
+                    .as_slice()
+                    .iter()
+                    .find(|switch| same_place(switch.place.as_ref(), place.as_ref()))
+                    .is_none_or(|switch| switch.enabled),
+                _ => true,
+            };
+            self.registry
+                .set_terminal_reach(place, Some(command), enabled)
+                .await
+        }
+        .boxed()
+    }
+
+    fn apply_row_value(
+        &self,
+        params: ApplyRowValueParams,
+    ) -> BoxFuture<'_, Result<(), DriverError>> {
+        async move {
+            if params.row_id != terminal_reach_row_id() {
+                return Ok(());
+            }
+            let enabled = matches!(params.value, Some(ProviderValue::Switch(true)));
+            self.registry
+                .set_terminal_reach(params.place, None, enabled)
+                .await
+        }
+        .boxed()
     }
 }
 

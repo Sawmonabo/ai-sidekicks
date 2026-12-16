@@ -25,6 +25,7 @@ use crate::read_loop::run::ReadLoop;
 use crate::screen::{ScreenListener, TerminalScreen};
 
 pub(crate) mod control;
+pub(crate) mod distribution;
 pub(crate) mod output;
 mod pause;
 mod run;
@@ -59,6 +60,67 @@ pub(super) struct PtySlot {
 /// A PTY's release, which may block until its program exits.
 type Release = Box<dyn FnOnce() + Send>;
 
+struct Channels<L: ScreenListener> {
+    control: Arc<TerminalControl>,
+    screen: Arc<Mutex<TerminalScreen<L>>>,
+    writes: mpsc::UnboundedReceiver<crate::input::queue::QueuedWrite>,
+    signal_keys: mpsc::UnboundedReceiver<control::SignalKey>,
+    paste_cuts: mpsc::UnboundedReceiver<control::PasteCutCommand>,
+    resizes: mpsc::Receiver<control::ResizeCommand>,
+    output: mpsc::UnboundedSender<output::OutputChunk>,
+}
+
+fn channels<L: ScreenListener>(
+    runtime: &Handle,
+    waker: TerminalWaker,
+    process_id: Option<u32>,
+    console_read: Option<ConsoleInputRead>,
+    screen: impl FnOnce(TerminalAnswers) -> TerminalScreen<L>,
+    remote: Option<distribution::Remote>,
+) -> (Channels<L>, TerminalOutput) {
+    let (writes, write_receiver) = mpsc::unbounded_channel();
+    let answers = TerminalAnswers::new(writes.clone(), console_read, runtime);
+    let (signal_keys, signal_key_receiver) = mpsc::unbounded_channel();
+    let (paste_cuts, paste_cut_receiver) = mpsc::unbounded_channel();
+    let (resizes, resize_receiver) = mpsc::channel(RESIZE_CAPACITY);
+    let control = Arc::new(TerminalControl {
+        remote,
+        writes,
+        signal_keys,
+        paste_cuts,
+        resizes,
+        waker,
+        is_paused: AtomicBool::new(false),
+        is_closing: AtomicBool::new(false),
+        is_waiting_for_room: AtomicBool::new(false),
+        process_id,
+        child_state: Mutex::new(ChildState { has_exited: false }),
+        child_exit: watch::Sender::new(false),
+        exit_report: Mutex::new(ExitReport::Pending),
+        exit_reported: watch::Sender::new(false),
+    });
+    let screen = Arc::new(Mutex::new(screen(answers)));
+    let (output_sender, output_receiver) = mpsc::unbounded_channel();
+
+    let output = TerminalOutput {
+        chunks: output_receiver,
+        control: Arc::clone(&control),
+        has_yielded_exit: false,
+    };
+    (
+        Channels {
+            control,
+            screen,
+            writes: write_receiver,
+            signal_keys: signal_key_receiver,
+            paste_cuts: paste_cut_receiver,
+            resizes: resize_receiver,
+            output: output_sender,
+        },
+        output,
+    )
+}
+
 /// Starts the read loop of the shell in `opened` on `runtime`, its screen copy the one `screen`
 /// makes from the shell's answers, every chunk of output passing `filter` first; `name` names the
 /// loop in logs and threads, and `console_read`, where the system counts a console's waiting
@@ -86,28 +148,18 @@ where
             return Err(error);
         }
     };
-    let (writes, write_receiver) = mpsc::unbounded_channel();
-    let answers = TerminalAnswers::new(writes.clone(), console_read, runtime);
-    let (signal_keys, signal_key_receiver) = mpsc::unbounded_channel();
-    let (paste_cuts, paste_cut_receiver) = mpsc::unbounded_channel();
-    let (resizes, resize_receiver) = mpsc::channel(RESIZE_CAPACITY);
-    let control = Arc::new(TerminalControl {
-        writes,
-        signal_keys,
-        paste_cuts,
-        resizes,
-        waker,
-        is_paused: AtomicBool::new(false),
-        is_closing: AtomicBool::new(false),
-        is_waiting_for_room: AtomicBool::new(false),
-        process_id,
-        child_state: Mutex::new(ChildState { has_exited: false }),
-        child_exit: watch::Sender::new(false),
-        exit_report: Mutex::new(ExitReport::Pending),
-        exit_reported: watch::Sender::new(false),
-    });
-    let screen = Arc::new(Mutex::new(screen(answers)));
-    let (output_sender, output_receiver) = mpsc::unbounded_channel();
+    let (
+        Channels {
+            control,
+            screen,
+            writes: write_receiver,
+            signal_keys: signal_key_receiver,
+            paste_cuts: paste_cut_receiver,
+            resizes: resize_receiver,
+            output: output_sender,
+        },
+        output,
+    ) = channels(runtime, waker, process_id, console_read, screen, None);
     let read_loop = ReadLoop {
         name: name.to_owned(),
         control: Arc::clone(&control),
@@ -144,11 +196,7 @@ where
         read_loop.run(pty_slot).instrument(span),
     )?;
     Ok(StartedLoop {
-        output: TerminalOutput {
-            chunks: output_receiver,
-            control: Arc::clone(&control),
-            has_yielded_exit: false,
-        },
+        output,
         control,
         screen,
     })

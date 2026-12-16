@@ -12,7 +12,7 @@ use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_platforms::{ChildExit, Spawner, read_child_exit, wrap_child_command};
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
-use tokio::io::AsyncWriteExt;
+use tokio::io::AsyncWriteExt as _;
 
 use super::arguments::CLAUDE_SETTINGS_FLAG;
 use super::command::compose_claude_command;
@@ -107,12 +107,43 @@ pub(crate) async fn run_claude_one_shot(
     take_output: Option<&mut ClaudeOneShotOutputTaker<'_>>,
     input: ClaudeCommandInput<'_>,
 ) -> Result<ClaudeOneShotExit, ClaudeOneShotError> {
-    let settings = compose_claude_subcommand_settings(&executable.environment, account_home)
-        .await
-        .map_err(ClaudeOneShotError::SettingsCopy)?;
+    let host_home = executable
+        .guest
+        .as_ref()
+        .and_then(|guest| account_home.map(|path| guest.host_path(path)));
+    let settings = compose_claude_subcommand_settings(
+        &executable.environment,
+        host_home.as_deref().or(account_home),
+    )
+    .await
+    .map_err(ClaudeOneShotError::SettingsCopy)?;
+    let arguments = compose_claude_subcommand_arguments(&settings, arguments);
+    if let Some(guest) = &executable.guest {
+        let command = sidekicks_provider::wsl::GuestCommand {
+            program: executable.start.program.clone(),
+            arguments,
+            environment: executable.environment.clone(),
+            working_folder: working_folder.to_owned(),
+            files: Vec::new(),
+        };
+        let child = sidekicks_provider::wsl::launch(spawner, &guest.place, command, None)
+            .await
+            .map_err(ClaudeOneShotError::Start)?;
+        let keep_errors = matches!(input, ClaudeCommandInput::KeepErrors);
+        let _ends = child.ends;
+        return finish_command(
+            Some(child.input),
+            Some(child.output),
+            keep_errors.then_some(child.error),
+            take_output,
+            input,
+            async move { child.exit.await.map_err(io::Error::other)? },
+        )
+        .await;
+    }
     let mut command = compose_claude_command(
         &executable.start,
-        &compose_claude_subcommand_arguments(&settings, arguments),
+        &arguments,
         &executable.environment,
         working_folder,
     );
@@ -138,19 +169,46 @@ pub(crate) async fn run_claude_one_shot(
         .await
         .and_then(|spawned| spawned)
         .map_err(ClaudeOneShotError::Start)?;
-    let stdin = child.stdin().take();
+    finish_command(
+        child.stdin().take(),
+        child.stdout().take(),
+        child.stderr().take(),
+        take_output,
+        input,
+        async move {
+            child
+                .wait()
+                .await
+                .map(|status| read_child_exit(&status, None))
+        },
+    )
+    .await
+}
+
+async fn finish_command(
+    stdin: Option<impl tokio::io::AsyncWrite + Unpin>,
+    output: Option<impl tokio::io::AsyncRead + Unpin>,
+    error_output: Option<impl tokio::io::AsyncRead + Unpin>,
+    take_output: Option<&mut ClaudeOneShotOutputTaker<'_>>,
+    input: ClaudeCommandInput<'_>,
+    wait: impl Future<Output = io::Result<ChildExit>>,
+) -> Result<ClaudeOneShotExit, ClaudeOneShotError> {
     let send_input = async move {
         if let (Some(mut stdin), ClaudeCommandInput::Secrets(bytes)) = (stdin, input) {
             stdin.write_all(bytes).await?;
         }
         Ok::<(), io::Error>(())
     };
-    let output = child.stdout().take();
-    let error_output = child.stderr().take();
     // Both outputs are read beside the wait, so a command that fills its pipe still exits.
     let read_output = async {
-        if let (Some(output), Some(take_output)) = (output, take_output) {
-            read_output_chunks(output, "a Claude Code command's output", take_output).await;
+        if let Some(output) = output {
+            let mut take_output = take_output;
+            read_output_chunks(output, "a Claude Code command's output", |chunk| {
+                if let Some(take) = &mut take_output {
+                    take(chunk);
+                }
+            })
+            .await;
         }
     };
     let read_error_output = async {
@@ -165,11 +223,11 @@ pub(crate) async fn run_claude_one_shot(
         Some(tail.into_text())
     };
     let (status, sent, (), error_output) =
-        tokio::join!(child.wait(), send_input, read_output, read_error_output);
+        tokio::join!(wait, send_input, read_output, read_error_output);
     sent.map_err(ClaudeOneShotError::Wait)?;
     let status = status.map_err(ClaudeOneShotError::Wait)?;
     Ok(ClaudeOneShotExit {
-        exit: read_child_exit(&status, None),
+        exit: status,
         error_output,
     })
 }

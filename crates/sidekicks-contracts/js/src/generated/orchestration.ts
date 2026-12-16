@@ -8,6 +8,7 @@ import type { AgentTreeMember, ChildHandle } from "./agent/tree.js";
 import type { WireInstant } from "./internal/wire-scalars.js";
 import type { ProviderId } from "./provider/id.js";
 import type { ToolCallAction } from "./provider/tool-call.js";
+import type { StopTrigger } from "./run/control.js";
 import type { RunFailureCause } from "./run/failure-cause.js";
 import type { RunId } from "./run/id.js";
 import type { RunState } from "./run/state.js";
@@ -249,6 +250,10 @@ export interface ChildRunFailureReason {
  * to its parent. Whether it waits on an approval is its link's state.
  */
 export interface ChildRunHead {
+  /**
+   * Why this run stopped, when its final report named a trigger.
+   */
+  stopTrigger?: StopTrigger;
   /**
    * The provider the child runs on.
    */

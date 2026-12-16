@@ -25,7 +25,9 @@ use sidekicks_provider::driver::contract::plan_verdict::{
     AnswerPlanParams, PlanVerdictAnswer, answer_plan_holding_no_request,
 };
 use sidekicks_provider::driver::error_causes::session_process_unavailable;
-use sidekicks_provider::driver::session_control::{DriverGoalResult, SubagentDefinition};
+use sidekicks_provider::driver::session_control::{
+    DriverGoalResult, SessionGoalTarget, SubagentDefinition,
+};
 use sidekicks_provider::outbound_text::OutboundText;
 
 use super::ClaudeDriver;
@@ -52,7 +54,12 @@ impl ClaudeDriver {
                 .streams
                 .get(session_id)
                 .map(|stream| stream.step_bound());
-            if started_bound.is_some_and(|started| started != params.step_bound) {
+            if started_bound.is_some_and(|started| started != params.step_bound)
+                || parts
+                    .establishment
+                    .inspector_reads
+                    .needs_memory_relaunch(&live)
+            {
                 parts.restarts.relaunch_for_start_change(&live).await?;
             } else {
                 parts.restarts.relaunch_owed_before_turn(session_id).await?;
@@ -256,16 +263,23 @@ impl ClaudeDriver {
         Ok((group, agents, None))
     }
 
-    /// Sends `/goal` with `goal_text`, or its clear with none: as the session's own run, which
-    /// opens its process where none is live, or onto the lead's run that holds its turn. Fails as
-    /// the session pieces cannot be composed or the send fails.
+    /// Sends a goal command to the selected conversation. Only the lead can open a
+    /// resting session for the command.
     pub(crate) async fn send_goal(
         &self,
-        session_id: SessionId,
+        target: SessionGoalTarget,
         goal_text: Option<&str>,
     ) -> Result<DriverGoalResult, DriverError> {
-        let parts = self.parts()?;
+        let session_id = target.session_id;
+        let parts = self.agents.goal_conversation(target, self.parts()?)?;
         let live = parts.run_start.slots.live_session(session_id);
+        if let Some(agent) = target.independent_agent
+            && live
+                .as_ref()
+                .is_none_or(|session| session.agent_id != agent)
+        {
+            return Err(session_process_unavailable(session_id).into());
+        }
         parts
             .goals
             .send(session_id, live.as_deref(), &parts.run_controls, goal_text)

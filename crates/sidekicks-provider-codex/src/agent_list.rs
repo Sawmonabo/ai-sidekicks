@@ -138,16 +138,15 @@ pub(crate) async fn refresh_native_agents(
             .dependencies()
             .data_folder
             .join(crate::lifecycle::CODEX_HELPER_ROLES_FOLDER_NAME);
-        settings.helper_roles = crate::session::helper_roles::write_codex_helper_roles(
-            &folder,
-            record.session_id,
-            &next,
-        )
-        .await
-        .map_err(CodexError::Driver)?;
-        settings.profile_folders.memory_folders =
-            memory_folders(settings.agent_settings.as_ref(), &next);
         *definitions = next;
+        let service = record.service.dependencies();
+        let guest = service
+            .guest
+            .as_deref()
+            .map(|home| (home, service.data_folder.as_path()));
+        settings
+            .apply_agent_memory(record.session_id, &folder, guest, true)
+            .await?;
     }
     Ok(())
 }

@@ -1,9 +1,10 @@
 //! The Claude Code driver's account legs: Claude Code's own acts on one account's home, each run
 //! on the folders the caller names, and where its memory import reads and lands.
 
+use std::collections::HashMap;
 use std::io;
-use std::path::Path;
-use std::sync::{Arc, OnceLock, Weak};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use futures::FutureExt;
 use futures::future::BoxFuture;
@@ -12,7 +13,10 @@ use sidekicks_contracts::provider::account::record::{ProviderAccountId, Provider
 use sidekicks_contracts::provider::account::sign_in::ProviderSignInArm;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_platforms::PathRules;
+use sidekicks_provider::account::command::preferred_guest;
 use sidekicks_provider::account::credential_home::CredentialHome;
+use sidekicks_provider::account::read_folder::{ReadFolder, run_in_read_folder};
 use sidekicks_provider::account::registry::ProviderAccountRegistry;
 use sidekicks_provider::driver::contract::account::{
     MemoryImportStore, ProviderAccountLegs, ProviderHomeSetupLegs, ProviderMemoryImportLegs,
@@ -26,15 +30,20 @@ use sidekicks_provider::driver::{
     DriverServices, HelperModeServices, ProviderAccountFolders, helper_mode_services_over,
 };
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
+use sidekicks_provider::spawn_environment::SessionEnvironment;
 use sidekicks_provider::spawned_version::ResolvedProviderExecutable;
+use sidekicks_provider::wsl::GuestHome;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
+use crate::DESCRIPTOR;
 use crate::rate_limit_windows::ClaudeUsageProbeModels;
 use crate::session::establishment::ClaudeSessionEstablishment;
 use crate::spawn::environment::{
-    ClaudeAccountFolders, ClaudeEnvironmentSources, ClaudeProcessHome,
+    ClaudeAccountFolders, ClaudeEnvironmentSources, ClaudeProcessEnvironmentRequest,
+    ClaudeProcessHome, claude_config_folder, compose_claude_process_environment,
+    compose_claude_scratch_folder,
 };
 use crate::spawn::launch::ClaudeProcessLauncher;
-use crate::spawn::launch::installed_build::resolve_claude_build;
 use crate::spawn::own_setup::ClaudeOwnSetup;
 
 pub(super) mod credentials;
@@ -55,6 +64,13 @@ mod window_start;
 /// the process's environment is composed over.
 struct ClaudeAccountProcessSources(HelperModeServices);
 
+// The sign-in's configuration must be the same when its process exits and the broker reads
+// who signed in. A guest does not need a permanent account home until the first session.
+struct ClaudeAccountCommand {
+    executable: ResolvedProviderExecutable,
+    temporary: Option<ReadFolder>,
+}
+
 /// What Claude Code's account legs start their processes from: the sources every Claude Code
 /// process on an account's home starts from, and the driver's launcher, which every Claude Code
 /// process the driver keeps starts through; the person's own setup, handed to each home at the
@@ -63,6 +79,8 @@ struct ClaudeAccountProcessSources(HelperModeServices);
 /// bindings, and the ports a resupplied token's relaunch reports to.
 pub(crate) struct ClaudeAccountLegs {
     sources: ClaudeAccountProcessSources,
+    pool: Arc<DatabaseReadPool>,
+    finished_sign_ins: Arc<Mutex<HashMap<ProviderAccountId, ClaudeAccountCommand>>>,
     launcher: Arc<ClaudeProcessLauncher>,
     /// The hand-over held while a plugin and its options are installed together.
     pub(crate) own_setup: Arc<ClaudeOwnSetup>,
@@ -85,6 +103,8 @@ impl ClaudeAccountLegs {
     ) -> Self {
         Self {
             sources: ClaudeAccountProcessSources(helper_mode_services_over(services)),
+            pool: Arc::clone(&services.pool),
+            finished_sign_ins: Arc::default(),
             launcher,
             own_setup,
             usage_probe_models,
@@ -107,7 +127,16 @@ impl ProviderAccountLegs for ClaudeAccountLegs {
         _provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        sign_out::sign_out_claude_home(&self.sources, folders).boxed()
+        async move {
+            let command = self.resolve_account_command(&folders).await?;
+            let answer =
+                sign_out::sign_out_claude_home(&self.sources, &command.executable, &folders).await;
+            if let Some(folder) = command.temporary {
+                folder.remove().await;
+            }
+            answer
+        }
+        .boxed()
     }
 
     fn remove_sign_in_move_leftovers<'call>(
@@ -177,7 +206,7 @@ impl ProviderHomeSetupLegs for ClaudeAccountLegs {
     ) -> BoxFuture<'call, Result<(), DriverError>> {
         async move {
             self.own_setup
-                .sync_project_trust(home.path(), &self.sources.0.base_environment)
+                .sync_project_trust(home.path(), &self.sources.0.base_environment.snapshot())
                 .await
                 .map_err(|error| DriverError::Internal(Box::new(error)))
         }
@@ -194,19 +223,19 @@ impl ProviderMemoryImportLegs for ClaudeAccountLegs {
 impl ProviderSignInLegs for ClaudeAccountLegs {
     fn start_sign_in(
         &self,
-        _provider_account_id: ProviderAccountId,
+        provider_account_id: ProviderAccountId,
         home: CredentialHome,
         arm: ProviderSignInArm,
     ) -> BoxFuture<'_, Result<ProviderSignInHandle, DriverError>> {
-        sign_in::start_claude_sign_in(self, home, arm).boxed()
+        sign_in::start_claude_sign_in(self, provider_account_id, home, arm).boxed()
     }
 
     fn observe_sign_in(
         &self,
-        _provider_account_id: ProviderAccountId,
-        home: CredentialHome,
+        provider_account_id: ProviderAccountId,
+        _home: CredentialHome,
     ) -> BoxFuture<'_, Result<ProviderSignInObservation, DriverError>> {
-        sign_in::observe_claude_sign_in(self, home).boxed()
+        sign_in::observe_claude_sign_in(self, provider_account_id).boxed()
     }
 }
 
@@ -246,43 +275,158 @@ impl ProviderSwitchLegs for ClaudeAccountLegs {
     }
 }
 
-impl ClaudeAccountProcessSources {
-    // The environment a process on `home` starts with, `deny_env_vars` removed, and the build it
-    // names. Fails as the environment cannot be composed or the build resolved.
+impl ClaudeAccountLegs {
+    // Resolve the provider and settings in the same place. A distribution uses only its own
+    // login environment, with the same protected names and account isolation as a native build.
     async fn resolve_build_on(
         &self,
+        guest: Option<&Arc<GuestHome>>,
         home: ClaudeProcessHome<'_>,
-        deny_env_vars: &[&str],
     ) -> Result<ResolvedProviderExecutable, DriverError> {
-        let environment = self
-            .environment_sources()
-            .compose_on(home, &[], &[], deny_env_vars)?;
-        resolve_claude_build(&self.0.command_search, &self.0.home_folder, environment).await
+        let sources = &self.sources.0;
+        let environment = match guest {
+            Some(guest) => compose_claude_process_environment(
+                ClaudeProcessEnvironmentRequest {
+                    session: SessionEnvironment {
+                        base: &guest.environment,
+                        every_project_rows: &[],
+                        project_rows: &[],
+                        reserved_names: &sources.reserved_names,
+                        rules: PathRules::Posix,
+                    },
+                    provider_scratch_folder: &guest.scratch,
+                    home,
+                    deny_env_vars: &[],
+                },
+                &[],
+            )
+            .map_err(|error| DriverError::Internal(Box::new(error)))?,
+            None => self
+                .sources
+                .environment_sources()
+                .compose_on(home, &[], &[], &[])?,
+        };
+        self.launcher
+            .resolve_session_build(
+                &sources.command_search,
+                &sources.home_folder,
+                guest,
+                environment,
+            )
+            .await
     }
 
-    // The build a process names in `folder`, a read's own folder over the credential store of
-    // `folders`, with no variable removed. Fails as `resolve_build_on` does.
-    async fn resolve_build_on_account_store(
+    async fn account_guest(&self) -> Result<Option<Arc<GuestHome>>, DriverError> {
+        let sources = &self.sources.0;
+        preferred_guest(
+            &sources.spawner,
+            &self.pool,
+            &sources.command_search,
+            &DESCRIPTOR,
+            None,
+        )
+        .await
+    }
+
+    async fn resolve_account_command(
         &self,
+        folders: &ProviderAccountFolders,
+    ) -> Result<ClaudeAccountCommand, DriverError> {
+        let Some(guest) = self.account_guest().await? else {
+            let folders = ClaudeAccountFolders::from(folders);
+            let executable = self
+                .resolve_build_on(None, ClaudeProcessHome::Account { folders: &folders })
+                .await?;
+            return Ok(ClaudeAccountCommand {
+                executable,
+                temporary: None,
+            });
+        };
+        let temporary = ReadFolder::create(
+            &self.sources.0.data_folder,
+            Some(&guest),
+            &["claude", "sign-in"],
+        )
+        .await?;
+        let executable = self
+            .resolve_read_build(Some(&guest), temporary.path(), folders)
+            .await?;
+        Ok(ClaudeAccountCommand {
+            executable,
+            temporary: Some(temporary),
+        })
+    }
+
+    async fn resolve_read_build(
+        &self,
+        guest: Option<&Arc<GuestHome>>,
         folder: &Path,
         folders: &ProviderAccountFolders,
     ) -> Result<ResolvedProviderExecutable, DriverError> {
-        let claude_folders = ClaudeAccountFolders::from(folders);
+        let store = match guest {
+            Some(guest) => guest
+                .mounted_path(
+                    &self.sources.0.data_folder,
+                    &folders.credential_store_folder,
+                )
+                .map_err(|error| DriverError::Internal(Box::new(error)))?,
+            None => folders.credential_store_folder.clone(),
+        };
         self.resolve_build_on(
+            guest,
             ClaudeProcessHome::AccountStore {
                 folder,
-                credential_store_folder: &claude_folders.credential_store_folder,
+                credential_store_folder: &store.to_string_lossy(),
             },
-            &[],
         )
         .await
+    }
+
+    // Keep even a throwaway config and debug file local to the provider. The daemon makes and
+    // removes that folder by its host path, while the provider only sees its own spelling.
+    async fn read_on_account_store<Answer>(
+        &self,
+        folders: &ProviderAccountFolders,
+        reads_folder: &[&str],
+        read: impl AsyncFnOnce(&ResolvedProviderExecutable, &Path) -> Result<Answer, DriverError>,
+    ) -> Result<Answer, DriverError> {
+        let guest = self.account_guest().await?;
+        let data = &self.sources.0.data_folder;
+        run_in_read_folder(data, guest.as_deref(), reads_folder, async |folder| {
+            let executable = self
+                .resolve_read_build(guest.as_ref(), folder, folders)
+                .await?;
+            read(&executable, folder).await
+        })
+        .await
+    }
+}
+
+impl ClaudeAccountProcessSources {
+    // The settings reader uses a host path. The working folder is passed to the command.
+    async fn command_folders(
+        &self,
+        executable: &ResolvedProviderExecutable,
+        folders: &ProviderAccountFolders,
+    ) -> io::Result<(PathBuf, PathBuf)> {
+        if let Some(guest) = &executable.guest {
+            let folder = claude_config_folder(&executable.environment, PathRules::Posix)
+                .expect("the sign-in command has a temporary configuration folder");
+            return Ok((guest.host_path(&folder), folder));
+        }
+        let scratch = compose_claude_scratch_folder(
+            &self.0.provider_scratch_folder,
+            &folders.configuration_folder,
+        );
+        tokio::fs::create_dir_all(&scratch).await?;
+        Ok((folders.configuration_folder.clone(), scratch))
     }
 
     // What a process on an account's home has its environment composed over, with no
     // environment row.
     fn environment_sources(&self) -> ClaudeEnvironmentSources<'_> {
         ClaudeEnvironmentSources {
-            base_environment: &self.0.base_environment,
+            base_environment: self.0.base_environment.snapshot(),
             reserved_names: &self.0.reserved_names,
             provider_scratch_folder: &self.0.provider_scratch_folder,
         }

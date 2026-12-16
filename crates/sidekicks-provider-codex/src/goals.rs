@@ -29,7 +29,7 @@ use sidekicks_provider::driver::run_control::{
     DaemonTurnBinding, DaemonTurnBindingResolver, DaemonTurnProcess,
 };
 use sidekicks_provider::driver::session_control::{
-    ClearSessionGoalParams, DriverGoalResult, SetSessionGoalParams,
+    DriverGoalResult, SessionGoalTarget, SetSessionGoalParams,
 };
 use sidekicks_provider::port::run_host::RunHost;
 use sidekicks_provider::run::start_request::DaemonTurnStartRequest;
@@ -130,13 +130,22 @@ impl CodexSessionGoals {
         params: SetSessionGoalParams,
     ) -> Result<DriverGoalResult, CodexError> {
         // A slot no record or transition holds: the driver runs no process for the session.
-        if self.slots.describe_holder(params.session_id).is_none() {
+        if self
+            .slots
+            .describe_holder(params.target.session_id)
+            .is_none()
+        {
+            if params.target.independent_agent.is_some() {
+                return Ok(not_applied(
+                    "The sidekick’s conversation has ended.".to_owned(),
+                ));
+            }
             return self.set_on_session_not_open(params).await;
         }
         let has_turn = self
-            .send(params.session_id, |inbound, reading| {
+            .send(params.target.session_id, |inbound, reading| {
                 self.set_goal(
-                    params.session_id,
+                    params.target.session_id,
                     inbound,
                     reading,
                     params.goal_text,
@@ -155,7 +164,7 @@ impl CodexSessionGoals {
     /// applies. Fails as the request fails.
     pub(crate) async fn clear(
         &self,
-        params: ClearSessionGoalParams,
+        params: SessionGoalTarget,
     ) -> Result<DriverGoalResult, CodexError> {
         self.send(params.session_id, |_inbound, reading| async move {
             let connection = reading.connection?;
@@ -176,7 +185,7 @@ impl CodexSessionGoals {
         &self,
         params: SetSessionGoalParams,
     ) -> Result<DriverGoalResult, CodexError> {
-        let session_id = params.session_id;
+        let session_id = params.target.session_id;
         let admission = self
             .daemon_turn_bindings
             .admit_daemon_turn(session_id)

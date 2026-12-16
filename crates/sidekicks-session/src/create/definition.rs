@@ -73,7 +73,7 @@ impl SessionCreation {
             )
             .await
             .map_err(resolution_error)?;
-            let lead = session_lead(&agent.binding);
+            let lead = session_lead(&agent.agent.binding);
             let mut target = CreateTarget::chat(
                 &request.client_idempotency_key,
                 &lead,

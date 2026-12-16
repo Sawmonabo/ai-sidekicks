@@ -108,6 +108,12 @@ pub struct GitBranchContextReadResponse {
     pub base_branch: GitRefName,
     /// The repository's default branch.
     pub default_branch: GitRefName,
+    /// The subject and body of the branch tip seed the editable request.
+    pub proposed_title: String,
+    /// The branch tip's body.
+    pub proposed_description: String,
+    /// Whether there is a remote to push to or pull from.
+    pub has_remote: bool,
     /// Its upstream.
     #[serde(
         default,
@@ -553,6 +559,8 @@ git_act_request! {
     /// `git.action.execute`: the act, and with `retryFromCommand` the earlier act's failed
     /// command it resumes at instead of starting over.
     pub enum GitActionExecuteRequest {
+        /// Pins the preview's checkout, tip and arguments across the confirmation.
+        preview_key: NonEmptyText,
         /// The failed command to resume at.
         #[serde(
             default,
@@ -569,6 +577,8 @@ git_act_request! {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct GitActionPreviewResponse {
+    /// The checkout, tip and commands that pressing the button will authorize.
+    pub preview_key: NonEmptyText,
     /// The commands.
     pub commands: BoundedVec<NonEmptyText, 1, { usize::MAX }>,
 }
@@ -605,6 +615,8 @@ pub struct GitActCommand {
     pub text: NonEmptyText,
     /// Where it stands.
     pub state: GitActCommandState,
+    /// A failed command can run again only when the write itself failed.
+    pub retryable: bool,
     /// Its output.
     #[serde(
         default,
@@ -665,12 +677,25 @@ pub struct GitChangeRequestTextGenerateResponse {
     deny_unknown_fields
 )]
 pub enum GitSettledPayload {
+    /// A command that stopped the action.
+    Failed {
+        /// The session.
+        session_id: SessionId,
+        /// The failed action.
+        action: NonEmptyText,
+        /// The last error line after removing credentials.
+        detail: String,
+    },
     /// A commit.
     Committed {
         /// The session.
         session_id: SessionId,
         /// The commit.
         commit_id: GitObjectId,
+        /// Git's own abbreviation.
+        short_id: GitShortObjectId,
+        /// The subject as committed, including any hook edits.
+        subject: String,
         /// The agent's run that made it.
         #[serde(
             default,
@@ -700,6 +725,8 @@ pub enum GitSettledPayload {
     PullRequestOpened {
         /// The session.
         session_id: SessionId,
+        /// The service whose request vocabulary the conversation uses.
+        host_kind: GitHostKind,
         /// Its number.
         request_number: ChangeRequestNumber,
         /// Its address.
@@ -717,6 +744,8 @@ pub enum GitSettledPayload {
     ReviewPosted {
         /// The session.
         session_id: SessionId,
+        /// The service whose request vocabulary the conversation uses.
+        host_kind: GitHostKind,
         /// The change request.
         request_number: ChangeRequestNumber,
         /// The verdict.

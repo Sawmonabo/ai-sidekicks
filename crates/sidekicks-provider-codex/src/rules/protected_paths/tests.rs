@@ -36,7 +36,9 @@ fn lists_the_active_profiles_denies_over_its_parents_each_named_by_its_layer() {
     let project_reply = project_reply(&home_reply);
     let replies = HomeReplies {
         home: serde_json::from_value(home_reply).expect("the home reply reads"),
-        projects: vec![serde_json::from_value(project_reply).expect("the project reply reads")],
+        projects: vec![Some(
+            serde_json::from_value(project_reply).expect("the project reply reads"),
+        )],
     };
     let requirements: CodexPermissionRequirements = serde_json::from_value(json!({
         "allowedPermissionProfiles": {"base": false, "team": true},

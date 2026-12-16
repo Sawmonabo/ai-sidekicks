@@ -476,6 +476,7 @@ fn compose_launcher(
 // `folder`.
 fn compose_launch(folder: &Path, program: PathBuf) -> ClaudeProcessLaunch {
     ClaudeProcessLaunch {
+        guest: None,
         start: ProgramStart {
             program,
             leading_arguments: Vec::new(),

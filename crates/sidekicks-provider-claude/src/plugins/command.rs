@@ -1,7 +1,16 @@
 //! One-shot plugin commands run in a scratch folder with hooks disabled. Only the provider
 //! reads and writes saved answers. Sensitive values never travel in arguments or error messages.
 
+use crate::spawn::environment::{
+    ClaudeProcessEnvironmentRequest, claude_configured_places, compose_claude_process_environment,
+};
+use crate::spawn::one_shot_command::compose_claude_subcommand_arguments;
+use crate::spawn::settings::ClaudeSpawnSettings;
+use sidekicks_platforms::PathRules;
+use sidekicks_provider::spawn_environment::SessionEnvironment;
+use sidekicks_provider::wsl::GuestHome;
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use serde::Deserialize;
@@ -23,6 +32,7 @@ use crate::spawn::launch::installed_build::resolve_claude_build;
 use crate::spawn::one_shot_command::{
     ClaudeCommandInput, run_claude_one_shot, run_claude_one_shot_reply,
 };
+use sidekicks_provider::account::credential_home::is_account_home;
 use sidekicks_provider::account::registry::RegisteredAccount;
 use sidekicks_provider::account::resolver::credential_home_folders;
 
@@ -30,11 +40,13 @@ const REPLY_LIMIT: usize = 8 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(135);
 
 /// A provider build resolved once for a group of commands on the same config folder.
-pub(super) struct Commands<'sources> {
+pub(crate) struct Commands<'sources> {
     sources: &'sources ClaudeSpawnSources,
     executable: ResolvedProviderExecutable,
     scratch: PathBuf,
-    account_home: Option<PathBuf>,
+    /// The same login snapshot both the command and the install receipt use.
+    pub(crate) folder: PathBuf,
+    is_account: bool,
 }
 
 #[derive(Deserialize)]
@@ -54,9 +66,67 @@ pub(super) fn argument(id: &PluginToken) -> Result<&str, DriverError> {
     Ok(id.as_str())
 }
 
+/// The terminal user's plugin folder in Linux spelling, independent of any account.
+pub(crate) fn guest_plugin_folder(guest: &GuestHome) -> PathBuf {
+    claude_configured_places(&guest.environment, PathRules::Posix).map_or_else(
+        || format!("{}/.claude", guest.user_home.display()).into(),
+        |places| places.config_folder,
+    )
+}
+
 impl<'sources> Commands<'sources> {
+    /// Uses the selected distribution's login and executable even for unauthenticated reads.
+    pub(crate) async fn in_distribution(
+        sources: &'sources ClaudeSpawnSources,
+        guest: Arc<GuestHome>,
+    ) -> Result<Self, DriverError> {
+        let folder = guest_plugin_folder(&guest);
+        if is_account_home(&guest.data, &folder) || is_account_home(&guest.mounted_data, &folder) {
+            return Err(plugin_failure(
+                "CLAUDE_CONFIG_DIR points to an app account.",
+            ));
+        }
+        let scratch = PathBuf::from(
+            PathRules::NATIVE.posix_form(&compose_claude_scratch_folder(&guest.scratch, &folder)),
+        );
+        tokio::fs::create_dir_all(guest.host_path(&scratch))
+            .await
+            .map_err(internal)?;
+        let environment = compose_claude_process_environment(
+            ClaudeProcessEnvironmentRequest {
+                session: SessionEnvironment {
+                    base: &guest.environment,
+                    every_project_rows: &[],
+                    project_rows: &[],
+                    reserved_names: &sources.reserved_names,
+                    rules: PathRules::Posix,
+                },
+                deny_env_vars: &[],
+                home: ClaudeProcessHome::Plugins { folder: &folder },
+                provider_scratch_folder: &guest.scratch,
+            },
+            &[],
+        )
+        .map_err(internal)?;
+        let executable = guest
+            .resolve_build(
+                &sources.spawner,
+                &crate::DESCRIPTOR,
+                &environment,
+                compose_claude_subcommand_arguments(&ClaudeSpawnSettings::export_off(), &[]),
+            )
+            .await?;
+        Ok(Self {
+            sources,
+            executable,
+            scratch,
+            folder: guest.host_path(&folder),
+            is_account: false,
+        })
+    }
+
     /// Resolves the configured build on the terminal folder or the selected account.
-    pub(super) async fn new(
+    pub(crate) async fn new(
         sources: &'sources ClaudeSpawnSources,
         account: Option<&RegisteredAccount>,
     ) -> Result<Self, DriverError> {
@@ -72,6 +142,11 @@ impl<'sources> Commands<'sources> {
             ));
             ClaudeProcessHome::Account { folders: &folders }
         } else {
+            if is_account_home(&sources.data_folder, &folder) {
+                return Err(plugin_failure(
+                    "CLAUDE_CONFIG_DIR points to an app account.",
+                ));
+            }
             ClaudeProcessHome::Plugins { folder: &folder }
         };
         let environment = sources.process_environment(home, &[], &[])?;
@@ -86,7 +161,8 @@ impl<'sources> Commands<'sources> {
             sources,
             executable,
             scratch,
-            account_home: account.map(|_| folder),
+            folder,
+            is_account: account.is_some(),
         })
     }
 
@@ -129,7 +205,7 @@ impl<'sources> Commands<'sources> {
                 &self.sources.spawner,
                 &self.executable,
                 arguments,
-                self.account_home.as_deref(),
+                self.is_account.then_some(self.folder.as_path()),
                 &self.scratch,
                 REPLY_LIMIT,
             ),
@@ -153,7 +229,7 @@ impl<'sources> Commands<'sources> {
     }
 
     /// Decodes only the requested fields, leaving stored option inputs and server data unread.
-    pub(super) async fn read<T: DeserializeOwned>(
+    pub(crate) async fn read<T: DeserializeOwned>(
         &self,
         arguments: &[&str],
     ) -> Result<T, DriverError> {
@@ -163,7 +239,7 @@ impl<'sources> Commands<'sources> {
     }
 
     /// A marketplace may print an install command ahead of the last line. Never execute it.
-    pub(super) async fn change(&self, arguments: &[&str]) -> Result<Option<String>, DriverError> {
+    pub(crate) async fn change(&self, arguments: &[&str]) -> Result<Option<String>, DriverError> {
         let bytes = self.run(arguments, true).await?;
         let reply = decode_inbound_json(&bytes);
         let Some(last) = reply.lines().next_back() else {
@@ -196,7 +272,7 @@ impl<'sources> Commands<'sources> {
                 &self.sources.spawner,
                 &self.executable,
                 &["plugin", "configure", argument(id)?, "--values-stdin"],
-                self.account_home.as_deref(),
+                self.is_account.then_some(self.folder.as_path()),
                 &self.scratch,
                 None,
                 ClaudeCommandInput::Secrets(&values),

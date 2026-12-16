@@ -10,7 +10,7 @@
 
 use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
-use sidekicks_contracts::place::{DistributionRefusalDetails, DistroName, WslPlace};
+use sidekicks_contracts::place::{DistributionRefusalDetails, DistroName};
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::repo::clone::ProjectCloneRefusedDetails;
 use sidekicks_contracts::repo::folders::{
@@ -25,11 +25,10 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::worktree::lifecycle::RunningHolder;
 use sidekicks_ipc::domain_error::{DomainError, refusal_fields};
-use sidekicks_platforms::PathRules;
 
 /// Why a repository call was refused; nothing was written for any of them. Converts into the
 /// [`DomainError`] the reply carries.
-#[derive(Debug, thiserror::Error)]
+#[derive(Debug, thiserror::Error, serde::Serialize, serde::Deserialize)]
 pub enum RepoRefusal {
     /// The project record does not exist, or was forgotten (`project.notFound`).
     #[error("project {project_id} does not exist")]
@@ -180,30 +179,6 @@ pub enum RepoRefusal {
         /// The project the key first answered.
         project_id: ProjectId,
     },
-}
-
-/// Refuses `repoMount.distributionNotFound` for a folder in a WSL distribution, naming its
-/// distribution: this daemon reaches none. A folder with no place passes.
-pub fn refuse_distribution(place: Option<&WslPlace>) -> Result<(), RepoRefusal> {
-    match place {
-        Some(place) => Err(RepoRefusal::DistributionNotFound {
-            distro: place.distro.clone(),
-        }),
-        None => Ok(()),
-    }
-}
-
-/// Refuses `repoMount.rootResolutionFailed` with reason `notAbsolute` for a clone folder that
-/// names no complete location on this system, which would be completed from the daemon's own
-/// folder; one that does passes.
-pub fn refuse_relative_clone_folder(folder: &str) -> Result<(), RepoRefusal> {
-    if PathRules::NATIVE.names_complete_location(folder) {
-        return Ok(());
-    }
-    Err(RepoRefusal::RootResolutionFailed {
-        reason: RepoMountRootResolutionReason::NotAbsolute,
-        detail: None,
-    })
 }
 
 impl From<RepoRefusal> for DomainError {

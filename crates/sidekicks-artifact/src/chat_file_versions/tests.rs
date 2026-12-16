@@ -107,6 +107,7 @@ async fn each_changed_write_gets_a_version_and_earlier_bytes_stay() {
 async fn a_caught_up_instant_waits_for_an_unrecorded_write() {
     let fixture = fixture().await;
     let observed = ManagedWorkspaceReport::Write(ManagedWorkspaceWrite {
+        distribution: None,
         session_id: fixture.store.session_id,
         relative_path: PathBuf::from("notes.txt"),
         kind: ManagedWorkspaceWriteKind::File,
@@ -114,7 +115,7 @@ async fn a_caught_up_instant_waits_for_an_unrecorded_write() {
     let caught_up = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000);
     fixture.write_file("notes.txt", "original");
     fixture
-        .record_reports([observed, ManagedWorkspaceReport::CaughtUp(caught_up)])
+        .record_reports([observed, ManagedWorkspaceReport::CaughtUp(None, caught_up)])
         .await;
     assert_eq!(fixture.stored_instants(), [(caught_up, 1)]);
 
@@ -127,12 +128,13 @@ async fn a_caught_up_instant_waits_for_an_unrecorded_write() {
     fixture
         .record_reports([
             ManagedWorkspaceReport::Write(ManagedWorkspaceWrite {
+                distribution: None,
                 session_id: fixture.store.session_id,
                 relative_path: PathBuf::from("notes.txt"),
                 kind: ManagedWorkspaceWriteKind::File,
             }),
-            ManagedWorkspaceReport::CaughtUp(earlier),
-            ManagedWorkspaceReport::CaughtUp(latest),
+            ManagedWorkspaceReport::CaughtUp(None, earlier),
+            ManagedWorkspaceReport::CaughtUp(None, latest),
         ])
         .await;
     assert_eq!(fixture.stored_instants(), [(caught_up, 1)]);
@@ -337,7 +339,11 @@ fn text_claim(text: &str) -> FileToolWriteOutcome {
 }
 
 impl ManagedWritesWatermark for CountingWatermark {
-    fn store(&self, instant: SystemTime) -> BoxFuture<'_, ()> {
+    fn store(
+        &self,
+        _distribution: Option<sidekicks_contracts::place::WslPlace>,
+        instant: SystemTime,
+    ) -> BoxFuture<'_, ()> {
         let recorded = self
             .reader
             .lock()
@@ -383,7 +389,8 @@ async fn fixture() -> Fixture {
         MountOccupancyReader::new(Arc::clone(&store.reads)),
         Arc::clone(&store.payloads),
         store.spool_folder().to_path_buf(),
-        workspaces.path().to_path_buf(),
+        sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+            .expect("the test starts a process spawner"),
         Arc::new(WallClockTimer::new().expect("the test arms a wall clock")),
         Arc::clone(&watermark) as Arc<dyn ManagedWritesWatermark>,
     );
@@ -446,6 +453,7 @@ impl Fixture {
     async fn report(&self, name: &str, kind: ManagedWorkspaceWriteKind) {
         self.versions
             .take_reported_write(ManagedWorkspaceWrite {
+                distribution: None,
                 session_id: self.store.session_id,
                 relative_path: PathBuf::from(name),
                 kind,

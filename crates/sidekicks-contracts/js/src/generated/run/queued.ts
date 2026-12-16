@@ -3,7 +3,7 @@
 
 // The `agent.run.queued` payload: a run's creation, and the one durable record of how it came to be.
 
-import type { AgentId } from "../agent/definition.js";
+import type { AgentDefinitionId, AgentId } from "../agent/definition.js";
 import type { AgentSubscribeEntry } from "../agent/methods.js";
 import type { ChildHandle } from "../agent/tree.js";
 import type { OrchestrationRunConfig } from "../orchestration.js";
@@ -136,6 +136,21 @@ export type AgentRunQueuedPayload =
     };
 
 /**
+ * A helper the workflow lead can call, with only that member's binding overrides.
+ */
+export interface WorkflowTeamMember {
+  /**
+   * The saved agent to start.
+   */
+  definition: AgentDefinitionId;
+  /**
+   * The provider settings changed on this row.
+   */
+  binding?: {
+    [k: string]: unknown | undefined;
+  };
+}
+/**
  * A workflow step's run, including the settings a restart must take from its creation.
  */
 export interface WorkflowAgentOpening {
@@ -155,6 +170,10 @@ export interface WorkflowAgentOpening {
    * The level the provider runs at after any fallback.
    */
   permissionLevel: PermissionLevel;
+  /**
+   * Helpers the lead may ask for work, retained if its account pauses.
+   */
+  helpers?: WorkflowTeamMember[];
   /**
    * The schema the step asks its provider to answer in.
    */
@@ -228,4 +247,5 @@ export {
   validateChildRunProvenance,
   validateProviderChildStart,
   validateWorkflowAgentOpening,
+  validateWorkflowTeamMember,
 } from "../checks/run/queued.js";

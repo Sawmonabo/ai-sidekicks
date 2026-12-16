@@ -120,8 +120,7 @@ export const WaitingRowsContext: Context<WaitingRowsChannel | undefined> = creat
   WaitingRowsChannel | undefined
 >(undefined);
 
-// The line that says the person's own prompt hook blocked a message, with the hook's own words
-// where it gave any.
-function blockedByHookLine(hookWords: string | undefined): string {
+/** The prompt hook's refusal, including its own words when it sent any. */
+export function blockedByHookLine(hookWords: string | undefined): string {
   return hookWords === undefined ? "Blocked by hook" : `Blocked by hook · ${hookWords}`;
 }

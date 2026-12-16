@@ -60,6 +60,10 @@ export type SessionListEntry =
        */
       sessionId: SessionId;
       /**
+       * The session's disk, used when selecting local commands and helpers.
+       */
+      place?: Place;
+      /**
        * The workflow whose unattended runs this session holds.
        */
       workflowDefinitionId?: WorkflowDefinitionId;
@@ -124,6 +128,10 @@ export type SessionListEntry =
        * The session.
        */
       sessionId: SessionId;
+      /**
+       * The session's disk, used when selecting local commands and helpers.
+       */
+      place?: Place;
       /**
        * The workflow whose unattended runs this session holds.
        */

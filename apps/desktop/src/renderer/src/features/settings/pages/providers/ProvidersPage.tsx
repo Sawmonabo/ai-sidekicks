@@ -24,7 +24,9 @@ import {
   type ReactNode,
 } from "react";
 import { useOwnerWindow } from "#renderer/hooks/useOwnerWindow.js";
-import { signInRequests } from "#renderer/registries/screens/sign-in.js";
+import { signInRequests, commandRequests } from "#renderer/registries/screens/provider-settings.js";
+import type { ProviderPlaceRequest } from "@ai-sidekicks/contracts/provider/settings";
+import { ProviderCommands } from "./command/ProviderCommands.js";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { useProviderSections } from "#renderer/store/providers/hooks/useProviderSections.js";
@@ -47,6 +49,7 @@ import {
   type ProviderAccountSetCurrentCall,
   type ProviderAccountRegisterCall,
 } from "./sign-in/flow.js";
+import { RemoveAccount } from "./components/Account/RemoveAccount.js";
 import { AccountCheckNow } from "./components/Account/AccountCheckNow.js";
 import { AccountDefaultControl } from "./components/Account/AccountDefaultControl.js";
 import { useAccountDefaultMove } from "./hooks/useAccountDefaultMove.js";
@@ -121,9 +124,12 @@ export function ProvidersPage(props: {
     [providerSignInFlowTracker],
   );
   const owner = useOwnerWindow();
+  const [target, setTarget] = useState<ProviderPlaceRequest>();
   const [requested, setRequested] = useState<ProviderAccountId>();
   useEffect(() => {
     if (registry.phase !== "read") return;
+    const command = commandRequests.take(owner);
+    if (command !== undefined) setTarget(command);
     const account = signInRequests.take(owner);
     if (account === undefined) return;
     setRequested(account);
@@ -167,6 +173,16 @@ export function ProvidersPage(props: {
 
   return (
     <>
+      {providerSections.map((section) => (
+        <ProviderCommands
+          key={section.provider}
+          section={section}
+          isSignedIn={
+            readinessForProvider(registry.readiness, section.provider)?.state === "authenticated"
+          }
+          target={target}
+        />
+      ))}
       <section className="meridian-settings-page__block">
         <h3 className="meridian-settings-page__section-head">Readiness</h3>
         <ul className="meridian-settings-page__list">
@@ -266,6 +282,11 @@ export function ProvidersPage(props: {
               accountId={selected.accountId}
               probe={operations.probe}
               onChecked={requestRegistryRead}
+            />
+            <RemoveAccount
+              key={`remove-${selected.accountId}`}
+              account={selected}
+              onRemoved={requestRegistryRead}
             />
             {readinessForProvider(registry.readiness, selected.provider) === undefined ? (
               <p className="meridian-settings-page__aside">

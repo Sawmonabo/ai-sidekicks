@@ -18,6 +18,7 @@ use std::time::Duration;
 use futures::future::BoxFuture;
 use futures::{StreamExt as _, stream};
 use sidekicks_contracts::free_form_string::FilesystemPath;
+use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::project::{PROJECT_NAME_MAX_LEN, ProjectId, ProjectName};
 use sidekicks_contracts::repo::clone::{
     AskpassAnswer, CloneLine, CloneQuestionId, ProjectCloneCancelRequest,
@@ -43,15 +44,16 @@ use tracing::warn;
 use crate::clone::askpass::broker::{AskpassBroker, AskpassBrokerError};
 use crate::clone::card::{CloneCards, status_of_outcome};
 use crate::clone::destination::{
-    DestinationState, StagedClone, StagedFolder, read_destination_state, repository_key_of,
-    repository_label, repository_name_of, retry_address,
+    DestinationState, StagedClone, StagedFolder, repository_label, repository_name_of,
+    retry_address,
 };
 use crate::clone::large_files::{LargeFilesReadError, is_large_files_installed, keeps_large_files};
 use crate::clone::requests::{
     CloneRequestFields, KeyRecord, cancel_key_statement, read_key_record,
 };
 use crate::clone::run::{CloneJob, CloneRuns, CloneRunsDeps, CutShortFolder};
-use crate::folder::canonical_path::canonical_folder_path;
+use crate::clone::storage::Storage;
+use crate::folder::canonical_path::folder_key;
 use crate::git::process::{
     CONFIG_UNSET_EXIT_CODE, GitCall, GitError, GitRunner, background_read, strip_line_end,
 };
@@ -59,8 +61,9 @@ use crate::machine_settings::MachineSettingsReader;
 use crate::project::records::{AttachedProjectRoot, ProjectReadError, ProjectRecords};
 use crate::project::service::clone_record::{CloneTarget, CloningProject};
 use crate::project::service::{ProjectService, ProjectServiceError};
-use crate::repo::errors::{RepoRefusal, refuse_distribution, refuse_relative_clone_folder};
+use crate::repo::errors::RepoRefusal;
 use crate::repo::root_resolver::{refusal_of_filesystem_failure, require_unicode_path};
+use crate::wsl;
 
 // Git's own line for an address it can name no folder from, which the refusal carries.
 const NO_DIRECTORY_NAME_LINE: &str = "fatal: No directory name could be guessed.";
@@ -177,6 +180,7 @@ impl CloneService {
             .filter_map(|clone| {
                 let (path, identity) = clone.staged?;
                 Some(CutShortFolder {
+                    place: clone.place,
                     project_id: clone.project_id,
                     staged: match identity {
                         Some(identity) => StagedFolder::Made(StagedClone { path, identity }),
@@ -213,8 +217,8 @@ impl CloneService {
         &self,
         request: &ProjectCloneFolderReadRequest,
     ) -> Result<ProjectCloneFolderReadResponse, CloneServiceError> {
-        let (folder, source, saved) = self
-            .clone_parent(request.parent_folder.as_ref(), request.project_id)
+        let (folder, place, source, saved) = self
+            .clone_parent(request.parent_folder.as_ref(), None, request.project_id)
             .await?;
         let retry_url = saved
             .as_deref()
@@ -226,7 +230,7 @@ impl CloneService {
         if let Some(url) = url.map(FreeFormText::as_str)
             && let Some(name) = repository_name_of(url)
         {
-            let path = folder.join(&name);
+            let path = wsl::join(place.as_ref(), &folder, &name);
             let display = match path.strip_prefix(&self.home_folder) {
                 Ok(relative) => Path::new("~").join(relative),
                 Err(_) => path,
@@ -239,8 +243,7 @@ impl CloneService {
             repository,
             retry_url,
             folder: FilesystemPath::new(folder.to_string_lossy().into_owned())?,
-            // No folder is in a WSL distribution on this system.
-            place: None,
+            place: wsl::distribution_place(place.as_ref()).cloned(),
             source,
         })
     }
@@ -279,13 +282,18 @@ impl CloneService {
             KeyRecord::Canceled => return Err(canceled_start()),
             KeyRecord::New => {}
         }
-        refuse_distribution(request.place.as_ref())?;
-        let (parent_folder, _, _) = self
-            .clone_parent(request.parent_folder.as_ref(), request.project_id)
+        let (parent_folder, place, _, _) = self
+            .clone_parent(
+                request.parent_folder.as_ref(),
+                request.place.as_ref(),
+                request.project_id,
+            )
             .await?;
-        refuse_parent_folder_not_unicode(&parent_folder).await?;
+        if wsl::distribution_place(place.as_ref()).is_none() {
+            refuse_parent_folder_not_unicode(&parent_folder).await?;
+        }
         let url = request.url.as_str();
-        if let Some(project_id) = self.find_attached_project_of(url).await? {
+        if let Some(project_id) = self.find_attached_project_of(url, place.as_ref()).await? {
             return self.answer_with_key(&fields, key, project_id).await;
         }
         let Some(name) = repository_name_of(url) else {
@@ -301,10 +309,13 @@ impl CloneService {
         {
             return self.answer_with_key(&fields, key, project_id).await;
         }
-        let destination = parent_folder.join(&name);
-        let destination_key = canonical_folder_path(&destination).await?;
+        let destination = wsl::join(place.as_ref(), &parent_folder, &name);
+        let destination_key = folder_key(&self.git, place.as_ref(), &destination).await?;
         if self.cards.is_filled_by_running_clone(&destination_key)
-            || read_destination_state(&destination).await? == DestinationState::Taken
+            || Storage::new(&self.git, place.as_ref())
+                .state(&destination)
+                .await?
+                == DestinationState::Taken
         {
             return Err(RepoRefusal::CloneRefused {
                 details: ProjectCloneRefusedDetails::DestinationNotEmpty {},
@@ -322,7 +333,7 @@ impl CloneService {
                     name: ProjectName::new(
                         cut_to_code_points(&name, PROJECT_NAME_MAX_LEN).to_owned(),
                     )?,
-                    place: None,
+                    place: place.clone(),
                 };
                 self.projects
                     .create_cloning_project(project, |project_id| {
@@ -342,6 +353,7 @@ impl CloneService {
             }
         };
         self.runs.start_clone(CloneJob {
+            place,
             project_id,
             key: request.client_idempotency_key,
             url: url.to_owned(),
@@ -469,64 +481,80 @@ impl CloneService {
     async fn clone_parent(
         &self,
         chosen: Option<&FilesystemPath>,
+        requested: Option<&WslPlace>,
         project_id: Option<ProjectId>,
-    ) -> Result<(PathBuf, ProjectCloneFolderSource, Option<String>), CloneServiceError> {
+    ) -> Result<
+        (
+            PathBuf,
+            Option<Place>,
+            ProjectCloneFolderSource,
+            Option<String>,
+        ),
+        CloneServiceError,
+    > {
+        let previous = match project_id {
+            Some(project_id) => Some(
+                self.records
+                    .read_row(project_id)
+                    .await?
+                    .ok_or(RepoRefusal::ProjectNotFound { project_id })?,
+            ),
+            None => None,
+        };
         if let Some(folder) = chosen {
-            refuse_relative_clone_folder(folder.as_str())?;
+            let (path, place) = wsl::locate(self.git.spawner(), folder, requested).await?;
+            if previous.as_ref().is_some_and(|row| row.place != place) {
+                return Err(crate::service::root_mismatch().into());
+            }
             return Ok((
-                PathBuf::from(folder.as_str()),
+                path.as_str().into(),
+                place,
                 ProjectCloneFolderSource::Chosen,
                 None,
             ));
         }
-        if let Some(project_id) = project_id {
-            let row = self
-                .records
-                .read_row(project_id)
-                .await?
-                .ok_or(RepoRefusal::ProjectNotFound { project_id })?;
-            if let Some(clone) = row.clone {
-                let parent = row
-                    .folder_path
-                    .parent()
-                    .expect("a clone's destination joins a name to its parent");
-                return Ok((
-                    parent.to_owned(),
-                    ProjectCloneFolderSource::Previous,
-                    Some(clone.url),
-                ));
-            }
+        if let Some(row) = previous
+            && let Some(clone) = row.clone
+        {
+            let parent = row.folder_path.parent().expect("a clone has a parent");
+            return Ok((
+                parent.to_owned(),
+                row.place,
+                ProjectCloneFolderSource::Previous,
+                Some(clone.url),
+            ));
         }
-        let (parent, source) = self.resolve_clone_folder().await?;
-        Ok((parent, source, None))
-    }
-
-    // The folder set for clones, else the parent of the most recently attached project's folder,
-    // else the home folder, with which of them it is; a folder set in a WSL distribution is
-    // refused, since this daemon reaches none.
-    async fn resolve_clone_folder(
-        &self,
-    ) -> Result<(PathBuf, ProjectCloneFolderSource), CloneServiceError> {
         let settings = self
             .settings
             .read_machine_settings()
             .await
             .map_err(CloneServiceError::MachineSettings)?;
         if let Some(folder) = settings.clone_folder {
-            refuse_distribution(folder.place.as_ref())?;
+            let (path, place) =
+                wsl::locate(self.git.spawner(), &folder.path, folder.place.as_ref()).await?;
             return Ok((
-                PathBuf::from(folder.path.as_str()),
+                path.as_str().into(),
+                place,
                 ProjectCloneFolderSource::Setting,
+                None,
             ));
         }
-        let last_attached = self.records.read_attached_roots().await?.into_iter().next();
-        if let Some(parent) = last_attached
-            .as_ref()
-            .and_then(|root| root.canonical_root.parent())
+        if let Some(root) = self.records.read_attached_roots().await?.into_iter().next()
+            && let Some(parent) = root.canonical_root.parent()
         {
-            return Ok((parent.to_path_buf(), ProjectCloneFolderSource::LastProject));
+            return Ok((
+                parent.to_owned(),
+                root.place,
+                ProjectCloneFolderSource::LastProject,
+                None,
+            ));
         }
-        Ok((self.home_folder.clone(), ProjectCloneFolderSource::Home))
+        Ok((
+            self.home_folder.clone(),
+            wsl::native_place(),
+            ProjectCloneFolderSource::Home,
+            None,
+        ))
     }
 
     // The status a card opens with when none is open: read from the project's record.
@@ -592,12 +620,13 @@ impl CloneService {
     async fn find_attached_project_of(
         &self,
         url: &str,
+        place: Option<&Place>,
     ) -> Result<Option<ProjectId>, CloneServiceError> {
-        let key = repository_key_of(url)?;
+        let key = Storage::new(&self.git, place).key(url).await?;
         let roots = self.records.read_attached_roots().await?;
         let repositories = roots
             .into_iter()
-            .filter(|root| root.vcs_type == VcsType::Git);
+            .filter(|root| root.vcs_type == VcsType::Git && root.place.as_ref() == place);
         let mut origins = stream::iter(repositories)
             .map(|root| async move {
                 let origin = self.read_origin_key(&root).await;
@@ -633,7 +662,11 @@ impl CloneService {
             Err(error) => return Err(error.into()),
         };
         let origin = String::from_utf8_lossy(&strip_line_end(output.stdout)).into_owned();
-        Ok(Some(repository_key_of(&origin)?))
+        Ok(Some(
+            Storage::new(&self.git, root.place.as_ref())
+                .key(&origin)
+                .await?,
+        ))
     }
 }
 
