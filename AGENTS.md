@@ -16,7 +16,7 @@ Features: [README.md](README.md). What is left to build and in what order: [`doc
 
 pnpm 10.33.2, Node ≥ 24.21, and the Rust toolchain `rust-toolchain.toml` pins, which rustup installs. Never `npm` (the workspace uses pnpm's `catalog:` protocol, which npm cannot read).
 
-- `pnpm install` (also installs the git hooks)
+- Run `pnpm install` in each new worktree before building Rust. It installs the Git hooks and builds the JavaScript and grammars the daemon embeds. After editing those inputs, run `pnpm --filter @ai-sidekicks/daemon-engines build` before building the daemon directly.
 - `pnpm typecheck` · `pnpm lint` · `pnpm test` · `pnpm build` · `pnpm format` — Turbo runs `build`, `lint` and `test` over `crates/` through Cargo beside the pnpm packages, and `pnpm format` also runs `cargo fmt` over the crates that stay (`tools/format-rust.mjs`); `pnpm typecheck`, `pnpm lint`, `pnpm test` and `pnpm format` leave out the packages the port deletes, and `pnpm build` still builds them
 - On a development machine every `cargo` command runs through `mbx`, the shared compile cache and scheduler, whose policy is the tracked `.mbx.toml`; CI builds through plain Cargo. The setup is [the Rust build cache runbook](docs/operations/rust-build-cache-runbook.md)
 

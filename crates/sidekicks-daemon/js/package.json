@@ -9,6 +9,7 @@
     "node": ">=24.21.0"
   },
   "scripts": {
+    "postinstall": "pnpm run build",
     "build": "node bundle.mjs"
   },
   "dependencies": {
