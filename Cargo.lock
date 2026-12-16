@@ -8464,6 +8464,7 @@ dependencies = [
  "jiff",
  "reqwest",
  "rmcp",
+ "rusqlite",
  "schemars 1.2.3",
  "serde",
  "serde_json",
@@ -8472,10 +8473,12 @@ dependencies = [
  "sidekicks-provider",
  "sidekicks-std",
  "sidekicks-store",
+ "sidekicks-workspace",
  "tempfile",
  "thiserror 2.0.21",
  "tokio",
  "tokio-util",
+ "toml_edit",
  "tracing",
 ]
 
