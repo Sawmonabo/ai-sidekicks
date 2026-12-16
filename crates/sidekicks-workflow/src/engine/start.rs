@@ -80,6 +80,7 @@ use super::commands::RunReceipt;
 mod check;
 mod errors;
 mod folder;
+pub(crate) mod hold;
 mod node_run;
 mod pins;
 pub(crate) mod reload;
@@ -195,6 +196,7 @@ pub(crate) enum WorkflowStartOutcome {
 /// What a start's checks read: the workflow with its stored pins and provider, its version's body
 /// as the run needs it, the session's working folder and the named project's folder.
 struct CheckedStart {
+    sandbox_background_browser: bool,
     fire: Option<crate::triggers::FireReceipt>,
     definition_id: WorkflowDefinitionId,
     workflow_name: WorkflowName,
@@ -229,6 +231,8 @@ struct ScopeReads {
 
 /// What a [`WorkflowRunStarter`] reads, writes and asks through.
 pub(crate) struct WorkflowRunStarterDependencies {
+    /// The session's browser page, opened on demand.
+    pub(crate) browser: Arc<dyn super::ports::browser::WorkflowBrowser>,
     /// The read pool every read of a start goes through.
     pub(crate) pool: Arc<DatabaseReadPool>,
     /// The event log each start's write is appended to.
@@ -263,6 +267,7 @@ pub(crate) struct WorkflowRunStarterDependencies {
 /// Starts workflow runs: checks each start, prepares the run's folder, reads the scope its steps
 /// share, builds its trigger input, and writes the run's row with its started event in one write.
 pub(crate) struct WorkflowRunStarter {
+    browser: Arc<dyn super::ports::browser::WorkflowBrowser>,
     pool: Arc<DatabaseReadPool>,
     appender: SessionEventAppender,
     writer: Arc<DatabaseWriter>,
@@ -309,6 +314,7 @@ impl WorkflowRunStarter {
             event_log,
             writer,
             machines,
+            browser,
             authorizer,
             payloads,
             run_limits,
@@ -324,6 +330,7 @@ impl WorkflowRunStarter {
             appender: SessionEventAppender::new(event_log, SESSION_EVENT_VERSION.clone()),
             writer,
             machines,
+            browser,
             authorizer,
             payloads,
             run_limits,
@@ -603,6 +610,7 @@ impl WorkflowRunStarter {
                 .as_ref()
                 .map(|binding| context_statement(binding, &prepared.started_at)),
             provider: checked.provider.clone(),
+            sandbox_background_browser: checked.sandbox_background_browser,
             started_at: prepared.started_at.clone(),
             trigger_input: trigger_input.clone(),
             node_run: node_run.clone(),
@@ -621,6 +629,7 @@ impl WorkflowRunStarter {
                 trigger: checked.trigger_node.clone(),
                 chain: chain.clone(),
                 provider: checked.provider.clone(),
+                sandbox_background_browser: checked.sandbox_background_browser,
                 node_run,
                 retried_workflow_run_id: retried_run_id,
                 pin_data,
@@ -718,6 +727,7 @@ impl WorkflowRunStarter {
                     mode,
                     retried_mode: retried.and_then(|retried| retried.first_mode),
                     trigger: checked.trigger_node,
+                    tools: Arc::clone(&checked.graph.tools),
                     nodes: checked.nodes,
                     node_params: Arc::new(node_params),
                     pins: checked.pins,
@@ -737,6 +747,11 @@ impl WorkflowRunStarter {
                     working_folder: prepared.folder.path().to_path_buf(),
                     is_bound: prepared.binding.is_some(),
                     provider: checked.provider,
+                    page: self.browser.page(
+                        session_id,
+                        workflow_run_id,
+                        checked.sandbox_background_browser,
+                    ),
                     redaction: Arc::new(RunRedaction::new(&[])),
                     cancel: CancellationToken::new(),
                 };

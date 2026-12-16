@@ -250,6 +250,11 @@ pub fn quote_call(
         .ok_or(QuoteRefusal::Overflow)
 }
 
+/// A provider's published dollars, rounded once with the same rule used for computed prices.
+pub fn reported_dollars(amount: ExactDecimal) -> Result<UsdMicros, QuoteRefusal> {
+    ScaledAmount::from(amount).to_usd_micros()
+}
+
 impl ScaledAmount {
     const ZERO: Self = Self {
         significand: 0,

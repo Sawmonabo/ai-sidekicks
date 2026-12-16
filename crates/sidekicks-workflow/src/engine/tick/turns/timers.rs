@@ -36,7 +36,6 @@ pub(super) fn complete_timer(live: &mut LiveRun, turn: &mut RunTurn, report: &mu
         publication: None,
         outputs,
         cost: None,
-        log_lines: Vec::new(),
-        run_variables: std::collections::BTreeMap::new(),
+        records: crate::kinds::records::StepRecords::default(),
     });
 }

@@ -422,16 +422,16 @@ impl CodexSessionEstablishment {
             } else {
                 super::ResumeKind::Cold
             };
-            let reply = self
-                .request_resume_with_settings(
-                    record,
-                    &record.thread_settings,
-                    service,
-                    connection,
-                    record.daemon_tool_servers.as_ref(),
-                    kind,
-                )
-                .await;
+            let reply = Self::request_resume_with_settings(
+                &self.dependencies.services,
+                record,
+                &record.thread_settings,
+                service,
+                connection,
+                record.daemon_tool_servers.as_ref(),
+                kind,
+            )
+            .await;
             let (error, is_let_go) = match reply {
                 Ok(reply) if is_loaded && is_moved => {
                     record.is_config_fork_owed = true;

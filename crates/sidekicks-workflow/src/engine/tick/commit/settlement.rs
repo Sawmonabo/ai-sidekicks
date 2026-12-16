@@ -37,7 +37,7 @@ use crate::engine::tick::run_status::whole_milliseconds_between;
 use crate::engine::tick::step_failure::{StepFailureRoute, route_step_failure, step_failure_error};
 use crate::engine::tick::{ParkedAgentRun, StepSettlement};
 use crate::engine::waits::{open_person_wait, suspended_payload};
-use crate::kinds::step_context::{StepRecords, StepRunVariable};
+use crate::kinds::records::{StepRecords, StepRunVariable};
 use crate::kinds::{PersonAsk, PersonWait, StepFailure};
 use crate::runs::record::summary_statement;
 use crate::runs::step_payload::{StepPayloadWriteError, join_step_outputs};
@@ -88,15 +88,9 @@ impl RunTurnCommit {
             StepSettlement::Completed {
                 outputs,
                 cost,
-                log_lines,
-                run_variables,
+                records,
                 publication,
             } => {
-                let records = StepRecords {
-                    log_lines,
-                    run_variables,
-                    ..StepRecords::default()
-                };
                 let answer = self
                     .complete(step, at, outputs, cost, records, publication)
                     .await?;
@@ -388,6 +382,7 @@ impl RunTurnCommit {
         records: StepRecords,
         publication: Option<WorkflowStepPublication>,
     ) -> Result<SettlementAnswer, SettlementWriteFailure> {
+        let advisories = records.advisories();
         let StepRecords {
             log_lines,
             run_variables,
@@ -410,6 +405,7 @@ impl RunTurnCommit {
             &output_lengths,
             &log_ref,
             cost.as_ref(),
+            advisories.as_deref(),
         ));
         self.statements.extend(summary_statement(
             step.workflow_run_id,
@@ -448,7 +444,8 @@ impl RunTurnCommit {
                 cost: cost,
                 output_item_counts: output_lengths.into_iter().map(SafeInt::from_usize).collect(),
                 run_variables_ref: run_variables_ref,
-                publication: publication,
+                publication,
+                advisories,
                 readied: Vec::new(),
             )),
         );

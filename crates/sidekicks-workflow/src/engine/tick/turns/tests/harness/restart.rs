@@ -214,6 +214,7 @@ impl Harness {
             ENGINE_TICK_STATEMENT_CAPACITY + WORKFLOW_KEPT_VALUE_STORE_STATEMENT_CAPACITY,
         ));
         RunReloader {
+            browser: Arc::new(crate::engine::ports::RefusingPorts),
             pool: Arc::clone(&pool),
             kinds: Arc::clone(&self.kinds),
             kept_values: Arc::new(WorkflowKeptValueStore::new(

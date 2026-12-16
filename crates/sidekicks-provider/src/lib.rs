@@ -52,6 +52,7 @@ pub mod service_log;
 pub mod spawn_environment;
 pub mod spawned_version;
 pub mod standing_rule_id;
+pub mod switch_variable;
 pub mod terminal_emission_gate;
 pub mod thread_frame_router;
 pub mod tool_call_action;

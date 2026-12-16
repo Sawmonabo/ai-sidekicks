@@ -15,6 +15,7 @@ import {
 /** The conversation, with side panes only once there is a session to open them on. */
 export interface SessionFrameProps {
   readonly sessionId: string | undefined;
+  readonly previewReason?: string | undefined;
   readonly draftShape?: SessionShape;
   readonly transcript: ReactNode;
   readonly composer: ReactNode;
@@ -35,7 +36,12 @@ export function SessionFrame(props: SessionFrameProps): React.JSX.Element {
     <div className="meridian-session-screen__conversation">
       <div className="meridian-session-screen__head">
         <ErrorBoundary regionName="session header" clock={clock}>
-          <SessionHeader sessionId={props.sessionId} draftShape={props.draftShape} />
+          <SessionHeader
+            sessionId={props.sessionId}
+            draftShape={props.draftShape}
+            openPreview={props.panes?.openPreview}
+            previewReason={props.previewReason}
+          />
         </ErrorBoundary>
       </div>
       <div className="meridian-session-screen__transcript">{props.transcript}</div>

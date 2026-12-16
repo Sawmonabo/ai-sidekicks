@@ -440,6 +440,7 @@ impl CloudMethods {
                 message,
                 origin: None,
                 answers_question_id: None,
+                answer_pages: None,
                 plan_message: None,
                 cloud_task: Some(CloudTaskLink {
                     task_id: task_id.clone(),

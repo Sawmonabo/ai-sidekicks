@@ -54,7 +54,7 @@ use crate::engine::ports::run_limits::ScriptedRunLimits;
 use crate::engine::ports::{KeptEngineRecords, StepPayloadArtifacts};
 use crate::engine::under_way::RunsUnderWay;
 use crate::kinds::{
-    NodeKindTable, PassThroughExecutor, command_test_kind, git_test_kind, main_test_kind, test_kind,
+    NodeKindTable, PassThroughExecutor, command_test_kind, main_test_kind, test_kind,
 };
 use crate::schema::schema_parts;
 use crate::test_rows::{TEST_SESSION_ID, insert_run, insert_workflow_version_body};
@@ -337,6 +337,7 @@ impl Fixture {
             Arc::clone(&roots.log.writer),
         ));
         let starter = WorkflowRunStarter::new(WorkflowRunStarterDependencies {
+            browser: Arc::new(crate::engine::ports::RefusingPorts),
             pool,
             event_log,
             writer,
@@ -376,7 +377,7 @@ impl Fixture {
                         (1, 2),
                         Box::new(PassThroughExecutor),
                     ),
-                    git_test_kind(),
+                    crate::kinds::developer::git::kind(roots.git.clone()),
                     command_test_kind(),
                 ])
                 .expect("the kinds build"),

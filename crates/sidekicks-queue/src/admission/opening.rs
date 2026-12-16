@@ -683,6 +683,17 @@ impl DaemonTurnBindingResolver for QueueAdmission {
                 session_id,
                 source: Box::new(error),
             };
+            let mut spend = self.watch_spend(session_id);
+            if !self
+                .wait_for_spend(session_id, run_id, &mut spend)
+                .await
+                .map_err(not_recorded)?
+            {
+                return Err(DaemonTurnBindingError::NotAdmitted {
+                    session_id,
+                    source: Box::new(NotPlaced { run_id }),
+                });
+            }
             // A process this daemon opened is bound as it stands: the turn may be opening on that
             // process's own task, so it waits for no settle a transition queued behind it holds. A
             // live-only turn opens none: the bind checks the process under its own lock, so one
@@ -773,6 +784,15 @@ impl DaemonTurnBindingResolver for QueueAdmission {
 // A start's failure as the engine reads it: the driver's own error boxed bare, since the queue's
 // wrapping of it is transparent and would hide it from a walk of the failure's causes, and any
 // other failure whole.
+/// The opening's first words for a session that has not yet recorded a first message.
+pub(super) fn opening_words(body: &QueueItemBody) -> Option<MessageContent> {
+    match body {
+        QueueItemBody::Message(message) => read_message_words(&message.content),
+        QueueItemBody::PlanMessage { text, .. } => Some(text.clone()),
+        QueueItemBody::Review { .. } | QueueItemBody::Compaction {} => None,
+    }
+}
+
 fn box_start_failure(error: QueueError) -> Box<dyn Error + Send + Sync> {
     if let QueueError::Driver(driver_error) = error {
         return Box::new(driver_error);

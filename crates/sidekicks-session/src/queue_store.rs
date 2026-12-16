@@ -127,7 +127,7 @@ static CANCEL_UNDELIVERED_SQL: LazyLock<String> =
 
 static RETARGET_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "UPDATE queue_items SET target_run_id = @run_id, updated_at = @now
+        "UPDATE queue_items SET target_run_id = @run_id, updated_at = @now, payload = COALESCE(@followup, payload)
   WHERE id = @id AND state = '{}'",
         <&'static str>::from(QueueItemState::Queued)
     )
@@ -569,10 +569,23 @@ pub fn cancel_undelivered_statement(id: &QueueItemId, now: &WireInstant) -> Writ
 }
 
 /// The statement that points a waiting item at the run it now goes to; refused once it has left.
-pub fn retarget_statement(id: &QueueItemId, run_id: &RunId, now: &WireInstant) -> WriteStatement {
+pub fn retarget_statement(
+    item: &QueueItemRecord,
+    run_id: &RunId,
+    now: &WireInstant,
+) -> WriteStatement {
+    let followup = item
+        .body
+        .as_message()
+        .and_then(|body| body.followup.as_ref())
+        .map(|_| {
+            serde_json::to_string(&item.body).expect("a body of typed members serializes to JSON")
+        });
+    let id = item.id;
     WriteStatement {
         sql: Cow::Borrowed(RETARGET_SQL.as_str()),
         bindings: StatementBindings::Named(vec![
+            nullable_text_binding("@followup", followup.as_deref()),
             text_binding("@id", id.text().as_str()),
             text_binding("@run_id", run_id.text().as_str()),
             text_binding("@now", now.as_str()),

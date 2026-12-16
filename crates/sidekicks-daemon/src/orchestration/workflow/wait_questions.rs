@@ -61,7 +61,7 @@ impl PersonWaitQuestions for WorkflowWaitQuestions {
                     request.session_id,
                     request.wait_id,
                     pages,
-                    Some(form_schema),
+                    Some((request.step, form_schema)),
                 )
                 .await?)
         }
@@ -275,6 +275,7 @@ mod tests {
             run_id: None,
             wait_id: UuidTextForm::from(mint_uuid_v7()),
             state: None,
+            form_step: None,
             form_schema: form_schema
                 .map(|schema| serde_json::from_value(schema).expect("a record")),
             is_tool_server_form: None,

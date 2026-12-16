@@ -280,10 +280,12 @@ pub type RelaunchRuns = Arc<
         + Sync,
 >;
 
-/// The daemon's own tools a spawn offers, given the tool its provider's descriptor names for
-/// waking itself later.
-pub type SpawnCallbackTools =
-    Arc<dyn Fn(Option<&'static str>) -> Vec<SessionCallbackTool> + Send + Sync>;
+/// The daemon's own tools a spawn offers, selected by its provider's declared capabilities.
+pub type SpawnCallbackTools = Arc<
+    dyn Fn(Option<&sidekicks_provider::driver::ProviderDescriptor>) -> Vec<SessionCallbackTool>
+        + Send
+        + Sync,
+>;
 
 /// The session directory's reads and records that the provider side calls: the spawn context of
 /// each process, a session's opening, and each relaunch's binding.
@@ -373,9 +375,7 @@ impl SessionDirectoryProviderPort {
                 knobs.auto_compact_percent,
                 standing.auto_compact,
             ),
-            callback_tools: Some((self.deps.callback_tools)(
-                descriptor.and_then(|descriptor| descriptor.own_wake_up_tool),
-            )),
+            callback_tools: Some((self.deps.callback_tools)(descriptor)),
             tool_servers,
             agent_pack: Vec::new(),
             agent_settings: None,

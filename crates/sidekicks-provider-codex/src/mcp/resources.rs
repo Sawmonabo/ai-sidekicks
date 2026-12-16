@@ -3,15 +3,26 @@
 //! resources beside its resource templates, which are no resources and are not listed; and one
 //! resource's content, as Codex reads it on that conversation with `mcpServer/resource/read`.
 
+use super::config::server_entry::{
+    ARGS_MEMBER, BEARER_TOKEN_ENV_VAR_MEMBER, BEARER_TOKEN_MEMBER, COMMAND_MEMBER, CWD_MEMBER,
+    ENV_HTTP_HEADERS_MEMBER, ENV_MEMBER, HTTP_HEADERS_HELPER_MEMBER, HTTP_HEADERS_MEMBER,
+    URL_MEMBER, read_stdio_variable_names,
+};
+use super::sandbox_wrap::server_variable_names;
+use super::sign_in::CodexServerEntryReader;
 use serde::Deserialize;
 use serde_json::Value;
 use sidekicks_contracts::mcp::server::McpServerName;
+use sidekicks_contracts::mcp::server::config::McpServerAddress;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::resources::{
     McpResourceReadSource, McpResourceSource, not_a_session_server, read_listed_mcp_resource,
     read_mcp_resource_content,
 };
+use sidekicks_provider::driver::mcp_server::resources::{McpServerLaunch, McpServerReach};
+use std::collections::BTreeMap;
 
 use crate::app_server_protocol::{
     MCP_SERVER_RESOURCE_READ_METHOD, MCP_SERVER_STATUS_LIST_METHOD, McpResourceReadParams,
@@ -37,6 +48,91 @@ struct ResourceReadReply {
 }
 
 impl CodexDriver {
+    /// Reaches the selected server from the same effective entry used by a sign-in,
+    /// with the provider's inherited variables and the entry's own values.
+    pub(crate) async fn reach_tool_server(
+        &self,
+        launch: McpServerLaunch,
+    ) -> Result<McpServerReach, DriverError> {
+        let McpServerLaunch {
+            binding,
+            root_folder,
+            working_folder,
+            environment,
+        } = launch;
+        let unavailable = || DriverError::from(not_a_session_server(binding.server_name()));
+        let entry = CodexServerEntryReader::new(&self.registry, &self.project_rules.home_folder)
+            .read(&binding, root_folder.as_deref())
+            .await?
+            .ok_or_else(unavailable)?;
+        let values = |key: &str| -> Result<BTreeMap<String, String>, DriverError> {
+            Ok(entry
+                .get(key)
+                .filter(|value| !value.is_null())
+                .map(BTreeMap::deserialize)
+                .transpose()
+                .map_err(|_| unavailable())?
+                .unwrap_or_default())
+        };
+        let variable = |name: &str| PathRules::NATIVE.environment_value(&environment, name);
+        if let Some(program) = entry.get(COMMAND_MEMBER).and_then(Value::as_str) {
+            let declared = read_stdio_variable_names(&entry).ok_or_else(unavailable)?;
+            let inherited = server_variable_names(&declared)
+                .into_iter()
+                .filter_map(|name| variable(name).map(|value| (name.to_owned(), value.to_owned())))
+                .collect();
+            let arguments = entry
+                .get(ARGS_MEMBER)
+                .filter(|value| !value.is_null())
+                .map(Vec::deserialize)
+                .transpose()
+                .map_err(|_| unavailable())?
+                .unwrap_or_default();
+            let folder = entry
+                .get(CWD_MEMBER)
+                .and_then(Value::as_str)
+                .map_or_else(|| working_folder.clone(), |path| working_folder.join(path));
+            return Ok(McpServerReach::Stdio {
+                program: program.to_owned(),
+                arguments,
+                working_folder: Some(folder),
+                process_environment: inherited,
+                server_environment: values(ENV_MEMBER)?.into_iter().collect(),
+            });
+        }
+        if entry
+            .get(HTTP_HEADERS_HELPER_MEMBER)
+            .is_some_and(|helper| !helper.is_null())
+        {
+            return Err(unavailable());
+        }
+        let address = entry
+            .get(URL_MEMBER)
+            .and_then(Value::as_str)
+            .and_then(McpServerAddress::new)
+            .ok_or_else(unavailable)?;
+        let mut headers = values(HTTP_HEADERS_MEMBER)?;
+        for (header, name) in values(ENV_HTTP_HEADERS_MEMBER)? {
+            if let Some(value) = variable(&name) {
+                headers.insert(header, value.to_owned());
+            }
+        }
+        let token = match entry
+            .get(BEARER_TOKEN_ENV_VAR_MEMBER)
+            .and_then(Value::as_str)
+        {
+            Some(name) => Some(variable(name).ok_or_else(unavailable)?),
+            None => entry.get(BEARER_TOKEN_MEMBER).and_then(Value::as_str),
+        };
+        if let Some(token) = token {
+            headers.insert("Authorization".to_owned(), format!("Bearer {token}"));
+        }
+        Ok(McpServerReach::Address {
+            address,
+            headers: headers.into_iter().collect(),
+        })
+    }
+
     /// The resources Codex lists for `server_name` on `session_id`'s live conversation, every
     /// page read, `complete` false where the page cap stopped the read or a page did not read; a
     /// resource that does not read is left out. Refused `mcp.server.notRunning` when Codex lists

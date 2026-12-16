@@ -246,6 +246,10 @@ CREATE TABLE provider_account_usage_turns (
   cache_read_tokens     INTEGER,
   cache_write_tokens    INTEGER,
   reasoning_tokens      INTEGER,
+  -- A provider's turn price covers its readings together, including after the run ends.
+  billing_thread_id     TEXT,
+  billing_turn_id       TEXT,
+  total_tokens          INTEGER,
   -- What a later repricing reads of the turn's request, each NULL where the provider named none.
   request_key       TEXT,     -- the provider's id of the request, shared by its rows
   speed             TEXT,     -- the request's speed tier, in the provider's word
@@ -271,6 +275,9 @@ CREATE TABLE provider_account_usage_turns (
 
 -- The five reads of the table: the account surface's slices by day and by model, a request's rows
 -- by its key, a session's rows by time, and the held requests' rows no figure names yet.
+CREATE INDEX idx_provider_account_usage_billing_turn
+  ON provider_account_usage_turns(provider, billing_thread_id, billing_turn_id)
+  WHERE billing_turn_id IS NOT NULL;
 CREATE INDEX idx_provider_account_usage_turns_account_day
   ON provider_account_usage_turns(account_id, occurred_at);
 CREATE INDEX idx_provider_account_usage_turns_account_model

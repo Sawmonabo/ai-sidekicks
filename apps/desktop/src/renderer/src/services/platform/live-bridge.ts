@@ -53,6 +53,7 @@ export function createLiveBridge(preloadApi: PreloadApi): PlatformBridge {
  */
 const PRELOAD_NAMESPACE_PRESENCE: Readonly<Record<keyof PreloadApi, true>> = {
   daemon: true,
+  browser: true,
   native: true,
   update: true,
   machineSettings: true,

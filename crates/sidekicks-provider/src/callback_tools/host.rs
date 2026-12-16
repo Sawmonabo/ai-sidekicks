@@ -23,7 +23,7 @@ use sidekicks_std::mutex_lock::lock;
 use strum::IntoStaticStr;
 
 use crate::driver::callback_tool::{
-    CallbackToolInvocation, CallbackToolResult, CallbackToolSessionLink,
+    BrowserToolCall, CallbackToolInvocation, CallbackToolResult, CallbackToolSessionLink,
 };
 use crate::driver::diagnostics::{
     DriverDiagnosticKind, DriverDiagnosticRecord, emit_driver_diagnostic,
@@ -460,7 +460,13 @@ impl CallbackToolHost {
                 Refusal::SupersededBinding,
                 "the call was raised against a callback-tool registry a later spawn replaced",
             )),
-            Some(installed) if installed.tool_names.contains(invocation.tool_name.as_str()) => {
+            // Only a tool the page registered live can be absent from the spawn's registry.
+            // The server resolved it against this entry and a withheld spawn has no tools.
+            Some(installed)
+                if installed.tool_names.contains(invocation.tool_name.as_str())
+                    || (invocation.browser == Some(BrowserToolCall::Page)
+                        && !installed.tool_names.is_empty()) =>
+            {
                 Ok(())
             }
             Some(_) => Err((
@@ -536,7 +542,9 @@ impl CallbackToolHost {
                 error: Some(error.to_string()),
             },
         };
-        if let CallbackToolResult::Completed { session_links, .. } = &result {
+        if matches!(&result, CallbackToolResult::Mcp(reply) if reply.is_error != Some(true)) {
+            record.disposition = CallbackToolActivityDisposition::Completed;
+        } else if let CallbackToolResult::Completed { session_links, .. } = &result {
             record.disposition = CallbackToolActivityDisposition::Completed;
             record.session_links.clone_from(session_links);
         } else if matches!(result, CallbackToolResult::Denied { .. }) {

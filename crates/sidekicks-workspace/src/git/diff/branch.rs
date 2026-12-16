@@ -1,0 +1,204 @@
+//! Branch comparisons pinned to the two resolved commits. Commit authorship comes only from
+//! Git's interpretation of the trailers.
+
+use std::path::Path;
+
+use sidekicks_contracts::git::local::DiffCommit;
+use sidekicks_contracts::git::shared::GitShortObjectId;
+use sidekicks_contracts::place::Place;
+use sidekicks_contracts::repo::git_reads::GitObjectId;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::wire::instant::WireInstant;
+
+use super::{DiffError, FilePatch, OPTIONS, files};
+use crate::git::process::{GitCall, GitRunner, background_read, strip_line_end};
+use crate::git::worktree::reads::{
+    read_branch_figures, read_current_branch, read_remote_default_branch,
+};
+
+/// A ref and its pinned commit.
+pub struct ComparisonEnd {
+    /// The branch label.
+    pub name: String,
+    /// The commit at the time of the read.
+    pub commit: GitObjectId,
+}
+
+/// The two branches used for a local comparison or returned by the host.
+pub struct BranchPair {
+    /// The base against which the branch's work is compared.
+    pub base: ComparisonEnd,
+    /// The branch carrying the changes.
+    pub head: ComparisonEnd,
+}
+
+/// Changes and the full commit picker even when one commit is selected.
+pub struct BranchChanges {
+    /// Newest first, each with its run if named by the commit.
+    pub history: Vec<(DiffCommit, Option<RunId>)>,
+    /// Changes since the fork point or since the selected commit's parent.
+    pub files: Vec<FilePatch>,
+}
+
+async fn one_id(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    args: &[&str],
+) -> Result<GitObjectId, DiffError> {
+    let answer = git
+        .run(place, GitCall::read(background_read(root, args)))
+        .await?;
+    GitObjectId::new(std::str::from_utf8(&strip_line_end(answer.stdout))?.to_owned())
+        .ok_or(DiffError::Incomplete)
+}
+
+async fn commit(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    name: &str,
+) -> Result<GitObjectId, DiffError> {
+    one_id(
+        git,
+        place,
+        root,
+        &[
+            "rev-parse",
+            "--verify",
+            "--end-of-options",
+            &format!("{name}^{{commit}}"),
+        ],
+    )
+    .await
+}
+
+/// Reads the session's branch and resolves its chosen or recorded base. A repository without a
+/// recorded base prefers the remote's default, then main or master, then the newest other branch.
+pub async fn local_branches(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    base: Option<String>,
+) -> Result<BranchPair, DiffError> {
+    let branch = read_current_branch(git, place, root).await?;
+    let name = branch.as_deref().unwrap_or("HEAD");
+    let preferred = match base {
+        Some(base) => Some(base),
+        None => read_remote_default_branch(git, place, root).await?,
+    };
+    let base = if let Some(base) = preferred.filter(|base| base != name) {
+        base
+    } else {
+        let mut branches = read_branch_figures(git, place, root).await?;
+        branches.retain(|candidate| candidate.name != name);
+        branches.sort_by_key(|candidate| {
+            (
+                match candidate.name.as_str() {
+                    "main" => 0,
+                    "master" => 1,
+                    _ => 2,
+                },
+                std::cmp::Reverse(candidate.newest_commit_seconds),
+            )
+        });
+        branches
+            .into_iter()
+            .next()
+            .map_or_else(|| name.to_owned(), |candidate| candidate.name)
+    };
+    let head = commit(git, place, root, "HEAD").await?;
+    let base_id = commit(git, place, root, &base).await?;
+    Ok(BranchPair {
+        base: ComparisonEnd {
+            name: base,
+            commit: base_id,
+        },
+        head: ComparisonEnd {
+            name: name.to_owned(),
+            commit: head,
+        },
+    })
+}
+
+const LOG_FIELDS: &str = "--format=%H%x00%h%x00%ct%x00%(trailers:key=Agent-Run,valueonly)%x00%s";
+
+/// Compares the branch to its merge base or one of its commits to that commit's first parent.
+pub async fn read_branch(
+    git: &GitRunner,
+    place: Option<&Place>,
+    root: &Path,
+    pair: &BranchPair,
+    selected: Option<&GitObjectId>,
+) -> Result<BranchChanges, DiffError> {
+    let base = pair.base.commit.as_str();
+    let head = pair.head.commit.as_str();
+    let range = format!("{base}..{head}");
+    let log = git
+        .run(
+            place,
+            GitCall::read(background_read(
+                root,
+                &[
+                    "log",
+                    "--no-show-signature",
+                    "--no-notes",
+                    LOG_FIELDS,
+                    "-z",
+                    &range,
+                    "--",
+                ],
+            )),
+        )
+        .await?;
+    let mut fields = std::str::from_utf8(&log.stdout)?.split_terminator('\0');
+    let mut history = Vec::new();
+    while let Some(id) = fields.next() {
+        let commit_id = GitObjectId::new(id.to_owned()).ok_or(DiffError::Incomplete)?;
+        let short_id = fields
+            .next()
+            .and_then(|value| GitShortObjectId::new(value.to_owned()))
+            .ok_or(DiffError::Incomplete)?;
+        let landed_at = fields
+            .next()
+            .and_then(|value| value.parse::<i64>().ok())
+            .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
+            .and_then(WireInstant::from_timestamp)
+            .ok_or(DiffError::Incomplete)?;
+        let agent_run = fields
+            .next()
+            .and_then(|trailer| RunId::new(trailer.trim()).ok());
+        let subject = fields.next().ok_or(DiffError::Incomplete)?.to_owned();
+        history.push((
+            DiffCommit {
+                commit_id,
+                short_id,
+                subject,
+                landed_at,
+                agent: None,
+            },
+            agent_run,
+        ));
+    }
+    let (from, to) = if let Some(id) = selected {
+        if !history.iter().any(|(commit, _)| &commit.commit_id == id) {
+            return Err(DiffError::OutsideBranch);
+        }
+        let parent = commit(git, place, root, &format!("{}^1", id.as_str())).await?;
+        (parent, id.as_str())
+    } else {
+        (
+            one_id(git, place, root, &["merge-base", base, head]).await?,
+            head,
+        )
+    };
+    let mut arguments = OPTIONS.to_vec();
+    arguments.extend([from.as_str(), to, "--"]);
+    let changes = git
+        .run(place, GitCall::read(background_read(root, &arguments)))
+        .await?;
+    Ok(BranchChanges {
+        history,
+        files: files(&changes.stdout)?,
+    })
+}

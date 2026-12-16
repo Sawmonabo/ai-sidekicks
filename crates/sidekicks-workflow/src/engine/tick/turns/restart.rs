@@ -266,10 +266,12 @@ impl EngineTick {
                     canceling.push(live_step.step.clone());
                 }
                 WorkflowStepStatus::Running
-                    if live.scope.nodes[&live_step.step.node_id].kind.0.as_str()
-                        == crate::kinds::execute::KIND =>
+                    if matches!(
+                        live.scope.nodes[&live_step.step.node_id].kind.0.as_str(),
+                        crate::kinds::execute::KIND | crate::kinds::developer::mcp_tool::KIND
+                    ) =>
                 {
-                    // Reattach by the stored parent execution, even if the child has ended.
+                    // Reattach to a child or a tool call by this execution’s durable identity.
                     live.held.dispatches.push(live_step.step.clone());
                 }
                 WorkflowStepStatus::Running => stopping.push(live_step.step.clone()),

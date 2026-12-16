@@ -2,10 +2,10 @@
 //! secrets, cancel and redaction, the services it runs through, and the log lines, progress and run
 //! variables it records for the step's driver to take.
 
-use std::collections::BTreeMap;
+use super::records::{StepRecords, StepRunVariable};
 use std::ffi::OsString;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -238,33 +238,16 @@ fn process_failure(error: PortError) -> StepFailure {
     StepFailure::Failed(Box::new(failure))
 }
 
-/// A run variable a step set: its value, and whether later runs keep it.
-#[derive(Clone, Debug, PartialEq)]
-pub(crate) struct StepRunVariable {
-    /// The value.
-    pub(crate) value: Value,
-    /// Whether later runs of the workflow read it too.
-    pub(crate) is_kept: bool,
-}
-
-/// What a step recorded since the step's driver last took its records, which it takes when woken
-/// and when the step ends.
-#[derive(Debug, Default)]
-pub(crate) struct StepRecords {
-    /// The log lines, each scrubbed of the run's secrets.
-    pub(crate) log_lines: Vec<String>,
-    /// Whether the step reported progress.
-    pub(crate) has_progressed: bool,
-    /// The run variables the step set, by name, the latest value of each.
-    pub(crate) run_variables: BTreeMap<String, StepRunVariable>,
-}
-
 /// What a running step reads and records. The step's driver holds it while the executor runs, and
 /// takes its records when woken and when the step ends.
 #[expect(dead_code, reason = "the kinds' executors, which read it")]
 pub(crate) struct StepContext {
+    /// A tool call shares its caller's execution index and needs independent command receipts.
+    pub(crate) is_tool_call: bool,
     file_writes: crate::engine::files::WorkflowFileWrites,
     written_paths: Mutex<Vec<PathBuf>>,
+    /// The daemon stopped before a call ended. Keep the running row for recovery.
+    pub(crate) is_stopping: AtomicBool,
     /// The session the run lives in.
     pub(crate) session_id: SessionId,
     /// The step.
@@ -284,6 +267,8 @@ pub(crate) struct StepContext {
     pub(crate) permission_level: PermissionLevel,
     /// The folder the run works in.
     pub(crate) working_folder: PathBuf,
+    /// The attached project whose server bindings this step may use.
+    pub(crate) project: Option<sidekicks_contracts::project::ProjectId>,
     /// The workflow's provider as the run started, whose sandbox and shell its command steps use;
     /// `None` when the workflow names none, which a start allows only when no step runs in a
     /// sandbox.
@@ -307,6 +292,14 @@ pub(crate) struct StepContext {
     pub(crate) payloads: Arc<dyn StepPayloadArtifacts>,
     /// The daemon's HTTP client.
     pub(crate) http: reqwest::Client,
+    /// Checks the checkout around work performed outside the engine.
+    pub(crate) process_captures: Arc<dyn crate::engine::ports::ProcessCaptures>,
+    /// Live bindings and session tool connections.
+    pub(crate) tool_calls: Arc<dyn crate::engine::ports::tool_call::StepToolCaller>,
+    /// Whether an execution is being taken back after a restart.
+    pub(crate) is_continuing: bool,
+    /// The run's page in its session.
+    pub(crate) page: Arc<dyn crate::engine::ports::browser::WorkflowPage>,
     /// The node's params.
     params: StepParams,
     /// The step's templates open on the expression thread, `None` when its params hold none.
@@ -346,6 +339,8 @@ pub(crate) struct StepContextParts {
     pub(crate) permission_level: PermissionLevel,
     /// The folder the run works in.
     pub(crate) working_folder: PathBuf,
+    /// The attached project whose server bindings this step may use.
+    pub(crate) project: Option<sidekicks_contracts::project::ProjectId>,
     /// The workflow's provider as the run started, whose sandbox and shell its command steps use;
     /// `None` when the workflow names none, which a start allows only when no step runs in a
     /// sandbox.
@@ -369,6 +364,14 @@ pub(crate) struct StepContextParts {
     pub(crate) payloads: Arc<dyn StepPayloadArtifacts>,
     /// The daemon's HTTP client.
     pub(crate) http: reqwest::Client,
+    /// Checks the checkout around work performed outside the engine.
+    pub(crate) process_captures: Arc<dyn crate::engine::ports::ProcessCaptures>,
+    /// Live bindings and session tool connections.
+    pub(crate) tool_calls: Arc<dyn crate::engine::ports::tool_call::StepToolCaller>,
+    /// Whether an execution is being taken back after a restart.
+    pub(crate) is_continuing: bool,
+    /// The run's page in its session.
+    pub(crate) page: Arc<dyn crate::engine::ports::browser::WorkflowPage>,
     /// The node's params.
     pub(crate) params: StepParams,
     /// The step's templates open on the expression thread, `None` when its params hold none.
@@ -411,6 +414,7 @@ impl StepContext {
             loop_batch,
             permission_level,
             working_folder,
+            project,
             provider,
             environment_rows,
             secrets,
@@ -421,6 +425,10 @@ impl StepContext {
             processes,
             payloads,
             http,
+            process_captures,
+            tool_calls,
+            is_continuing,
+            page,
             params,
             expressions,
         } = parts;
@@ -429,7 +437,9 @@ impl StepContext {
         }
         Self {
             file_writes,
+            is_stopping: AtomicBool::new(false),
             written_paths: Mutex::default(),
+            is_tool_call: false,
             session_id,
             step,
             node_key,
@@ -439,6 +449,7 @@ impl StepContext {
             loop_batch,
             permission_level,
             working_folder,
+            project,
             provider,
             environment_rows,
             secrets,
@@ -449,6 +460,10 @@ impl StepContext {
             processes,
             payloads,
             http,
+            process_captures,
+            tool_calls,
+            is_continuing,
+            page,
             params,
             expressions,
             item_call_offset: AtomicUsize::new(0),
@@ -462,6 +477,16 @@ impl StepContext {
     /// that item when it reads its params.
     pub(crate) fn begin_item_call(&self, item_index: usize) {
         self.item_call_offset.store(item_index, Ordering::Relaxed);
+    }
+
+    /// The call's position in input order, including the offset of a per-item execution.
+    pub(super) fn item_index(&self) -> usize {
+        self.item_call_offset.load(Ordering::Relaxed)
+    }
+
+    /// Adds the number of emitted elements to this step's array split advisory.
+    pub(super) fn record_split(&self, count: usize) {
+        *lock(&self.records).split_items.get_or_insert(0) += count;
     }
 
     /// Reads a setting that determines the graph before any item's expressions run.
@@ -489,7 +514,7 @@ impl StepContext {
         let Some(expressions) = &self.expressions else {
             return Ok((Arc::clone(&self.params.base), Vec::new()));
         };
-        let offset = self.item_call_offset.load(Ordering::Relaxed);
+        let offset = self.item_index();
         let mut values = expressions.evaluate_item(offset + item_index).await?;
         let fills = values
             .drain(self.params.template_paths.len()..)
@@ -519,6 +544,35 @@ impl StepContext {
     /// Includes lines a bounded executor already discarded in the step's overflow count.
     pub(crate) fn count_unkept_log_lines(&self, count: usize) {
         self.log_lines_written.fetch_add(count, Ordering::Relaxed);
+    }
+
+    /// Tracks changes while work runs, including a failed call or one that was canceled.
+    pub(crate) async fn capture_process<T>(&self, work: impl std::future::Future<Output = T>) -> T {
+        let mut uncovered = None;
+        let finish = {
+            let run_id = self.step.workflow_run_id;
+            match self
+                .process_captures
+                .begin(self.session_id, self.step.clone(), self.file_writes.clone())
+                .await
+            {
+                Ok(finish) => Some(finish),
+                Err(error) => {
+                    self.write_log(&format!("File tracking failed. {error}"));
+                    // Without a baseline, attribute any contemporaneous change conservatively.
+                    uncovered = Some(self.file_writes.step_process(run_id, None));
+                    None
+                }
+            }
+        };
+        let answer = work.await;
+        drop(uncovered);
+        if let Some(finish) = finish
+            && let Err(error) = finish().await
+        {
+            self.write_log(&format!("File tracking failed. {error}"));
+        }
+        answer
     }
 
     /// Checks the exact program and arguments before any of the step's packages are installed.
@@ -575,6 +629,27 @@ impl StepContext {
         environment: Vec<(String, SecretString)>,
         timeout_ms: Option<u64>,
     ) -> Result<StepProcessEnd, StepFailure> {
+        let result = self
+            .launch_process_in(
+                self.working_folder.clone(),
+                command,
+                input,
+                environment,
+                timeout_ms,
+            )
+            .await?;
+        self.require_success(result)
+    }
+
+    /// Runs the command in the selected folder, keeping the exit status available to test reports.
+    pub(super) async fn launch_process_in(
+        &self,
+        working_folder: PathBuf,
+        command: StepCommand,
+        input: Option<Vec<u8>>,
+        environment: Vec<(String, SecretString)>,
+        timeout_ms: Option<u64>,
+    ) -> Result<StepProcessEnd, StepFailure> {
         let cancel = self.cancel.child_token();
         let process = self
             .processes
@@ -586,7 +661,7 @@ impl StepContext {
                 admission: self.admission.clone(),
                 provider: self.provider.clone(),
                 permission_level: self.permission_level,
-                working_folder: self.working_folder.clone(),
+                working_folder,
                 cancel: cancel.clone(),
                 redaction: Arc::clone(&self.redaction),
                 environment_rows: Arc::clone(&self.environment_rows),
@@ -622,6 +697,14 @@ impl StepContext {
         for line in String::from_utf8_lossy(&result.stderr).lines() {
             self.write_log(line);
         }
+        Ok(result)
+    }
+
+    /// Preserves the process failure and its output for the step's error policy.
+    pub(super) fn require_success(
+        &self,
+        result: StepProcessEnd,
+    ) -> Result<StepProcessEnd, StepFailure> {
         let message = match &result.exit {
             WorkflowStepProcessExit::Code(code) if code.exit_code.get() == 0 => return Ok(result),
             WorkflowStepProcessExit::Code(code) => {
@@ -707,6 +790,7 @@ pub(crate) fn test_step_context(
         StepParams::read(params, None, false).expect("the test's params read");
     let ports = crate::engine::ports::refusing_engine_ports();
     StepContext::new(StepContextParts {
+        page: Arc::new(crate::engine::ports::RefusingPorts),
         file_writes: ports.file_writes,
         session_id: SessionId::new("0190a2b4-7c3d-7e5f-8a1b-2c3d4e5f6a7b")
             .expect("the test's session id is a UUID"),
@@ -727,6 +811,7 @@ pub(crate) fn test_step_context(
         loop_batch: None,
         permission_level: PermissionLevel::Ask,
         working_folder: PathBuf::from("/workspace"),
+        project: None,
         environment_rows: Arc::from([]),
         provider: Some(
             ProviderId::new("test-provider".to_owned()).expect("the test's provider id"),
@@ -738,7 +823,10 @@ pub(crate) fn test_step_context(
         step_actions: ports.step_actions,
         processes: ports.processes,
         payloads: ports.payloads,
-        http: reqwest::Client::new(),
+        http: crate::engine::ports::step_http_client().expect("a step client"),
+        process_captures: ports.process_captures,
+        tool_calls: ports.tool_calls,
+        is_continuing: false,
         params,
         expressions: None,
     })

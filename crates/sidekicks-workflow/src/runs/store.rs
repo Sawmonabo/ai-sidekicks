@@ -4,7 +4,7 @@
 
 use std::sync::LazyLock;
 
-use rusqlite::{Connection, Row, named_params};
+use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use sidekicks_contracts::session::cost::UsdMicros;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::UuidText;
@@ -13,13 +13,15 @@ use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::workflow::definition::document::{WorkflowDefinitionId, WorkflowEdge};
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
-use sidekicks_contracts::workflow::run::list::{WorkflowRunListCursor, WorkflowRunListRequest};
+use sidekicks_contracts::workflow::run::list::{
+    WorkflowRunListCursor, WorkflowRunListRequest, WorkflowRunSummary,
+};
 use sidekicks_contracts::workflow::run::records::{
     WorkflowChainQuestion, WorkflowChainRoot, WorkflowLiveStep, WorkflowRunReview,
 };
 use sidekicks_contracts::workflow::run::snapshot::WorkflowRunEpoch;
 use sidekicks_contracts::workflow::run::status::{WorkflowStepStatus, WorkflowWaitCause};
-use sidekicks_contracts::workflow::run::step::record::WorkflowCost;
+use sidekicks_contracts::workflow::run::step::record::{WorkflowCost, WorkflowStep};
 use sidekicks_store::database::statement::json_list_value;
 use sidekicks_store::database::stored_column::{
     closed_word, optional_safe_int_column, optional_text_column, safe_int_column, text_column,
@@ -34,15 +36,17 @@ use crate::runs::record::{
 };
 use crate::runs::spent_account::spent_account_columns;
 
+mod actions;
 mod methods;
 mod outputs;
 mod responses;
 
+pub use self::actions::{WorkflowFix, WorkflowFixSession};
 pub use self::methods::register_run_reads;
-pub(crate) use methods::ReadError;
+pub(crate) use methods::{ProviderWords, ReadError};
 
-/// Prepared reads for one run, the runs list and a run's output summaries.
-pub const WORKFLOW_RUN_STORE_STATEMENT_CAPACITY: usize = 3;
+/// Prepared reads for the run page, runs list, output summaries and individual live rows.
+pub const WORKFLOW_RUN_STORE_STATEMENT_CAPACITY: usize = 7;
 
 // Read the live step and cost the same way in the list and on the run page. The first
 // billed step identifies the account on a run whose steps used several.
@@ -79,18 +83,23 @@ static LIVE_STEP: LazyLock<String> = LazyLock::new(|| {
     )
 });
 
-// A person's answer is committed together with its resume. An approval's gate event
-// immediately precedes the resume, and a form or reply's question settlement follows it.
-// Read the immutable receipts once for the run to keep repeated nodes and attempts apart.
+// A session's creation and its first user send share a key. A stopped send can be retried
+// until its message is in the log, when the run can link straight to the new session.
+const FIX_SENT: &str = "EXISTS (
+    SELECT 1 FROM session_create_requests AS request
+    JOIN session_events AS seed ON seed.session_id = request.session_id
+      AND seed.type = 'user.message.sent'
+      AND json_extract(seed.payload, '$.clientIdempotencyKey') = request.client_idempotency_key
+    WHERE request.session_id = fix.session_id)";
+
 static READ_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
-    format!(
-        r#"WITH selected AS MATERIALIZED (
-      SELECT {RUN_COLUMNS}, {RUN_TOTALS}, {RUN_EPOCH_SQL} AS epoch,
+    let selected = format!(
+        r#"SELECT {RUN_COLUMNS}, {RUN_TOTALS}, {RUN_EPOCH_SQL} AS epoch,
         json_extract(version.definition_body, '$.edges') AS edges,
         root.id AS root_run_id, root_version.definition_id AS root_definition_id,
         json_extract(root_version.definition_body, '$.name') AS root_workflow_name,
         root.started_at AS root_started_at, root.chain_run_count AS root_run_count,
-        fix.session_id AS fix_session_id,
+        CASE WHEN {FIX_SENT} THEN fix.session_id END AS fix_session_id,
         (run.chain_root_run_id = run.id AND {chain_wait}) AS chain_wait,
         answer.outcome AS chain_decision, answer.resolved_at AS chain_at,
         json_extract(answer.decision_context, '$.runCount') AS chain_count
@@ -103,7 +112,30 @@ static READ_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
       LEFT JOIN workflow_gate_resolutions AS answer
         ON answer.workflow_run_id = run.id AND answer.node_id IS NULL
       {live}
-      WHERE run.id = @run_id
+      WHERE run.id = @run_id"#,
+        live = LIVE_STEP.as_str(),
+        chain_wait = chain_question_waiting_condition("run.id"),
+    );
+    step_rows(&selected, "LEFT JOIN", "")
+});
+
+static READ_STEP_SQL: LazyLock<String> = LazyLock::new(|| {
+    step_rows(
+        "SELECT run.id AS run_id,run.session_id AS run_session_id
+     FROM workflow_runs AS run
+     JOIN workflow_versions AS version ON version.id=run.workflow_version_id
+     WHERE run.id=@run_id AND (@definition_id IS NULL OR version.definition_id=@definition_id)",
+        "JOIN",
+        "AND step.execution_index = @execution_index",
+    )
+});
+
+// The approval receipt precedes the resume and the question settlement follows it.
+// Project both from the run's events, keeping repeated attempts apart.
+fn step_rows(selected: &str, join: &str, position: &str) -> String {
+    format!(
+        r#"WITH selected AS MATERIALIZED (
+      {selected}
     ), answers AS MATERIALIZED (
       SELECT json_extract(resumed.payload, '$.executionIndex') AS position,
         resumed.occurred_at AS at,
@@ -125,10 +157,10 @@ static READ_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
         json_extract(queued.payload, '$.workflow.step.attempt') AS attempt,
         json_extract(queued.payload, '$.resolvedAgent.resolvedConfiguration') AS configuration
       FROM selected
-      JOIN runs AS child ON child.session_id = selected.run_session_id
-        AND child.parent_run_id = selected.run_id
-      JOIN session_events AS queued ON queued.session_id = child.session_id
-        AND queued.run_id = child.run_id AND queued.type = 'agent.run.queued'
+      JOIN session_events AS queued ON queued.session_id = selected.run_session_id
+        AND queued.type = 'agent.run.queued'
+        AND json_extract(queued.payload, '$.workflow.step.workflowRunId') IS NOT NULL
+        AND json_extract(queued.payload, '$.workflow.step.workflowRunId') = selected.run_id
     )
   SELECT selected.*, context.run_id IS NOT NULL AS execution_context_captured,
     context.point_capture_error,
@@ -136,19 +168,29 @@ static READ_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     child.id AS child_run_id, agents.configuration AS resolved_configuration,
     answers.kind AS answer_kind, answers.at AS answer_at,
     CASE WHEN step.wait_cause = 'reply' THEN (
-      SELECT json_object('questionId', question.id, 'waitId', step.wait_id,
+      SELECT json_object('questionId', json_extract(question.payload, '$.questionId'),
+          'waitId', step.wait_id,
           'prompt', json_extract(asked.payload, '$.prompt'))
-      FROM questions AS question
-      JOIN session_events AS asked ON asked.session_id = question.session_id
-        AND asked.workflow_run_id = selected.run_id AND asked.type = 'workflow.phase.suspended'
+      FROM session_events AS asked
+      JOIN session_events AS question ON question.session_id = asked.session_id
+        AND question.type = 'question.asked'
+        AND json_extract(question.payload, '$.waitId') = step.wait_id
+      WHERE asked.session_id = selected.run_session_id AND asked.workflow_run_id = selected.run_id
+        AND asked.type = 'workflow.phase.suspended'
         AND json_extract(asked.payload, '$.waitId') = step.wait_id
-      WHERE question.session_id = selected.run_session_id AND question.wait_id = step.wait_id
-        AND question.state = 'open'
-      ORDER BY asked.sequence DESC LIMIT 1) END AS reply_question,
+        AND NOT EXISTS (
+          SELECT 1 FROM session_events AS closed
+          WHERE closed.session_id = question.session_id AND closed.sequence > question.sequence
+            AND ((closed.type = 'question.canceled'
+                    AND json_extract(closed.payload, '$.questionId') =
+                        json_extract(question.payload, '$.questionId'))
+              OR (closed.type = 'question.wait.settled'
+                    AND json_extract(closed.payload, '$.waitId') = step.wait_id)))
+      ORDER BY question.sequence DESC LIMIT 1) END AS reply_question,
     {STEP_COLUMNS}, {account_columns}
   FROM selected
   LEFT JOIN run_execution_contexts AS context ON context.run_id = selected.run_id
-  LEFT JOIN workflow_steps AS step ON step.workflow_run_id = selected.run_id
+  {join} workflow_steps AS step ON step.workflow_run_id = selected.run_id {position}
   LEFT JOIN provider_accounts AS account ON account.account_id = step.wait_account_id
   LEFT JOIN workflow_runs AS child ON child.parent_step_json IS NOT NULL
     AND json_extract(child.parent_step_json, '$.workflowRunId') = selected.run_id
@@ -159,9 +201,27 @@ static READ_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     AND agents.attempt = step.attempt
   LEFT JOIN answers ON answers.position = step.execution_index
   ORDER BY step.execution_index"#,
-        live = LIVE_STEP.as_str(),
-        chain_wait = chain_question_waiting_condition("run.id"),
         account_columns = spent_account_columns("account"),
+    )
+}
+
+static SUMMARY_COLUMNS: LazyLock<String> = LazyLock::new(|| {
+    format!(
+  "(SELECT COUNT(*) FROM workflow_steps AS step WHERE step.workflow_run_id = run.id)
+   AS step_count, {RUN_TOTALS}, live.wait_cause AS waiting_cause, live.resume_at AS waiting_resume_at"
+)
+});
+
+static RUN_SUMMARY_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT {RUN_COLUMNS}, json_extract(version.definition_body, '$.name') AS definition_name,
+            {summary}
+       FROM workflow_runs AS run
+       JOIN workflow_versions AS version ON version.id=run.workflow_version_id
+       {live}
+      WHERE run.id=@run_id AND (@definition_id IS NULL OR version.definition_id=@definition_id)",
+        summary = SUMMARY_COLUMNS.as_str(),
+        live = LIVE_STEP.as_str(),
     )
 });
 
@@ -194,9 +254,7 @@ static LIST_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
     LIMIT @page_row_limit
   )
   SELECT (SELECT COUNT(*) FROM matched) AS total_count, page.*,
-    (SELECT COUNT(*) FROM workflow_steps AS step WHERE step.workflow_run_id = page.run_id)
-      AS step_count,
-    {RUN_TOTALS}, live.wait_cause AS waiting_cause, live.resume_at AS waiting_resume_at,
+    {summary},
     @session_id IS NULL OR EXISTS (SELECT 1 FROM sessions WHERE id = @session_id)
       AS session_exists,
     @definition_id IS NULL OR EXISTS (SELECT 1 FROM workflow_definitions WHERE id = @definition_id)
@@ -210,6 +268,7 @@ static LIST_RUNS_SQL: LazyLock<String> = LazyLock::new(|| {
   LEFT JOIN workflow_versions AS version ON version.id = page.run_workflow_version_id
   {live}
   ORDER BY page.run_started_at DESC, page.run_id DESC",
+        summary = SUMMARY_COLUMNS.as_str(),
         live = LIVE_STEP.as_str(),
     )
 });
@@ -307,6 +366,78 @@ impl<'connection> WorkflowRunStore<'connection> {
     /// A store reading through `reader`, one of the daemon's read-only connections.
     pub(crate) fn new(reader: &'connection Connection) -> Self {
         Self { reader }
+    }
+
+    /// The newest summary of a changed run. A deletion supersedes a pending state frame.
+    pub(crate) fn summary(
+        &self,
+        run: WorkflowRunId,
+        definition: Option<WorkflowDefinitionId>,
+    ) -> Result<Option<WorkflowRunSummary>, ReadError> {
+        self.reader
+            .prepare_cached(&RUN_SUMMARY_SQL)
+            .and_then(|mut statement| {
+                statement.query_row(named_params!{
+                "@run_id": run.text().as_str(),
+                "@definition_id": definition.map(|id| id.text()).as_ref().map(UuidText::as_str),
+            }, list_entry_from_row).optional()
+            })
+            .map_err(WorkflowRunStoreError::from)?
+            .map(responses::summary)
+            .transpose()
+    }
+
+    /// A single changed step, including the account label and any recorded answer.
+    pub(crate) fn step(
+        &self,
+        run: WorkflowRunId,
+        definition: Option<WorkflowDefinitionId>,
+        execution_index: u64,
+        words: &ProviderWords,
+    ) -> Result<Option<WorkflowStep>, ReadError> {
+        self.reader.prepare_cached(&READ_STEP_SQL)
+            .and_then(|mut statement| statement.query_row(named_params!{
+                "@run_id": run.text().as_str(),
+                "@definition_id": definition.map(|id| id.text()).as_ref().map(UuidText::as_str),
+                "@execution_index": i64::try_from(execution_index).expect("step positions are safe integers"),
+            }, |row| stored_step_from_row(run,row)).optional())
+            .map_err(WorkflowRunStoreError::from)?
+            .map(|step| responses::step_response(step,words)).transpose()
+    }
+
+    /// A crash or cancellation can settle many steps with a single event. Walk their
+    /// positions one at a time while the client has credit.
+    pub(crate) fn canceled_step(
+        &self,
+        run: WorkflowRunId,
+        definition: Option<WorkflowDefinitionId>,
+        from: u64,
+    ) -> Result<Option<u64>, WorkflowRunStoreError> {
+        let canceled = <&'static str>::from(WorkflowStepStatus::Canceled);
+        let from = i64::try_from(from).expect("a step position and its successor fit i64");
+        Ok(self
+            .reader
+            .prepare_cached(
+                "SELECT step.execution_index FROM workflow_steps AS step
+              JOIN workflow_runs AS run ON run.id=step.workflow_run_id
+              JOIN workflow_versions AS version ON version.id=run.workflow_version_id
+             WHERE step.workflow_run_id=?1 AND step.status=?2 AND step.execution_index>=?3
+               AND (?4 IS NULL OR version.definition_id=?4)
+             ORDER BY step.execution_index LIMIT 1",
+            )?
+            .query_row(
+                (
+                    run.text().as_str(),
+                    canceled,
+                    from,
+                    definition
+                        .map(|id| id.text())
+                        .as_ref()
+                        .map(UuidText::as_str),
+                ),
+                |row| Ok(safe_int_column::<0>(row, 0)?.get()),
+            )
+            .optional()?)
     }
 
     /// The common page bound for tools and the runs table. More runs follow the cursor.

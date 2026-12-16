@@ -50,6 +50,7 @@ const CHILD_START: &str = "SELECT version.id, parent.chain_root_run_id, parent.c
 
 /// The starter owns the kinds it checks, so the call back from an executor is weak.
 pub(crate) struct ChildWorkflows {
+    starts: Arc<super::start::hold::StartQueue>,
     pool: Arc<DatabaseReadPool>,
     events: Arc<EventLogService>,
     inbox: mpsc::WeakSender<EngineTickInput>,
@@ -59,11 +60,13 @@ pub(crate) struct ChildWorkflows {
 impl ChildWorkflows {
     /// The engine services shared by calls from this catalog.
     pub(super) fn new(
+        starts: Arc<super::start::hold::StartQueue>,
         pool: Arc<DatabaseReadPool>,
         events: Arc<EventLogService>,
         inbox: mpsc::WeakSender<EngineTickInput>,
     ) -> Self {
         Self {
+            starts,
             pool,
             events,
             inbox,
@@ -98,6 +101,10 @@ impl ChildWorkflows {
         let child = match next {
             Child::Existing(run_id) => run_id,
             Child::Start(start) => {
+                let _turn = tokio::select! {
+                    () = context.cancel.cancelled() => return Err("The step was canceled.".into()),
+                    start = self.starts.enter() => start?,
+                };
                 let inbox = self.inbox.upgrade().ok_or("Workflow engine closed.")?;
                 let permit = inbox
                     .reserve()

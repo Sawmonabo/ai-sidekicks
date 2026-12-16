@@ -96,6 +96,10 @@ import SearchFace from "~icons/tabler/search";
 // Two crossing lines.
 import CloseFace from "~icons/tabler/x";
 // One polyline.
+import ReloadFace from "~icons/tabler/reload";
+import CommentFace from "~icons/tabler/message-circle";
+import BoxFace from "~icons/tabler/square-dashed";
+import ChevronLeftFace from "~icons/tabler/chevron-left";
 import ChevronRightFace from "~icons/tabler/chevron-right";
 // One polyline.
 import ChevronDownFace from "~icons/tabler/chevron-down";
@@ -166,6 +170,10 @@ export const GLYPH_ICONS: Readonly<Record<GlyphName, GlyphIcon>> = {
   paperclip: PaperclipFace,
   search: SearchFace,
   close: CloseFace,
+  reload: ReloadFace,
+  comment: CommentFace,
+  box: BoxFace,
+  "chevron-left": ChevronLeftFace,
   "chevron-right": ChevronRightFace,
   "chevron-down": ChevronDownFace,
   pause: PauseFace,

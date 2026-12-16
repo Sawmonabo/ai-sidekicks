@@ -3,10 +3,10 @@
 // drive.
 
 import { render } from "@testing-library/react";
-import { vi } from "vitest";
 
 import { validateRememberedRule, type RememberedRule } from "@ai-sidekicks/contracts/approval";
 
+import type { RevokeRuleCommandInput } from "./contributions/commands.js";
 import { RememberedRules } from "./components/RememberedRules.js";
 import { LiveAnnouncerProvider } from "#renderer/components/LiveAnnouncer/LiveAnnouncerProvider.js";
 
@@ -32,20 +32,7 @@ export function rule(overrides: Readonly<Record<string, unknown>> = {}): Remembe
   return candidate;
 }
 
-/** Render the list over these rules; every member not named falls back to a quiet default. */
-export function renderGrants(options: {
-  readonly rules: readonly RememberedRule[];
-  readonly revoking?: ReadonlySet<string>;
-  readonly onRevoke?: (ruleId: string) => void;
-  readonly unreadableCount?: number;
-}): void {
-  render(
-    <RememberedRules
-      rules={options.rules}
-      unreadableCount={options.unreadableCount ?? 0}
-      revokingRuleIds={options.revoking ?? new Set()}
-      onRevoke={options.onRevoke ?? vi.fn()}
-    />,
-    { wrapper: LiveAnnouncerProvider },
-  );
+/** Mount both the command contribution and its visible list. */
+export function renderGrants(options: RevokeRuleCommandInput): void {
+  render(<RememberedRules {...options} />, { wrapper: LiveAnnouncerProvider });
 }

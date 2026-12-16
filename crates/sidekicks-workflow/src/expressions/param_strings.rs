@@ -5,6 +5,7 @@ use std::fmt;
 
 use serde_json::Value;
 use sidekicks_contracts::wire::record::JsonRecord;
+use sidekicks_contracts::workflow::kind::{WorkflowLeafParamSpec, WorkflowParamSpec};
 
 /// One step in a param's value: a member of an object or an entry of an array.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -22,6 +23,47 @@ pub(crate) struct ParamPath {
     pub(crate) param: String,
     /// Each member or entry below the param, outermost first.
     pub(crate) segments: Vec<ParamPathSegment>,
+}
+
+impl ParamPath {
+    /// Finds the declared leaf at this exact path, including fields in repeated collections.
+    pub(crate) fn leaf<'spec>(
+        &self,
+        specs: &'spec [WorkflowParamSpec],
+    ) -> Option<&'spec WorkflowLeafParamSpec> {
+        let mut spec = find_param(specs, &self.param)?;
+        let mut segments = self.segments.iter();
+        loop {
+            match spec {
+                WorkflowParamSpec::Leaf(leaf) => return segments.next().is_none().then_some(leaf),
+                WorkflowParamSpec::Collection(collection) => {
+                    if collection.multiple == Some(true)
+                        && !matches!(segments.next(), Some(ParamPathSegment::Index(_)))
+                    {
+                        return None;
+                    }
+                    let ParamPathSegment::Key(field) = segments.next()? else {
+                        return None;
+                    };
+                    spec = find_param(&collection.fields, field)?;
+                }
+            }
+        }
+    }
+}
+
+/// The param of `specs` whose id is `id`.
+fn find_param<'spec>(
+    specs: &'spec [WorkflowParamSpec],
+    id: &str,
+) -> Option<&'spec WorkflowParamSpec> {
+    specs.iter().find(|spec| {
+        let spec_id = match spec {
+            WorkflowParamSpec::Leaf(leaf) => &leaf.id,
+            WorkflowParamSpec::Collection(collection) => &collection.id,
+        };
+        spec_id.0.as_str() == id
+    })
 }
 
 impl fmt::Display for ParamPath {

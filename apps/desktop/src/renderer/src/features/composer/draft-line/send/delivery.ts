@@ -61,6 +61,7 @@ export function sentFiles(
 export async function deliverMessage(message: MessageDelivery): Promise<void> {
   const { sessionStore, key, taken, request, staging, clock, undoEdit, caret } = message;
   const { sentMessages, composerRequests } = sessionStore;
+  let content = request.content;
   const order = sessionStore.heldValues.valueOf(SEND_ORDER, () => new SendOrder());
   const send = async (
     files: readonly (SessionAttachmentSummary | PendingCopy)[],
@@ -76,7 +77,9 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
         const pending = files.filter((file): file is PendingCopy => "source" in file);
         if (firstCommand !== undefined) {
           const command = await firstCommand();
-          if (command.status !== "send-as-typed") {
+          if (command.status === "compose") {
+            content = command.content;
+          } else if (command.status !== "send-as-typed") {
             sentMessages.release(new Set([key]));
             staging?.restore(pending);
             const applied = command.status === "applied";
@@ -176,7 +179,7 @@ export async function deliverMessage(message: MessageDelivery): Promise<void> {
         if (staged.length > 0) {
           sentMessages.showFiles(key, sentFiles(restored.files, []));
         }
-        sending = attachments.length === 0 ? request : { ...request, attachments };
+        sending = { ...request, content, ...(attachments.length === 0 ? {} : { attachments }) };
         return await message.router.dispatch(sending);
       });
       if (result !== undefined) {

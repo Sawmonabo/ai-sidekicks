@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { useContext, useState } from "react";
 
 import type { ApprovalDecision } from "@ai-sidekicks/contracts/approval";
 import type {
@@ -15,7 +15,7 @@ import { useWorkflowCommandTarget } from "#renderer/features/workflows/hooks/use
 import { useWorkflowCall } from "#renderer/features/workflows/hooks/useWorkflowCall.js";
 import { ActionButton } from "#renderer/features/workflows/components/ActionButton.js";
 import { DayClockFigure } from "#renderer/components/DayClockFigure/DayClockFigure.js";
-import { useWorkflowCommandTargets } from "#renderer/features/workflows/hooks/useWorkflowCommandTargets.js";
+import { WorkflowCommandTargetsContext } from "#renderer/features/workflows/command-target.js";
 import { FigureSentence } from "#renderer/components/FigureSentence/FigureSentence.js";
 import { CHAIN_QUESTION, WAITING_ON_YOU_WORDS } from "#renderer/features/workflows/words.js";
 import { joinFigureSentence, type FigureSentencePart } from "#renderer/lib/figure-sentence.js";
@@ -35,6 +35,7 @@ const CHAIN_ANSWERS: readonly { readonly label: string; readonly decision: Appro
  * once and then from the daemon's record.
  */
 export function ChainQuestion(props: {
+  readonly isSession?: boolean;
   readonly question: WorkflowChainQuestion;
   readonly chainRoot: WorkflowChainRoot;
   readonly bridge: PlatformBridge;
@@ -48,6 +49,7 @@ export function ChainQuestion(props: {
     <ChainReceipt answered={question} />
   ) : (
     <OpenChainQuestion
+      isSession={props.isSession === true}
       chainRoot={props.chainRoot}
       bridge={props.bridge}
       nowMs={props.nowMs}
@@ -68,6 +70,7 @@ function ChainReceipt(props: { readonly answered: AnsweredChainQuestion }): Reac
 }
 
 function OpenChainQuestion(props: {
+  readonly isSession: boolean;
   readonly chainRoot: WorkflowChainRoot;
   readonly bridge: PlatformBridge;
   readonly nowMs: number;
@@ -92,8 +95,8 @@ function OpenChainQuestion(props: {
       props.onAnswered();
     },
   );
-  const commandTargets = useWorkflowCommandTargets();
-  useWorkflowCommandTarget(commandTargets.answerThisRun, {
+  const commandTargets = useContext(WorkflowCommandTargetsContext);
+  useWorkflowCommandTarget(commandTargets?.answerThisRun, {
     unavailable: () => undefined,
     take: () => {
       if (answer.state.kind === "idle" || answer.state.kind === "refused") {
@@ -106,9 +109,9 @@ function OpenChainQuestion(props: {
     return <ChainReceipt answered={answered} />;
   }
   const opening: readonly FigureSentencePart[] = [
-    `${chainRoot.workflowName} started `,
+    `${chainRoot.workflowName} ${props.isSession ? "has started" : "started"} `,
     { wire: formatCount(chainRoot.runCount) },
-    " runs since ",
+    props.isSession ? " runs from its " : " runs since ",
   ];
   // The group's accessible name spells the start out; on screen it is a figure that hovers.
   const askName = `${CHAIN_QUESTION} ${joinFigureSentence(opening)}${formatDayClock(
@@ -118,14 +121,19 @@ function OpenChainQuestion(props: {
   )}`;
   return (
     <div className="meridian-workflow-run__chain-question" role="group" aria-label={askName}>
-      <span className="meridian-workflow-run__eyebrow meridian-workflow-run__eyebrow--attention">
-        {WAITING_ON_YOU_WORDS}
-      </span>
+      {props.isSession ? null : (
+        <span className="meridian-workflow-run__eyebrow meridian-workflow-run__eyebrow--attention">
+          {WAITING_ON_YOU_WORDS}
+        </span>
+      )}
       <div className="meridian-workflow-run__chain-ask">
-        <p className="meridian-workflow-run__chain-ask-question">{CHAIN_QUESTION}</p>
+        {props.isSession ? null : (
+          <p className="meridian-workflow-run__chain-ask-question">{CHAIN_QUESTION}</p>
+        )}
         <p className="meridian-workflow-run__chain-sentence">
           <FigureSentence parts={opening} />
           <DayClockFigure at={chainRoot.startedAt} nowMs={props.nowMs} locale={clockLocale} />
+          {props.isSession ? ` start. ${CHAIN_QUESTION}` : null}
         </p>
       </div>
       <div className="meridian-workflow-run__chain-answers">

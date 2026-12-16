@@ -5,7 +5,7 @@ import type {
   WorkflowParamSpec,
 } from "@ai-sidekicks/contracts/workflow/kind";
 import { ActionButton } from "../../components/ActionButton.js";
-import { RepositoryField } from "../../start/RepositoryField.js";
+import { RepositoryField } from "#renderer/components/RepositoryField/RepositoryField.js";
 import { EXPRESSION_FORMAT, type Inspection } from "./context.js";
 import { AgentField } from "./AgentField.js";
 import { ExpressionPreview } from "./ExpressionPreview.js";
@@ -33,7 +33,10 @@ export function Parameters(props: ParameterProps): React.JSX.Element {
               : [(value ?? {}) as Params];
           return (
             <fieldset key={field.id}>
-              <legend>{field.label}</legend>
+              <legend>
+                {field.label}
+                {field.required === true ? " *" : ""}
+              </legend>
               {rows.map((row, i) => (
                 <div key={i} className="meridian-workflow-fields">
                   <Parameters

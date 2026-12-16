@@ -355,9 +355,8 @@ fn runs_as_asked(live: &LiveClaudeSession, params: &ResumeSessionParams) -> bool
         && requested.callback_tools.as_deref().unwrap_or_default()
             == params.callback_tools.as_deref().unwrap_or_default()
         && requested.agent_pack == params.agent_pack
-        && legs.agent_settings == params.agent_settings
+        && matches_requested_agents(live, params)
         && requested.row_values == params.row_values
-        && legs.subagent_policy == params.subagent_policy
         && legs.output_schema == params.output_schema
         && claude_full_model_id(&live.initialize, &settings.running_model)
             == claude_full_model_id(&live.initialize, params.model.as_str())
@@ -371,6 +370,29 @@ fn runs_as_asked(live: &LiveClaudeSession, params: &ResumeSessionParams) -> bool
                 .as_ref()
                 .map(|level| resolve_claude_output_speed(level.as_str()))
         && settings.ultracode_requested == requested_claude_ultracode(&params.options)
+}
+
+// A fresh request carries only the saved instructions. The live conversation may also have
+// loaded an index. Its presence alone should never trigger a restart.
+fn matches_requested_agents(live: &LiveClaudeSession, params: &ResumeSessionParams) -> bool {
+    let legs = &live.spawn_bound_legs;
+    if legs.agent_settings != params.agent_settings {
+        let mut lead = legs.agent_settings.clone();
+        if let Some(memory) = lead.as_mut().and_then(|agent| agent.memory.as_mut()) {
+            memory.disable();
+        }
+        if lead != params.agent_settings {
+            return false;
+        }
+    }
+    if legs.subagent_policy == params.subagent_policy {
+        return true;
+    }
+    let mut policy = legs.subagent_policy.clone();
+    if let Some(policy) = &mut policy {
+        policy.disable_memory();
+    }
+    policy == params.subagent_policy
 }
 
 // The run in progress among `live_runs` and its newest open turn, which a fresh process continues:

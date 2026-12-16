@@ -2,6 +2,7 @@
 //! loads them up front or defers them, and which of their calls a cancel can stop. Each tool list
 //! the server answers a spawn is built from the groups its provider gets.
 
+use futures::future::BoxFuture;
 use garde::Validate;
 use rmcp::model::JsonObject;
 use schemars::JsonSchema;
@@ -10,7 +11,10 @@ use serde_json::Value;
 use sidekicks_contracts::jsonrpc::issue::{IssuePathSegment, received_issues};
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_contracts::schema::{ListedSchemaError, ReceivedCheckError, listed_schema_for};
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::attachment::check_received;
+use sidekicks_provider::callback_tools::host::CallbackToolPortError;
+use sidekicks_provider::driver::agent_tools::AgentToolChanges;
 
 use crate::tools::gate::CallbackToolGate;
 use crate::tools::session::{ToolDescription, ask, remind, send, start, wait};
@@ -21,6 +25,7 @@ const CANCELABLE_SESSION_TOOLS: &[&str] = &[
     start::DESCRIPTION.name,
     ask::DESCRIPTION.name,
     wait::DESCRIPTION.name,
+    super::bridge::ATTACHED_TOOL.description.name,
 ];
 
 /// One of the daemon's own agent tools: what the model reads about it, how it is gated, and its
@@ -47,6 +52,30 @@ pub enum ToolGroupLoading {
     UpFront,
     /// Held back until the model searches for them.
     Deferred,
+}
+
+/// Browser tools for one session. The loading policy belongs to each group in the list.
+pub trait BrowserTools: Send + Sync {
+    /// The fixed browser tools offered to agents, before the provider and session filters.
+    fn builtins(&self) -> &'static [SessionCallbackTool];
+
+    /// The two page-tool stand-ins load at the start. Other browser tools stay deferred.
+    fn loading(&self, name: &str) -> ToolGroupLoading;
+
+    /// Lists the session's built-ins and its current page tools or their two stand-ins.
+    fn list(
+        &self,
+        session: SessionId,
+        changes: AgentToolChanges,
+    ) -> BoxFuture<'_, Result<Vec<rmcp::model::Tool>, CallbackToolPortError>>;
+
+    /// Checks the session's current page without recreating the listing on every call.
+    fn has_tool<'a>(
+        &'a self,
+        session: SessionId,
+        changes: AgentToolChanges,
+        name: &'a str,
+    ) -> BoxFuture<'a, Result<bool, CallbackToolPortError>>;
 }
 
 /// A group of agent tools a session is offered together.

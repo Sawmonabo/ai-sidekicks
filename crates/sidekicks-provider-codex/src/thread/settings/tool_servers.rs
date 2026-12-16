@@ -8,9 +8,7 @@ use std::sync::Arc;
 use crate::agent_list::CodexCallbackTools;
 use serde_json::{Map, Value, json};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_provider::callback_tools::host::{
-    CallbackToolAdmission, CallbackToolHost, CallbackToolSpawnRequest,
-};
+use sidekicks_provider::callback_tools::host::{CallbackToolHost, CallbackToolSpawnRequest};
 use sidekicks_provider::callback_tools::spawn_binding::{
     CallbackToolSpawnBinding, bind_callback_tools_for_spawn,
 };
@@ -141,6 +139,9 @@ impl CodexDaemonToolServers {
                 provider_registration_unavailable: None,
             },
         );
+        let mut bridge =
+            BridgeListing::from_admission(binding.admission(), callback_tools.agents.clone());
+        bridge.allows_page_tools &= callback_tools.allows_page_tools;
         let route = open_entries(
             route.as_ref(),
             ToolServerSpawn {
@@ -150,12 +151,7 @@ impl CodexDaemonToolServers {
                 conversation: ToolServerConversation::mint(),
                 provider: DESCRIPTOR.provider_id(),
                 dispatcher: Arc::clone(binding.dispatcher()),
-                bridge: match binding.admission() {
-                    CallbackToolAdmission::Admitted { tools } => {
-                        BridgeListing::for_spawn(tools, None, callback_tools.agents.clone())
-                    }
-                    CallbackToolAdmission::Withheld { .. } => BridgeListing::default(),
-                },
+                bridge,
                 hook_tools: Some(hook_tools),
             },
         );

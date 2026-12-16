@@ -29,6 +29,7 @@ impl Armed {
         &mut self,
         services: &TriggerServices,
         fire: &Occurrence,
+        deferred_key: Option<&str>,
     ) -> Result<(), PortError> {
         let WorkflowRunChainPlace::Joins {
             chain_root_run_id, ..
@@ -37,17 +38,22 @@ impl Armed {
             return Err("a chain held its own first run".into());
         };
         let key = format!("chain:{}", mint_uuid_v7());
-        let mut statements = vec![
-            self.definition.advance(&fire.at, None, None),
-            self.definition.state(&key, &serde_json::to_string(fire)?),
-        ];
-        if let Some(row) = fire.event {
-            statements.push(self.definition.state("event", &row.to_string()));
+        let mut statements = vec![self.definition.state(&key, &serde_json::to_string(fire)?)];
+        if let Some(paused) = deferred_key {
+            // The cursor was already advanced. A later occurrence may now be the latest.
+            statements.push(self.definition.clear_state(paused));
+        } else {
+            statements.push(self.definition.advance(&fire.at, None, None));
+            if let Some(row) = fire.event {
+                statements.push(self.definition.state("event", &row.to_string()));
+            }
         }
         services.writer.write(statements).await?;
-        self.definition.last = Some(fire.at.clone());
-        if let Some(row) = fire.event {
-            self.definition.cursor = row;
+        if deferred_key.is_none() {
+            self.definition.last = Some(fire.at.clone());
+            if let Some(row) = fire.event {
+                self.definition.cursor = row;
+            }
         }
         services.engine.hold_trigger(chain_root_run_id).await?;
         // An answer can precede the held row's commit and the worker's notification. Reconcile
@@ -98,7 +104,14 @@ impl Armed {
                 .last
                 .as_ref()
                 .ok_or("a held trigger has no stored fire time")?;
-            let guard = self.definition.advance(last, None, None);
+            let guard = self
+                .definition
+                .advance(last, self.definition.next.as_ref(), None);
+            if let Some(pending) = services.engine.starts.pending() {
+                return self
+                    .defer(services, pending, fire, vec![guard, clear])
+                    .await;
+            }
             if self
                 .submit(services, fire, vec![guard, clear])
                 .await?

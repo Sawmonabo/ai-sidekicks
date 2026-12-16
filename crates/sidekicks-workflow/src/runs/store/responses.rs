@@ -246,7 +246,8 @@ pub(super) fn summary(entry: StoredWorkflowRunListEntry) -> Result<WorkflowRunSu
     })
 }
 
-fn step_response(
+/// Converts a projected step to the same record for a run read and a live change.
+pub(super) fn step_response(
     step: StoredWorkflowStep,
     words: &ProviderWords,
 ) -> Result<WorkflowStep, ReadError> {

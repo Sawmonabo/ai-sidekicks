@@ -6,6 +6,8 @@ import type { PreloadApi } from "./preload-api.js";
 
 /** The channels the preload invokes, by bridge member. */
 export const BRIDGE_CHANNELS = {
+  publishPaneRect: "browser.publishPaneRect",
+  actOnPreview: "browser.act",
   closeDaemonSubscription: "daemon.unsubscribe",
   requestDaemonStart: "daemon.requestStart",
   readMachineSettings: "machineSettings.read",
@@ -109,6 +111,9 @@ export const BRIDGE_MEMBER_CHANNELS: Readonly<
     )[]
   >
 > = {
+  "browser.publishPaneRect": [BRIDGE_CHANNELS.publishPaneRect],
+  "browser.act": [BRIDGE_CHANNELS.actOnPreview],
+  "browser.onChord": [],
   "daemon.openPort": [OPEN_DAEMON_PORT_CHANNEL],
   "daemon.subscribeStatus": [
     OPEN_DAEMON_SUBSCRIPTION_CHANNEL,
@@ -160,3 +165,6 @@ export const BRIDGE_MEMBER_CHANNELS: Readonly<
   // Done in the preload itself, which empties the renderer's caches: nothing crosses to main.
   "app.freeUnusedMemory": [],
 };
+
+/** Keys that leave a Preview page for the console to handle. */
+export const PREVIEW_CHORD_CHANNEL = "browser.chord";

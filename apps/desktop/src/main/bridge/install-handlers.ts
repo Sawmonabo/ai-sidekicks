@@ -40,6 +40,7 @@ import { clipboardHostsOn } from "./native/clipboard/host.js";
 import { listEditors } from "./native/editors/installed.js";
 import { openInEditor, parseEditorOpenRequest, readChosenEditorId } from "./native/editors/open.js";
 import { runProgram } from "./native/editors/program-runner.js";
+import { browserAnswers } from "./browser.js";
 import { machineSettingsAnswers, machineSettingsFeed } from "./machine-settings.js";
 import { refForDroppedFile, type PastedImages } from "./native/file-intake.js";
 import { readNotificationPermission } from "./native/notification-permission.js";
@@ -50,6 +51,7 @@ import { type ChannelAnswer, windowAnswers, type WindowHandlerContext } from "./
 
 /** What main's bridge answers are built over. */
 export interface BridgeHandlerServices {
+  readonly browser: import("#shared/preview.js").BrowserPlacementBridge;
   /** Main's own folder under the profile, `app.getPath("userData")`. */
   readonly userData: string;
   /** Main's one table of the file tokens it handed the pages, the one the daemon relay reads. */
@@ -256,6 +258,7 @@ export function installBridgeHandlers(services: BridgeHandlerServices): void {
     [BRIDGE_CHANNELS.reportWindowDiagnostics]: (_event, reports) => {
       appDiagnosticRelay.reportFromWindow(parseWindowDiagnosticReports(reports));
     },
+    ...browserAnswers(services.browser, windowContext.openWindows),
     ...machineSettingsAnswers(daemonLink),
     ...windowAnswers(windowContext, operatingSystem),
   };

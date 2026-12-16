@@ -46,7 +46,7 @@ use crate::engine::ports::{
 };
 use crate::engine::snapshots::{capture_fault, end_point};
 use crate::engine::waits::OpenedPersonWait;
-use crate::kinds::step_context::StepRunVariable;
+use crate::kinds::records::StepRunVariable;
 use crate::kinds::{PersonAsk, StepFailure};
 use crate::runs::gate_resolution::RunEventKeys;
 use crate::runs::step_rows::{

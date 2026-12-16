@@ -49,6 +49,7 @@ import { installReadinessBreadcrumbs, runSmokeProbe } from "./probes/smoke.js";
 import { installAppLinkHandler } from "./services/app-link.js";
 import { createCrashReporterDependencies, startCrashReporter } from "./services/crash-reporter.js";
 import { DaemonLink } from "./services/daemon/link/status.js";
+import { PreviewPages } from "./services/preview/pages.js";
 import { ClientHelperProcess } from "./services/daemon/client/process.js";
 import { isTokenPresented, startClientHelper } from "./services/daemon/client/start.js";
 import { DaemonSupervisor } from "./services/daemon/supervisor.js";
@@ -336,11 +337,19 @@ function startApplication(): void {
         filePathRefs,
         log,
       });
+      const previewPages = new PreviewPages({
+        link: daemonLink,
+        windows: openWindows,
+        onFailure: (message) => {
+          log.write({ level: "warning", source: "main/preview", message });
+        },
+      });
       // The one connection to the service, held in its own utility process for main and every
       // window; the supervisor forks it again after it exits.
       const helperProcess = new ClientHelperProcess({
         start: startClientHelper,
         presentsToken: isTokenPresented(),
+        answerPageRequest: (request) => previewPages.answer(request),
         answerFilePathAsk: (window, ask) =>
           answerFilePathAsk({ filePathRefs, pastedImages }, window, ask),
         logWarning: (message) => {
@@ -364,6 +373,7 @@ function startApplication(): void {
         log,
       });
       installBridgeHandlers({
+        browser: previewPages,
         userData: app.getPath("userData"),
         filePathRefs,
         pastedImages,
@@ -423,13 +433,23 @@ function startApplication(): void {
       // leaves the service, runs and shells running.
       if (fixtureLaunch === undefined) {
         supervisor.start();
-        installQuitFlush(app, () => supervisor.flushAtQuit(), {
-          flushWaitMs: () => helperProcess.flushWaitMs,
-          log,
-          reportUnwrittenLog: (message) => {
-            console.error(message);
+        installQuitFlush(
+          app,
+          async () => {
+            try {
+              await previewPages.carry();
+            } finally {
+              await supervisor.flushAtQuit();
+            }
           },
-        });
+          {
+            flushWaitMs: () => helperProcess.flushWaitMs,
+            log,
+            reportUnwrittenLog: (message) => {
+              console.error(message);
+            },
+          },
+        );
       }
 
       // The GC probe registers its own listener and defers itself, so nothing scheduled here

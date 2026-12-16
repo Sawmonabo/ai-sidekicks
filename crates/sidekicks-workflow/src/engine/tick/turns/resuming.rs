@@ -228,6 +228,7 @@ pub(super) fn move_run(
     for step in parked_steps {
         live.remove_step(step.execution_index.get());
     }
+    let tools = Arc::clone(&graph.tools);
     live.walk = live.walk.rebuilt(graph, covered, kept, &again);
     live.outputs.relabel(
         nodes
@@ -236,6 +237,7 @@ pub(super) fn move_run(
     );
     let scope = Arc::clone(&live.scope);
     live.scope = Arc::new(RunScope {
+        page: Arc::clone(&scope.page),
         session_id: scope.session_id,
         run_id: scope.run_id,
         workflow_id: scope.workflow_id,
@@ -251,6 +253,7 @@ pub(super) fn move_run(
                 .collect(),
         ),
         nodes,
+        tools,
         pins: scope.pins.clone(),
         run_started_at: scope.run_started_at,
         time_zone: scope.time_zone.clone(),

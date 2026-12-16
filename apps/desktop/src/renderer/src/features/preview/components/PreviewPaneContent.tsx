@@ -1,11 +1,6 @@
-// The Preview pane body: address line, page tab strip and viewport, drawn from readings and
-// dispatching through the acts it is given. The close-tab chord is claimed here, because left
-// alone it closes the window: the pane prevents the default and closes the selected page, or
-// refuses locally when none is selected.
-
 import "./PreviewPaneContent.css";
 
-import { useCallback, useId } from "react";
+import { useEffect, useCallback, useId } from "react";
 
 import type { PreviewPageId } from "@ai-sidekicks/contracts/preview/methods";
 
@@ -17,9 +12,12 @@ import {
   FOLLOWING_ADDRESS_FIELD,
   isFileAddress,
 } from "../address-field-model.js";
-import { describeChordEvent, isCloseTabChord } from "../handback/chord/claim.js";
+import type { PreviewPaneActs } from "../hooks/usePreviewPaneActs.js";
+import type { PageMarks } from "../hooks/usePageMarks.js";
+import { MarksToolbar, MarksOverlay } from "./Marks.js";
 import { type NavigationReading } from "../types.js";
-import { activePageOf, type PageListReading } from "../page-list-reading.js";
+import { offerInspector } from "../contributions/keybindings.js";
+import { type PageListReading } from "../page-list-reading.js";
 import { PageTabStrip } from "./PageTab/PageTabStrip.js";
 import { HOST_KEYBOARD_CONVENTION } from "#renderer/lib/chord/convention/selection.js";
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
@@ -67,6 +65,13 @@ export interface PreviewPaneContentProps extends PaneContextOf<"browser"> {
   readonly acts: PreviewChromeActs;
   /** Where the pane's rectangle goes. */
   readonly pageHost: PageHost;
+  readonly feedback?: PreviewPaneActs;
+  readonly root?: React.RefObject<HTMLDivElement | null>;
+  readonly inspect?: () => void;
+  readonly zoom?: (change: -1 | 0 | 1) => void;
+  readonly movedFrom?: number | undefined;
+  readonly marks?: PageMarks;
+  readonly children?: React.ReactNode;
 }
 
 /** The pane body: tab strip, address line, and the viewport a native view is placed over. */
@@ -84,27 +89,28 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
   const reported = navigation.kind === "served" ? navigation.state : undefined;
   const reportedUrl = reported?.address;
 
-  const onCloseTabChord = useCallback(
-    (event: React.KeyboardEvent<HTMLElement>): void => {
-      if (!isCloseTabChord(describeChordEvent(event.nativeEvent), HOST_KEYBOARD_CONVENTION)) {
-        return;
-      }
-      event.preventDefault();
-      event.stopPropagation();
-      const selected = activePageOf(pages);
-      if (selected === undefined) {
-        refuseLocally(
-          "no-selected-page",
-          "There is no selected page to close. The chord was caught here " +
-            "so it could not close this window instead.",
-        );
-        return;
-      }
-      acts.closePage(selected.pageId);
-    },
-    [acts, pages, refuseLocally],
-  );
-
+  const { root, inspect } = props;
+  useEffect(() => {
+    if (root?.current && inspect) return offerInspector(root.current, inspect);
+    return undefined;
+  }, [root, inspect]);
+  const onKeyDown = (event: React.KeyboardEvent<HTMLElement>): void => {
+    if (event.nativeEvent.isComposing) return;
+    const modifier =
+      HOST_KEYBOARD_CONVENTION.applicationModifier === "Meta" ? event.metaKey : event.ctrlKey;
+    if (event.key === "Escape" && props.marks?.tool) {
+      props.marks.resume();
+    } else if (
+      modifier &&
+      !event.altKey &&
+      props.zoom &&
+      ["Equal", "Minus", "Digit0"].includes(event.code)
+    ) {
+      props.zoom(event.code === "Digit0" ? 0 : event.code === "Minus" ? -1 : 1);
+    } else return;
+    event.preventDefault();
+    event.stopPropagation();
+  };
   const openInSystemBrowser = useCallback((): void => {
     const url = reportedUrl;
     if (url === undefined) {
@@ -121,7 +127,10 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
     (event: React.FormEvent<HTMLFormElement>): void => {
       event.preventDefault();
       const submitted = addressFieldSubmission(addressField, reportedUrl);
-      if (isFileAddress(submitted)) {
+      if (
+        isFileAddress(submitted) &&
+        !(reportedUrl && submitted.startsWith("/") && !submitted.startsWith("//"))
+      ) {
         // The draft is kept so the person can correct it; returning to following would replace
         // what they typed with the location they are still on.
         refuseLocally("file-address", "The address field takes web destinations only");
@@ -148,9 +157,8 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
   const isLoading = reported?.loadState.kind === "loading";
 
   return (
-    // The chord claim rides the frame's section, so it covers the head above the body too.
-    <PaneFrame kind="browser" sessionId={sessionId} onKeyDownCapture={onCloseTabChord}>
-      <div className="meridian-preview-pane" tabIndex={-1}>
+    <PaneFrame kind="browser" sessionId={sessionId} onKeyDownCapture={onKeyDown}>
+      <div className="meridian-preview-pane" ref={root} data-preview-pane="" tabIndex={-1}>
         <PageTabStrip
           reading={pages}
           onSelect={acts.selectPage}
@@ -161,28 +169,31 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
         <form onSubmit={submitDestination} className="meridian-preview-chrome">
           <AddressLineButton
             label="Back"
+            glyph="chevron-left"
             unavailableReason={(reported?.backDepth ?? 0) === 0 ? NO_EARLIER_PAGE : undefined}
             onActivate={acts.goBack}
           />
           <AddressLineButton
             label="Forward"
+            glyph="chevron-right"
             unavailableReason={(reported?.forwardDepth ?? 0) === 0 ? NO_LATER_PAGE : undefined}
             onActivate={acts.goForward}
           />
           {/* One button, two acts: the view's reported load state swaps reload for stop. */}
           <AddressLineButton
             label={isLoading ? "Stop" : "Reload"}
-            glyph={isLoading ? "stop" : undefined}
+            glyph={isLoading ? "stop" : "reload"}
             disabled={reported === undefined}
             onActivate={isLoading ? acts.stopLoading : acts.reload}
           />
           <label htmlFor={addressFieldId} className="meridian-visually-hidden">
-            Destination
+            Address
           </label>
           <input
             id={addressFieldId}
             type="text"
             inputMode="url"
+            spellCheck={false}
             value={addressFieldValue(addressField, reportedUrl)}
             placeholder="Type a destination"
             onChange={(event) => {
@@ -191,14 +202,20 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
             onKeyDown={onAddressKeyDown}
             className="meridian-preview-chrome__address"
           />
-          {/* Always available: it is what the pane falls back to when nothing else acts. */}
-          <AddressLineButton
-            label="Open externally"
-            glyph="external"
-            onActivate={openInSystemBrowser}
-          />
+          {props.movedFrom === undefined ? null : <small>({props.movedFrom} was in use)</small>}
+          {props.marks ? <MarksToolbar marks={props.marks} /> : null}
+          {reported ? (
+            <AddressLineButton
+              label="Open externally"
+              glyph="external"
+              onActivate={openInSystemBrowser}
+            />
+          ) : null}
         </form>
 
+        {props.feedback?.refusal ? (
+          <RefusalBanner {...props.feedback.refusal} onDismiss={props.feedback.dismiss} />
+        ) : null}
         {actRefusal === undefined ? null : (
           <RefusalBanner {...actRefusal} onDismiss={dismissActRefusal} />
         )}
@@ -208,6 +225,8 @@ export function PreviewPaneContent(props: PreviewPaneContentProps): React.JSX.El
           data-pane-viewport={paneId}
           className="meridian-preview-pane__viewport"
         >
+          {props.children}
+          {props.marks ? <MarksOverlay marks={props.marks} /> : null}
           {geometry.outcome?.status === "suppressed" ? (
             <Nothing
               kind="not-checked"

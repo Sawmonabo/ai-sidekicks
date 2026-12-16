@@ -66,6 +66,7 @@ impl InProcessToolServers for NamedServers {
 }
 
 impl SpawnInProcessToolServers for NamedServers {
+    fn refresh_browser_tools(&self) {}
     fn server_names(&self) -> Vec<String> {
         vec!["sidekicks".to_owned()]
     }

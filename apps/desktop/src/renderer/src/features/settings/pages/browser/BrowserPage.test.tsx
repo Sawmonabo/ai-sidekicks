@@ -43,7 +43,7 @@ const CLOCK = new ManualClock();
 /** The page bound to the window's machine settings, as its body binds it. */
 function BrowserPageOn(props: { readonly bridge: PlatformBridge }): React.JSX.Element {
   const preferences = useMachineSettings(props.bridge);
-  return <BrowserPage preferences={preferences} clock={CLOCK} />;
+  return <BrowserPage sites={null} installation={null} preferences={preferences} clock={CLOCK} />;
 }
 
 /** Mount the page over `machineSettings` and let the feed's first delivery install. */

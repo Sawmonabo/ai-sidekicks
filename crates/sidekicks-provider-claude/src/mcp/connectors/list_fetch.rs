@@ -13,7 +13,7 @@ use crate::session::transport::control::ClaudeSettingsReply;
 use crate::spawn::environment::{
     CLAUDE_GATEWAY_SWITCH_VARIABLE, CLAUDE_PROVIDER_SWITCH_VARIABLES, claude_text_variable,
 };
-use crate::switch_variable::{is_switched_off, is_switched_on};
+use sidekicks_provider::switch_variable::{is_switched_off, is_switched_on};
 
 /// The variable that switches Claude Code's claude.ai connectors off.
 const CONNECTORS_SWITCH_VARIABLE: &str = "ENABLE_CLAUDEAI_MCP_SERVERS";

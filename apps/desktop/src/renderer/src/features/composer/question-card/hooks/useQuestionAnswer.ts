@@ -4,11 +4,12 @@
 // the daemon refuses a list that leaves one out. The call is passed in, and its reply is held
 // because ignoring it would show a refused answer as a success and leave the run blocked.
 
-import { useCallback, useState } from "react";
+import { useRef, useState } from "react";
 
 import type { DaemonReply } from "#renderer/services/daemon/reply.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type {
+  QuestionClose,
   QuestionResolveRequest,
   QuestionResolveResponse,
 } from "@ai-sidekicks/contracts/question";
@@ -26,6 +27,7 @@ export type ResolveQuestionCall = (
 export interface QuestionAnswerHandle {
   readonly delivery: AnswerDelivery;
   /** Deliver one answer per question, or do nothing while one is out or already taken. */
+  readonly close: (close: QuestionClose) => void;
   readonly answer: (answers: NonNullable<QuestionResolveRequest["answers"]>) => void;
 }
 
@@ -39,26 +41,24 @@ export function useQuestionAnswer(
   resolveQuestion: ResolveQuestionCall,
 ): QuestionAnswerHandle {
   const [delivery, setDelivery] = useState<AnswerDelivery>(UNSENT_ANSWER_DELIVERY);
-  const answer = useCallback(
-    (answers: NonNullable<QuestionResolveRequest["answers"]>) => {
-      if (delivery.status === "delivering" || delivery.status === "accepted") {
-        return;
-      }
-      setDelivery({ status: "delivering" });
-      // No `catch`: the call answers `served` or `refused` for every transport outcome.
-      void resolveQuestion({
-        questionId: heldIdAsWireId(questionId),
-        answers,
-      }).then((reply) => {
-        setDelivery(
-          reply.status === "served"
-            ? { status: "accepted" }
-            : { status: "refused", refusal: reply.refusal },
-        );
-      });
-    },
-    [delivery.status, questionId, resolveQuestion],
-  );
-
-  return { delivery, answer };
+  const inFlight = useRef(false);
+  const deliver = (request: QuestionResolveRequest): void => {
+    if (inFlight.current) return;
+    inFlight.current = true;
+    setDelivery({ status: "delivering" });
+    void resolveQuestion(request).then((reply) => {
+      inFlight.current = reply.status === "served";
+      setDelivery(
+        reply.status === "served"
+          ? { status: "accepted" }
+          : { status: "refused", refusal: reply.refusal },
+      );
+    });
+  };
+  const id = heldIdAsWireId<QuestionResolveRequest["questionId"]>(questionId);
+  return {
+    delivery,
+    answer: (answers) => deliver({ questionId: id, answers }),
+    close: (close) => deliver({ questionId: id, close }),
+  };
 }

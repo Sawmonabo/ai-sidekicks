@@ -4,6 +4,7 @@ use super::resolver::INHERIT_MODEL;
 use super::store::DefinitionOrigin;
 use sidekicks_contracts::agent::definition::AgentDefinitionCallForm;
 use sidekicks_contracts::agent::definition::binding::AgentListedProviderBinding;
+use sidekicks_provider::driver::agent_run::memory::AgentMemory;
 use sidekicks_provider::driver::session_control::SubagentDefinition;
 use std::collections::BTreeMap;
 use std::error::Error;
@@ -148,21 +149,17 @@ pub async fn native_agents(
         if definition.place.project_id.is_none() && agents.contains_key(&name) {
             continue;
         }
-        let memory = fields.memory_scope.filter(|_| auto_memory);
-        let memory_name = super::memory::memory_name(&definition.place.origin, &fields.name);
-        let native_memory = memory.is_some()
-            && memory_name.as_str() == name
-            && driver.uses_native_helper_memory(fields.tool_allowlist.as_deref());
-        let (prompt, memory_folder) = super::memory::instructions(
-            data_folder,
-            working_folder,
-            &fields.name,
-            &memory_name,
-            fields.instructions,
-            memory,
-            native_memory,
-        )
-        .await?;
+        let mut memory = fields.memory_scope.map(|scope| {
+            let memory_name = super::memory::memory_name(&definition.place.origin, &fields.name);
+            let native = memory_name.as_str() == name
+                && driver.uses_native_helper_memory(fields.tool_allowlist.as_deref());
+            let folder =
+                super::memory::memory_folder(data_folder, working_folder, &memory_name, scope);
+            AgentMemory::new(fields.name.clone(), folder, scope, native)
+        });
+        if auto_memory && let Some(memory) = &mut memory {
+            memory.enable().await?;
+        }
         let tools = fields.tool_allowlist.map(|tools| {
             tools
                 .into_iter()
@@ -176,15 +173,14 @@ pub async fn native_agents(
             name.clone(),
             SubagentDefinition {
                 name,
-                prompt,
+                prompt: fields.instructions,
                 description: fields.description,
                 model,
                 tools,
                 effort: binding.effort,
                 turn_cap: fields.turn_cap,
                 hooks: fields.hooks,
-                memory: memory.filter(|_| native_memory),
-                memory_folder,
+                memory,
             },
         );
     }

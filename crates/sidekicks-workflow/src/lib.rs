@@ -13,6 +13,7 @@ pub mod packages;
 pub mod runs;
 pub mod schema;
 pub mod secrets;
+mod subscription;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_rows;
 pub mod triggers;

@@ -1,21 +1,13 @@
-// The question card: an agent's question, in the composer where an approval sits.
-//
-// Draws every question of the record in order, each by the kind of answer it takes: a pick or a
-// text question its option rows and a typed field (both providers always take typed text there),
-// a number question the number field, a yes or no question two rows; a secret question draws one
-// masked field instead. `Answer` stays closed until every question has an answer, then sends one
-// per question in one call and hides the card, which draws again with its answers only if the
-// answer is refused. The card never settles the question itself, and the browser checks none of
-// its fields: what an answer may be is the daemon's to say.
+import { useEffect, useRef, useState } from "react";
 
 import type {
   QuestionAskedPayload,
+  QuestionClose,
   QuestionPrompt,
   QuestionResolveRequest,
 } from "@ai-sidekicks/contracts/question";
 import { InlineRefusal } from "#renderer/components/Refusal/InlineRefusal.js";
 import {
-  EMPTY_DRAFT,
   useQuestionDrafts,
   type QuestionDraft,
   type QuestionDraftsHandle,
@@ -23,6 +15,7 @@ import {
 import { NumberAnswerField } from "./NumberAnswerField.js";
 import { SecretAnswerField } from "./SecretAnswerField.js";
 import { TypedAnswerField } from "./TypedAnswerField.js";
+import { QuestionHeader } from "./QuestionHeader.js";
 import type {
   AnswerDelivery,
   QuestionReading,
@@ -30,177 +23,334 @@ import type {
 
 import "./QuestionCard.css";
 
-/** What a mount hands the question card. */
+/** A tool form supplies close actions. Agent questions are paged and delivered together. */
 export interface QuestionCardProps {
   readonly question: QuestionReading;
-  /** Every question of the record, in its own order. */
   readonly questions: QuestionAskedPayload["questions"];
-  /** Where the last dispatched answer has got to; held by the mount, which owns the wire call. */
   readonly delivery: AnswerDelivery;
-  /** Deliver one answer per question, in the record's order. */
   readonly onAnswer: (answers: NonNullable<QuestionResolveRequest["answers"]>) => void;
+  readonly onClose?: ((choice: QuestionClose) => void) | undefined;
+  readonly onDismiss?: (() => void) | undefined;
+  readonly isWaitingForRun?: boolean;
 }
 
-/**
- * The question card: every question with its fields, and `Answer`. Hidden while an answer is on
- * its way or taken, with its drafts still held for a refused one.
- */
-export function QuestionCard(props: QuestionCardProps): React.JSX.Element | null {
-  const { delivery } = props;
-  const questionDrafts = useQuestionDrafts(
-    props.question.questionId,
-    props.questions,
-    delivery.status,
+/** Key all local state, including masked fields, to the daemon's question record. */
+export function QuestionCard(props: QuestionCardProps): React.JSX.Element {
+  return <QuestionPages key={props.question.questionId} {...props} />;
+}
+
+/** Options share one presentation in the transcript and on a held question card. */
+export function AnswerRows({
+  rows,
+  several,
+  disabled,
+}: {
+  readonly rows: readonly AnswerRow[];
+  readonly several: boolean;
+  readonly disabled?: boolean;
+}): React.JSX.Element | null {
+  const [focused, setFocused] = useState(0);
+  if (rows.length === 0) return null;
+  return (
+    <div className="meridian-input-ask__choices">
+      <ul className="meridian-input-ask__options" aria-label="the answers this question offers">
+        {rows.map((row, index) => {
+          const label = row.label.replace(/\s*\(Recommended\)$/u, "");
+          return (
+            <li key={row.label}>
+              <button
+                type="button"
+                className="meridian-input-ask__option meridian-action-button"
+                disabled={disabled}
+                aria-pressed={row.isPressed}
+                onFocus={() => setFocused(index)}
+                onClick={row.press}
+              >
+                <span
+                  aria-hidden="true"
+                  className={several ? "meridian-input-ask__box" : "meridian-input-ask__radio"}
+                />
+                <span>
+                  {label}
+                  {label !== row.label ? " · Recommended" : null}
+                </span>
+                {row.description === undefined ? null : (
+                  <span className="meridian-input-ask__option-description">{row.description}</span>
+                )}
+                {index < 9 ? <kbd aria-hidden="true">{index + 1}</kbd> : null}
+              </button>
+            </li>
+          );
+        })}
+      </ul>
+      {rows.some((row) => row.preview !== undefined) ? (
+        <pre className="meridian-input-ask__preview">{rows[focused]?.preview}</pre>
+      ) : null}
+    </div>
   );
-  const { answers, drafts } = questionDrafts;
-  if (delivery.status === "delivering" || delivery.status === "accepted") {
-    return null;
-  }
+}
+
+function QuestionPages(props: QuestionCardProps): React.JSX.Element | null {
+  const { questions, delivery, onClose } = props;
+  const isTool = onClose !== undefined;
+  const [page, setPage] = useState(0);
+  const [hasAttempted, setAttempted] = useState(false);
+  const form = useRef<HTMLFormElement>(null);
+  const drafts = useQuestionDrafts(questions, delivery.status);
+  const requested = props.onDismiss !== undefined;
+  useEffect(() => {
+    const root = form.current;
+    if (root === null || props.isWaitingForRun === true) return;
+    const active = root.ownerDocument.activeElement;
+    if (
+      requested ||
+      active === root.ownerDocument.body ||
+      (active !== null && root.contains(active))
+    ) {
+      root
+        .querySelector<HTMLElement>("section button,section input,section textarea")
+        ?.focus({ preventScroll: true });
+    }
+  }, [page, requested, props.isWaitingForRun]);
+  if (delivery.status === "delivering" || delivery.status === "accepted") return null;
+  const current = questions[page] ?? questions[0];
+  const isLast = page === questions.length - 1;
+  const canSkip = !isTool && current.required !== true;
+  const canContinue = isTool || drafts.answers[page] !== undefined;
+  const advance = (skip: boolean): void => {
+    if (props.isWaitingForRun === true || (!skip && !canContinue)) return;
+    const invalid = form.current?.querySelector<HTMLInputElement>('input[aria-invalid="true"]');
+    if (!skip && invalid) {
+      invalid.focus();
+      return;
+    }
+    if (!isTool && !isLast) {
+      if (skip) drafts.skip(page);
+      setPage(page + 1);
+      return;
+    }
+    const answers = drafts.complete(skip ? page : undefined);
+    if (answers !== undefined) props.onAnswer(answers);
+    else if (isTool) {
+      setAttempted(true);
+      const index = drafts.answers.findIndex((answer) => answer === undefined);
+      form.current
+        ?.querySelectorAll("section")
+        [index]?.querySelector<HTMLElement>("input,button,textarea")
+        ?.focus();
+    }
+  };
+  const keyDown = (event: React.KeyboardEvent<HTMLFormElement>): void => {
+    if (
+      props.isWaitingForRun === true ||
+      event.nativeEvent.isComposing ||
+      event.altKey ||
+      event.ctrlKey ||
+      event.metaKey
+    )
+      return;
+    if (event.key === "Escape" && (isTool || props.onDismiss !== undefined)) {
+      event.preventDefault();
+      event.stopPropagation();
+      if (onClose !== undefined) onClose("canceled");
+      else props.onDismiss?.();
+      return;
+    }
+    const target = event.target as HTMLElement;
+    if (
+      event.key === "Enter" &&
+      !event.shiftKey &&
+      !target.closest(".meridian-input-ask__actions")
+    ) {
+      event.preventDefault();
+      advance(false);
+      return;
+    }
+    if (target.matches("input,textarea")) return;
+    const scope = target.closest("section") ?? event.currentTarget;
+    const options = scope.querySelectorAll<HTMLButtonElement>(".meridian-input-ask__option");
+    if (options.length === 0) return;
+    if (/^[1-9]$/u.test(event.key)) {
+      const option = options[Number(event.key) - 1];
+      if (option !== undefined) {
+        event.preventDefault();
+        option.focus();
+        option.click();
+      }
+    } else if (event.key === "ArrowDown" || event.key === "ArrowUp") {
+      event.preventDefault();
+      const index = Array.from(options).findIndex((option) => option === target);
+      const offset = event.key === "ArrowDown" ? 1 : -1;
+      options[
+        index < 0
+          ? offset === 1
+            ? 0
+            : options.length - 1
+          : (index + offset + options.length) % options.length
+      ]?.focus();
+    }
+  };
   return (
     <form
+      ref={form}
       className="meridian-input-ask"
       noValidate
+      onKeyDown={keyDown}
       onSubmit={(event) => {
         event.preventDefault();
-        // The condition the Answer button is closed on, so guard and affordance agree.
-        if (answers !== undefined) {
-          props.onAnswer(answers);
-        }
+        advance(false);
       }}
     >
-      {props.questions.map((prompt, index) => (
-        // Keyed by record too, so a field's own state never crosses to another record.
-        <section
-          key={`${props.question.questionId}:${String(index)}`}
-          className="meridian-input-ask__question"
-        >
-          {prompt.header === undefined ? null : (
-            <span className="meridian-input-ask__header">{prompt.header}</span>
+      <QuestionHeader header={current.header}>
+        {isTool || questions.length === 1 ? null : (
+          <span>
+            {page + 1} of {questions.length}
+          </span>
+        )}
+      </QuestionHeader>
+      {props.isWaitingForRun === true ? (
+        <p className="meridian-input-ask__heading">Waiting for the run</p>
+      ) : null}
+      <fieldset className="meridian-input-ask__fields" disabled={props.isWaitingForRun}>
+        {questions.map((prompt, index) => {
+          const draft = drafts.drafts[index];
+          if (draft === undefined || (!isTool && index !== page)) return null;
+          return (
+            <section key={index} className="meridian-input-ask__question">
+              <p className="meridian-input-ask__prompt">{prompt.text}</p>
+              {prompt.description === undefined ? null : (
+                <p className="meridian-input-ask__heading">{prompt.description}</p>
+              )}
+              {prompt.heading === undefined || (isTool && index > 0) ? null : (
+                <p className="meridian-input-ask__heading">{prompt.heading}</p>
+              )}
+              <AnswerFields
+                prompt={prompt}
+                draft={draft}
+                questionIndex={index}
+                questionDrafts={drafts}
+              />
+              {hasAttempted && drafts.answers[index] === undefined ? (
+                <p className="meridian-input-ask__issue">Fill in this field</p>
+              ) : null}
+            </section>
+          );
+        })}
+        <div className="meridian-input-ask__actions">
+          {canSkip ? (
+            <button type="button" className="meridian-clickable-word" onClick={() => advance(true)}>
+              Skip
+            </button>
+          ) : null}
+          {page === 0 ? null : (
+            <button
+              type="button"
+              className="meridian-clickable-word"
+              onClick={() => setPage(page - 1)}
+            >
+              Back
+            </button>
           )}
-          <p className="meridian-input-ask__prompt">{prompt.text}</p>
-          {prompt.heading === undefined ? null : (
-            <p className="meridian-input-ask__heading">{prompt.heading}</p>
+          {onClose === undefined ? null : (
+            <>
+              <button
+                type="button"
+                className="meridian-clickable-word"
+                onClick={() => onClose("canceled")}
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                className="meridian-clickable-word"
+                onClick={() => onClose("declined")}
+              >
+                Decline
+              </button>
+            </>
           )}
-          <AnswerFields
-            prompt={prompt}
-            draft={drafts[index] ?? EMPTY_DRAFT}
-            questionIndex={index}
-            questionDrafts={questionDrafts}
-          />
-        </section>
-      ))}
-      <button
-        type="submit"
-        className="meridian-input-ask__send meridian-action-button"
-        disabled={answers === undefined}
-      >
-        Answer
-      </button>
+          <button
+            type="submit"
+            className="meridian-action-button meridian-action-button--regular meridian-accent-fill"
+            disabled={!canContinue}
+          >
+            {isTool ? "Accept" : isLast ? "Answer" : "Next"}
+          </button>
+        </div>
+      </fieldset>
       {delivery.status === "refused" ? <InlineRefusal {...delivery.refusal} /> : null}
     </form>
   );
 }
 
-/** What one question's answer fields are drawn from. */
-interface AnswerFieldsProps {
+function AnswerFields(props: {
   readonly prompt: QuestionPrompt;
   readonly draft: QuestionDraft;
   readonly questionIndex: number;
   readonly questionDrafts: QuestionDraftsHandle;
-}
-
-/** One question's answer fields, by the kind of answer the question takes. */
-function AnswerFields(props: AnswerFieldsProps): React.JSX.Element {
+}): React.JSX.Element {
   const { prompt, draft, questionIndex, questionDrafts } = props;
-  const typeAnswer = (text: string): void => {
-    questionDrafts.typeAnswer(questionIndex, text);
-  };
-  if (prompt.secret) {
+  const typeAnswer = (text: string): void => questionDrafts.typeAnswer(questionIndex, text);
+  if (prompt.secret)
     return (
       <SecretAnswerField
         questionText={prompt.text}
         value={draft.secretValue}
-        onValueChange={(value) => {
-          questionDrafts.enterSecret(questionIndex, value);
-        }}
+        onValueChange={(value) => questionDrafts.enterSecret(questionIndex, value)}
       />
     );
-  }
   switch (prompt.kind) {
-    case "choice":
-    case "text":
-      return (
-        <>
-          <AnswerRows
-            rows={prompt.options.map((option) => ({
-              label: option.label,
-              description: option.description,
-              isPressed: draft.pickedLabel === option.label,
-              press: () => {
-                questionDrafts.pickOption(questionIndex, option.label);
-              },
-            }))}
-          />
-          <TypedAnswerField draft={draft.typedText} onDraftChange={typeAnswer} />
-        </>
-      );
     case "number":
     case "integer":
       return (
         <NumberAnswerField prompt={prompt} draft={draft.typedText} onDraftChange={typeAnswer} />
       );
     case "flag":
-      // A yes or no goes back as the typed `true` or `false` the daemon reads a flag from.
       return (
         <AnswerRows
-          rows={FLAG_ROWS.map((row) => ({
-            label: row.label,
-            description: undefined,
-            isPressed: draft.typedText === row.typedText,
-            press: () => {
-              typeAnswer(row.typedText);
-            },
+          several={false}
+          rows={FLAG_ROWS.map(({ label, typedText }) => ({
+            label,
+            isPressed: draft.typedText === typedText,
+            press: () => typeAnswer(typedText),
           }))}
         />
       );
+    case "choice":
+    case "text": {
+      const hasOptions = prompt.options.length > 0;
+      return (
+        <>
+          <AnswerRows
+            several={prompt.severalAnswers}
+            rows={prompt.options.map((option) => ({
+              ...option,
+              isPressed: draft.picks.includes(option.label),
+              press: () => questionDrafts.pickOption(questionIndex, option.label),
+            }))}
+          />
+          {hasOptions && prompt.required !== undefined ? null : (
+            <TypedAnswerField
+              label={hasOptions ? "Something else…" : prompt.text}
+              placeholder={prompt.placeholder ?? (hasOptions ? "Something else…" : undefined)}
+              draft={draft.typedText}
+              onDraftChange={typeAnswer}
+            />
+          )}
+        </>
+      );
+    }
   }
 }
 
-/** One row a question offers: its words, and the answer a press gives. */
 interface AnswerRow {
   readonly label: string;
-  readonly description: string | undefined;
+  readonly description?: string;
+  readonly preview?: string;
   readonly isPressed: boolean;
   readonly press: () => void;
 }
 
-/** A question's rows, each pressed to make it the answer; nothing is drawn for none. */
-function AnswerRows(props: { readonly rows: readonly AnswerRow[] }): React.JSX.Element | null {
-  if (props.rows.length === 0) {
-    return null;
-  }
-  return (
-    <ul className="meridian-input-ask__options" aria-label="the answers this question offers">
-      {props.rows.map((row) => (
-        <li key={row.label}>
-          <button
-            type="button"
-            className="meridian-input-ask__option meridian-action-button"
-            aria-pressed={row.isPressed}
-            onClick={row.press}
-          >
-            <span>{row.label}</span>
-            {row.description === undefined ? null : (
-              <span className="meridian-input-ask__option-description">{row.description}</span>
-            )}
-          </button>
-        </li>
-      ))}
-    </ul>
-  );
-}
-
-/** A yes or no question's two rows, and the typed text each answers with. */
 const FLAG_ROWS = [
   { label: "Yes", typedText: "true" },
   { label: "No", typedText: "false" },

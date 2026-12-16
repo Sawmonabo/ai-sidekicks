@@ -13,6 +13,7 @@ import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { PaneFrame } from "#renderer/components/PaneFrame/PaneFrame.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
+import { CheckoutReview } from "./CheckoutReview.js";
 import { CloudAttemptReview } from "./CloudAttemptReview.js";
 import { DiffChangeSet } from "./DiffChangeSet.js";
 import { RUN_DIFF_LOADING_TITLE, WorkflowRunReview } from "./WorkflowRunReview.js";
@@ -98,6 +99,8 @@ export function DiffPane(props: DiffPaneProps): React.JSX.Element {
         )
       ) : diff !== undefined ? (
         <DiffChangeSet diff={diff} />
+      ) : context.sessionStore !== undefined ? (
+        <CheckoutReview bridge={context.bridge} session={context.sessionStore} />
       ) : (
         <div className="meridian-diff-pane__empty-state">
           <Nothing

@@ -7,7 +7,9 @@ use serde_json::{Map, Value, json};
 use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_contracts::workflow::definition::item::{WorkflowBinaryRef, WorkflowItem};
-use sidekicks_contracts::workflow::kind::{WORKFLOW_NODE_KIND_NAMES, WorkflowNodeSideEffects};
+use sidekicks_contracts::workflow::kind::{
+    WORKFLOW_NODE_KIND_NAMES, WorkflowNodeKindSpec, WorkflowNodeSideEffects,
+};
 
 use super::{NodeExecutor, NodeKind, StepContext, StepFailure, StepOutcome, uncoded_step_error};
 use crate::engine::ports::artifacts::StepArtifact;
@@ -30,6 +32,22 @@ pub(super) fn item_kind(
     effects: WorkflowNodeSideEffects,
     execute: Execute,
 ) -> NodeKind {
+    NodeKind {
+        spec: item_spec(kind, description, icon, params, effects),
+        shell_line_param: None,
+        loop_output: None,
+        executor: Box::new(ItemStep(execute)),
+    }
+}
+
+/// A single main input and output with per-item execution, including custom executors.
+pub(super) fn item_spec(
+    kind: &str,
+    description: &str,
+    icon: &str,
+    params: Value,
+    effects: WorkflowNodeSideEffects,
+) -> WorkflowNodeKindSpec {
     let (_, name) = WORKFLOW_NODE_KIND_NAMES
         .iter()
         .find(|(id, _)| *id == kind)
@@ -47,12 +65,7 @@ pub(super) fn item_kind(
         }
     });
     spec["params"] = params;
-    NodeKind {
-        spec: serde_json::from_value(spec).expect("the per-item step's spec reads"),
-        shell_line_param: None,
-        loop_output: None,
-        executor: Box::new(ItemStep(execute)),
-    }
+    serde_json::from_value(spec).expect("the per-item step's spec reads")
 }
 
 impl NodeExecutor for ItemStep {

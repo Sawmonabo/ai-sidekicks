@@ -70,6 +70,7 @@ export function scriptedDaemon(
         ? { error: answered.error }
         : { reply: { json: JSON.stringify(answered.result), attachments: [] } };
     },
+    answerDaemonRequests: vi.fn(),
     cancelCall: () => undefined,
     subscribe: async (method, paramsJson, _attachments, onEvent) => {
       requests.push({ method, params: JSON.parse(paramsJson) as unknown });
@@ -206,6 +207,8 @@ export async function linkOver(
   const helperProcess: ClientHelperProcess = new ClientHelperProcess({
     start: daemon.start,
     presentsToken: true,
+    answerPageRequest: () =>
+      Promise.reject(new Error("The scripted daemon sends no page requests.")),
     answerFilePathAsk: () => {
       throw new Error("No window holds a port in this suite.");
     },
@@ -271,6 +274,7 @@ export async function bridgeOverLink(
     log,
   });
   installBridgeHandlers({
+    browser: { publishPaneRect: vi.fn(), act: vi.fn() },
     userData,
     filePathRefs: refs,
     pastedImages,

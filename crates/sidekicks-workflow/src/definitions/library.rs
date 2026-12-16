@@ -4,6 +4,7 @@
 //! here too.
 
 use std::borrow::Cow;
+use std::sync::LazyLock;
 
 use rusqlite::{Connection, OptionalExtension as _, Row, named_params};
 use sidekicks_contracts::name_fold::fold_name;
@@ -38,8 +39,8 @@ use crate::runs::invalid_cursor::{UnresolvableCursorReason, WorkflowCursorUnreso
 use crate::runs::record::column;
 
 /// The statements a `WorkflowLibrary` prepares on a read connection: the name holder, the
-/// definition read, the definition list and the list cursor's check.
-pub const WORKFLOW_LIBRARY_STATEMENT_CAPACITY: usize = 4;
+/// definition read, the definition list and the list cursor's check, a changed row and a subscription's filter.
+pub const WORKFLOW_LIBRARY_STATEMENT_CAPACITY: usize = 6;
 
 // A definition never has the empty id, so binding it excludes no workflow.
 const NO_DEFINITION_EXCLUDED: &str = "";
@@ -77,7 +78,7 @@ const READ_DEFINITION_SQL: &str = "SELECT definition.name,
     ))";
 
 // The last run is the one started last. A negative limit reads every row.
-const LIST_DEFINITIONS_SQL: &str = "SELECT definition.id, definition.name,
+const DEFINITION_ROWS: &str = "SELECT definition.id, definition.name,
     definition.content_hash, definition.tags, definition.created_at,
     json_extract(definition.definition_body, '$.trigger.kind') AS trigger_kind,
     latest.id AS latest_version_id, latest.version_number AS latest_version_number,
@@ -104,9 +105,16 @@ const LIST_DEFINITIONS_SQL: &str = "SELECT definition.id, definition.name,
       WHERE run_version.definition_id = definition.id
       ORDER BY run.started_at DESC, run.id DESC LIMIT 1
   )
-  WHERE definition.deleted_at IS NULL AND (@cursor IS NULL OR definition.id > @cursor)
-  ORDER BY definition.id
-  LIMIT @row_limit";
+  WHERE definition.deleted_at IS NULL";
+
+static LIST_DEFINITIONS_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "{DEFINITION_ROWS} AND (@cursor IS NULL OR definition.id > @cursor)
+     ORDER BY definition.id LIMIT @row_limit"
+    )
+});
+static SUMMARY_SQL: LazyLock<String> =
+    LazyLock::new(|| format!("{DEFINITION_ROWS} AND definition.id = @definition_id"));
 
 // SQLite reads a negative limit as no limit.
 const NO_ROW_LIMIT: i64 = -1;
@@ -304,6 +312,24 @@ impl<'connection> WorkflowLibrary<'connection> {
         read(row)
     }
 
+    /// Whether the definition can be followed in the current library.
+    pub(crate) fn contains(&self, definition_id: WorkflowDefinitionId) -> rusqlite::Result<bool> {
+        self.reader
+            .prepare_cached(LIVE_DEFINITION_SQL)?
+            .exists([definition_id.text().as_str()])
+    }
+
+    /// Reads a changed library row at delivery time. A later delete supersedes the change.
+    pub(crate) fn summary(
+        &self,
+        definition_id: WorkflowDefinitionId,
+    ) -> rusqlite::Result<Option<WorkflowDefinitionSummary>> {
+        self.reader
+            .prepare_cached(&SUMMARY_SQL)?
+            .query_row([definition_id.text().as_str()], library_entry_from_row)
+            .optional()
+    }
+
     /// One page of every workflow not deleted, in id order, after the workflow the request's cursor
     /// names; with no limit the page holds every workflow after it. Fails with
     /// [`WorkflowLibraryError::CursorUnresolvable`] for a cursor that is not a workflow id in the
@@ -326,7 +352,7 @@ impl<'connection> WorkflowLibrary<'connection> {
         let row_limit = request
             .limit
             .map_or(NO_ROW_LIMIT, |limit| i64::from(limit).saturating_add(1));
-        let mut statement = self.reader.prepare_cached(LIST_DEFINITIONS_SQL)?;
+        let mut statement = self.reader.prepare_cached(&LIST_DEFINITIONS_SQL)?;
         let mut rows = statement.query(named_params! {
             "@cursor": after_text.as_ref().map(UuidText::as_str),
             "@row_limit": row_limit,

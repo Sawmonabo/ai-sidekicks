@@ -103,6 +103,9 @@ impl CallbackToolApprovals {
         invocation: &CallbackToolInvocation,
         provider: &ProviderId,
     ) -> Result<CallbackToolApprovalOutcome, CallbackToolPortError> {
+        if invocation.browser.is_some() {
+            return self.apply_level(invocation, provider).await;
+        }
         let Some(gate) = self.gates_by_tool.get(invocation.tool_name.as_str()) else {
             return Ok(deny_by_policy(UNGATED_TOOL_REFUSAL));
         };

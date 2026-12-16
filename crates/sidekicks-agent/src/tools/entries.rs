@@ -16,12 +16,18 @@ use std::fmt;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 
+use crate::tools::group::{BrowserTools, ToolGroupLoading};
+use sidekicks_contracts::machine::settings::MachineSettings;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_provider::bearer_token::BearerToken;
+use sidekicks_provider::driver::agent_tools::AgentToolChanges;
 use sidekicks_provider::driver::callback_tool::CallbackToolDispatcher;
+use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::hook_tool_server::HookToolServer;
+use sidekicks_provider::port::tool_server_route::BrowserToolSwitch;
 use sidekicks_provider::port::tool_server_route::{ToolServerConversation, ToolServerSpawn};
+use sidekicks_provider::tool_server_name::DAEMON_TOOL_SERVER_NAME;
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::Notify;
 
@@ -152,7 +158,9 @@ pub struct ToolServerEntry {
     /// The provider the spawn runs.
     provider: ProviderId,
     /// The agents this conversation may address through the bridge.
-    pub(super) bridge: sidekicks_provider::driver::native_helpers::BridgeListing,
+    pub(super) bridge: Box<sidekicks_provider::driver::native_helpers::BridgeListing>,
+    /// Fixed through every listing and call made in the current turn.
+    pub(super) browser: Option<Arc<BrowserToolSwitch>>,
     /// Each server the spawn opened.
     servers: Box<[OpenedServer]>,
     /// Answers the spawn's tool calls, bound to the spawn's own installation.
@@ -175,6 +183,9 @@ const _: () = assert!(size_of::<ToolServerEntry>() <= 256);
 /// there, so a conversation's earlier spawn is admitted no more.
 #[derive(Default)]
 pub struct ToolServerEntries {
+    browser_settings: Option<tokio::sync::watch::Receiver<MachineSettings>>,
+    /// One browser runtime shared with the preview.
+    pub(super) browser: Option<Arc<dyn BrowserTools>>,
     /// The live entries.
     entries: Arc<EntryMap>,
     /// The live adoptions.
@@ -207,6 +218,38 @@ pub struct ToolServerEntryGuard {
 }
 
 impl ToolServerEntries {
+    /// The daemon's live entries and the browser group available to each spawn.
+    pub fn with_browser(
+        settings: tokio::sync::watch::Receiver<MachineSettings>,
+        browser: Arc<dyn BrowserTools>,
+    ) -> Self {
+        Self {
+            browser_settings: Some(settings),
+            browser: Some(browser),
+            ..Self::default()
+        }
+    }
+
+    /// Only providers that re-list live entries see a change on the page itself.
+    pub fn page_tools_changed(&self, session: SessionId, providers: &ProviderRegistry) {
+        for ((entry_session, _), entry) in &*lock(&self.entries) {
+            if *entry_session == session
+                && entry.bridge.allows_page_tools
+                && entry
+                    .browser
+                    .as_ref()
+                    .is_some_and(|switch| switch.is_enabled())
+                && providers
+                    .descriptor(entry.provider())
+                    .is_ok_and(|descriptor| {
+                        descriptor.agent_tool_changes == AgentToolChanges::Relist
+                    })
+            {
+                entry.raise_tools_changed(DAEMON_TOOL_SERVER_NAME);
+            }
+        }
+    }
+
     /// Adds `spawn`'s entry on each of `servers`, each presenting its own secret, replacing the
     /// conversation's earlier entry. The entry leaves the table when the returned guard drops.
     pub fn insert(
@@ -225,9 +268,24 @@ impl ToolServerEntries {
                 stream_closes: AtomicU32::new(0),
             })
             .collect();
+        let mut bridge = spawn.bridge;
+        let browser = self.browser.as_ref().and_then(|group| {
+            let allowed = |name: &str| bridge.callbacks.iter().any(|callback| callback == name);
+            if !group.builtins().iter().any(|tool| allowed(&tool.name)) {
+                return None;
+            }
+            // A workflow grant for a single browser tool never grants the page's tools.
+            bridge.allows_page_tools &= group.builtins().iter().all(|tool| {
+                group.loading(&tool.name) == ToolGroupLoading::UpFront || allowed(&tool.name)
+            });
+            self.browser_settings
+                .as_ref()
+                .map(|settings| Arc::new(BrowserToolSwitch::new(settings)))
+        });
         let entry = Arc::new(ToolServerEntry {
             provider: spawn.provider,
-            bridge: spawn.bridge,
+            browser,
+            bridge: Box::new(bridge),
             servers,
             dispatcher: spawn.dispatcher,
             hook_tools: spawn.hook_tools,
@@ -330,17 +388,37 @@ impl ToolServerEntries {
             if *entry_session != session_id {
                 continue;
             }
-            if let Some(server) = entry.server_index(server_name) {
-                entry.servers[server]
-                    .tools_changes
-                    .fetch_add(1, Ordering::AcqRel);
-                entry.stream_changes.notify_waiters();
-            }
+            entry.raise_tools_changed(server_name);
+        }
+    }
+}
+
+impl ToolServerEntryGuard {
+    /// The switch of this entry alone, retained by the provider between turns.
+    pub(super) fn browser(&self) -> Option<Arc<BrowserToolSwitch>> {
+        self.entry.upgrade()?.browser.clone()
+    }
+
+    /// Applies the browser switch to a client that re-lists on a notice.
+    pub(super) fn refresh_browser_tools(&self) {
+        if let Some(entry) = self.entry.upgrade()
+            && entry.browser.as_ref().is_some_and(|switch| switch.apply())
+        {
+            entry.raise_tools_changed(DAEMON_TOOL_SERVER_NAME);
         }
     }
 }
 
 impl ToolServerEntry {
+    fn raise_tools_changed(&self, server_name: &str) {
+        if let Some(server) = self.server_index(server_name) {
+            self.servers[server]
+                .tools_changes
+                .fetch_add(1, Ordering::AcqRel);
+            self.stream_changes.notify_waiters();
+        }
+    }
+
     /// The provider the spawn runs.
     pub fn provider(&self) -> &ProviderId {
         &self.provider

@@ -43,3 +43,16 @@
   font-style: italic;
   font-weight: 500;
 }
+
+.meridian-session-header__preview {
+  margin-inline-start: auto;
+  color: var(--meridian-text);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+  background: var(--meridian-surface);
+  padding: var(--meridian-space-1) var(--meridian-space-2);
+  font: inherit;
+}
+.meridian-session-header__preview[aria-disabled="true"] {
+  color: var(--meridian-text-muted);
+}

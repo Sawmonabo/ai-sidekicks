@@ -79,6 +79,19 @@ pub enum McpResourceReadSource {
     SignedInByProvider,
 }
 
+/// The context for a driver to resolve one granted server, including its provider environment.
+/// The environment stays in memory, never in the inventory, command receipt or logs.
+pub struct McpServerLaunch {
+    /// The exact provider, scope and name selected for this call.
+    pub binding: McpServerBindingRef,
+    /// Where the binding is declared, for a server declared in a project.
+    pub root_folder: Option<PathBuf>,
+    /// The directory where this conversation runs.
+    pub working_folder: PathBuf,
+    /// The conversation command environment with the driver's withheld variables removed.
+    pub environment: Vec<(String, String)>,
+}
+
 /// How the daemon reaches a server as its provider would. It holds values, so its `Debug` prints
 /// only which kind of reach it is.
 #[derive(Clone, PartialEq)]

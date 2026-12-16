@@ -18,24 +18,25 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
 use sidekicks_provider::driver::attachments::{
-    AttachmentReadError, AttachmentResolver, ProviderAttachment, ResolvedAttachment,
+    AttachmentReadError, AttachmentResolver, PictureMarks, ProviderAttachment, ResolvedAttachment,
 };
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 use sidekicks_store::database::stored_column::{
-    optional_text_column, safe_int_column, text_column,
+    optional_safe_int_column, optional_text_column, safe_int_column, text_column,
 };
 
 use crate::payload_store::{ContentHash, PayloadStore};
 use crate::refusals::ArtifactError;
-use crate::validation::MANIFEST_FILE_NAME_SQL;
+use crate::validation::{MANIFEST_FILE_NAME_SQL, MANIFEST_MARKS_SQL};
 
 // The manifest's newest payload reference within the message's session, with its size and the
 // file name the manifest records; a manifest whose payload was reclaimed has none.
 static SELECT_PAYLOAD_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT refs.storage_path, refs.media_type, refs.size_bytes, {MANIFEST_FILE_NAME_SQL}
+        "SELECT refs.storage_path, refs.media_type, refs.size_bytes, {MANIFEST_FILE_NAME_SQL},
+    {MANIFEST_MARKS_SQL}, json_array_length({MANIFEST_MARKS_SQL}, '$.marks')
   FROM artifact_manifests AS manifests
   JOIN artifact_payload_refs AS refs ON refs.manifest_id = manifests.id
   WHERE manifests.id = @artifactId AND manifests.session_id = @sessionId
@@ -66,6 +67,7 @@ struct StoredPayload {
     media_type: NonEmptyText,
     size_bytes: SafeInt<0>,
     file_name: Option<BoundedText<1, FILE_PATH_MAX_LEN>>,
+    marks: Option<PictureMarks>,
 }
 
 /// Resolves a message's attachments against the session's manifests and the payload store.
@@ -132,6 +134,7 @@ impl ArtifactAttachmentResolver {
                                 }),
                                 media_type: stored.media_type,
                                 size_bytes: stored.size_bytes,
+                                marks: stored.marks,
                             }),
                             None => unresolved(artifact_id, UnresolvedAttachmentCause::Deleted),
                         })
@@ -228,6 +231,13 @@ fn read_stored_payload(
                         NonEmptyText::new(text).ok_or(StoredTextUnfit("media type"))
                     })?,
                     size_bytes: safe_int_column(row, 2)?,
+                    marks: match optional_safe_int_column(row, 5)? {
+                        None => None,
+                        Some(count) => Some(PictureMarks {
+                            count,
+                            text: row.get(4)?,
+                        }),
+                    },
                     file_name: optional_text_column(row, 3, |text| {
                         BoundedText::new(text).ok_or(StoredTextUnfit("file name"))
                     })?,
@@ -321,6 +331,7 @@ mod tests {
                         .expect("the test's name fits"),
                     media_type: NonEmptyText::new("text/plain".to_owned())
                         .expect("the test's media type fits"),
+                    marks: None,
                     size_bytes: SafeInt::new(5).expect("the test's size is a safe integer"),
                 }),
                 ProviderAttachment::Unresolved(UnresolvedAttachmentMarker {

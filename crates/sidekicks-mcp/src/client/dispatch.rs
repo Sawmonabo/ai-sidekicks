@@ -98,6 +98,7 @@ pub(crate) enum McpCallCompletionError {
 #[must_use = "a dispatched call's end is written through `complete` or handed off"]
 pub(crate) struct McpDispatchedCall {
     receipt_id: CommandReceiptId,
+    step_answer: Option<sidekicks_store::database::statement::WriteStatement>,
     end: Result<McpToolCallEnd, McpToolCallError>,
     outcome: CommandOutcome,
     /// The dispatch's own write of the end, at the session's close; `None` when the caller writes
@@ -135,6 +136,8 @@ enum CallerCancel {
 /// session's close can cancel the task, and stores it through the recorder.
 struct CallHandleSink<'recorder> {
     recorder: &'recorder McpTaskHandleRecorder,
+    // Workflows have a finite step deadline even if a server refuses its cancellation.
+    stop_after_cancel: bool,
     handle: Mutex<Option<(McpTaskGeneration, String)>>,
 }
 
@@ -191,6 +194,7 @@ impl McpToolDispatch {
             .await
             .map_err(McpToolDispatchError::Receipt)?;
         let sink = CallHandleSink {
+            stop_after_cancel: connection.scope.binding.is_some(),
             recorder: &self.recorder,
             handle: Mutex::new(None),
         };
@@ -258,6 +262,7 @@ impl McpToolDispatch {
         };
         Ok(McpDispatchedCall {
             receipt_id,
+            step_answer: None,
             end,
             outcome,
             settled_write,
@@ -286,7 +291,7 @@ impl McpDispatchedCall {
             }
             None => self
                 .receipts
-                .complete(self.receipt_id, self.outcome)
+                .complete(self.receipt_id, self.outcome, self.step_answer)
                 .await
                 .map_err(McpCallCompletionError::Write),
         };
@@ -370,6 +375,7 @@ async fn race_call(
             }
             cancel = &mut caller_cancel, if !is_cancel_sent => match cancel {
                 CallerCancel::Unaccepted => return CallRace::Canceled,
+                CallerCancel::Sent { .. } if sink.stop_after_cancel => return CallRace::Canceled,
                 CallerCancel::Sent { is_refused } => {
                     is_cancel_sent = true;
                     is_cancel_refused = is_refused;

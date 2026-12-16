@@ -1,14 +1,10 @@
 // Keystroke vocabulary for the handback: a DOM-free descriptor, the predicates that read one,
-// the chord projection a main-process mirror is built from, and the close-tab chord.
+// the chord projection a main-process mirror is built from.
 // Shift never makes a chord claimable, because a shift-only combination is a capital letter.
 // Modifier tokens, `$mod` and the press splitter come from `lib/chord/`, not a copy.
 
-import type { KeyboardConvention } from "#renderer/lib/chord/convention/contract.js";
-import { foldChordKeyToken, splitChordTokens } from "#renderer/lib/chord/format.js";
+import { splitChordTokens } from "#renderer/lib/chord/format.js";
 import { CHORD_MODIFIER_TOKENS, type ChordModifierToken } from "#renderer/lib/chord/modifiers.js";
-
-/** The key token the platform close-tab chord carries, in its layout-independent form. */
-const CLOSE_TAB_KEY_TOKEN = "W";
 
 /**
  * One keystroke, in the fields both halves of the handback read. A plain descriptor rather
@@ -24,19 +20,6 @@ export interface ChordDescriptor {
   readonly altKey: boolean;
   readonly shiftKey: boolean;
   readonly isComposing: boolean;
-}
-
-/** Read a descriptor off a real event. The one place the DOM shape is depended on. */
-export function describeChordEvent(event: KeyboardEvent): ChordDescriptor {
-  return {
-    key: event.key,
-    code: event.code,
-    ctrlKey: event.ctrlKey,
-    metaKey: event.metaKey,
-    altKey: event.altKey,
-    shiftKey: event.shiftKey,
-    isComposing: event.isComposing,
-  };
 }
 
 /**
@@ -76,32 +59,3 @@ export function chordCarriesApplicationModifier(chord: string): boolean {
 export function projectClaimableChords(chords: readonly string[]): readonly string[] {
   return [...new Set(chords.filter((chord) => chordCarriesApplicationModifier(chord)))].sort();
 }
-
-/**
- * Whether a keystroke is the platform close-tab chord. The platform modifier must be held
- * with the other absent (on macOS control-W is a page chord, meta-W the application's);
- * composition, alt and shift are rejected.
- */
-export function isCloseTabChord(
-  descriptor: ChordDescriptor,
-  convention: KeyboardConvention,
-): boolean {
-  if (descriptor.isComposing || descriptor.altKey || descriptor.shiftKey) {
-    return false;
-  }
-  const platformModifierIsMeta = convention.applicationModifier === "Meta";
-  const platformModifierHeld = platformModifierIsMeta ? descriptor.metaKey : descriptor.ctrlKey;
-  const otherModifierHeld = platformModifierIsMeta ? descriptor.ctrlKey : descriptor.metaKey;
-  if (!platformModifierHeld || otherModifierHeld) {
-    return false;
-  }
-  return foldChordKeyToken(descriptorKeyToken(descriptor)) === CLOSE_TAB_KEY_TOKEN;
-}
-
-/** The key token of a chord, `code` first because it is layout-independent. */
-function descriptorKeyToken(descriptor: ChordDescriptor): string {
-  return descriptor.code === "" ? descriptor.key : descriptor.code;
-}
-
-/** The close-tab chord in the console's own authoring grammar, for a hint. */
-export const CLOSE_TAB_CHORD = "$mod+KeyW";

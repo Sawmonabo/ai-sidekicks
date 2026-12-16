@@ -184,6 +184,7 @@ mod tests {
     /// Calls `binding`'s dispatcher; the test doubles answer at once, so one poll settles it.
     fn call(binding: &CallbackToolSpawnBinding) -> CallbackToolResult {
         let invocation = CallbackToolInvocation {
+            browser: None,
             tool_name: FreeFormText::new(TOOL.to_owned()).expect("the name is in bounds"),
             arguments: Map::from_iter([("query".to_owned(), Value::from("x"))]),
             tool_call_id: ToolCallId::new("call-1".to_owned()).expect("the id is in bounds"),

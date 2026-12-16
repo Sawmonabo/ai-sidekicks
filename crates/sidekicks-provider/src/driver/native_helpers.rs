@@ -34,6 +34,9 @@ pub const AGENT_CLOSE: &str = "agent_close";
 /// Lists open conversations.
 pub const AGENT_LIST: &str = "agent_list";
 
+/// Calls one of the tools wired into a workflow step, including its team members.
+pub const WORKFLOW_TOOL: &str = "workflow_tool";
+
 /// The verbs through which one provider runs agents on another.
 pub const BRIDGE_TOOLS: [&str; 6] = [
     AGENT_RUN,
@@ -47,27 +50,62 @@ pub const BRIDGE_TOOLS: [&str; 6] = [
 /// The tools a caller can use on another provider, and the agents its provider lists by name.
 #[derive(Default)]
 pub struct BridgeListing {
+    /// Only an unrestricted agent can take new tools from a page it opens.
+    pub allows_page_tools: bool,
     /// Names of the verbs admitted for this conversation.
     pub offered: Vec<&'static str>,
+    /// Session tools this connection can list and call.
+    pub callbacks: Vec<String>,
+    /// One run's own targets and argument schema, absent outside a workflow.
+    pub workflow: Option<SessionCallbackTool>,
     /// When the caller picks agents by name, the list to append to the name field.
     pub agents: Option<Arc<str>>,
 }
 
 impl BridgeListing {
+    /// Lists only a connection's admitted tools, including none if registration failed.
+    pub fn from_admission(
+        admission: &crate::callback_tools::host::CallbackToolAdmission,
+        agents: Option<Arc<str>>,
+    ) -> Self {
+        use crate::callback_tools::host::CallbackToolAdmission;
+        match admission {
+            CallbackToolAdmission::Admitted { tools } => Self::for_spawn(tools, None, agents),
+            CallbackToolAdmission::Withheld { .. } => Self::default(),
+        }
+    }
+
     /// Applies the caller's saved tool list to the tools the daemon offered.
     pub fn for_spawn(
         tools: &[SessionCallbackTool],
         caller: Option<&AgentSettings>,
         agents: Option<Arc<str>>,
     ) -> Self {
+        let allowed = |tool: &&SessionCallbackTool| {
+            caller.is_none_or(|caller| caller.allows_tool(&tool.name))
+        };
+        let callbacks: Vec<_> = tools
+            .iter()
+            .filter(allowed)
+            .map(|tool| tool.name.clone())
+            .collect();
         let offered = BRIDGE_TOOLS
             .into_iter()
-            .filter(|name| {
-                caller.is_none_or(|caller| caller.allows_tool(name))
-                    && tools.iter().any(|tool| tool.name == *name)
-            })
+            .filter(|name| callbacks.iter().any(|tool| tool.as_str() == *name))
             .collect();
-        Self { offered, agents }
+        let workflow = tools
+            .iter()
+            .filter(allowed)
+            .find(|tool| tool.name == WORKFLOW_TOOL)
+            .cloned();
+        Self {
+            allows_page_tools: !callbacks.is_empty()
+                && caller.is_none_or(|agent| agent.tool_allowlist.is_none()),
+            offered,
+            callbacks,
+            workflow,
+            agents,
+        }
     }
 }
 

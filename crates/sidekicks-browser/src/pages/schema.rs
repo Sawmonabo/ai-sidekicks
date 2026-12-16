@@ -1,0 +1,21 @@
+//! A page list is replaced atomically. Visits retain only the origin and the last visit.
+
+use sidekicks_store::database::schema::{SchemaPart, SchemaParts};
+
+/// Preview's session pages and machine-wide origin index.
+pub fn schema_parts() -> SchemaParts {
+    sidekicks_store::database::schema::schema_parts().with_part(SchemaPart::new(
+        "preview",
+        "CREATE TABLE preview_pages (
+            session_id TEXT PRIMARY KEY REFERENCES sessions(id) ON DELETE CASCADE,
+            frame TEXT NOT NULL CHECK(json_valid(frame))
+        ) STRICT;
+        CREATE TABLE preview_pending_clears (
+            clear_json TEXT UNIQUE NOT NULL CHECK(json_valid(clear_json))
+        ) STRICT;
+        CREATE TABLE preview_origins (
+            origin TEXT PRIMARY KEY,
+            visited_at TEXT NOT NULL
+        ) STRICT;",
+    ))
+}

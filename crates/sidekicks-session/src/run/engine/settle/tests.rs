@@ -200,6 +200,7 @@ fn step_limit_reached(session_id: SessionId, run_id: RunId) -> SessionEvent {
     SessionEvent::AgentRunStepLimitReached(AgentRunStepLimitReachedPayload {
         session_id,
         run_id,
+        run_version: sidekicks_contracts::wire::integer::SafeInt::ZERO,
         count: STEP_BOUND,
     })
 }

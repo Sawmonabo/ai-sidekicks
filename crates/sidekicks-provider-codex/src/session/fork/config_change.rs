@@ -62,7 +62,9 @@ impl CodexConfigForks {
     /// Runs the fork `record`'s session owes once nothing runs, starts or ends on it, as a task no
     /// caller waits on; called on the session's task whenever a turn of the session settled.
     pub(crate) fn note_turn_settled(self: &Arc<Self>, record: &CodexSessionRecord) {
-        if !record.is_config_fork_owed || record.is_turn_in_flight(None) {
+        if record.is_turn_in_flight(None)
+            || (!record.is_config_fork_owed && !record.needs_browser_reopen())
+        {
             return;
         }
         let fork = self.fork(record.session_id, &record.inbound);
@@ -203,9 +205,22 @@ pub(crate) async fn run_codex_config_fork(
     task: &mut CodexSessionTask<'_>,
     dependencies: &CodexForkDependencies,
 ) -> Result<(bool, CodexRoutedFrames), CodexError> {
-    if !task.record.is_config_fork_owed || task.record.is_turn_in_flight(None) {
+    if task.record.is_turn_in_flight(None) {
         return Ok((false, CodexRoutedFrames::default()));
     }
+    if !task.record.is_config_fork_owed {
+        if !task.record.needs_browser_reopen() {
+            return Ok((false, CodexRoutedFrames::default()));
+        }
+        task.record
+            .reopen_browser_tools(&dependencies.services)
+            .await
+            .inspect_err(|error| {
+                tracing::warn!(%error, "Codex could not reopen the conversation for browser tools");
+            })?;
+        return Ok((true, CodexRoutedFrames::default()));
+    }
+    // An ordinary config fork opens fresh routes and picks up the switch in the same move.
     let binding_id = task.record.binding_id.clone();
     let thread_id = task.record.thread_id.clone();
     let forked = match task.record.model_for_config_fork.take() {

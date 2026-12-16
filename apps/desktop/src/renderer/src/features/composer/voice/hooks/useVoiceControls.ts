@@ -36,7 +36,7 @@ export function useVoiceControls(
   const { value, state, active, kind, mode, acquire } = useVoice(bridge, sessionId);
   const owner = useOwnerWindow();
   const clock = useClock();
-  const send = useLatestRef(props.send);
+  const destination = useLatestRef({ sessionId, send: props.send });
   const key = composerDraftKey(sessionId);
   useBindComposerControls({
     voice: {
@@ -58,11 +58,17 @@ export function useVoiceControls(
 
   useEffect(() => {
     const container = region.current;
-    if (!container || !value || !kind || !active) return;
+    if (!container || !value) return;
     const line = draftLineIn(container);
     if (!line) return;
+    if (!kind || !active) {
+      const dismiss = (): void => value.dismiss(sessionId);
+      line.addEventListener("input", dismiss);
+      return () => line.removeEventListener("input", dismiss);
+    }
     let first: SpokenInsertion | undefined;
     let touch: number | undefined;
+    let held = false;
     const current = (): SpokenInsertion => ({
       text: draftStore.read(key)?.text ?? "",
       start: line.selectionStart,
@@ -80,11 +86,12 @@ export function useVoiceControls(
         mode: picked,
         insert,
         commit: (words) => {
+          const here = container.isConnected && destination.current.sessionId === sessionId;
           const now = draftStore.read(key)?.text ?? "";
           const changed = now !== insert.text;
           const insertion = changed ? { text: now, start: now.length, end: now.length } : insert;
           if (words === undefined) {
-            if (!changed)
+            if (!changed && here)
               caret.place({
                 selectionStart: insert.start,
                 selectionEnd: insert.end,
@@ -94,7 +101,8 @@ export function useVoiceControls(
           }
           const { before, text } = insertSpeech(insertion, words, "");
           draftStore.write(key, text);
-          if (!changed && container.isConnected && hasThreeWords(text)) void send.current();
+          if (!here) return;
+          if (!changed && hasThreeWords(text)) void destination.current.send();
           else
             caret.place({
               selectionStart: before.length,
@@ -120,6 +128,10 @@ export function useVoiceControls(
         return;
       }
       if (event.target !== line) return;
+      if (event.key === " " && event.repeat && held) {
+        consume(event);
+        return;
+      }
       if (reading.notice) value.dismiss(sessionId);
       if (event.key !== " " || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) {
         first = undefined;
@@ -145,6 +157,7 @@ export function useVoiceControls(
       }
       if (!first) return;
       consume(event);
+      held = true;
       const starting = first;
       first = undefined;
       const ordinary =
@@ -152,6 +165,7 @@ export function useVoiceControls(
       if (line.value === ordinary || line.value === starting.text) begin("hold", starting);
     };
     const release = (): void => {
+      held = false;
       first = undefined;
       const press = value.snapshot().press;
       if (press?.owner === owner && press.sessionId === sessionId && press.mode === "hold")
@@ -201,7 +215,20 @@ export function useVoiceControls(
       container.removeEventListener("pointercancel", touchEnd, true);
       container.removeEventListener("click", click, true);
     };
-  }, [region, active, value, kind, owner, mode, clock, caret, draftStore, key, sessionId, send]);
+  }, [
+    region,
+    active,
+    value,
+    kind,
+    owner,
+    mode,
+    clock,
+    caret,
+    draftStore,
+    key,
+    sessionId,
+    destination,
+  ]);
   if (!active || !state) return undefined;
   const { press, committed, interim } = state;
   const locked = press?.owner === owner && press.kind === "dictation";

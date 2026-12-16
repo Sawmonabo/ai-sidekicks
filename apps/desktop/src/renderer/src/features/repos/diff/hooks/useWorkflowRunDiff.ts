@@ -5,7 +5,11 @@ import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { PushDrivenReadState } from "#renderer/store/reads/push-driven.js";
 import { useWindowTriggeredRead } from "#renderer/store/reads/hooks/useWindowTriggeredRead.js";
 import type { DiffModel } from "../model.js";
-import { createWorkflowRunDiffRead, type WorkflowRunDiffRequest } from "../workflow-run-read.js";
+import { createComparisonRead } from "../read-model.js";
+import type { GitDiffReadRequest } from "@ai-sidekicks/contracts/git/local";
+
+/** The comparison between two of the run's snapshots. */
+export type WorkflowRunDiffRequest = Extract<GitDiffReadRequest, { scope: "workflowRun" }>;
 
 /** What Review draws for a run comparison, and the act that asks the daemon again. */
 export interface WorkflowRunDiffHold {
@@ -27,7 +31,7 @@ export function useWorkflowRunDiff(
     bridge.transportReconnect,
     bridge,
     JSON.stringify(request),
-    () => createWorkflowRunDiffRead(bridge, clock, request),
+    () => createComparisonRead(bridge, clock, request),
   );
   const readAgain = useCallback(() => {
     read?.refresh("user-request");

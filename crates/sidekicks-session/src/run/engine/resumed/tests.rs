@@ -243,6 +243,7 @@ async fn a_resumed_run_moves_as_its_state_before_and_its_providers_answer_decide
                 &SessionEvent::AgentRunStepLimitReached(AgentRunStepLimitReachedPayload {
                     session_id,
                     run_id,
+                    run_version: sidekicks_contracts::wire::integer::SafeInt::ZERO,
                     count: STEP_BOUND,
                 }),
             )

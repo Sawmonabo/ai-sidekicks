@@ -1,2 +1,156 @@
-//! The relay over main's debugger link: the page-session filter, the relay's own target list and
-//! discovery events, tab bridging, and the override and input handoff to main.
+//! A native page's debugger belongs to the connection that reported its target. Replies never
+//! wait for the session lock held by the command they complete.
+
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+
+use sidekicks_contracts::preview::page::{PreviewPageId, PreviewPageRequest};
+use sidekicks_contracts::preview::page_host::{
+    PreviewPageDebuggerMessageRequest, PreviewPageDebuggerSend, PreviewPageTargetReportRequest,
+    PreviewPageViewClose, PreviewPageViewOpen,
+};
+use sidekicks_std::mutex_lock::lock;
+
+use crate::cdp::{Connection, Page, Result};
+use crate::page_link::{PageLink, PageLinkError};
+
+struct NativeView {
+    owner: u64,
+    target: String,
+    connection: Weak<Connection>,
+    held_size: bool,
+    local_input: bool,
+}
+
+/// Routes the native debuggers by unique page id and transport.
+pub(crate) struct Relay<L> {
+    /// The daemon’s connection to the current page host.
+    pub(crate) link: Arc<L>,
+    views: Mutex<HashMap<PreviewPageId, NativeView>>,
+}
+
+impl<L: PageLink + 'static> Relay<L> {
+    /// Binds the relay to the role held by the desktop connection.
+    pub(crate) fn new(link: Arc<L>) -> Self {
+        Self {
+            link,
+            views: Mutex::default(),
+        }
+    }
+
+    /// Registers a re-announced target only under its current owner.
+    pub(crate) fn target(&self, owner: u64, request: PreviewPageTargetReportRequest) {
+        let mut views = lock(&self.views);
+        views.retain(|_, view| view.owner == owner);
+        if views
+            .get(&request.page_id)
+            .is_some_and(|view| view.target == request.target_id.as_str())
+        {
+            return;
+        }
+        views.insert(
+            request.page_id,
+            NativeView {
+                owner,
+                target: request.target_id.as_str().to_owned(),
+                connection: Weak::new(),
+                held_size: false,
+                local_input: true,
+            },
+        );
+    }
+
+    /// Dispatches the debugger reply even when a page operation is pending.
+    pub(crate) fn report(
+        &self,
+        owner: u64,
+        request: PreviewPageDebuggerMessageRequest,
+    ) -> Result<()> {
+        let connection = lock(&self.views)
+            .get(&request.page_id)
+            .filter(|view| view.owner == owner)
+            .and_then(|view| view.connection.upgrade());
+        // A detached page can still have events queued on main's side.
+        if let Some(connection) = connection {
+            connection.receive(&request.message)?;
+        }
+        Ok(())
+    }
+
+    /// Returns ownership of the next picker to the person at this machine.
+    pub(crate) fn local_input(&self, owner: u64, id: &PreviewPageId) {
+        if let Some(view) = lock(&self.views)
+            .get_mut(id)
+            .filter(|view| view.owner == owner)
+        {
+            view.local_input = true;
+        }
+    }
+
+    /// Tracks whether the desktop is fitting the requested viewport.
+    pub(crate) fn size(&self, owner: u64, id: &PreviewPageId, held: bool) {
+        if let Some(view) = lock(&self.views)
+            .get_mut(id)
+            .filter(|view| view.owner == owner)
+        {
+            view.held_size = held;
+        }
+    }
+
+    /// Returns a page and whether its desktop view survived a restart.
+    pub(crate) async fn open(
+        &self,
+        owner: u64,
+        request: &PreviewPageRequest,
+    ) -> Result<(Page, bool)> {
+        let id = request.page_id.clone();
+        let existing = lock(&self.views)
+            .get(&id)
+            .filter(|view| view.owner == owner)
+            .map(|view| view.target.clone());
+        let rejoined = existing.is_some();
+        let target = if let Some(target) = existing {
+            target
+        } else {
+            let answer = self.link.call::<PreviewPageViewOpen>(request).await?;
+            if answer.page_id != id {
+                return Err("The desktop returned the wrong page.".into());
+            }
+            let target = answer.target_id.as_str().to_owned();
+            self.target(owner, answer);
+            target
+        };
+        let link = Arc::clone(&self.link);
+        let connection = Connection::new(Box::new(move |message| {
+            let link = Arc::clone(&link);
+            let page_id = id.clone();
+            Box::pin(async move {
+                if link.transport_id() != Some(owner) {
+                    return Err(PageLinkError::ConnectionClosed.into());
+                }
+                link.call::<PreviewPageDebuggerSend>(&PreviewPageDebuggerMessageRequest {
+                    page_id,
+                    message,
+                })
+                .await?;
+                Ok(())
+            })
+        }));
+        {
+            let mut views = lock(&self.views);
+            let view = views
+                .get_mut(&request.page_id)
+                .filter(|view| view.owner == owner && view.target == target)
+                .ok_or(PageLinkError::ConnectionClosed)?;
+            view.connection = Arc::downgrade(&connection);
+        }
+        Ok((connection.attach(target).await?, rejoined))
+    }
+
+    /// Removes a native target after its view has closed.
+    pub(crate) async fn close(&self, request: &PreviewPageRequest) -> Result<()> {
+        self.link.call::<PreviewPageViewClose>(request).await?;
+        lock(&self.views).remove(&request.page_id);
+        Ok(())
+    }
+}

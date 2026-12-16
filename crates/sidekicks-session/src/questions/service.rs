@@ -13,6 +13,7 @@ use std::error::Error;
 use std::sync::LazyLock;
 use std::sync::{Arc, Mutex};
 
+use super::answer_text::AnswerMessage;
 use futures::FutureExt as _;
 use futures::future::BoxFuture;
 use rusqlite::{Connection, named_params};
@@ -25,7 +26,6 @@ use sidekicks_contracts::question::{
 use sidekicks_contracts::release_manifest::Sha256Hex;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::intervention::{InterventionState, InterventionType};
-use sidekicks_contracts::run::queue::MessageContent;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -33,6 +33,7 @@ use sidekicks_contracts::wire::id::{UuidTextForm, mint_uuid_v7};
 use sidekicks_contracts::wire::list::BoundedVec;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::{FreeFormText, TextError};
+use sidekicks_contracts::workflow::run::step::record::WorkflowStepKey;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -75,8 +76,8 @@ pub mod test_fixture;
 /// whether its run has an interrupt recorded, which held questions are still open, the open
 /// questions a request sent again returns to, the orphaned answers a question asked again takes,
 /// the orphaned answers a session's continues owe, a session's open questions that came on a
-/// request, and the open question a workflow wait holds.
-pub const QUESTION_STATEMENT_CAPACITY: usize = 9;
+/// request, a workflow wait's question and the session's current cards.
+pub const QUESTION_STATEMENT_CAPACITY: usize = 10;
 
 // Whether a person's or the daemon's interrupt of the run was asked for or carried out.
 static RUN_INTERRUPTED_SQL: LazyLock<String> = LazyLock::new(|| {
@@ -118,7 +119,7 @@ pub(super) enum KeptAnswer {
     /// The person's answers.
     Answers {
         /// The person's turn.
-        message: MessageContent,
+        message: AnswerMessage,
         /// The device that answered.
         device_id: DeviceId,
     },
@@ -289,7 +290,7 @@ impl QuestionsService {
     }
 
     /// Records `questions` open as the question the workflow wait `wait_id` holds in `session_id`,
-    /// a form wait's fields' schema `form_schema` beside them, and answers its id. Under the
+    /// a form wait's execution and fields beside them, and answers its id. Under the
     /// session's append hold, a wait already holding an open question answers that one and
     /// nothing is written, so a wait asked again asks once. Fails as the read, the draft or the
     /// write fails.
@@ -298,7 +299,7 @@ impl QuestionsService {
         session_id: SessionId,
         wait_id: UuidTextForm,
         questions: BoundedVec<QuestionPrompt, 1, { usize::MAX }>,
-        form_schema: Option<JsonRecord>,
+        form: Option<(WorkflowStepKey, JsonRecord)>,
     ) -> Result<QuestionId, QuestionError> {
         let hold = SESSION_APPEND_LOCK.acquire(session_id).await;
         if let Some(question_id) = self.open_wait_question(session_id, wait_id).await? {
@@ -306,6 +307,7 @@ impl QuestionsService {
         }
         let question_id =
             QuestionId::try_from(mint_uuid_v7()).expect("a minted UUID is in a question id's form");
+        let (form_step, form_schema) = form.unzip();
         let asked = QuestionAskedPayload::Wait(WaitQuestionAskedPayload {
             question_id,
             session_id,
@@ -313,6 +315,7 @@ impl QuestionsService {
             wait_id,
             state: None,
             form_schema,
+            form_step,
             is_tool_server_form: None,
             is_agent_waiting: true,
             questions,

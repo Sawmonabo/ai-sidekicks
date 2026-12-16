@@ -6,6 +6,7 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 
 import type { SentMessages } from "#renderer/store/session/sent-messages.js";
 import { WaitingRowsContext } from "../../queue/waiting-rows.js";
+import { LimitAction } from "./LimitAction.js";
 import { ForkedFrom } from "./ForkedFrom.js";
 import { FolderRecovery } from "./FolderRecovery.js";
 import { Glyph } from "#renderer/components/Glyph/Glyph.js";
@@ -79,6 +80,9 @@ export function SystemMessage(props: SystemMessageProps): React.JSX.Element {
               {systemMessage.label}
             </span>
           </button>
+        )}
+        {systemMessage.limit === undefined ? null : (
+          <LimitAction limit={systemMessage.limit} session={sessionStore} />
         )}
         {systemMessage.file === undefined ? null : <OpenSettingsFile file={systemMessage.file} />}
         {failure?.kind === "failed" && failure.folder !== undefined && messages !== undefined ? (

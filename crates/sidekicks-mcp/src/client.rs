@@ -136,13 +136,6 @@ impl McpClient {
     /// the one it replaced, so a task's follow finds the new connection before the old one's
     /// close cuts it. The connection stays open until the session's connections close; one added
     /// after its session closed, or while the client stops, is closed at once.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the session's tool-server connection opener keeps its connections here"
-        )
-    )]
     pub(crate) async fn add_connection(
         &self,
         connection: McpServerConnection,
@@ -224,6 +217,7 @@ impl McpClient {
         connection::McpConnectionScope {
             session_id,
             server_name,
+            binding: None,
             http: self.http.clone(),
             prompt_watchers: Arc::clone(&self.prompt_watchers),
             task_watches: Arc::clone(&self.task_watches),

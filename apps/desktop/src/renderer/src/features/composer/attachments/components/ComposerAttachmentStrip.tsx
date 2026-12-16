@@ -58,6 +58,7 @@ export function ComposerAttachmentStrip(
           <li key={file.artifactId}>
             <AttachmentChip
               name={attachmentName(file)}
+              markCount={file.fileName === undefined ? undefined : file.markCount}
               sizeBytes={file.sizeBytes}
               remove={() => {
                 const edit = props.sessionStore?.composerRequests.editSnapshot();

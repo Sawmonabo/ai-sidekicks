@@ -104,8 +104,10 @@ pub struct SessionCostReceiptAccountRow {
     pub billing_mode: BillingMode,
     /// The tokens the session spent on the account.
     pub tokens: SafeInt<0>,
-    /// What those tokens cost.
-    pub usd_micros: UsdMicros,
+    /// The priced requests' cost, or null while none has a figure.
+    #[serde(deserialize_with = "crate::wire::nullable")]
+    #[schemars(with = "crate::wire::NullableSchema<UsdMicros>")]
+    pub usd_micros: Option<UsdMicros>,
 }
 
 /// A provider's voice calls: their length and their cost at the voice model's price.

@@ -1,3 +1,4 @@
+import type { QuestionAskedPayload } from "@ai-sidekicks/contracts/question";
 import type { AgentQueueItemCreateResponse } from "@ai-sidekicks/contracts/run/queue";
 // The session screen mounts the composer and the composer feature fills it; neither imports
 // the other. An empty registry renders nothing. The props are a typed contract because the send
@@ -70,6 +71,13 @@ export interface ComposerRenderers {
       readonly children: React.ReactNode;
     },
   ) => React.JSX.Element;
+  /** Session questions and approvals in a workflow session with no chat composer. */
+  readonly pending: () => React.ReactNode;
+  /** A question in a running conversation is answered as an ordinary message. */
+  readonly questionOptions: (props: {
+    readonly asked: QuestionAskedPayload;
+    readonly answer: string | undefined;
+  }) => React.JSX.Element;
   /** The composer over an open session. */
   readonly open: ComposerRenderer;
   /** The editable box before the session exists. */

@@ -57,6 +57,8 @@ pub struct AgentRunStepLimitReachedPayload {
     pub session_id: SessionId,
     /// The run.
     pub run_id: RunId,
+    /// The version at the crossing, which guards Continue against a later interruption.
+    pub run_version: SafeInt<0>,
     /// The bound reached.
     pub count: SafeInt<1>,
 }
@@ -229,6 +231,13 @@ pub enum ProviderWarningSource {
 #[garde(allow_unvalidated)]
 #[garde(custom(|notice: &Self, (): &()| notice.names_one_crash_loop_cause()))]
 pub enum SessionNotice {
+    /// A workflow control in the composer settled or was refused.
+    WorkflowCommand {
+        /// The session.
+        session_id: SessionId,
+        /// The result, including a refusal in the service's words.
+        message: NonEmptyText,
+    },
     /// The conversation was reopened to take new definitions.
     ConversationReloaded {
         /// The session.
@@ -537,7 +546,8 @@ impl SessionNotice {
                     )))
                 }
             }
-            Self::ConversationReloaded { .. }
+            Self::WorkflowCommand { .. }
+            | Self::ConversationReloaded { .. }
             | Self::ReviewStarted { .. }
             | Self::ReviewFinished { .. }
             | Self::VoiceStarted { .. }

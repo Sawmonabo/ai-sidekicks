@@ -1,1 +1,352 @@
-//! The per-session page store and its release under memory.
+//! Session tab order and selection are committed together. The latest list is the only frame
+//! retained for a subscriber. A live page's debugger is held only in memory.
+
+pub(crate) mod release;
+pub mod schema;
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use serde_json::json;
+use sidekicks_contracts::preview::page::{
+    PreviewActiveIndex, PreviewAddress, PreviewAddressRefusedReason, PreviewPage, PreviewPageId,
+    PreviewPageListFrame, PreviewPageLoadState, PreviewUnparsedAddress, PreviewZoomFactor,
+};
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::web_address::web_address_fault;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::writer::DatabaseWriter;
+use tokio::sync::{Mutex as AsyncMutex, OnceCell, watch};
+use tokio::time::Instant;
+use url::Url;
+
+use crate::cdp::{Page, Result, field};
+
+/// A refusal the caller can report without including the address entered.
+#[derive(Debug, thiserror::Error)]
+pub enum Refusal {
+    /// The background browser needs a machine-level change.
+    #[error("Preview's browser cannot start on this machine.")]
+    CannotStart(sidekicks_contracts::browser::BrowserChromiumCannotStart),
+    /// The session has gone away.
+    #[error("The session no longer exists.")]
+    NoSession,
+    /// A download report named a path outside its private staging folder.
+    #[error("Invalid browser download path.")]
+    FilePath,
+    /// The page has gone away.
+    #[error("The page is no longer open.")]
+    NoPage,
+    /// Preview opens web addresses only.
+    #[error("Enter an HTTP or HTTPS address.")]
+    Address(PreviewAddressRefusedReason),
+}
+
+/// A tab attached to one debugger with the host and mode that created it.
+pub(crate) struct LivePage {
+    /// The page receiving calls.
+    pub(crate) page: Page,
+    /// Desktop transport for native pages, absent on the pipe.
+    pub(crate) owner: Option<u64>,
+    /// The background mode chosen when the tab opened.
+    pub(crate) sandboxed: bool,
+    /// Last use, for idle release.
+    pub(crate) touched: Instant,
+}
+
+/// A session owns one serialized tab directory and its live page handles.
+pub(crate) struct Session {
+    /// Completed downloads awaiting a tool result.
+    pub(crate) saved: Arc<crate::saves::SavedFiles>,
+    /// Network routes and offline emulation, shared only within this session.
+    pub(crate) network: Arc<crate::tools::network::Settings>,
+    /// The session owning these pages.
+    pub(crate) id: SessionId,
+    /// Newest list committed to the database.
+    pub(crate) updates: watch::Sender<PreviewPageListFrame>,
+    /// Serializes changes to this session and protects page handles across commands.
+    pub(crate) live: AsyncMutex<HashMap<PreviewPageId, LivePage>>,
+}
+
+impl Session {
+    /// Copies the latest view without holding the receiver over an await.
+    pub(crate) fn list(&self) -> PreviewPageListFrame {
+        self.updates.borrow().clone()
+    }
+}
+
+#[derive(Default)]
+struct CacheEntry {
+    session: OnceCell<Arc<Session>>,
+}
+
+/// The daemon directory and its live sessions.
+pub(crate) struct Store {
+    /// Reader for page and site-data records.
+    pub(crate) pool: Arc<DatabaseReadPool>,
+    /// Serializes updates to the directory and the origin index.
+    pub(crate) writer: Arc<DatabaseWriter>,
+    sessions: Mutex<HashMap<SessionId, Arc<CacheEntry>>>,
+}
+
+impl Store {
+    /// Opens an empty cache over the existing database.
+    pub(crate) fn new(pool: Arc<DatabaseReadPool>, writer: Arc<DatabaseWriter>) -> Self {
+        Self {
+            pool,
+            writer,
+            sessions: Mutex::default(),
+        }
+    }
+
+    /// Returns the currently loaded sessions without opening dormant ones.
+    pub(crate) fn loaded(&self) -> Vec<Arc<Session>> {
+        lock(&self.sessions)
+            .values()
+            .filter_map(|entry| entry.session.get().cloned())
+            .collect()
+    }
+
+    /// Lazily reads a session once and shares each concurrent first read.
+    pub(crate) async fn session(&self, id: SessionId) -> Result<Arc<Session>> {
+        let entry = {
+            let mut sessions = lock(&self.sessions);
+            if !sessions.contains_key(&id) {
+                sessions.retain(|_, entry| {
+                    Arc::strong_count(entry) > 1
+                        || entry.session.get().is_some_and(|session| {
+                            Arc::strong_count(session) > 1
+                                || session.updates.receiver_count() > 0
+                                || !session.live.try_lock().is_ok_and(|live| live.is_empty())
+                        })
+                });
+            }
+            Arc::clone(sessions.entry(id).or_default())
+        };
+        entry
+            .session
+            .get_or_try_init(|| self.load(id))
+            .await
+            .cloned()
+    }
+
+    async fn load(&self, id: SessionId) -> Result<Arc<Session>> {
+        let mut frame = self
+            .pool
+            .read(
+                ReadLength::Short,
+                move |connection| -> Result<PreviewPageListFrame> {
+                    let (exists, stored): (bool, Option<String>) = connection.query_row(
+                        "SELECT EXISTS(SELECT 1 FROM sessions WHERE id=?1),
+                    (SELECT frame FROM preview_pages WHERE session_id=?1)",
+                        [id.text().as_str()],
+                        |row| Ok((row.get(0)?, row.get(1)?)),
+                    )?;
+                    if !exists {
+                        return Err(Refusal::NoSession.into());
+                    }
+                    Ok(match stored {
+                        Some(frame) => serde_json::from_str(&frame)?,
+                        None => PreviewPageListFrame {
+                            pages: Vec::new(),
+                            active_index: active(None),
+                        },
+                    })
+                },
+            )
+            .await?;
+        for page in &mut frame.pages {
+            page.released = true;
+        }
+        Ok(Arc::new(Session {
+            saved: Arc::default(),
+            network: Arc::default(),
+            id,
+            updates: watch::channel(frame).0,
+            live: AsyncMutex::default(),
+        }))
+    }
+
+    /// Looks up the session for a page main reported on reconnect.
+    pub(crate) async fn owner(&self, page_id: PreviewPageId) -> Result<Option<SessionId>> {
+        self.pool.read(ReadLength::Short,move|connection|->Result<_>{
+            let id:Option<String>=connection.query_row(
+                "SELECT (SELECT session_id FROM preview_pages, json_each(frame,'$.pages') AS page
+                 WHERE json_extract(page.value,'$.pageId')=?1 LIMIT 1)",[page_id.as_str()],|row|row.get(0))?;
+            Ok(id.as_deref().map(SessionId::new).transpose()?)
+        }).await
+    }
+
+    /// Publishes only after the directory write succeeds.
+    pub(crate) async fn save(&self, session: &Session, frame: PreviewPageListFrame) -> Result<()> {
+        let written = serde_json::to_string(&frame)?;
+        self.writer
+            .write(vec![WriteStatement {
+                sql: Cow::Borrowed(
+                    "INSERT INTO preview_pages(session_id,frame) VALUES(@session,@frame)
+                ON CONFLICT(session_id) DO UPDATE SET frame=excluded.frame",
+                ),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@session", session.id.text().as_str()),
+                    text_binding("@frame", &written),
+                ]),
+                expected_row_count: Some(1),
+            }])
+            .await?;
+        session.updates.send_replace(frame);
+        Ok(())
+    }
+}
+
+/// Encodes an unselected tab as the reserved negative index.
+pub(crate) fn active(index: Option<usize>) -> PreviewActiveIndex {
+    PreviewActiveIndex::new(index.map_or(-1, |index| {
+        i64::try_from(index).expect("an index in memory")
+    }))
+    .expect("a tab index")
+}
+
+/// Finds the tab in the same frame the caller will edit.
+pub(crate) fn index(frame: &PreviewPageListFrame, id: &PreviewPageId) -> Result<usize> {
+    frame
+        .pages
+        .iter()
+        .position(|page| &page.page_id == id)
+        .ok_or_else(|| Refusal::NoPage.into())
+}
+
+/// Resolves a typed address before enforcing the shared web scheme rule.
+pub(crate) fn address(text: &str) -> Result<Url> {
+    let text = text.trim();
+    let unparsed = || {
+        Refusal::Address(PreviewAddressRefusedReason::Unparsed(
+            PreviewUnparsedAddress::NotAnAddress,
+        ))
+    };
+    if let Ok(port) = text.parse::<u16>()
+        && port != 0
+    {
+        return Ok(Url::parse(&format!("http://localhost:{port}"))?);
+    }
+    let host = text.split(['/', '?', '#']).next().unwrap_or_default();
+    let bare_port = host
+        .rsplit_once(':')
+        .is_some_and(|(_, port)| port.parse::<u16>().is_ok());
+    let url = if !host.contains(':') || bare_port {
+        let scheme = if bare_port || matches!(host, "localhost" | "127.0.0.1" | "[::1]") {
+            "http"
+        } else {
+            "https"
+        };
+        Url::parse(&format!("{scheme}://{text}"))
+    } else {
+        Url::parse(text)
+    }
+    .map_err(|_invalid| unparsed())?;
+    if let Some(fault) = web_address_fault(&url) {
+        return Err(Refusal::Address(PreviewAddressRefusedReason::Fault(fault)).into());
+    }
+    Ok(url)
+}
+
+fn public_address(mut url: Url) -> Result<PreviewAddress> {
+    // Credentials may be part of a typed address. Never keep them in the page directory.
+    if url.as_str() == "about:blank" {
+        return Ok(PreviewAddress::new(url.into()).expect("a blank page"));
+    }
+    url.set_password(None)
+        .map_err(|()| "Couldn't remove the password from a web address.")?;
+    url.set_username("")
+        .map_err(|()| "Couldn't remove the username from a web address.")?;
+    PreviewAddress::new(url.into()).ok_or_else(|| "The address was too long.".into())
+}
+
+/// Initial metadata for a tab whose navigation has started.
+pub(crate) fn opening(page_id: PreviewPageId, url: Url) -> Result<PreviewPage> {
+    Ok(PreviewPage {
+        page_id,
+        host: url.host_str().unwrap_or_default().to_owned(),
+        address: public_address(url)?,
+        title: String::new(),
+        favicon: None,
+        load_state: PreviewPageLoadState::Loading { progress: None },
+        back_depth: SafeInt::ZERO,
+        forward_depth: SafeInt::ZERO,
+        zoom_factor: PreviewZoomFactor::new(1.0).expect("the default zoom"),
+        released: false,
+    })
+}
+
+impl Page {
+    /// Collects only origins, including frames outside the page's own origin.
+    pub(crate) async fn origins(&self) -> Result<Vec<String>> {
+        let tree = self.send("Page.getFrameTree", json!({})).await?;
+        let mut frames = vec![&tree["frameTree"]];
+        let mut origins = Vec::new();
+        while let Some(frame) = frames.pop() {
+            if let Some(url) = frame["frame"]["url"].as_str()
+                && let Ok(url) = Url::parse(url)
+                && web_address_fault(&url).is_none()
+            {
+                origins.push(url.origin().ascii_serialization());
+            }
+            if let Some(children) = frame["childFrames"].as_array() {
+                frames.extend(children);
+            }
+        }
+        origins.sort_unstable();
+        origins.dedup();
+        Ok(origins)
+    }
+
+    /// Uses Chromium’s own history entry ids.
+    pub(crate) async fn history(&self, offset: i64) -> Result<()> {
+        let history = self.send("Page.getNavigationHistory", json!({})).await?;
+        let index = history["currentIndex"]
+            .as_i64()
+            .and_then(|value| value.checked_add(offset))
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or("No history in this direction.")?;
+        let entry = &history["entries"][index];
+        if entry["url"] == "about:blank" || entry["id"].is_null() {
+            return Err("No history in this direction.".into());
+        }
+        self.send(
+            "Page.navigateToHistoryEntry",
+            json!({"entryId":entry["id"]}),
+        )
+        .await?;
+        Ok(())
+    }
+
+    /// Reads the actual address, title and history depths after navigation.
+    pub(crate) async fn refresh(&self, page: &mut PreviewPage) -> Result<()> {
+        let history = self.send("Page.getNavigationHistory", json!({})).await?;
+        let entries = history["entries"].as_array().ok_or("No page history.")?;
+        let current = history["currentIndex"]
+            .as_u64()
+            .and_then(|value| usize::try_from(value).ok())
+            .ok_or("The page has no current entry.")?;
+        let entry = entries.get(current).ok_or("No current page.")?;
+        let url = field(entry, "url")?;
+        if url == "about:blank" {
+            return Ok(());
+        }
+        let url = address(url)?;
+        page.host = url.host_str().unwrap_or_default().to_owned();
+        page.address = public_address(url)?;
+        page.title = field(entry, "title")?.to_owned();
+        let blank = entries
+            .first()
+            .is_some_and(|entry| entry["url"] == "about:blank");
+        page.back_depth = SafeInt::from_usize(current.saturating_sub(usize::from(blank)));
+        page.forward_depth = SafeInt::from_usize(entries.len() - current - 1);
+        page.released = false;
+        page.load_state = PreviewPageLoadState::Loaded {};
+        Ok(())
+    }
+}

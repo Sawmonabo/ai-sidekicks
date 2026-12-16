@@ -46,6 +46,7 @@ import { SessionPaneSlot, paneSlotSelector, type PaneSlotPlacement } from "./Ses
 /** What the pane layout needs: its store, its registry, each pane's context, the conversation. */
 export interface SessionPaneLayoutProps {
   readonly layout: PaneLayoutStore;
+  readonly openPreview?: (() => void) | undefined;
   /** Where pane bodies come from. Passed rather than reached for, so a host picks its own. */
   readonly registry: PaneRegistry;
   /** What each pane's body is handed, or why its address cannot be served. */
@@ -116,12 +117,13 @@ export function SessionPaneLayout(props: SessionPaneLayoutProps): React.JSX.Elem
     () =>
       paneLayoutActsOn(layout, announce, {
         focusPane: focusPaneFrame,
+        openPreview: props.openPreview,
         readInspectedCheckout: async () =>
           sessionId === undefined
             ? { status: "served", value: undefined }
             : readSessionWorkspace(bridge, sessionId),
       }),
-    [layout, announce, focusPaneFrame, bridge, sessionId],
+    [layout, announce, focusPaneFrame, bridge, sessionId, props.openPreview],
   );
   useMountedPaneLayout(acts);
 

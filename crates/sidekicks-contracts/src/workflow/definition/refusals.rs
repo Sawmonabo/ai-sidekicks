@@ -131,7 +131,7 @@ workflow_definition_findings! {
     ToolEdgeWithoutToolInput,
     /// An edge end that does not read as a declared handle of its node.
     HandleTypeUnknown,
-    /// A `main` end joined to a `tool` end.
+    /// A `main` end joined to a `tool` end, or a callable agent also on the main flow.
     HandleTypeMismatch,
     /// More edges into an input than it takes.
     InputConnectionsExceeded,
@@ -518,6 +518,8 @@ impl<'a, S: BuildHasher> GraphFacts<'a, S> {
     // joins is a repeat.
     fn findings_by_edge(&self) -> Vec<Vec<WorkflowDefinitionFinding>> {
         let mut joins = HashSet::new();
+        let mut main_nodes = HashSet::new();
+        let mut callable_agents = HashSet::new();
         self.edges
             .iter()
             .map(|parsed_edge| {
@@ -534,7 +536,37 @@ impl<'a, S: BuildHasher> GraphFacts<'a, S> {
                     target,
                     target_handle.as_str(),
                 ));
-                self.edge_findings(parsed_edge, is_repeat)
+                let mut findings = self.edge_findings(parsed_edge, is_repeat);
+                if !findings.is_empty() {
+                    return findings;
+                }
+                // The requested connection is last. Whichever way a person wires the node,
+                // reject the edge that would also launch a callable agent on the main flow.
+                let conflict = if parsed_edge.is_main() {
+                    let claimed =
+                        callable_agents.contains(source) || callable_agents.contains(target);
+                    if !claimed {
+                        main_nodes.extend([source, target]);
+                    }
+                    claimed
+                } else if self
+                    .handles_of(source)
+                    .is_some_and(|handles| handles.category == WorkflowNodeKindCategory::Agent)
+                {
+                    let claimed = main_nodes.contains(source);
+                    if !claimed {
+                        callable_agents.insert(source);
+                    }
+                    claimed
+                } else {
+                    false
+                };
+                if conflict {
+                    findings.push(WorkflowDefinitionFinding::HandleTypeMismatch {
+                        node_ids: vec![source.clone(), target.clone()],
+                    });
+                }
+                findings
             })
             .collect()
     }

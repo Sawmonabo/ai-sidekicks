@@ -90,13 +90,9 @@ impl VoiceActivity {
 
 impl VoiceWork {
     /// Waits for the previous recording's final words even if its requester disconnected.
-    pub async fn finish_recording(
-        &mut self,
-        activity: &VoiceActivity,
-        cancel: bool,
-    ) -> Result<(), DriverError> {
+    async fn finish_recording(&mut self, activity: &VoiceActivity) -> Result<(), DriverError> {
         if let Some(recording) = lock(&activity.recording).as_mut() {
-            recording.stop(cancel);
+            recording.stop(false);
         }
         if let Some(task) = &mut self.recording {
             let result = task.await;
@@ -126,7 +122,11 @@ impl VoiceWork {
 
     /// Keeps the recording's last words and ends the call before changing sessions.
     pub async fn finish(&mut self, activity: &VoiceActivity) -> Result<(), DriverError> {
-        self.finish_recording(activity, false).await?;
-        self.finish_call().await
+        self.finish_recording(activity).await?;
+        self.finish_call().await?;
+        // Readers of the old session keep their own watch until they see the final picture.
+        self.call = None;
+        *lock(&activity.recording) = None;
+        Ok(())
     }
 }

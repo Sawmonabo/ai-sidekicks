@@ -3,7 +3,7 @@
 
 import { ipcRenderer, webFrame, webUtils } from "electron";
 
-import { BRIDGE_CHANNELS } from "#shared/bridge-channels.js";
+import { BRIDGE_CHANNELS, PREVIEW_CHORD_CHANNEL } from "#shared/bridge-channels.js";
 import { readLastUsedWindowIdSwitch } from "#shared/window/last-used.js";
 import {
   type ClipboardSnapshot,
@@ -35,6 +35,27 @@ export function createPreloadApi(argv: readonly string[]): PreloadApi {
       globalThis as unknown as PagePortTarget,
     ),
     machineSettings: createMachineSettingsBridge(ipcRenderer, subscriptions),
+    browser: {
+      onChord: (listener) => {
+        const deliver = (
+          _event: Electron.IpcRendererEvent,
+          chord: import("#shared/preview.js").PreviewChord,
+        ): void => {
+          listener(chord);
+        };
+        ipcRenderer.on(PREVIEW_CHORD_CHANNEL, deliver);
+        return () => {
+          ipcRenderer.off(PREVIEW_CHORD_CHANNEL, deliver);
+        };
+      },
+      publishPaneRect: async (rect) => {
+        await ipcRenderer.invoke(BRIDGE_CHANNELS.publishPaneRect, rect);
+      },
+      act: async (request) =>
+        (await ipcRenderer.invoke(BRIDGE_CHANNELS.actOnPreview, request)) as
+          | import("#shared/preview.js").PreviewPicture
+          | undefined,
+    },
     native: {
       showOpenDialog: async <Purpose extends OpenDialogPurpose>(
         options: OpenDialogOptions<Purpose>,

@@ -162,6 +162,22 @@ impl ClaudeSessionEstablishment {
             Ok(context) => context,
             Err(error) => return Ok(degraded("rewind-adoption-failed", &describe_error(&error))),
         };
+        let settings = lock(&predecessor.settings).clone();
+        // A fork uses the predecessor's current settings, including changes made after its start.
+        let mut legs = ClaudeSpawnBoundLegs {
+            auto_compact_percent: settings.compaction.setting,
+            execution_posture: settings.execution_posture.clone(),
+            model: settings.running_model.clone(),
+            effort: settings.effort,
+            advisor: settings.advisor.clone(),
+            language: context.dictation_language,
+            output_style: settings.output_style.clone(),
+            ..predecessor.spawn_bound_legs.clone()
+        }
+        .at_auto_memory(context.auto_memory, PathRules::NATIVE);
+        if let Err(error) = self.prepare_agent_memory(&mut legs).await {
+            return Ok(degraded("rewind-adoption-failed", &describe_error(&error)));
+        }
         // The fork reports its tool servers on a leg of its own, under a binding minted for it,
         // never on the predecessor's, which ends with the predecessor.
         let fork_legs = match self.open_fork_legs(session_id).await {
@@ -173,20 +189,7 @@ impl ClaudeSessionEstablishment {
                 ));
             }
         };
-        let settings = lock(&predecessor.settings).clone();
-        // A fork uses the predecessor's current settings, including changes made after its start.
-        let legs = ClaudeSpawnBoundLegs {
-            auto_compact_percent: settings.compaction.setting,
-            execution_posture: settings.execution_posture.clone(),
-            model: settings.running_model.clone(),
-            effort: settings.effort,
-            advisor: settings.advisor.clone(),
-            language: context.dictation_language,
-            output_style: settings.output_style.clone(),
-            on_mcp_server_status: fork_legs.on_mcp_server_status,
-            ..predecessor.spawn_bound_legs.clone()
-        }
-        .at_auto_memory(context.auto_memory, PathRules::NATIVE);
+        legs.on_mcp_server_status = fork_legs.on_mcp_server_status;
         let forked_provider_session_id = mint_uuid_v7().to_string();
         let start = ClaudeSessionStart {
             claim,

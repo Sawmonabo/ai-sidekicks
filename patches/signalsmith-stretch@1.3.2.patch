@@ -17,10 +17,34 @@ index 7b39b2ae500c8563500c20a4f951878e309d845f..89fa8388f227d4458b06c8c5624e2f1f
  				}
  				if (blockSamples < this.bufferLength) {
 diff --git a/SignalsmithStretch.mjs b/SignalsmithStretch.mjs
-index 7d5cae72e77a84143ed91ba12fc91b806dc4d9d1..c7bda8956fa213df312043ab008e22bc8c0be20b 100644
+index 7d5cae72e77a84143ed91ba12fc91b806dc4d9d1..57d1332b93f2fc8817db6f3c47a47192708818f5 100644
 --- a/SignalsmithStretch.mjs
 +++ b/SignalsmithStretch.mjs
-@@ -319,11 +319,10 @@ function registerWorkletProcessor(Module, audioNodeKey) {
+@@ -21 +21,2 @@
+-function registerWorkletProcessor(Module, audioNodeKey) {
++function registerWorkletProcessor(Module, audioNodeKey, clock = globalThis) {
++	const {AudioWorkletProcessor, sampleRate} = clock;
+@@ -64 +65 @@
+-					if (typeof when !== 'number') when = currentTime;
++					if (typeof when !== 'number') when = clock.currentTime;
+@@ -73 +74 @@
+-					let obj = {active: true, input: 0, output: currentTime + this.outputLatencySeconds};
++					let obj = {active: true, input: 0, output: clock.currentTime + this.outputLatencySeconds};
+@@ -88 +89 @@
+-					let outputTime = ('outputTime' in objIn) ? objIn.outputTime : currentTime;
++					let outputTime = ('outputTime' in objIn) ? objIn.outputTime : clock.currentTime;
+@@ -109 +110 @@
+-						if (previous.output < currentTime) {
++						if (previous.output < clock.currentTime) {
+@@ -111,2 +112,2 @@
+-							previous.input += (currentTime - previous.output)*rate;
+-							previous.output = currentTime;
++							previous.input += (clock.currentTime - previous.output)*rate;
++							previous.output = clock.currentTime;
+@@ -246 +247 @@
+-			let outputTime = currentTime + this.outputLatencySeconds;
++			let outputTime = clock.currentTime + this.outputLatencySeconds;
+@@ -319,11 +320,10 @@ function registerWorkletProcessor(Module, audioNodeKey) {
  							let channelBuffer = audioBuffer[c%audioBuffer.length];
  							buffer.subarray(blockSamples).set(channelBuffer.subarray(startIndex, startIndex + count));
  						});
@@ -34,3 +58,30 @@ index 7d5cae72e77a84143ed91ba12fc91b806dc4d9d1..c7bda8956fa213df312043ab008e22bc
  					++audioBufferIndex;
  				}
  				if (blockSamples < this.bufferLength) {
+@@ -355 +355,2 @@
+-	registerProcessor(audioNodeKey, WasmProcessor);
++	if (audioNodeKey) registerProcessor(audioNodeKey, WasmProcessor);
++	return WasmProcessor;
+@@ -366 +367,16 @@
+-SignalsmithStretch = ((Module, audioNodeKey) => {
++const wasmFactory = SignalsmithStretch;
++export function workerProcessor(port, sampleRate) {
++	const clock = {
++		sampleRate,
++		currentTime: 0,
++		AudioWorkletProcessor: class { constructor() { this.port = port; } }
++	};
++	const Processor = registerWorkletProcessor(wasmFactory, null, clock);
++	const processor = new Processor({numberOfOutputs: 1, outputChannelCount: [1]});
++	return output => {
++		processor.process([[]], [[output]]);
++		clock.currentTime += output.length / sampleRate;
++	};
++}
++
++SignalsmithStretch = ((Module, audioNodeKey) => {
+@@ -386 +402,3 @@
+-		try {
++		if (options.controlPort) {
++			audioNode = {port: options.controlPort};
++		} else try {

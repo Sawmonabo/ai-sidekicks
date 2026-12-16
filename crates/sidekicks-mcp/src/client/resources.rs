@@ -4,12 +4,8 @@
 //! `resources/list` read page by page or `resources/read` sent over it, then closed. A program
 //! server runs one copy at a time per binding.
 
-use std::collections::HashMap;
 use std::error::Error;
-use std::path::PathBuf;
-use std::sync::Arc;
 
-use reqwest::header::{HeaderName, HeaderValue};
 use rmcp::service::ServiceError;
 use sidekicks_contracts::mcp::server::McpServerBindingRef;
 use sidekicks_contracts::session::controls::methods::SessionMcpResource;
@@ -23,8 +19,6 @@ use sidekicks_std::keyed_lock::KeyHold;
 use crate::binding::store::McpBindingKey;
 use crate::client::McpClient;
 use crate::client::connection::McpServerConnection;
-use crate::client::http::NoAuthorization;
-use crate::client::stdio::{McpServerBaseEnvironment, McpStdioServer};
 
 /// What a server offers to attach.
 #[derive(Clone, Debug, PartialEq)]
@@ -139,68 +133,20 @@ impl McpClient {
         reach: McpServerReach,
         spawner: &Spawner,
     ) -> Result<ResourceConnection<'_>, Box<dyn Error + Send + Sync>> {
-        let scope = self.connection_scope(session_id, binding.server_name().clone());
-        match reach {
-            McpServerReach::Stdio {
-                program,
-                arguments,
-                process_environment,
-                server_environment,
-                working_folder,
-            } => {
-                let copy = self
-                    .resource_copies
+        let copy = if matches!(reach, McpServerReach::Stdio { .. }) {
+            Some(
+                self.resource_copies
                     .acquire(McpBindingKey::of(binding))
-                    .await;
-                let server = McpStdioServer {
-                    program: PathBuf::from(program),
-                    arguments,
-                    environment: server_environment,
-                    working_folder,
-                    startup_timeout: None,
-                };
-                let connection = McpServerConnection::start_stdio(
-                    spawner,
-                    server,
-                    McpServerBaseEnvironment::ProviderProcess(&process_environment),
-                    scope,
-                )
-                .await?;
-                Ok(ResourceConnection {
-                    connection,
-                    _copy: Some(copy),
-                })
-            }
-            McpServerReach::Address { address, headers } => {
-                let connection = McpServerConnection::connect_http(
-                    &address,
-                    None,
-                    read_headers(headers)?,
-                    Arc::new(NoAuthorization),
-                    None,
-                    scope,
-                )
-                .await?;
-                Ok(ResourceConnection {
-                    connection,
-                    _copy: None,
-                })
-            }
-        }
-    }
-}
-
-// The entry's headers as each request carries them; one whose name or value no request can carry
-// fails the reach.
-fn read_headers(
-    headers: Vec<(String, String)>,
-) -> Result<HashMap<HeaderName, HeaderValue>, Box<dyn Error + Send + Sync>> {
-    headers
-        .into_iter()
-        .map(|(name, value)| -> Result<_, Box<dyn Error + Send + Sync>> {
-            let name = HeaderName::from_bytes(name.as_bytes())?;
-            let value = HeaderValue::from_str(&value)?;
-            Ok((name, value))
+                    .await,
+            )
+        } else {
+            None
+        };
+        let scope = self.connection_scope(session_id, binding.server_name().clone());
+        let connection = McpServerConnection::reach(scope, reach, spawner, None).await?;
+        Ok(ResourceConnection {
+            connection,
+            _copy: copy,
         })
-        .collect()
+    }
 }

@@ -1,26 +1,28 @@
-//! `question.resolve`: the person's answers to every question of one record, or a tool server's
+//! The open questions and the person's answers to every page of a record, or a tool server's
 //! form closed unanswered, from the calling device, an orphaned reply continuing its held lead.
 
 use std::sync::Arc;
 
 use futures::FutureExt as _;
 use sidekicks_contracts::method::Method as _;
-use sidekicks_contracts::question::QuestionResolve;
+use sidekicks_contracts::question::{QuestionList, QuestionResolve};
 use sidekicks_ipc::registry::{HandlerContext, MethodRegistryBuilder, RegistrationError};
 use sidekicks_provider::run::state_entry::RunStateEntry;
 use sidekicks_queue::service::RunQueue;
 use sidekicks_session::questions::service::QuestionsService;
 
-/// Registers `question.resolve`, whose answers and close both go to `questions`, an orphaned
-/// answer or close continuing its held lead through `queue`; a close interrupts nothing, so a turn
-/// that still runs keeps running. A call with no calling device is a fault in the daemon, answered
-/// as an internal error; an orphaned reply is answered once it is recorded, its lead's continue
-/// run after on the queue's own task. Fails the start when the method is already registered.
-pub(crate) fn register_question_resolve(
+/// Registers the question list and resolution, with orphaned answers continuing through
+/// the lead's queue. Fails if either method is already registered.
+pub(crate) fn register_questions(
     registry: &mut MethodRegistryBuilder,
     questions: Arc<QuestionsService>,
     queue: Arc<RunQueue>,
 ) -> Result<(), RegistrationError> {
+    let records = Arc::clone(&questions);
+    registry.register::<QuestionList, _>(move |request, _| {
+        let records = Arc::clone(&records);
+        async move { Ok(records.list(request.session_id).await?) }.boxed()
+    })?;
     registry.register::<QuestionResolve, _>(move |request, context: HandlerContext| {
         let (questions, queue) = (Arc::clone(&questions), Arc::clone(&queue));
         async move {

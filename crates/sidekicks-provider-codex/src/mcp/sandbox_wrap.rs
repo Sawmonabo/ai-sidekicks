@@ -219,9 +219,8 @@ pub(crate) fn wrap_codex_stdio_server(
     wrapped
 }
 
-// The names a wrapped server may read: Codex's own default set on this system, the CA bundle
-// variables Codex hands every server, and the names the entry's `env` and `env_vars` declare.
-fn server_variable_names(declared: &[String]) -> BTreeSet<&str> {
+/// Codex's default stdio environment, the CA bundle variables and the names the entry declares.
+pub(super) fn server_variable_names(declared: &[String]) -> BTreeSet<&str> {
     let defaults = match PathRules::NATIVE {
         PathRules::Posix => CODEX_POSIX_SERVER_VARIABLES,
         PathRules::Windows => CODEX_WINDOWS_SERVER_VARIABLES,

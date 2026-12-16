@@ -43,6 +43,7 @@ import { AccountCommand } from "./command-list/components/AccountCommand.js";
 import { CommandChoices, CommandList } from "./command-list/components/CommandList.js";
 import { useComposerCommandLineHandlers } from "./command-list/hooks/useComposerCommandLineHandlers.js";
 import { ProviderCommandEnumeration } from "./command-list/provider/enumeration.js";
+import { WorkflowRepositoryQuestion } from "./command-list/workflow/components/WorkflowRepositoryQuestion.js";
 import { WorkflowStartPrefillQuestion } from "./command-list/workflow/components/WorkflowStartPrefillQuestion.js";
 import { useWorkflowStartPrefill } from "./command-list/workflow/hooks/useWorkflowStartPrefill.js";
 import { workflowStartOperationsOver } from "./command-list/workflow/start-from-line.js";
@@ -61,7 +62,8 @@ import {
 } from "./draft-line/hooks/useComposerSendController.js";
 import { sendCallsOver } from "./draft-line/send/dispatch.js";
 import { LeadWorkingLine } from "./components/LeadWorkingLine.js";
-import { PendingApprovals } from "./approval/components/PendingApprovals.js";
+import { QueuedAnswer } from "./question-card/QueuedQuestions.js";
+import { SessionPrompts } from "./question-card/SessionQuestions.js";
 import { RecoveryQuestion } from "./run/RecoveryQuestion.js";
 import { LeadRunControlCommands } from "./run/controls/components/LeadRunControlCommands.js";
 import { ScratchControls } from "./run/controls/components/ScratchControls.js";
@@ -214,7 +216,8 @@ function ComposerBody({
         dispatchState={leadRunControls.dispatchState}
         sessionContext={sessionContext}
       />
-      <PendingApprovals />
+      <SessionPrompts />
+      {editor === undefined && cloud.options === undefined ? <QueuedAnswer /> : null}
       <section
         className="meridian-composer"
         aria-label="Message composer"
@@ -237,6 +240,7 @@ function ComposerBody({
         />
         <RecoveryQuestion bridge={props.bridge} sessionStore={props.sessionStore} />
         <RewindMenu {...props} region={regionRef} />
+        <WorkflowRepositoryQuestion bridge={props.bridge} session={props.sessionStore} />
         <WorkflowStartPrefillQuestion prompt={prefillPrompt} />
         {cloud.options === undefined ? null : (
           <CloudMessageOptions

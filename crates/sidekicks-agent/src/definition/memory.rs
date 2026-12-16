@@ -1,6 +1,5 @@
 //! The shared notes folder and the bounded index a saved agent receives with its instructions.
 
-use std::io;
 use std::path::{Path, PathBuf};
 
 use super::store::DefinitionOrigin;
@@ -76,16 +75,14 @@ pub(crate) fn memory_root(
     }
 }
 
-/// Takes the settings from the start snapshot. Reads only the head of the memory index and
-/// propagates filesystem errors other than a missing index.
-pub async fn agent_settings(
+/// Captures the folder from the start snapshot. The driver reads notes after resolving the switch.
+pub fn agent_settings(
     data_folder: &Path,
     working_folder: &Path,
     name: &ToolName,
     configuration: &AgentResolvedConfiguration,
-    auto_memory: bool,
-) -> io::Result<AgentSettings> {
-    let mut memory = configuration.memory_scope.map(|scope| {
+) -> AgentSettings {
+    let memory = configuration.memory_scope.map(|scope| {
         AgentMemory::new(
             name.clone(),
             memory_folder(
@@ -98,38 +95,14 @@ pub async fn agent_settings(
                 scope,
             ),
             scope,
+            false,
         )
     });
-    if auto_memory && let Some(memory) = &mut memory {
-        memory.enable().await?;
-    }
-    Ok(AgentSettings {
+    AgentSettings {
         hooks: configuration.hooks.clone(),
         turn_cap: configuration.turn_cap,
         tool_allowlist: configuration.tool_allowlist.clone(),
         instructions: configuration.instructions.clone(),
         memory,
-    })
-}
-
-/// Resolves a helper's folder, adding the index only when the provider does not read it.
-pub(super) async fn instructions(
-    data_folder: &Path,
-    working_folder: &Path,
-    name: &ToolName,
-    memory_name: &NonEmptyText,
-    mut instructions: String,
-    scope: Option<AgentMemoryScope>,
-    native_memory: bool,
-) -> io::Result<(String, Option<PathBuf>)> {
-    let Some(scope) = scope else {
-        return Ok((instructions, None));
-    };
-    let folder = memory_folder(data_folder, working_folder, memory_name, scope);
-    if !native_memory {
-        let mut memory = AgentMemory::new(name.clone(), folder.clone(), scope);
-        memory.enable().await?;
-        instructions = memory.with_instructions(&instructions).into_owned();
     }
-    Ok((instructions, Some(folder)))
 }

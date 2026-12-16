@@ -8,7 +8,6 @@
 //! settlement, and the door that sends it to the tick, are `answers`; a form answer's check against
 //! its fields is `form_check`.
 
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Arc;
 use std::time::Duration;
@@ -384,8 +383,7 @@ pub(crate) fn settle_person_wait(
         publication: None,
         outputs,
         cost: None,
-        log_lines: Vec::new(),
-        run_variables: BTreeMap::new(),
+        records: crate::kinds::records::StepRecords::default(),
     })
 }
 

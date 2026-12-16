@@ -115,6 +115,7 @@ const FIRST_STAND_IN: ProviderDescriptor = ProviderDescriptor {
         off_switch: ("STAND_IN_A_BACKGROUND_WORK", "off"),
     }),
     callback_tools_asked: true,
+    agent_tool_changes: crate::driver::agent_tools::AgentToolChanges::Relist,
     agent_tool_loading: AgentToolLoading::MarkedOnListing {
         meta_key: "stand-in-a/loadUpFront",
     },
@@ -196,6 +197,7 @@ const SECOND_STAND_IN: ProviderDescriptor = ProviderDescriptor {
     permission_identifiers: &[],
     background_work: None,
     callback_tools_asked: false,
+    agent_tool_changes: crate::driver::agent_tools::AgentToolChanges::Reopen,
     agent_tool_loading: AgentToolLoading::EntryPerLoading,
     agent_tool_instructions: AgentToolInstructions::OnConversation,
     agent_tool_wait: AgentToolWait::AnsweredThenWoken,

@@ -15,8 +15,12 @@ import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatform
 export function ForkPrompt({
   sessionId,
   anchorCursor,
+  name,
   onCancel,
-}: SessionForkPreviewRequest & { readonly onCancel: () => void }): React.JSX.Element {
+}: SessionForkPreviewRequest & {
+  readonly name?: string;
+  readonly onCancel: () => void;
+}): React.JSX.Element {
   const bridge = usePlatformBridge();
   const destinations = useSessionDestinations();
   const [preview, setPreview] = useState<SessionForkPreviewResponse>();
@@ -61,6 +65,7 @@ export function ForkPrompt({
     const reply = await callDaemon(bridge, "session.fork", {
       sessionId,
       anchorCursor,
+      ...(name === undefined || name === "" ? {} : { name }),
       clientIdempotencyKey,
     });
     setBusy(false);

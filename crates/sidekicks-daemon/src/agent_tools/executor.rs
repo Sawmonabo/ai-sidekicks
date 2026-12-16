@@ -83,6 +83,8 @@ pub(crate) fn offered_session_tools(has_key: bool) -> &'static [AgentTool] {
 
 /// The reads the session tools' handlers answer from, and the host's executor over them.
 pub(crate) struct SessionToolExecutor {
+    /// The browser behind the session's preview and its tool calls.
+    pub(crate) browser: Arc<super::browser::SessionBrowser>,
     /// The six agent tools share this session's callback host and approval gate.
     pub(crate) bridge: Arc<super::bridge::AgentBridge>,
     /// Every session a tool can name.
@@ -131,7 +133,18 @@ impl CallbackToolExecutor for SessionToolExecutor {
         invocation: CallbackToolInvocation,
     ) -> BoxFuture<'_, Result<CallbackToolResult, CallbackToolPortError>> {
         async move {
+            if let Some(call) = invocation.browser {
+                return Ok(self.browser.call(invocation, call).await);
+            }
             let tool_name = invocation.tool_name.as_str();
+            if tool_name == bridge::ATTACHED_TOOL.description.name {
+                let queue = self
+                    .bridge
+                    .queue
+                    .upgrade()
+                    .ok_or("The run queue has stopped.")?;
+                return Ok(queue.call_workflow_tool(invocation).await);
+            }
             if bridge::TOOLS
                 .iter()
                 .any(|tool| tool.description.name == tool_name)

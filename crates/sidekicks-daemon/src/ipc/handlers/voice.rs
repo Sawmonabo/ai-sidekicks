@@ -12,6 +12,7 @@ use sidekicks_contracts::provider::driver::capabilities::ProviderLeg;
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::controls::events::SessionNotice;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::session::methods::SessionState;
 use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::voice::{
     VoiceAccountNotEntitledDetails, VoiceAccountNotEntitledReason, VoiceCallFrame, VoiceCallStart,
@@ -21,6 +22,7 @@ use sidekicks_contracts::voice::{
 };
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
+use sidekicks_ipc::not_found::session::session_not_found;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
@@ -34,8 +36,10 @@ use sidekicks_provider::voice::recording::{Recording, Stop};
 use sidekicks_provider::voice::state::{VoiceActivity, VoiceSession};
 use sidekicks_session::driver_resolution::{read_session_driver, resolve_admitted_account};
 use sidekicks_session::idle_sleep::SessionIdleSleep;
+use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
+use sidekicks_store::database::schema::session_directory::read_session_state_through;
 use sidekicks_store::database::writer::DatabaseWriter;
 use sidekicks_store::events::session::appender::SessionEventAppender;
 
@@ -51,6 +55,8 @@ pub(crate) struct VoiceMethods {
     pub(crate) sources: Arc<DriverMethodSources>,
     /// The service-wide slots, also closed on purge and shutdown.
     pub(crate) activity: Arc<VoiceActivity>,
+    /// Shared with close and purge so a start cannot follow an already closed session.
+    pub(crate) transitions: Arc<KeyedLock<SessionId>>,
     /// Per-session holds for the life of a recording or call.
     pub(crate) sleep: Arc<SessionIdleSleep>,
     /// The user's picks at the time the action begins.
@@ -115,6 +121,10 @@ impl VoiceMethods {
     }
 
     async fn update(&self, state: VoiceState) -> Result<VoiceState, HandlerError> {
+        let _transition = match state.session_id {
+            Some(session) => Some(self.transitions.acquire(session).await),
+            None => None,
+        };
         let mut work = self.activity.lifecycle.lock().await;
         let previous = lock(&self.activity.session).current();
         if previous == state.session_id {
@@ -128,6 +138,15 @@ impl VoiceMethods {
             )?);
         }
         if let Some(session_id) = state.session_id {
+            let session =
+                read_session_state_through::<DriverMethodReadError>(&self.sources.pool, session_id)
+                    .await?;
+            if matches!(
+                session,
+                None | Some(SessionState::Closed | SessionState::PurgeRequested)
+            ) {
+                return Err(session_not_found(&session_id).into());
+            }
             self.selected(session_id).await?;
             let mode = self
                 .settings
@@ -303,24 +322,23 @@ pub(crate) fn register(
         },
     )?;
     let stop = Arc::clone(&methods.activity);
-    builder.register::<VoiceDictationStop, _>(move |request, _| {
-        let activity = Arc::clone(&stop);
-        async move {
-            if request.cancel
-                && let Some(recording) = lock(&activity.recording).as_mut()
-            {
-                recording.stop(true);
+    builder.register_ordered::<VoiceDictationStop, _, _, _>(
+        move |_, request| {
+            Ok(lock(&stop.recording).as_mut().map(|recording| {
+                recording.stop(request.cancel);
+                recording.settled()
+            }))
+        },
+        |settled| {
+            async move {
+                if let Some(settled) = settled {
+                    settled.await?;
+                }
+                Ok(EmptyPayload {})
             }
-            activity
-                .lifecycle
-                .lock()
-                .await
-                .finish_recording(&activity, request.cancel)
-                .await?;
-            Ok(EmptyPayload {})
-        }
-        .boxed()
-    })?;
+            .boxed()
+        },
+    )?;
     let activity = Arc::clone(&methods.activity);
     builder.register_subscription::<VoiceDictationSubscribe, _>(move |_, _, subscription_id| {
         let activity = Arc::clone(&activity);
@@ -350,7 +368,9 @@ pub(crate) fn register(
     builder.register::<VoiceCallStop, _>(move |_, _| {
         let activity = Arc::clone(&stop);
         async move {
-            activity.lifecycle.lock().await.finish_call().await?;
+            tokio::spawn(async move { activity.lifecycle.lock().await.finish_call().await })
+                .await
+                .map_err(internal)??;
             Ok(EmptyPayload {})
         }
         .boxed()

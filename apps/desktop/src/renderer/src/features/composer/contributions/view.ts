@@ -9,7 +9,8 @@ import {
   registerComposer,
   scratchControls,
 } from "#renderer/registries/composer/registry.js";
-import { ApprovalProvider } from "../approval/components/PendingApprovals.js";
+import { QuestionOptions } from "../question-card/QueuedQuestions.js";
+import { QuestionProvider, SessionPrompts } from "../question-card/SessionQuestions.js";
 import { childControls } from "#renderer/registries/transcript/child.js";
 import { ChildControls } from "../steer/components/ChildControls.js";
 import { firstComposition, promoteDraft } from "../draft-line/send/first.js";
@@ -27,7 +28,9 @@ export function registerComposerView(): void {
     render: (props) => createElement(ChildControls, props),
   });
   registerComposer("composer", {
-    approvals: ApprovalProvider,
+    approvals: QuestionProvider,
+    pending: SessionPrompts,
+    questionOptions: QuestionOptions,
     open: (props) => createElement(MessageComposer, props),
     promote: promoteDraft,
     draft: (props) => createElement(DraftComposer, props),

@@ -115,9 +115,8 @@ pub(crate) enum CodexSignInError {
     NoSavedSignIn,
 }
 
-// Reads server entries for one sign-in or one batch of address reads, Codex's config read once at
-// each root and the plugins' files once, however many entries they hold.
-struct CodexServerEntryReader<'sources> {
+/// Reads server entries for one lookup, loading Codex's config once per root and plugins once.
+pub(super) struct CodexServerEntryReader<'sources> {
     registry: &'sources CodexServiceRegistry,
     home_folder: &'sources Path,
     // Each root's merged config as a sign-in reads it, by the root it was read at.
@@ -363,7 +362,11 @@ fn read_entry_address(
 }
 
 impl<'sources> CodexServerEntryReader<'sources> {
-    fn new(registry: &'sources CodexServiceRegistry, home_folder: &'sources Path) -> Self {
+    /// Reads each effective config only once per lookup.
+    pub(super) fn new(
+        registry: &'sources CodexServiceRegistry,
+        home_folder: &'sources Path,
+    ) -> Self {
         Self {
             registry,
             home_folder,
@@ -372,12 +375,9 @@ impl<'sources> CodexServerEntryReader<'sources> {
         }
     }
 
-    // The entry of `binding`'s server, switched on: a plugin's as its file declares it, as Codex
-    // reads its own plugins' entries, and any other's as Codex's config read at `root_folder`,
-    // else at the home folder, merges it; `None` where none declares the server. Fails with
-    // `NoPersonServerEntry` for a connector, whose sign-in is the account's own, so another
-    // provider's flow is asked.
-    async fn read(
+    /// Reads a plugin's file or Codex's merged settings at the root, else home. Returns `None`
+    /// for an undeclared server and fails for connectors signed in by the account itself.
+    pub(super) async fn read(
         &mut self,
         binding: &McpServerBindingRef,
         root_folder: Option<&Path>,

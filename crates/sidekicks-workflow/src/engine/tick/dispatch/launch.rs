@@ -122,6 +122,7 @@ impl StepDispatch {
             Some(opened)
         };
         Ok(StepContext::new(StepContextParts {
+            page: Arc::clone(&scope.page),
             file_writes: self.ports.file_writes.clone(),
             session_id: scope.session_id,
             step: ready.step.clone(),
@@ -138,6 +139,7 @@ impl StepDispatch {
             run_index: ready.run_index,
             permission_level: snapshot.permission_level,
             working_folder: scope.working_folder.clone(),
+            project: scope.project,
             provider: scope.provider.clone(),
             environment_rows: Arc::clone(&scope.environment_rows),
             secrets,
@@ -148,6 +150,9 @@ impl StepDispatch {
             processes: Arc::clone(&self.ports.processes),
             payloads: Arc::clone(&self.ports.payloads),
             http: self.http.clone(),
+            process_captures: Arc::clone(&self.ports.process_captures),
+            tool_calls: Arc::clone(&self.ports.tool_calls),
+            is_continuing: ready.is_continuing,
             params,
             expressions,
         }))

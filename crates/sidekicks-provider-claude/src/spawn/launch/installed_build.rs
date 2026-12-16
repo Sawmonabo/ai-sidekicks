@@ -102,6 +102,12 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
         request: ClaudeBringUpRequest<'a>,
     ) -> BoxFuture<'a, Result<ClaudeStartedSession, ClaudeLaunchError>>;
 
+    /// Asks the installed build before a saved agent's notes can enter a system prompt.
+    fn allows_agent_memory<'a>(
+        &'a self,
+        legs: &'a crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs,
+    ) -> BoxFuture<'a, Result<bool, ClaudeLaunchError>>;
+
     /// Reads Settings' local command replies without checking any model.
     fn read_settings_choices(
         &self,
@@ -333,6 +339,31 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     Err(error.into())
                 }
             }
+        }
+        .boxed()
+    }
+
+    fn allows_agent_memory<'a>(
+        &'a self,
+        legs: &'a crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs,
+    ) -> BoxFuture<'a, Result<bool, ClaudeLaunchError>> {
+        async move {
+            let environment = crate::spawn::environment::without_interrupted_turn_resume(
+                legs.spawn_environment.clone(),
+            );
+            let executable =
+                resolve_claude_build(&self.command_search, &self.home_folder, environment).await?;
+            let has_managed_mcp_file =
+                has_readable_managed_mcp_file(DESCRIPTOR.managed_settings_folder().as_deref())
+                    .await;
+            super::control_only::read_agent_memory_switch(
+                &self.launcher,
+                &executable,
+                legs.working_directory.clone(),
+                legs.auto_memory,
+                has_managed_mcp_file,
+            )
+            .await
         }
         .boxed()
     }

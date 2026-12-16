@@ -9,6 +9,7 @@ import {
 } from "#renderer/lib/diagnostic-capture/capture.js";
 import type { ScreenContext } from "#renderer/registries/screens/context.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
+import { usePreview } from "#renderer/hooks/usePreview.js";
 import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import { type Clock } from "#renderer/lib/clock.js";
 import { routeSessionId } from "#renderer/routing/readers.js";
@@ -138,13 +139,27 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
   );
 
   const { sessionStore } = props;
+  const isChat = entry?.shape === "chat";
+  const preview = usePreview(props.bridge, isChat ? undefined : sessionStore);
+  const previewReason = isChat
+    ? "Chats have no page or dev server. Convert to a project to preview one."
+    : preview.pages?.pages.length || preview.servers?.length
+      ? undefined
+      : "No page or dev server yet.";
+  const openPreview = useCallback(() => {
+    if (previewReason !== undefined) return;
+    const { sessionsTrackList } = props.frameStore.getState();
+    if (sessionsTrackList !== undefined)
+      props.frameStore.toggleSessionsTrackList(sessionsTrackList);
+    layout.open({ kind: "browser" });
+  }, [layout, previewReason, props.frameStore]);
   const workflowDefinitionId = useSyncExternalStore(
     sessionStore?.readable.subscribe ?? subscribeToNothing,
     () => sessionStore?.snapshot().workflowDefinitionId ?? entry?.workflowDefinitionId,
   );
   const isWorkflow = workflowDefinitionId !== undefined;
   const WorkflowSession = workflowSession.renderer();
-  const composer = isWorkflow ? undefined : findComposerRenderers();
+  const composer = findComposerRenderers();
 
   // The conversation's transcript, mounted by kind like a pane but standing outside the block, so
   // it is never moved, closed or taken full width.
@@ -169,7 +184,9 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
   const screen = (
     <SessionFrame
       sessionId={sessionId}
+      previewReason={previewReason}
       panes={{
+        openPreview,
         layout,
         registry,
         paneContextFor,
@@ -212,7 +229,11 @@ export function SessionScreen(props: SessionScreenProps): React.JSX.Element {
       }
       resting={props.sessionStore === undefined}
       composer={
-        composer === undefined ? null : props.sessionStore === undefined ? (
+        composer === undefined ? null : isWorkflow ? (
+          props.sessionStore === undefined ? null : (
+            createElement(composer.pending)
+          )
+        ) : props.sessionStore === undefined ? (
           createElement(composer.resting)
         ) : (
           <OpenComposer

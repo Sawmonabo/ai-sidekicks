@@ -102,14 +102,14 @@ methods! {
             mutating: true,
             params: PreviewPageRequest,
             result: PreviewMarkSnapshotResponse,
-            refusals: [SessionNotFound],
+            refusals: [SessionNotFound,PreviewPageNotFound],
         },
         /// Sends the marks on a page to the session's provider.
         PreviewMarkSend = mutation "preview.mark.send" {
             mutating: true,
             params: PreviewMarkSendRequest,
             result: PreviewMarkSendResponse,
-            refusals: [SessionNotFound, PreviewMarkSnapshotNotHeld],
+            refusals: [SessionNotFound, PreviewMarkSnapshotNotHeld, SessionAttachmentRefused, ArtifactTooLarge, ArtifactIngestCapacityExhausted],
         },
         /// Streams a page's live picture to another device; with no session, the sign-in page's.
         PreviewScreencastSubscribe = subscription "preview.screencast.subscribe" {

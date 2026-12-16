@@ -230,13 +230,34 @@ import {
   type WorkflowSubscriptionMethodTypes,
 } from "@ai-sidekicks/contracts/workflow/subscription";
 
+import {
+  BROWSER_METHOD_DESCRIPTORS,
+  type BrowserMethodDescriptors,
+  type BrowserMethodTypes,
+} from "@ai-sidekicks/contracts/browser";
+import {
+  PREVIEW_METHOD_DESCRIPTORS,
+  type PreviewMethodDescriptors,
+  type PreviewMethodTypes,
+} from "@ai-sidekicks/contracts/preview/methods";
+
+type PageMethods = Extract<
+  keyof PreviewMethodTypes,
+  `preview.page.${string}` | `preview.mark.${string}` | "preview.devServer.subscribe"
+>;
+
 // The sessions list reads the projection without access to notification delivery settings.
 const ATTENTION_SUBSCRIBE: AttentionMethodDescriptors["attention.subscribe"] =
   ATTENTION_METHOD_DESCRIPTORS["attention.subscribe"];
 
 /** Every generated method table a window reaches, merged and keyed by each method's wire name. */
-type WindowMethodTables = AgentMethodDescriptors &
-  Pick<ApprovalMethodDescriptors, "approval.list" | "approval.resolve"> &
+type WindowMethodTables = BrowserMethodDescriptors &
+  Pick<PreviewMethodDescriptors, PageMethods> &
+  AgentMethodDescriptors &
+  Pick<
+    ApprovalMethodDescriptors,
+    "approval.list" | "approval.resolve" | "approval.rule.list" | "approval.rule.revoke"
+  > &
   ArtifactMethodDescriptors &
   Pick<AttentionMethodDescriptors, typeof ATTENTION_SUBSCRIBE.method> &
   CallbackToolMethodDescriptors &
@@ -281,8 +302,13 @@ type WindowMethodTables = AgentMethodDescriptors &
   WorkflowSubscriptionMethodDescriptors;
 
 /** The params, result and emission types of every method a window reaches, by its wire name. */
-export type WindowMethodTypes = AgentMethodTypes &
-  Pick<ApprovalMethodTypes, "approval.list" | "approval.resolve"> &
+export type WindowMethodTypes = BrowserMethodTypes &
+  Pick<PreviewMethodTypes, PageMethods> &
+  AgentMethodTypes &
+  Pick<
+    ApprovalMethodTypes,
+    "approval.list" | "approval.resolve" | "approval.rule.list" | "approval.rule.revoke"
+  > &
   ArtifactMethodTypes &
   Pick<AttentionMethodTypes, typeof ATTENTION_SUBSCRIBE.method> &
   CallbackToolMethodTypes &
@@ -378,9 +404,20 @@ export type DaemonStreamEmission<StreamMethod extends DaemonStreamMethod> =
  */
 export const WINDOW_METHOD_DESCRIPTORS: Readonly<Record<string, WindowMethodDescriptor>> =
   Object.freeze({
+    ...BROWSER_METHOD_DESCRIPTORS,
+    ...Object.fromEntries(
+      Object.entries(PREVIEW_METHOD_DESCRIPTORS).filter(
+        ([method]) =>
+          method.startsWith("preview.page.") ||
+          method.startsWith("preview.mark.") ||
+          method === "preview.devServer.subscribe",
+      ),
+    ),
     ...AGENT_METHOD_DESCRIPTORS,
     "approval.list": APPROVAL_METHOD_DESCRIPTORS["approval.list"],
     "approval.resolve": APPROVAL_METHOD_DESCRIPTORS["approval.resolve"],
+    "approval.rule.list": APPROVAL_METHOD_DESCRIPTORS["approval.rule.list"],
+    "approval.rule.revoke": APPROVAL_METHOD_DESCRIPTORS["approval.rule.revoke"],
     ...ARTIFACT_METHOD_DESCRIPTORS,
     [ATTENTION_SUBSCRIBE.method]: ATTENTION_SUBSCRIBE,
     ...CALLBACK_TOOL_METHOD_DESCRIPTORS,

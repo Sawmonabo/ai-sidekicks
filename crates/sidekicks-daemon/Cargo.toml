@@ -79,6 +79,7 @@ p256.workspace = true
 quick_cache.workspace = true
 regex.workspace = true
 reqwest.workspace = true
+rmcp.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
 rustls-platform-verifier.workspace = true

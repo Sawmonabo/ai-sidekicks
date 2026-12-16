@@ -5,7 +5,9 @@
 pub mod apply;
 pub mod branch_name_pattern;
 pub mod cat_file;
+pub mod diff;
 pub mod exclude;
+pub mod hosting;
 pub mod index_objects;
 pub mod process;
 pub mod repository;

@@ -42,6 +42,8 @@ pub trait DictationLeg: Send + Sync {
 
 /// The driver's spoken service on a single conversation.
 pub trait VoiceCallLeg: Send + Sync {
+    /// The published duration price in micro-dollars per minute, absent on token-only models.
+    fn minute_rate(&self, model: &str) -> Option<u64>;
     /// Lists the service's own voices and the one it uses without a pick.
     fn list_voices(&self) -> BoxFuture<'_, Result<VoiceListResponse, DriverError>>;
     /// Opens the call, returning the service's answer or the refusal before it.

@@ -96,11 +96,9 @@ pub struct PreviewPageDownloadReportRequest {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase")]
 pub enum PreviewDownloadVerdict {
-    /// The daemon took the file, to send or to hold for the device whose input it was; nothing is
-    /// said yet about its delivery.
+    /// The daemon accepted the completed file for its owner, including a session's browser output.
     Accepted,
-    /// No person started it, or it did not complete; the daemon has deleted the file, and for a
-    /// completed download main shows `Downloads are off in Preview` on this machine's own window.
+    /// The download did not complete, or the page had already gone away.
     Refused,
 }
 

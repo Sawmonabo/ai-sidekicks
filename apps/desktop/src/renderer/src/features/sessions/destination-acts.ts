@@ -29,6 +29,7 @@ export function sessionDestinationActs(
     }
   }
   return {
+    paneOpenRequests: frameStore.paneOpenRequests,
     openSession: (sessionId) => {
       frameStore.navigate({ kind: "session", sessionId });
     },

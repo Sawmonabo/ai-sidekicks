@@ -14,6 +14,7 @@ import {
   type ComposerCommandLineHandlers,
 } from "../line-handlers.js";
 import { compactCommandDefinition } from "../compaction.js";
+import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import { WORKFLOW_COMMAND_ROOT, WORKFLOW_COMMAND_TITLE } from "../workflow/grammar.js";
 import { workflowStartOperationsOver } from "../workflow/start-from-line.js";
 import { sessionActions } from "./session.js";
@@ -76,6 +77,7 @@ export function firstLineCommand(
   sessionId: SessionId,
   text: string,
   lead: () => string | undefined,
+  target: Pick<ComposerProps, "frameStore" | "sessionStore">,
 ): (() => Promise<CommandOutcome>) | undefined {
   const commandName = readSlashCommandName(text);
   if (commandName === undefined || commandName.length === 0) {
@@ -83,7 +85,7 @@ export function firstLineCommand(
   }
   const handlers = new Map(
     composerLineHandlers(
-      { operations: workflowStartOperationsOver(bridge), sessionId },
+      { operations: workflowStartOperationsOver(bridge), sessionId, target: { ...target, bridge } },
       { bridge, sessionId },
     ),
   );

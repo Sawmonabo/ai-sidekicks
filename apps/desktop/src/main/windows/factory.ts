@@ -15,7 +15,13 @@
 // Electron's sandboxed preload runs only CommonJS; an ESM preload fails with `Cannot use import
 // statement outside a module`.
 
-import { BaseWindow, WebContentsView, type Rectangle, type WebContents } from "electron";
+import {
+  BaseWindow,
+  WebContentsView,
+  type Rectangle,
+  type Session,
+  type WebContents,
+} from "electron";
 import path from "node:path";
 
 import type { MainOperatingSystem } from "../operating-system/contract.js";
@@ -84,9 +90,45 @@ const DEVELOPER_TOOLS_OPENERS = [
 /** Where the factory's refusals are recorded in main's log. */
 const LOG_SOURCE = "main/windows/factory";
 
+const ISOLATED_PREFERENCES = {
+  contextIsolation: true,
+  sandbox: true,
+  nodeIntegration: false,
+  nodeIntegrationInWorker: false,
+  webSecurity: true,
+} as const;
+
+/** An untrusted page gets its own partition and no preload or window bridge. */
+export function createPreviewView(partition: Session): WebContentsView {
+  const view = new WebContentsView({
+    webPreferences: { ...ISOLATED_PREFERENCES, session: partition, devTools: true },
+  });
+  view.setVisible(false);
+  return view;
+}
+
+/** A site sign-in window contains the page alone and always shows its address. */
+export function showSignInWindow(view: WebContentsView): BaseWindow {
+  const owner = new BaseWindow({ show: false });
+  owner.contentView.addChildView(view);
+  const fit = (): void => {
+    fitViewToWindow(owner, view);
+  };
+  owner.on("resize", fit);
+  const address = (): void => {
+    if (!owner.isDestroyed()) owner.setTitle(view.webContents.getURL());
+  };
+  view.webContents.on("did-navigate", address);
+  view.webContents.on("did-navigate-in-page", address);
+  fit();
+  address();
+  view.setVisible(true);
+  owner.show();
+  return owner;
+}
+
 /**
- * The single owner of the locked `webPreferences` block, and the only `new BaseWindow(...)` and
- * `new WebContentsView(...)` call site under `src/main/`; ESLint refuses a second one. An adopted
+ * The console's locked `webPreferences` block, built on the isolation every page shares. An adopted
  * `webContents` keeps the preferences it was made with, its opener's security settings, but not
  * `devTools`, so outside a development build its developer-tools openers are refused here, and in
  * each of the console's windows developer tools anything else opens are closed.
@@ -100,11 +142,7 @@ function constructLockedWindow(options: LockedWindowOptions): RendererWindow {
   });
   const view = new WebContentsView({
     webPreferences: {
-      contextIsolation: true,
-      sandbox: true,
-      nodeIntegration: false,
-      nodeIntegrationInWorker: false,
-      webSecurity: true,
+      ...ISOLATED_PREFERENCES,
       // Vite's development flag, a literal in the bundle: outside a development build the
       // console document has no developer tools to open.
       devTools: import.meta.env.DEV,

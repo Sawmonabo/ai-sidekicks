@@ -25,6 +25,7 @@ import { fileURLToPath } from "node:url";
 
 import { build } from "esbuild";
 import { grammars as grammarSources } from "tm-grammars";
+import { bundlePlaywright } from "./playwright.mjs";
 
 const PACKAGE_DIRECTORY = path.dirname(fileURLToPath(import.meta.url));
 const SOURCE_DIRECTORY = path.join(PACKAGE_DIRECTORY, "src");
@@ -122,6 +123,7 @@ function composeNotice(packageDirectory) {
 
 rmSync(DIST_DIRECTORY, { recursive: true, force: true });
 mkdirSync(DIST_DIRECTORY, { recursive: true });
+await bundlePlaywright(DIST_DIRECTORY, composeNotice);
 
 for (const entryFile of readEntryFiles()) {
   const engine = path.basename(entryFile, path.extname(entryFile));

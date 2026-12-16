@@ -72,8 +72,9 @@ pub(crate) mod reads;
 /// credential generation and its stored quota windows, a helper's run, a run's state, its admitted
 /// token limit and its token count, the turn a provider's turn id opened with the run's rollbacks
 /// and turns before it, a thread's prior counts, a session's thread tier and run at an instant,
-/// whether a sighting is passed over, and the tokens of a record's row.
-pub const USAGE_RECORD_STATEMENT_CAPACITY: usize = 15;
+/// whether a sighting is passed over, the tokens of a record's row and a session limit changed
+/// after admission.
+pub const USAGE_RECORD_STATEMENT_CAPACITY: usize = 16;
 
 /// Why a usage reading or a quota window was not recorded.
 #[derive(Debug, thiserror::Error)]
@@ -224,7 +225,7 @@ impl UsageRecord {
             }
             MeteredUsageOwner::Run | MeteredUsageOwner::Session => None,
         };
-        let (target, is_passed_over) = self
+        let (target, is_passed_over, changed_limit) = self
             .pool
             .read(ReadLength::Short, move |reader| {
                 let target = read_metered_target(
@@ -239,7 +240,11 @@ impl UsageRecord {
                     Some(sighting) => read_sighting_passed_over(reader, sighting)?,
                     None => false,
                 };
-                Ok::<_, UsageRecordError>((target, is_passed_over))
+                let changed_limit = match target.run_id {
+                    Some(run_id) => reads::changed_token_limit(reader, session_id, run_id)?,
+                    None => None,
+                };
+                Ok::<_, UsageRecordError>((target, is_passed_over, changed_limit))
             })
             .await?;
         let helper = match owner {
@@ -281,6 +286,9 @@ impl UsageRecord {
             if tally.is_none() {
                 self.engine.forget_run_usage_tally(run_id, &slot);
             }
+        }
+        if let (Some(limit), Some(tally)) = (changed_limit, tally.as_mut()) {
+            tally.token_limit = limit.0;
         }
         if let Some(provider_turn_id) = delta.attributed_turn_id {
             let opening = self
@@ -696,6 +704,8 @@ fn usage_row(
         cache_write_tokens: figures.cache_write,
         reasoning_tokens: figures.reasoning,
         containment: delta.containment,
+        provider_name: delta.provider.clone(),
+        billing_turn: delta.billing_turn.clone(),
         provider_account_id: target.provider_account_id.clone(),
         credential_generation: target.credential_generation,
         model_id: delta.request.model_id.clone(),

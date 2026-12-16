@@ -6,6 +6,9 @@ export const DICTATION_RATE = 16_000;
 export const FRAMES_PER_SECOND = 20;
 /** Maximum duration of a recording and of one held request. */
 export const RECORDING_SECONDS = 120;
+/** The processor that plays a held request into the call. */
+export const SPEECH_OUTPUT = "speech-output";
+
 /** The processor the microphone feeds in this audio context. */
 export const CAPTURE_PROCESSOR = "microphone";
 

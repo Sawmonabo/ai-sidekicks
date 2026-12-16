@@ -31,7 +31,7 @@ import {
   registerInspectorInlineCards,
   registerInspectorPane,
 } from "#renderer/features/inspector/index.js";
-import { registerPreviewPanes } from "#renderer/features/preview/index.js";
+import { registerPreviewPanes, registerPreviewKeys } from "#renderer/features/preview/index.js";
 import {
   registerReposCommands,
   registerReposInlineCards,
@@ -85,6 +85,7 @@ export function registerFeatureContributions(registries: ContributionRegistries)
   registerTranscriptCommands(commands);
   registerWorkflowCommands(commands, workflowCommandTargets);
   registerPaneLayoutCommands(commands);
+  registerPreviewKeys(commands);
 
   projectors.registerAll(RUN_LIFECYCLE_PROJECTORS, RUN_LIFECYCLE_PROJECTOR_OWNER);
   projectors.registerAll(APPROVAL_FLOW_PROJECTORS, APPROVAL_FLOW_PROJECTOR_OWNER);

@@ -13,11 +13,22 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::session::links::SessionLinkKind;
 use sidekicks_contracts::wire::text::FreeFormText;
 
+/// How the current conversation admitted a browser call.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BrowserToolCall {
+    /// A fixed tool registered on this spawn, under the provider's page-tool policy.
+    Builtin(super::agent_tools::AgentToolChanges),
+    /// A tool registered live by the current page for a provider that re-lists.
+    Page,
+}
+
 /// One callback-tool call the provider made, built by the `sidekicks` tool route from arguments it
 /// has already checked against the tool's input schema. The host answers an unknown tool `failed`
 /// and copies `tool_call_id` onto its answer unchanged, since a tool's start and end pair on it.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct CallbackToolInvocation {
+    /// Present only for a tool resolved against this conversation's current browser group.
+    pub browser: Option<BrowserToolCall>,
     /// The tool the provider called.
     pub tool_name: FreeFormText<PROVIDER_TOOL_NAME_MAX_LEN>,
     /// The call's arguments as the provider sent them.
@@ -45,8 +56,10 @@ pub struct CallbackToolSessionLink {
 
 /// The daemon's answer to a callback-tool call: only a completed call carries output and the
 /// session links it made, and only a denied or failed one an error.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq)]
 pub enum CallbackToolResult {
+    /// A native MCP reply, keeping screenshots and structured content intact.
+    Mcp(Box<rmcp::model::CallToolResult>),
     /// The tool ran.
     Completed {
         /// What it returned.

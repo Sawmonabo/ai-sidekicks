@@ -53,10 +53,9 @@ export class Conversation {
     if (this.#microphone || this.#disposed) return;
     this.#mode = mode;
     if (mode === "hold") {
-      this.#hold = {
-        speech: new HeldSpeech(),
-        playback: new Playback(this.#context, () => this.#drop()),
-      };
+      this.#hold = { speech: new HeldSpeech() };
+      if (this.#queue.length === 0)
+        this.#hold.playback = new Playback(this.#context, this.#target.clock, () => this.#drop());
     }
     const microphone = new Microphone(this.#context, (frame) => {
       if (this.#microphone === microphone) this.#record(frame);
@@ -66,8 +65,12 @@ export class Conversation {
       await microphone.open(mode, this.#output);
     } catch (error) {
       if (this.#microphone === microphone) {
-        this.#clearCapture();
-        this.#target.onFailure(captureFailure(error));
+        const failure = captureFailure(error);
+        if (!this.#peer) this.#finish(failure);
+        else {
+          this.#clearCapture();
+          this.#target.onFailure(failure);
+        }
       }
       return;
     }
@@ -82,7 +85,9 @@ export class Conversation {
   }
 
   cancel(): void {
-    if (this.#mode === "hold") this.#clearCapture();
+    if (this.#mode !== "hold") return;
+    if (!this.#peer) this.#finish();
+    else this.#clearCapture();
   }
 
   dispose(): void {
@@ -119,8 +124,11 @@ export class Conversation {
         } else if (hold) {
           this.#target.onFailure({ reason: "noSpeech" });
         }
-        this.#clearCapture();
-        this.#playNext();
+        if (!this.#peer && this.#queue.length === 0) this.#finish();
+        else {
+          this.#clearCapture();
+          this.#playNext();
+        }
         break;
       }
     }
@@ -134,7 +142,9 @@ export class Conversation {
       return;
     }
     this.#playing = true;
-    const playback = (next.playback ??= new Playback(this.#context, () => this.#drop()));
+    const playback = (next.playback ??= new Playback(this.#context, this.#target.clock, () =>
+      this.#drop(),
+    ));
     void playback
       .play(next.speech, this.#output, () => {
         this.#queue.shift();

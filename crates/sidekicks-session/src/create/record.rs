@@ -28,9 +28,9 @@ use sidekicks_store::events::session::read::session_read_bound;
 /// Stores the request in the same transaction as the session's first event.
 pub(super) const RECORD_CREATE_REQUEST_SQL: &str = "INSERT INTO session_create_requests
   (client_idempotency_key, session_id, project_id, execution_mode, group_id, provider_account_id,
-   directory, permission_level, session_mode)
+   directory, directory_required, permission_level, session_mode)
   VALUES (@key, @sessionId, @projectId, @executionMode, @groupId, @providerAccountId,
-          @directory, @permissionLevel, @sessionMode)";
+          @directory, @directoryRequired, @permissionLevel, @sessionMode)";
 
 // A create's record joined with the session it made as it reads now, the lead it was born on, the
 // account the record keeps it was born on and where in the mount it works.
@@ -41,7 +41,7 @@ static SELECT_RECORDED_CREATE_SQL: LazyLock<String> = LazyLock::new(|| {
         session.state, request.permission_level, request.session_mode,
         json_extract(created.payload, '$.mainAgent.binding'),
         json_extract(created.payload, '$.mainAgent.agentId'),
-        request.provider_account_id, request.directory
+        request.provider_account_id, request.directory, request.directory_required
    FROM session_create_requests AS request
    JOIN sessions AS session ON session.id = request.session_id
    JOIN session_events AS created
@@ -159,6 +159,7 @@ fn read_recorded_create(
                     })?,
                     provider_account_id: text_column(row, 9, closed_word::<ProviderAccountId>)?,
                     directory: optional_text_column(row, 10, FilesystemPath::new)?,
+                    directory_required: row.get(11)?,
                 },
                 state: text_column(row, 4, closed_word)?,
             })

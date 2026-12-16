@@ -143,6 +143,8 @@ pub(crate) struct MethodInputsStart<'start> {
 
 /// What the start runs next and the stop ends, of what it built for the method tables.
 pub(crate) struct MethodInputs {
+    /// Serves the preview and its session's approved browser tools.
+    pub(crate) browser: Arc<crate::agent_tools::browser::SessionBrowser>,
     /// The tasks still awaiting a report after recovery.
     pub(crate) cloud: Arc<crate::ipc::handlers::cloud::poll::CloudPoller>,
     /// Restores immediate switches once recovery has settled the runs.

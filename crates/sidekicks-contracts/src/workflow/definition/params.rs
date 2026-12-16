@@ -11,7 +11,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 
-use crate::agent::definition::AgentDefinitionId;
+use crate::agent::definition::{AgentDefinitionId, ToolName};
 use crate::jsonrpc::issue::{IssuePathSegment, reader_issue_path};
 use crate::project::ProjectId;
 use crate::session::id::SessionId;
@@ -251,6 +251,9 @@ fn check_leaf(
             check_reference::<SessionId>(value, "expected a session id", place, issues);
         }
         WorkflowParamType::McpTool => check_tool_binding(value, place, issues),
+        WorkflowParamType::CallbackTool => {
+            check_reference::<ToolName>(value, "expected an app tool name", place, issues)
+        }
         WorkflowParamType::String
         | WorkflowParamType::Text
         | WorkflowParamType::Number
@@ -261,8 +264,7 @@ fn check_leaf(
         | WorkflowParamType::Expression
         | WorkflowParamType::Path
         | WorkflowParamType::Glob
-        | WorkflowParamType::Cron
-        | WorkflowParamType::CallbackTool => {}
+        | WorkflowParamType::Cron => {}
     }
 }
 
@@ -410,6 +412,14 @@ fn check_collection(
     place: &[IssuePathSegment],
     issues: &mut Vec<WorkflowParamIssue>,
 ) {
+    if spec.required == Some(true) && is_left_empty(value) {
+        issues.push(WorkflowParamIssue {
+            path: place.to_vec(),
+            message: "A required collection is empty.".to_owned(),
+            rule: Some(WorkflowDefinitionRule::ParamMissing),
+        });
+        return;
+    }
     if spec.multiple == Some(true) {
         match value {
             Some(Value::Array(entries)) => {

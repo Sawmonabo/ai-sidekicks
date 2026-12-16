@@ -3,18 +3,29 @@
 //! started once the recovery pass has run, each ending with the work's stop: the list's fetch,
 //! the repricing, and the follow of the account notices that wake the repricing.
 
+use std::borrow::Cow;
 use std::collections::HashSet;
 use std::path::Path;
 use std::sync::Arc;
 
 use reqwest::Url;
+use sidekicks_agent::tools::listener::ToolServerListener;
 use sidekicks_contracts::provider::account::record::ProviderAccountNotification;
+use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::WallClock;
+use sidekicks_provider::driver::ports::DriverPorts;
+use sidekicks_provider::driver::registry::ProviderRegistry;
+use sidekicks_provider::pricing::BoxedError;
 use sidekicks_provider::pricing::held::{HeldRequestRepricing, HeldRequestRepricingDependencies};
+use sidekicks_provider::pricing::quote::quote_call;
+use sidekicks_provider::pricing::receiver::{TelemetryReceiver, TelemetryTarget};
 use sidekicks_provider::pricing::store::{HeldPriceList, PriceListConfig};
+use sidekicks_std::port_registration::PortRegistrationError;
 use sidekicks_std::scheduler::Scheduler;
-use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement};
+use sidekicks_store::database::stored_column::{closed_word, text_column, unsigned_integer_column};
 use sidekicks_store::database::writer::DatabaseWriter;
 use tokio::sync::broadcast;
 use tokio::sync::broadcast::error::RecvError;
@@ -31,6 +42,39 @@ const PRICE_LIST_URL: &str =
 
 /// The held list's folder in the data folder.
 const PRICE_LIST_FOLDER_NAME: &str = "price-list";
+
+/// Registers the target before any service starts or rejoins, so its launch uses this port.
+pub(crate) fn register_telemetry_target(
+    providers: &Providers,
+    port: u16,
+) -> Result<(), PortRegistrationError> {
+    providers
+        .ports
+        .telemetry_target
+        .register(Arc::new(TelemetryTarget::new(port, Arc::default())))
+}
+
+/// Mounts the readers with the same bearer registry that admitted each process's launch.
+pub(crate) fn mount_telemetry(
+    listener: &mut ToolServerListener,
+    providers: &ProviderRegistry,
+    ports: &DriverPorts,
+) -> Result<(), PortRegistrationError> {
+    let target = ports.telemetry_target.require_port()?;
+    let readers = providers
+        .drivers()
+        .filter_map(|(provider, driver)| {
+            driver
+                .telemetry_export_reader()
+                .map(|reader| (provider.clone(), reader))
+        })
+        .collect();
+    let messages = Arc::clone(ports.raw_provider_messages.require_port()?);
+    listener.mount(
+        TelemetryReceiver::new(Arc::clone(target.bearers()), readers, messages).into_router(),
+    );
+    Ok(())
+}
 
 /// What the pricing's build takes from the steps before it.
 pub(crate) struct PricingStart<'a> {
@@ -55,6 +99,7 @@ pub(crate) struct PricingStart<'a> {
 
 /// The held price list and the repricing, registered on the drivers' ports and not yet started.
 pub(crate) struct Pricing {
+    calls: CallPrices,
     price_list: Arc<HeldPriceList>,
     repricing: Arc<HeldRequestRepricing>,
     account_notices: broadcast::Receiver<ProviderAccountNotification>,
@@ -64,6 +109,7 @@ pub(crate) struct Pricing {
 pub(crate) struct PricingTasks {
     fetch: Option<JoinHandle<()>>,
     repricing: JoinHandle<()>,
+    calls: JoinHandle<()>,
     account_notices: JoinHandle<()>,
 }
 
@@ -105,6 +151,11 @@ pub(crate) async fn build_pricing(start: PricingStart<'_>) -> Result<Pricing, Me
                 .map(|pricer| (provider.clone(), pricer))
         })
         .collect();
+    let calls = CallPrices {
+        reads: Arc::clone(&reads),
+        writer: Arc::clone(&writer),
+        drivers: Arc::clone(&providers.registry),
+    };
     let repricing = HeldRequestRepricing::new(HeldRequestRepricingDependencies {
         reads,
         writer,
@@ -117,6 +168,7 @@ pub(crate) async fn build_pricing(start: PricingStart<'_>) -> Result<Pricing, Me
     ports.price_list.register(Arc::clone(&price_list))?;
     ports.request_held.register(Arc::clone(&repricing) as _)?;
     Ok(Pricing {
+        calls,
         price_list,
         repricing,
         account_notices,
@@ -130,6 +182,7 @@ impl Pricing {
         PricingTasks {
             fetch: fetch_price_list.then(|| self.price_list.start(stop.clone())),
             repricing: self.repricing.start(stop.clone()),
+            calls: tokio::spawn(self.calls.follow(self.price_list, stop.clone())),
             account_notices: tokio::spawn(follow_account_notices(
                 self.repricing,
                 self.account_notices,
@@ -147,6 +200,7 @@ impl PricingTasks {
             .map(|task| ("price list fetch", task))
             .chain([
                 ("held requests' repricing", self.repricing),
+                ("voice call prices", self.calls),
                 ("repricing's account notices", self.account_notices),
             ])
     }
@@ -177,6 +231,104 @@ async fn follow_account_notices(
             ) => {}
             Err(RecvError::Lagged(_)) => repricing.recheck_held_accounts(),
             Err(RecvError::Closed) => return,
+        }
+    }
+}
+
+// Voice models can first acquire a duration price from the list or a new driver release.
+struct CallPrices {
+    reads: Arc<DatabaseReadPool>,
+    writer: Arc<DatabaseWriter>,
+    drivers: Arc<ProviderRegistry>,
+}
+
+impl CallPrices {
+    async fn follow(self, prices: Arc<HeldPriceList>, stop: CancellationToken) {
+        let mut table = prices.subscribe();
+        loop {
+            let Some(result) = stop.run_until_cancelled(self.fill(&prices)).await else {
+                return;
+            };
+            match result {
+                Ok(waiting) => prices.set_calls_held(waiting),
+                Err(error) => {
+                    tracing::warn!(%error,"unpriced voice calls could not be read or updated")
+                }
+            }
+            tokio::select! {
+                ()=stop.cancelled()=>return,
+                ()=prices.wait_for_unpriced_call()=>{},
+                changed=table.changed()=>if changed.is_err(){return},
+            }
+        }
+    }
+
+    // Only empty prices are filled. Once a figure has appeared on a receipt it is permanent.
+    async fn fill(&self, prices: &HeldPriceList) -> Result<bool, BoxedError> {
+        let mut after = 0_i64;
+        let mut waiting = false;
+        loop {
+            let calls = self
+                .reads
+                .read(ReadLength::Short, move |reader| {
+                    let mut statement = reader.prepare(
+                        "SELECT call_id, provider_name, model, elapsed_ms
+                     FROM session_voice_calls WHERE call_id>? AND usd_micros IS NULL
+                     ORDER BY call_id LIMIT 64",
+                    )?;
+                    Ok::<_, BoxedError>(
+                        statement
+                            .query_map([after], |row| {
+                                let provider: ProviderId = text_column(row, 1, closed_word)?;
+                                Ok((
+                                    row.get::<_, i64>(0)?,
+                                    provider,
+                                    row.get::<_, String>(2)?,
+                                    unsigned_integer_column(row, 3)?,
+                                ))
+                            })?
+                            .collect::<rusqlite::Result<Vec<_>>>()?,
+                    )
+                })
+                .await?;
+            let Some((last, ..)) = calls.last() else {
+                return Ok(waiting);
+            };
+            after = *last;
+            let models: Vec<&str> = calls
+                .iter()
+                .map(|(_, _, model, _)| model.as_str())
+                .collect();
+            prices.mark_in_use(&models).await;
+            let table = prices.table();
+            let mut writes = Vec::new();
+            for (id, provider, model, elapsed) in calls {
+                let per_second = table.row(&model).and_then(|row| row.input_cost_per_second);
+                let per_minute = self
+                    .drivers
+                    .drivers()
+                    .find(|(id, _)| **id == provider)
+                    .and_then(|(_, driver)| driver.voice_call())
+                    .and_then(|leg| leg.minute_rate(&model));
+                let Some(cost) = quote_call(per_second, per_minute, elapsed)? else {
+                    waiting = true;
+                    continue;
+                };
+                writes.push(WriteStatement {
+                    sql: Cow::Borrowed(
+                        "UPDATE session_voice_calls SET usd_micros=?1
+                         WHERE call_id=?2 AND usd_micros IS NULL",
+                    ),
+                    bindings: StatementBindings::Positional(vec![
+                        i64::from(cost.0).into(),
+                        id.into(),
+                    ]),
+                    expected_row_count: None,
+                });
+            }
+            if !writes.is_empty() {
+                self.writer.write(writes).await?;
+            }
         }
     }
 }

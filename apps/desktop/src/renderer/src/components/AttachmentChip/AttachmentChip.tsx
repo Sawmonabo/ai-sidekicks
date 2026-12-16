@@ -8,14 +8,18 @@ import "./AttachmentChip.css";
 /** A picked or staged file, removable in the box and read-only on a message. */
 export function AttachmentChip(props: {
   readonly name: string;
+  readonly markCount?: number | undefined;
   readonly sizeBytes: number | undefined;
   readonly copying?: Clock | undefined;
   readonly remove?: (() => void) | undefined;
 }): React.JSX.Element {
-  const size = props.sizeBytes === undefined ? undefined : formatByteQuantity(props.sizeBytes);
+  const size =
+    props.markCount !== undefined || props.sizeBytes === undefined
+      ? undefined
+      : formatByteQuantity(props.sizeBytes);
   return (
     <span className="meridian-attachment-chip">
-      <Glyph name="artifact" />
+      <Glyph name={props.markCount === undefined ? "artifact" : "comment"} />
       <WireFigure value={props.name} />
       {size === undefined ? null : props.copying === undefined ? (
         <WireFigure value={size.text} hoverLabel={size.exactText} />

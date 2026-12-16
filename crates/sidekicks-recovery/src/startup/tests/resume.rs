@@ -258,7 +258,7 @@ async fn a_pass_ends_each_stopping_run_by_its_stop_and_hands_the_persons_interru
             mixed_session,
             json!({
                 "type": "agent.run.stepLimit.reached",
-                "payload": {"sessionId": mixed_session, "runId": step_run, "count": 3},
+                "payload": {"sessionId": mixed_session, "runId": step_run, "count": 3, "runVersion": 1},
             }),
         )
         .await;

@@ -11,6 +11,7 @@ use std::sync::Arc;
 use futures::FutureExt as _;
 use sidekicks_approval::service::ApprovalService;
 use sidekicks_artifact::staging::{StagedAttachmentStore, StagingSource};
+use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::method::Method as _;
 use sidekicks_contracts::session::draft::{
     CopyFailedReason, CountLimitReason, SessionAttachmentAdd, SessionAttachmentAddRequest,
@@ -18,13 +19,14 @@ use sidekicks_contracts::session::draft::{
     SessionAttachmentItem, SessionAttachmentLimitReason, SessionAttachmentLimitRefusal,
     SessionAttachmentRefusal, SessionAttachmentRefusalCause, SessionAttachmentRefusedCode,
     SessionAttachmentRemove, SessionAttachmentRemoveRequest, SessionAttachmentRemoveResponse,
-    StagedSessionAttachment,
+    SessionAttachmentSummary, StagedSessionAttachment,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_contracts::wire::id::ClientUuid;
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{
     HandlerContext, HandlerError, MethodRegistryBuilder, RegistrationError,
 };
@@ -48,6 +50,10 @@ const PATH_FROM_ANOTHER_DEVICE: &str = "Path from another device";
 
 /// What the staging methods read and act through.
 pub(crate) struct SessionAttachmentMethods {
+    /// Serialize edits to one session's strip, including its marked pictures.
+    pub(crate) turns: KeyedLock<SessionId>,
+    /// Sends and removals release the same attachment editor.
+    pub(crate) signals: Arc<sidekicks_queue::changes::QueueChangeSignals>,
     /// Each session's staged set, which copies an item in and stages it.
     pub(crate) store: Arc<StagedAttachmentStore>,
     /// The session's tool servers, their working readings and the daemon's own client, which a
@@ -99,16 +105,14 @@ struct StagedItem {
 /// daemon does not hold `session.notFound`. Fails the start when a method is already registered.
 pub(crate) fn register_session_attachments(
     registry: &mut MethodRegistryBuilder,
-    methods: SessionAttachmentMethods,
+    methods: Arc<SessionAttachmentMethods>,
 ) -> Result<(), RegistrationError> {
-    let methods = Arc::new(methods);
-    let turns: Arc<KeyedLock<SessionId>> = Arc::new(KeyedLock::default());
-    let (adding, adding_turns) = (Arc::clone(&methods), Arc::clone(&turns));
+    let adding = Arc::clone(&methods);
     registry.register::<SessionAttachmentAdd, _>(
         move |request: SessionAttachmentAddRequest, context: HandlerContext| {
-            let (methods, turns) = (Arc::clone(&adding), Arc::clone(&adding_turns));
+            let methods = Arc::clone(&adding);
             async move {
-                let _turn = turns.acquire(request.session_id).await;
+                let _turn = methods.turns.acquire(request.session_id).await;
                 add_attachments(&methods, request, &context).await
             }
             .boxed()
@@ -116,14 +120,15 @@ pub(crate) fn register_session_attachments(
     )?;
     registry.register::<SessionAttachmentRemove, _>(
         move |request: SessionAttachmentRemoveRequest, _context: HandlerContext| {
-            let (methods, turns) = (Arc::clone(&methods), Arc::clone(&turns));
+            let methods = Arc::clone(&methods);
             async move {
                 let SessionAttachmentRemoveRequest {
                     session_id,
                     artifact_id,
                 } = request;
-                let _turn = turns.acquire(session_id).await;
+                let _turn = methods.turns.acquire(session_id).await;
                 let attachments = methods.store.unstage(session_id, &artifact_id).await?;
+                methods.signals.unstaged(session_id, artifact_id);
                 Ok(SessionAttachmentRemoveResponse {
                     session_id,
                     attachments,
@@ -132,6 +137,66 @@ pub(crate) fn register_session_attachments(
             .boxed()
         },
     )
+}
+
+impl SessionAttachmentMethods {
+    /// Apply the same account, approval and picture limits as an ordinary attachment.
+    pub(crate) async fn stage_marks(
+        &self,
+        session_id: SessionId,
+        mut marks: sidekicks_browser::marks::MarkedPage,
+        image: Vec<u8>,
+    ) -> Result<SessionAttachmentSummary, HandlerError> {
+        let (_, driver) = self.servers.sources.resolve_driver(session_id).await?;
+        let rules = read_session_rules(self, &*driver, session_id).await?;
+        let previous = marks.previous();
+        let mut staged = self.store.staged_set(session_id).await?;
+        if let Some(previous) = previous {
+            let Some(index) = staged.iter().position(|item| item.artifact_id == previous) else {
+                return Err(DomainError::new(
+                    "This picture is no longer staged.",
+                    RefusalCode::PreviewMarkSnapshotNotHeld,
+                )
+                .into());
+            };
+            staged.swap_remove(index);
+        }
+        if let Some(cause) = rule_refusal(&rules, count_of(staged.len())) {
+            return Err(mark_refusal(cause));
+        }
+        let source = StagingSource::Marks {
+            label: std::mem::take(&mut marks.label),
+            annotations: marks.text.take(),
+            count: marks.count,
+            image,
+            previous,
+        };
+        let key = ClientUuid::new(mint_uuid_v7().to_string()).expect("a minted UUID is valid");
+        let file = self
+            .store
+            .stage(session_id, &key, source, rules.picture_limit.as_ref())
+            .await?
+            .map_err(mark_refusal)?;
+        self.signals.on_unstage(
+            session_id,
+            file.artifact_id,
+            marks.committed(file.artifact_id),
+        );
+        Ok(file)
+    }
+}
+
+fn mark_refusal(cause: SessionAttachmentRefusalCause) -> HandlerError {
+    let code = match &cause {
+        SessionAttachmentRefusalCause::DiskFull(_) => RefusalCode::ArtifactTooLarge,
+        SessionAttachmentRefusalCause::IngestBusy(_) => {
+            RefusalCode::ArtifactIngestCapacityExhausted
+        }
+        _ => RefusalCode::SessionAttachmentRefused,
+    };
+    DomainError::new("The marked picture could not be attached.", code)
+        .with_detail(cause)
+        .into()
 }
 
 // Stage each distinct item in request order. A retry keeps the original outcome, even if the

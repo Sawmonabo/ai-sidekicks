@@ -153,7 +153,22 @@ pub(crate) async fn unsubscribe_codex_thread(
     connection: &CodexAppServerConnection,
     thread_id: &str,
 ) {
-    let unsubscribed = connection
+    if let Err(error) = request_unsubscribe(connection, thread_id).await {
+        CodexTransportDiagnostic::TeardownStepFailed {
+            step: CodexTeardownStep::ThreadUnsubscribe,
+            error: Box::new(error),
+        }
+        .report();
+    }
+}
+
+/// Drops the subscription without removing the conversation's routing. A reopen must
+/// observe a refusal before it asks the same service to load the conversation again.
+pub(super) async fn request_unsubscribe(
+    connection: &CodexAppServerConnection,
+    thread_id: &str,
+) -> Result<(), CodexError> {
+    connection
         .request_within(
             THREAD_UNSUBSCRIBE_METHOD,
             &ThreadUnsubscribeParams {
@@ -161,14 +176,8 @@ pub(crate) async fn unsubscribe_codex_thread(
             },
             CODEX_LET_GO_TIMEOUT,
         )
-        .await;
-    if let Err(error) = unsubscribed {
-        CodexTransportDiagnostic::TeardownStepFailed {
-            step: CodexTeardownStep::ThreadUnsubscribe,
-            error: Box::new(error),
-        }
-        .report();
-    }
+        .await?;
+    Ok(())
 }
 
 impl CodexSessionSlots {

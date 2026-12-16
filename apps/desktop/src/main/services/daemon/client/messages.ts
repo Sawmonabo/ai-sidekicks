@@ -9,6 +9,7 @@ import type { DaemonCannotStart } from "@ai-sidekicks/contracts/daemon/service-s
 import type { Issue } from "@ai-sidekicks/contracts/jsonrpc/issue";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { ConnectionInitializeResponse } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
+import type { PreviewPageHostMethodTypes } from "@ai-sidekicks/contracts/preview/page-host";
 import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
 
 import type { FilePathRef } from "#shared/preload-api.js";
@@ -62,11 +63,36 @@ export type ClientHelperServiceAnswer =
     }
   | { readonly kind: "process.identityRefused"; readonly askId: number; readonly error: string };
 
+/** A daemon request main alone answers, never a message from a window. */
+export type PageHostRequest = {
+  [Method in keyof PreviewPageHostMethodTypes]: {
+    readonly method: Method;
+    readonly params: PreviewPageHostMethodTypes[Method]["params"];
+  };
+}[keyof PreviewPageHostMethodTypes];
+
+/** The reply types of the page host's method table. */
+export type PageHostReply = PreviewPageHostMethodTypes[keyof PreviewPageHostMethodTypes]["result"];
+
+/** The helper's correlation id is local to the one parent port. */
+export interface PageHostAsk {
+  readonly kind: "page.requested";
+  readonly askId: number;
+  readonly request: PageHostRequest;
+}
+
+/** A private answer over that same port, already serialized by main. */
+export type PageHostAnswer = { readonly kind: "page.answered"; readonly askId: number } & (
+  | { readonly json: string }
+  | { readonly error: JsonRpcError }
+);
+
 /**
  * What main sends the helper: its own requests, the one connect, the service asks, a window's port
  * (carried in the message's `ports`), and its answers to the helper's file-path asks.
  */
 export type MainToClientHelperMessage =
+  | PageHostAnswer
   | ClientHelperRequest
   | ClientHelperServiceAsk
   | {
@@ -105,6 +131,7 @@ export type MainToClientHelperMessage =
  * and why it did not send a call or a subscribe, main's or a window's.
  */
 export type ClientHelperToMainMessage =
+  | PageHostAsk
   | ClientHelperFacts
   | ClientHelperAnswer
   | ClientHelperServiceAnswer

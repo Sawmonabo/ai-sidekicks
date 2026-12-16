@@ -25,6 +25,7 @@ use sidekicks_contracts::workflow::run::control::{
 };
 use sidekicks_contracts::workflow::run::events::WorkflowNodeRun;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_contracts::workflow::run::records::WorkflowNewRunHoldUpdate;
 use sidekicks_contracts::workflow::run::trigger::{
     WorkflowRunChainPlace, WorkflowStartedBy, WorkflowTriggerKind,
 };
@@ -93,13 +94,17 @@ pub(crate) struct RunReceipt {
 }
 
 impl WorkflowEngine {
-    /// Registers the four keyed starts. The daemon supplies the workflow's own session when
+    /// Registers the scheduler switch and four keyed starts. The daemon supplies the workflow's own session when
     /// nobody asked from a chat. Fails when a method is already registered.
     pub fn register_starts(
         self: &Arc<Self>,
         builder: &mut MethodRegistryBuilder,
         sessions: SessionForWorkflow,
     ) -> Result<(), RegistrationError> {
+        let queue = Arc::clone(&self.starts);
+        builder.register::<WorkflowNewRunHoldUpdate, _>(move |request, _| {
+            futures::future::ready(Ok(queue.set(request.held))).boxed()
+        })?;
         let commands = Arc::new(RunCommands {
             engine: Arc::clone(self),
             keys: Arc::default(),
@@ -224,7 +229,10 @@ impl RunCommands {
                         .await?;
                     match prior {
                         Some(response) => Ok(response),
-                        None => start(commands, request, device, receipt).await,
+                        None => {
+                            let _turn = commands.engine.starts.enter().await?;
+                            start(commands, request, device, receipt).await
+                        }
                     }
                 },
                 move |answer| {

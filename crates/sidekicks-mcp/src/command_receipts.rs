@@ -207,8 +207,10 @@ impl CommandReceiptStore {
         &self,
         receipt_id: CommandReceiptId,
         outcome: CommandOutcome,
+        answer: Option<WriteStatement>,
     ) -> Result<(), WriteError> {
-        self.write_end(&COMPLETE_SQL, receipt_id, outcome).await
+        self.write_end(&COMPLETE_SQL, receipt_id, outcome, answer)
+            .await
     }
 
     /// Records how the claimed command ended when its session closes, a backgrounded one too,
@@ -222,7 +224,7 @@ impl CommandReceiptStore {
         receipt_id: CommandReceiptId,
         outcome: CommandOutcome,
     ) -> Result<(), WriteError> {
-        self.write_end(&COMPLETE_AT_SESSION_CLOSE_SQL, receipt_id, outcome)
+        self.write_end(&COMPLETE_AT_SESSION_CLOSE_SQL, receipt_id, outcome, None)
             .await
     }
 
@@ -231,10 +233,11 @@ impl CommandReceiptStore {
         sql: &'static str,
         receipt_id: CommandReceiptId,
         outcome: CommandOutcome,
+        answer: Option<WriteStatement>,
     ) -> Result<(), WriteError> {
-        self.writer
-            .write(vec![end_statement(sql, receipt_id, outcome)])
-            .await?;
+        let mut statements = vec![end_statement(sql, receipt_id, outcome)];
+        statements.extend(answer);
+        self.writer.write(statements).await?;
         Ok(())
     }
 }
@@ -307,6 +310,25 @@ pub(crate) fn read_in_flight_receipts(
         .query_map([], in_flight_receipt_from_row)?
         .collect();
     Ok(receipts)
+}
+
+/// Reads one claimed command for a workflow restart. A settled command with a lost
+/// answer is still a claim and must never be sent again.
+pub(crate) fn read_step_receipt(
+    connection: &Connection,
+    command_id: &str,
+) -> rusqlite::Result<Option<(InFlightReceipt, bool)>> {
+    use rusqlite::OptionalExtension as _;
+    connection
+        .prepare_cached(
+            "SELECT id, command_id, run_id, mcp_task_id, mcp_task_generation,
+        mcp_server_name, mcp_server_endpoint, backgrounded, completed_at IS NOT NULL
+        FROM command_receipts WHERE command_id=?",
+        )?
+        .query_row([command_id], |row| {
+            Ok((in_flight_receipt_from_row(row)?, row.get(8)?))
+        })
+        .optional()
 }
 
 fn in_flight_receipt_from_row(row: &Row<'_>) -> rusqlite::Result<InFlightReceipt> {
@@ -428,7 +450,7 @@ mod tests {
             .expect("the damaged receipt is seeded");
         let read_before_end = in_flight(&database);
         store
-            .complete(first, CommandOutcome::Completed)
+            .complete(first, CommandOutcome::Completed, None)
             .await
             .expect("the first receipt ends");
         let read_after_end = in_flight(&database);

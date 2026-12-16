@@ -44,6 +44,8 @@ export type GeometryInvalidationReason = (typeof GEOMETRY_INVALIDATION_REASONS)[
  * current after an await.
  */
 export interface PaneGeometrySample {
+  /** The layout viewport before clipping, so scrolling never resizes the page. */
+  readonly bounds: PaneRect;
   /** The pane's own box, intersected against every clipping ancestor. */
   readonly rect: PaneRect;
   /** The tightest clip that produced it, for a page host that masks rather than moves. */
@@ -131,11 +133,24 @@ export function composePaneGeometrySample(input: PaneGeometryInput): PaneGeometr
   const hiddenBecause = readHiddenReason(rect, clip, input.overlayRects);
   const visible = hiddenBecause === undefined;
   return {
+    bounds: input.hostRect,
     rect,
     clip,
     visible,
     hiddenBecause,
-    key: [rect.x, rect.y, rect.width, rect.height, visible ? 1 : 0].map(String).join(":"),
+    key: [
+      input.hostRect.x,
+      input.hostRect.y,
+      input.hostRect.width,
+      input.hostRect.height,
+      rect.x,
+      rect.y,
+      rect.width,
+      rect.height,
+      visible ? 1 : 0,
+    ]
+      .map(String)
+      .join(":"),
     reason: input.reason,
     sampledAtMs: input.sampledAtMs,
   };

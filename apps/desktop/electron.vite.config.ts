@@ -1,5 +1,5 @@
 // electron-vite configuration: three build targets (main, preload, renderer), and the renderer's
-// workers (markdown, diagram, PNG, diff word alignment), which the renderer build bundles apart
+// workers (markdown, diagram, PNG, speech, diff word alignment), which the renderer build bundles apart
 // from the page, each by the name `WORKER_BUNDLE_NAMES` gives it.
 //
 // The renderer loads over a custom protocol, not file://. Source maps are "hidden": readable for a
@@ -140,6 +140,7 @@ const PARSER_THREAD_WORKER_ENTRY = "@bruits/satteri-wasm32-wasi/wasi-worker-brow
  */
 const WORKER_BUNDLE_NAMES: Readonly<Record<string, string>> = {
   [STRETCH_PROCESSOR_ENTRY]: STRETCH_PROCESSOR_BUNDLE_NAME,
+  "services/voice/call/output.ts": "speech-output",
   "services/voice/capture/processor.ts": "capture-processor",
   [MARKDOWN_WORKER_ENTRY]: MARKDOWN_WORKER_BUNDLE_NAME,
   [DIAGRAM_WORKER_ENTRY]: DIAGRAM_WORKER_BUNDLE_NAME,

@@ -32,7 +32,7 @@ use crate::engine::tick::walk::{
 };
 use crate::expressions::lineage::{StepKey, StepOutput};
 use crate::kinds::PersonAsk;
-use crate::kinds::step_context::StepRecords;
+use crate::kinds::records::StepRecords;
 use crate::runs::projection::{step_key, suspended_step};
 use crate::runs::step_payload::{
     read_run_variables, read_step_payload, split_step_outputs, stored_output_lengths,

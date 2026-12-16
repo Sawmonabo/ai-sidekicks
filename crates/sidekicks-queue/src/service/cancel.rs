@@ -25,6 +25,7 @@ use crate::error::QueueError;
 use crate::refusals::{
     UnreturnedReason, change_refused, left_queue_refusal, queue_item_not_found, unreturned_refusal,
 };
+use crate::run_lifecycle::ContinueCause;
 
 impl RunQueue {
     /// Removes a waiting message or an item that reads not delivered, so nothing reaches the
@@ -140,7 +141,7 @@ impl RunQueue {
                 // A message the provider kept no longer holds back the interrupted run's continue.
                 if let Some(run_id) = run_id.filter(|_| is_lead) {
                     self.lifecycle
-                        .continue_interrupted_run(hold, run_id, false)
+                        .continue_interrupted_run(hold, run_id, ContinueCause::StateChange)
                         .await?;
                 }
             }

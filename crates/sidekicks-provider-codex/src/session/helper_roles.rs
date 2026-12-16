@@ -116,7 +116,7 @@ pub(crate) async fn remove_codex_helper_roles(
 
 // The role file's TOML for one helper.
 fn compose_codex_role_file(definition: &SubagentDefinition) -> String {
-    let mut developer_instructions = definition.prompt.clone();
+    let mut developer_instructions = definition.prompt();
     let mut features = BTreeMap::new();
     if let Some(access) = CodexBuiltInAccess::for_helper(definition) {
         access.add_to_instructions(&mut developer_instructions);

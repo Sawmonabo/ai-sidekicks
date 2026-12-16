@@ -5,7 +5,6 @@
 //! run, which waits at the gate itself, and follows the run to its end.
 
 use std::borrow::Cow;
-use std::collections::BTreeMap;
 use std::error::Error;
 use std::sync::Arc;
 
@@ -29,6 +28,7 @@ use super::node_settings::{
 };
 use super::{ReadyStep, RunScope, RunSnapshot, StepReport, StepReportKind, StepSettlement};
 use crate::engine::event_record::{EngineFault, EngineRecorder, RunEngineRecord};
+use crate::engine::ports::attached::AgentStepScope;
 use crate::engine::ports::{
     AgentStepRun, EnginePorts, PortError, StepAdmissionTicket, StepAdmissionWork, WorkflowNodeKey,
 };
@@ -41,6 +41,7 @@ use crate::secrets::redaction::RunRedaction;
 use crate::secrets::store::WorkflowSecretStore;
 
 mod agent_step;
+mod attached;
 mod launch;
 mod run;
 
@@ -74,6 +75,26 @@ pub(crate) struct DispatchedStep {
     pub(crate) cancel: CancellationToken,
     /// The reports the tick writes this turn, in order.
     pub(crate) reports: Vec<StepReport>,
+}
+
+fn admission_work(
+    shape: StepAdmissionShape,
+    node_key: WorkflowNodeKey,
+    inputs: &[Vec<WorkflowItem>],
+) -> serde_json::Result<StepAdmissionWork> {
+    Ok(match shape {
+        StepAdmissionShape::Script { runtime } => StepAdmissionWork::Script { runtime, node_key },
+        StepAdmissionShape::QuickCode {
+            budget_bytes,
+            output_max_bytes,
+        } => StepAdmissionWork::QuickCode {
+            budget_bytes,
+            input_bytes: u64::try_from(json_utf8_byte_length(&inputs)?)
+                .expect("a length held in memory fits in 64 bits"),
+            output_max_bytes,
+            node_key,
+        },
+    })
 }
 
 impl StepDispatch {
@@ -131,21 +152,22 @@ impl StepDispatch {
             .collect()
     }
 
-    /// The agent run `step` made before the daemon stopped, which the restart takes again for a
-    /// step waiting on its spent account; `None` where the step made none. Fails when the stored
-    /// runs cannot be read.
-    pub(crate) async fn reattach_agent_run(
-        &self,
-        step: &WorkflowStepKey,
-    ) -> Result<Option<Box<dyn AgentStepRun>>, PortError> {
-        self.ports.agent_steps.reattach(step).await
-    }
-
     /// Stops the agent run `step` made before the daemon stopped, where it made one, since the
     /// queue's recovery starts it again and its step settles without it; a run that cannot be read,
     /// or a stop that cannot be sent, is recorded on `record`.
     pub(crate) async fn stop_stored_run(&self, record: &RunEngineRecord, step: &WorkflowStepKey) {
-        let stored = self.ports.agent_steps.reattach(step).await;
+        let stored = self
+            .ports
+            .agent_steps
+            .reattach(
+                step,
+                AgentStepScope {
+                    tools: None,
+                    caller: None,
+                    redaction: Arc::clone(&record.redaction),
+                },
+            )
+            .await;
         stop_agent_run(record, step, stored).await;
     }
 
@@ -208,8 +230,7 @@ impl StepDispatch {
                 publication: None,
                 outputs,
                 cost: None,
-                log_lines: Vec::new(),
-                run_variables: BTreeMap::new(),
+                records: crate::kinds::records::StepRecords::default(),
             };
             let reports = vec![
                 report(ready.step.clone(), admitted),
@@ -316,36 +337,22 @@ impl StepDispatch {
             }
         };
         let node_key = WorkflowNodeKey::new(scope.workflow_id, &node.id);
-        let work = match shape {
-            StepAdmissionShape::Script { runtime } => {
-                StepAdmissionWork::Script { runtime, node_key }
+        let work = match admission_work(shape, node_key, &ready.inputs) {
+            Ok(work) => work,
+            Err(error) => {
+                drop(entry);
+                drop(context);
+                let failure = StepFailure::Failed(Box::new(uncoded_step_error(format!(
+                    "the step's input could not be measured: {error}"
+                ))));
+                let failed = StepSettlement::Failed {
+                    failure: fill_step_failure(failure, &node.id, &scope.redaction),
+                    log_lines: Vec::new(),
+                };
+                self.report(&step, &cancel, StepReportKind::Settled(failed))
+                    .await;
+                return;
             }
-            StepAdmissionShape::QuickCode {
-                budget_bytes,
-                output_max_bytes,
-            } => match json_utf8_byte_length(&ready.inputs) {
-                Ok(input_bytes) => StepAdmissionWork::QuickCode {
-                    budget_bytes,
-                    input_bytes: u64::try_from(input_bytes)
-                        .expect("a length held in memory fits in 64 bits"),
-                    output_max_bytes,
-                    node_key,
-                },
-                Err(error) => {
-                    drop(entry);
-                    drop(context);
-                    let failure = StepFailure::Failed(Box::new(uncoded_step_error(format!(
-                        "the step's input could not be measured: {error}"
-                    ))));
-                    let failed = StepSettlement::Failed {
-                        failure: fill_step_failure(failure, &node.id, &scope.redaction),
-                        log_lines: Vec::new(),
-                    };
-                    self.report(&step, &cancel, StepReportKind::Settled(failed))
-                        .await;
-                    return;
-                }
-            },
         };
         // A step canceled before its turn came holds no turn when it reports, so a slow report
         // channel never holds up the line.
@@ -637,7 +644,7 @@ pub(super) fn test_dispatch_recording(
         Arc::new(WorkflowSecretStore::new(
             crate::secrets::store::ScriptedKeychain::holding(&[], false),
         )),
-        reqwest::Client::new(),
+        crate::engine::ports::step_http_client().expect("a step client"),
         kinds,
         reports.clone(),
         recorder,

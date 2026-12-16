@@ -16,7 +16,7 @@ use crate::session::settings_file::{
     ClaudeSettingsFiles, ClaudeSettingsReadError, find_claude_setting,
     read_claude_managed_settings, read_claude_settings_file,
 };
-use crate::switch_variable::is_switched_on;
+use sidekicks_provider::switch_variable::is_switched_on;
 
 // The settings key holding the variables Claude Code writes into its environment.
 const ENV_KEY: &str = "env";

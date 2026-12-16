@@ -307,6 +307,16 @@ export class ComposerHeldDraft {
 
   /** Insert a failed press after earlier returns and before the next draft, then save it. */
   public async restoreMessage(handBack: DraftHandBack): Promise<ExtendedRefusal | undefined> {
+    if (handBack.attachmentEdit) {
+      const { previous, next } = handBack.attachmentEdit;
+      if (previous !== undefined) this.removeFile(previous);
+      if (
+        next !== undefined &&
+        !this.#reading.files.some((file) => file.artifactId === next.artifactId)
+      )
+        this.addFiles([next]);
+      return this.#saveAndWait();
+    }
     const { unanswered } = handBack;
     if (unanswered?.confirmed === true) {
       return undefined;
@@ -362,10 +372,7 @@ export class ComposerHeldDraft {
       extras: this.#returnedExtras,
       files: attachments.flatMap((id) => available.get(id) ?? []),
     });
-    return await new Promise<ExtendedRefusal | undefined>((resolve) => {
-      this.#saveWatchers.push(resolve);
-      this.saveNow();
-    });
+    return this.#saveAndWait();
   }
 
   /** Save the draft now when it differs from what the daemon holds; one save at a time. */
@@ -393,6 +400,13 @@ export class ComposerHeldDraft {
     void saving.save(draft, expectedRevision).then((reply) => {
       this.#inFlight = undefined;
       this.#settle(draft, expectedRevision, reply, watchers);
+    });
+  }
+
+  #saveAndWait(): Promise<ExtendedRefusal | undefined> {
+    return new Promise<ExtendedRefusal | undefined>((resolve) => {
+      this.#saveWatchers.push(resolve);
+      this.saveNow();
     });
   }
 

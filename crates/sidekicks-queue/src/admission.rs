@@ -98,6 +98,7 @@ mod queued_run_end;
 pub(crate) mod refused_turn_cut;
 mod run_changes;
 mod skill_picks;
+pub mod spend_hold;
 mod workflow;
 
 pub(crate) use self::agent::Dispatch;
@@ -176,7 +177,7 @@ struct AdmissionState {
     // Runs whose own start brought up the provider process the gate learns their peak from.
     process_starting: HashSet<RunId>,
     // Workflow turns report their state to the step that owns the run.
-    workflows: HashMap<RunId, Arc<workflow::WorkflowSignals>>,
+    workflows: HashMap<RunId, std::sync::Weak<workflow::WorkflowTurn>>,
 }
 
 /// Starts the runs sends queue and holds each one's place at the memory gate until it ends. A
@@ -184,10 +185,12 @@ struct AdmissionState {
 pub struct QueueAdmission {
     deps: QueueAdmissionDeps,
     switches: PortRegistration<Arc<dyn AgentSwitchBoundary>>,
+    spend: PortRegistration<Arc<dyn spend_hold::SpendHold>>,
     state: Mutex<AdmissionState>,
     tasks: TaskTracker,
     // Each session's run and process changes, which a held compaction refused for now waits on.
     run_changes: SessionRunChanges,
+    spend_changes: SessionRunChanges,
     // Reads `true` once the daemon stops, which ends every wait with no limit of its own.
     stopping: watch::Sender<bool>,
     /// Holds a start or continue before it takes the session's lock to read its opening.
@@ -201,9 +204,11 @@ impl QueueAdmission {
         Self {
             deps,
             switches: PortRegistration::new("agent switches"),
+            spend: PortRegistration::new("session spend"),
             state: Mutex::new(AdmissionState::default()),
             tasks: TaskTracker::new(),
             run_changes: SessionRunChanges::default(),
+            spend_changes: SessionRunChanges::default(),
             stopping: watch::Sender::new(false),
             #[cfg(test)]
             head_read_pause: sidekicks_std::pause_point::PausePoint::default(),
@@ -412,6 +417,7 @@ impl QueueAdmission {
     /// Tells what waits on `session_id`'s runs that the session closed.
     pub(crate) fn note_session_closed(&self, session_id: SessionId) {
         self.run_changes.close(session_id);
+        self.spend_changes.close(session_id);
     }
 
     /// Waits, once closed, for every start and continue under way.
@@ -448,6 +454,10 @@ impl QueueAdmission {
         session_id: SessionId,
         run_id: RunId,
     ) -> Result<(), QueueError> {
+        let mut spend = self.watch_spend(session_id);
+        if !self.wait_for_spend(session_id, run_id, &mut spend).await? {
+            return Ok(());
+        }
         let mut pending = self.pending_reservation(run_id);
         if read_turn_taken_through::<QueueError>(&self.deps.pool, run_id).await? {
             let hold = self.deps.session_lock.hold_session(session_id).await;
@@ -494,6 +504,10 @@ impl QueueAdmission {
             .refused_turn_cuts
             .cut_refused_turn(session_id, None)
             .await;
+        if !self.wait_for_spend(session_id, run_id, &mut spend).await? {
+            self.release(run_id);
+            return Ok(());
+        }
         let execution_posture = self
             .deps
             .provider_sessions

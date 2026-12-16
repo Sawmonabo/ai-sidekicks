@@ -219,6 +219,8 @@ pub(crate) struct WorkflowDefinitionStore {
     packages: Arc<CodePackages>,
     /// A committed definition change wakes the trigger scheduler.
     pub(crate) changes: watch::Sender<()>,
+    /// Committed library and schedule changes, including settings that need no trigger reload.
+    pub(crate) changes_for_clients: crate::subscription::WorkflowChanges,
 }
 
 /// What a create's first version is written under: the workflow's name, the hash of the hashed
@@ -257,6 +259,7 @@ impl WorkflowDefinitionStore {
             payloads,
             packages,
             changes: watch::Sender::new(()),
+            changes_for_clients: crate::subscription::WorkflowChanges::default(),
         }
     }
 
@@ -533,6 +536,7 @@ impl WorkflowDefinitionStore {
             }
             Err(error) => return Err(error.into()),
         };
+        self.changes_for_clients.definition(definition_id);
         let saved = saved_version_of(&results);
         if saved.workflow_version_id == workflow_version_id {
             self.changes.send_replace(());
@@ -647,6 +651,7 @@ impl WorkflowDefinitionStore {
         }
         match (self.writer.write(statements).await, copied_version_id) {
             (Ok(_), _) => {
+                self.changes_for_clients.definition(definition_id);
                 self.changes.send_replace(());
             }
             (

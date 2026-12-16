@@ -9,6 +9,8 @@ import { TextBox } from "#renderer/components/TextBox/TextBox.js";
 /** What the card hands one question's typed field. */
 export interface TypedAnswerFieldProps {
   /** The typed text the card holds for this question. */
+  readonly label: string;
+  readonly placeholder: string | undefined;
   readonly draft: string;
   readonly onDraftChange: (draft: string) => void;
 }
@@ -22,13 +24,13 @@ export function TypedAnswerField(props: TypedAnswerFieldProps): React.JSX.Elemen
   return (
     <div className="meridian-input-ask__free-text meridian-form__field">
       <label htmlFor={fieldId} className="meridian-visually-hidden">
-        Something else…
+        {props.label}
       </label>
       <TextBox
         id={fieldId}
         className="meridian-input-ask__field meridian-form__input"
         fieldClassName="meridian-form__text-area"
-        placeholder="Something else…"
+        placeholder={props.placeholder ?? ""}
         value={props.draft}
         rows={2}
         onChange={(event) => {

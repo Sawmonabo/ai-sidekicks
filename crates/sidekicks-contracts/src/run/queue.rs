@@ -37,8 +37,11 @@ use crate::typescript::{Definition, TypeScriptModule};
 use crate::voice::MessageOrigin;
 use crate::wire::id::ClientUuid;
 use crate::wire::instant::WireInstant;
+use crate::wire::integer::SafeInt;
 use crate::wire::list::{ListKey, UniqueList};
-use crate::wire::text::{FreeFormText, NON_BLANK_NUL_FREE_PATTERN, NulFreeText, is_blank};
+use crate::wire::text::{
+    FreeFormText, NON_BLANK_NUL_FREE_PATTERN, NonEmptyText, NulFreeText, is_blank,
+};
 use crate::wire::{Never, literal};
 
 pub mod hand_back;
@@ -372,6 +375,17 @@ pub struct PlanMessage {
     pub source_session_id: Option<SessionId>,
 }
 
+/// One held answer in the person's message. Its prompt stays visible when the question
+/// has left the loaded window. The answer itself lives only in the message.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct QuestionAnswerPage {
+    /// The question as asked.
+    pub prompt: NonEmptyText,
+    /// Newlines within this answer, excluding the separator between answers.
+    pub line_breaks: SafeInt<0>,
+}
+
 /// The `user.message.sent` payload: the person's message as a transcript row, written when the
 /// daemon accepts the send. `origin` marks the words a voice call heard, `answers_question_id` is
 /// the answered mark of the question a message answers, `plan_message` marks a message the daemon
@@ -436,6 +450,14 @@ pub struct UserMessageSentPayload {
     )]
     #[schemars(with = "QuestionId")]
     pub answers_question_id: Option<QuestionId>,
+    /// The prompts that belong with a held answer. Queued answers quote them in their words.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "Vec<QuestionAnswerPage>")]
+    pub answer_pages: Option<Vec<QuestionAnswerPage>>,
     /// The plan it carries out, on a message the daemon sent for a plan's verdict; absent on every
     /// other message.
     #[serde(
@@ -727,6 +749,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<AgentQueueItemCreateRequest>(),
         Definition::read::<PlanMessageKind>(),
         Definition::read::<PlanMessage>(),
+        Definition::read::<QuestionAnswerPage>(),
         Definition::read::<UserMessageSentPayload>(),
         Definition::read::<UserMessageMovedPayload>(),
         Definition::read::<AgentQueueItemCreatedPayload>(),

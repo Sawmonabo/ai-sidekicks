@@ -38,7 +38,7 @@ use sidekicks_std::mutex_lock::lock;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
 use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
 use sidekicks_store::database::stored_column::{
-    optional_text_column, safe_int_column, text_column,
+    optional_safe_int_column, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::database::writer::DatabaseWriter;
 
@@ -46,7 +46,7 @@ use crate::attachment_resolver::StoredTextUnfit;
 use crate::ingest::service::ArtifactIngestService;
 use crate::ingest::service::in_process::{InProcessIngest, IngestedCopy};
 use crate::refusals::ArtifactError;
-use crate::validation::MANIFEST_FILE_NAME_SQL;
+use crate::validation::{MANIFEST_FILE_NAME_SQL, MANIFEST_MARKS_SQL};
 
 /// How many answered refusals the store keeps, across every session, the oldest let go first.
 const REMEMBERED_REFUSALS: usize = 256;
@@ -65,6 +65,11 @@ const INSERT_STAGED_SQL: &str = "INSERT INTO session_staged_attachments
               WHERE session_id = @sessionId), 0) + 1,
     @stagedAt";
 
+// An edit never stages a new chip if the original already went with a message.
+const REPLACE_MARKS_SQL: &str = "UPDATE session_staged_attachments
+    SET artifact_id = @artifactId, client_staging_id = @clientStagingId, staged_at = @stagedAt
+    WHERE session_id = @sessionId AND artifact_id = @previous";
+
 const DELETE_STAGED_SQL: &str = "DELETE FROM session_staged_attachments
   WHERE session_id = @sessionId AND artifact_id = @artifactId";
 
@@ -76,7 +81,8 @@ const STAGED_IDS_SQL: &str = "SELECT artifact_id FROM session_staged_attachments
 // size its payload reference records.
 static STAGED_SET_SQL: LazyLock<String> = LazyLock::new(|| {
     format!(
-        "SELECT staged.artifact_id, {MANIFEST_FILE_NAME_SQL}, refs.media_type, refs.size_bytes
+        "SELECT staged.artifact_id, {MANIFEST_FILE_NAME_SQL}, refs.media_type, refs.size_bytes,
+    json_array_length({MANIFEST_MARKS_SQL}, '$.marks')
   FROM session_staged_attachments AS staged
   JOIN artifact_manifests AS manifests
     ON manifests.id = staged.artifact_id AND manifests.session_id = staged.session_id
@@ -94,6 +100,19 @@ pub enum StagingSource {
     File {
         /// The file's path.
         path: PathBuf,
+    },
+    /// The client's frozen picture, with the service's hits on the page it froze.
+    Marks {
+        /// The label including the page path.
+        label: String,
+        /// The frozen picture with its annotations drawn in.
+        image: Vec<u8>,
+        /// The page, marks, and hit targets sent beside the image.
+        annotations: serde_json::Value,
+        /// The number of annotations.
+        count: SafeInt<1>,
+        /// A prior revision still staged in this session, when editing.
+        previous: Option<ArtifactId>,
     },
     /// Bytes read from elsewhere (a tool server's resource content), named `file_name`.
     Bytes {
@@ -117,6 +136,16 @@ struct OpenedSource {
     file_name: String,
     size_bytes: u64,
     reader: Box<dyn Read + Send>,
+}
+
+impl OpenedSource {
+    fn bytes(file_name: String, bytes: Vec<u8>) -> Self {
+        Self {
+            file_name,
+            size_bytes: u64::try_from(bytes.len()).expect("a length fits in u64"),
+            reader: Box::new(io::Cursor::new(bytes)),
+        }
+    }
 }
 
 /// Each session's staged files, staged and unstaged through the daemon's writer and read through
@@ -159,6 +188,9 @@ impl StagedAttachmentStore {
         picture_limit: Option<&PictureRefusal>,
     ) -> Result<Result<SessionAttachmentSummary, SessionAttachmentRefusalCause>, ArtifactError>
     {
+        let mut marks = None;
+        let mut mark_count = None;
+        let mut replaces = None;
         let opened = match source {
             StagingSource::File { path } => {
                 match tokio::task::spawn_blocking(move || open_file(&path)).await? {
@@ -166,11 +198,19 @@ impl StagedAttachmentStore {
                     Err(cause) => return Ok(Err(cause)),
                 }
             }
-            StagingSource::Bytes { file_name, bytes } => OpenedSource {
-                file_name,
-                size_bytes: u64::try_from(bytes.len()).expect("a length fits in u64"),
-                reader: Box::new(io::Cursor::new(bytes)),
-            },
+            StagingSource::Bytes { file_name, bytes } => OpenedSource::bytes(file_name, bytes),
+            StagingSource::Marks {
+                label,
+                image,
+                annotations,
+                count,
+                previous,
+            } => {
+                marks = Some(annotations);
+                mark_count = Some(count);
+                replaces = previous;
+                OpenedSource::bytes(label, image)
+            }
         };
         let picture_limit = picture_limit.copied();
         let ingested = self
@@ -178,9 +218,13 @@ impl StagedAttachmentStore {
             .ingest_in_process(
                 session_id,
                 &opened.file_name,
+                marks,
                 opened.size_bytes,
                 opened.reader,
                 move |media_type, size_bytes| {
+                    if mark_count.is_some() && !media_type.starts_with("image/") {
+                        return Some(copy_failed("The page capture is not a picture"));
+                    }
                     provider_refusal(picture_limit, media_type, size_bytes)
                 },
             )
@@ -197,9 +241,9 @@ impl StagedAttachmentStore {
             Err(ArtifactError::Refused(refusal)) => return admission_refusal(refusal).map(Err),
             Err(fault) => return Err(fault),
         };
-        self.insert_staged(session_id, client_staging_id, &copy)
+        self.insert_staged(session_id, client_staging_id, &copy, replaces)
             .await?;
-        Ok(Ok(summary_of(copy)))
+        Ok(Ok(summary_of(copy, mark_count)))
     }
 
     /// Returns every staged file and remembered refusal for this item in this session, or
@@ -294,21 +338,38 @@ impl StagedAttachmentStore {
         session_id: SessionId,
         client_staging_id: &ClientUuid,
         copy: &IngestedCopy,
+        replaces: Option<ArtifactId>,
     ) -> Result<(), ArtifactError> {
         let staged_at = WireInstant::now();
+        let mut bindings = vec![
+            text_binding("@sessionId", session_id.text().as_str()),
+            text_binding("@artifactId", copy.artifact_id.text().as_str()),
+            text_binding("@clientStagingId", client_staging_id.as_str()),
+            text_binding("@stagedAt", staged_at.as_str()),
+        ];
+        let sql = if let Some(artifact) = replaces {
+            bindings.push(text_binding("@previous", artifact.text().as_str()));
+            REPLACE_MARKS_SQL
+        } else {
+            INSERT_STAGED_SQL
+        };
         let stage = WriteStatement {
-            sql: Cow::Borrowed(INSERT_STAGED_SQL),
-            bindings: StatementBindings::Named(vec![
-                text_binding("@sessionId", session_id.text().as_str()),
-                text_binding("@artifactId", copy.artifact_id.text().as_str()),
-                text_binding("@clientStagingId", client_staging_id.as_str()),
-                text_binding("@stagedAt", staged_at.as_str()),
-            ]),
+            sql: Cow::Borrowed(sql),
+            bindings: StatementBindings::Named(bindings),
             expected_row_count: Some(1),
         };
         write_while_session_exists(&self.writer, &session_id, stage)
             .await
-            .map_err(artifact_error_of)?;
+            .map_err(|error| match error {
+                SessionWriteError::Write(
+                    sidekicks_store::database::writer::WriteError::Refused { .. },
+                ) if replaces.is_some() => DomainError::new(
+                    "The marked picture is no longer staged.",
+                    RefusalCode::PreviewMarkSnapshotNotHeld,
+                )
+                .into(),
+                other => artifact_error_of(other),
+            })?;
         Ok(())
     }
 }
@@ -435,9 +496,10 @@ fn read_failure_cause(failure: &io::Error) -> &'static str {
 }
 
 // The staged file as the set answers it: what the store found in the bytes.
-fn summary_of(copy: IngestedCopy) -> SessionAttachmentSummary {
+fn summary_of(copy: IngestedCopy, mark_count: Option<SafeInt<1>>) -> SessionAttachmentSummary {
     SessionAttachmentSummary {
         artifact_id: copy.artifact_id,
+        mark_count,
         file_name: copy.file_name,
         mime_type: NonEmptyText::new(copy.media_type).expect("a read media type is never empty"),
         size_bytes: SafeInt::new(copy.size_bytes)
@@ -471,6 +533,7 @@ fn read_staged_set(
                         NonEmptyText::new(text).ok_or(StoredTextUnfit("media type"))
                     })?,
                     size_bytes: safe_int_column(row, 3)?,
+                    mark_count: optional_safe_int_column(row, 4)?,
                 })
             },
         )?

@@ -1,17 +1,17 @@
 //! Every saved agent referenced from a workflow, counted once per current workflow.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::convert::Infallible;
 use std::error::Error;
 
 use rusqlite::Connection;
 use sidekicks_contracts::agent::definition::AgentDefinitionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::record::Record;
-use sidekicks_contracts::workflow::kind::{
-    WorkflowNodeKindSpec, WorkflowParamSpec, WorkflowParamType,
-};
+use sidekicks_contracts::workflow::kind::{WorkflowNodeKindSpec, WorkflowParamType};
 
 use super::stored_document::parse_stored_workflow_body;
+use crate::expressions::param_strings::walk_param_strings;
 
 /// Counts references in parameters typed as agents by the node's recorded kind and version.
 /// Unreadable definitions fail the whole reading.
@@ -31,16 +31,15 @@ pub fn agent_usage(
             else {
                 continue;
             };
-            for param in &kind.params {
-                if let WorkflowParamSpec::Leaf(leaf) = param
+            let Ok(()) = walk_param_strings(&node.params, |path, text| {
+                if let Some(leaf) = path.leaf(&kind.params)
                     && leaf.param_type == WorkflowParamType::Agent
-                    && let Some(value) = node.params.as_map().get(leaf.id.0.as_str())
-                    && let Some(text) = value.0.as_str()
                     && let Ok(id) = AgentDefinitionId::new(text)
                 {
                     used.insert(id);
                 }
-            }
+                Ok::<(), Infallible>(())
+            });
         }
         for id in used {
             *counts.entry(id).or_insert(0u64) += 1;

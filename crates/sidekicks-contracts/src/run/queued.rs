@@ -5,8 +5,8 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::{IntoStaticStr, VariantArray};
 
-use crate::agent::definition::AgentId;
 use crate::agent::definition::binding::ProviderToken;
+use crate::agent::definition::{AgentDefinitionId, AgentId};
 use crate::agent::methods::AgentSubscribeEntry;
 use crate::agent::tree::ChildHandle;
 use crate::free_form_string::FilesystemPath;
@@ -58,6 +58,22 @@ literal! {
     pub enum AgentRunQueuedNewState = "queued";
 }
 
+/// A helper the workflow lead can call, with only that member's binding overrides.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct WorkflowTeamMember {
+    /// The saved agent to start.
+    pub definition: AgentDefinitionId,
+    /// The provider settings changed on this row.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "JsonRecord")]
+    pub binding: Option<JsonRecord>,
+}
+
 /// A workflow step's run, including the settings a restart must take from its creation.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
@@ -70,6 +86,9 @@ pub struct WorkflowAgentOpening {
     pub working_folder: FilesystemPath,
     /// The level the provider runs at after any fallback.
     pub permission_level: PermissionLevel,
+    /// Helpers the lead may ask for work, retained if its account pauses.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub helpers: Vec<WorkflowTeamMember>,
     /// The schema the step asks its provider to answer in.
     #[serde(
         default,
@@ -339,6 +358,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           came to be.",
     definitions: &[
         Definition::read::<ChildRunProvenance>(),
+        Definition::read::<WorkflowTeamMember>(),
         Definition::read::<WorkflowAgentOpening>(),
         Definition::read::<ProviderChildStart>(),
         Definition::read::<AgentRunQueuedPayload>().checked(),

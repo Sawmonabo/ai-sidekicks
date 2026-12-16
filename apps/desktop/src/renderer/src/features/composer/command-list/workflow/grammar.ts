@@ -1,64 +1,46 @@
-// The one command root the composer registers for workflows, and how its line reads:
-// `/workflow run <name>`. The recognizer is handed only the first word, so a registered id
-// containing a space would be unreachable and `workflow.run` would parse the documented form as
-// the unregistered name `workflow`. A second verb is a second word here, not a second id. An
-// unrecognized verb is its own reading, never read as the name of a workflow.
-
 import { readSlashCommandName, splitFirstWord } from "../../slash-command-syntax.js";
 
-/** The console command id the workflow command is registered, recognized, and listed under. */
+/** The root under which the palette and the composer list the workflow commands. */
 export const WORKFLOW_COMMAND_ROOT = "workflow";
 
-/** The command's title in the palette and on a refused start. */
+/** The title when the palette offers a new run. */
 export const WORKFLOW_COMMAND_TITLE = "Run a workflow";
 
-/** Every verb the root takes. A tuple, so the vocabulary is declared once and reaches the copy. */
-export const WORKFLOW_COMMAND_VERBS = ["run"] as const;
+/** A verb, its one-line help and whether the next argument names a saved workflow. */
+export const WORKFLOW_COMMAND_VERBS = [
+  ["run", "Run a workflow", true],
+  ["list", "Open Workflows", false],
+  ["runs", "Show a workflow’s runs", true],
+  ["results", "Post a run’s results here", true],
+  ["open", "Open a workflow in the builder", true],
+  ["create", "Ask the sidekick to create a workflow", false],
+  ["edit", "Ask the sidekick to change a workflow", true],
+  ["fix", "Ask the sidekick to fix a workflow", true],
+  ["schedule", "Set a schedule or turn it off", true],
+  ["cancel", "Cancel a run by ID", false],
+  ["resume", "Resume a run by ID", false],
+  ["enable", "Turn a workflow on", true],
+  ["disable", "Turn a workflow off", true],
+] as const;
 
-/** One such verb. Derived, so nothing restates the set. */
-export type WorkflowCommandVerb = (typeof WORKFLOW_COMMAND_VERBS)[number];
+/** A workflow verb, independent of the workflow or run it is acting on. */
+export type WorkflowCommandVerb = (typeof WORKFLOW_COMMAND_VERBS)[number][0];
 
-const [RUN_VERB] = WORKFLOW_COMMAND_VERBS;
+/** The palette prefill for Run a workflow. */
+export const WORKFLOW_RUN_COMMAND_PREFILL: string = "/" + WORKFLOW_COMMAND_ROOT + " run ";
 
-/** What the palette entry types for somebody who found the command there. */
-export const WORKFLOW_RUN_COMMAND_PREFILL: string = `/${WORKFLOW_COMMAND_ROOT} ${RUN_VERB} `;
+/** The word after the root and the rest of the line, kept apart while completing either. */
+export interface WorkflowCommandReading {
+  readonly typedVerb: string;
+  readonly verb: WorkflowCommandVerb | undefined;
+  readonly namesWorkflow: boolean;
+  readonly rest: string;
+}
 
-/** What a line naming the workflow root reads as: no verb, an unknown verb, or `run`. */
-export type WorkflowCommandReading =
-  | { readonly status: "run"; readonly definitionName: string | undefined }
-  | { readonly status: "verb-missing" }
-  | { readonly status: "verb-unknown"; readonly verb: string };
-
-/**
- * Read one composer line as a workflow command, or answer `undefined` for any other. Takes the
- * raw line because the handler wants the definition name of a complete line and the command list
- * wants to know an argument is still being typed. The root is read through
- * `slash-command-syntax.ts`, so the popover, router and this grammar agree on what a line says.
- */
+/** Keeps a name's whitespace intact and never mistakes an unknown verb for a workflow name. */
 export function readWorkflowCommandLine(lineText: string): WorkflowCommandReading | undefined {
-  if (readSlashCommandName(lineText) !== WORKFLOW_COMMAND_ROOT) {
-    return undefined;
-  }
-  const afterRoot = lineText.slice(`/${WORKFLOW_COMMAND_ROOT}`.length).trimStart();
-  if (afterRoot.length === 0) {
-    return { status: "verb-missing" };
-  }
-  const { word: verb, rest } = splitFirstWord(afterRoot);
-  if (!isWorkflowCommandVerb(verb)) {
-    return { status: "verb-unknown", verb };
-  }
-  const argument = rest.trim();
-  return { status: "run", definitionName: argument.length === 0 ? undefined : argument };
-}
-
-/**
- * The line a completed candidate puts on the composer.
- */
-export function workflowRunLineFor(definitionName: string): string {
-  return `${WORKFLOW_RUN_COMMAND_PREFILL}${definitionName}`;
-}
-
-/** Whether one word is a verb this root takes. Narrows, so no caller re-tests it. */
-function isWorkflowCommandVerb(verb: string): verb is WorkflowCommandVerb {
-  return (WORKFLOW_COMMAND_VERBS as readonly string[]).includes(verb);
+  if (readSlashCommandName(lineText) !== WORKFLOW_COMMAND_ROOT) return undefined;
+  const { word, rest } = splitFirstWord(splitFirstWord(lineText).rest.trimStart());
+  const entry = WORKFLOW_COMMAND_VERBS.find(([verb]) => verb === word);
+  return { typedVerb: word, verb: entry?.[0], namesWorkflow: entry?.[2] === true, rest };
 }

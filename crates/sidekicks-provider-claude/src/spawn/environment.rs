@@ -29,9 +29,7 @@ use crate::account::credentials::{
 };
 use crate::spawn::settings::telemetry_switches::CLAUDE_TELEMETRY_VARIABLES;
 
-/// The variable that turns Claude Code's auto memory off or on over every settings file's
-/// `autoMemoryEnabled`, in either direction.
-pub(crate) const CLAUDE_AUTO_MEMORY_VARIABLE: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
+use sidekicks_provider::driver::agent_run::memory::DISABLE_AGENT_MEMORY;
 
 // The person's telemetry settings no Claude Code process inherits, so its exports reach only the
 // daemon's receiver: every `OTEL_` name, the undocumented `ANT_OTEL_` aliases and the switches
@@ -505,7 +503,7 @@ pub(crate) fn withhold_claude_auto_memory_variable(
     rules: PathRules,
 ) {
     if auto_memory.is_some() {
-        remove_environment_names(environment, &[CLAUDE_AUTO_MEMORY_VARIABLE], rules);
+        remove_environment_names(environment, &[DISABLE_AGENT_MEMORY], rules);
     }
 }
 

@@ -4,6 +4,7 @@
 //! main and dev-server discovery. It sits over no other daemon crate and reaches main only through
 //! [`page_link::PageLink`], which the daemon implements.
 
+mod actions;
 pub mod cdp;
 pub mod choosers;
 pub mod dev_servers;

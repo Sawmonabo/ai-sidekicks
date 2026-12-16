@@ -31,6 +31,8 @@ pub(crate) struct CodexExportedResponse {
 /// stored rows at its line's time as it is priced.
 #[derive(Clone)]
 pub(crate) struct CodexRolloutFacts {
+    /// The billing turn on the file's own thread.
+    pub(crate) turn_id: String,
     /// What the line charges.
     pub(crate) line: CodexRolloutLine,
     /// Whether a spawned helper sent it, at its root thread's tier.
@@ -125,6 +127,7 @@ impl CodexExportedResponse {
             },
             placed,
             rollout: Some(CodexRolloutFacts {
+                turn_id: request.turn_id,
                 line,
                 is_root_tier,
                 filing_run: None,

@@ -51,6 +51,28 @@ macro_rules! file_name_member {
     };
 }
 
+macro_rules! marks_member {
+    () => {
+        "previewMarks"
+    };
+}
+
+// The structured annotation part stored beside the frozen image.
+const MARKS_MEMBER: &str = marks_member!();
+
+/// Only the in-process ingest of a user's file can supply marks. Other manifests may keep
+/// arbitrary producer metadata, which must never inject a text block into a message.
+pub(crate) const MANIFEST_MARKS_SQL: &str = concat!(
+    "CASE WHEN manifests.created_by IS NULL AND manifests.run_id IS NULL
+        AND manifests.client_idempotency_key IS NULL
+        AND json_type(manifests.metadata, '$.",
+    marks_member!(),
+    "') = 'object'
+        THEN json_extract(manifests.metadata, '$.",
+    marks_member!(),
+    "') END"
+);
+
 /// The metadata member that records a file's name, which an attachment's line to an agent shows.
 pub(crate) const FILE_NAME_MEMBER: &str = file_name_member!();
 
@@ -148,14 +170,22 @@ where
 /// The manifest metadata naming the file at `path`, by its name as [`normalize_file_name`] keeps
 /// it.
 pub(crate) fn file_name_metadata(path: &str) -> JsonRecord {
-    JsonRecord::new(
-        [(
-            FILE_NAME_MEMBER.to_owned(),
-            AnyValue(Value::String(normalize_file_name(path).into_string())),
-        )]
-        .into(),
-    )
-    .expect("a file name member is no __proto__")
+    attachment_metadata(&normalize_file_name(path), None)
+}
+
+/// Annotation text belongs to the manifest, since a queued message keeps only artifact ids.
+pub(crate) fn attachment_metadata(
+    file_name: &BoundedText<1, FILE_PATH_MAX_LEN>,
+    marks: Option<serde_json::Value>,
+) -> JsonRecord {
+    let mut metadata = std::collections::BTreeMap::from([(
+        FILE_NAME_MEMBER.to_owned(),
+        AnyValue(serde_json::Value::String(file_name.as_str().to_owned())),
+    )]);
+    if let Some(marks) = marks {
+        metadata.insert(MARKS_MEMBER.to_owned(), AnyValue(marks));
+    }
+    JsonRecord::new(metadata).expect("a file name and typed mark fields have no prototype keys")
 }
 
 /// A caller's file name as the manifest keeps it: its last path segment that is not blank, without

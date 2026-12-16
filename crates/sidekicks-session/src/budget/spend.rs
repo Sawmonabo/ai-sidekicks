@@ -12,16 +12,20 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::session::cost::{AgentSpend, UsdMicros};
+use sidekicks_contracts::session::cost::{
+    AgentSpend, SessionCostReceiptAccountRow, SessionCostReceiptProvider,
+    SessionCostReceiptVoiceRow, UsdMicros,
+};
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_store::database::stored_column::{
-    optional_text_column, safe_int_column, text_column,
+    closed_word, optional_safe_int_column, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::events::session::skipped_ranges::outside_skipped_ranges_sql;
 
 use crate::agent_tree::store::read_child_handle;
 use crate::run::agent::queued_run_agent_sql;
+use crate::usage_record::reads::TOKEN_COUNT_SUM_SQL;
 
 /// The statements the spend fold prepares on the read pool: the session's priced rows and its runs
 /// with the member each belongs to.
@@ -31,25 +35,35 @@ pub const SESSION_SPEND_STATEMENT_CAPACITY: usize = 2;
 // the token row it names: a row is priced once, so a later pair naming it again counts nothing.
 // The run is `NULL` for a row no run owns, whose figure counts toward the session alone. Rows in a
 // range the session skipped are left out.
-static SELECT_PRICED_ROWS_SQL: LazyLock<String> = LazyLock::new(|| {
+static SELECT_SPEND_SQL: LazyLock<String> = LazyLock::new(|| {
     let cost_updated = SessionEventType::UsageCostUpdated.as_str();
     let recorded = SessionEventType::UsageTokenCountRecorded.as_str();
     format!(
-        "SELECT token.run_id, priced.figure
-  FROM (SELECT json_extract(pair.value, '$.eventId') AS event_id,
+        "WITH priced AS (
+        SELECT json_extract(pair.value, '$.eventId') AS event_id,
                json_extract(pair.value, '$.costUsdMicros') AS figure,
                ROW_NUMBER() OVER (PARTITION BY json_extract(pair.value, '$.eventId')
                                   ORDER BY cost.sequence, pair.key) AS place
           FROM session_events AS cost
           JOIN json_each(cost.payload, '$.pricedEvents') AS pair
          WHERE cost.session_id = @session_id AND cost.type = '{cost_updated}'
-           AND {outside_cost}) AS priced
-  JOIN session_events AS token
-    ON token.id = priced.event_id
-   AND token.session_id = @session_id
-   AND token.type = '{recorded}'
-   AND {outside_token}
- WHERE priced.place = 1",
+           AND {outside_cost})
+SELECT token.run_id, SUM(priced.figure),
+       json_extract(token.payload, '$.providerName') AS provider_name,
+       json_extract(token.payload, '$.providerAccountId') AS charged_account,
+       account.billing_mode, {TOKEN_COUNT_SUM_SQL}, NULL AS seconds,
+       MIN(token.sequence) AS first_sequence
+  FROM session_events AS token
+  LEFT JOIN priced ON token.id = priced.event_id AND priced.place = 1
+  LEFT JOIN provider_accounts AS account
+    ON account.account_id = json_extract(token.payload, '$.providerAccountId')
+ WHERE token.session_id = @session_id AND token.type = '{recorded}' AND {outside_token}
+ GROUP BY token.run_id, provider_name, charged_account
+ UNION ALL
+SELECT NULL, SUM(usd_micros), provider_name, NULL, NULL, NULL, SUM(elapsed_ms) / 1000,
+       MIN(after_sequence)
+  FROM session_voice_calls WHERE session_id = @session_id GROUP BY provider_name
+ ORDER BY first_sequence",
         outside_cost = outside_skipped_ranges_sql("cost"),
         outside_token = outside_skipped_ranges_sql("token"),
     )
@@ -92,6 +106,8 @@ pub struct SessionSpend {
     pub committed: UsdMicros,
     /// Each agent the session's priced rows reach, its own spend and its subtree's.
     pub agent_spend: Vec<AgentSpend>,
+    /// The same figures by provider and account in order of first use.
+    pub providers: Vec<SessionCostReceiptProvider>,
 }
 
 /// Why a session's spend was not folded.
@@ -185,35 +201,68 @@ pub fn read_session_spend(
     }
     drop(rows);
     drop(members_statement);
-    let priced = reader
-        .prepare_cached(&SELECT_PRICED_ROWS_SQL)?
-        .query_map(named_params! {"@session_id": session.as_str()}, |row| {
-            Ok((
-                optional_text_column(row, 0, |text| RunId::new(&text))?,
-                safe_int_column::<0>(row, 1)?.get(),
-            ))
-        })?
-        .collect::<rusqlite::Result<Vec<_>>>()?;
-    fold_session_spend(runs, &priced)
-}
-
-// Adds each priced row's figure to the session's total, to its run's member's own spend, and to
-// the subtree of every member on the run's ancestry, each member once per row.
-fn fold_session_spend(
-    runs: RunMembers,
-    priced: &[(Option<RunId>, u64)],
-) -> Result<SessionSpend, SessionSpendReadError> {
-    let mut committed: u64 = 0;
+    let mut statement = reader.prepare_cached(&SELECT_SPEND_SQL)?;
+    let mut rows = statement.query(named_params! {"@session_id": session.as_str()})?;
+    let mut providers: Vec<SessionCostReceiptProvider> = Vec::new();
+    let mut committed = 0;
     // Each member's own and subtree totals by its place in the members' list, `None` until a
     // priced row reaches it.
     let mut totals: Vec<Option<(u64, u64)>> = vec![None; runs.members.len()];
-    for (run_id, figure) in priced {
-        committed = committed
-            .checked_add(*figure)
-            .ok_or(SessionSpendReadError::FigureOutOfRange)?;
+    while let Some(row) = rows.next()? {
+        let provider_name = text_column(row, 2, closed_word)?;
+        let index = providers
+            .iter()
+            .position(|provider| provider.provider_name == provider_name)
+            .unwrap_or_else(|| {
+                providers.push(SessionCostReceiptProvider {
+                    provider_name,
+                    accounts: Vec::new(),
+                    voice: None,
+                    subtotal_usd_micros: UsdMicros(SafeInt::ZERO),
+                });
+                providers.len() - 1
+            });
+        let provider = &mut providers[index];
+        let cost = optional_safe_int_column(row, 1)?.map(UsdMicros);
+        if let Some(seconds) = optional_safe_int_column(row, 6)? {
+            provider.voice = Some(SessionCostReceiptVoiceRow {
+                seconds,
+                usd_micros: cost,
+            });
+        } else {
+            let provider_account_id = text_column(row, 3, closed_word)?;
+            let tokens = safe_int_column::<0>(row, 5)?;
+            if let Some(account) = provider
+                .accounts
+                .iter_mut()
+                .find(|account| account.provider_account_id == provider_account_id)
+            {
+                account.tokens = SafeInt::new(account.tokens.get() + tokens.get())
+                    .ok_or(SessionSpendReadError::FigureOutOfRange)?;
+                if let Some(figure) = cost {
+                    account.usd_micros = Some(usd_micros(
+                        account.usd_micros.map_or(0, |value| value.0.get()) + figure.0.get(),
+                    )?);
+                }
+            } else {
+                provider.accounts.push(SessionCostReceiptAccountRow {
+                    provider_account_id,
+                    billing_mode: optional_text_column(row, 4, closed_word)?.unwrap_or(
+                        sidekicks_contracts::provider::account::record::BillingMode::Unknown,
+                    ),
+                    tokens,
+                    usd_micros: cost,
+                });
+            }
+        }
+        let Some(cost) = cost else { continue };
+        let figure = cost.0.get();
+        provider.subtotal_usd_micros = usd_micros(provider.subtotal_usd_micros.0.get() + figure)?;
+        committed = usd_micros(committed + figure)?.0.get();
+        let run_id = optional_text_column(row, 0, |text| RunId::new(&text))?;
         let mut reached: Vec<usize> = Vec::new();
         let mut walked: Vec<RunId> = Vec::new();
-        let mut next = *run_id;
+        let mut next = run_id;
         while let Some(current) = next {
             // A broken store's parent cycle ends the walk instead of looping.
             if walked.contains(&current) {
@@ -232,11 +281,11 @@ fn fold_session_spend(
                 let (own, subtree) = totals[member].get_or_insert((0, 0));
                 if is_own {
                     *own = own
-                        .checked_add(*figure)
+                        .checked_add(figure)
                         .ok_or(SessionSpendReadError::FigureOutOfRange)?;
                 }
                 *subtree = subtree
-                    .checked_add(*figure)
+                    .checked_add(figure)
                     .ok_or(SessionSpendReadError::FigureOutOfRange)?;
             }
             next = run.parent_run_id;
@@ -258,6 +307,7 @@ fn fold_session_spend(
     Ok(SessionSpend {
         committed: usd_micros(committed)?,
         agent_spend,
+        providers,
     })
 }
 
@@ -293,6 +343,8 @@ mod tests {
             &json!({
                 "sessionId": session_id,
                 "runId": run_id,
+                "providerName": "test-provider",
+                "providerAccountId": "test-account",
                 "inputTokens": 10,
                 "outputTokens": 5,
             }),
@@ -439,6 +491,9 @@ mod tests {
         assert_eq!(spend_of(&before, &lead).own_usd_micros, usd(700));
         assert_eq!(spend_of(&before, &bridged).own_usd_micros, usd(40));
         assert_eq!(before.committed, usd(740));
+        let account = &before.providers[0].accounts[0];
+        assert_eq!(account.tokens.get(), 45);
+        assert_eq!(account.usd_micros, Some(before.committed));
 
         price(&mut log, &[(&unpriced_row, 9)], 6);
         let after = fold(&log.connection, &log.session_id);
@@ -446,6 +501,7 @@ mod tests {
         assert_eq!(spend_of(&after, &lead).subtree_usd_micros, usd(749));
         assert_eq!(spend_of(&after, &bridged).own_usd_micros, usd(49));
         assert_eq!(after.committed, usd(749));
+        assert_eq!(after.providers[0].subtotal_usd_micros, after.committed);
     }
 
     // A session whose spend passed its limit before a restart reads over it on a fresh connection

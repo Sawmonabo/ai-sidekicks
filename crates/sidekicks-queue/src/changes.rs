@@ -7,10 +7,11 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::BuildHasher;
-use std::sync::{LazyLock, Mutex, MutexGuard};
+use std::sync::{LazyLock, Mutex, MutexGuard, Weak};
 
 use rusqlite::{Connection, named_params};
 use sidekicks_contracts::agent::tree::ChildHandle;
+use sidekicks_contracts::artifacts::id::ArtifactId;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::queue::summary::RunQueueStreamChange;
 use sidekicks_contracts::run::queue::{QueueItemId, QueueItemState};
@@ -210,11 +211,14 @@ pub enum QueueChangeReadError {
     NewestCursor(#[from] EventCursorPositionOutOfRange),
 }
 
+type UnstageListener = Weak<dyn Fn() + Send + Sync>;
+
 /// The change signals of the queues that have a reader: per queue a count raised once per
 /// committed change, and an order mark moved by each change no `agent.queueItem.*` event
 /// records. A queue no reader follows holds nothing, and a queue's signal is dropped once its last
 /// reader goes.
 pub struct QueueChangeSignals {
+    attachments: Mutex<HashMap<(SessionId, ArtifactId), UnstageListener>>,
     table: Mutex<QueueSignalTable>,
 }
 
@@ -248,10 +252,27 @@ impl QueueChangeSignals {
     /// No queue's signal yet.
     pub fn new() -> Self {
         Self {
+            attachments: Mutex::default(),
             table: Mutex::new(QueueSignalTable {
                 newest_order_mark: BEHIND_EVERY_ORDER_MARK + 1,
                 by_queue: HashMap::new(),
             }),
+        }
+    }
+
+    /// Keep an attachment's editing resources only while the exact chip remains staged.
+    /// The editor owns the listener, so this table can never keep a closed page alive.
+    pub fn on_unstage(&self, session: SessionId, artifact: ArtifactId, listener: UnstageListener) {
+        let mut attachments = lock(&self.attachments);
+        attachments.retain(|_, listener| listener.strong_count() != 0);
+        attachments.insert((session, artifact), listener);
+    }
+
+    /// Release the editor after a committed send or explicit removal.
+    pub fn unstaged(&self, session: SessionId, artifact: ArtifactId) {
+        let listener = lock(&self.attachments).remove(&(session, artifact));
+        if let Some(release) = listener.and_then(|weak| weak.upgrade()) {
+            release();
         }
     }
 

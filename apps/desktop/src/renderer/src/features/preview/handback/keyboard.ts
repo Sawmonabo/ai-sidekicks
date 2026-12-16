@@ -108,7 +108,7 @@ export class KeyboardHandback {
    * `when` clauses, the palette and the pane's handlers see it as if typed with the pane focused.
    *
    * Dispatched on the pane root, not `window`: a window target excludes its descendants, so the
-   * pane's `onKeyDownCapture` (the close-tab chord) would never run. `window` still hears it as
+   * pane's `onKeyDownCapture` would never run. `window` still hears it as
    * the event bubbles.
    */
   public forwardChord(descriptor: ChordDescriptor, paneRoot: HTMLElement): ChordForwardOutcome {
@@ -159,7 +159,7 @@ export class KeyboardHandback {
  * parser resolves it against the host at import time; the platform is an input here so a test
  * can drive all three.
  */
-function resolvePlatformModifier(chord: string, convention: KeyboardConvention): string {
+export function resolvePlatformModifier(chord: string, convention: KeyboardConvention): string {
   return chord.replaceAll(PLATFORM_MODIFIER_CHORD_TOKEN, convention.applicationModifier);
 }
 

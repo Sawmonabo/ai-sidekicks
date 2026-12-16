@@ -13,6 +13,7 @@ pub(crate) mod machine;
 pub(crate) mod mcp;
 pub(crate) mod plugin;
 pub(crate) mod presence;
+pub(crate) mod preview;
 pub(crate) mod project;
 pub(crate) mod provider_account;
 pub(crate) mod question;

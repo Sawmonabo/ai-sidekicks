@@ -1,5 +1,8 @@
-import { CALL_RATE, FRAMES_PER_SECOND } from "../capture/frames.js";
-import processorUrl from "./processor.ts?worker&url";
+import type { Clock, ScheduledHandle } from "#renderer/lib/clock.js";
+import type { WorkerPort } from "#renderer/lib/worker-port.js";
+import type { StretchRequest } from "./processor.js";
+import { CALL_RATE, FRAMES_PER_SECOND, SPEECH_OUTPUT } from "../capture/frames.js";
+import outputUrl from "./output.ts?worker&url";
 
 const STORED_RATE = CALL_RATE / 2;
 const PLAYBACK_RATE = 1.5;
@@ -52,14 +55,24 @@ export class HeldSpeech {
 /** Warm the processor while Space is held. A release feeds one second at a time. */
 export class Playback {
   readonly #ready: Promise<Stretch | undefined>;
-  #node: Stretch | undefined;
+  #worker: WorkerPort<StretchRequest, never> | undefined;
+  #control: MessagePort | undefined;
+  #source: MessagePort | undefined;
+  #node: AudioWorkletNode | undefined;
   #closed = false;
+  readonly #clock: Clock;
+  #deadline: ScheduledHandle | undefined;
 
-  constructor(context: AudioContext, failed: () => void) {
-    this.#ready = this.#prepare(context, failed).catch(() => {
-      if (!this.#closed) failed();
-      return undefined;
-    });
+  constructor(context: AudioContext, clock: Clock, failed: () => void) {
+    this.#clock = clock;
+    // A processor that fails before reporting ready cannot reject its pending setup promise.
+    this.#deadline = clock.scheduleTimeout(failed, 5_000);
+    this.#ready = this.#prepare(context, failed)
+      .catch(() => {
+        if (!this.#closed) failed();
+        return undefined;
+      })
+      .finally(() => this.#clearDeadline());
   }
 
   async play(request: HeldSpeech, output: AudioNode, done: () => void): Promise<void> {
@@ -80,38 +93,70 @@ export class Playback {
         void node.addBuffers([samples], [samples.buffer]);
       }
     };
-    node.connect(output);
     feed(0);
     await node.setUpdateInterval(1 / 3, feed);
-    if (!this.#closed) await node.start(undefined, 0, undefined, PLAYBACK_RATE);
+    if (this.#closed) return;
+    await node.start(undefined, 0, undefined, PLAYBACK_RATE);
+    if (this.#closed || !this.#source || !this.#node) return;
+    this.#node.connect(output);
+    this.#node.port.postMessage(this.#source, [this.#source]);
+    this.#source = undefined;
   }
 
   dispose(): void {
+    this.#clearDeadline();
     this.#closed = true;
+    this.#control?.close();
+    this.#source?.close();
+    if (this.#worker) {
+      this.#worker.onerror = null;
+      this.#worker.onmessageerror = null;
+      this.#worker.terminate();
+      this.#worker = undefined;
+    }
     if (this.#node) {
       this.#node.onprocessorerror = null;
+      this.#node.port.postMessage(null);
       this.#node.disconnect();
       this.#node.port.close();
       this.#node = undefined;
     }
   }
 
+  #clearDeadline(): void {
+    if (this.#deadline !== undefined) this.#clock.cancel(this.#deadline);
+    this.#deadline = undefined;
+  }
+
   async #prepare(context: AudioContext, failed: () => void): Promise<Stretch | undefined> {
-    const { default: createNode } = await import("signalsmith-stretch");
+    const [{ default: createNode }] = await Promise.all([
+      import("signalsmith-stretch"),
+      context.audioWorklet.addModule(outputUrl),
+    ]);
     if (this.#closed) return undefined;
-    createNode.moduleUrl = processorUrl;
-    const node = await createNode(context, {
+    const node = new AudioWorkletNode(context, SPEECH_OUTPUT, {
       numberOfInputs: 0,
       numberOfOutputs: 1,
       outputChannelCount: [1],
     });
     this.#node = node;
-    if (this.#closed) {
-      this.dispose();
-      return undefined;
-    }
     node.onprocessorerror = failed;
-    return node;
+    const worker: WorkerPort<StretchRequest, never> = new Worker(
+      new URL("./processor.ts", import.meta.url),
+      { type: "module", name: "stretch" },
+    );
+    this.#worker = worker;
+    worker.onerror = failed;
+    worker.onmessageerror = failed;
+    const output = new MessageChannel();
+    const control = new MessageChannel();
+    this.#source = output.port1;
+    this.#control = control.port1;
+    worker.postMessage({ control: control.port2, output: output.port2 }, [
+      control.port2,
+      output.port2,
+    ]);
+    return createNode(undefined, { controlPort: control.port1 });
   }
 }
 

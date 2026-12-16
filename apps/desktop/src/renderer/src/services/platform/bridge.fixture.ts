@@ -91,6 +91,11 @@ export function createFixtureBridge(options: FixtureBridgeOptions): FixtureBridg
   };
   const bridge: PlatformBridge = {
     daemon: createFixtureDaemon(scenarioEngine),
+    browser: {
+      onChord: () => () => undefined,
+      publishPaneRect: () => refuseAbsentCapability("browser.publishPaneRect"),
+      act: () => refuseAbsentCapability("browser.act"),
+    },
     native: {
       showOpenDialog: () => refuseAbsentCapability("native.showOpenDialog"),
       showSaveDialog: () => refuseAbsentCapability("native.showSaveDialog"),

@@ -1,8 +1,6 @@
 //! The tick's run endings: every step settling, `flow.stopError`, the run cap and a person's
 //! cancel, each checked on its rows and events, and the card of an approval wait a cancel ends.
 
-use std::collections::BTreeMap;
-
 use rstest::rstest;
 use rusqlite::Connection;
 use serde_json::{Value, json};
@@ -301,8 +299,7 @@ fn completed() -> StepReportKind {
         publication: None,
         outputs: vec![vec![item(json!({}))]],
         cost: None,
-        log_lines: Vec::new(),
-        run_variables: BTreeMap::new(),
+        records: crate::kinds::records::StepRecords::default(),
     })
 }
 

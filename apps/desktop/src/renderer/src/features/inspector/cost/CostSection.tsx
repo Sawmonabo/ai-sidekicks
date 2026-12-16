@@ -1,3 +1,4 @@
+import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
 import type { SessionCostReceipt } from "@ai-sidekicks/contracts/session/cost";
 import { CopyButton } from "#renderer/components/CopyButton/CopyButton.js";
 import { HoverLabel } from "#renderer/components/HoverLabel/HoverLabel.js";
@@ -23,7 +24,15 @@ import { costLines, sessionLimits } from "./reading.js";
 import "./CostSection.css";
 
 /** Show only committed receipt amounts, refreshing when a request is priced or a call ends. */
-export function CostSection({ session }: { readonly session: SessionStore }): React.JSX.Element {
+export function CostSection({
+  session,
+  requests,
+  checkoutId,
+}: {
+  readonly session: SessionStore;
+  readonly checkoutId: string;
+  readonly requests: PaneOpenRequests;
+}): React.JSX.Element {
   const clock = useClock();
   const bridge = usePlatformBridge();
   const { read, state } = useWindowTriggeredRead(
@@ -125,7 +134,14 @@ export function CostSection({ session }: { readonly session: SessionStore }): Re
         ),
       )}
       {limits.map((limit) => (
-        <LimitRow key={limit.kind} session={session} limit={limit} refresh={refresh} />
+        <LimitRow
+          requests={requests}
+          checkoutId={checkoutId}
+          key={limit.kind}
+          session={session}
+          limit={limit}
+          refresh={refresh}
+        />
       ))}
     </section>
   );

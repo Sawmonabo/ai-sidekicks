@@ -8,10 +8,9 @@ use crate::daemon::process::workspace_services::WorkspaceServices;
 use crate::ipc::handlers::workflow::{WorkflowMethodSources, register_workflow_methods};
 use sidekicks_artifact::publish::workflow::WorkflowPayloads;
 use sidekicks_ipc::registry::{MethodRegistryBuilder, RegistrationError};
-use sidekicks_std::outbound_http::outbound_client_builder;
 use sidekicks_store::credential_store::service::KeychainService;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
-use sidekicks_workflow::engine::ports::{EnginePorts, PortError};
+use sidekicks_workflow::engine::ports::{EnginePorts, PortError, step_http_client};
 use sidekicks_workflow::engine::{WorkflowEngine, WorkflowEngineServices};
 use sidekicks_workflow::runs::deletion::WorkflowRunDeletion;
 use sidekicks_workflow::secrets::records::WorkflowSecretRecords;
@@ -70,10 +69,13 @@ impl WorkflowRuntime {
         register_workflow_methods(
             builder,
             WorkflowMethodSources {
+                tools: self.tools(providers),
+                appender: Arc::clone(&session.appender),
                 engine: Arc::clone(&self.engine),
                 triggers: self.triggers.clone(),
                 pool: Arc::clone(&self.pool),
                 creation: Arc::clone(&workspace.creation),
+                queue: Arc::clone(&session.queue),
                 find_descriptor: Arc::clone(&providers.find_descriptor),
                 deletion: Arc::clone(&self.deletion),
             },
@@ -109,8 +111,14 @@ struct WorkflowAnswers(Weak<WorkflowEngine>);
 /// Keeps the services a workflow shares with the rest of startup until the session is built.
 pub(crate) fn prepare_workflows(
     start: &MethodInputsStart<'_>,
-) -> impl FnOnce(&SessionServices, Arc<dyn SessionRunBinder>) -> Result<WorkflowRuntime, PortError> + use<>
-{
+    browser: Arc<dyn sidekicks_workflow::engine::ports::browser::WorkflowBrowser>,
+) -> impl FnOnce(
+    &SessionServices,
+    Arc<dyn SessionRunBinder>,
+    Arc<dyn sidekicks_workflow::engine::ports::tool_call::StepToolCaller>,
+) -> Result<WorkflowRuntime, PortError>
++ use<> {
+    let git = start.git.clone();
     let shell_lines = Arc::clone(&start.shell_lines);
     let packages = packages::code_packages(start);
     let pool = Arc::clone(&start.database.pool);
@@ -156,10 +164,11 @@ pub(crate) fn prepare_workflows(
         snapshots: Arc::clone(&start.repo.snapshots),
         data_folder: data_folder.clone(),
     });
-    move |session, binder| {
+    move |session, binder, tool_calls| {
         let ports = EnginePorts {
             file_writes: session.edit_checkpoints.file_writes.clone(),
             process_captures: snapshot_points.clone(),
+            tool_calls,
             admission: session.queue.memory_gate(),
             agent_steps: session.queue.clone(),
             processes,
@@ -175,6 +184,8 @@ pub(crate) fn prepare_workflows(
         });
         let mut configuration = run_limits.follow();
         let services = WorkflowEngineServices {
+            browser,
+            git,
             shell_lines,
             pool: Arc::clone(&pool),
             writer: Arc::clone(&writer),
@@ -188,9 +199,7 @@ pub(crate) fn prepare_workflows(
             ports,
             packages,
             secrets,
-            http: outbound_client_builder(1)
-                .redirect(reqwest::redirect::Policy::none())
-                .build()?,
+            http: step_http_client()?,
             cards,
             questions,
             snapshot_points,

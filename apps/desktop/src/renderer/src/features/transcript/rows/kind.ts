@@ -26,6 +26,7 @@ export const TRANSCRIPT_ROW_KINDS = [
   "thinking",
   "tool-call",
   "workflow",
+  "question",
 ] as const;
 
 /** One row kind. Derived from the enumeration, never restated. */
@@ -63,6 +64,7 @@ const DESCRIPTORS_BY_ROW_KIND: { readonly [TKind in TranscriptRowKind]: Descript
     glyph: "dot",
     label: "Reasoning",
   },
+  question: { kind: "question", glyph: "agent", label: "Question" },
   workflow: { kind: "workflow", glyph: "workflow", label: "Workflow" },
   "tool-call": {
     kind: "tool-call",
@@ -97,6 +99,8 @@ const ROW_KIND_BY_EVENT_TYPE: ReadonlyMap<string, TranscriptRowKind> = new Map([
  */
 export function classifyTranscriptRow(row: ProjectedTranscriptRow): RowKindDescriptor | undefined {
   // Keep a failed command's summary on its own body row. Its status belongs to the opening.
+  if (row.type === "question.asked" && projectedPayload(row)["isAgentWaiting"] === false)
+    return DESCRIPTORS_BY_ROW_KIND.question;
   if (row.workflow !== undefined) return DESCRIPTORS_BY_ROW_KIND.workflow;
   if (row.hasCommandOpening && !hasToolBody(row)) return undefined;
   const kind = ROW_KIND_BY_EVENT_TYPE.get(row.type);

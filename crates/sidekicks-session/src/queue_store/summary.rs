@@ -83,6 +83,7 @@ fn attachment_summary_of(attachment: ProviderAttachment) -> (ArtifactId, Message
             file_name,
             media_type,
             size_bytes,
+            marks,
             ..
         }) => {
             let summary = SessionAttachmentSummary {
@@ -90,6 +91,7 @@ fn attachment_summary_of(attachment: ProviderAttachment) -> (ArtifactId, Message
                 file_name,
                 mime_type: media_type,
                 size_bytes,
+                mark_count: marks.map(|marks| marks.count),
             };
             (artifact_id, MessageAttachmentSummary::Stored(summary))
         }
@@ -533,6 +535,7 @@ mod tests {
                             file_name,
                             media_type: mime_type,
                             size_bytes,
+                            marks: None,
                         })
                     } else {
                         ProviderAttachment::Unresolved(missing_marker(artifact_id))
@@ -598,6 +601,7 @@ mod tests {
             artifact_id,
             file_name: BoundedText::new("screenshot.png".to_owned()).expect("the name fits"),
             mime_type: NonEmptyText::new("image/png".to_owned()).expect("the type fits"),
+            mark_count: None,
             size_bytes: SafeInt::new(2048).expect("the size is a safe integer"),
         }
     }

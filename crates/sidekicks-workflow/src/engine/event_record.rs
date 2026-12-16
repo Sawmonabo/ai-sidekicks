@@ -245,7 +245,7 @@ pub(crate) struct RunEngineRecord {
     /// The run.
     run_id: WorkflowRunId,
     /// The run's redaction, which every string passes.
-    redaction: Arc<RunRedaction>,
+    pub(super) redaction: Arc<RunRedaction>,
     /// The next line's sequence, shared with every record of the run in this life.
     sequence: Arc<AtomicU64>,
 }

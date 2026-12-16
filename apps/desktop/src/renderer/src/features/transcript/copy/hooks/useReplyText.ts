@@ -69,12 +69,7 @@ export function useReplyText(
     useCallback(() => drawnFlavorOf(drawnPartsOf(replyRowIds, partOf)), [replyRowIds, partOf]),
   );
   const read = useCallback(
-    () =>
-      joinIntoPieces(
-        drawnPartsOf(replyRowIds, partOf)
-          .flatMap((part) => [PART_SEPARATOR, ...part.text.chunks()])
-          .slice(1),
-      ),
+    () => joinReplyText(drawnPartsOf(replyRowIds, partOf)),
     [replyRowIds, partOf],
   );
   return {
@@ -85,11 +80,16 @@ export function useReplyText(
 }
 
 /** How a reply with these drawn parts copies, or `undefined` when it has none. */
-function drawnFlavorOf(parts: readonly DrawnRowText[]): CopyFlavor | undefined {
+export function drawnFlavorOf(parts: readonly DrawnRowText[]): CopyFlavor | undefined {
   if (parts.length === 0) {
     return undefined;
   }
   return parts.some((part) => part.flavor === "markdown") ? "markdown" : "text";
+}
+
+/** Join one reply’s rows exactly as the transcript’s Copy button does. */
+export function joinReplyText(parts: readonly DrawnRowText[]): PiecedText {
+  return joinIntoPieces(parts.flatMap((part) => [PART_SEPARATOR, ...part.text.chunks()]).slice(1));
 }
 
 function drawnPartsOf(

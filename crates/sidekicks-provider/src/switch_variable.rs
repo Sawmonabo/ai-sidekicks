@@ -4,12 +4,12 @@
 use sidekicks_contracts::wire::text::is_ecmascript_whitespace;
 
 /// Whether a variable's `value` turns its behavior on, as Claude Code reads it.
-pub(crate) fn is_switched_on(value: &str) -> bool {
+pub fn is_switched_on(value: &str) -> bool {
     matches!(fold_switch(value).as_str(), "1" | "true" | "yes" | "on")
 }
 
 /// Whether a variable's `value` turns its behavior off, as Claude Code reads it.
-pub(crate) fn is_switched_off(value: &str) -> bool {
+pub fn is_switched_off(value: &str) -> bool {
     matches!(fold_switch(value).as_str(), "0" | "false" | "no" | "off")
 }
 

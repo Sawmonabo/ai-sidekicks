@@ -398,6 +398,7 @@ impl Harness {
             chain: WorkflowRunChainPlace::Starts {},
             execution_context: None,
             provider: None,
+            sandbox_background_browser: false,
             started_at: started_at.clone(),
             trigger_input: trigger_input.clone(),
             node_run: node_run_record.clone(),
@@ -416,6 +417,7 @@ impl Harness {
                 trigger: trigger.clone(),
                 chain: WorkflowRunChainPlace::Starts {},
                 provider: None,
+                sandbox_background_browser: false,
                 node_run: node_run_record,
                 retried_workflow_run_id: None,
                 pin_data: started_pin_data(&base.pins),
@@ -447,6 +449,7 @@ impl Harness {
             trigger,
             run_started_at,
             pins: base.pins.clone(),
+            tools: Arc::clone(&graph.tools),
             ..test_run_scope(base.mode, nodes)
         };
         let cancel = scope.cancel.clone();

@@ -125,6 +125,7 @@ export async function sendFirstMessage(
         resolved.request.sessionId,
         content,
         () => readComposerTarget(sessionStore).agentId,
+        { frameStore: props.frameStore, sessionStore },
       ),
       providerName,
     });

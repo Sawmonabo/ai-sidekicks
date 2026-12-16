@@ -58,7 +58,7 @@ const REFRESH_TOKEN_HINT: &str = "refresh_token";
 
 /// Why a refresh token was not revoked.
 #[derive(Debug, thiserror::Error)]
-enum RevocationError {
+pub(in crate::sign_in) enum RevocationError {
     /// The server's authorization metadata could not be discovered.
     #[error("the MCP server's authorization metadata could not be read")]
     Metadata(#[source] AuthError),
@@ -178,6 +178,35 @@ pub(crate) fn revoke_on_task(
     });
 }
 
+/// Loads metadata for an existing sign-in from the recorded address, or through discovery.
+pub(in crate::sign_in) async fn held_metadata(
+    client: &Arc<ServerOAuthHttpClient>,
+    address: &McpServerAddress,
+    held: &HeldSignIn,
+) -> Result<AuthorizationMetadata, RevocationError> {
+    Ok(match &held.authorization_server_metadata_url {
+        Some(recorded) => {
+            let recorded = Url::parse(recorded).map_err(RevocationError::RecordedAddress)?;
+            read_named_metadata(client, &recorded)
+                .await
+                .map_err(RevocationError::RecordedMetadata)?
+        }
+        None => {
+            let manager = AuthorizationManager::new_with_oauth_http_client(
+                address.as_str(),
+                Arc::clone(client) as Arc<dyn OAuthHttpClient>,
+            )
+            .await
+            .map_err(RevocationError::Metadata)?;
+            manager
+                .resolve_metadata()
+                .await
+                .map_err(RevocationError::Metadata)?
+                .metadata
+        }
+    })
+}
+
 // Posts `held`'s refresh token to the revocation endpoint the server's metadata publishes, through
 // `client`, signed with the sign-in's proof key when it holds one and authenticated with its
 // client's secret, `client_secret`, where one is given; no refresh token or no published endpoint
@@ -198,27 +227,9 @@ async fn revoke(
     else {
         return Ok(());
     };
-    let metadata = match (metadata, &held.authorization_server_metadata_url) {
-        (Some(metadata), _) => metadata,
-        (None, Some(recorded)) => {
-            let recorded = Url::parse(recorded).map_err(RevocationError::RecordedAddress)?;
-            read_named_metadata(&client, &recorded)
-                .await
-                .map_err(RevocationError::RecordedMetadata)?
-        }
-        (None, None) => {
-            let manager = AuthorizationManager::new_with_oauth_http_client(
-                address.as_str(),
-                Arc::clone(&client) as Arc<dyn OAuthHttpClient>,
-            )
-            .await
-            .map_err(RevocationError::Metadata)?;
-            manager
-                .resolve_metadata()
-                .await
-                .map_err(RevocationError::Metadata)?
-                .metadata
-        }
+    let metadata = match metadata {
+        Some(metadata) => metadata,
+        None => held_metadata(&client, address, held).await?,
     };
     let Some(endpoint) = metadata
         .additional_fields

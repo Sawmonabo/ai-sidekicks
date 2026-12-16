@@ -8,6 +8,7 @@
 // cleared waits here the same way, so the session's composer draws it whenever it is in view,
 // until the person's next key or edit in its line or its next act.
 
+import type { GitDiffReadResponse } from "@ai-sidekicks/contracts/git/local";
 import type { MessageAttachmentSummary } from "@ai-sidekicks/contracts/artifacts/attachment-reference";
 import type { SessionRestoreResend } from "@ai-sidekicks/contracts/session/restore";
 import type { SessionDraftExtras } from "@ai-sidekicks/contracts/session/draft";
@@ -29,6 +30,12 @@ export interface SentDraftExtras {
 
 /** What goes back into the draft: words, ahead of anything typed, and what a send took too. */
 export interface DraftHandBack {
+  /** A single staged attachment edited outside the composer leaves its words untouched. */
+  readonly attachmentEdit?: {
+    readonly previous: string | undefined;
+    readonly next: MessageAttachmentSummary | undefined;
+    readonly focus: boolean;
+  };
   readonly unanswered?: UnansweredSend;
   readonly words: string;
   readonly caret?: {
@@ -90,24 +97,53 @@ export interface ComposerRequestHandlers {
  * refusal its line draws.
  */
 export class ComposerRequests {
+  readonly #reviewChanges = new Emitter<void>("checkout review");
+  #review: GitDiffReadResponse | undefined;
+
+  /** The visible transcript resolves commands in the same window as the composer. */
+  public transcript:
+    | {
+        readonly copy: (ordinal: number) => boolean;
+        readonly fork: (name: string) => boolean;
+      }
+    | undefined;
+
   readonly #changes = new Emitter<void>("composer requests");
+
   readonly #handlers: ComposerRequestHandlers[] = [];
+
   #edit: DraftEdit | undefined = undefined;
+
   #lateRefusal: ExtendedRefusal | undefined = undefined;
   /** Hand-backs made while no composer was mounted, in the order made, each with its answer. */
   #waitingHandBacks: {
     readonly handBack: DraftHandBack;
     readonly answer: (refusal: Promise<ExtendedRefusal | undefined>) => void;
   }[] = [];
-
   /** The waiting message the draft is editing, or `undefined`. */
   public editSnapshot = (): DraftEdit | undefined => this.#edit;
-
   /** The refusal a command's answer brought after its line cleared, or `undefined`. */
   public lateRefusalSnapshot = (): ExtendedRefusal | undefined => this.#lateRefusal;
-
   /** Watch which waiting message the draft is editing, and the late refusal. */
   public subscribe = (listener: () => void): (() => void) => this.#changes.subscribe(listener);
+
+  /** Hand the comparison that opened Review to the mounted or next pane. */
+  public review(changes: GitDiffReadResponse): void {
+    this.#review = changes;
+    this.#reviewChanges.emit();
+  }
+
+  /** Consume the pending comparison exactly once, leaving reloads to ask the daemon. */
+  public takeReview(): GitDiffReadResponse | undefined {
+    const changes = this.#review;
+    this.#review = undefined;
+    return changes;
+  }
+
+  /** Refresh an already open pane when a command supplies a new comparison. */
+  public onReview(signal: () => void): () => void {
+    return this.#reviewChanges.subscribe(signal);
+  }
 
   /**
    * The mounted composer serves the requests until the returned function is called, taking first

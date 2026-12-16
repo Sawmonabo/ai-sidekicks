@@ -5,6 +5,10 @@
 use std::fmt;
 use std::str::FromStr;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use sidekicks_contracts::machine::settings::MachineSettings;
+use tokio::sync::watch;
 
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::session::id::SessionId;
@@ -56,6 +60,8 @@ pub struct ToolServerRouteEntry {
 
 /// The entries one spawn opened, admitted until this is dropped.
 pub struct OpenedToolServerRoute {
+    /// This conversation's browser setting, advanced only between turns.
+    pub browser: Option<Arc<BrowserToolSwitch>>,
     /// Each server's entry.
     entries: Vec<ToolServerRouteEntry>,
     /// Keeps the entries admitted.
@@ -88,6 +94,7 @@ impl OpenedToolServerRoute {
     /// The opened `entries`, admitted while `hold` is kept.
     pub fn new(entries: Vec<ToolServerRouteEntry>, hold: Box<dyn Send + Sync>) -> Self {
         Self {
+            browser: None,
             entries,
             _hold: hold,
         }
@@ -125,5 +132,52 @@ impl FromStr for ToolServerConversation {
 
     fn from_str(text: &str) -> Result<Self, Self::Err> {
         Uuid::parse_str(text).map(Self)
+    }
+}
+
+/// The view of the browser switch one conversation's current turn started with. A failed
+/// reopen leaves the conversation owing a retry even if the person switches back meanwhile.
+pub struct BrowserToolSwitch {
+    settings: watch::Receiver<MachineSettings>,
+    enabled: AtomicBool,
+    reopening: AtomicBool,
+}
+
+impl BrowserToolSwitch {
+    /// Reads the switch once when opening the conversation's entries.
+    pub fn new(settings: &watch::Receiver<MachineSettings>) -> Self {
+        Self {
+            settings: settings.clone(),
+            enabled: AtomicBool::new(settings.borrow().browser_tools_for_agents),
+            reopening: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether the current turn can list and call browser tools.
+    pub fn is_enabled(&self) -> bool {
+        self.enabled.load(Ordering::Acquire)
+    }
+
+    /// Whether the next turn must wait for a conversation to reopen.
+    pub fn needs_reopen(&self) -> bool {
+        self.reopening.load(Ordering::Acquire)
+            || self.is_enabled() != self.settings.borrow().browser_tools_for_agents
+    }
+
+    /// Applies the latest value when the driver can notify a live client.
+    pub fn apply(&self) -> bool {
+        let enabled = self.settings.borrow().browser_tools_for_agents;
+        self.enabled.swap(enabled, Ordering::AcqRel) != enabled
+    }
+
+    /// Selects the value that the provider's next listing sees, until the following turn ends.
+    pub fn begin_reopen(&self) {
+        self.reopening.store(true, Ordering::Release);
+        self.apply();
+    }
+
+    /// Marks the new list loaded. A change during reopen can still require another.
+    pub fn finish_reopen(&self) {
+        self.reopening.store(false, Ordering::Release);
     }
 }

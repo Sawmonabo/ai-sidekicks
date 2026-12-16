@@ -28,6 +28,8 @@ pub(crate) struct RunControlServices {
     pub(crate) recovery: Arc<super::recovery::RunRecovery>,
     /// Records, accepts and dispatches interventions.
     pub(crate) interventions: Arc<InterventionService>,
+    /// Continues a run interrupted at a step limit, using the person's waiting messages.
+    pub(crate) queue: Arc<sidekicks_queue::service::RunQueue>,
     /// Pauses and resumes runs.
     pub(crate) pauses: Arc<RunPauseControl>,
     /// Answers the choices a provider holds runs on.
@@ -70,10 +72,19 @@ pub(crate) fn register_run_control(
     })?;
     let pauses = Arc::clone(&services.pauses);
     let continued = Arc::clone(&services.continued);
-    registry.register::<AgentRunResume, _>(move |request, _context: HandlerContext| {
+    let queue = Arc::clone(&services.queue);
+    registry.register::<AgentRunResume, _>(move |request, context: HandlerContext| {
+        let queue = Arc::clone(&queue);
         let pauses = Arc::clone(&pauses);
         let continued = Arc::clone(&continued);
-        async move { Ok(pauses.resume(&request, continued.as_ref()).await?.response) }.boxed()
+        async move {
+            let device_id = context.calling_device(AgentRunResume::DESCRIPTOR.method)?;
+            if let Some(response) = queue.continue_step_limited_run(&request, device_id).await? {
+                return Ok(response);
+            }
+            Ok(pauses.resume(&request, continued.as_ref()).await?.response)
+        }
+        .boxed()
     })?;
     let choices = Arc::clone(&services.choices);
     registry.register::<AgentRunRefusalChoiceResolve, _>(

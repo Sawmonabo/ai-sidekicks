@@ -1,0 +1,62 @@
+.meridian-preview-sheet,
+.meridian-preview-sheet__drawing,
+.meridian-preview-sheet__tools,
+.meridian-preview-sheet__page {
+  position: absolute;
+  inset: 0;
+}
+.meridian-preview-sheet__drawing,
+.meridian-preview-sheet img {
+  display: block;
+  width: 100%;
+  height: 100%;
+  color: var(--meridian-accent);
+  touch-action: none;
+  user-select: none;
+  cursor: crosshair;
+}
+.meridian-preview-sheet__page {
+  overflow: hidden;
+}
+.meridian-preview-sheet__pin {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  transform: translate(-20%, -50%);
+  gap: var(--meridian-space-1);
+}
+.meridian-preview-sheet__pin button {
+  border-radius: 50%;
+  display: grid;
+  padding: var(--meridian-space-1);
+  min-inline-size: var(--meridian-space-6);
+  aspect-ratio: 1;
+  border: 1px solid var(--meridian-surface);
+  color: var(--meridian-accent-ink);
+  background: var(--meridian-accent);
+  place-items: center;
+}
+.meridian-preview-sheet__note {
+  position: absolute;
+  inset-block-start: 100%;
+  padding: var(--meridian-space-1);
+  background: var(--meridian-surface);
+  color: var(--meridian-text);
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-sm);
+  font: inherit;
+  font-size: var(--meridian-text-sm);
+}
+.meridian-preview-sheet__bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  position: absolute;
+  inset-block-end: var(--meridian-space-2);
+  inset-inline-end: var(--meridian-space-2);
+}
+.meridian-preview-sheet__hue {
+  background: linear-gradient(to right in hsl longer hue, hsl(0 84% 42%), hsl(359 84% 42%));
+  border-radius: var(--meridian-radius-md);
+}

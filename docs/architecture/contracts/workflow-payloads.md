@@ -534,6 +534,8 @@ interface WorkflowRunStartedPayload extends WorkflowRunEventPayload {
   chain: WorkflowRunChainPlace;
   // the provider the run's command steps use; absent when the workflow names none
   provider?: ProviderId;
+  // the background browser setting resolved at start and reused after a restart
+  sandboxBackgroundBrowser: boolean;
   // the node a node run (workflow.node.execute) targets; absent on a whole run
   nodeRun?: WorkflowNodeRun;
   // the run a retry (workflow.run.retry) retries; present exactly in `retry` mode
@@ -772,6 +774,7 @@ interface WorkflowStepStartedPayload extends WorkflowStepEventPayload {
   pinHash?: string; // only on a step that gave its node's pinned items in place of running
 }
 interface WorkflowStepCompletedPayload extends WorkflowStepEventPayload {
+  advisories?: string[]; // non-fatal observations shown on the step
   outputRef: WorkflowPayloadRef;
   logRef: WorkflowPayloadRef;
   // the run variables the step set, one item each; absent for none

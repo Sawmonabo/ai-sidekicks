@@ -14,7 +14,7 @@ use crate::session::id::SessionId;
 use crate::trust_statement::DeviceId;
 use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::integer::SafeInt;
-use crate::wire::text::NonEmptyText;
+use crate::wire::text::{ComposedText, NonEmptyText};
 use crate::workflow::definition::document::{
     WorkflowContentHash, WorkflowNodeId, WorkflowNotifyNotice, WorkflowVersionId,
 };
@@ -186,6 +186,10 @@ workflow_step_event! {
         )]
         #[schemars(with = "WorkflowStepPublication")]
         pub publication: Option<WorkflowStepPublication>,
+        /// Non-fatal observations the step records with its output.
+        #[serde(default,skip_serializing_if="Option::is_none",deserialize_with="crate::wire::present")]
+        #[schemars(with="Vec<ComposedText>")]
+        pub advisories:Option<Vec<ComposedText>>,
         /// The steps this event's write readied, each with what its `pending` row stores; empty
         /// where it readied none.
         #[garde(dive)]

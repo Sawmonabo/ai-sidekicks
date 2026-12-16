@@ -38,6 +38,17 @@ pub struct ResolvedAttachment {
     pub media_type: NonEmptyText,
     /// Its size in bytes, as measured when it was stored.
     pub size_bytes: SafeInt<0>,
+    /// A Preview picture carries its annotations with it on every delivery.
+    pub marks: Option<PictureMarks>,
+}
+
+/// The annotation part of a marked picture.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PictureMarks {
+    /// How many marks the composer and waiting row show.
+    pub count: SafeInt<1>,
+    /// The page address and width, marks and their elements, as JSON.
+    pub text: String,
 }
 
 /// One attachment as a driver hands it to its provider, a bound file or the marker in its place.
@@ -47,6 +58,16 @@ pub enum ProviderAttachment {
     Resolved(ResolvedAttachment),
     /// The marker in the place of a file that could not be bound.
     Unresolved(UnresolvedAttachmentMarker),
+}
+
+impl ProviderAttachment {
+    /// The text block to follow a marked image, only when the image itself resolved.
+    pub fn marks_text(&self) -> Option<&str> {
+        match self {
+            Self::Resolved(file) => file.marks.as_ref().map(|marks| marks.text.as_str()),
+            Self::Unresolved(_) => None,
+        }
+    }
 }
 
 /// Why a message's stored copies could not be read at all: the store closed with the daemon's
@@ -119,6 +140,10 @@ pub fn compose_message_text(content: &str, attachments: &[ProviderAttachment]) -
             text.push('\n');
         }
         text.push_str(&compose_attachment_text(attachment));
+        if let Some(marks) = attachment.marks_text() {
+            text.push('\n');
+            text.push_str(marks);
+        }
     }
     text
 }

@@ -144,6 +144,8 @@ export type ProjectedTranscriptRow = TranscriptReadRow extends infer Row
   ? Row extends TranscriptReadRow
     ? Omit<Row, "content"> &
         Pick<ProjectedSessionEvent, "content" | "fileRefs"> & {
+          /** The answer a queued message chose under an asynchronous question. */
+          readonly questionChoice?: string;
           /** A run's changing progress, replaced in place by its automatic results. */
           readonly workflow?: WorkflowMessage;
           /** The command's ending, filed on the tool call that started it. */

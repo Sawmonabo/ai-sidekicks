@@ -124,9 +124,7 @@
       // Libraries installed ahead of the code that imports them, each with what will import it.
       "ignoreDependencies": [
         // The app updating itself to a new release.
-        "electron-updater",
-        // The strokes a person draws to mark up the Preview page.
-        "perfect-freehand"
+        "electron-updater"
       ],
 
       // Whole files kept for a consumer that is not built yet, each with what will consume it.
@@ -139,11 +137,6 @@
         // The inspector's Artifacts section and its rows.
         "src/renderer/src/features/inspector/artifacts/components/ArtifactRow.tsx",
         "src/renderer/src/features/inspector/artifacts/components/ArtifactsSection.tsx",
-        // The inspector's Rules section with Revoke.
-        "src/renderer/src/features/inspector/rules/components/RulesSection.tsx",
-        "src/renderer/src/lib/reads/rows-phase.ts",
-        // The Preview pane's handback: which chords the page claims, told to the page host.
-        "src/renderer/src/features/preview/handback/chord/mirror.ts",
         // Repository mounts and workspace rows in the attached-folders list.
         "src/renderer/src/features/repos/mounts/components/MountList.tsx",
         "src/renderer/src/features/repos/mounts/components/MountCard.tsx",

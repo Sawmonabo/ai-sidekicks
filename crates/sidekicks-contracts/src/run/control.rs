@@ -468,7 +468,7 @@ pub struct AgentRunPauseRequest {
     pub expected_run_version: SafeInt<0>,
 }
 
-/// Resumes a paused run, guarded by the same mandatory `expectedRunVersion`.
+/// Resumes a pause or continues a step-limit interruption, guarded by the same mandatory `expectedRunVersion`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
@@ -720,7 +720,7 @@ methods! {
                 ProviderTimeout,
             ],
         },
-        /// Resumes a paused run.
+        /// Resumes a pause or continues a step-limit interruption.
         AgentRunResume = mutation "agent.run.resume" {
             mutating: true,
             params: AgentRunResumeRequest,

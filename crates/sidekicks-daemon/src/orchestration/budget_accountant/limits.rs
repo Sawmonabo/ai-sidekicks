@@ -1,0 +1,337 @@
+//! Session limit changes and report-driven enforcement. An admission always asks for a fresh
+//! total, even before the writer's notification has had a chance to run.
+
+use std::borrow::Cow;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, Weak};
+
+use futures::future::{BoxFuture, join_all};
+use sidekicks_contracts::event::registry::SessionEventType;
+use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::run::state::RunState;
+use sidekicks_contracts::session::controls::events::SessionSpendLimitReachedPayload;
+use sidekicks_contracts::session::cost::{SessionBudgetState, TokensPerRun, UsdMicros};
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_ipc::registry::HandlerError;
+use sidekicks_queue::admission::spend_hold::SpendHold;
+use sidekicks_queue::error::QueueError;
+use sidekicks_queue::service::RunQueue;
+use sidekicks_session::budget::limits::{SessionLimits, write_session_limits};
+use sidekicks_session::directory::lookups::write_while_session_exists;
+use sidekicks_session::run::engine::RunEngine;
+use sidekicks_session::run::read::read_session_live_runs;
+use sidekicks_std::keyed_lock::KeyedLock;
+use sidekicks_std::mutex_lock::lock;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use sidekicks_store::database::stored_column::{closed_word, optional_text_column};
+use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_store::events::session::appender::{
+    SessionEventAppender, SessionEventDraft, SessionEventLinkage,
+};
+use sidekicks_store::events::session::followers::{FollowerAttachment, SessionEventFollowers};
+use sidekicks_store::events::session::read::session_read_bound;
+use tokio::runtime::Handle;
+
+use super::{BudgetAccountant, BudgetAccountantError};
+
+impl SpendHold for BudgetAccountant {
+    fn reached(
+        &self,
+        session_id: SessionId,
+    ) -> BoxFuture<'_, Result<Option<UsdMicros>, QueueError>> {
+        Box::pin(async move {
+            self.is_at_spend_limit(session_id)
+                .await
+                .map_err(|error| QueueError::AgentStart(Box::new(error)))
+        })
+    }
+}
+
+/// The one setting the person saved. A concurrent change to the other setting is retained.
+pub(crate) enum Change {
+    /// Session-wide, in whole micro-dollars.
+    Spend(Option<UsdMicros>),
+    /// Input and output combined, per run.
+    Tokens(Option<TokensPerRun>),
+}
+
+/// One listener for the runtime. The writer never waits on a provider or on another write.
+pub(crate) struct LimitChanges {
+    accountant: Arc<BudgetAccountant>,
+    writer: Arc<DatabaseWriter>,
+    engine: Arc<RunEngine>,
+    queue: Arc<RunQueue>,
+    appender: Arc<SessionEventAppender>,
+    changes: Arc<KeyedLock<SessionId>>,
+    pending: Mutex<HashMap<SessionId, Reports>>,
+    _following: FollowerAttachment,
+}
+
+#[derive(Default)]
+struct Reports {
+    spend: bool,
+    interrupted: bool,
+    stopped: bool,
+}
+
+impl LimitChanges {
+    /// Starts enforcement before any run is recovered. Reports racing an earlier fold coalesce.
+    pub(crate) fn listen(
+        accountant: Arc<BudgetAccountant>,
+        writer: Arc<DatabaseWriter>,
+        engine: Arc<RunEngine>,
+        queue: Arc<RunQueue>,
+        appender: Arc<SessionEventAppender>,
+        followers: &Arc<SessionEventFollowers>,
+    ) -> Arc<Self> {
+        let runtime = Handle::current();
+        Arc::new_cyclic(|weak: &Weak<Self>| {
+            let weak = weak.clone();
+            let following = followers.follow_all(move |event| {
+                let envelope = &event.envelope;
+                let mut reports = Reports::default();
+                match envelope.event_type() {
+                    SessionEventType::UsageTokenCountRecorded
+                    | SessionEventType::UsageCostUpdated
+                    | SessionEventType::AgentRunRunning => reports.spend = true,
+                    SessionEventType::SessionNoticePosted
+                        if envelope
+                            .payload()
+                            .get("kind")
+                            .is_some_and(|kind| kind == "voiceEnded") =>
+                    {
+                        reports.spend = true;
+                    }
+                    SessionEventType::AgentRunInterrupted
+                        if envelope
+                            .payload()
+                            .get("trigger")
+                            .is_some_and(|cause| cause == "spendLimit") =>
+                    {
+                        reports.interrupted = true;
+                    }
+                    SessionEventType::AgentRunStopped
+                        if envelope
+                            .payload()
+                            .get("trigger")
+                            .is_some_and(|cause| cause == "tokenLimit") =>
+                    {
+                        reports.stopped = true;
+                    }
+                    _ => return Ok(()),
+                }
+                if let Some(service) = weak.upgrade() {
+                    let session_id = envelope.session_id();
+                    if reports.spend && envelope.event_type() != SessionEventType::AgentRunRunning {
+                        service.queue.admission().note_spend_change(session_id);
+                    }
+                    let mut pending = lock(&service.pending);
+                    if let Some(owed) = pending.get_mut(&session_id) {
+                        owed.spend |= reports.spend;
+                        owed.interrupted |= reports.interrupted;
+                        owed.stopped |= reports.stopped;
+                    } else {
+                        pending.insert(session_id, reports);
+                        drop(pending);
+                        runtime.spawn(service.drain(session_id));
+                    }
+                }
+                Ok(())
+            });
+            Self {
+                accountant,
+                writer,
+                engine,
+                queue,
+                appender,
+                changes: Arc::default(),
+                pending: Mutex::default(),
+                _following: following,
+            }
+        })
+    }
+
+    async fn drain(self: Arc<Self>, session_id: SessionId) {
+        loop {
+            let reports = {
+                let mut pending = lock(&self.pending);
+                let next =
+                    std::mem::take(pending.get_mut(&session_id).expect("one drain per session"));
+                if !next.spend && !next.interrupted && !next.stopped {
+                    pending.remove(&session_id);
+                    return;
+                }
+                next
+            };
+            let _held = self.changes.acquire(session_id).await;
+            if let Err(error) = self.check(session_id, reports).await {
+                tracing::error!(%session_id, %error, "could not apply the session limits");
+            }
+        }
+    }
+
+    /// Persists a change and follows through on any stop or continue even after disconnection.
+    pub(crate) async fn update(
+        self: Arc<Self>,
+        session_id: SessionId,
+        change: Change,
+        device: DeviceId,
+    ) -> Result<SessionBudgetState, HandlerError> {
+        Arc::clone(&self.changes).run_held(session_id, async move {
+            let previous = self.accountant.budget(session_id).await?;
+            let mut limits = SessionLimits {
+                spend_limit: previous.spend_limit_usd_micros,
+                tokens_per_run: previous.tokens_per_run,
+            };
+            let mut reports = Reports::default();
+            match change {
+                Change::Spend(limit) => {
+                    limits.spend_limit = limit;
+                    reports.spend = true;
+                    reports.interrupted = previous.spend_limit_usd_micros.is_some_and(|old| {
+                        previous.committed_spend_usd_micros.0 >= old.0 &&
+                        limit.is_none_or(|new| new.0 > previous.committed_spend_usd_micros.0)
+                    });
+                }
+                Change::Tokens(limit) => {
+                    limits.tokens_per_run = limit;
+                    reports.stopped = previous.tokens_per_run.is_some_and(|old| limit.is_none_or(|new| new.0 > old.0));
+                }
+            }
+            let statement = write_session_limits(session_id, limits, device.as_str(), &WireInstant::now());
+            write_while_session_exists(&self.writer, &session_id, statement).await?;
+            if reports.spend {
+                self.queue.admission().note_spend_change(session_id);
+            }
+            self.check(session_id, reports).await?;
+            self.accountant.budget(session_id).await
+        }, move |result| {
+            if let Err(error) = result {
+                tracing::error!(%session_id, %error, "session limit change failed after disconnect");
+            }
+        }).await.map_err(internal)?
+    }
+
+    async fn check(&self, session_id: SessionId, reports: Reports) -> Result<(), HandlerError> {
+        if (reports.spend || reports.interrupted)
+            && let Some(limit) = self.accountant.is_at_spend_limit(session_id).await?
+        {
+            self.stop(session_id, limit).await?;
+        } else if reports.interrupted {
+            self.release(session_id).await?;
+        }
+        if reports.stopped
+            && let Some(device) = self.raising_device(session_id, false).await?
+        {
+            self.queue
+                .continue_token_limited_runs(session_id, device)
+                .await?;
+        }
+        Ok(())
+    }
+
+    // The last provider can acknowledge an interrupt after the raise. Its event uses the
+    // raising device too, and each interrupted end supplies just one key to the queue.
+    async fn raising_device(
+        &self,
+        session_id: SessionId,
+        spend: bool,
+    ) -> Result<Option<DeviceId>, HandlerError> {
+        Ok(self
+            .accountant
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let sql = if spend {
+                    "SELECT spend_released_by FROM session_budgets WHERE session_id = ?1"
+                } else {
+                    "SELECT tokens_raised_by FROM session_budgets WHERE session_id = ?1"
+                };
+                Ok::<_, BudgetAccountantError>(reader.query_row(
+                    sql,
+                    [session_id.text().as_str()],
+                    |row| optional_text_column(row, 0, closed_word::<DeviceId>),
+                )?)
+            })
+            .await?)
+    }
+
+    async fn release(&self, session_id: SessionId) -> Result<(), HandlerError> {
+        let Some(device) = self.raising_device(session_id, true).await? else {
+            return Ok(());
+        };
+        let statement = hold_statement(session_id, false);
+        write_while_session_exists(&self.writer, &session_id, statement).await?;
+        self.queue
+            .continue_spend_limited_runs(session_id, device)
+            .await?;
+        Ok(())
+    }
+
+    async fn stop(&self, session_id: SessionId, limit: UsdMicros) -> Result<(), HandlerError> {
+        let read_bound = session_read_bound(&*self.accountant.damage, &session_id, None);
+        let (held, live) = self
+            .accountant
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                let held: bool = reader.query_row(
+                    "SELECT spend_held FROM session_budgets WHERE session_id=?1",
+                    [session_id.text().as_str()],
+                    |row| row.get(0),
+                )?;
+                Ok::<_, BudgetAccountantError>((
+                    held,
+                    read_session_live_runs(reader, &session_id, read_bound)?,
+                ))
+            })
+            .await?;
+        if !held {
+            let event = SessionEventDraft::new(
+                SessionSpendLimitReachedPayload {
+                    session_id,
+                    spend_limit_usd_micros: limit,
+                },
+                SessionEvent::SessionSpendLimitReached,
+            )
+            .map_err(internal)?;
+            let linkage = SessionEventLinkage {
+                transactional_prelude: vec![hold_statement(session_id, true)],
+                ..SessionEventLinkage::default()
+            };
+            self.appender
+                .append(event, linkage)
+                .await
+                .map_err(internal)?;
+        }
+        // Give every live provider its stop even if a sibling's interrupt fails.
+        let stops = live
+            .into_iter()
+            .filter(|run| run.state != RunState::Queued)
+            .map(|run| self.engine.stop_at_spend_limit(run.run_id));
+        for result in join_all(stops).await {
+            result.map_err(internal)?;
+        }
+        Ok(())
+    }
+}
+
+fn hold_statement(session_id: SessionId, held: bool) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(if held {
+            "UPDATE session_budgets SET spend_held=1, spend_released_by=NULL WHERE session_id=@sessionId"
+        } else {
+            "UPDATE session_budgets SET spend_held=0 WHERE session_id=@sessionId"
+        }),
+        bindings: StatementBindings::Named(vec![text_binding(
+            "@sessionId",
+            session_id.text().as_str(),
+        )]),
+        expected_row_count: Some(1),
+    }
+}
+
+fn internal(error: impl std::error::Error + Send + Sync + 'static) -> HandlerError {
+    HandlerError::Internal(Box::new(error))
+}

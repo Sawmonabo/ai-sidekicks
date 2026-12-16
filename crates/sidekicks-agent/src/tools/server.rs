@@ -33,8 +33,10 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::ProviderDescriptor;
 use sidekicks_provider::driver::agent_tools::{AgentToolInstructions, AgentToolLoading};
-use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
-use sidekicks_provider::driver::native_helpers::{AGENT_RUN, BRIDGE_TOOLS};
+use sidekicks_provider::driver::callback_tool::{
+    BrowserToolCall, CallbackToolInvocation, CallbackToolResult,
+};
+use sidekicks_provider::driver::native_helpers::{AGENT_RUN, WORKFLOW_TOOL};
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_provider::port::hook_tool_server::{HookToolAnswer, HookToolCall};
 use sidekicks_provider::port::tool_server_route::ToolServerConversation;
@@ -180,10 +182,16 @@ impl AgentToolServer {
     fn listed_groups(&self, route: &AdmittedRoute) -> Vec<AgentToolGroup> {
         let mut group =
             AgentToolGroup::session(self.session_tools, route.descriptor.own_wake_up_tool);
+        let listing = &route.entry.bridge;
         group.tools.retain(|tool| {
-            let name = tool.description.name;
-            !BRIDGE_TOOLS.contains(&name) || route.entry.bridge.offered.contains(&name)
+            listing
+                .callbacks
+                .iter()
+                .any(|name| name == tool.description.name)
         });
+        if listing.workflow.is_some() {
+            group.tools.push(super::bridge::ATTACHED_TOOL);
+        }
         let groups = group.split_by_loading();
         match route.descriptor.agent_tool_loading {
             AgentToolLoading::MarkedOnListing { .. } => groups.into(),
@@ -252,7 +260,7 @@ impl AgentToolServer {
 
     // The route's tools as its provider loads them, each up-front tool marked where the provider
     // reads a mark.
-    fn answer_list_tools(
+    async fn answer_list_tools(
         &self,
         context: &RequestContext<RoleServer>,
     ) -> Result<ListToolsResult, McpError> {
@@ -281,7 +289,17 @@ impl AgentToolServer {
         let mut tools = Vec::new();
         for group in self.listed_groups(&route) {
             for tool in &group.tools {
-                let listed = list_tool(tool, route.entry.bridge.agents.as_deref());
+                let listed = if tool.description.name == WORKFLOW_TOOL
+                    && let Some(attached) = &route.entry.bridge.workflow
+                {
+                    Tool::new(
+                        attached.name.clone(),
+                        attached.description.clone(),
+                        Arc::new(attached.input_schema.clone()),
+                    )
+                } else {
+                    list_tool(tool, route.entry.bridge.agents.as_deref())
+                };
                 tools.push(match mark {
                     Some(meta_key) if group.loading == ToolGroupLoading::UpFront => listed
                         .with_meta(MetaObject(JsonObject::from_iter([(
@@ -292,18 +310,103 @@ impl AgentToolServer {
                 });
             }
         }
+        tools.extend(self.browser_tools(&route).await?);
         Ok(ListToolsResult::with_all_items(tools))
+    }
+
+    // Resolve names at both listing and call time. A page cannot shadow a daemon callback
+    // or advertise a tool on an entry that should never receive it.
+    fn browser_group(&self, route: &AdmittedRoute) -> Option<&dyn super::group::BrowserTools> {
+        route
+            .entry
+            .browser
+            .as_ref()
+            .filter(|switch| switch.is_enabled())?;
+        self.entries.browser.as_deref()
+    }
+
+    fn browser_call(
+        &self,
+        route: &AdmittedRoute,
+        name: &str,
+        group: &dyn super::group::BrowserTools,
+    ) -> Option<BrowserToolCall> {
+        if name == WORKFLOW_TOOL
+            || self
+                .session_tools
+                .iter()
+                .any(|held| held.description.name == name)
+        {
+            return None;
+        }
+        if route.descriptor.agent_tool_loading == AgentToolLoading::EntryPerLoading
+            && (route.path.server_name == DAEMON_TOOL_SERVER_NAME)
+                != (group.loading(name) == ToolGroupLoading::UpFront)
+        {
+            return None;
+        }
+        let listing = &route.entry.bridge;
+        if group.builtins().iter().any(|tool| tool.name == name) {
+            listing
+                .callbacks
+                .iter()
+                .any(|callback| callback == name)
+                .then_some(BrowserToolCall::Builtin(
+                    route.descriptor.agent_tool_changes,
+                ))
+        } else {
+            listing.allows_page_tools.then_some(BrowserToolCall::Page)
+        }
+    }
+
+    async fn browser_tools(&self, route: &AdmittedRoute) -> Result<Vec<Tool>, McpError> {
+        let Some(group) = self.browser_group(route) else {
+            return Ok(Vec::new());
+        };
+        let mut listing = group
+            .list(route.path.session_id, route.descriptor.agent_tool_changes)
+            .await
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?;
+        listing.retain(|tool| self.browser_call(route, &tool.name, group).is_some());
+        Ok(listing)
+    }
+
+    async fn resolve_browser_call(
+        &self,
+        route: &AdmittedRoute,
+        name: &str,
+    ) -> Result<BrowserToolCall, McpError> {
+        let group = self
+            .browser_group(route)
+            .ok_or_else(|| no_such_tool(name))?;
+        let call = self
+            .browser_call(route, name, group)
+            .ok_or_else(|| no_such_tool(name))?;
+        group
+            .has_tool(
+                route.path.session_id,
+                route.descriptor.agent_tool_changes,
+                name,
+            )
+            .await
+            .map_err(|error| McpError::internal_error(error.to_string(), None))?
+            .then_some(call)
+            .ok_or_else(|| no_such_tool(name))
     }
 
     // Answers one call on `route`: its run, its arguments' check, then the entry's dispatcher.
     async fn answer_call(
         &self,
         route: &AdmittedRoute,
-        tool: AgentTool,
+        tool: Option<AgentTool>,
         request: CallToolRequestParams,
         context: &RequestContext<RoleServer>,
     ) -> Result<CallToolResult, McpError> {
         let session_id = route.path.session_id;
+        let browser = match tool {
+            Some(_) => None,
+            None => Some(self.resolve_browser_call(route, &request.name).await?),
+        };
         let driver = self
             .providers
             .lookup(route.entry.provider())
@@ -325,12 +428,16 @@ impl AgentToolServer {
                 )
             })?,
         };
-        let tool_name = FreeFormText::new(tool.description.name.to_owned())
-            .expect("a tool's declared name is a provider tool name");
+        let tool_name = FreeFormText::new(request.name.to_string())
+            .map_err(|error| McpError::invalid_params(error.to_string(), None))?;
         let arguments = request.arguments.unwrap_or_default();
-        let fault = (tool.received_fault)(&arguments).map_err(|error| {
-            McpError::internal_error(format!("the tool's check does not build: {error}"), None)
-        })?;
+        let fault = match tool {
+            Some(tool) => (tool.received_fault)(&arguments).map_err(|error| {
+                McpError::internal_error(format!("the tool's check does not build: {error}"), None)
+            })?,
+            // The browser checks the arguments against the current page's own schema.
+            None => None,
+        };
         let result = match fault {
             Some(fault) => {
                 self.host
@@ -345,6 +452,7 @@ impl AgentToolServer {
             }
             None => {
                 (route.entry.dispatcher())(CallbackToolInvocation {
+                    browser,
                     tool_name,
                     arguments,
                     tool_call_id,
@@ -457,12 +565,12 @@ impl ServerHandler for AgentToolServer {
         ready(self.answer_discover(&context))
     }
 
-    fn list_tools(
+    async fn list_tools(
         &self,
         _request: Option<PaginatedRequestParams>,
         context: RequestContext<RoleServer>,
-    ) -> impl Future<Output = Result<ListToolsResult, McpError>> + MaybeSendFuture + '_ {
-        ready(self.answer_list_tools(&context))
+    ) -> Result<ListToolsResult, McpError> {
+        self.answer_list_tools(&context).await
     }
 
     async fn call_tool(
@@ -477,16 +585,16 @@ impl ServerHandler for AgentToolServer {
             return Self::hold_call(&route, &context, true, answer).await;
         }
         let groups = self.listed_groups(&route);
-        let Some((group, tool)) = groups.iter().find_map(|group| {
-            let tool = group
-                .tools
-                .iter()
-                .find(|tool| tool.description.name == request.name)?;
-            Some((group, *tool))
-        }) else {
-            return Err(no_such_tool(&request.name));
-        };
-        let is_cancelable = group.can_cancel(tool.description.name);
+        let (tool, is_cancelable) = groups
+            .iter()
+            .find_map(|group| {
+                let tool = group
+                    .tools
+                    .iter()
+                    .find(|tool| tool.description.name == request.name)?;
+                Some((Some(*tool), group.can_cancel(tool.description.name)))
+            })
+            .unwrap_or((None, true));
         let answer = self.answer_call(&route, tool, request, &context);
         Self::hold_call(&route, &context, is_cancelable, answer).await
     }
@@ -570,6 +678,7 @@ fn list_tool(tool: &AgentTool, agents: Option<&str>) -> Tool {
 // failed one as an error result carrying its words, which the model reads.
 fn compose_call_result(result: CallbackToolResult) -> CallToolResult {
     match result {
+        CallbackToolResult::Mcp(reply) => *reply,
         CallbackToolResult::Completed { output, .. } => {
             CallToolResult::success(output.map_or_else(Vec::new, |output| {
                 let text = output

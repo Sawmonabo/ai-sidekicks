@@ -47,6 +47,10 @@ import { useSentMessageRecall } from "../../hooks/useSentMessageRecall.js";
 import { visitOperationKey, type ComposerSettlementIdentity } from "../settlement.js";
 import { carriesNothing, ComposerSendRouter, type ComposerSendExtras } from "../router.js";
 import { deliverMessage, instantOf, sentFiles } from "../delivery.js";
+import {
+  answerRequest,
+  useQuestionForMessage,
+} from "#renderer/features/composer/question-card/QueuedQuestions.js";
 import { leadChangeFor } from "#renderer/features/composer/chips/lead-change.js";
 import type { SendController, SendControllerDependencies } from "../controller-contract.js";
 
@@ -71,6 +75,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
     commandExecutor,
     recognizeConsoleCommand,
   } = dependencies;
+  const answering = useQuestionForMessage();
   const sections = useContext(ProviderSectionsContext)?.state;
   const router = useMemo(
     () =>
@@ -259,6 +264,7 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
               }
             });
             return;
+          case "compose":
           case "send-as-typed": {
             // A line its command did not act on goes out untrimmed, as any other message does.
             settle(identity, undefined);
@@ -272,12 +278,13 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
             ) {
               return;
             }
-            const message = router.resolveAsTyped(body, target, extras);
+            const content = settled.status === "compose" ? settled.content : body;
+            const message = router.resolveAsTyped(content, target, extras);
             if (message.outcome === "refused") {
               settle(identity, message.refusal);
               return;
             }
-            await sendMessage(body, message.request, extras);
+            await sendMessage(content, message.request, extras);
             return;
           }
         }
@@ -430,11 +437,17 @@ export function useSendController(dependencies: SendControllerDependencies): Sen
         await sendMessage(body, message.request, draftExtras);
         return;
       }
-      case "queue":
-        await sendMessage(body, resolution.request, draftExtras);
+      case "queue": {
+        const request =
+          edit === undefined && answering !== undefined && body.trim().length > 0
+            ? answerRequest(answering, resolution.request)
+            : resolution.request;
+        await sendMessage(request.content, request, draftExtras);
         return;
+      }
     }
   }, [
+    answering,
     bridge,
     draftKey,
     draftStore,

@@ -227,6 +227,14 @@ pub enum GitDiffReadRequest {
         session_id: SessionId,
         /// The change request.
         change_request_number: ChangeRequestNumber,
+        /// One commit of the request.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "GitObjectId")]
+        commit_id: Option<GitObjectId>,
     },
     /// What a workflow run changed between two of its snapshot points.
     WorkflowRun {

@@ -11,6 +11,7 @@ import "./TranscriptFeed.css";
 
 import type { ChildRunLink } from "@ai-sidekicks/contracts/orchestration";
 import { useCallback, useLayoutEffect, useMemo, useState, useSyncExternalStore } from "react";
+import { TranscriptCommands } from "./TranscriptCommands.js";
 import { sessionRestore } from "#renderer/services/daemon/session/restore.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
 import { DimmedRowsContext } from "../../viewport/dimmed-rows.js";
@@ -421,6 +422,13 @@ export function TranscriptFeed(props: TranscriptFeedProps): React.JSX.Element {
   return (
     <div className="meridian-transcript-feed">
       <div className="meridian-transcript-feed__head">
+        {props.child === undefined && props.isActive !== false ? (
+          <TranscriptCommands
+            session={props.sessionStore}
+            transcript={windows.unfurledWindow}
+            reveal={revealChannel}
+          />
+        ) : null}
         <TranscriptFeedHeader findAndJump={findAndJump} />
         {command.refusal === undefined ? null : (
           <InlineRefusal

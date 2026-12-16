@@ -1,7 +1,7 @@
 //! A spoken call belongs to the exact service and thread that answer its offer. The peer is
 //! the window. Neither audio nor an account credential travels with the peer descriptions.
 
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 
 use futures::future::BoxFuture;
 use serde_json::{Value, json};
@@ -10,6 +10,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::voice::{VoiceCallStartResponse, VoiceListResponse};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::provider_failure_refusal;
@@ -19,6 +20,7 @@ use sidekicks_provider::voice::{VoiceCallLeg, VoiceProvider};
 use sidekicks_std::mutex_lock::lock;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
+use tokio_util::task::TaskTracker;
 
 use crate::DESCRIPTOR;
 use crate::app_server_protocol::{
@@ -47,6 +49,9 @@ pub(crate) struct Calls(Mutex<Option<Arc<Active>>>);
 
 struct Active {
     call: Arc<Call>,
+    tasks: TaskTracker,
+    route: Weak<Calls>,
+    failure: Mutex<Option<NonEmptyText>>,
     thread: String,
     service: Arc<CodexService>,
     connection: Arc<CodexAppServerConnection>,
@@ -65,6 +70,10 @@ impl VoiceProvider for CodexDriver {
 }
 
 impl VoiceCallLeg for CodexDriver {
+    fn minute_rate(&self, model: &str) -> Option<u64> {
+        voices::minute_rate(model)
+    }
+
     fn list_voices(&self) -> BoxFuture<'_, Result<VoiceListResponse, DriverError>> {
         Box::pin(async move {
             let parts = self.parts()?;
@@ -145,6 +154,9 @@ impl VoiceCallLeg for CodexDriver {
             let (answer, waiter) = oneshot::channel();
             let active = Arc::new(Active {
                 call: request.call,
+                tasks: parts.tasks.clone(),
+                route: Arc::downgrade(&parts.voice_calls),
+                failure: Mutex::default(),
                 thread: view.thread_id,
                 service: view.service,
                 connection,
@@ -157,21 +169,30 @@ impl VoiceCallLeg for CodexDriver {
             });
             *lock(&parts.voice_calls.0) = Some(Arc::clone(&active));
             let started = async {
-                active
-                    .connection
-                    .request(THREAD_REALTIME_START_METHOD, &params)
-                    .await
-                    .map_err(|error| refusal(error, RefusalCode::VoiceCallStartFailed))?;
-                waiter
-                    .await
-                    .map_err(|_closed| start_failed("The call closed before it could start."))?
+                // An error frame can precede the RPC response. A successful offer needs both
+                // the response and the SDP, while either failure ends the wait immediately.
+                let acknowledge = async {
+                    active
+                        .connection
+                        .request(THREAD_REALTIME_START_METHOD, &params)
+                        .await
+                        .map_err(|error| refusal(error, RefusalCode::VoiceCallStartFailed))
+                };
+                let peer = async {
+                    waiter
+                        .await
+                        .map_err(|_closed| start_failed("The call closed before it could start."))?
+                };
+                let (_, answer) = tokio::try_join!(acknowledge, peer)?;
+                Ok(answer)
             };
             let result = tokio::time::timeout(CODEX_REQUEST_TIMEOUT, started)
                 .await
                 .unwrap_or_else(|_| Err(timeout()));
             if result.is_err() {
                 parts.voice_calls.remove(&active);
-                if !active.closed.is_cancelled()
+                if !active.stopping.is_cancelled()
+                    && !active.closed.is_cancelled()
                     && let Err(error) = active.send_stop().await
                 {
                     tracing::warn!(%error,"could not close a failed voice start");
@@ -235,6 +256,7 @@ impl Active {
                 "The voice service closed before the call could start."
             }
         };
+        self.stopping.cancel();
         self.answer(Err(start_failed(message)));
         if let Err(error) = self.call.end(end).await {
             tracing::error!(%error,"could not record a voice call's time");
@@ -245,7 +267,7 @@ impl Active {
 
 impl Calls {
     fn remove(&self, active: &Arc<Active>) {
-        lock(&self.0).take_if(|held| Arc::ptr_eq(held, active));
+        drop(lock(&self.0).take_if(|held| Arc::ptr_eq(held, active)));
     }
 }
 

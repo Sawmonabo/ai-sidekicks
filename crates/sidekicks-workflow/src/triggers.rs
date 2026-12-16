@@ -19,6 +19,7 @@ use sidekicks_contracts::workflow::definition::methods::{
     WorkflowEnabledUpdate, WorkflowWebhookListenerRead, WorkflowWebhookTokenRotate,
 };
 use sidekicks_contracts::workflow::run::trigger::WorkflowTriggerKind;
+use sidekicks_contracts::workflow::subscription::WorkflowScheduleChange;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::{HandlerError, MethodRegistryBuilder, RegistrationError};
 use sidekicks_policy::authorizer::{Authorizer, PolicyDecision};
@@ -42,13 +43,14 @@ mod chains;
 mod delivery;
 mod events;
 mod files;
+mod paused;
 pub(crate) mod schedule;
 mod store;
 mod webhook;
 pub(crate) use store::disarm_statements;
 
-/// Cached reads of a definition, an active run, a log page, held fires, a token and a result.
-pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 7;
+/// Cached reads of a definition, an active run, a log page, held fires, paused starts, a token and a result.
+pub(crate) const TRIGGER_STATEMENT_CAPACITY: usize = 9;
 
 /// Services a trigger uses after recovery, shared with the workflow engine.
 pub struct TriggerServices {
@@ -81,6 +83,8 @@ pub(crate) struct FireReceipt {
 /// Controls handed to the method registry and daemon startup.
 #[derive(Clone)]
 pub struct WorkflowTriggers {
+    /// The workflow screen and the trigger worker see the same committed session events.
+    pub(crate) followers: Arc<SessionEventFollowers>,
     commands: mpsc::Sender<Command>,
     listener: watch::Receiver<Option<WorkflowWebhookListenerReadResponse>>,
     configured_port: Arc<dyn Fn() -> Port + Send + Sync>,
@@ -156,6 +160,7 @@ impl WorkflowTriggers {
         let ready = Arc::new(Notify::new());
         let (sessions, mut attached) = watch::channel(None);
         let handle = Self {
+            followers: Arc::clone(&services.followers),
             commands: commands.clone(),
             listener,
             configured_port: Arc::new(move || port_of(&configured.borrow())),
@@ -277,9 +282,17 @@ impl Worker {
         self.events.notify_one();
         self.chains.notify_one();
         let mut comparisons = tokio::task::JoinSet::new();
+        let starts = Arc::clone(&self.services.engine.starts);
         loop {
             tokio::select! {
                 () = self.stop.cancelled() => break,
+                position = starts.ready_fire() => {
+                    if let Err(error) = self.release_start(position).await {
+                        tracing::error!(%error,"a paused trigger could not resume");
+                        starts.set(true);
+                        self.reconcile().await;
+                    }
+                }
                 command = commands.recv() => match command {
                     Some(Command::Enable(request,reply)) => {
                         let answer = self.enable(request).await;
@@ -334,9 +347,12 @@ impl Worker {
                 .disarm(definition_id)
                 .await
                 .map_err(HandlerError::Internal)?;
-            self.armed.remove(&definition_id);
+            self.withdraw(definition_id);
         }
         self.reschedule();
+        self.refresh_starts()
+            .await
+            .map_err(HandlerError::Internal)?;
         Ok(WorkflowEnabledUpdateResponse {
             definition_id,
             enabled,
@@ -352,7 +368,15 @@ impl Worker {
                 return;
             }
         };
-        self.armed.retain(|id, _| definitions.contains_key(id));
+        let removed: Vec<_> = self
+            .armed
+            .keys()
+            .filter(|id| !definitions.contains_key(*id))
+            .copied()
+            .collect();
+        for id in removed {
+            self.withdraw(id);
+        }
         for (id, definition) in definitions {
             if self.stop.is_cancelled() {
                 break;
@@ -360,21 +384,46 @@ impl Worker {
             if definition.kind == WorkflowTriggerKind::Schedule
                 && schedule::is_off(&definition.node.params)
             {
-                self.armed.remove(&id);
-                if let Err(error) = self.services.disarm(id).await {
-                    tracing::error!(%id,%error,"a schedule could not turn off");
-                }
+                self.disable(id).await;
                 continue;
             }
             if let Err(error) = self.arm(definition).await {
-                self.armed.remove(&id);
                 tracing::error!(%id,%error,"a workflow could not rearm");
-                if let Err(error) = self.services.disarm(id).await {
-                    tracing::error!(%id,%error,"a workflow could not disarm");
-                }
+                self.disable(id).await;
             }
         }
         self.reschedule();
+        if let Err(error) = self.refresh_starts().await {
+            self.services.engine.starts.set(true);
+            tracing::error!(%error,"could not recover the paused workflow starts");
+        }
+    }
+
+    async fn disable(&mut self, id: WorkflowDefinitionId) {
+        match self.services.disarm(id).await {
+            Ok(()) => self.withdraw(id),
+            Err(error) => {
+                self.armed.remove(&id);
+                tracing::error!(%id,%error,"a workflow could not disarm");
+            }
+        }
+    }
+
+    fn withdraw(&mut self, id: WorkflowDefinitionId) {
+        let changes = &self.services.engine.definitions.changes_for_clients;
+        if let Some(armed) = self.armed.remove(&id)
+            && let Some(at) = armed.definition.next
+        {
+            changes.schedule(
+                id,
+                &armed.definition.node.id,
+                WorkflowScheduleChange::Disarmed,
+                at,
+                None,
+            );
+        } else {
+            changes.definition(id);
+        }
     }
 
     async fn arm(&mut self, mut definition: Definition) -> Result<(), HandlerError> {
@@ -453,6 +502,24 @@ impl Worker {
             .save_arm(&definition, session)
             .await
             .map_err(HandlerError::Internal)?;
+        if self.armed.get(&id).is_some_and(|previous| {
+            previous.schedule.is_some()
+                && (schedule.is_none() || previous.definition.node.id != node.id)
+        }) {
+            self.withdraw(id);
+        }
+        let changes = &self.services.engine.definitions.changes_for_clients;
+        if let Some(at) = &definition.next {
+            changes.schedule(
+                id,
+                &node.id,
+                WorkflowScheduleChange::Armed,
+                at.clone(),
+                Some(at.clone()),
+            );
+        } else {
+            changes.definition(id);
+        }
         self.armed.insert(
             id,
             Armed {

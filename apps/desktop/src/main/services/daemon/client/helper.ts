@@ -48,6 +48,7 @@ import type {
 import type { FilePathRef } from "#shared/preload-api.js";
 
 import type { ClientHelperAddon, ClientHelperDaemonClient } from "./addon.js";
+import { PageRequests } from "./page-requests.js";
 import { ConnectionShells, type FlowTelling } from "./connection-shells.js";
 import type {
   ClientHelperLinkState,
@@ -180,6 +181,9 @@ class ClientHelper {
   /** Counts connects and closes, so a state the addon reports for a closed link is not told. */
   #linkGeneration = 0;
   readonly #asks = new Map<number, (answer: FilePathAnswer) => void>();
+  readonly #pageRequests = new PageRequests((request) => {
+    this.#parentPort.postMessage(request);
+  });
   #nextAskId = 0;
   #nextAddonCallId = 0;
   readonly #shells = new ConnectionShells<Channel>((update, telling) => {
@@ -203,6 +207,9 @@ class ClientHelper {
     ports: readonly ClientHelperWindowPort[],
   ): void {
     switch (message.kind) {
+      case "page.answered":
+        this.#pageRequests.settle(message);
+        return;
       case "link.connect":
         this.#startConnect(message.presentsToken, message.waitsForStart);
         return;
@@ -285,6 +292,7 @@ class ClientHelper {
       this.#settleLink({ error });
       return;
     }
+    this.#pageRequests.register(connected.client, isCurrent);
     this.#parentPort.postMessage({
       kind: "link.connected",
       // The addon answers the daemon's handshake answer with every client.
@@ -303,6 +311,7 @@ class ClientHelper {
       case "reconnecting":
       case "silent":
       case "down":
+        this.#pageRequests.close();
         this.#shells.forgetConnection();
         return;
       case "open":
@@ -353,6 +362,7 @@ class ClientHelper {
    * dropped, and later requests fail until the next connect.
    */
   async #closeLink(): Promise<void> {
+    this.#pageRequests.close();
     const outcome = this.#linkOutcome;
     if (this.#isConnecting) {
       this.#isConnecting = false;

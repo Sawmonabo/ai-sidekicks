@@ -20,6 +20,7 @@ export const WHEN_CLAUSE_KEYS = [
   "onSettings",
   "transcriptHoldsRunGroup",
   "paneFocused",
+  "previewFocused",
   "commandCanMoveToBackground",
   "canInitializeGit",
 ] as const;

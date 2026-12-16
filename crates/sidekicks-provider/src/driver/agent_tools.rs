@@ -21,6 +21,15 @@ pub enum AgentToolLoading {
     EntryPerLoading,
 }
 
+/// How a provider picks up a changed list of tools.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AgentToolChanges {
+    /// Lists again on notification, including tools a page makes available mid-turn.
+    Relist,
+    /// Keeps the list until its conversation reopens, using fixed tools to access page tools.
+    Reopen,
+}
+
 /// Where a provider takes the shared rules of the daemon's tools.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AgentToolInstructions {

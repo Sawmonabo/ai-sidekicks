@@ -316,6 +316,7 @@ fn insert_completed_session(
         first_words: message_first_words(first_message, &[AttachmentKind::Image]),
         origin: None,
         answers_question_id: None,
+        answer_pages: None,
         plan_message: None,
         cloud_task: None,
     });

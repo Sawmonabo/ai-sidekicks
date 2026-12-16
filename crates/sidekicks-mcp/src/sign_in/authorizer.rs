@@ -30,14 +30,6 @@
 //!   tried once more with a fresh proof, then fails the request with the sign-in kept, as a
 //!   network failure or a 5xx does.
 
-#![cfg_attr(
-    not(test),
-    expect(
-        dead_code,
-        reason = "the fronted route builds an authorizer for each signed-in server's connection"
-    )
-)]
-
 use std::sync::{Arc, Mutex, Weak};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -160,6 +152,44 @@ struct RenewingManager {
     manager: AuthorizationManager,
     /// The sign-in the manager's client and the OAuth client's key slot were last set from.
     configured_for: Weak<HeldSignIn>,
+}
+
+impl crate::sign_in::service::SignInService {
+    /// The address identity and request headers for a session connection. An explicit
+    /// authorization header from the provider takes precedence over an app sign-in.
+    pub(crate) async fn connection_authorizer(
+        &self,
+        address: &McpServerAddress,
+        has_authorization: bool,
+    ) -> Result<
+        (ServerAddressDigest, Arc<dyn McpRequestAuthorizer>),
+        Box<dyn std::error::Error + Send + Sync>,
+    > {
+        let digest = self.custody.digest(address).await?;
+        if !has_authorization
+            && let Some(held) = self
+                .custody
+                .credential_store(&digest, address)
+                .held()
+                .await?
+        {
+            let client = Arc::new(self.pools.server_client(address));
+            let metadata =
+                crate::sign_in::sign_out::revocation::held_metadata(&client, address, &held)
+                    .await?;
+            let authorizer = SignInAuthorizer::new(
+                &self.custody,
+                &self.pools,
+                address,
+                metadata,
+                Arc::clone(&self.owner_client_secrets),
+                self.revocations.token().clone(),
+            )
+            .await?;
+            return Ok((digest, Arc::new(authorizer)));
+        }
+        Ok((digest, Arc::new(crate::client::http::NoAuthorization)))
+    }
 }
 
 impl SignInAuthorizer {

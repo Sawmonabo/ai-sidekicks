@@ -1,6 +1,7 @@
 //! Session methods served on the socket.
 
 pub(crate) mod attachments;
+pub(crate) mod budget;
 pub(crate) mod changes;
 pub(crate) mod context;
 pub(crate) mod controls;
@@ -12,6 +13,7 @@ pub(crate) mod fork;
 pub(crate) mod goal;
 pub(crate) mod group;
 pub(crate) mod import;
+pub(crate) mod limits;
 pub(crate) mod links;
 pub(crate) mod list;
 pub(crate) mod max_steps;

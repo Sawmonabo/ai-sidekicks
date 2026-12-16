@@ -301,9 +301,12 @@ fn settlement_json(settlement: &StepSettlement) -> Value {
         StepSettlement::Completed {
             outputs,
             cost,
-            log_lines,
-            run_variables,
-            ..
+            records:
+                crate::kinds::records::StepRecords {
+                    log_lines,
+                    run_variables,
+                    ..
+                },
         } => {
             let run_variables: Map<String, Value> = run_variables
                 .iter()

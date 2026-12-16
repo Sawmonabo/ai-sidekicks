@@ -190,6 +190,7 @@ mod tests {
     }
 
     impl SpawnInProcessToolServers for Server {
+        fn refresh_browser_tools(&self) {}
         fn server_names(&self) -> Vec<String> {
             vec!["sidekicks".to_owned()]
         }

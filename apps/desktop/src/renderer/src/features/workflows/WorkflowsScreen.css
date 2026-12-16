@@ -275,21 +275,6 @@
   align-items: center;
 }
 
-/* An ask's question stands over its one line, both left of its buttons. */
-.meridian-workflows-runs__confirm-ask,
-.meridian-workflow-run__chain-ask {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-1);
-}
-
-.meridian-workflows-runs__confirm-question,
-.meridian-workflow-run__chain-ask-question {
-  margin: 0;
-  font-weight: 600;
-  color: var(--meridian-text);
-}
-
 .meridian-workflows-runs__no-match p {
   margin: 0;
   font-size: var(--meridian-text-sm);
@@ -410,29 +395,6 @@
   color: var(--meridian-text);
 }
 
-/* The chain's question on its first run's page, between the header and the graph. */
-.meridian-workflow-run__chain-question {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--meridian-space-2) var(--meridian-space-3);
-  align-items: center;
-  padding: var(--meridian-space-2) var(--meridian-space-3);
-  border: 1px solid var(--meridian-edge);
-  border-radius: var(--meridian-radius-sm);
-}
-
-.meridian-workflow-run__chain-sentence,
-.meridian-workflow-run__chain-receipt {
-  margin: 0;
-  font-size: var(--meridian-text-sm);
-  color: var(--meridian-text);
-}
-
-.meridian-workflow-run__chain-answers {
-  display: flex;
-  gap: var(--meridian-space-2);
-}
-
 .meridian-workflow-run__live {
   display: flex;
   flex-wrap: wrap;
@@ -523,27 +485,6 @@
 }
 
 .meridian-workflow-step__receipt {
-  margin: 0;
-  font-size: var(--meridian-text-sm);
-  color: var(--meridian-text);
-}
-
-.meridian-workflow-step__answer,
-.meridian-workflow-step__acts,
-.meridian-workflow-step__views {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--meridian-space-2);
-  align-items: flex-start;
-}
-
-.meridian-workflow-step__form {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-3);
-}
-
-.meridian-workflow-step__prompt {
   margin: 0;
   font-size: var(--meridian-text-sm);
   color: var(--meridian-text);

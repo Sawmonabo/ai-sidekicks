@@ -330,8 +330,8 @@ pub enum ProviderAccountUsageGrouping {
     Model,
 }
 
-/// Reads tokens and spend per account from the per-turn records; a subscription account's tokens
-/// are priced at the provider's published per-token rates.
+/// Reads each account's tokens and committed charges, including late reports on a plan.
+/// The sign-in labels the amount. Only the driver chooses the applicable rate or provider figure.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]

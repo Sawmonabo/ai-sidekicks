@@ -9,6 +9,7 @@
 
 import { classifyTranscriptRow } from "../rows/kind.js";
 import { toolRowHeadingOf, toolRowHeadingText } from "../rows/tool-heading.js";
+import { questionText } from "#renderer/store/session/events/question-reading.js";
 import { userMessageTextOf } from "../rows/user-message.js";
 import { systemMessageLinesOf, type SystemMessageReading } from "../system-messages/classifier.js";
 import { rowGrowthOf } from "../window/row-positions.js";
@@ -289,6 +290,8 @@ function drawnTextOf(
     return systemMessageLinesOf(systemMessage, openedSummaryRowIds.has(row.id)).join("\n");
   }
   switch (classifyTranscriptRow(row)?.kind) {
+    case "question":
+      return questionText(row);
     case "user-message":
       return userMessageTextOf(row);
     case "tool-call":

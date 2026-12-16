@@ -202,6 +202,59 @@ pub(crate) struct CodexSessionEstablishment {
 }
 
 impl CodexSessionRecord {
+    /// A changed switch requires a fresh listing on the conversation's existing routes.
+    pub(crate) fn needs_browser_reopen(&self) -> bool {
+        self.daemon_tool_servers
+            .as_ref()
+            .and_then(|servers| servers.route().browser.as_deref())
+            .is_some_and(
+                sidekicks_provider::port::tool_server_route::BrowserToolSwitch::needs_reopen,
+            )
+    }
+
+    /// Reloads this idle conversation in place with its complete settings. The driver holds
+    /// the session's slot until the listing succeeds or a subsequent turn must try again.
+    pub(crate) async fn reopen_browser_tools(
+        &mut self,
+        services: &CodexServiceRegistry,
+    ) -> Result<(), CodexError> {
+        let switch = self
+            .daemon_tool_servers
+            .as_ref()
+            .and_then(|servers| servers.route().browser.clone())
+            .expect("only a conversation with browser tools can owe a reopen");
+        let connection = self.service.connection()?;
+        let started = tokio::time::Instant::now();
+        let _claim = self.service.begin_thread_claim();
+        switch.begin_reopen();
+        super::slots::request_unsubscribe(&connection, &self.thread_id).await?;
+        let deadline = started + crate::service::supervisor::CODEX_UNLOAD_TIMEOUT;
+        if !self.service.await_unloaded(&self.thread_id, deadline).await {
+            return Err(CodexError::Transport {
+                detail: "Codex did not release the conversation to reload browser tools."
+                    .to_owned(),
+                cause: None,
+            });
+        }
+        let (_, fallback) = CodexSessionEstablishment::request_resume_with_settings(
+            services,
+            self,
+            &self.thread_settings,
+            &self.service,
+            &connection,
+            self.daemon_tool_servers.as_ref(),
+            ResumeKind::Held,
+        )
+        .await?;
+        self.note_resumed_profile(fallback, false);
+        switch.finish_reopen();
+        tracing::debug!(
+            elapsed_ms = started.elapsed().as_millis(),
+            "Codex reopened the conversation for browser tools"
+        );
+        Ok(())
+    }
+
     // A loaded thread can report its old profile. Keep it visible until the fork, without
     // storing it as a new choice that could widen the session's requested level.
     fn note_resumed_profile(&mut self, fallback: Option<CodexProfileFallback>, was_loaded: bool) {
@@ -616,7 +669,7 @@ impl CodexSessionEstablishment {
     // conversation does not list the daemon's hook rows trusted, which lets go of the conversation
     // unless the session already held it.
     async fn request_resume_with_settings(
-        &self,
+        services: &CodexServiceRegistry,
         record: &CodexSessionRecord,
         settings: &CodexThreadSettings,
         service: &CodexService,
@@ -635,7 +688,6 @@ impl CodexSessionEstablishment {
         let service_tier =
             compose_codex_service_tier(output_speed.as_deref()).map(CodexServiceTierChange);
         let route = tool_servers.map(CodexDaemonToolServers::route);
-        let services = &*self.dependencies.services;
         let thread_id = record.thread_id.as_str();
         let reply = send_with_stale_name_resend(
             connection,

@@ -32,11 +32,12 @@ use tokio::task::JoinError;
 use crate::git::GITLINK_MODE;
 use crate::git::process::{GitCall, GitError, GitRunner, in_folder, strip_line_end};
 use crate::git::turn_snapshot::capture::{
-    CORE_FSYNC_PIN, CORE_SPARSE_CHECKOUT_KEY, INDEX_COPY_GUARDS, LARGE_FILE_BYTES,
-    LEFT_OUT_PATHS_TRAILER, LargeFile, ObjectFormat, SKIPPED_EMBEDDED_REPOSITORIES_TRAILER,
-    SNAPSHOT_IDENTITY_EMAIL, SNAPSHOT_IDENTITY_NAME, SPARSE_BOUNDARY_PATHS_TRAILER,
-    SPARSE_SEED_INDEX_LOCK_ATTEMPTS, SPARSE_SEED_INDEX_LOCK_RETRY_DELAY, SizePartition,
-    SparseListingPartition, UnreadPath, UnrecognizedObjectFormat, join_nul_terminated_listing,
+    CAPTURE_TIME_TRAILER, CORE_FSYNC_PIN, CORE_SPARSE_CHECKOUT_KEY, INDEX_COPY_GUARDS,
+    LARGE_FILE_BYTES, LEFT_OUT_PATHS_TRAILER, LargeFile, ObjectFormat,
+    SKIPPED_EMBEDDED_REPOSITORIES_TRAILER, SNAPSHOT_IDENTITY_EMAIL, SNAPSHOT_IDENTITY_NAME,
+    SPARSE_BOUNDARY_PATHS_TRAILER, SPARSE_SEED_INDEX_LOCK_ATTEMPTS,
+    SPARSE_SEED_INDEX_LOCK_RETRY_DELAY, SizePartition, SparseListingPartition, UnreadPath,
+    UnrecognizedObjectFormat, WORKFLOW_RUN_SNAPSHOT_SUBJECT, join_nul_terminated_listing,
     split_nul_terminated_listing_bytes, to_raw_git_date,
 };
 use crate::git::turn_snapshot::capture_folder::{
@@ -487,12 +488,18 @@ impl SnapshotCheckout<'_> {
         let arguments = self.write_in_checkout(&commit);
         // Over standard input, not `-m`: the path trailers are unbounded and an argument list is
         // not.
-        let message = compose_snapshot_message(
+        let mut message = compose_snapshot_message(
             subject,
             skipped_embedded_repositories,
             sparse_boundary_paths,
             left_out_paths,
         );
+        if subject == WORKFLOW_RUN_SNAPSHOT_SUBJECT {
+            message.push('\n');
+            message.push_str(CAPTURE_TIME_TRAILER);
+            message.push_str(&captured_at.to_string());
+            message.push('\n');
+        }
         let call = self
             .writing_capture_objects(GitCall::write(arguments))
             .with_environment("GIT_AUTHOR_NAME", SNAPSHOT_IDENTITY_NAME)

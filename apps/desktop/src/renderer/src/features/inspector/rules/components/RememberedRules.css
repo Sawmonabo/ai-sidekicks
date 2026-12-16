@@ -1,9 +1,5 @@
-/* The remembered rules' sheet. Revoke and cancel wear the shared action button from
-   `styles/action-buttons.css`. */
-
 .meridian-remembered-rules__list {
-  display: flex;
-  flex-direction: column;
+  display: grid;
   gap: var(--meridian-space-2);
   margin: 0;
   padding: 0;
@@ -11,32 +7,21 @@
 }
 
 .meridian-remembered-rules__row {
-  display: flex;
-  flex-direction: column;
-  gap: var(--meridian-space-1);
-  padding: var(--meridian-space-2);
-  background: var(--meridian-surface-raised);
-  border: 1px solid var(--meridian-edge);
-  border-radius: var(--meridian-radius-sm);
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--meridian-space-1) var(--meridian-space-2);
+  align-items: baseline;
 }
 
-.meridian-remembered-rules__line,
-.meridian-remembered-rules__confirm {
+.meridian-remembered-rules__line {
   display: flex;
   flex-wrap: wrap;
-  gap: var(--meridian-space-2);
-  align-items: center;
-  min-width: 0;
+  gap: var(--meridian-space-1);
+  align-items: baseline;
 }
 
-.meridian-remembered-rules__confirm-copy {
-  margin: 0;
+.meridian-remembered-rules__timing {
+  grid-column: 1 / -1;
   color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-xs);
-}
-
-.meridian-remembered-rules__unreadable {
-  margin: 0;
-  color: var(--meridian-amber-text);
   font-size: var(--meridian-text-xs);
 }

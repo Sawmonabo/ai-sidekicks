@@ -6,6 +6,7 @@
 // terminal event: the answer lands as the person's own turn and the card closes when the
 // question's attention entry resolves.
 
+import type { QuestionAskedPayload } from "@ai-sidekicks/contracts/question";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { type Refusal } from "#renderer/lib/refusal/contract.js";
 import type { RunId } from "@ai-sidekicks/contracts/run/id";
@@ -49,4 +50,17 @@ export function readQuestion(row: ProjectedTranscriptRow): QuestionReading | und
   }
   // Only the `run` arm carries an attribution, so narrow on `kind` rather than the payload.
   return { questionId, runId: row.kind === "run" ? row.runId : undefined };
+}
+
+/** A visible asynchronous question's own words and options, for find and copy. */
+export function questionText(row: ProjectedTranscriptRow): string {
+  const asked = projectedPayload(row) as unknown as QuestionAskedPayload;
+  return asked.questions
+    .flatMap((prompt) => [prompt.text, ...prompt.options.map((option) => option.label)])
+    .join("\n");
+}
+
+/** Keep multiline prompts quoted when a question becomes part of an ordinary message. */
+export function quotedQuestion(prompt: string): string {
+  return "> " + prompt.replaceAll("\n", "\n> ") + "\n\n";
 }

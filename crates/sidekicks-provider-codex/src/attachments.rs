@@ -42,8 +42,8 @@ pub(crate) async fn resolve_codex_turn_message(
 }
 
 /// The input items of the person's messages, in send order: each message's words as a text item,
-/// where it has words, then an item per picked skill in the order picked, then an item per staged
-/// file in staging order.
+/// where it has words, then an item per picked skill in the order picked, then files in staging
+/// order, each marked image followed by its annotation text.
 pub(crate) fn compose_codex_message_input(messages: &[CodexTurnMessage]) -> Vec<UserInput> {
     messages
         .iter()
@@ -61,7 +61,13 @@ pub(crate) fn compose_codex_message_input(messages: &[CodexTurnMessage]) -> Vec<
                             type_: SkillUserInputType::Skill,
                         }),
                 )
-                .chain(message.attachments.iter().map(compose_attachment_input))
+                .chain(message.attachments.iter().flat_map(|attachment| {
+                    std::iter::once(compose_attachment_input(attachment)).chain(
+                        attachment
+                            .marks_text()
+                            .map(|text| compose_codex_text_input(text.to_owned())),
+                    )
+                }))
         })
         .collect()
 }

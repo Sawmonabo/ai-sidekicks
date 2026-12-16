@@ -7,6 +7,8 @@
 //! bundle.
 
 pub mod artifacts;
+pub mod attached;
+pub mod browser;
 #[cfg(test)]
 pub(crate) mod kept_payloads;
 #[cfg(test)]
@@ -53,10 +55,18 @@ use sidekicks_contracts::workflow::run::step::record::{
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
+use self::attached::AgentStepScope;
 pub use crate::kinds::step_context::step_timeout_error;
 pub use crate::kinds::uncoded_step_error;
 use crate::runs::step_action::StepActionApproval;
 use crate::secrets::redaction::RunRedaction;
+
+/// Keeps redirect handling in the workflow step, where a new origin drops private headers.
+pub fn step_http_client() -> Result<reqwest::Client, reqwest::Error> {
+    sidekicks_std::outbound_http::outbound_client_builder(1)
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+}
 
 /// Why a port's call failed, as its implementer reports it.
 pub type PortError = Box<dyn Error + Send + Sync>;
@@ -99,6 +109,8 @@ pub struct EnginePorts {
     pub file_writes: super::files::WorkflowFileWrites,
     /// Compares the checkout around work performed by another process.
     pub process_captures: Arc<dyn ProcessCaptures>,
+    /// Calls tools through the session's MCP connections.
+    pub tool_calls: Arc<dyn tool_call::StepToolCaller>,
     /// The memory gate a script or quick Code step waits at.
     pub admission: Arc<dyn StepAdmission>,
     /// Starts and reattaches the agent runs agent steps make.
@@ -249,6 +261,7 @@ pub trait AgentStepRunner: Send + Sync {
     fn run(
         &self,
         request: AgentStepRequest,
+        scope: AgentStepScope,
     ) -> BoxFuture<'_, Result<Box<dyn AgentStepRun>, PortError>>;
 
     /// The run `step` made before a restart, which the queue's recovery starts again; `None` where
@@ -256,6 +269,7 @@ pub trait AgentStepRunner: Send + Sync {
     fn reattach<'call>(
         &'call self,
         step: &'call WorkflowStepKey,
+        scope: AgentStepScope,
     ) -> BoxFuture<'call, Result<Option<Box<dyn AgentStepRun>>, PortError>>;
 }
 
@@ -292,8 +306,45 @@ pub enum StepCommand {
         /// Each expression's string value in source order.
         fills: Vec<SecretString>,
     },
+    /// A Git write checked as a command, with arguments kept separate for launch.
+    Git(ApprovedGitWrite),
     /// A program checked before installing the packages it needs.
     Program(ApprovedProgram),
+}
+
+/// One Git operation approved for the checkout named in its arguments.
+pub struct ApprovedGitWrite {
+    /// The Git runner whose executable and environment rules apply to this write.
+    pub(crate) git: sidekicks_workspace::git::process::GitRunner,
+    /// Arguments passed directly to the executable, including the working folder.
+    pub(crate) arguments: Vec<OsString>,
+}
+
+impl ApprovedGitWrite {
+    /// Consumes the approval to prepare a single launch in the step's environment.
+    pub async fn prepare(
+        self,
+        environment: &mut Vec<(String, String)>,
+    ) -> Result<Vec<OsString>, PortError> {
+        let mut variables = std::mem::take(environment)
+            .into_iter()
+            .map(|(name, value)| (OsString::from(name), OsString::from(value)))
+            .collect();
+        let argv = self
+            .git
+            .prepare_write(self.arguments, &mut variables)
+            .await?;
+        for (name, value) in variables {
+            environment.push((
+                name.into_string()
+                    .map_err(|_| "Invalid Git environment name.")?,
+                value
+                    .into_string()
+                    .map_err(|_| "Invalid Git environment value.")?,
+            ));
+        }
+        Ok(argv)
+    }
 }
 
 /// A program and its own scratch directory after the run's action check.
@@ -609,6 +660,7 @@ impl AgentStepRunner for RefusingPorts {
     fn run(
         &self,
         _request: AgentStepRequest,
+        _scope: AgentStepScope,
     ) -> BoxFuture<'_, Result<Box<dyn AgentStepRun>, PortError>> {
         Box::pin(async { Err(REFUSED_PORT_CALL.into()) })
     }
@@ -616,6 +668,7 @@ impl AgentStepRunner for RefusingPorts {
     fn reattach<'call>(
         &'call self,
         _step: &'call WorkflowStepKey,
+        _scope: AgentStepScope,
     ) -> BoxFuture<'call, Result<Option<Box<dyn AgentStepRun>>, PortError>> {
         Box::pin(async { Err(REFUSED_PORT_CALL.into()) })
     }
@@ -818,6 +871,7 @@ pub(crate) fn refusing_engine_ports() -> EnginePorts {
     EnginePorts {
         file_writes: super::files::WorkflowFileWrites::default(),
         process_captures: Arc::clone(&ports) as Arc<dyn ProcessCaptures>,
+        tool_calls: Arc::clone(&ports) as Arc<dyn tool_call::StepToolCaller>,
         admission: Arc::clone(&ports) as Arc<dyn StepAdmission>,
         agent_steps: Arc::clone(&ports) as Arc<dyn AgentStepRunner>,
         processes: Arc::clone(&ports) as Arc<dyn StepProcessLauncher>,

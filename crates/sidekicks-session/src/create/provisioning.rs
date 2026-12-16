@@ -246,6 +246,8 @@ pub(crate) struct SessionToFinish {
     pub(crate) provider_account_id: ProviderAccountId,
     /// Where in the mount it works, `None` at the mount's root.
     pub(crate) directory: Option<FilesystemPath>,
+    /// Whether falling back to the mount's root would put the session on the wrong checkout.
+    pub(crate) directory_required: bool,
 }
 
 /// One session a stopped create's finish, or one chat workspace's removal, could not complete.
@@ -350,8 +352,8 @@ impl SessionCreation {
     }
 
     /// Binds the session in the folder its create recorded, or at its mount's root when it
-    /// recorded none or the bind refuses the folder `repoMount.outsideTrustEnvelope`, as it
-    /// refuses a folder no longer a live tree of the mount; answers the mount's root, or `None`
+    /// recorded none or the bind refuses an optional folder `repoMount.outsideTrustEnvelope`, as it
+    /// refuses a folder no longer a live tree of the mount. Answers the bound folder or `None`
     /// with nothing bound while its project is still cloning. Fails with
     /// [`SessionCreateError::ChatWithoutMount`] for a chat holding no managed folder, refuses
     /// `repoMount.notFound` for a project with no attached folder, and fails as the bind does, a
@@ -381,6 +383,7 @@ impl SessionCreation {
             Ok(_) => {}
             Err(WorkspaceServiceError::Refused(refusal))
                 if request.directory.is_some()
+                    && !session.directory_required
                     && refusal.code == RefusalCode::RepoMountOutsideTrustEnvelope =>
             {
                 request.directory = None;
@@ -388,7 +391,9 @@ impl SessionCreation {
             }
             Err(error) => return Err(error.into()),
         }
-        Ok(Some(working_folder))
+        Ok(Some(request.directory.map_or(working_folder, |path| {
+            PathBuf::from(path.as_str())
+        })))
     }
 
     /// Sets the session active at `level` and `mode`, placed in the group it asked for, with

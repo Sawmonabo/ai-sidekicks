@@ -2,8 +2,6 @@
 //! they come, a per-item kind's calls one item at a time, going on past a failing call where the
 //! node's `onError` does, and the settlement the answer becomes.
 
-use std::collections::BTreeMap;
-
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::workflow::definition::document::{WorkflowNode, WorkflowNodeOnError};
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
@@ -14,6 +12,7 @@ use crate::engine::tick::node_settings::{
 };
 use crate::engine::tick::step_failure::{passed_on_outputs, step_retry};
 use crate::engine::tick::{StepReportKind, StepSettlement};
+use crate::kinds::records::StepRecords;
 use crate::kinds::step_context::StepContext;
 use crate::kinds::{NodeKind, StepFailure, StepOutcome, uncoded_step_error};
 
@@ -32,45 +31,27 @@ impl StepDispatch {
         let main_input_lengths = main_input_lengths(&kind.spec, &inputs);
         let captures_process = matches!(
             node.kind.0.as_str(),
-            "developer.shell" | "developer.git" | "developer.runTests" | "developer.mcpTool"
+            "developer.shell" | "developer.git" | "developer.runTests"
         ) || crate::kinds::code::Program::of(node).is_some();
-        let mut uncovered = None;
-        let finish = if captures_process {
-            let run_id = context.step.workflow_run_id;
-            match self
-                .ports
-                .process_captures
-                .begin(
-                    context.session_id,
-                    context.step.clone(),
-                    self.ports.file_writes.clone(),
-                )
-                .await
-            {
-                Ok(finish) => Some(finish),
-                Err(error) => {
-                    context.write_log(&format!("File tracking failed. {error}"));
-                    // Without a baseline, attribute any contemporaneous change conservatively.
-                    uncovered = Some(self.ports.file_writes.step_process(run_id, None));
-                    None
-                }
+        let execution = async move {
+            let work = execute(node, kind, context, inputs);
+            if captures_process {
+                context.capture_process(work).await
+            } else {
+                work.await
             }
-        } else {
-            None
         };
-        let execution = execute(node, kind, context, inputs);
         tokio::pin!(execution);
-        let mut log_lines = Vec::new();
-        let mut run_variables = BTreeMap::new();
+        let mut recorded = StepRecords::default();
         let mut is_reporting = true;
         let answer = loop {
             tokio::select! {
                 answer = &mut execution => break answer,
                 () = context.wait_for_records() => {
                     let records = context.take_records();
-                    log_lines.extend(records.log_lines);
-                    run_variables.extend(records.run_variables);
-                    if records.has_progressed && is_reporting {
+                    let progressed=records.has_progressed;
+                    recorded.extend(records);
+                    if progressed && is_reporting && !context.is_tool_call {
                         is_reporting = self
                             .report(&context.step, &context.cancel, StepReportKind::Progressed)
                             .await;
@@ -78,19 +59,15 @@ impl StepDispatch {
                 }
             }
         };
-        drop(uncovered);
-        if let Some(finish) = finish
-            && let Err(error) = finish().await
-        {
-            context.write_log(&format!("File tracking failed. {error}"));
-        }
         if let Err(error) = context.save_file_writes().await {
             context.write_log(&format!("Could not record the files for Review. {error}"));
         }
-        let records = context.finish_records();
-        log_lines.extend(records.log_lines);
-        run_variables.extend(records.run_variables);
-        if !is_reporting {
+        recorded.extend(context.finish_records());
+        if !is_reporting
+            || context
+                .is_stopping
+                .load(std::sync::atomic::Ordering::Relaxed)
+        {
             return None;
         }
         if context.cancel.is_cancelled() {
@@ -101,40 +78,39 @@ impl StepDispatch {
         }
         let fill = |failure| fill_step_failure(failure, &node.id, &context.redaction);
         let completed =
-            |mut outputs: Vec<Vec<WorkflowItem>>, publication, log_lines, run_variables| {
+            |mut outputs: Vec<Vec<WorkflowItem>>, publication, recorded: StepRecords| {
                 shape_outputs(node, &main_input_lengths, &mut outputs);
                 scrub_outputs(&mut outputs, &context.redaction);
                 StepSettlement::Completed {
                     outputs,
                     cost: None,
                     publication,
-                    log_lines,
-                    run_variables,
+                    records: recorded,
                 }
             };
         Some(match answer {
-            Ok(StepOutcome::Outputs(outputs)) => completed(outputs, None, log_lines, run_variables),
+            Ok(StepOutcome::Outputs(outputs)) => completed(outputs, None, recorded),
             Ok(StepOutcome::Publication {
                 outputs,
                 publication,
-            }) => completed(outputs, Some(publication), log_lines, run_variables),
+            }) => completed(outputs, Some(publication), recorded),
             Ok(StepOutcome::ChainHeld) => StepSettlement::ChainHeld,
             Ok(StepOutcome::Timer(at)) => StepSettlement::Timer(at),
             Ok(StepOutcome::PersonWait(wait)) => StepSettlement::PersonWait {
                 wait,
                 admission: context.admission.clone(),
-                log_lines,
+                log_lines: recorded.log_lines,
             },
             Ok(StepOutcome::AgentRun(_request)) => StepSettlement::Failed {
                 failure: fill(StepFailure::Failed(Box::new(uncoded_step_error(format!(
                     "the kind {} asked for an agent run, which only an agent step starts",
                     kind.spec.kind.0.as_str()
                 ))))),
-                log_lines,
+                log_lines: recorded.log_lines,
             },
             Err(failure) => StepSettlement::Failed {
                 failure: fill(failure),
-                log_lines,
+                log_lines: recorded.log_lines,
             },
         })
     }
@@ -163,6 +139,9 @@ pub(super) async fn execute(
     let main_input = main_inputs(&kind.spec, inputs).next().unwrap_or_default();
     let mut calls = Vec::new();
     for (call_index, call_inputs) in per_item_calls(main_input).into_iter().enumerate() {
+        if context.cancel.is_cancelled() {
+            break;
+        }
         context.begin_item_call(call_index);
         // Kept only where a failing call may go on, since only then are its items passed on.
         let kept_inputs = can_go_on.then(|| call_inputs.clone());

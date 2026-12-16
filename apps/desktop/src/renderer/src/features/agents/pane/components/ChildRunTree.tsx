@@ -343,6 +343,9 @@ function ChildRunRow(props: {
             {inBackground ? <BackgroundMark>{activityLine}</BackgroundMark> : activityLine}
           </span>
         )}
+        {head.stopTrigger === "tokenLimit" ? (
+          <span className="meridian-child-runs__result">stopped · token limit reached</span>
+        ) : null}
         {state === "failed" ? (
           <span className="meridian-child-runs__failed">
             {"✗ failed" + (failure === undefined ? "" : " · " + failure)}

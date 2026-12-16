@@ -5,8 +5,7 @@
 
 import { ComparisonChanges } from "./ComparisonChanges.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
-import { useWorkflowRunDiff } from "../hooks/useWorkflowRunDiff.js";
-import type { WorkflowRunDiffRequest } from "../workflow-run-read.js";
+import { useWorkflowRunDiff, type WorkflowRunDiffRequest } from "../hooks/useWorkflowRunDiff.js";
 
 /** The loading line of a run's Review, drawn once its read has run past the short delay. */
 export const RUN_DIFF_LOADING_TITLE = "Loading…";

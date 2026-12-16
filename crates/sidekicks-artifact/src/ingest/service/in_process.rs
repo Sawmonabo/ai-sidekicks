@@ -14,7 +14,7 @@ use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::BoundedText;
 
-use super::{ArtifactIngestService, SPOOL_FILE_MODE, file_name_metadata, remove_spool};
+use super::{ArtifactIngestService, SPOOL_FILE_MODE, remove_spool};
 use crate::id::mint_artifact_id;
 use crate::ingest::limits::COPY_BUFFER_BYTES;
 use crate::manifest_write::{
@@ -23,7 +23,8 @@ use crate::manifest_write::{
 use crate::payload_store::ContentHash;
 use crate::refusals::ArtifactError;
 use crate::validation::{
-    SpooledPayload, Utf8Check, keep_leading_bytes, normalize_file_name, validate_and_store,
+    SpooledPayload, Utf8Check, attachment_metadata, keep_leading_bytes, normalize_file_name,
+    validate_and_store,
 };
 
 /// What the daemon's own ingest came to, short of a fault of the daemon.
@@ -77,6 +78,7 @@ impl ArtifactIngestService {
         &self,
         session_id: SessionId,
         file_name: &str,
+        marks: Option<serde_json::Value>,
         size_bytes: u64,
         source: Box<dyn Read + Send>,
         refuse: impl FnOnce(&str, u64) -> Option<Refusal> + Send,
@@ -85,7 +87,16 @@ impl ArtifactIngestService {
         Refusal: Send,
     {
         check_artifact_owner(&self.reads, session_id, None).await?;
-        let file_name = normalize_file_name(file_name);
+        // A mark label contains the page's path, never a source file path.
+        let file_name = if marks.is_some() {
+            BoundedText::new(
+                sidekicks_std::text_cut::cut_to_code_points(file_name, FILE_PATH_MAX_LEN)
+                    .to_owned(),
+            )
+            .expect("a mark label is not empty")
+        } else {
+            normalize_file_name(file_name)
+        };
         // Held until the copy is stored or refused, which gives its place and room back.
         let _upload = self
             .admission
@@ -132,7 +143,7 @@ impl ArtifactIngestService {
                 .expect("an admitted copy is no larger than the free disk, a safe size"),
             media_type: String::new(),
             natural_size: None,
-            metadata: file_name_metadata(&file_name),
+            metadata: attachment_metadata(&file_name, marks),
             workspace_path: None,
             plan_id: None,
             created_at: manifest_created_at(self.clock.as_ref()),

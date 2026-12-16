@@ -52,5 +52,12 @@ export function PageTabStrip(props: PageTabStripProps): React.JSX.Element | null
 
 /** What a tab shows: the page's own title, then its host until the title arrives. */
 function tabLabel(page: PreviewPage): string {
-  return page.title.length > 0 ? page.title : page.host;
+  const name = page.title || page.host;
+  const url = URL.parse(page.address);
+  return url &&
+    ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname) &&
+    url.port &&
+    !name.endsWith(`:${url.port}`)
+    ? `${name}:${url.port}`
+    : name;
 }

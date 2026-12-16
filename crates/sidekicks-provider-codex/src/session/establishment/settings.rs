@@ -156,10 +156,24 @@ impl CodexSessionEstablishment {
                 credential_homes: &credential_homes,
             })
             .map_err(|error| config_error("environment", "the commands' environment", error))?;
-        let definitions = match request.subagent_policy {
-            Some(SubagentPolicy::Enabled { definitions, .. }) => definitions.as_slice(),
-            Some(SubagentPolicy::Disabled {}) | None => &[],
-        };
+        let enabled = sidekicks_provider::driver::agent_run::memory::agent_memory_enabled(
+            context.auto_memory,
+            &command_environment,
+        );
+        let mut subagent_policy = request.subagent_policy.cloned();
+        if let Some(policy) = &mut subagent_policy {
+            if enabled {
+                policy
+                    .enable_memory()
+                    .await
+                    .map_err(|error| config_error("memory", "the helpers' memory", error))?;
+            } else {
+                policy.disable_memory();
+            }
+        }
+        let definitions = subagent_policy
+            .as_ref()
+            .map_or(&[][..], SubagentPolicy::definitions);
         let helper_roles = write_codex_helper_roles(
             &dependencies.helper_roles_folder,
             request.session_id,
@@ -170,7 +184,7 @@ impl CodexSessionEstablishment {
         let mut agent_settings = request.agent_settings.cloned();
         if let Some(agent) = &mut agent_settings {
             agent
-                .apply_memory_switch(context.auto_memory != Some(false))
+                .apply_memory_switch(enabled)
                 .await
                 .map_err(|error| config_error("memory", "the agent's memory", error))?;
         }
@@ -202,7 +216,6 @@ impl CodexSessionEstablishment {
                 memory_folders: crate::agent_list::memory_folders(
                     agent_settings.as_ref(),
                     definitions,
-                    context.auto_memory,
                 ),
                 command_channel_folder: compose_codex_command_channel_folder(
                     &dependencies.command_channel_root,
@@ -211,7 +224,7 @@ impl CodexSessionEstablishment {
             },
             agent_settings,
             command_environment: command_environment.into(),
-            subagent_policy: request.subagent_policy.cloned(),
+            subagent_policy,
             helper_roles,
             tool_servers: request.tool_servers.map_or_default(<[_]>::to_vec),
             // The daemon's spawn context carries no instructions for a conversation.

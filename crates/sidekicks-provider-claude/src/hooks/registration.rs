@@ -244,14 +244,16 @@ fn compose_claude_agents(
                 definition.name.clone(),
                 ClaudeAgentDefinition {
                     description: definition.description.clone(),
-                    prompt: definition.prompt.clone(),
+                    prompt: definition.prompt(),
                     model: definition
                         .model
                         .as_ref()
                         .map(|model| model.as_str().to_owned()),
                     tools: definition.tools.clone(),
                     hooks: definition.hooks.clone(),
-                    memory: definition.memory,
+                    memory: definition.memory.as_ref().and_then(
+                        sidekicks_provider::driver::agent_run::memory::AgentMemory::native_scope,
+                    ),
                     effort: definition
                         .effort
                         .as_ref()

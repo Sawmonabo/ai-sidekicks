@@ -81,6 +81,8 @@ pub(crate) struct CodexExportTag {
 /// status, which the session's settled turns and the launch's exports feed, and the hand-off of
 /// each completed response the exports state to the register's one drain.
 pub(crate) struct CodexExports {
+    /// The cost reports and their late settlement, shared by every launch.
+    pub(crate) turn_costs: std::sync::OnceLock<super::turn_costs::TurnCosts>,
     scheduler: Arc<Scheduler>,
     // Held only to read or change the map, never across an await or a call outside the register.
     launches: Mutex<CodexLaunchExports>,
@@ -213,6 +215,7 @@ impl CodexExports {
         let (hand_off, items) = mpsc::channel(CODEX_EXPORT_HAND_OFF_DEPTH);
         let stop = CancellationToken::new();
         Self {
+            turn_costs: std::sync::OnceLock::new(),
             sessionless: Arc::new(CodexSessionlessSpend::new(request_held, pricing, tasks)),
             scheduler,
             launches: Mutex::new(CodexLaunchExports {
@@ -225,6 +228,18 @@ impl CodexExports {
             drain_items: Mutex::new(Some(items)),
             stop,
         }
+    }
+
+    /// Opens one settlement worker for the driver. It ends with the export drain.
+    pub(crate) fn start_turn_costs(
+        &self,
+        services: &sidekicks_provider::driver::DriverServices,
+        registry: &Arc<crate::service::registry::CodexServiceRegistry>,
+        tasks: &TaskTracker,
+    ) {
+        self.turn_costs.get_or_init(|| {
+            super::turn_costs::TurnCosts::start(services, registry, tasks, self.stop.clone())
+        });
     }
 
     /// The hand-off's drain, which the first call takes and every later one answers `None`.

@@ -733,14 +733,14 @@ interface SessionCostReceiptAccountRow {
   providerAccountId: ProviderAccountId;
   billingMode: BillingMode; // subscription | metered | unknown (provider-account-payloads.md §Plan-023's BillingMode); labels the figure and never changes how it is derived; `unknown` is never presented as billed dollars
   tokens: number;
-  usdMicros: number;
+  usdMicros: number | null; // null while none of the account’s requests has a price
 }
 
 // A provider's voice calls: their length and their cost at the voice model's price.
 interface SessionCostReceiptVoiceRow {
   seconds: number;
-  usdMicros: number;
+  usdMicros: number | null; // null while none of the calls has a duration price
 }
 ```
 
-The receipt mints no event type, no error code and no table: it is a decomposition of the budget accountant's in-memory fold over the `usage.cost.updated` rows, including the rows written for requests priced from a provider's own telemetry export. The account each row names comes from the per-turn usage rows, keyed on the account each request ran on; the row carries that account's id and billing mode, and its name is the one Plan-023 supplies for that id ([Plan-023](../../plans/023-provider-accounts-and-credential-homes.md), CP-023-3); a session whose turns ran on two accounts lands as two account rows, so the rows still sum to the session total.
+The receipt partitions the same committed spend the budget check reads. Each token row joins its first recorded price, including prices reported after a session closes. The provider's voice row adds the calls recorded in [Spec-005 §Voice](../../specs/005-session-event-taxonomy-and-audit-log.md#voice). A row with no price keeps its tokens or seconds and contributes nothing to the subtotal. The account each row names comes from the per-turn usage rows, keyed on the account each request ran on; the row carries that account's id and billing mode, and its name is the one Plan-023 supplies for that id ([Plan-023](../../plans/023-provider-accounts-and-credential-homes.md), CP-023-3); a session whose turns ran on two accounts lands as two account rows, so the rows still sum to the session total.

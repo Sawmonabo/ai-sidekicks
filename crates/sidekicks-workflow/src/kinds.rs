@@ -3,6 +3,7 @@
 //! describes what its step does; the engine acts on it, opening a wait or starting an agent run
 //! through its ports and producing the step's output from the answer.
 
+pub(crate) mod records;
 pub(crate) mod step_context;
 
 use crate::packages::CodePackages;
@@ -34,14 +35,17 @@ use crate::engine::ports::{AgentStepRequest, ScriptRuntime};
 use crate::engine::tick::node_settings::main_input_count;
 use crate::kinds::step_context::StepContext;
 
-mod agent;
+pub(crate) mod agent;
+mod browser;
 pub(crate) mod code;
+pub(crate) mod developer;
 pub(crate) mod execute;
 mod files;
 pub(crate) mod flow;
 mod human;
 mod items;
 mod output;
+mod rows;
 mod shell;
 mod triggers;
 
@@ -285,18 +289,21 @@ pub(crate) struct NodeKindTable {
 impl NodeKindTable {
     /// The same kinds are offered by the catalog, checked on save and dispatched at run time.
     pub(crate) fn builtins(
+        git: sidekicks_workspace::git::process::GitRunner,
         packages: Arc<CodePackages>,
         pool: Arc<DatabaseReadPool>,
         children: Arc<crate::engine::children::ChildWorkflows>,
     ) -> Result<Self, NodeKindTableError> {
         let mut kinds = vec![
             execute::kind(children),
-            agent::agent_run(),
             shell::developer_shell(),
             code::kind(packages, pool),
         ];
+        kinds.extend(agent::kinds());
         kinds.extend(triggers::kinds());
         kinds.extend(human::wait_kinds());
+        kinds.extend(browser::kinds());
+        kinds.extend(developer::kinds(git));
         kinds.extend(files::kinds());
         kinds.extend(output::kinds());
         kinds.extend(flow::kinds());
@@ -451,25 +458,4 @@ pub(crate) fn command_test_kind() -> NodeKind {
         executor: Box::new(PassThroughExecutor),
         ..shell::developer_shell()
     }
-}
-
-/// The git step `developer.git` at version 1, with one main input and one main output, which
-/// needs a project's repository, passing its inputs on as its outputs.
-#[cfg(test)]
-pub(crate) fn git_test_kind() -> NodeKind {
-    test_kind(
-        serde_json::json!({
-            "kind": "developer.git", "version": 1, "category": "developer",
-            "displayName": "Git", "description": "A git command in the run's repository.",
-            "icon": "git", "params": [],
-            "inputs": [{ "type": "main", "id": "inputs/main/0", "label": "In" }],
-            "outputs": [{ "type": "main", "id": "outputs/main/0", "label": "Out" }],
-            "outputsDeriveFromParams": false,
-            "capabilities": {
-                "cancelable": true, "resumable": false, "sideEffects": "local", "repository": true
-            },
-        }),
-        None,
-        Box::new(PassThroughExecutor),
-    )
 }

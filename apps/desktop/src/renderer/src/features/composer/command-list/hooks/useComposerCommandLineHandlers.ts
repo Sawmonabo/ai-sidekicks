@@ -55,7 +55,7 @@ export function useComposerCommandLineHandlers(
   );
   const handlers = new Map(
     composerLineHandlers(
-      { operations: workflowStartOperations, sessionId: input.sessionId },
+      { operations: workflowStartOperations, sessionId: input.sessionId, target: input },
       sessionId === undefined ? undefined : { bridge, sessionId, sessionContext },
     ),
   );

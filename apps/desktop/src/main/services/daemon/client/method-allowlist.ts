@@ -14,6 +14,14 @@ import {
   DAEMON_LIFECYCLE_METHOD_DESCRIPTORS,
   type DaemonLifecycleMethodTypes,
 } from "@ai-sidekicks/contracts/daemon/lifecycle";
+import {
+  PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS,
+  type PreviewPageLinkMethodTypes,
+} from "@ai-sidekicks/contracts/preview/page-host";
+import {
+  PREVIEW_METHOD_DESCRIPTORS,
+  type PreviewMethodTypes,
+} from "@ai-sidekicks/contracts/preview/methods";
 import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import { REFUSAL_CODE_CATEGORIES, type RefusalCode } from "@ai-sidekicks/contracts/jsonrpc/refusal";
@@ -43,6 +51,8 @@ export type MainMethodTypes = WindowMethodTypes &
   DaemonLifecycleMethodTypes &
   DaemonAppDiagnosticMethodTypes &
   MachineSettingsMethodTypes &
+  PreviewPageLinkMethodTypes &
+  Pick<PreviewMethodTypes, "preview.signInPage.close"> &
   PresenceMethodTypes;
 
 /** Every method a window calls or opens: the generated tables the window's bindings name. */
@@ -57,6 +67,8 @@ const MAIN_METHODS: Readonly<Record<string, WindowMethodDescriptor>> = Object.fr
   ...DAEMON_LIFECYCLE_METHOD_DESCRIPTORS,
   ...DAEMON_APP_DIAGNOSTIC_METHOD_DESCRIPTORS,
   ...MACHINE_SETTINGS_METHOD_DESCRIPTORS,
+  ...PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS,
+  "preview.signInPage.close": PREVIEW_METHOD_DESCRIPTORS["preview.signInPage.close"],
   ...PRESENCE_METHOD_DESCRIPTORS,
 });
 

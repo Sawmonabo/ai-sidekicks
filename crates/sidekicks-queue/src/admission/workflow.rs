@@ -3,6 +3,7 @@
 
 mod start;
 mod stored;
+mod tools;
 
 use std::collections::hash_map::Entry;
 use std::sync::{Arc, Mutex};
@@ -14,13 +15,14 @@ use serde_json::{Map, Value};
 use sidekicks_agent::definition::run_start_resolution::{AgentResolutionTarget, resolve_agent};
 use sidekicks_contracts::agent::definition::AgentDefinitionId;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
+use sidekicks_contracts::agent::tree::AgentTreeMember;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{MessageContent, QueueItemDeliveryFailureCause, QueueItemId};
 use sidekicks_contracts::run::queued::{
     AgentRunQueuedNewState, AgentRunQueuedPayload, ChildRunProvenance,
-    RunQueuedResolvedAgentPayload, WorkflowAgentOpening,
+    RunQueuedResolvedAgentPayload, WorkflowAgentOpening, WorkflowTeamMember,
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
@@ -48,12 +50,14 @@ use sidekicks_session::run::stored_state_change::StoredRunStateChange;
 use sidekicks_std::error_description::describe_error;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::settle_all::settle_all;
+use sidekicks_workflow::engine::ports::attached::AgentStepScope;
 use sidekicks_workflow::engine::ports::{
     AdmissionOutcome, AgentStepOutcome, AgentStepRefusal, AgentStepRequest, AgentStepRun,
     AgentStepRunner, AgentStepStart, PortError, WorkflowNodeKey, step_timeout_error,
 };
 use tokio::sync::{OnceCell, watch};
 use tokio::time::Instant;
+use tokio_util::sync::CancellationToken;
 
 use super::QueueAdmission;
 use super::gate::provider_work;
@@ -68,12 +72,15 @@ struct AgentParams {
     definition: Option<AgentDefinitionId>,
     binding: Option<Map<String, Value>>,
     prompt: MessageContent,
+    #[serde(default)]
+    helpers: Vec<WorkflowTeamMember>,
     output_schema: Option<JsonRecord>,
     timeout_ms: Option<SafeInt<1>>,
 }
 
 /// The events the queue forwards to an agent step while it owns this run.
 pub(super) struct WorkflowSignals {
+    canceled: CancellationToken,
     status: watch::Sender<TurnStatus>,
     progress: watch::Sender<u64>,
 }
@@ -84,7 +91,10 @@ struct TurnStatus {
     ended: Option<Result<RunState, String>>,
 }
 
-struct WorkflowTurn {
+/// One admitted workflow agent and its step-scoped tool permissions.
+pub(super) struct WorkflowTurn {
+    parent: RunId,
+    scope: AgentStepScope,
     admission: Arc<QueueAdmission>,
     driver: Arc<dyn ProviderDriver>,
     session_id: SessionId,
@@ -94,7 +104,7 @@ struct WorkflowTurn {
     opening: WorkflowAgentOpening,
     message: QueueItemRecord,
     node_key: WorkflowNodeKey,
-    signals: Arc<WorkflowSignals>,
+    signals: WorkflowSignals,
     prepared: OnceCell<Arc<SessionProviderOpening>>,
 }
 
@@ -107,13 +117,14 @@ impl AgentStepRunner for RunQueue {
     fn run(
         &self,
         request: AgentStepRequest,
+        scope: AgentStepScope,
     ) -> BoxFuture<'_, Result<Box<dyn AgentStepRun>, PortError>> {
         Box::pin(async move {
             let params: AgentParams = serde_json::from_value(Value::Object(request.params))?;
             let admission = self.admission();
             let deps = &admission.deps;
             let session_id = request.session_id;
-            let agent = resolve_agent(
+            let mut agent = resolve_agent(
                 &deps.pool,
                 &deps.providers,
                 AgentResolutionTarget::Run(params.definition),
@@ -121,6 +132,19 @@ impl AgentStepRunner for RunQueue {
             )
             .await
             .map_err(|error| AgentStepRefusal(error.into_step_error()))?;
+            let (parent, reached_by) = if let Some(parent) = scope.caller {
+                let caller = admission.workflow_caller(session_id, parent)?;
+                agent.ancestry = caller.agent.ancestry.clone();
+                agent.ancestry.push(AgentTreeMember::Agent {
+                    agent_id: caller.agent.agent_id,
+                });
+                (parent, ChildRunProvenance::BridgeRun)
+            } else {
+                (
+                    RunId::new(request.step.workflow_run_id.text().as_str())?,
+                    ChildRunProvenance::WorkflowStep,
+                )
+            };
             let binding = &agent.binding;
             let driver = deps.providers.lookup(&binding.provider_name)?;
             let account = resolve_admitted_account(
@@ -159,13 +183,22 @@ impl AgentStepRunner for RunQueue {
                         .map_err(|_path| "the workflow directory is not Unicode")?,
                 )?,
                 permission_level,
+                helpers: params.helpers,
                 output_schema: params.output_schema,
                 timeout_ms: params.timeout_ms,
             };
             let prepared = admission
-                .prepare_agent(session_id, &agent, account.clone(), &opening)
+                .prepare_agent(
+                    session_id,
+                    &agent,
+                    account.clone(),
+                    &opening,
+                    scope.tools.as_deref(),
+                )
                 .await?;
-            let parent_run_id = RunId::new(opening.step.workflow_run_id.text().as_str())?;
+            if let Some(caller) = scope.caller {
+                admission.workflow_caller(session_id, caller)?;
+            }
             let queued =
                 AgentRunQueuedPayload::ResolvedAgent(Box::new(RunQueuedResolvedAgentPayload {
                     session_id,
@@ -174,8 +207,8 @@ impl AgentStepRunner for RunQueue {
                     new_state: AgentRunQueuedNewState::Value,
                     agent_id: None,
                     provider_child: None,
-                    parent_run_id: Some(parent_run_id),
-                    reached_by: Some(ChildRunProvenance::WorkflowStep),
+                    parent_run_id: Some(parent),
+                    reached_by: Some(reached_by),
                     resolved_agent: agent.clone(),
                     workflow: Some(opening.clone()),
                     effective_run_config: admission.lead_run_config(session_id).await?,
@@ -196,6 +229,7 @@ impl AgentStepRunner for RunQueue {
             let message = deps
                 .recorder
                 .record_send(RecordedSend {
+                    spend_limit: None,
                     item,
                     route: SendRoute::NewRun { queued },
                     retries: None,
@@ -212,7 +246,9 @@ impl AgentStepRunner for RunQueue {
                 opening,
                 message,
                 node_key: request.node_key,
-                signals: Arc::default(),
+                parent,
+                scope,
+                signals: WorkflowSignals::default(),
                 prepared: OnceCell::new_with(Some(Arc::new(prepared))),
             };
             turn.attach(RunState::Queued).await
@@ -222,9 +258,11 @@ impl AgentStepRunner for RunQueue {
     fn reattach<'call>(
         &'call self,
         step: &'call WorkflowStepKey,
+        scope: AgentStepScope,
     ) -> BoxFuture<'call, Result<Option<Box<dyn AgentStepRun>>, PortError>> {
         Box::pin(async move {
-            let Some((turn, state)) = stored::read_turn(self.admission(), step.clone()).await?
+            let Some((turn, state)) =
+                stored::read_turn(self.admission(), step.clone(), scope).await?
             else {
                 return Ok(None);
             };
@@ -236,15 +274,25 @@ impl AgentStepRunner for RunQueue {
 impl QueueAdmission {
     /// Reports this run's turn ends and tool calls to the workflow only while it is attached.
     pub(crate) fn note_workflow_progress(&self, run_id: RunId) {
-        if let Some(signals) = self.lock().workflows.get(&run_id) {
-            signals.progress.send_modify(|count| *count += 1);
+        if let Some(turn) = self
+            .lock()
+            .workflows
+            .get(&run_id)
+            .and_then(std::sync::Weak::upgrade)
+        {
+            turn.signals.progress.send_modify(|count| *count += 1);
         }
     }
 
     /// Returns whether this run's opening and terminal belong to the workflow driver.
     pub(crate) fn note_workflow_change(&self, change: &StoredRunStateChange) -> bool {
         let run_id = *change.run_id();
-        let Some(signals) = self.lock().workflows.get(&run_id).cloned() else {
+        let Some(turn) = self
+            .lock()
+            .workflows
+            .get(&run_id)
+            .and_then(std::sync::Weak::upgrade)
+        else {
             return false;
         };
         let state = RunState::from(change.new_state());
@@ -261,7 +309,7 @@ impl QueueAdmission {
             | RunState::Stopped
             | RunState::Interrupted => {}
         }
-        signals.record(state);
+        turn.signals.record(state);
         true
     }
 }
@@ -269,6 +317,7 @@ impl QueueAdmission {
 impl Default for WorkflowSignals {
     fn default() -> Self {
         Self {
+            canceled: CancellationToken::new(),
             status: watch::Sender::new(TurnStatus::default()),
             progress: watch::Sender::new(0),
         }
@@ -315,7 +364,7 @@ impl WorkflowTurn {
             let Entry::Vacant(entry) = active.workflows.entry(turn.run_id) else {
                 return Err("the workflow run already has an attached step".into());
             };
-            entry.insert(Arc::clone(&turn.signals));
+            entry.insert(Arc::downgrade(&turn));
         }
         let handle = AgentRun {
             turn,
@@ -341,6 +390,7 @@ impl WorkflowTurn {
     }
 
     async fn stop(&self) -> Result<(), PortError> {
+        self.signals.canceled.cancel();
         let admission = &self.admission;
         // Withdraw a wait before joining its task. Once admitted, keep the reservation until
         // the driver's call returns and the process peak has been recorded.
@@ -466,63 +516,114 @@ impl AgentRun {
             .begin(turn.run_id)
             .ok_or("the run is already starting")?;
         turn.signals.status.send_replace(TurnStatus::default());
-        let Some(mut admitted) = admission.enter_gate(turn.run_id, work, starts_process) else {
-            admission.finish(turn.run_id, &done);
-            return Err("the agent run was released before entering the memory gate".into());
-        };
-        *lock(&self.admitted) = admitted.clone();
+        let (outcome, admitted) = watch::channel(None);
+        *lock(&self.admitted) = admitted;
         let mut stopping = admission.stopping.subscribe();
         let turn = Arc::clone(turn);
         admission.tasks.spawn(async move {
-            let is_admitted = tokio::select! {
-                result = admitted.wait_for(Option::is_some) =>
-                    result.is_ok_and(|result| *result == Some(AdmissionOutcome::Admitted)),
-                _ = stopping.wait_for(|stopping| *stopping) => false,
-            };
-            if is_admitted {
-                if let Err(error) = turn.start(is_continue).await {
-                    let mut detail = describe_error(error.as_ref());
-                    if let Err(settle) = turn.failed_start(&error).await {
-                        detail = format!(
-                            "{detail}. Settling the failed opening also failed: {}",
-                            describe_error(&settle)
-                        );
-                    }
-                    turn.signals
-                        .status
-                        .send_modify(|status| status.ended = Some(Err(detail)));
+            let admission = &turn.admission;
+            let reserve = async {
+                let mut spend = admission.watch_spend(turn.session_id);
+                if !admission
+                    .wait_for_spend(turn.session_id, turn.run_id, &mut spend)
+                    .await?
+                {
+                    return Ok(false);
                 }
-            } else {
-                turn.admission.release(turn.run_id);
-                turn.signals.status.send_modify(|status| {
-                    status.ended.get_or_insert_with(|| {
-                        Err("the agent run left the memory gate".to_owned())
+                let Some(mut admitted) = admission.enter_gate(turn.run_id, work, starts_process)
+                else {
+                    return Ok(false);
+                };
+                let placed = admitted
+                    .wait_for(Option::is_some)
+                    .await
+                    .is_ok_and(|result| *result == Some(AdmissionOutcome::Admitted));
+                if !placed {
+                    return Ok(false);
+                }
+                admission
+                    .wait_for_spend(turn.session_id, turn.run_id, &mut spend)
+                    .await
+            };
+            let ready = tokio::select! {
+                biased;
+                () = turn.signals.canceled.cancelled() => Ok(false),
+                _ = stopping.wait_for(|stopping| *stopping) => Ok(false),
+                result = reserve => result,
+            };
+            let result = match ready {
+                Ok(true) => {
+                    outcome.send_replace(Some(AdmissionOutcome::Admitted));
+                    turn.start(is_continue).await
+                }
+                Ok(false) => {
+                    admission.release(turn.run_id);
+                    turn.signals.status.send_modify(|status| {
+                        status
+                            .ended
+                            .get_or_insert_with(|| Err("the agent run left the queue".to_owned()));
                     });
-                });
+                    Ok(())
+                }
+                Err(error) => Err(error.into()),
+            };
+            if let Err(error) = result {
+                let mut detail = describe_error(error.as_ref());
+                if let Err(settle) = turn.failed_start(&error).await {
+                    detail = format!(
+                        "{detail}. Settling the failed opening also failed: {}",
+                        describe_error(&settle)
+                    );
+                }
+                turn.signals
+                    .status
+                    .send_modify(|status| status.ended = Some(Err(detail)));
             }
-            turn.admission.finish(turn.run_id, &done);
+            outcome.send_if_modified(|value| {
+                if value.is_some() {
+                    return false;
+                }
+                *value = Some(AdmissionOutcome::Withdrawn);
+                true
+            });
+            admission.finish(turn.run_id, &done);
         });
         Ok(())
     }
 
     async fn finish(&self) -> Result<AgentStepOutcome, PortError> {
         let turn = &self.turn;
-        let state = if let Some(timeout) = turn.opening.timeout_ms
-            && let Ok(started) = turn.signals.wait_started().await
-        {
-            let deadline = started + Duration::from_millis(timeout.get());
-            let Ok(ended) = tokio::time::timeout_at(deadline, turn.signals.wait_ended()).await
-            else {
-                turn.stop().await?;
-                return Ok(AgentStepOutcome::Failed {
-                    error: step_timeout_error(timeout.get()),
-                });
+        loop {
+            let state = if let Some(timeout) = turn.opening.timeout_ms
+                && let Ok(started) = turn.signals.wait_started().await
+            {
+                let deadline = started + Duration::from_millis(timeout.get());
+                let Ok(ended) = tokio::time::timeout_at(deadline, turn.signals.wait_ended()).await
+                else {
+                    turn.stop().await?;
+                    return Ok(AgentStepOutcome::Failed {
+                        error: step_timeout_error(timeout.get()),
+                    });
+                };
+                ended?
+            } else {
+                turn.signals.wait_ended().await?
             };
-            ended?
-        } else {
-            turn.signals.wait_ended().await?
-        };
-        turn.read_outcome(state).await
+            if state != RunState::Interrupted
+                || turn.signals.canceled.is_cancelled()
+                || turn
+                    .admission
+                    .interrupt_trigger(turn.session_id, turn.run_id)
+                    .await?
+                    .as_deref()
+                    != Some("spendLimit")
+            {
+                return turn.read_outcome(state).await;
+            }
+            // Free the old process and its reservation before waiting for the raise on the same run.
+            turn.close().await?;
+            self.enqueue(true).await?;
+        }
     }
 }
 
@@ -578,6 +679,7 @@ impl AgentStepRun for AgentRun {
 
 impl Drop for AgentRun {
     fn drop(&mut self) {
+        self.turn.signals.canceled.cancel();
         self.turn
             .admission
             .lock()

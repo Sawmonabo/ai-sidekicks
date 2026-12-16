@@ -12,7 +12,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::resources::{
-    McpResourceReadSource, McpResourceSource, McpServerReach, not_a_session_server,
+    McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach, not_a_session_server,
 };
 
 use crate::lifecycle::ClaudeDriver;
@@ -79,13 +79,47 @@ impl ClaudeDriver {
             .find(|tool_server| tool_server.binding.server_name() == &server_name)
             .map(|tool_server| tool_server.binding.clone())
             .ok_or_else(|| DriverError::from(not_a_session_server(&server_name)))?;
+        let launch = McpServerLaunch {
+            binding: binding.clone(),
+            root_folder: None,
+            working_folder: live.spawn_bound_legs.working_directory.clone(),
+            environment: live.spawn_bound_legs.spawn_environment.clone(),
+        };
+        Ok(self.read_reach(launch).await?.map(|reach| (binding, reach)))
+    }
+
+    /// The same entry and variable expansion a live session uses, also for a workflow
+    /// session which has not needed an agent process.
+    pub(crate) async fn reach_tool_server(
+        &self,
+        launch: McpServerLaunch,
+    ) -> Result<McpServerReach, DriverError> {
+        self.read_reach(launch).await?.ok_or_else(|| {
+            DriverError::from(DomainError::new(
+                "The provider manages this tool server's credentials.",
+                RefusalCode::ProviderUnavailable,
+            ))
+        })
+    }
+
+    async fn read_reach(
+        &self,
+        launch: McpServerLaunch,
+    ) -> Result<Option<McpServerReach>, DriverError> {
+        let McpServerLaunch {
+            binding,
+            working_folder,
+            environment,
+            ..
+        } = launch;
+        let server_name = binding.server_name();
         let (person, plugin_home) = self.resolve_mcp_entry_places().await;
         let declared = ClaudeServerEntryReader::new(&person, &plugin_home)
             .read(&binding)
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?
             .filter(|declared| declared.entry.is_object())
-            .ok_or_else(|| DriverError::from(not_a_session_server(&server_name)))?;
+            .ok_or_else(|| DriverError::from(not_a_session_server(server_name)))?;
         if is_signed_in_by_provider(&declared.entry) {
             return Ok(None);
         }
@@ -95,8 +129,6 @@ impl ClaudeDriver {
                 RefusalCode::ProviderUnavailable,
             ))
         };
-        let environment = live.spawn_bound_legs.spawn_environment.clone();
-        let working_folder = &live.spawn_bound_legs.working_directory;
         let project = working_folder.to_string_lossy().into_owned();
         let reach = match compose_sent_entry(declared, &environment, Some(project)) {
             SentEntry::Sent(ClaudeToolServerEntry::Stdio { command, args, env }) => {
@@ -105,7 +137,7 @@ impl ClaudeDriver {
                     arguments: args,
                     process_environment: environment,
                     server_environment: env.into_iter().collect(),
-                    working_folder: Some(working_folder.clone()),
+                    working_folder: Some(working_folder),
                 }
             }
             SentEntry::Sent(ClaudeToolServerEntry::Http { url, headers }) => {
@@ -125,6 +157,6 @@ impl ClaudeDriver {
                 return Err(unreachable("is declared in a form the daemon cannot reach"));
             }
         };
-        Ok(Some((binding, reach)))
+        Ok(Some(reach))
     }
 }

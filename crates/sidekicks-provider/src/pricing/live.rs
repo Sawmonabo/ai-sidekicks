@@ -603,6 +603,7 @@ mod tests {
             provider: provider(),
             thread_id: "thread".to_owned(),
             attributed_turn_id: None,
+            billing_turn: None,
             axis_deltas: axes,
             normalized_input_tokens: axes.input.unwrap_or(0),
             normalized_output_tokens: axes.output.unwrap_or(0),

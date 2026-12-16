@@ -122,6 +122,7 @@ export function rowHeightKindOf(
     // it measures, as a tool row is.
     return "tool-call-collapsed";
   }
+  if (kind === "question") return "agent-message";
   if (kind !== "tool-call") {
     return kind;
   }

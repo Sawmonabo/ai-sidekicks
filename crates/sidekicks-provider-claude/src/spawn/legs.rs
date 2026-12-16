@@ -267,11 +267,25 @@ pub(crate) async fn build_claude_spawn_bound_legs(
 }
 
 impl ClaudeSpawnBoundLegs {
+    /// Whether the lead or one of its helpers asked for notes.
+    pub(crate) fn uses_agent_memory(&self) -> bool {
+        self.agent_settings
+            .as_ref()
+            .is_some_and(|agent| agent.memory.is_some())
+            || self.subagent_policy.as_ref().is_some_and(|policy| {
+                policy
+                    .definitions()
+                    .iter()
+                    .any(|helper| helper.memory.is_some())
+            })
+    }
+
     /// Grant the agent and each helper their own notes alongside both user-memory spellings.
-    pub(crate) fn set_agent_memory(&mut self) {
-        if self.auto_memory == Some(false) {
-            return;
-        }
+    pub(crate) fn set_agent_memory(&mut self, data_folder: &Path) {
+        let home = crate::session::establishment::spawn_sources::claude_account_config_folder(
+            &self.spawn_environment,
+        );
+        self.memory_folders = compose_claude_memory_folders(&home, data_folder);
         let helpers = self
             .subagent_policy
             .as_ref()
@@ -280,12 +294,29 @@ impl ClaudeSpawnBoundLegs {
             self.agent_settings
                 .iter()
                 .filter_map(|agent| agent.memory_folder().map(Path::to_path_buf))
-                .chain(
-                    helpers
-                        .iter()
-                        .filter_map(|helper| helper.memory_folder.clone()),
-                ),
+                .chain(helpers.iter().filter_map(|helper| {
+                    helper
+                        .memory
+                        .as_ref()?
+                        .active_folder()
+                        .map(Path::to_path_buf)
+                })),
         );
+    }
+
+    /// Clear every grant and loaded index before relaunching with memory off.
+    pub(crate) fn disable_agent_memory(&mut self) {
+        self.memory_folders.clear();
+        if let Some(memory) = self
+            .agent_settings
+            .as_mut()
+            .and_then(|agent| agent.memory.as_mut())
+        {
+            memory.disable();
+        }
+        if let Some(policy) = &mut self.subagent_policy {
+            policy.disable_memory();
+        }
     }
 
     /// The legs at the session's `Auto memory` switch as it stands, `auto_memory`: the switch kept
@@ -293,20 +324,7 @@ impl ClaudeSpawnBoundLegs {
     /// its environment, names compared under `rules`. Every start sets the switch through it.
     pub(crate) fn at_auto_memory(mut self, auto_memory: Option<bool>, rules: PathRules) -> Self {
         if auto_memory == Some(false) {
-            self.memory_folders.clear();
-            if let Some(memory) = self
-                .agent_settings
-                .as_mut()
-                .and_then(|agent| agent.memory.as_mut())
-            {
-                memory.disable();
-            }
-            if let Some(SubagentPolicy::Enabled { definitions, .. }) = &mut self.subagent_policy {
-                for helper in definitions {
-                    helper.memory = None;
-                    helper.memory_folder = None;
-                }
-            }
+            self.disable_agent_memory();
         }
         let mut spawn_environment = self.spawn_environment;
         withhold_claude_auto_memory_variable(&mut spawn_environment, auto_memory, rules);
@@ -481,7 +499,7 @@ mod tests {
     use super::ClaudeSpawnBoundLegs;
     use crate::session::scripted::channel::ScriptedChannel;
     use crate::session::scripted::scripted_live_session;
-    use crate::spawn::environment::CLAUDE_AUTO_MEMORY_VARIABLE;
+    use sidekicks_provider::driver::agent_run::memory::DISABLE_AGENT_MEMORY;
 
     // Each row of the switch's table through the one step every start's legs take: a switch never
     // set passes whatever variable the process inherits and leaves the legs' switch unset, and a
@@ -504,7 +522,7 @@ mod tests {
         let live = scripted_live_session(new_session_id(), Arc::new(ScriptedChannel::default()));
         let legs = ClaudeSpawnBoundLegs {
             spawn_environment: inherited
-                .map(|value| (CLAUDE_AUTO_MEMORY_VARIABLE.to_owned(), value.to_owned()))
+                .map(|value| (DISABLE_AGENT_MEMORY.to_owned(), value.to_owned()))
                 .into_iter()
                 .collect(),
             ..live.spawn_bound_legs
@@ -514,7 +532,7 @@ mod tests {
 
         assert_eq!(
             PathRules::Posix
-                .environment_value(&legs.spawn_environment, CLAUDE_AUTO_MEMORY_VARIABLE)
+                .environment_value(&legs.spawn_environment, DISABLE_AGENT_MEMORY)
                 .is_some(),
             is_passed
         );

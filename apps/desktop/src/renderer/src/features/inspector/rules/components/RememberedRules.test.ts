@@ -1,6 +1,3 @@
-// The rules in force: each row reads what the rule does, and they revoke in two steps. A
-// block read as an allow, or a first click that mutated, would be invisible until it mattered.
-
 import { act, fireEvent, screen } from "@testing-library/react";
 import { describe, expect, it, vi } from "vitest";
 
@@ -8,7 +5,7 @@ import { SECOND_RULE_ID, renderGrants, rule } from "../remembered-rule.test-supp
 import { commandRegistry } from "#renderer/registries/commands/registry.js";
 
 describe("revoking a remembered rule", () => {
-  it("cancels without writing and revokes only the rule selected from the palette", () => {
+  it("revokes each named rule in one press from its own row or the palette", () => {
     const onRevoke = vi.fn();
     renderGrants({
       rules: [
@@ -25,16 +22,13 @@ describe("revoking a remembered rule", () => {
     expect(block?.textContent).toContain("Block api.example.com · this project");
 
     fireEvent.click(screen.getAllByRole("button", { name: "Revoke" })[0]!);
-    expect(onRevoke).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Keep it" }));
-    expect(onRevoke).not.toHaveBeenCalled();
+    expect(onRevoke.mock.calls).toStrictEqual([[rule().ruleId]]);
 
     const command = commandRegistry.get(`approvals.ruleRevoke.${SECOND_RULE_ID}`);
+    expect(command?.title).toBe("Revoke · Block api.example.com · this project");
     act(() => {
       command?.run();
     });
-    expect(onRevoke).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: "Revoke it" }));
-    expect(onRevoke.mock.calls).toStrictEqual([[SECOND_RULE_ID]]);
+    expect(onRevoke.mock.calls).toStrictEqual([[rule().ruleId], [SECOND_RULE_ID]]);
   });
 });

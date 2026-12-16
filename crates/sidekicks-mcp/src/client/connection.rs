@@ -53,6 +53,7 @@ use crate::client::tasks::watches::{QuestionOutcome, TaskWatches};
 use crate::client::tasks::{McpServerEndpoint, McpTaskGeneration};
 use crate::sign_in::address_digest::ServerAddressDigest;
 
+mod reach;
 pub(super) mod standing;
 
 /// The notification a 2025-11-25 server sends when a task's status changes.
@@ -112,6 +113,8 @@ pub(crate) struct McpConnectionScope {
     pub(crate) session_id: SessionId,
     /// The server's name.
     pub(crate) server_name: McpServerName,
+    /// The exact binding of a standing connection, so a same-named entry cannot take its calls.
+    pub(crate) binding: Option<sidekicks_contracts::mcp::server::McpServerBindingRef>,
     /// The client's one HTTP client, which a server at an address is reached through.
     pub(crate) http: reqwest::Client,
     /// The listeners of each session's prompts.

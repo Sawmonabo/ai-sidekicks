@@ -1,153 +1,152 @@
-//! The budget accountant: each session's spend, folded from its log at its first read or spend
-//! check and kept, one fold at a time per session; a usage report folds the session again. Tokens
-//! stay the usage record's per-run tally, and the accountant appends nothing to the log.
+//! Session limits, spend checks and receipts all take one snapshot. Reusing a total beyond
+//! the snapshot could lose a late price after close or show an account's old billing mode.
 
-use std::collections::HashMap;
+pub(crate) mod limits;
+
 use std::sync::Arc;
 
+use sidekicks_contracts::session::cost::{SessionBudgetState, SessionCostReceipt, UsdMicros};
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_session::budget::limits::effective_spend_limit;
-use sidekicks_session::budget::spend::{SessionSpend, SessionSpendReadError, read_session_spend};
+use sidekicks_ipc::not_found::session::session_not_found;
+use sidekicks_ipc::registry::HandlerError;
+use sidekicks_session::budget::limits::{SessionLimits, read_session_limits};
+use sidekicks_session::budget::spend::{SessionSpendReadError, read_session_spend};
+use sidekicks_session::directory::lookups::session_exists;
+use sidekicks_session::run::agent::read_session_lead;
 use sidekicks_std::keyed_lock::KeyedLock;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
-use tokio::sync::{Mutex, watch};
+use sidekicks_store::events::session::read::{DamagedFromSequenceReader, session_read_bound};
+use tokio::sync::watch;
 
 use crate::daemon::configuration::DaemonConfiguration;
 
-/// Why a session's spend could not be served.
 #[derive(Debug, thiserror::Error)]
-#[expect(
-    dead_code,
-    reason = "the tree read, the cost receipt, the per-account read and the spend hold's check \
-              read the accountant once the daemon's start builds it"
-)]
-pub(crate) enum BudgetAccountantError {
-    /// The fold's read failed.
+enum BudgetAccountantError {
+    #[error("the session does not exist")]
+    Missing(SessionId),
     #[error(transparent)]
     Read(#[from] SessionSpendReadError),
-    /// The session's own limits could not be read.
-    #[error("the session's limits could not be read")]
-    Limits(#[source] rusqlite::Error),
-    /// The read pool did not run the read.
+    #[error("the session's limits or lead could not be read")]
+    Session(#[from] rusqlite::Error),
     #[error("the read pool did not run the spend read")]
     Pool(#[from] DatabaseReadError),
 }
 
-/// Each session's spend, folded once from its log and kept, the one total every spend read takes.
-#[expect(
-    dead_code,
-    reason = "the tree read, the cost receipt, the per-account read and the spend hold's check \
-              read the accountant once the daemon's start builds it"
-)]
+impl From<BudgetAccountantError> for HandlerError {
+    fn from(error: BudgetAccountantError) -> Self {
+        match error {
+            BudgetAccountantError::Missing(id) => session_not_found(&id).into(),
+            BudgetAccountantError::Read(_)
+            | BudgetAccountantError::Session(_)
+            | BudgetAccountantError::Pool(_) => Self::Internal(Box::new(error)),
+        }
+    }
+}
+
+/// Serves the same spend fold for the inspector and every admission and report.
 pub(crate) struct BudgetAccountant {
     pool: Arc<DatabaseReadPool>,
-    // The configuration as it stands, whose spend limit holds where a session set none.
     configuration: watch::Receiver<DaemonConfiguration>,
-    // One fold at a time per session, so a report's fold never lands under an older one; held
-    // across the fold's read, never across another session's.
+    damage: Arc<DamagedFromSequenceReader>,
     folds: KeyedLock<SessionId>,
-    // Each session folded so far, locked only to read or replace an entry.
-    folded: Mutex<HashMap<SessionId, SessionSpend>>,
 }
 
 impl BudgetAccountant {
-    /// An accountant folding through `pool`, holding no session yet, whose spend check reads the
-    /// configuration's limit from `configuration` where a session set none.
-    #[expect(dead_code, reason = "the daemon's start, which builds the accountant")]
+    /// Reads session defaults from the live configuration until the session has its own limits.
     pub(crate) fn new(
         pool: Arc<DatabaseReadPool>,
         configuration: watch::Receiver<DaemonConfiguration>,
+        damage: Arc<DamagedFromSequenceReader>,
     ) -> Self {
         Self {
             pool,
             configuration,
+            damage,
             folds: KeyedLock::new(),
-            folded: Mutex::new(HashMap::new()),
         }
     }
 
-    /// `session_id`'s spend, folded from its log at the first call and kept after.
-    /// Fails with [`BudgetAccountantError`] when the fold's read does.
-    #[expect(
-        dead_code,
-        reason = "the tree read, the cost receipt and the per-account read"
-    )]
-    pub(crate) async fn session_spend(
+    /// Committed spend, agent shares and the effective limits for an existing session.
+    pub(crate) async fn budget(
         &self,
-        session_id: &SessionId,
-    ) -> Result<SessionSpend, BudgetAccountantError> {
-        let _fold = self.folds.acquire(*session_id).await;
-        if let Some(spend) = self.folded.lock().await.get(session_id) {
-            return Ok(spend.clone());
-        }
-        let spend = self.fold(session_id).await?;
-        self.folded.lock().await.insert(*session_id, spend.clone());
-        Ok(spend)
+        session_id: SessionId,
+    ) -> Result<SessionBudgetState, HandlerError> {
+        Ok(self.receipt(session_id).await?.session_total)
     }
 
-    /// Whether `session_id`'s committed spend has reached its spend limit: its own, else the
-    /// configuration's; never with no limit. Folds the session at its first check, so a session
-    /// over its limit before a restart is held at its next admission.
-    /// Fails with [`BudgetAccountantError`] when the limits' read or the fold's does.
-    #[expect(dead_code, reason = "the spend hold's check at admission and continue")]
+    /// The one limit reached, if any. An unlimited session needs no fold at admission.
     pub(crate) async fn is_at_spend_limit(
         &self,
-        session_id: &SessionId,
-    ) -> Result<bool, BudgetAccountantError> {
-        let configured = self.configuration.borrow().spend_limit_usd_micros;
-        let session = *session_id;
-        let limit = self
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                effective_spend_limit(reader, session, configured)
-                    .map_err(BudgetAccountantError::Limits)
-            })
-            .await?;
-        let Some(limit) = limit else {
-            return Ok(false);
+        session_id: SessionId,
+    ) -> Result<Option<UsdMicros>, HandlerError> {
+        let Some(receipt) = self.read(session_id, true).await? else {
+            return Ok(None);
         };
-        let spend = self.session_spend(session_id).await?;
-        Ok(spend.committed.0.get() >= limit.0.get())
+        let budget = receipt.session_total;
+        Ok(budget
+            .spend_limit_usd_micros
+            .filter(|limit| budget.committed_spend_usd_micros.0 >= limit.0))
     }
 
-    /// Takes a usage report on `session_id`: the session is folded again from the log the report
-    /// was written to, so each priced row counts once wherever it arrives.
-    /// Fails with [`BudgetAccountantError`] when the fold's read does.
-    #[expect(
-        dead_code,
-        reason = "the usage record's reports, once it hands them on"
-    )]
-    pub(crate) async fn record_report(
+    /// One session's receipt in order of first use with its current provider first.
+    pub(crate) async fn receipt(
         &self,
-        session_id: &SessionId,
-    ) -> Result<(), BudgetAccountantError> {
-        let _fold = self.folds.acquire(*session_id).await;
-        let spend = self.fold(session_id).await?;
-        self.folded.lock().await.insert(*session_id, spend);
-        Ok(())
+        session_id: SessionId,
+    ) -> Result<SessionCostReceipt, HandlerError> {
+        Ok(self
+            .read(session_id, false)
+            .await?
+            .expect("the inspector reads unlimited sessions too"))
     }
 
-    /// Drops `session_id`'s kept spend, for a session whose log is gone.
-    #[expect(
-        dead_code,
-        reason = "the session purge, once it reaches the accountant"
-    )]
-    pub(crate) async fn forget(&self, session_id: &SessionId) {
-        let _fold = self.folds.acquire(*session_id).await;
-        self.folded.lock().await.remove(session_id);
-    }
-
-    #[expect(
-        dead_code,
-        reason = "the accessor and the reports, once the daemon's start builds it"
-    )]
-    async fn fold(&self, session_id: &SessionId) -> Result<SessionSpend, BudgetAccountantError> {
-        let session_id = *session_id;
+    async fn read(
+        &self,
+        session_id: SessionId,
+        only_limited: bool,
+    ) -> Result<Option<SessionCostReceipt>, BudgetAccountantError> {
+        let _guard = self.folds.acquire(session_id).await;
+        let defaults = {
+            let configuration = self.configuration.borrow();
+            SessionLimits {
+                spend_limit: configuration.spend_limit_usd_micros,
+                tokens_per_run: configuration.tokens_per_run,
+            }
+        };
+        let bound = session_read_bound(&*self.damage, &session_id, None);
         self.pool
             .read(ReadLength::Long, move |reader| {
-                read_session_spend(reader, &session_id).map_err(BudgetAccountantError::from)
+                let snapshot = reader.unchecked_transaction()?;
+                if !session_exists(&snapshot, &session_id)? {
+                    return Err(BudgetAccountantError::Missing(session_id));
+                }
+                let limits = read_session_limits(&snapshot, session_id)?.unwrap_or(defaults);
+                if only_limited && limits.spend_limit.is_none() {
+                    return Ok(None);
+                }
+                let spend = read_session_spend(&snapshot, &session_id)?;
+                let mut providers = spend.providers;
+                if providers.len() > 1
+                    && !only_limited
+                    && let Some(lead) = read_session_lead(&snapshot, &session_id, bound)?
+                    && let Some(index) = providers
+                        .iter()
+                        .position(|provider| provider.provider_name == lead.binding.provider_name)
+                {
+                    providers[..=index].rotate_right(1);
+                }
+                snapshot.commit()?;
+                Ok(Some(SessionCostReceipt {
+                    session_total: SessionBudgetState {
+                        session_id,
+                        spend_limit_usd_micros: limits.spend_limit,
+                        tokens_per_run: limits.tokens_per_run,
+                        committed_spend_usd_micros: spend.committed,
+                        agent_spend: spend.agent_spend,
+                    },
+                    providers,
+                }))
             })
             .await
     }

@@ -80,6 +80,7 @@ impl WorkflowDefinitionStore {
             }
             Err(error) => return Err(error.into()),
         };
+        self.changes_for_clients.removed(definition_id);
         self.changes.send_replace(());
         let retained_run_count = match results
             .get(PINNED_RUN_COUNT_INDEX)

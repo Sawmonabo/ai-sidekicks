@@ -113,7 +113,12 @@ impl CodexSessionIntake {
             usage.owner = MeteredUsageOwner::Session;
         }
         // One with no binding is logged by the charge that takes it.
-        if usage.is_some() {
+        if let Some(usage) = &mut usage {
+            // The filing run comes from the record's time. A file still has its own billing
+            // turn even after that run or the thread on which it ran has ended.
+            if let Some(rollout) = &exported.rollout {
+                usage.delta.attributed_turn_id = Some(rollout.turn_id.clone());
+            }
             response.log_read_for_price();
         }
         usage

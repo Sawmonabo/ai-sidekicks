@@ -29,6 +29,7 @@ import {
 } from "../run/controls/contributions/commands.js";
 import type { RunControlDispatchState } from "../run/controls/hooks/useRunControlDispatch.js";
 import { inFlightKeyFor } from "../run/controls/keys.js";
+import { QuestionCount, useQuestionForMessage } from "../question-card/QueuedQuestions.js";
 import { WorkingLine } from "./WorkingLine.js";
 
 /** Show what the lead is doing and share the palette’s dispatcher with the inline controls. */
@@ -39,6 +40,7 @@ export function LeadWorkingLine(
   },
 ): React.JSX.Element | null {
   const { sessionStore, bridge, sessionContext, dispatchState } = props;
+  const question = useQuestionForMessage();
   const target = useComposerAddress(sessionStore);
   const runs = useSessionPartition(sessionStore, "run");
   const run = leadRunOf(target, runs);
@@ -89,7 +91,14 @@ export function LeadWorkingLine(
               : words === undefined
                 ? "Thinking"
                 : words.slice(0, 1).toUpperCase() + words.slice(1);
-  if (run === undefined && activity === undefined && background === 0 && !rows?.length) return null;
+  if (
+    question === undefined &&
+    run === undefined &&
+    activity === undefined &&
+    background === 0 &&
+    !rows?.length
+  )
+    return null;
   return (
     <>
       <WorkingLine
@@ -116,6 +125,7 @@ export function LeadWorkingLine(
             {background} in background
           </button>
         )}
+        <QuestionCount />
         {runControlCommandRows(run).map((row) => {
           const interrupt = row.control === "interrupt";
           return (

@@ -50,6 +50,7 @@ beforeEach(async () => {
   });
   adoptWindowPort = vi.fn();
   installBridgeHandlers({
+    browser: { publishPaneRect: vi.fn(), act: vi.fn() },
     userData,
     filePathRefs,
     pastedImages,

@@ -17,7 +17,7 @@ use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::run::queue::{AgentQueueItemCreateResponse, MessageContent, QueueItemId};
 use sidekicks_contracts::run::queued::{
     AgentRunQueuedNewState, AgentRunQueuedPayload, ChildRunProvenance,
-    RunQueuedResolvedAgentPayload, RunQueuedSessionAgentPayload,
+    RunQueuedResolvedAgentPayload,
 };
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
@@ -25,7 +25,6 @@ use sidekicks_contracts::trust_statement::DeviceId;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::not_found::agent::agent_not_found;
 use sidekicks_ipc::not_found::session::session_not_found;
@@ -41,8 +40,7 @@ use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::agents::projection::read_agent_row;
 use sidekicks_session::directory::lookups::session_exists;
 use sidekicks_session::queue_store::{
-    BridgeTask, HelperFollowup, NewQueueItem, QueueItemBody, QueueItemReader, QueueItemRecord,
-    QueueMessageBody,
+    BridgeTask, NewQueueItem, QueueItemBody, QueueItemReader, QueueItemRecord, QueueMessageBody,
 };
 use sidekicks_session::run::agent::RunAgentReader;
 use sidekicks_session::run::read::{RunStateReader, read_run_through};
@@ -53,7 +51,7 @@ use sidekicks_store::events::session::read::session_read_bound;
 use super::{RunQueue, created_response_of};
 use crate::admission::Dispatch;
 use crate::error::QueueError;
-use crate::recorder::SendRoute;
+use crate::recorder::{SendRoute, session_agent_queued};
 use crate::refusals::queue_item_not_found;
 use crate::send::{QueueSendItem, QueueSendMessage};
 
@@ -155,19 +153,10 @@ impl RunQueue {
                         reason: AgentChildRunControlRefusedReason::ProviderRefused,
                     })));
                 }
-                let followup = HelperFollowup {
-                    child_handle: child_handle.clone(),
-                    child_run_id: run_id,
-                    instruction: driver
-                        .helper_followup(
-                            &node.subagent_id,
-                            node.provider_path.as_ref().map(FreeFormText::as_str),
-                            &content,
-                        )
-                        .into(),
-                };
+                let followup =
+                    crate::admission::agent::helper_followup(driver.as_ref(), &node, &content);
                 let mut body = QueueMessageBody::words(content);
-                body.followup = Some(Box::new(followup));
+                body.followup = Some(followup);
                 let message = QueueSendMessage {
                     item_id: QueueItemId::try_from(mint_uuid_v7())
                         .expect("a minted UUID is a queue item id"),
@@ -230,6 +219,9 @@ impl RunQueue {
             .sends
             .send_child(&hold, item, replaces_queue_item_id, route)
             .await?;
+        if self.admission.reached_limit(session_id).await?.is_some() {
+            return Ok(created_response_of(saved));
+        }
         if resumes_held {
             self.lifecycle.settle_ended_run(session_id, run_id);
         } else if !matches!(state, RunState::Queued | RunState::Starting) {
@@ -409,20 +401,14 @@ impl RunQueue {
         };
         let admitted_provider_account_id = dispatch.account.clone();
         let queued = if let Some(agent_id) = target {
-            AgentRunQueuedPayload::SessionAgent(RunQueuedSessionAgentPayload {
+            session_agent_queued(
                 session_id,
                 run_id,
-                run_version: SafeInt::ZERO,
-                new_state: AgentRunQueuedNewState::Value,
                 agent_id,
-                resolved_agent: None,
-                provider_child: None,
                 parent_run_id,
-                reached_by,
-                effective_run_config,
-                admitted_model_family: None,
                 admitted_provider_account_id,
-            })
+                effective_run_config,
+            )
         } else {
             AgentRunQueuedPayload::ResolvedAgent(Box::new(RunQueuedResolvedAgentPayload {
                 session_id,

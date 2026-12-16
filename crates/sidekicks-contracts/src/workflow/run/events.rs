@@ -146,6 +146,8 @@ workflow_run_event! {
         )]
         #[schemars(with = "ProviderId")]
         pub provider: Option<ProviderId>,
+        /// The resolved background-browser setting, retained for the lifetime of the run.
+        pub sandbox_background_browser: bool,
         /// The node a node run targets; absent on a whole run.
         #[serde(
             default,

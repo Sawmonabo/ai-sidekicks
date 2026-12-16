@@ -498,9 +498,11 @@ interface SessionAttachmentRefusal {
     // The file only waits on the files already being taken.
     | { code: "artifact.ingest.capacityExhausted" };
 }
-// Every member is what the daemon found in the bytes it copied, never what the caller declared.
+// The daemon reads the media type and size from the bytes and the mark count from the marks
+// it resolved against the held snapshot.
 interface SessionAttachmentSummary {
   artifactId: ArtifactId;
+  markCount?: number; // present only for a marked page, counting comments, boxes and strokes
   fileName: string;
   mimeType: string;
   sizeBytes: number;

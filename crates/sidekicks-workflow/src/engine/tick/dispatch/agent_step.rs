@@ -28,7 +28,7 @@ use crate::engine::tick::node_settings::{
 use crate::engine::tick::{
     ParkedAgentRun, ReadyStep, RunScope, RunSnapshot, StepReportKind, StepSettlement,
 };
-use crate::kinds::step_context::StepRecords;
+use crate::kinds::records::StepRecords;
 use crate::kinds::{StepFailure, StepOutcome, uncoded_step_error};
 
 /// What a step reads whose agent run left the memory gate's line unadmitted yet read as completed.
@@ -97,7 +97,15 @@ impl StepDispatch {
         // A step the restart took back first takes the run it made before the stop, which the
         // queue's recovery starts again, so a settlement before the run is handed over stops it.
         let stored = if ready.is_taken_back {
-            Some(self.ports.agent_steps.reattach(&step).await)
+            Some(
+                self.ports
+                    .agent_steps
+                    .reattach(
+                        &step,
+                        self.agent_scope(&scope, &snapshot, &step, ready.run_index),
+                    )
+                    .await,
+            )
         } else {
             None
         };
@@ -183,7 +191,15 @@ impl StepDispatch {
         let created = match stored {
             Some(Ok(Some(run))) => Ok(run),
             Some(Err(error)) => Err(error),
-            Some(Ok(None)) | None => self.ports.agent_steps.run(request).await,
+            Some(Ok(None)) | None => {
+                self.ports
+                    .agent_steps
+                    .run(
+                        request,
+                        self.agent_scope(&scope, &snapshot, &step, ready.run_index),
+                    )
+                    .await
+            }
         };
         // The run holds its place in the gate's line now, so the turn behind this one may enter.
         drop(turn);
@@ -486,8 +502,7 @@ impl StepDispatch {
                         publication: None,
                         outputs,
                         cost,
-                        log_lines: records.log_lines,
-                        run_variables: records.run_variables,
+                        records,
                     }
                 }
                 Ok(AgentStepOutcome::AccountSpent {

@@ -74,7 +74,11 @@ impl DictationLeg for ClaudeDriver {
                 _=stop.wait_for(|signal|*signal==Stop::Cancel)=>None,
                 result=async {
                     let start=Instant::now();
-                    let connection=match tokio::time::timeout(recording::SILENCE,self.speech_connection(&request)).await{
+                    let connection=match tokio::select! {
+                        () = recording::close_deadline(request.stop.clone()) =>
+                            return Some(failure(VoiceDictationFailureReason::NotSent)),
+                        reply = tokio::time::timeout(recording::SILENCE, self.speech_connection(&request))=>reply,
+                    } {
                         Ok(Ok(Some(connection)))=>connection,
                         Ok(Ok(None))=>return Some(failure(VoiceDictationFailureReason::SignInRefused)),
                         Ok(Err(_))|Err(_)=>return Some(failure(VoiceDictationFailureReason::NotSent)),

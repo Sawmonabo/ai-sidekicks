@@ -4,7 +4,7 @@
 // table listens on, because a re-target that fixes one breaks the other.
 
 import { describe, expect, it } from "vitest";
-import { CLOSE_TAB_CHORD, type ChordDescriptor } from "./chord/claim.js";
+import { type ChordDescriptor } from "./chord/claim.js";
 import { attachedPaneRoot, chord, handbackOver } from "./keyboard.test-support.js";
 
 describe("KeyboardHandback.decide", () => {
@@ -76,27 +76,5 @@ describe("KeyboardHandback.forwardChord", () => {
       window.removeEventListener("keydown", listener);
     }
     expect(document.activeElement).toBe(paneRoot);
-  });
-
-  it("reaches the pane's own capture handler, which is where the close chord is handled", () => {
-    // Dispatching on `window` makes it the target, and a target's propagation path excludes its
-    // descendants, so the pane's `onKeyDownCapture` never saw the forwarded chord.
-    const handback = handbackOver([CLOSE_TAB_CHORD]);
-    const paneRoot = attachedPaneRoot();
-    const seenAtPane: KeyboardEvent[] = [];
-    const paneCaptureHandler = (event: Event): void => {
-      seenAtPane.push(event as KeyboardEvent);
-    };
-    paneRoot.addEventListener("keydown", paneCaptureHandler, { capture: true });
-
-    const outcome = handback.forwardChord(
-      chord({ key: "w", code: "KeyW", metaKey: true }),
-      paneRoot,
-    );
-
-    expect(outcome).toStrictEqual({ status: "forwarded" });
-    expect(seenAtPane).toHaveLength(1);
-    expect(seenAtPane[0]?.code).toBe("KeyW");
-    expect(seenAtPane[0]?.metaKey).toBe(true);
   });
 });

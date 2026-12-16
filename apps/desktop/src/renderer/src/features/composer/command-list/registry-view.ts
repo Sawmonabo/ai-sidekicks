@@ -69,6 +69,7 @@ function composerWhenContext(route: AppRoute): WindowWhenClauseContext {
     onSettings: false,
     transcriptHoldsRunGroup: false,
     paneFocused: false,
+    previewFocused: false,
     commandCanMoveToBackground: readCanMoveToBackground(),
     canInitializeGit: false,
   };

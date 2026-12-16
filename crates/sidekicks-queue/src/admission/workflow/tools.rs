@@ -1,0 +1,268 @@
+//! A workflow agent can invoke only the tools wired to its pinned node and the helpers
+//! selected on that node. A peer goes back through run admission with its caller as parent.
+
+use std::fmt::Write as _;
+use std::sync::{Arc, Weak};
+
+use serde_json::{Map, Value};
+use sidekicks_agent::definition::run_start_resolution::helper_description;
+use sidekicks_agent::tools::bridge::{ATTACHED_TOOL, WorkflowToolArguments};
+use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
+use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
+use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queued::WorkflowAgentOpening;
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::workflow::definition::document::WorkflowNodeId;
+use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
+use sidekicks_provider::driver::callback_tool::{CallbackToolInvocation, CallbackToolResult};
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_workflow::engine::ports::attached::{
+    AgentStepScope, AgentStepTools, AttachedTool, AttachedToolResult,
+};
+use sidekicks_workflow::engine::ports::{
+    AgentStepOutcome, AgentStepRefusal, AgentStepRequest, AgentStepRunner, PortError,
+};
+use tokio_util::sync::CancellationToken;
+
+use super::{QueueAdmission, WorkflowTurn};
+use crate::service::RunQueue;
+
+const NODE: &str = "node/";
+const HELPER: &str = "helper/";
+
+/// Narrows the session's callbacks to the explicitly selected ones. A wired callback is a
+/// grant in its own right. Only a node with callable targets gets the invocation tool.
+pub(super) async fn prepare(
+    pool: &DatabaseReadPool,
+    agent: &AgentSubscribeEntry,
+    callbacks: &mut Option<Vec<SessionCallbackTool>>,
+    opening: &WorkflowAgentOpening,
+    tools: Option<&dyn AgentStepTools>,
+) -> Result<(), PortError> {
+    let allowed = agent
+        .resolved_configuration
+        .as_ref()
+        .and_then(|saved| saved.tool_allowlist.as_deref())
+        .unwrap_or_default();
+    let mut grants = Vec::new();
+    let mut targets = Vec::new();
+    let mut descriptions = String::new();
+    for tool in tools.map_or_else(Vec::new, AgentStepTools::list) {
+        match tool {
+            AttachedTool::Callback(name) => {
+                if !callbacks.iter().flatten().any(|tool| tool.name == name) {
+                    return Err(format!("The attached tool {name} is unavailable.").into());
+                }
+                grants.push(name);
+            }
+            AttachedTool::Node { id, name, kind } => {
+                let key = format!("{NODE}{}", id.as_str());
+                write!(descriptions, "\n{key}: {name} ({kind})")?;
+                targets.push(Value::String(key));
+            }
+        }
+    }
+    if let Some(callbacks) = callbacks {
+        callbacks.retain(|tool| {
+            grants.contains(&tool.name) || allowed.iter().any(|entry| entry.as_str() == tool.name)
+        });
+    }
+    for (index, helper) in opening.helpers.iter().enumerate() {
+        let (name, description) = helper_description(pool, helper.definition)
+            .await
+            .map_err(|error| AgentStepRefusal(error.into_step_error()))?;
+        let key = format!("{HELPER}{index}");
+        write!(
+            descriptions,
+            "\n{key}: {} (team member). {description}",
+            name.as_str()
+        )?;
+        targets.push(Value::String(key));
+    }
+    if !targets.is_empty() {
+        let mut tool = ATTACHED_TOOL.callback_tool();
+        tool.description.push_str(&descriptions);
+        tool.input_schema
+            .get_mut("properties")
+            .expect("the tool has two fields")["target"]["enum"] = Value::Array(targets);
+        callbacks.get_or_insert_with(Vec::new).push(tool);
+    }
+    Ok(())
+}
+
+impl QueueAdmission {
+    /// Only the calling session's live run can use its pinned targets.
+    pub(super) fn workflow_caller(
+        &self,
+        session_id: SessionId,
+        run_id: RunId,
+    ) -> Result<Arc<WorkflowTurn>, PortError> {
+        self.lock()
+            .workflows
+            .get(&run_id)
+            .and_then(Weak::upgrade)
+            .filter(|turn| {
+                turn.session_id == session_id
+                    && !turn.signals.canceled.is_cancelled()
+                    && turn.signals.status.borrow().ended.is_none()
+            })
+            .ok_or_else(|| "The calling workflow step is no longer running.".into())
+    }
+}
+
+impl RunQueue {
+    /// Runs an approved tool call in its caller's scope. Dropping the callback cancels the
+    /// work, but leaves the task alive to stop a running child and close its provider leg.
+    pub async fn call_workflow_tool(
+        self: &Arc<Self>,
+        invocation: CallbackToolInvocation,
+    ) -> CallbackToolResult {
+        let admission = self.admission();
+        let turn = match admission.workflow_caller(invocation.session_id, invocation.run_id) {
+            Ok(turn) => turn,
+            Err(error) => {
+                return CallbackToolResult::Denied {
+                    error: Some(error.to_string()),
+                };
+            }
+        };
+        let redaction = Arc::clone(&turn.scope.redaction);
+        let cancel = turn.signals.canceled.child_token();
+        let _guard = cancel.clone().drop_guard();
+        let queue = Arc::clone(self);
+        let task = admission.tasks.spawn(async move {
+            let arguments = serde_json::from_value(Value::Object(invocation.arguments))?;
+            queue.run_tool(&turn, arguments, cancel).await
+        });
+        match task.await {
+            Ok(Ok(mut output)) => {
+                redaction.scrub_json(&mut output);
+                CallbackToolResult::Completed {
+                    output: Some(output),
+                    session_links: Vec::new(),
+                }
+            }
+            Ok(Err(error)) => {
+                let words = match error.downcast::<AgentStepRefusal>() {
+                    Ok(refused) => failure_message(refused.0),
+                    Err(error) => error.to_string(),
+                };
+                CallbackToolResult::Failed {
+                    error: Some(redaction.scrub(&words).into_owned()),
+                }
+            }
+            Err(error) => CallbackToolResult::Failed {
+                error: Some(redaction.scrub(&error.to_string()).into_owned()),
+            },
+        }
+    }
+
+    async fn run_tool(
+        &self,
+        turn: &WorkflowTurn,
+        arguments: WorkflowToolArguments,
+        cancel: CancellationToken,
+    ) -> Result<Value, PortError> {
+        let WorkflowToolArguments { target, input } = arguments;
+        let (request, tools) = if let Some(node) = target.strip_prefix(NODE) {
+            let node_id = WorkflowNodeId::new(node.to_owned()).ok_or("Choose a workflow tool.")?;
+            let edges = turn
+                .scope
+                .tools
+                .as_ref()
+                .ok_or("This step has no attached tools.")?;
+            match edges
+                .call(
+                    turn.opening.permission_level,
+                    node_id,
+                    input,
+                    cancel.clone(),
+                )
+                .await?
+            {
+                AttachedToolResult::Output(output) => return Ok(output),
+                AttachedToolResult::Peer { request, tools } => (request, tools),
+            }
+        } else if let Some(index) = target.strip_prefix(HELPER) {
+            (turn.member_task(index.parse()?, input)?, None)
+        } else {
+            return Err("Choose one of the attached tools.".into());
+        };
+        if cancel.is_cancelled() {
+            return Err("The tool call was canceled.".into());
+        }
+        let peer = self
+            .run(
+                request,
+                AgentStepScope {
+                    redaction: Arc::clone(&turn.scope.redaction),
+                    caller: Some(turn.run_id),
+                    tools,
+                },
+            )
+            .await?;
+        let outcome = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                peer.cancel().await?;
+                return Err("The sidekick task was canceled.".into());
+            }
+            outcome = peer.outcome() => outcome?,
+        };
+        match outcome {
+            AgentStepOutcome::Completed { items, .. } => items
+                .into_iter()
+                .next()
+                .map(|item| item.json.0)
+                .ok_or_else(|| "The sidekick returned no answer.".into()),
+            AgentStepOutcome::Failed { error } => Err(failure_message(error).into()),
+            AgentStepOutcome::AccountSpent { .. } => {
+                Err("The sidekick reached its account limit.".into())
+            }
+        }
+    }
+}
+
+impl WorkflowTurn {
+    fn member_task(
+        &self,
+        index: usize,
+        input: Map<String, Value>,
+    ) -> Result<AgentStepRequest, PortError> {
+        let member = self
+            .opening
+            .helpers
+            .get(index)
+            .ok_or("Choose one of this team's sidekicks.")?;
+        let task = input
+            .get("task")
+            .and_then(Value::as_str)
+            .filter(|task| !task.trim().is_empty())
+            .ok_or("Give the sidekick a task.")?;
+        let mut params = Map::new();
+        params.insert(
+            "definition".into(),
+            serde_json::to_value(member.definition)?,
+        );
+        if let Some(binding) = &member.binding {
+            params.insert("binding".into(), serde_json::to_value(binding)?);
+        }
+        params.insert("prompt".into(), Value::String(task.to_owned()));
+        Ok(AgentStepRequest {
+            session_id: self.session_id,
+            step: self.opening.step.clone(),
+            node_key: self.node_key.clone(),
+            working_folder: self.opening.working_folder.as_str().into(),
+            permission_level: self.opening.permission_level,
+            params,
+        })
+    }
+}
+
+fn failure_message(error: WorkflowStepError) -> String {
+    match error {
+        WorkflowStepError::Uncoded(error) => error.message.as_str().to_owned(),
+        WorkflowStepError::Coded(error) => error.message.as_str().to_owned(),
+        WorkflowStepError::AgentResolution(error) => error.message.as_str().to_owned(),
+    }
+}

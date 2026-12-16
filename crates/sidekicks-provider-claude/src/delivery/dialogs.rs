@@ -735,14 +735,7 @@ async fn read_pending_dialogs(
     channel: &dyn ClaudeProcessChannel,
 ) -> Result<Vec<String>, DriverError> {
     let reply = channel
-        .send_control_request(ClaudeControlRequest::Initialize {
-            hooks: None,
-            agents: None,
-            supported_dialog_kinds: None,
-            per_task_stop_affordance: None,
-            sdk_mcp_servers: None,
-            sdk_mcp_server_configs: None,
-        })
+        .send_control_request(ClaudeControlRequest::bare_initialize())
         .await;
     match reply {
         Ok(answer) => answer

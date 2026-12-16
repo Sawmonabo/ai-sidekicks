@@ -14,6 +14,7 @@ use serde_json::Value;
 use serde_json::value::RawValue;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::control::ProcessExit;
+use sidekicks_contracts::session::inspector::SessionAutoMemoryReading;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
@@ -29,12 +30,14 @@ use crate::session::process::{
     ClaudeCodeProcess, ClaudeProcessEnd, ClaudeProcessLaunch, ClaudeProcessListener,
     ClaudeStreamFrame,
 };
+use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
     ClaudeContextUsageDetail, ClaudeControlRequest, ClaudePermissionMode, ClaudeSettingsReply,
 };
 use crate::session::transport::inbound::ClaudeInboundRequestEvent;
 use crate::session::transport::readings::{ClaudeDraftRead, ClaudeModelCatalogReading};
+use crate::spawn::arguments::CLAUDE_NO_MCP_SERVERS;
 use crate::spawn::launch::{ClaudeLaunchError, ClaudeProcessLauncher};
 use crate::spawn::settings::{ClaudeLaunchSettings, ClaudeSpawnSettings};
 use crate::spawn::system_prompt::claude_appended_system_prompt_arguments;
@@ -327,6 +330,69 @@ impl ClaudeShortProcess {
     pub(crate) async fn close(self) {
         self.process.close().await;
     }
+}
+
+/// A process's settings alone omit the memory switch set in a settings file's environment.
+/// Ask the dialog in the same home and folder before any agent's instructions are assembled.
+/// This process has no conversation, hooks, user input or model turn.
+pub(super) async fn read_agent_memory_switch(
+    launcher: &ClaudeProcessLauncher,
+    executable: &ResolvedProviderExecutable,
+    working_folder: PathBuf,
+    switch: Option<bool>,
+    has_managed_mcp_file: bool,
+) -> Result<bool, ClaudeLaunchError> {
+    let deadline = tokio::time::Instant::now() + CLAUDE_REQUEST_DEADLINE;
+    let mut settings = ClaudeSpawnSettings::short_process();
+    settings.auto_memory_enabled = switch;
+    let mut arguments: Vec<_> = CLAUDE_CONTROL_ONLY_ARGUMENTS
+        .into_iter()
+        .chain(["--tools", ""])
+        .map(str::to_owned)
+        .collect();
+    if !has_managed_mcp_file {
+        arguments.push(CLAUDE_NO_MCP_SERVERS.to_owned());
+    }
+    let short = ClaudeShortProcess::launch(
+        launcher,
+        ClaudeProcessLaunch {
+            start: executable.start.clone(),
+            arguments,
+            settings: ClaudeLaunchSettings::Daemon(Box::new(settings)),
+            project_tool_servers: None,
+            environment: executable.environment.clone(),
+            working_folder,
+            provider_session_id: mint_uuid_v7().to_string(),
+            account: ClaudeProcessAccount::new(None),
+            token: None,
+            telemetry_target: None,
+        },
+    )
+    .await?;
+    // Keep the close alive even if a canceled start drops its caller.
+    let cancel = tokio_util::sync::CancellationToken::new();
+    let _cancel = cancel.clone().drop_guard();
+    tokio::spawn(async move {
+        let read=async {
+            short.process.send_initialize(ClaudeControlRequest::bare_initialize()).await?;
+            let reply=short.process.send_control_request(ClaudeControlRequest::GetMemoryDialog{}).await?;
+            match crate::session::memory::read_claude_memory_dialog(reply.response.as_deref()) {
+                SessionAutoMemoryReading::Read { enabled, .. }=> Ok(enabled),
+                SessionAutoMemoryReading::Unread{..}|SessionAutoMemoryReading::ListedAtNextStart{..}=>
+                    Err(ClaudeLaunchError::Unanswered{what:"the Auto memory switch".to_owned()}),
+            }
+        };
+        let answer=tokio::select! {
+            ()=cancel.cancelled()=>Err(ClaudeLaunchError::Stopping),
+            answer=tokio::time::timeout_at(deadline,read)=>answer.unwrap_or_else(|_|Err(ClaudeLaunchError::Unanswered{what:"the memory dialog".to_owned()})),
+        };
+        if answer.is_ok(){
+            short.process.stop(CLAUDE_REQUEST_DEADLINE,Some(deadline)).await;
+        }else{
+            short.process.terminate().await;
+        }
+        answer
+    }).await.map_err(|error|ClaudeLaunchError::Spawn(std::io::Error::other(error)))?
 }
 
 /// Reads the context usage of the process behind `channel`, a short process or a session's live

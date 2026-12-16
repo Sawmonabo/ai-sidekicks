@@ -46,7 +46,6 @@ mod skills;
 mod spawn;
 mod spent_retries_signal;
 mod standalone_sessions;
-mod switch_variable;
 mod telemetry;
 mod tools;
 mod turn_evidence;

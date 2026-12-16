@@ -45,6 +45,9 @@ pub(crate) const TURN_SNAPSHOT_SUBJECT: &str = "sidekicks: turn-boundary snapsho
 /// message is an object id input, so identity content would make identical state hash differently.
 pub(crate) const WORKFLOW_RUN_SNAPSHOT_SUBJECT: &str = "sidekicks: workflow run snapshot";
 
+/// Git dates have only seconds, too coarse to place step writes either side of a pause.
+pub(crate) const CAPTURE_TIME_TRAILER: &str = "Captured-At: ";
+
 /// The subject of each of a command's two captures, the same bytes every time for the same reason.
 pub(crate) const COMMAND_CAPTURE_SUBJECT: &str = "sidekicks: command capture";
 

@@ -1,33 +1,55 @@
-// The standing-permission list's own read state. Its phase is separate from the approvals
-// projection's, so neither list hides behind the other's loading.
-
-import type { RememberedRule } from "@ai-sidekicks/contracts/approval";
-
-import { Nothing } from "#renderer/components/Nothing/Nothing.js";
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { RememberedRule, RememberedRuleId } from "@ai-sidekicks/contracts/approval";
+import { refusedActWords } from "#renderer/lib/code-words.js";
+import { callDaemon } from "#renderer/services/daemon/reply.js";
+import { usePlatformBridge } from "#renderer/services/platform/hooks/usePlatformBridge.js";
+import type { WindowStore } from "#renderer/store/window/store.js";
 import { RememberedRules } from "./RememberedRules.js";
-import { type RowsReadPhase } from "#renderer/lib/reads/rows-phase.js";
 
-/**
- * One standing-permission list, rendered for the phase its read is in.
- *
- * @consumedBy the inspector's Rules section
- */
-export function RulesSection(props: RulesSectionProps): React.JSX.Element {
-  if (props.phase.status === "loading") {
-    return <Nothing kind="not-loaded" placement="block" title="Loading…" />;
+/** Hide a revoked rule at the press and put it back if the background service refuses. */
+export function RulesSection({
+  rules,
+  frameStore,
+  refresh,
+}: {
+  readonly rules: readonly RememberedRule[];
+  readonly frameStore: WindowStore;
+  readonly refresh: () => void;
+}): React.JSX.Element {
+  const bridge = usePlatformBridge();
+  const pending = useRef(new Set<RememberedRuleId>());
+  const [hidden, setHidden] = useState<ReadonlySet<RememberedRuleId>>(() => new Set());
+  const visible = useMemo(() => rules.filter((rule) => !hidden.has(rule.ruleId)), [rules, hidden]);
+  useEffect(() => {
+    // A successful press stays hidden until a fresh listing no longer carries the rule.
+    setHidden((previous) => {
+      if (!previous.size) return previous;
+      const kept = new Set(
+        rules.filter((rule) => previous.has(rule.ruleId)).map((rule) => rule.ruleId),
+      );
+      return kept.size === previous.size ? previous : kept;
+    });
+  }, [rules]);
+  function revoke(ruleId: RememberedRuleId): void {
+    if (pending.current.has(ruleId)) return;
+    pending.current.add(ruleId);
+    setHidden((previous) => new Set(previous).add(ruleId));
+    void callDaemon(bridge, "approval.rule.revoke", { ruleId }).then((reply) => {
+      pending.current.delete(ruleId);
+      if (reply.status === "refused") {
+        setHidden((previous) => {
+          const next = new Set(previous);
+          next.delete(ruleId);
+          return next;
+        });
+        frameStore.showToast({
+          title: refusedActWords("revoke rule", reply.refusal),
+          ink: "refused",
+          leaving: { kind: "fade" },
+        });
+      }
+      refresh();
+    });
   }
-  return (
-    <RememberedRules
-      rules={props.phase.rows}
-      unreadableCount={props.phase.unreadableCount}
-      revokingRuleIds={props.revokingRuleIds}
-      onRevoke={props.onRevoke}
-    />
-  );
-}
-
-interface RulesSectionProps {
-  readonly phase: RowsReadPhase<RememberedRule>;
-  readonly revokingRuleIds: ReadonlySet<string>;
-  readonly onRevoke: (ruleId: string) => void;
+  return <RememberedRules rules={visible} onRevoke={revoke} />;
 }

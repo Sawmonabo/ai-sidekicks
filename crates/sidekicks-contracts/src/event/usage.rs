@@ -46,6 +46,16 @@ pub enum UsageContainment {
     UnconfirmedUnsubtracted,
 }
 
+/// A provider that reports a whole turn's cost names the conversation and turn together.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UsageBillingTurn {
+    /// The conversation this turn belongs to.
+    pub thread_id: BoundedText<1, EVENT_FIELD_MAX_LEN>,
+    /// The turn whose charge covers the readings.
+    pub turn_id: BoundedText<1, EVENT_FIELD_MAX_LEN>,
+}
+
 /// The `usage.tokenCount.recorded` payload: one turn's own token figures, never a running total, so
 /// a run's or a session's total is the sum of its rows. A count is absent when the provider
 /// reported none, never zero. The account is the one the turn was charged to: the account its
@@ -116,6 +126,16 @@ pub struct UsageTokenCountRecordedPayload {
     pub reasoning_tokens: Option<SafeInt<0>>,
     /// Whether `input_tokens` has the cache's read and written tokens taken out.
     pub containment: UsageContainment,
+    /// The provider the reading came from, kept even if the account is later removed.
+    pub provider_name: ProviderId,
+    /// Set while the provider prices a whole turn. The stored identity survives a restart.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "UsageBillingTurn")]
+    pub billing_turn: Option<UsageBillingTurn>,
     /// The account the turn was charged to: its binding's account when the reading was recorded.
     pub provider_account_id: ProviderAccountId,
     /// The account's credential generation seen with the turn.
@@ -820,6 +840,7 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
           provider's move of a turn onto another model.",
     definitions: &[
         Definition::read::<UsageContainment>(),
+        Definition::read::<UsageBillingTurn>(),
         Definition::read::<UsageTokenCountRecordedPayload>(),
         Definition::read::<UsageSighting>(),
         Definition::read::<UsageSightingSource>(),

@@ -10,7 +10,7 @@ use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::wire::id::{UuidText, UuidTextForm};
 use sidekicks_contracts::wire::instant::WireInstant;
-use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_contracts::wire::text::{ComposedText, NonEmptyText};
 use sidekicks_contracts::workflow::definition::document::WorkflowContentHash;
 use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
 use sidekicks_contracts::workflow::run::status::{WorkflowStepStatus, WorkflowWaitCause};
@@ -108,6 +108,7 @@ static SUCCEED_STEP_SQL: LazyLock<String> = LazyLock::new(|| {
   SET status = '{succeeded}', finished_at = @finished_at, output_ref = @output_ref,
       output_item_counts_json = @output_item_counts_json, log_ref = @log_ref,
       cost_usd_micros = @cost_usd_micros, cost_account_id = @cost_account_id,
+      advisories_json = @advisories,
       {CLEAR_WAIT_COLUMNS_SQL}
   WHERE {STEP_KEY_SQL}"
     )
@@ -336,6 +337,7 @@ pub(crate) fn succeed_step(
     output_lengths: &[usize],
     log_ref: &WorkflowPayloadRef,
     cost: Option<&WorkflowCost>,
+    advisories: Option<&[ComposedText]>,
 ) -> WriteStatement {
     keyed_statement(
         &SUCCEED_STEP_SQL,
@@ -351,6 +353,12 @@ pub(crate) fn succeed_step(
             (
                 Cow::Borrowed("@cost_usd_micros"),
                 cost.map_or(Value::Null, |cost| safe_integer(cost.usd_micros.0.get())),
+            ),
+            nullable_text_binding(
+                "@advisories",
+                advisories
+                    .map(|values| serde_json::to_string(values).expect("advisories hold only text"))
+                    .as_deref(),
             ),
             nullable_text_binding(
                 "@cost_account_id",

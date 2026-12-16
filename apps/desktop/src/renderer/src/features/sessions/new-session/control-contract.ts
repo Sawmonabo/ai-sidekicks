@@ -11,5 +11,5 @@ export interface NewSessionControlProps {
   readonly bridge: PlatformBridge;
   readonly frameStore: WindowStore;
   readonly recentProjects: readonly ProjectFolder[];
-  readonly destinations: SessionDestinations;
+  readonly destinations: Pick<SessionDestinations, "openClone" | "openSession" | "openDraft">;
 }

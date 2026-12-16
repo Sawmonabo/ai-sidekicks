@@ -6,15 +6,20 @@ use std::future::{Ready, ready};
 use rusqlite::{Connection, OptionalExtension as _};
 use serde_json::{Value, json};
 use sidekicks_contracts::method_descriptor::EmptyPayload;
+use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_contracts::wire::{AnyValue, instant::WireInstant, record::JsonRecord};
 use sidekicks_contracts::workflow::definition::builder::WorkflowEnabledUpdateRequest;
 use sidekicks_contracts::workflow::definition::document::WorkflowDefinitionId;
 use sidekicks_contracts::workflow::definition::methods::{
-    WorkflowCreateOrigin, WorkflowDefinitionCreateRequest, WorkflowDefinitionListRequest,
-    WorkflowDefinitionReadRequest, WorkflowDefinitionUpdateRequest,
+    WorkflowCommand, WorkflowCreateOrigin, WorkflowDefinitionCreateRequest,
+    WorkflowDefinitionListRequest, WorkflowDefinitionReadRequest, WorkflowDefinitionUpdateRequest,
 };
 use sidekicks_contracts::workflow::definition::versions::WorkflowVersionDiffReadRequest;
 use sidekicks_contracts::workflow::kind::WorkflowParamSpec;
+use sidekicks_contracts::workflow::run::control::{
+    WorkflowRunCancelRequest, WorkflowRunResumeRequest,
+};
 use sidekicks_ipc::registry::HandlerError;
 use sidekicks_policy::workflow_start::WorkflowAction;
 use sidekicks_store::database::connection::read_pool::ReadLength;
@@ -30,7 +35,9 @@ use super::inputs::{
 use super::runs::{date, page};
 use crate::definitions::errors::DefinitionRefusal;
 use crate::definitions::library::WorkflowLibrary;
-use crate::definitions::store::{WorkflowDefinitionStoreError, mint_definition_id};
+use crate::definitions::store::{
+    WorkflowDefinitionStoreError, WorkflowSaveAuthor, mint_definition_id,
+};
 use crate::definitions::versions::history::WorkflowVersions;
 use crate::packages::locks::CodeLocks;
 
@@ -302,6 +309,15 @@ impl WorkflowTools {
         caller
             .require(WorkflowAction::Author(definition_id))
             .await?;
+        self.apply_schedule(&caller.author(), input).await
+    }
+
+    async fn apply_schedule(
+        &self,
+        author: &WorkflowSaveAuthor,
+        mut input: WorkflowScheduleSetToolInput,
+    ) -> Result<String, Error> {
+        let definition_id = input.definition_id;
         let mut document = self
             .engine
             .reloader
@@ -317,6 +333,17 @@ impl WorkflowTools {
                 "Not saved: {name} has no schedule trigger. Add one with workflow_update."
             )));
         }
+        if author.agent_id.is_none() {
+            input.time_zone = document
+                .trigger
+                .params
+                .as_map()
+                .get("timeZone")
+                .and_then(|zone| zone.0.as_str())
+                .map(str::to_owned)
+                .or_else(|| jiff::tz::TimeZone::system().iana_name().map(str::to_owned))
+                .and_then(NonEmptyText::new);
+        }
         let params = schedule_params(document.trigger.params, &input)?;
         crate::triggers::validate_schedule(&params)
             .map_err(|reason| Error::Refused(format!("Not saved: {reason}")))?;
@@ -331,7 +358,7 @@ impl WorkflowTools {
         let saved = self
             .engine
             .definitions
-            .update(&request, &caller.author())
+            .update(&request, author)
             .await
             .map_err(save_error)?;
         self.triggers
@@ -349,7 +376,7 @@ impl WorkflowTools {
                 other @ (HandlerError::Internal(_) | HandlerError::Canceled) => other.into(),
             })?;
         let status = if off {
-            format!("{name}'s schedule is off")
+            format!("{name} no longer runs on a schedule")
         } else {
             let node_id = request.document.trigger.id;
             let next = self
@@ -390,10 +417,14 @@ impl WorkflowTools {
             }
             status
         };
-        Ok(format!(
-            "{status} · saved as version {}.",
-            saved.version_number.get()
-        ))
+        Ok(if author.agent_id.is_some() {
+            format!(
+                "{status} · saved as version {}.",
+                saved.version_number.get()
+            )
+        } else {
+            status
+        })
     }
 
     /// Arms or disarms using the same scheduler as the builder.
@@ -406,6 +437,19 @@ impl WorkflowTools {
         caller
             .require(WorkflowAction::Author(definition_id))
             .await?;
+        let (name, count) = self.switch(definition_id, input.enabled).await?;
+        Ok(if input.enabled {
+            format!("Enabled {name} · {count} trigger on.")
+        } else {
+            format!("Disabled {name}.")
+        })
+    }
+
+    async fn switch(
+        &self,
+        definition_id: WorkflowDefinitionId,
+        enabled: bool,
+    ) -> Result<(String, u64), Error> {
         let name = self
             .engine
             .reloader
@@ -420,18 +464,68 @@ impl WorkflowTools {
             .triggers
             .enable(WorkflowEnabledUpdateRequest {
                 definition_id,
-                enabled: input.enabled,
+                enabled,
             })
             .await?;
-        Ok(if answer.enabled {
-            format!(
-                "Enabled {} · {} trigger on.",
-                name.as_str(),
-                answer.armed_trigger_count.get()
-            )
-        } else {
-            format!("Disabled {}.", name.as_str())
-        })
+        Ok((name.as_str().to_owned(), answer.armed_trigger_count.get()))
+    }
+
+    /// Runs a person's composer command through the same scheduler, saves and run controls.
+    pub async fn session_command(
+        &self,
+        device_id: DeviceId,
+        command: WorkflowCommand,
+    ) -> Result<String, Error> {
+        match command {
+            WorkflowCommand::Enabled {
+                definition_id,
+                enabled,
+            } => {
+                let (name, _) = self.switch(definition_id, enabled).await?;
+                Ok(if enabled {
+                    format!("Enabled {name}")
+                } else {
+                    format!("Disabled {name}")
+                })
+            }
+            WorkflowCommand::Schedule {
+                definition_id,
+                expected_version_number,
+                expression,
+            } => {
+                self.apply_schedule(
+                    &WorkflowSaveAuthor {
+                        device_id,
+                        agent_id: None,
+                    },
+                    WorkflowScheduleSetToolInput {
+                        definition_id,
+                        expected_version_number,
+                        expression,
+                        time_zone: None,
+                    },
+                )
+                .await
+            }
+            WorkflowCommand::Cancel { workflow_run_id } => {
+                self.engine
+                    .cancel(WorkflowRunCancelRequest {
+                        workflow_run_id,
+                        reason: None,
+                    })
+                    .await?;
+                Ok(format!("Canceled {workflow_run_id}"))
+            }
+            WorkflowCommand::Resume { workflow_run_id } => {
+                self.engine
+                    .resume(WorkflowRunResumeRequest {
+                        workflow_run_id,
+                        version_repin: None,
+                    })
+                    .await?;
+                Ok(format!("Resumed {workflow_run_id}"))
+            }
+        }
     }
 }
 

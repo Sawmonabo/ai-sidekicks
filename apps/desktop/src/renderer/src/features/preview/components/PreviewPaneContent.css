@@ -49,3 +49,12 @@
   min-block-size: 0;
   overflow: hidden;
 }
+
+.meridian-preview-pane__body {
+  display: grid;
+  justify-items: start;
+  gap: var(--meridian-space-2);
+  padding: var(--meridian-space-3);
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-sm);
+}

@@ -3,6 +3,7 @@
 
 import { Nothing } from "#renderer/components/Nothing/Nothing.js";
 import { type PaneContextOf } from "#renderer/registries/panes/body-for-kind.js";
+import { ProviderInspection } from "./ProviderInspection.js";
 import { SessionSnapshots } from "./SessionSnapshots.js";
 import { CostSection } from "../cost/CostSection.js";
 import { InspectedEntity } from "../entity-detail/components/InspectedEntity.js";
@@ -31,7 +32,17 @@ export function InspectorPaneBody(props: {
   return (
     <>
       <InspectedEntity entityRef={context.entity} sessionStore={context.sessionStore} />
-      <CostSection key={context.sessionStore.sessionId} session={context.sessionStore} />
+      <CostSection
+        key={context.sessionStore.sessionId}
+        session={context.sessionStore}
+        checkoutId={context.entity.id}
+        requests={context.frameStore.paneOpenRequests}
+      />
+      <ProviderInspection
+        key={"provider-" + context.sessionStore.sessionId}
+        session={context.sessionStore}
+        frameStore={context.frameStore}
+      />
       <SessionSnapshots session={context.sessionStore} />
     </>
   );

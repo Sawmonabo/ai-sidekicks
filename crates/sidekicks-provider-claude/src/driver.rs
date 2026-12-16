@@ -49,7 +49,9 @@ use sidekicks_provider::driver::mcp_server::project_servers::ProjectMcpServers;
 use sidekicks_provider::driver::mcp_server::read::{
     McpServersReadRequest, ProviderMcpServersReading,
 };
-use sidekicks_provider::driver::mcp_server::resources::{McpResourceReadSource, McpResourceSource};
+use sidekicks_provider::driver::mcp_server::resources::{
+    McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach,
+};
 use sidekicks_provider::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
 };
@@ -522,6 +524,13 @@ impl ProviderDriver for ClaudeDriver {
         before: McpServerObserved,
     ) -> BoxFuture<'_, McpServerWriteOutcome> {
         async move { self.write_mcp_server(&write, &before).await }.boxed()
+    }
+
+    fn read_mcp_server_reach(
+        &self,
+        launch: McpServerLaunch,
+    ) -> BoxFuture<'_, Result<McpServerReach, DriverError>> {
+        self.reach_tool_server(launch).boxed()
     }
 
     fn list_mcp_resources(

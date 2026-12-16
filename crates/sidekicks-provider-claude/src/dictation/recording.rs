@@ -9,8 +9,9 @@ use sidekicks_contracts::voice::{
     VoiceServiceErrorReason,
 };
 use sidekicks_contracts::wire::text::NonEmptyText;
-use sidekicks_provider::voice::recording::RecordingRequest;
+use sidekicks_provider::voice::recording::{RecordingRequest, Stop};
 use std::time::Duration;
+use tokio::sync::watch;
 use tokio::time::{Instant, sleep, sleep_until, timeout_at};
 use tokio_tungstenite::tungstenite::Message;
 
@@ -58,6 +59,7 @@ struct Capture {
 
 enum Failure {
     Network,
+    Refused(Reason),
     Service(NonEmptyText),
 }
 
@@ -78,11 +80,14 @@ impl Capture {
     }
 
     fn finish(&self) -> Option<VoiceDictationFailure> {
+        let end = self
+            .closing
+            .map_or_else(Instant::now, |deadline| deadline - GRACE);
         if self.has_words {
             None
         } else if self.heard_sound {
             Some(failure(Reason::NoSpeech))
-        } else if self.began.elapsed() > Duration::from_secs(2) {
+        } else if end.saturating_duration_since(self.began) > Duration::from_secs(2) {
             Some(failure(Reason::NoSound))
         } else {
             None
@@ -121,6 +126,19 @@ impl Capture {
         Ok(())
     }
 
+    async fn attempt(
+        &mut self,
+        request: &mut RecordingRequest,
+        connection: &Connection,
+    ) -> Result<(), Failure> {
+        match timeout_at(self.deadline(), socket::open(connection)).await {
+            Ok(Ok(socket)) => self.stream(request, connection, socket).await,
+            Ok(Err(Failed::SignIn)) => Err(Failure::Refused(Reason::SignInRefused)),
+            Ok(Err(Failed::Refused)) => Err(Failure::Refused(Reason::NotSent)),
+            Ok(Err(Failed::Connection)) | Err(_) => Err(Failure::Network),
+        }
+    }
+
     async fn stream(
         &mut self,
         request: &mut RecordingRequest,
@@ -149,7 +167,11 @@ impl Capture {
                         self.remember(&bytes);
                         Message::Binary(bytes)
                     }else{
-                        self.closing=Some(Instant::now()+GRACE);
+                        let stopped = match *request.stop.borrow() {
+                            Stop::Finish(at) => at,
+                            Stop::Cancel | Stop::Open => Instant::now(),
+                        };
+                        self.closing=Some(stopped+GRACE);
                         Message::Text(CLOSE.into())
                     };
                     send(&mut socket,outgoing,self.deadline()).await?;
@@ -173,6 +195,18 @@ async fn send(socket: &mut Speech, message: Message, deadline: Instant) -> Resul
         .map_err(|_transport| Failure::Network)
 }
 
+/// A stop also bounds attempts that have not finished opening or sending a frame.
+pub(super) async fn close_deadline(mut stop: watch::Receiver<Stop>) {
+    let at = match stop.wait_for(|signal| *signal != Stop::Open).await {
+        Ok(signal) => match *signal {
+            Stop::Finish(at) => at,
+            Stop::Cancel | Stop::Open => return,
+        },
+        Err(_) => return,
+    };
+    sleep_until(at + GRACE).await;
+}
+
 pub(super) async fn run(
     request: &mut RecordingRequest,
     connection: Connection,
@@ -188,17 +222,22 @@ pub(super) async fn run(
         closing: None,
     };
     let mut retried = false;
+    let stopped = close_deadline(request.stop.clone());
+    tokio::pin!(stopped);
     loop {
-        let result = match timeout_at(capture.deadline(), socket::open(&connection)).await {
-            Ok(Ok(socket)) => capture.stream(request, &connection, socket).await,
-            Ok(Err(Failed::SignIn)) => return Some(failure(Reason::SignInRefused)),
-            Ok(Err(Failed::Refused)) => return Some(failure(Reason::NotSent)),
-            Ok(Err(Failed::Connection)) | Err(_) => Err(Failure::Network),
+        let result = tokio::select! {
+            result = capture.attempt(request, &connection) => result,
+            ()=&mut stopped => return if capture.closing.is_some() || capture.has_words {
+                capture.finish()
+            } else {
+                Some(failure(Reason::NotSent))
+            }
         };
         match result {
             Ok(()) => return capture.finish(),
             Err(Failure::Network) if capture.closing.is_some() => return capture.finish(),
-            Err(_)
+            Err(Failure::Refused(reason)) => return Some(failure(reason)),
+            Err(Failure::Network | Failure::Service(_))
                 if !retried
                     && !capture.has_words
                     && capture.closing.is_none()

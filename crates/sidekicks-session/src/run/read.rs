@@ -638,19 +638,19 @@ pub fn read_run_provider(
 /// state and version, its agent and its newest touch; the agent and the touch are `None` when its
 /// `agent.run.queued` is past the read bound or skipped.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct SessionLiveRunRow {
+pub struct SessionLiveRunRow {
     /// The run.
-    pub(crate) run_id: RunId,
+    pub run_id: RunId,
     /// The run it was reached from; absent on a lead run.
-    pub(crate) parent_run_id: Option<RunId>,
+    pub parent_run_id: Option<RunId>,
     /// Its state.
-    pub(crate) state: RunState,
+    pub state: RunState,
     /// Its version.
-    pub(crate) run_version: SafeInt<0>,
+    pub run_version: SafeInt<0>,
     /// The agent its `agent.run.queued` names.
-    pub(crate) agent_id: Option<AgentId>,
+    pub agent_id: Option<AgentId>,
     /// When its newest readable lifecycle event happened.
-    pub(crate) touched_at: Option<WireInstant>,
+    pub touched_at: Option<WireInstant>,
     /// Start of the last turn visible within the same read bound.
     pub(crate) turn_started_at: Option<WireInstant>,
 }
@@ -658,7 +658,7 @@ pub(crate) struct SessionLiveRunRow {
 /// The live runs of `session_id` in the order they were written, read on `reader` with the log
 /// read before `read_bound`. Fails when SQLite refuses the read or a stored column does not read
 /// as its type.
-pub(crate) fn read_session_live_runs(
+pub fn read_session_live_runs(
     reader: &Connection,
     session_id: &SessionId,
     read_bound: i64,

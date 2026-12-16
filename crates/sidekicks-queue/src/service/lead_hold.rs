@@ -24,6 +24,7 @@ use sidekicks_std::keyed_lock::KeyHold;
 use crate::delivery::LeadHoldId;
 use crate::error::QueueError;
 use crate::provider_session::errors::ProviderSessionError;
+use crate::run_lifecycle::ContinueCause;
 use crate::service::RunQueue;
 
 /// The queue's [`LeadFreeRunner`] for the drivers, holding the queue weakly, since the drivers'
@@ -208,7 +209,7 @@ impl RunQueue {
             RunState::Queued => self.admission.start(session_id, run_id),
             RunState::Interrupted => {
                 self.lifecycle
-                    .continue_interrupted_run(hold, run_id, true)
+                    .continue_interrupted_run(hold, run_id, ContinueCause::Send)
                     .await?;
                 // A run left resting, with no continue under way, would keep the reservation.
                 if let Some(reserved_id) = reserved_id

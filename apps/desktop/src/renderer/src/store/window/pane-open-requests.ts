@@ -13,16 +13,20 @@ import type { BlockPaneAddress } from "#renderer/routing/panes/address.js";
 export interface PaneOpenRequest {
   readonly sessionId: string;
   readonly address: BlockPaneAddress;
+  /** Only until the inspector has mounted and loaded the receipt. */
+  readonly focusLimit?: "spend" | "tokens";
 }
 
 /** The window's one held pane-open request. One instance per window store. */
 export class PaneOpenRequests {
   readonly #arrivals = new Emitter<PaneOpenRequest>("pane open request");
   #held: PaneOpenRequest | undefined;
+  #limit: PaneOpenRequest | undefined;
 
   /** Hold a request, replacing any request still held, and tell the layouts it arrived. */
   public request(request: PaneOpenRequest): void {
     this.#held = request;
+    this.#limit = request.focusLimit === undefined ? undefined : request;
     this.#arrivals.emit(request);
   }
 
@@ -37,6 +41,20 @@ export class PaneOpenRequests {
     }
     this.#held = undefined;
     return held.address;
+  }
+
+  /** A limit's field takes focus only in the requested inspector, once. */
+  public takeLimit(sessionId: string, checkoutId: string, limit: "spend" | "tokens"): boolean {
+    const request = this.#limit;
+    if (
+      request?.sessionId !== sessionId ||
+      request.address.kind !== "inspector" ||
+      request.address.entity.id !== checkoutId ||
+      request.focusLimit !== limit
+    )
+      return false;
+    this.#limit = undefined;
+    return true;
   }
 
   /** Called with each request as it is held. */

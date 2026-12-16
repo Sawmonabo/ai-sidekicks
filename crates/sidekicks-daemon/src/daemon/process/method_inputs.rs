@@ -81,6 +81,7 @@ use crate::ipc::handlers::agent::command::CommandMethodSources;
 use crate::ipc::handlers::approval::ApprovalMethodSources;
 use crate::ipc::handlers::driver::DriverMethodSources;
 use crate::ipc::handlers::mcp::McpMethodSources;
+use crate::ipc::handlers::repo::diff::register_git_diff;
 use crate::ipc::handlers::run::control::RunControlServices;
 use crate::ipc::handlers::run::queue::RunQueueMethods;
 use crate::ipc::handlers::session::controls::SessionControlMethods;
@@ -114,9 +115,35 @@ pub(crate) use services::{MethodInputs, MethodInputsStart};
 /// Builds and registers the socket methods, reporting any service that could not start.
 pub(crate) async fn register_method_inputs(
     builder: &mut MethodRegistryBuilder,
+    page_host: Arc<crate::ipc::local_gateway::page_host::PageHostRole>,
     start: MethodInputsStart<'_>,
 ) -> Result<MethodInputs, MethodInputsError> {
-    let launch_workflows = prepare_workflows(&start);
+    let physical_memory_bytes = physical_memory();
+    let browser = Arc::new(sidekicks_browser::host::Browser::new(
+        Arc::clone(&page_host),
+        sidekicks_browser::headless::Launch {
+            folder: start.data_folder.join("browser"),
+            headroom: sidekicks_queue::memory_gate::headroom_bytes(physical_memory_bytes),
+            spawner: start.spawner.clone(),
+            environment: Arc::clone(&start.base_environment),
+            settings: start
+                .settings
+                .watch()
+                .await
+                .map_err(|error| MethodInputsError::WorkflowEngine(Box::new(error)))?,
+            stop: start.work_stop.clone(),
+        },
+        Arc::clone(&start.database.pool),
+        Arc::clone(&start.database.writer),
+    ));
+    crate::ipc::handlers::preview::register(
+        builder,
+        Arc::clone(&browser),
+        page_host,
+        start.data_folder.join("preview-staging"),
+    )?;
+    let launch_workflows = prepare_workflows(&start, browser.clone());
+
     let cloud = cloud::CloudStart::new(&start)?;
     let MethodInputsStart {
         database,
@@ -164,7 +191,22 @@ pub(crate) async fn register_method_inputs(
     let presence = Arc::new(PresenceRegister::default());
     let reads = Arc::clone(&database.pool);
     let writer = Arc::clone(&database.writer);
+    register_git_diff(
+        builder,
+        git.clone(),
+        Arc::clone(&reads),
+        Arc::clone(&repo.snapshots),
+        data_folder.to_path_buf(),
+    )?;
     let read_damaged_from_sequence = Arc::clone(&database.read_damaged_from_sequence);
+    let budget = Arc::new(
+        crate::orchestration::budget_accountant::BudgetAccountant::new(
+            Arc::clone(&reads),
+            configuration.follow(),
+            Arc::clone(&read_damaged_from_sequence),
+        ),
+    );
+    crate::ipc::handlers::session::budget::register(builder, Arc::clone(&budget))?;
     let registry = Arc::clone(&providers.registry);
     let settings_reader: Arc<dyn MachineSettingsReader> = Arc::clone(&settings) as _;
     let epochs = Arc::clone(&providers.epochs);
@@ -267,7 +309,7 @@ pub(crate) async fn register_method_inputs(
         processes: Arc::clone(&providers.processes) as _,
         memory_gate: Arc::new(MemoryGate::new(
             MemoryGateFigures {
-                physical_memory_bytes: physical_memory(),
+                physical_memory_bytes,
                 quick_thread_bytes: QUICK_THREAD_BYTES,
                 ingest_worker_bytes: INGEST_WORKER_BYTES,
             },
@@ -314,8 +356,16 @@ pub(crate) async fn register_method_inputs(
         mcp_first_observations: mcp.first_observations,
         stop: work_stop.clone(),
     })?;
-    let workflows = launch_workflows(&session, Arc::clone(&roots.gate) as _)
-        .map_err(MethodInputsError::WorkflowEngine)?;
+    let mcp_client = Arc::new(McpClient::new(
+        Arc::clone(&providers.ports.questions),
+        version.clone(),
+    )?);
+    let mcp_dispatch = Arc::new(McpToolDispatch::new(Arc::clone(&writer)));
+    let tool_caller = sidekicks_mcp::client::dispatch::workflow_step::McpStepToolCaller::new(
+        Arc::clone(&mcp_client),
+        Arc::clone(&mcp_dispatch),
+    );
+    browser.attach_log(Arc::clone(&session.appender));
     let mcp_sign_ins = build_sign_ins(&McpSignInStart {
         providers: &registry,
         inventory: &mcp_inventory,
@@ -329,6 +379,18 @@ pub(crate) async fn register_method_inputs(
         appender: &session.appender,
     })
     .map_err(MethodInputsError::McpSignInPools)?;
+    let workflows = launch_workflows(
+        &session,
+        Arc::clone(&roots.gate) as _,
+        tool_caller.for_workflows(
+            Arc::clone(&mcp_inventory),
+            Arc::clone(&reads),
+            Arc::clone(&mcp_sign_ins.service),
+            resource_copy_spawner.clone(),
+            Arc::clone(&base_environment),
+        ),
+    )
+    .map_err(MethodInputsError::WorkflowEngine)?;
     let accounts = build_provider_account_plane(ProviderAccountPlaneStart {
         project_changes: repo.mounts.attach_notice().subscribe(),
         reads: Arc::clone(&reads),
@@ -375,6 +437,19 @@ pub(crate) async fn register_method_inputs(
         reads: Arc::clone(&reads),
         kinds: workflows.engine.kinds().kinds,
     };
+    session
+        .queue
+        .admission()
+        .register_spend_hold(Arc::clone(&budget) as _)?;
+    let limits = crate::orchestration::budget_accountant::limits::LimitChanges::listen(
+        Arc::clone(&budget),
+        Arc::clone(&writer),
+        Arc::clone(&session.engine),
+        Arc::clone(&session.queue),
+        Arc::clone(&session.appender),
+        &database.followers,
+    );
+    crate::ipc::handlers::session::limits::register(builder, limits)?;
     let switches = agent_switches::register_switches(
         database,
         &session,
@@ -391,21 +466,13 @@ pub(crate) async fn register_method_inputs(
     // Before the drivers' ports, the socket and the recovery pass, so every session open now is
     // held before a driver can publish for it and no create or close races the read.
     session.open_sessions.take_in_stored(&reads).await?;
-    let mcp_client = Arc::new(McpClient::new(
-        Arc::clone(&providers.ports.questions),
-        version.clone(),
-    )?);
-    let mcp_dispatch = Arc::new(McpToolDispatch::new(Arc::clone(&writer)));
     registry
         .agent_hooks
         .register(Arc::new(crate::provider_hook::handlers::HookServices {
             providers: Arc::downgrade(&registry),
             accounts: accounts.starts,
             pool: Arc::clone(&reads),
-            tools: sidekicks_mcp::client::dispatch::workflow_step::McpStepToolCaller::new(
-                Arc::clone(&mcp_client),
-                Arc::clone(&mcp_dispatch),
-            ),
+            tools: tool_caller,
             http: sidekicks_std::outbound_http::KeptOutboundClient::new(1),
             spawner: resource_copy_spawner.clone(),
             records: Arc::clone(&orphan_guard) as _,
@@ -569,6 +636,7 @@ pub(crate) async fn register_method_inputs(
     let voice = Arc::new(crate::ipc::handlers::voice::VoiceMethods {
         sources: Arc::clone(&driver_methods),
         activity: Arc::clone(&session.changes.voice),
+        transitions: Arc::clone(session.changes.transition_lock()),
         git: git.clone(),
         sleep: Arc::clone(&session.idle_sleep),
         settings: Arc::clone(&settings),
@@ -646,6 +714,7 @@ pub(crate) async fn register_method_inputs(
             definitions,
             switches: Arc::clone(&switches),
             run_control: RunControlServices {
+                queue: Arc::clone(&session.queue),
                 recovery: Arc::new(crate::ipc::handlers::run::recovery::RunRecovery {
                     decisions,
                     switches: Arc::clone(&switches),
@@ -696,6 +765,7 @@ pub(crate) async fn register_method_inputs(
             run_safety_holds: Arc::clone(&session.run_safety_holds),
             sessions: Arc::clone(&session.sessions),
             drafts: Arc::clone(&session.drafts),
+            browser: Arc::clone(&browser),
             staged_attachments: Arc::clone(&artifacts.staged_attachments),
             inbox_addresses: Arc::new(compose_session_inbox_addresses(&registry, &session_places)?),
             machine_device_id,
@@ -759,6 +829,11 @@ pub(crate) async fn register_method_inputs(
                 binding_cursors: Arc::clone(&session.binding_cursors),
             },
             session_max_steps: Arc::clone(&database.writer),
+            git_hosts: crate::ipc::handlers::repo::hosting::GitHosts {
+                git: git.clone(),
+                reads: Arc::clone(&reads),
+                writer: Arc::clone(&database.writer),
+            },
             branches: Arc::clone(&repo.branches),
             skills,
             working_folders: Arc::clone(&repo.folder_watch),
@@ -781,6 +856,7 @@ pub(crate) async fn register_method_inputs(
         },
     )?;
     Ok(MethodInputs {
+        browser: Arc::new(crate::agent_tools::browser::SessionBrowser(browser)),
         cloud,
         switches,
         session,

@@ -1,4 +1,4 @@
-//! A question record and the one call that answers it. An agent's held question on either
+//! The session's open questions and the one call that answers them. A held question on either
 //! provider, a tool server's question and a workflow step waiting for a form or a chat reply all
 //! become one question record the screen renders (`question.asked`), answered by one call
 //! (`question.resolve`), which also closes a tool server's form unanswered. The daemon holds an
@@ -17,6 +17,9 @@ use strum::{IntoStaticStr, VariantArray};
 use crate::free_form_string::FilesystemPath;
 use crate::internal::branded::branded_uuid_id;
 use crate::method::methods;
+use crate::workflow::run::step::record::WorkflowStepKey;
+
+mod list;
 use crate::provider::driver::methods::PROVIDER_WIRE_HANDLE_MAX_LEN;
 use crate::run::id::RunId;
 use crate::session::id::SessionId;
@@ -28,6 +31,7 @@ use crate::wire::list::BoundedVec;
 use crate::wire::number::Number;
 use crate::wire::record::JsonRecord;
 use crate::wire::text::{FreeFormText, NonEmptyText, is_ecmascript_whitespace};
+pub use list::{QuestionListRequest, QuestionListResponse, QuestionReceipt};
 
 branded_uuid_id! {
     /// The daemon-minted id of one question record.
@@ -488,6 +492,15 @@ question_asked! {
         )]
         #[schemars(with = "JsonRecord")]
         pub form_schema: Option<JsonRecord>,
+        /// The form's execution, for the same draft, folder picks and submission in either view.
+        #[serde(
+            default,
+            skip_serializing_if = "Option::is_none",
+            deserialize_with = "crate::wire::present"
+        )]
+        #[schemars(with = "WorkflowStepKey")]
+        #[garde(dive)]
+        pub form_step: Option<WorkflowStepKey>,
         /// Only a run's question is a tool server's form.
         #[serde(
             default,
@@ -773,6 +786,13 @@ pub enum QuestionAnswerInvalidReason {
 methods! {
     /// The `question.*` methods a client calls.
     pub const QUESTION_METHOD_DESCRIPTORS = [
+        /// Reads the open questions and the most recent workflow reply still on screen.
+        QuestionList = query "question.list" {
+            mutating: false,
+            params: QuestionListRequest,
+            result: QuestionListResponse,
+            refusals: [SessionNotFound],
+        },
         /// Answers every question of one record, or closes a tool server's form unanswered.
         QuestionResolve = mutation "question.resolve" {
             mutating: true,
@@ -794,7 +814,7 @@ methods! {
 /// The TypeScript module of the question record.
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "question",
-    doc: "A question record and the one call that answers it.",
+    doc: "Open questions, their answers and the last workflow receipt in a session.",
     definitions: &[
         Definition::read::<QuestionId>(),
         Definition::read::<QuestionOption>(),
@@ -814,6 +834,9 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
         Definition::read::<QuestionResolveRequest>(),
         Definition::read::<QuestionResolveState>(),
         Definition::read::<QuestionResolveResponse>(),
+        Definition::read::<QuestionListRequest>(),
+        Definition::read::<QuestionReceipt>(),
+        Definition::read::<QuestionListResponse>(),
     ],
     constants: &[],
     method_tables: &[&QUESTION_METHOD_DESCRIPTORS],

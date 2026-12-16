@@ -93,6 +93,7 @@ pub mod hand_off;
 pub mod import;
 mod provisioning;
 mod record;
+mod repair;
 mod workflow;
 
 /// The statements the creation's reads keep prepared on each read connection: a recorded create,
@@ -311,6 +312,7 @@ struct CreateTarget<'request> {
 struct NewSession<'request> {
     session_id: SessionId,
     target: CreateTarget<'request>,
+    repair: Option<&'request sidekicks_workflow::runs::store::WorkflowFix>,
     agent: AgentSubscribeEntry,
     scratch_for: Option<AgentDefinitionId>,
     place: Option<Place>,
@@ -464,6 +466,7 @@ impl SessionCreation {
             session_mode: new_session.target.session_mode,
             provider_account_id,
             directory: None,
+            directory_required: false,
         };
         self.finish(&session).await?;
         self.read_create_response(session, false).await
@@ -521,6 +524,7 @@ impl SessionCreation {
         let new_session = NewSession {
             session_id,
             target,
+            repair: None,
             agent,
             scratch_for: None,
             place: None,
@@ -585,6 +589,7 @@ impl SessionCreation {
             let (lead_binding, draft, linkage) = created_event(new_session, &account)?;
             #[cfg(test)]
             self.created_append_pause.pass().await;
+            let guard_count = linkage.transactional_prelude.len();
             let appended = self.appender.append(draft, linkage).await;
             let Err(error) = appended else {
                 return Ok((lead_binding, account.provider_account_id));
@@ -618,6 +623,13 @@ impl SessionCreation {
                 )
                 .with_detail(json!({ "groupId": group_id }))
                 .into(),
+                (Some(index), _, _) if new_session.repair.is_some() && index + 1 == guard_count => {
+                    DomainError::new(
+                        "The failed step is no longer available.",
+                        RefusalCode::WorkflowStepNotFound,
+                    )
+                    .into()
+                }
                 _ => SessionCreateError::Append(error),
             });
         }
@@ -821,6 +833,12 @@ fn created_prelude(
                 nullable_text_binding("@groupId", group_text.as_ref().map(UuidText::as_str)),
                 text_binding("@providerAccountId", account.provider_account_id.as_str()),
                 nullable_text_binding("@directory", target.directory.as_deref()),
+                (
+                    Cow::Borrowed("@directoryRequired"),
+                    Value::Integer(i64::from(
+                        new_session.repair.is_some() && target.directory.is_some(),
+                    )),
+                ),
                 nullable_text_binding(
                     "@permissionLevel",
                     target.permission_level.map(<&'static str>::from),
@@ -855,6 +873,9 @@ fn created_prelude(
             ]),
             expected_row_count: None,
         });
+    }
+    if let Some(repair) = new_session.repair {
+        prelude.push(repair.link_session(session_id));
     }
     prelude
 }

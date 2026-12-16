@@ -106,7 +106,18 @@ async fn ask_wait(
             session_id,
             wait_id,
             BoundedVec::new(pages).expect("the test asks one page or more"),
-            form_schema.map(|schema| serde_json::from_value(schema).expect("the test's schema")),
+            form_schema.map(|schema| {
+                (
+                    serde_json::from_value(json!({
+                        "workflowRunId": mint_uuid_v7().to_string(),
+                        "nodeId": "form",
+                        "attempt": 1,
+                        "executionIndex": 0
+                    }))
+                    .expect("the form's step"),
+                    serde_json::from_value(schema).expect("the test's schema"),
+                )
+            }),
         )
         .await
         .expect("the wait's question is recorded")

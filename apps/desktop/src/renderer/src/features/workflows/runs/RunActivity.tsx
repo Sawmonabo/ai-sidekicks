@@ -1,4 +1,7 @@
 import "./RunActivity.css";
+import "./questions.css";
+import { ChainQuestion } from "./page/components/ChainQuestion.js";
+import { StepForm } from "./page/step/components/StepForm.js";
 
 import { useCallback, useMemo } from "react";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -37,7 +40,9 @@ import { runDurationWords } from "./duration.js";
 import { isGoing } from "./controls.js";
 
 /** A workflow's own history, or the one run a person or sidekick asked for in a conversation. */
-export function RunActivity({ activity, frameStore }: WorkflowSessionProps): React.JSX.Element {
+export function RunActivity(props: WorkflowSessionProps): React.JSX.Element {
+  if ("question" in props) return <WorkflowQuestion {...props.question} />;
+  const { activity, frameStore } = props;
   const openRun = (id: string): void => frameStore.navigate(workflowRunsRoute(id));
   if (activity.kind === "history") {
     return <SessionRuns key={activity.sessionId} sessionId={activity.sessionId} onOpen={openRun} />;
@@ -74,6 +79,49 @@ export function RunActivity({ activity, frameStore }: WorkflowSessionProps): Rea
         </>
       ) : null}
     </article>
+  );
+}
+
+function WorkflowQuestion(
+  question: Extract<WorkflowSessionProps, { question: unknown }>["question"],
+): React.JSX.Element | null {
+  const bridge = usePlatformBridge();
+  const clock = useClock();
+  const runId = question.kind === "chain" ? question.workflowRunId : undefined;
+  const load = useMemo(
+    () =>
+      runId === undefined
+        ? undefined
+        : (signal: AbortSignal) =>
+            callDaemon(bridge, "workflow.run.read", { workflowRunId: runId }, { signal }),
+    [bridge, runId],
+  );
+  const { reply, retry } = useDaemonRead(load);
+  if (question.kind === "form")
+    return <StepForm bridge={bridge} stepKey={question.step} onAnswered={question.onAnswered} />;
+  if (reply === undefined)
+    return <LoadingNotice clock={clock} placement="block" title="Loading…" />;
+  if (reply.status === "refused")
+    return (
+      <Nothing
+        placement="block"
+        kind="error"
+        title={refusedActWords("load run", reply.refusal)}
+        action={<TryAgainButton onPress={retry} />}
+        attempt={reply.refusal}
+      />
+    );
+  const { chainQuestion, chainRoot } = reply.value;
+  if (chainQuestion === undefined || chainRoot === undefined) return null;
+  return (
+    <ChainQuestion
+      isSession
+      question={chainQuestion}
+      chainRoot={chainRoot}
+      bridge={bridge}
+      nowMs={clock.now()}
+      onAnswered={question.onAnswered}
+    />
   );
 }
 

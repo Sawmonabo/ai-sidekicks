@@ -1,10 +1,10 @@
 //! The native helper limits and definitions a session opens with.
 
+use crate::driver::agent_run::memory::AgentMemory;
 use serde::{Deserialize, Serialize};
+use sidekicks_contracts::agent::definition::AgentHooks;
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
-use sidekicks_contracts::agent::definition::{AgentHooks, AgentMemoryScope};
 use sidekicks_contracts::wire::integer::SafeInt;
-use std::path::PathBuf;
 
 /// Which helpers a provider can run inside the session. The provider enforces its own limits.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -84,23 +84,51 @@ pub struct SubagentDefinition {
         deserialize_with = "sidekicks_contracts::wire::present"
     )]
     pub hooks: Option<AgentHooks>,
-    /// The provider's native memory scope, absent when memory is off.
+    /// The captured folder and scope, with its index active only when memory is on.
     #[serde(
         default,
         skip_serializing_if = "Option::is_none",
         deserialize_with = "sidekicks_contracts::wire::present"
     )]
-    pub memory: Option<AgentMemoryScope>,
-    /// The exact note folder to grant the helper.
-    #[serde(
-        default,
-        skip_serializing_if = "Option::is_none",
-        deserialize_with = "sidekicks_contracts::wire::present"
-    )]
-    pub memory_folder: Option<PathBuf>,
+    pub memory: Option<AgentMemory>,
+}
+
+impl SubagentDefinition {
+    /// The original instructions, with the active notes index for a helper that needs it.
+    pub fn prompt(&self) -> String {
+        match &self.memory {
+            Some(memory) => memory.with_instructions(&self.prompt).into_owned(),
+            None => self.prompt.clone(),
+        }
+    }
 }
 
 impl SubagentPolicy {
+    /// Reads a newly enabled helper's index, keeping the instructions captured at launch.
+    pub async fn enable_memory(&mut self) -> std::io::Result<()> {
+        if let Self::Enabled { definitions, .. } = self {
+            for memory in definitions
+                .iter_mut()
+                .filter_map(|helper| helper.memory.as_mut())
+            {
+                memory.enable().await?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Removes the index and write permission without losing a helper’s original instructions.
+    pub fn disable_memory(&mut self) {
+        if let Self::Enabled { definitions, .. } = self {
+            for memory in definitions
+                .iter_mut()
+                .filter_map(|helper| helper.memory.as_mut())
+            {
+                memory.disable();
+            }
+        }
+    }
+
     /// The active native helpers, empty while delegation is disabled.
     pub fn definitions(&self) -> &[SubagentDefinition] {
         match self {

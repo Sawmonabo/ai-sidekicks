@@ -15,7 +15,13 @@ import type { ConnectionInitializeResponse } from "@ai-sidekicks/contracts/jsonr
 /** What the helper uses of the daemon client the addon connects. */
 export type ClientHelperDaemonClient = Pick<
   DaemonClient,
-  "call" | "cancelCall" | "subscribe" | "cancelStream" | "openShellInput" | "close"
+  | "answerDaemonRequests"
+  | "call"
+  | "cancelCall"
+  | "subscribe"
+  | "cancelStream"
+  | "openShellInput"
+  | "close"
 >;
 
 /**

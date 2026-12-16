@@ -444,7 +444,16 @@ pub(super) async fn join_former_service(
     record_file: LastingServiceRecordFile,
     physical_socket: PathBuf,
 ) -> Result<StartedService, StartFailure> {
-    lasting.keep_telemetry(telemetry.and_then(|kept| restore_daemon_export(service, &kept)));
+    let restored = telemetry.and_then(|kept| restore_daemon_export(service, &kept));
+    // The exporter takes its destination at launch. A join cannot redirect it in place.
+    let moved = restored.as_ref().is_some_and(|launch| {
+        service
+            .dependencies()
+            .telemetry_target
+            .port()
+            .is_some_and(|target| target.port() != launch.export_port)
+    });
+    lasting.keep_telemetry(restored);
     // Published first, so a daemon stop under way leaves the joined record to this service.
     let published = PublishedRecordFile::publish(service, record_file.clone());
     let dependencies = service.dependencies();
@@ -491,7 +500,7 @@ pub(super) async fn join_former_service(
             None => false,
         };
         let version = read_service_version(&reply, executable)?;
-        Ok::<_, CodexError>((connection, version, is_restart_owed))
+        Ok::<_, CodexError>((connection, version, is_restart_owed || moved))
     }
     .await;
     let process = Some(CodexServiceProcess::Lasting {

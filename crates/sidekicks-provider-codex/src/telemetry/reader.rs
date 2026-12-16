@@ -75,6 +75,9 @@ impl CodexExports {
                 return;
             }
             CodexLaunchLookup::Ended(charge) => {
+                if let Some(costs) = self.turn_costs.get() {
+                    costs.receive(resource_logs);
+                }
                 charge_ended(resource_logs, &charge);
                 return;
             }
@@ -83,6 +86,9 @@ impl CodexExports {
                 return;
             }
         };
+        if let Some(costs) = self.turn_costs.get() {
+            costs.receive(resource_logs);
+        }
         let Some(service) = read.service.upgrade() else {
             tracker.export_arrived(|_stops| {});
             charge_ended(resource_logs, &read.charge);

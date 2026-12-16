@@ -11,7 +11,7 @@ import {
   readWorkflowDefinitions,
   type WorkflowDefinitionEnumeration,
 } from "../definition/enumeration.js";
-import { workflowRunLineFor } from "../grammar.js";
+import { WORKFLOW_COMMAND_ROOT, type WorkflowCommandVerb } from "../grammar.js";
 import { workflowStartOperationsOver } from "../start-from-line.js";
 import "./WorkflowStartCandidates.css";
 
@@ -19,10 +19,11 @@ import "./WorkflowStartCandidates.css";
 export function WorkflowStartCandidates(
   props: Omit<React.ComponentProps<typeof CommandListPopover>, "entries" | "children"> & {
     readonly bridge: PlatformBridge;
+    readonly verb: WorkflowCommandVerb;
     readonly typedPrefix: string | undefined;
   },
 ): React.JSX.Element {
-  const { bridge, typedPrefix, ...navigation } = props;
+  const { bridge, verb, typedPrefix, ...navigation } = props;
   const [listing, setListing] = useState<WorkflowDefinitionEnumeration | { refusal: Refusal }>();
   useEffect(() => {
     let live = true;
@@ -53,9 +54,29 @@ export function WorkflowStartCandidates(
       key: definition.id,
       name: definition.name,
       description: undefined,
-      text: workflowRunLineFor(definition.name),
+      text:
+        "/" +
+        WORKFLOW_COMMAND_ROOT +
+        " " +
+        verb +
+        " " +
+        definition.name +
+        (["edit", "fix", "schedule"].includes(verb) ? " " : ""),
     }),
   );
+  if (
+    typedPrefix !== undefined &&
+    entries.length === 0 &&
+    served?.definitions.some(({ name }) =>
+      typedPrefix.toLowerCase().startsWith(name.toLowerCase() + " "),
+    )
+  ) {
+    return (
+      <CommandListPopover {...navigation} entries={[]}>
+        {null}
+      </CommandListPopover>
+    );
+  }
   return (
     <CommandListPopover {...navigation} entries={entries}>
       {listing !== undefined && "refusal" in listing ? (

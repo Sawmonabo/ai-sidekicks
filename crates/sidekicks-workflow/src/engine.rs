@@ -97,6 +97,10 @@ pub const WORKFLOW_ENGINE_STATEMENT_CAPACITY: usize = WORKFLOW_RUN_START_STATEME
 
 /// Services shared by starts, recovery and the turns of every live workflow run.
 pub struct WorkflowEngineServices {
+    /// Resolves the workflow's browser setting once at start and binds its page on demand.
+    pub browser: Arc<dyn ports::browser::WorkflowBrowser>,
+    /// The daemon's Git executable and repository checks.
+    pub git: sidekicks_workspace::git::process::GitRunner,
     /// The daemon's shared limit on reading workflow commands.
     pub shell_lines: Arc<sidekicks_policy::shell_commands::reading_bound::ShellLineReadingBound>,
     /// The daemon's read pool.
@@ -135,6 +139,8 @@ pub struct WorkflowEngineServices {
 
 /// The running engine, with a single ordered inbox for starts, recovery, answers and controls.
 pub struct WorkflowEngine {
+    /// Holds new starts without blocking any existing run's progress.
+    pub(crate) starts: Arc<start::hold::StartQueue>,
     file_writes: files::WorkflowFileWrites,
     /// The one store for tool and socket edits.
     pub(crate) definitions: Arc<crate::definitions::store::WorkflowDefinitionStore>,
@@ -160,6 +166,8 @@ impl WorkflowEngine {
         stop: CancellationToken,
     ) -> Result<(Self, JoinHandle<()>), PortError> {
         let WorkflowEngineServices {
+            browser,
+            git,
             shell_lines,
             pool,
             writer,
@@ -180,12 +188,15 @@ impl WorkflowEngine {
         } = services;
         ports.file_writes.bind(&writer);
         let (inbox, received) = mpsc::channel(TURN_REPORT_LIMIT);
+        let starts = Arc::new(start::hold::StartQueue::new(stop.clone()));
         let children = Arc::new(children::ChildWorkflows::new(
+            Arc::clone(&starts),
             Arc::clone(&pool),
             Arc::clone(&event_log),
             inbox.downgrade(),
         ));
         let kinds = Arc::new(NodeKindTable::builtins(
+            git,
             Arc::clone(&packages),
             Arc::clone(&pool),
             Arc::clone(&children),
@@ -206,6 +217,7 @@ impl WorkflowEngine {
         ));
         let runs_under_way = Arc::new(RunsUnderWay::default());
         let starter = WorkflowRunStarter::new(WorkflowRunStarterDependencies {
+            browser: Arc::clone(&browser),
             pool: Arc::clone(&pool),
             writer: Arc::clone(&writer),
             event_log: Arc::clone(&event_log),
@@ -221,6 +233,7 @@ impl WorkflowEngine {
             runs_under_way: Arc::clone(&runs_under_way),
         });
         let reloader = RunReloader {
+            browser,
             pool: Arc::clone(&pool),
             kinds: Arc::clone(&kinds),
             kept_values,
@@ -288,6 +301,7 @@ impl WorkflowEngine {
         let answers = EngineAnswers::new(inbox.clone());
         Ok((
             Self {
+                starts,
                 definitions,
                 file_writes: ports.file_writes,
                 starter,

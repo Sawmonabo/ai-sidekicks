@@ -32,6 +32,7 @@ export type CommandOutcome =
   | { readonly status: "applied"; readonly lateRefusal?: Promise<ExtendedRefusal | undefined> }
   | { readonly status: "not-run" }
   | { readonly status: "send-as-typed" }
+  | { readonly status: "compose"; readonly content: string }
   | { readonly status: "refused"; readonly refusal: Refusal };
 
 /** Run one recognized console command. Returns a settlement; never throws to report one. */

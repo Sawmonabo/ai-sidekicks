@@ -270,7 +270,7 @@ pub(crate) async fn begin_codex_turn_start(
         } => (model, *larger_window, effort),
     };
     record.stage_model_change(model.as_deref(), larger_window);
-    if record.is_config_fork_owed {
+    if record.is_config_fork_owed || record.needs_browser_reopen() {
         return CodexTurnBeginAnswer::ForkOwed;
     }
     let connection = match record.service.connection() {

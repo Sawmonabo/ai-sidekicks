@@ -105,6 +105,10 @@ export const GLYPH_NAMES = [
   // --- Control verbs and navigation.
   "search",
   "close",
+  "reload",
+  "comment",
+  "box",
+  "chevron-left",
   "chevron-right",
   "chevron-down",
   "pause",

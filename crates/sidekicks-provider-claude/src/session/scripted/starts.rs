@@ -364,6 +364,21 @@ impl ClaudeProcessStarts for ScriptedStarts {
         .boxed()
     }
 
+    fn allows_agent_memory<'a>(
+        &'a self,
+        legs: &'a crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs,
+    ) -> BoxFuture<'a, Result<bool, ClaudeLaunchError>> {
+        async move {
+            Ok(
+                sidekicks_provider::driver::agent_run::memory::agent_memory_enabled(
+                    legs.auto_memory,
+                    &legs.spawn_environment,
+                ),
+            )
+        }
+        .boxed()
+    }
+
     fn read_settings_choices(
         &self,
         place: ClaudeSessionFolderReadRequest,

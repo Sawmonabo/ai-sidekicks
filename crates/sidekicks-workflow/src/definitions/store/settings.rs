@@ -217,7 +217,10 @@ impl WorkflowDefinitionStore {
         definition_id: WorkflowDefinitionId,
     ) -> Result<(), WorkflowDefinitionStoreError> {
         match self.writer.write(vec![statement]).await {
-            Ok(_) => Ok(()),
+            Ok(_) => {
+                self.changes_for_clients.definition(definition_id);
+                Ok(())
+            }
             Err(WriteError::Refused { .. }) => {
                 Err(WorkflowNotFound::Definition { definition_id }.into())
             }

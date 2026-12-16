@@ -198,6 +198,7 @@ CREATE TABLE workflow_runs (
   -- The workflow's provider as the run started, which a restart reads; NULL when the workflow
   -- named none.
   provider                  TEXT,
+  sandbox_background_browser INTEGER NOT NULL DEFAULT 0 CHECK(sandbox_background_browser IN (0, 1)),
   status                    TEXT NOT NULL DEFAULT '{new_run}'
                             CHECK(status IN ({run_statuses})),
   mode                      TEXT NOT NULL
@@ -291,11 +292,17 @@ CREATE TABLE workflow_run_receipts (
 ) STRICT;
 CREATE INDEX idx_workflow_run_receipts_session ON workflow_run_receipts(session_id);
 
+-- A workflow session can hold many runs. Read the agent receipts of just the requested run.
+CREATE INDEX idx_session_events_workflow_agents
+  ON session_events(session_id, json_extract(payload, '$.workflow.step.workflowRunId'))
+  WHERE type = 'agent.run.queued' AND json_extract(payload, '$.workflow.step.workflowRunId') IS NOT NULL;
+
 -- A new session opened to fix a failed step. Its link survives a rebuild of
 -- either session's projections and goes with the run or the fix session.
 CREATE TABLE workflow_fix_sessions (
   workflow_run_id TEXT PRIMARY KEY,
-  session_id      TEXT NOT NULL UNIQUE
+  session_id      TEXT NOT NULL UNIQUE,
+  execution_index INTEGER NOT NULL
 ) STRICT;
 
 -- ---------------------------------------------------------------------------
@@ -507,6 +514,22 @@ CREATE UNIQUE INDEX idx_workflow_steps_wait_id ON workflow_steps(wait_id)
 -- A partial run's plan reads each node's newest settled step, newest end first.
 CREATE INDEX idx_workflow_steps_node_finished ON workflow_steps(node_id, finished_at);
 
+-- A tool call commits its answer with its command receipt. Keep it only until the step
+-- commits an output or failure, so a restart can recover every earlier item in order.
+CREATE TABLE workflow_tool_results (
+  workflow_run_id TEXT NOT NULL REFERENCES workflow_runs(id) ON DELETE CASCADE,
+  execution_index INTEGER NOT NULL,
+  item_index      INTEGER NOT NULL,
+  result_json     TEXT NOT NULL CHECK(json_valid(result_json)),
+  PRIMARY KEY(workflow_run_id, execution_index, item_index)
+) STRICT, WITHOUT ROWID;
+
+CREATE TRIGGER clear_workflow_tool_results AFTER UPDATE OF finished_at ON workflow_steps
+WHEN NEW.finished_at IS NOT NULL BEGIN
+  DELETE FROM workflow_tool_results
+  WHERE workflow_run_id = NEW.workflow_run_id AND execution_index = NEW.execution_index;
+END;
+
 -- The files a step wrote between two review points. A rebuild replaces the run's rows,
 -- so the run's deletion removes its marks explicitly.
 CREATE TABLE workflow_step_files (
@@ -578,6 +601,8 @@ CREATE TABLE workflow_node_state (
   CHECK(kept_by_run_id IS NULL OR node_id = ''),
   CHECK(artifact_id IS NULL OR kept_by_run_id IS NOT NULL)
 ) STRICT;
+CREATE UNIQUE INDEX idx_workflow_node_state_start ON workflow_node_state(key)
+  WHERE node_id <> '' AND key GLOB 'start:*';
 CREATE INDEX idx_workflow_node_state_chain
   ON workflow_node_state(json_extract(value_json, '$.chain.chainRootRunId'))
   WHERE node_id <> '' AND key GLOB 'chain:*';

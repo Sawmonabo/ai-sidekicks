@@ -105,7 +105,7 @@ export class PaneLayoutStore {
     } else {
       const besideSource = row.findIndex((candidate) => candidate.paneId === sourcePaneId);
       const besideFocus = row.findIndex((candidate) => candidate.paneId === focusedPaneId);
-      const anchor = besideSource >= 0 ? besideSource : besideFocus;
+      const anchor = pane.kind === "browser" ? -1 : besideSource >= 0 ? besideSource : besideFocus;
       row.splice(anchor >= 0 ? anchor + 1 : row.length, 0, pane);
       if (terminal !== undefined) {
         row.push(terminal);

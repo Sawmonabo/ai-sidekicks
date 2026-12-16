@@ -4,6 +4,11 @@ import type { ComposerControls } from "#renderer/hooks/useComposerControls.js";
 import type { ComposerProps } from "#renderer/registries/composer/registry.js";
 import type { SessionDestinations } from "#renderer/registries/screens/hooks/useSessionDestinations.js";
 import { callDaemon, type DaemonReply } from "#renderer/services/daemon/reply.js";
+import { readSessionWorkspace } from "#renderer/services/daemon/session/workspace.js";
+import {
+  inspectorRequests,
+  toggleAutoMemory,
+} from "#renderer/services/daemon/session/inspector.js";
 import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { SessionProject } from "#renderer/store/projects/hooks/useSessionProject.js";
@@ -25,6 +30,7 @@ export const REVIEW_TARGETS = ["working tree", "staged", "branch"] as const;
 export function sessionActions({
   bridge,
   sessionId,
+  sessionStore,
   lead,
 }: SessionActions): Map<string, CommandExecutor> {
   const actions = new Map<string, CommandExecutor>();
@@ -71,14 +77,7 @@ export function sessionActions({
     if (splitFirstWord(line.text).rest.trim() !== "") return AS_TYPED;
     const reply = await callDaemon(bridge, "session.memory.read", { sessionId });
     if (reply.status === "refused") return reply;
-    const { reading, enabledAtNextTurn } = reply.value.autoMemory;
-    if (reading.state !== "read" || !reading.canChange) return AS_TYPED;
-    return settled(
-      await callDaemon(bridge, "session.autoMemory.update", {
-        sessionId,
-        enabled: !(enabledAtNextTurn ?? reading.enabled),
-      }),
-    );
+    return settled(await toggleAutoMemory(bridge, sessionId, reply.value.autoMemory, sessionStore));
   });
   return actions;
 }
@@ -96,6 +95,7 @@ export function mountedActions(
   const { sessionId, sessionStore, bridge, project, session, controls, destinations } = input;
   const actions = sessionActions({
     sessionId,
+    sessionStore,
     bridge,
     lead: () => readComposerTarget(sessionStore).agentId,
   });
@@ -104,6 +104,34 @@ export function mountedActions(
       splitFirstWord(line.text).rest.trim() === "" && act() ? APPLIED : AS_TYPED,
     );
   };
+  actions.set("diff", async (line) => {
+    if (session?.shape !== "project" || splitFirstWord(line.text).rest.trim() !== "")
+      return AS_TYPED;
+    const workspace = await readSessionWorkspace(bridge, sessionId);
+    if (workspace.status === "refused") return workspace;
+    if (workspace.value === undefined) return AS_TYPED;
+    const changes = await callDaemon(bridge, "git.diff.read", { sessionId, scope: "changes" });
+    if (changes.status === "refused") return changes;
+    if (changes.value.files.length === 0) return AS_TYPED;
+    sessionStore.composerRequests.review(changes.value);
+    input.frameStore.paneOpenRequests.request({
+      sessionId,
+      address: { kind: "diff", entity: workspace.value },
+    });
+    return APPLIED;
+  });
+  actions.set("copy", async (line) => {
+    const value = splitFirstWord(line.text).rest.trim();
+    if (value !== "" && !/^[1-9]\d*$/u.test(value)) return AS_TYPED;
+    return sessionStore.composerRequests.transcript?.copy(value === "" ? 1 : Number(value))
+      ? APPLIED
+      : AS_TYPED;
+  });
+  actions.set("fork", async (line) =>
+    sessionStore.composerRequests.transcript?.fork(splitFirstWord(line.text).rest.trim())
+      ? APPLIED
+      : AS_TYPED,
+  );
   actions.set("new", async (line) => {
     if (destinations === undefined || (session?.shape === "project" && project === undefined))
       return AS_TYPED;
@@ -120,10 +148,12 @@ export function mountedActions(
     return true;
   });
   for (const word of ["status", "context", "usage", "memory", "hooks"] as const) {
-    press(
-      word,
-      () => readComposerCommands(input.route).invoke("paneLayout.openInspector").status === "ran",
-    );
+    press(word, () => {
+      const opened = readComposerCommands(input.route).invoke("paneLayout.openInspector");
+      if (opened.status !== "ran") return false;
+      if (word === "memory" || word === "hooks") inspectorRequests(sessionStore).open(word);
+      return true;
+    });
   }
   press("background", () => {
     if (!readCanMoveToBackground()) return false;
@@ -161,6 +191,7 @@ export function mountedActions(
 
 interface SessionActions {
   readonly bridge: PlatformBridge;
+  readonly sessionStore?: ComposerProps["sessionStore"];
   readonly sessionId: SessionId;
   readonly lead: () => string | undefined;
 }

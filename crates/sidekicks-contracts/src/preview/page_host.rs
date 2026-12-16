@@ -11,7 +11,7 @@ use schemars::JsonSchema;
 use serde::{Deserialize, Serialize};
 use strum::VariantArray;
 
-use crate::browser::SiteOrigin;
+use crate::browser::{InstalledChromiumReading, SiteOrigin};
 use crate::free_form_string::FILE_PATH_MAX_LEN;
 use crate::jsonrpc::refusal::RefusalCode;
 use crate::method::methods;
@@ -461,6 +461,13 @@ methods! {
     /// The `preview.*` methods main's page host answers. The daemon is their only caller, over the
     /// connection the app dials, so they never join the daemon's own method map.
     pub const PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS = [
+        /// Reads the desktop's embedded Chromium version even when no view is attached.
+        PreviewPageChromiumRead = query "preview.page.chromium.read" {
+            mutating: false,
+            params: EmptyPayload,
+            result: InstalledChromiumReading,
+            refusals: [],
+        },
         /// Creates the session's isolated native view at a blank page and returns its target.
         PreviewPageViewOpen = mutation "preview.page.view.open" {
             mutating: true,

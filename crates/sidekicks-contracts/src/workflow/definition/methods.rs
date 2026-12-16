@@ -11,6 +11,7 @@ use crate::method::methods;
 use crate::method_descriptor::EmptyPayload;
 use crate::provider::id::ProviderId;
 use crate::session::controls::methods::PermissionLevel;
+use crate::session::id::SessionId;
 use crate::tag::TagList;
 use crate::typescript::{Definition, TypeScriptModule};
 use crate::wire::instant::WireInstant;
@@ -40,6 +41,54 @@ use crate::workflow::definition::versions::{
 };
 use crate::workflow::run::id::WorkflowRunId;
 use crate::workflow::run::status::WorkflowRunStatus;
+
+/// A control the person pressed from a session, with its outcome recorded there.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema, garde::Validate)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct WorkflowCommandExecuteRequest {
+    /// The session to receive the outcome.
+    pub session_id: SessionId,
+    /// The action and its resolved target.
+    pub command: WorkflowCommand,
+}
+
+/// A workflow control whose result is a single notice in the conversation.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, JsonSchema)]
+#[serde(
+    tag = "kind",
+    rename_all = "camelCase",
+    rename_all_fields = "camelCase",
+    deny_unknown_fields
+)]
+pub enum WorkflowCommand {
+    /// Arm or disarm the workflow.
+    Enabled {
+        /// The definition.
+        definition_id: WorkflowDefinitionId,
+        /// Whether to arm the triggers.
+        enabled: bool,
+    },
+    /// Save a new version of the schedule and set its enabled state.
+    Schedule {
+        /// The definition.
+        definition_id: WorkflowDefinitionId,
+        /// The version read before making this change.
+        expected_version_number: SafeInt<1>,
+        /// A cron expression, an interval or off.
+        expression: NonEmptyText,
+    },
+    /// Cancel a run.
+    Cancel {
+        /// The run.
+        workflow_run_id: WorkflowRunId,
+    },
+    /// Resume a run on its current version.
+    Resume {
+        /// The run.
+        workflow_run_id: WorkflowRunId,
+    },
+}
 
 // workflow.definition.create
 
@@ -656,7 +705,14 @@ methods! {
             result: WorkflowDefinitionCreateResponse,
             refusals: [WorkflowDefinitionRefused, WorkflowDefinitionImportSchemaUnknown],
         },
-        /// Arms or disarms every trigger of one workflow.
+        /// Runs a workflow control and records its result in the calling session.
+        WorkflowCommandExecute = mutation "workflow.command.execute" {
+            mutating: true,
+            params: WorkflowCommandExecuteRequest,
+            result: EmptyPayload,
+            refusals: [SessionNotFound],
+        },
+        /// Sets whether the triggers are armed.
         WorkflowEnabledUpdate = mutation "workflow.enabled.update" {
             mutating: true,
             params: WorkflowEnabledUpdateRequest,
@@ -757,6 +813,8 @@ pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     doc: "The `workflow.*` methods over definitions: create, read, list, update, delete, export \
           and import, and the one method table for every definition method.",
     definitions: &[
+        Definition::read::<WorkflowCommandExecuteRequest>(),
+        Definition::read::<WorkflowCommand>(),
         Definition::read::<WorkflowCreateOrigin>(),
         Definition::read::<WorkflowDefinitionCreateRequest>(),
         Definition::read::<WorkflowDefinitionCreateResponse>(),

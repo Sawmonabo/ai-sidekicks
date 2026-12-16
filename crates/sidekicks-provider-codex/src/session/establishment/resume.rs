@@ -261,16 +261,16 @@ impl CodexSessionEstablishment {
         } else {
             super::ResumeKind::Cold
         };
-        let (reply, profile_fallback) = self
-            .request_resume_with_settings(
-                record,
-                settings,
-                service,
-                &connection,
-                tool_servers,
-                kind,
-            )
-            .await?;
+        let (reply, profile_fallback) = Self::request_resume_with_settings(
+            &self.dependencies.services,
+            record,
+            settings,
+            service,
+            &connection,
+            tool_servers,
+            kind,
+        )
+        .await?;
         // Registered before the history read, so the thread's frames reach the session from now.
         service.register_thread(record.thread_id.clone(), record.session_id);
         match read_resumed_thread(record, &connection, &reply, was_held, profile_fallback).await {

@@ -14,7 +14,7 @@ use sidekicks_std::keyed_lock::KeyHold;
 
 use super::QueueAdmission;
 use crate::error::QueueError;
-use crate::recorder::{RetargetRun, lead_run_queued};
+use crate::recorder::{RetargetRun, session_agent_queued};
 
 /// Where the items a lead run left waiting went.
 #[derive(Clone, Copy, Debug)]
@@ -40,10 +40,11 @@ impl QueueAdmission {
         let run_id = RunId::try_from(mint_uuid_v7()).expect("a minted UUID is a run id");
         let agent_id = read_lead_agent_through::<QueueError>(&self.deps.pool, session_id).await?;
         let run_config = self.lead_run_config(session_id).await?;
-        let queued = lead_run_queued(
+        let queued = session_agent_queued(
             session_id,
             run_id,
             agent_id,
+            None,
             provider_account_id,
             run_config,
         );

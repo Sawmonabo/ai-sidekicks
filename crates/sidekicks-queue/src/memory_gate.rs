@@ -36,6 +36,11 @@ const MEBIBYTE: u64 = 1024 * 1024;
 /// Kept free of every reservation: a fifth of physical memory, and never less than 1 GiB.
 const HEADROOM_FLOOR_BYTES: u64 = 1024 * MEBIBYTE;
 
+/// Free memory reserved by both admission and the background browser's page release.
+pub fn headroom_bytes(physical_memory_bytes: u64) -> u64 {
+    (physical_memory_bytes / 5).max(HEADROOM_FLOOR_BYTES)
+}
+
 const ESTIMATED_START_SPACING: Duration = Duration::from_millis(1_500);
 
 /// How often the reading is taken again while the head waits for memory: one read of the system's
@@ -210,7 +215,7 @@ impl MemoryGate {
         let changed = Arc::new(Notify::new());
         let shared = Arc::new(GateShared {
             figures,
-            headroom_bytes: (figures.physical_memory_bytes / 5).max(HEADROOM_FLOOR_BYTES),
+            headroom_bytes: headroom_bytes(figures.physical_memory_bytes),
             read_available,
             read_peak,
             state: Mutex::new(GateState {

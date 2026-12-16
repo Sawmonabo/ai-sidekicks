@@ -10,6 +10,7 @@ use sidekicks_contracts::session::methods::SessionShape;
 use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::wire::list::{BoundedVec, UniqueList};
 use sidekicks_contracts::wire::text::NonEmptyText;
+use sidekicks_contracts::workflow::definition::builder::WorkflowBackgroundBrowser;
 use sidekicks_contracts::workflow::definition::document::{
     WorkflowDefinitionId, WorkflowDocumentHashedBody, WorkflowEdge, WorkflowNode, WorkflowNodeId,
     WorkflowTriggerInput,
@@ -31,7 +32,7 @@ use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_policy::authorizer::PolicyDecision;
 use sidekicks_policy::workflow_start::{WorkflowStart, check_workflow_start};
 use sidekicks_store::database::connection::read_pool::ReadLength;
-use sidekicks_store::database::stored_column::{closed_word, optional_text_column};
+use sidekicks_store::database::stored_column::{closed_word, optional_text_column, text_column};
 use sidekicks_workspace::project::records::read_project_root_on;
 use sidekicks_workspace::repo::errors::RepoRefusal;
 use sidekicks_workspace::working_folder::read_working_folder;
@@ -46,9 +47,9 @@ use crate::engine::tick::{RunGraph, RunGraphError};
 use crate::kinds::NodeKindTable;
 use crate::kinds::code::Program;
 
-// The workflow's pinned test items and its provider.
+// Read the definition's choices together so a subsequent edit affects only later runs.
 const DEFINITION_SCOPE_SQL: &str =
-    "SELECT pin_data_json, provider FROM workflow_definitions WHERE id = ?1";
+    "SELECT pin_data_json, provider, background_browser FROM workflow_definitions WHERE id = ?1";
 
 impl WorkflowRunStarter {
     // The checks, in order, before anything is made: a trigger's fire under the workflow start
@@ -92,7 +93,12 @@ impl WorkflowRunStarter {
             })
             .await?;
         let (version, definition) = version?;
-        let (pin_data_json, provider) = definition?;
+        let (pin_data_json, provider, browser) = definition?;
+        let sandbox_background_browser = match browser {
+            WorkflowBackgroundBrowser::SettingsDefault => self.browser.sandboxed_by_default(),
+            WorkflowBackgroundBrowser::Sandboxed => true,
+            WorkflowBackgroundBrowser::NotSandboxed => false,
+        };
         if let Some(owner) = judged_owner {
             let decision = check_workflow_start(
                 &self.authorizer,
@@ -187,6 +193,7 @@ impl WorkflowRunStarter {
         }
         let pins = hash_run_pins(pin_data_json.as_deref(), pins_mode)?;
         Ok(CheckedStart {
+            sandbox_background_browser,
             fire: None,
             definition_id: version.definition_id,
             workflow_name: body.name,
@@ -314,12 +321,21 @@ pub(super) fn fill_start_items(
 fn read_definition_scope(
     connection: &Connection,
     definition_id: WorkflowDefinitionId,
-) -> rusqlite::Result<(Option<String>, Option<ProviderId>)> {
-    connection
-        .prepare_cached(DEFINITION_SCOPE_SQL)?
-        .query_row([definition_id.text().as_str()], |row| {
-            Ok((row.get(0)?, optional_text_column(row, 1, closed_word)?))
-        })
+) -> rusqlite::Result<(
+    Option<String>,
+    Option<ProviderId>,
+    WorkflowBackgroundBrowser,
+)> {
+    connection.prepare_cached(DEFINITION_SCOPE_SQL)?.query_row(
+        [definition_id.text().as_str()],
+        |row| {
+            Ok((
+                row.get(0)?,
+                optional_text_column(row, 1, closed_word)?,
+                text_column(row, 2, closed_word)?,
+            ))
+        },
+    )
 }
 
 /// The refusal of a start the workflow start rule denied, with the rule's errors when it gave

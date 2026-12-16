@@ -17,7 +17,7 @@ use sidekicks_contracts::workflow::run::trigger::{
 };
 use sidekicks_store::events::session::appender::SessionEventDraft;
 
-use super::{Armed, FireReceipt, TriggerServices, Worker, webhook};
+use super::{Armed, FireReceipt, TriggerServices, Worker, WorkflowScheduleChange, webhook};
 use crate::engine::ports::PortError;
 use crate::engine::start::{WorkflowRunStart, WorkflowStartArrival};
 
@@ -143,7 +143,13 @@ impl Armed {
         if release {
             statements.push(definition.clear_state("waiting"));
         }
+        let paused = if running.is_none() {
+            services.engine.starts.pending()
+        } else {
+            None
+        };
         let outcome = match (running.is_some(), wait) {
+            (false, _) if paused.is_some() => WorkflowWebhookFireOutcome::Waiting,
             (true, true) => WorkflowWebhookFireOutcome::Waiting,
             (true, false) => WorkflowWebhookFireOutcome::Skipped,
             (false, _) => WorkflowWebhookFireOutcome::Started,
@@ -151,7 +157,13 @@ impl Armed {
         if webhook && !release {
             statements.push(webhook::record(id, outcome));
         }
-        let delivery = if running.is_some() {
+        let delivery = if let Some(pending) = paused {
+            self.defer(services, pending, &fire, statements).await?;
+            if release {
+                self.definition.waiting = None;
+            }
+            Delivery::Waiting
+        } else if running.is_some() {
             let pending = if wait {
                 let pending = json!({"at":fire.at,"input":fire.input});
                 statements.push(definition.state("waiting", &serde_json::to_string(&pending)?));
@@ -168,7 +180,7 @@ impl Armed {
             }
         } else {
             let Some(run) = self.submit(services, &fire, statements).await? else {
-                self.hold(services, &fire).await?;
+                self.hold(services, &fire, None).await?;
                 return Ok(Delivery::Waiting);
             };
             if release {
@@ -180,6 +192,22 @@ impl Armed {
                 Delivery::Started(run)
             }
         };
+        if let Some(upcoming) = &next {
+            let (event, at) = match delivery {
+                Delivery::Waiting => (WorkflowScheduleChange::Armed, upcoming),
+                Delivery::Skipped => (WorkflowScheduleChange::Skipped, &fire.at),
+                Delivery::Started(_) | Delivery::Finish(_) => {
+                    (WorkflowScheduleChange::Fired, &fire.at)
+                }
+            };
+            services.engine.definitions.changes_for_clients.schedule(
+                id,
+                &self.definition.node.id,
+                event,
+                at.clone(),
+                next.clone(),
+            );
+        }
         self.definition.last = Some(fire.at);
         self.definition.next = next;
         if let Some(row) = fire.event {
@@ -306,6 +334,19 @@ impl Worker {
                 let advance = armed.definition.advance(&at, next.as_ref(), None);
                 match self.services.writer.write(vec![advance]).await {
                     Ok(_) => {
+                        if let Some(upcoming) = &next {
+                            self.services
+                                .engine
+                                .definitions
+                                .changes_for_clients
+                                .schedule(
+                                    id,
+                                    &armed.definition.node.id,
+                                    WorkflowScheduleChange::Armed,
+                                    upcoming.clone(),
+                                    next.clone(),
+                                );
+                        }
                         armed.definition.next = next;
                         armed.definition.last = Some(at);
                     }

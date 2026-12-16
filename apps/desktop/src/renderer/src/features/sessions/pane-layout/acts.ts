@@ -12,7 +12,10 @@ import { TITLE_BY_PANE_KIND } from "#renderer/components/PaneFrame/PaneFrame.js"
 import { refusalCause } from "#renderer/lib/code-words.js";
 import type { Announce } from "#renderer/components/LiveAnnouncer/announcer.js";
 import { type DaemonReply } from "#renderer/services/daemon/reply.js";
-import { type InspectedCheckout } from "#renderer/services/daemon/session/workspace.js";
+import {
+  NO_INSPECTED_CHECKOUT_SENTENCE,
+  type InspectedCheckout,
+} from "#renderer/services/daemon/session/workspace.js";
 import type { PaneLayoutStore } from "./store.js";
 import { paneMoveAnnouncement } from "./move-announcement.js";
 import { adjacentPane, terminalPane, type TerminalPlace } from "./state.js";
@@ -30,11 +33,13 @@ export interface PaneLayoutActs {
   readonly moveTerminalUp: () => void;
   readonly moveTerminalDown: () => void;
   /** Opens the inspector on the session's workspace beside the focused pane. */
+  readonly openPreview: () => void;
   readonly openInspector: () => void;
 }
 
 /** What the acts reach beyond the layout: the view's focus and the session's workspace. */
 export interface PaneLayoutActReach {
+  readonly openPreview?: (() => void) | undefined;
   /** Moves DOM focus into a pane and brings it into view; the layout follows the focus. */
   readonly focusPane: (paneId: string) => void;
   /** Reads the checkout the inspector opens on; `undefined` when the session has none. */
@@ -46,9 +51,6 @@ export type PaneLayoutActName = keyof PaneLayoutActs;
 
 /** What an act says when the pane layout it reached is focusing nothing. */
 export const NO_FOCUSED_PANE_SENTENCE = "No pane is focused.";
-
-/** What the inspector's act says when the session is bound to no workspace. */
-export const NO_INSPECTED_CHECKOUT_SENTENCE = "This session has no workspace to inspect.";
 
 /**
  * Binds the acts to one pane layout, an announcer and what they reach beyond the layout.
@@ -133,6 +135,9 @@ export function paneLayoutActsOn(
     },
     moveTerminalDown: () => {
       placeTerminal("below");
+    },
+    openPreview: () => {
+      reach.openPreview?.();
     },
     openInspector: () => {
       void reach.readInspectedCheckout().then((read) => {

@@ -30,12 +30,10 @@ use sidekicks_provider::runtime_binding::store::{
 };
 use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::agents::projection::read_agent_row;
-use sidekicks_session::console_state::read_session_auto_memory;
 use sidekicks_session::console_state::read_session_mode;
 use sidekicks_session::directory::provider_port::SessionProviderOpening;
 use sidekicks_session::run::agent::RunAgentReadError;
 use sidekicks_session::run::stored_leg::read_agent_leg;
-use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_workflow::engine::ports::PortError;
 use sidekicks_workspace::working_folder::read_working_folder;
 
@@ -46,7 +44,7 @@ use super::{ProviderSessions, spawn_config_of};
 // follow the session across a move or a restart.
 pub(super) struct LeadOpening {
     mode: SessionMode,
-    saved: Option<(AgentSubscribeEntry, PathBuf, bool)>,
+    saved: Option<(AgentSubscribeEntry, PathBuf)>,
 }
 
 impl LeadOpening {
@@ -73,11 +71,9 @@ impl LeadOpening {
                     session_id,
                     cause: "the lead has no working folder".into(),
                 })?;
-            let auto_memory = read_session_auto_memory(reader, &session_id)?.unwrap_or(true);
             Some((
                 compose_agent_entry(agent, ObservedBinding::default()),
                 folder,
-                auto_memory,
             ))
         } else {
             None
@@ -92,19 +88,13 @@ impl LeadOpening {
     ) -> Result<(), ProviderSessionError> {
         let session = &mut opening.create_params;
         session.mode = self.mode;
-        if let Some((mut agent, folder, auto_memory)) = self.saved {
+        if let Some((mut agent, folder)) = self.saved {
             // A switch opens on its destination before it changes the saved binding.
             agent.binding.provider_name = opening.provider.clone();
             prepare_agent_tools(&sessions.deps.providers, &agent, session, &folder)
                 .await
                 .map_err(AgentResolutionError::into_refusal)?;
-            sessions
-                .apply_agent_settings(session, &agent, &folder, auto_memory)
-                .await
-                .map_err(|cause| ProviderSessionError::Compose {
-                    session_id: session.session_id,
-                    cause: Box::new(cause),
-                })?;
+            sessions.apply_agent_settings(session, &agent, &folder);
         }
         Ok(())
     }
@@ -131,12 +121,13 @@ impl ProviderSessions {
                     error = &error as &(dyn std::error::Error + 'static),
                     "the saved lead's goal failed"
                 );
-                read_provider_failure_words(&error)
-                    .cloned()
-                    .or_else(|| match &error {
-                        DriverError::Refused(refusal) => read_provider_words(&refusal.message),
-                        _ => None,
-                    })
+                read_provider_failure_words(&error).cloned().or_else(|| {
+                    if let DriverError::Refused(refusal) = &error {
+                        read_provider_words(&refusal.message)
+                    } else {
+                        None
+                    }
+                })
             }
         };
         let notice = SessionNotice::ProviderWarning {
@@ -157,26 +148,20 @@ impl ProviderSessions {
         }
     }
 
-    async fn apply_agent_settings(
+    fn apply_agent_settings(
         &self,
         session: &mut CreateSessionParams,
         agent: &AgentSubscribeEntry,
         folder: &std::path::Path,
-        auto_memory: bool,
-    ) -> std::io::Result<()> {
+    ) {
         if let Some(saved) = &agent.resolved_configuration {
-            session.agent_settings = Some(
-                sidekicks_agent::definition::memory::agent_settings(
-                    &self.deps.data_folder,
-                    folder,
-                    &agent.name,
-                    saved,
-                    auto_memory,
-                )
-                .await?,
-            );
+            session.agent_settings = Some(sidekicks_agent::definition::memory::agent_settings(
+                &self.deps.data_folder,
+                folder,
+                &agent.name,
+                saved,
+            ));
         }
-        Ok(())
     }
 
     /// Opens a run's isolated conversation with the cursor installed before provider output.
@@ -227,19 +212,7 @@ impl ProviderSessions {
             })
         });
         let configuration = agent.resolved_configuration.as_ref();
-        if configuration.is_some() {
-            let auto_memory = self
-                .deps
-                .pool
-                .read(ReadLength::Short, move |reader| {
-                    Ok::<_, ProviderSessionError>(
-                        read_session_auto_memory(reader, &session_id)?.unwrap_or(true),
-                    )
-                })
-                .await?;
-            self.apply_agent_settings(&mut session, agent, &working_folder, auto_memory)
-                .await?;
-        }
+        self.apply_agent_settings(&mut session, agent, &working_folder);
         let binding_id = mint_runtime_binding_id();
         let cursors = &self.deps.binding_cursors;
         cursors

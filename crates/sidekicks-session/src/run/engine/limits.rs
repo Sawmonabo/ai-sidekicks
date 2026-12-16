@@ -101,6 +101,7 @@ impl LimitStop {
                 AgentRunStepLimitReachedPayload {
                     session_id,
                     run_id,
+                    run_version: crate::run::read::safe_run_version(run.version),
                     count,
                 },
             )),
@@ -139,14 +140,7 @@ impl RunEngine {
     /// Stops `run_id` at the session's spend limit, the interrupt handed to the interventions
     /// service. Fails as the stop fails; the caller calls again at the next usage report, which
     /// sends the interrupt again unless the spend limit's interrupt of the run is still pending.
-    #[cfg_attr(
-        not(test),
-        expect(
-            dead_code,
-            reason = "the budget accountant calls it when a session's spend reaches its limit"
-        )
-    )]
-    pub(crate) async fn stop_at_spend_limit(
+    pub async fn stop_at_spend_limit(
         self: &Arc<Self>,
         run_id: RunId,
     ) -> Result<(), RunEngineError> {

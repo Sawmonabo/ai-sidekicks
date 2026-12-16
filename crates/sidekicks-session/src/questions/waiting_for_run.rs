@@ -34,6 +34,23 @@ impl QuestionsService {
         answered_by: HeldRequestAnswerer,
         may_open: bool,
     ) -> Result<QuestionAskedState, QuestionError> {
+        // Each asynchronous answer goes through the ordinary queue, which pairs a message
+        // with a single question id. Keep the pages of a held request together.
+        if !question.is_agent_waiting && question.questions.len() > 1 {
+            let mut request = question;
+            for prompt in std::mem::take(&mut request.questions) {
+                self.record(
+                    ProviderQuestion {
+                        questions: vec![prompt],
+                        ..request.clone()
+                    },
+                    answered_by.clone(),
+                    QuestionRecording::Open,
+                )
+                .await?;
+            }
+            return Ok(QuestionAskedState::Open);
+        }
         let recording = if may_open || !question.is_agent_waiting {
             QuestionRecording::OpenElseWaitingForRun
         } else {

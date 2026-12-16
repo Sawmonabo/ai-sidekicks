@@ -26,7 +26,7 @@ use sidekicks_contracts::question::{
     read_typed_flag, read_typed_number,
 };
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{MessageContent, UserMessageSentPayload};
+use sidekicks_contracts::run::queue::UserMessageSentPayload;
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
@@ -44,7 +44,7 @@ use sidekicks_store::events::session::appender::SessionEventDraft;
 use crate::auto_title::message_first_words;
 use crate::driver_resolution::read_run_driver;
 use crate::questions::QuestionSettledState;
-use crate::questions::answer_text::compose_answer_text;
+use crate::questions::answer_text::AnswerMessage;
 use crate::questions::close::canceled_reason;
 use crate::questions::orphaned_answers::insert_orphaned_reply_statement;
 use crate::questions::schema::QuestionState;
@@ -190,8 +190,7 @@ impl QuestionsService {
         answers: Vec<QuestionAnswer>,
         device_id: DeviceId,
     ) -> Result<(QuestionResolveState, Option<(SessionId, RunId)>), QuestionError> {
-        let message = MessageContent::new(compose_answer_text(&answers))
-            .map_err(QuestionError::AnswerText)?;
+        let message = AnswerMessage::new(pages, &answers).map_err(QuestionError::AnswerText)?;
         let Some(held) = self.held_request(&question_id) else {
             let orphaned = OrphanedAnswer { pages, answers };
             let (state, is_orphaned) = self
@@ -291,7 +290,7 @@ impl QuestionsService {
         question_id: QuestionId,
         session_id: SessionId,
         run_id: RunId,
-        message: MessageContent,
+        message: AnswerMessage,
         device_id: DeviceId,
         orphaned: Option<OrphanedAnswer<'_>>,
     ) -> Result<(QuestionSettledState, bool), QuestionError> {
@@ -325,8 +324,9 @@ impl QuestionsService {
                 actor: FreeFormText::new(device_id.as_str().to_owned())
                     .expect("a device id is a short, printable actor"),
                 device_id: Some(device_id),
-                first_words: message_first_words(message.as_str(), &[]),
-                message: message.into(),
+                first_words: message_first_words(message.text.as_str(), &[]),
+                message: message.text.into(),
+                answer_pages: Some(message.pages),
                 origin: None,
                 answers_question_id: Some(question_id),
                 plan_message: None,

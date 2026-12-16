@@ -5,6 +5,7 @@ import { VOICE_STATE_STREAM } from "#shared/daemon/streams.js";
 import type { Unsubscribe } from "#shared/preload-api.js";
 import type { Clock } from "#renderer/lib/clock.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
+import { Emitter } from "#renderer/lib/emitter.js";
 import { KeyBoundHolder } from "#renderer/lib/key-bound-holder.js";
 import { callDaemon } from "../daemon/reply.js";
 import { machineSettingsHolder } from "../machine-settings/holder.js";
@@ -58,9 +59,9 @@ const IDLE: VoiceReading = {
 /** One device's peer and recording, kept while the person looks at another conversation. */
 export class VoiceController {
   readonly #bridge: PlatformBridge;
-  readonly #listeners = new Set<() => void>();
-  readonly #meter = new Set<() => void>();
-  readonly #calls = new Set<(sessionId: SessionId) => void>();
+  readonly #listeners = new Emitter<void>("voice change");
+  readonly #meter = new Emitter<void>("microphone level");
+  readonly #calls = new Emitter<SessionId>("voice call end");
   #release: Unsubscribe | undefined;
   #reading = IDLE;
   #level = 0;
@@ -72,25 +73,11 @@ export class VoiceController {
   snapshot = (): VoiceReading => this.#reading;
 
   level = (): number => this.#level;
-  subscribe = (notify: () => void): Unsubscribe => {
-    this.#listeners.add(notify);
-    return () => {
-      this.#listeners.delete(notify);
-    };
-  };
+  subscribe = (notify: () => void): Unsubscribe => this.#listeners.subscribe(notify);
+  subscribeLevel = (notify: () => void): Unsubscribe => this.#meter.subscribe(notify);
+  subscribeCalls = (notify: (sessionId: SessionId) => void): Unsubscribe =>
+    this.#calls.subscribe(notify);
 
-  subscribeLevel = (notify: () => void): Unsubscribe => {
-    this.#meter.add(notify);
-    return () => {
-      this.#meter.delete(notify);
-    };
-  };
-  subscribeCalls = (notify: (sessionId: SessionId) => void): Unsubscribe => {
-    this.#calls.add(notify);
-    return () => {
-      this.#calls.delete(notify);
-    };
-  };
   constructor(bridge: PlatformBridge) {
     this.#bridge = bridge;
   }
@@ -233,19 +220,15 @@ export class VoiceController {
     if (this.#call && prior) {
       this.#call.dispose();
       this.#call = undefined;
-      this.#notifyCost(prior);
+      this.#calls.emit(prior);
     }
     this.#retry = undefined;
     this.#publish({ ...IDLE, sessionId });
   }
 
-  #notifyCost(sessionId: SessionId): void {
-    for (const notify of this.#calls) notify(sessionId);
-  }
-
   #publish(change: Partial<VoiceReading>): void {
     this.#reading = { ...this.#reading, ...change };
-    for (const notify of this.#listeners) notify();
+    this.#listeners.emit();
   }
 
   #target(press: SpeechPress): RecordingTarget {
@@ -255,8 +238,9 @@ export class VoiceController {
       sessionId,
       clock,
       onLevel: (level) => {
+        if (this.#level === level) return;
         this.#level = level;
-        for (const notify of this.#meter) notify();
+        this.#meter.emit();
       },
       onListening: (listening) => {
         this.#publish({
@@ -272,7 +256,7 @@ export class VoiceController {
   #conversation(press: SpeechPress, held: HeldSpeech[] = []): Conversation {
     return (this.#call ??= new Conversation(this.#target(press), held, (failure, requests) => {
       this.#call = undefined;
-      this.#notifyCost(press.sessionId);
+      this.#calls.emit(press.sessionId);
       this.#publish({ interim: "", press: undefined, listening: undefined });
       if (failure) {
         if (requests.length) this.#retry = () => this.#conversation(press, requests).connect();

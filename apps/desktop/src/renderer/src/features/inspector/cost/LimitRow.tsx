@@ -1,4 +1,6 @@
-import { useRef, useState } from "react";
+import type { PaneOpenRequests } from "#renderer/store/window/pane-open-requests.js";
+import { useClock } from "#renderer/services/platform/hooks/useClock.js";
+import { useLayoutEffect, useRef, useState } from "react";
 import { AnnouncedLine } from "#renderer/components/AnnouncedLine/AnnouncedLine.js";
 import { refusedActWords } from "#renderer/lib/code-words.js";
 import { MICROS_PER_DOLLAR } from "#renderer/lib/wire/figures.js";
@@ -14,9 +16,13 @@ export function LimitRow({
   limit,
   session,
   refresh,
+  checkoutId,
+  requests,
 }: {
   readonly limit: SessionLimit;
   readonly session: SessionStore;
+  readonly checkoutId: string;
+  readonly requests: PaneOpenRequests;
   readonly refresh: () => void;
 }): React.JSX.Element {
   const bridge = usePlatformBridge();
@@ -28,6 +34,31 @@ export function LimitRow({
   const [saving, setSaving] = useState(false);
   const skipped = useRef(false);
   const sessionId = heldIdAsWireId<SessionId>(session.sessionId);
+
+  const clock = useClock();
+  const amount = useRef<HTMLInputElement>(null);
+  useLayoutEffect(() => {
+    const kind = limit.kind;
+    if (kind === "steps") return;
+    let pending: number | undefined;
+    const focus = (): void => {
+      if (pending !== undefined) return;
+      pending = clock.scheduleFrame(() => {
+        pending = undefined;
+        if (!requests.takeLimit(sessionId, checkoutId, kind)) return;
+        amount.current?.focus();
+        amount.current?.select();
+      });
+    };
+    focus();
+    const unsubscribe = requests.onArrival((request) => {
+      if (request.focusLimit === kind) focus();
+    });
+    return () => {
+      unsubscribe();
+      if (pending !== undefined) clock.cancel(pending);
+    };
+  }, [clock, sessionId, checkoutId, requests, limit.kind]);
 
   const save = async (): Promise<void> => {
     if (draft === undefined || saving) return;
@@ -81,6 +112,7 @@ export function LimitRow({
       <label className="meridian-cost__limit">
         {limit.name} ·
         <input
+          ref={amount}
           className="meridian-cost__amount"
           aria-label={limit.name}
           disabled={saving}

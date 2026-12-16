@@ -64,7 +64,7 @@ pub enum Stop {
     /// The source still accepts audio.
     Open,
     /// Settle the words supplied so far.
-    Finish,
+    Finish(tokio::time::Instant),
     /// Discard the words, including those still arriving.
     Cancel,
 }
@@ -187,14 +187,30 @@ impl Recording {
 
     /// Stops admission and lets the service commit its last words unless canceled.
     pub fn stop(&mut self, cancel: bool) {
-        self.audio.take();
         self.stop.send_if_modified(|state| {
-            if *state == Stop::Cancel {
+            if *state == Stop::Cancel || !cancel && *state != Stop::Open {
                 return false;
             }
-            *state = if cancel { Stop::Cancel } else { Stop::Finish };
+            *state = if cancel {
+                Stop::Cancel
+            } else {
+                Stop::Finish(tokio::time::Instant::now())
+            };
             true
         });
+        self.audio = None;
+    }
+
+    /// The recording this stop reached. A second start can replace it while a caller waits.
+    pub fn settled(&self) -> impl Future<Output = Result<(), HandlerError>> + Send + use<> {
+        let mut picture = self.picture.clone();
+        async move {
+            picture
+                .wait_for(|words| words.ended.is_some())
+                .await
+                .map_err(|error| HandlerError::Internal(error.into()))?;
+            Ok(())
+        }
     }
 
     /// Replays the latest full draft before the end, even for a slow subscriber.

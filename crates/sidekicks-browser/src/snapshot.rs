@@ -1,2 +1,529 @@
-//! The injected script's utility world and the page snapshot with boxes, frame numbering and
-//! iframe stitching, shared by marks and the tools.
+//! The browser tools and a frozen picture share one isolated world per frame.
+
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, LazyLock, Mutex};
+use std::time::Duration;
+
+use futures::{StreamExt, future::BoxFuture, stream};
+use regex::Regex;
+use serde_json::{Value, json};
+use sidekicks_std::mutex_lock::lock;
+use tokio::sync::Notify;
+
+use crate::cdp::{Page, Result, field};
+use crate::marks::FrozenPage;
+
+const INJECTED: &str = include_str!("../../sidekicks-daemon/js/dist/playwright/injectedScript.js");
+const WORLD: &str = "sidekicks-utility";
+const SNAPSHOT: &str = r"function({selector, options}) {
+    const root = this.querySelector(this.parseSelector(selector), this.document, false);
+    return root ? this.ariaSnapshotJSON(root, options) : {json:[],iframeRefs:[]};
+}";
+const RENDER: &str = r"function(json) {
+    return this.ariaSnapshot.call({ariaSnapshotJSON:()=>({json})}, null, {mode:'ai'});
+}";
+const SELECT: &str = r"function(selector) {
+    return this.querySelector(this.parseSelector(selector), this.document, true);
+}";
+const LOCATOR: &str = r"function(selector) {
+    const element = this.querySelector(this.parseSelector(selector), this.document, true);
+    return element && this.utils.asLocator('javascript', this.generateSelectorSimple(element));
+}";
+
+/// Playwright references can name an element in a subframe or in the main frame.
+static REFERENCE: LazyLock<Regex> =
+    LazyLock::new(|| Regex::new(r"^(?:f([0-9]+))?e[0-9]+$").expect("a snapshot reference"));
+
+/// State lives exactly as long as the debug session, including a picture held over navigation.
+#[derive(Default)]
+pub(crate) struct Snapshots {
+    frames: Mutex<FrameTree>,
+    changed: Notify,
+    /// The most recent sheet of marks in this page.
+    pub(crate) frozen: Arc<Mutex<Option<FrozenPage>>>,
+}
+
+#[derive(Default)]
+struct FrameTree {
+    frames: HashMap<String, Frame>,
+    prepared: HashSet<String>,
+    next: u64,
+    main_loaded: bool,
+}
+
+#[derive(Default)]
+struct Frame {
+    seq: u64,
+    session: String,
+    context: Option<i64>,
+    script: Option<Script>,
+}
+
+#[derive(Clone)]
+struct Script {
+    session: String,
+    object_id: String,
+}
+
+/// An object handle in the target where the referenced element lives.
+pub(crate) struct ResolvedRef {
+    /// DevTools id of the element.
+    pub(crate) object_id: String,
+    /// The session in which to use the handle.
+    pub(crate) session: String,
+}
+
+impl Frame {
+    fn reset(&mut self, session: &str, context: Option<i64>) {
+        self.script = None;
+        self.context = context;
+        session.clone_into(&mut self.session);
+    }
+}
+
+impl FrameTree {
+    fn frame(&mut self, id: &str, session: &str, main: bool) -> &mut Frame {
+        self.frames.entry(id.to_owned()).or_insert_with(|| {
+            let seq = if main && !self.main_loaded {
+                0
+            } else {
+                self.next += 1;
+                self.next
+            };
+            Frame {
+                seq,
+                session: session.to_owned(),
+                ..Frame::default()
+            }
+        })
+    }
+
+    fn navigation(&mut self, session: &str, page: &Value) {
+        let Some(id) = page["id"].as_str() else {
+            return;
+        };
+        let main = page["parentId"].is_null();
+        if main && self.main_loaded {
+            self.frames.remove(id);
+        }
+        self.frame(id, session, main).reset(session, None);
+        if main {
+            self.main_loaded = page["url"]
+                .as_str()
+                .is_some_and(|url| !matches!(url, "" | "about:blank"));
+        }
+    }
+
+    fn existing(&mut self, node: &Value, session: &str, ids: &mut Vec<String>) {
+        let page = &node["frame"];
+        let Some(id) = page["id"].as_str() else {
+            return;
+        };
+        if !self.frames.contains_key(id) {
+            self.navigation(session, page);
+        }
+        if self.frames[id].session == session {
+            ids.push(id.to_owned());
+        }
+        if let Some(children) = node["childFrames"].as_array() {
+            for child in children {
+                self.existing(child, session, ids);
+            }
+        }
+    }
+}
+
+impl Snapshots {
+    /// Frame numbers survive same-document navigation and are never reused after a detach.
+    pub(crate) fn observe(&self, session: &str, method: &str, params: &Value) {
+        let mut tree = lock(&self.frames);
+        match method {
+            "Page.frameAttached" => {
+                if let Some(id) = params["frameId"].as_str() {
+                    tree.frame(id, session, false);
+                }
+            }
+            "Page.frameNavigated" => tree.navigation(session, &params["frame"]),
+            "Page.frameDetached" if params["reason"] != "swap" => {
+                if let Some(id) = params["frameId"].as_str() {
+                    tree.frames.remove(id);
+                }
+            }
+            "Target.attachedToTarget" if params["targetInfo"]["type"] == "iframe" => {
+                if let (Some(id), Some(child)) = (
+                    params["targetInfo"]["targetId"].as_str(),
+                    params["sessionId"].as_str(),
+                ) {
+                    tree.frame(id, session, false).reset(child, None);
+                }
+            }
+            "Target.detachedFromTarget" => {
+                if let Some(child) = params["sessionId"].as_str() {
+                    tree.prepared.remove(child);
+                    for frame in tree
+                        .frames
+                        .values_mut()
+                        .filter(|frame| frame.session == child)
+                    {
+                        frame.reset(session, None);
+                    }
+                }
+            }
+            "Runtime.executionContextCreated" => {
+                let context = &params["context"];
+                if context["name"] == WORLD
+                    && let Some(id) = context["auxData"]["frameId"].as_str()
+                    && let Some(frame) = tree.frames.get_mut(id)
+                {
+                    frame.reset(session, context["id"].as_i64());
+                }
+            }
+            "Runtime.executionContextDestroyed" | "Runtime.executionContextsCleared" => {
+                let destroyed = params["executionContextId"].as_i64();
+                for frame in tree
+                    .frames
+                    .values_mut()
+                    .filter(|frame| frame.session == session)
+                {
+                    if destroyed.is_none() || frame.context == destroyed {
+                        frame.reset(session, None);
+                    }
+                }
+            }
+            _ => return,
+        }
+        self.changed.notify_waiters();
+    }
+
+    async fn context(&self, id: &str, session: &str) -> Result<i64> {
+        loop {
+            let change = self.changed.notified();
+            let context = lock(&self.frames)
+                .frames
+                .get(id)
+                .filter(|frame| frame.session == session)
+                .ok_or("The frame detached before its snapshot.")?
+                .context;
+            if let Some(value) = context {
+                return Ok(value);
+            }
+            change.await;
+        }
+    }
+}
+
+impl Page {
+    /// New documents get their own utility world before site scripts execute.
+    pub(crate) async fn prepare_snapshots(&self) -> Result<()> {
+        self.prepare_session(&self.session).await
+    }
+
+    async fn prepare_session(&self, session: &str) -> Result<()> {
+        if session != self.session {
+            self.connection
+                .call(Some(session), "Page.enable", json!({}))
+                .await?;
+        }
+        self.connection
+            .call(
+                Some(session),
+                "Page.addScriptToEvaluateOnNewDocument",
+                json!({"source":"","worldName":WORLD}),
+            )
+            .await?;
+        let result = self
+            .connection
+            .call(Some(session), "Page.getFrameTree", json!({}))
+            .await?;
+        let mut ids = Vec::new();
+        lock(&self.snapshots().frames).existing(&result["frameTree"], session, &mut ids);
+        self.connection
+            .call(Some(session), "Runtime.enable", json!({}))
+            .await?;
+        self.connection.call(Some(session),"Target.setAutoAttach",json!({
+            "autoAttach":true,"waitForDebuggerOnStart":false,"flatten":true,"filter":[{"type":"iframe"}]
+        })).await?;
+        lock(&self.snapshots().frames)
+            .prepared
+            .insert(session.to_owned());
+        // Paused frames may not reply until resumed. Their context events signal readiness.
+        let connection = Arc::downgrade(&self.connection);
+        let session = session.to_owned();
+        tokio::spawn(async move {
+            for id in ids {
+                let Some(connection) = connection.upgrade() else {
+                    break;
+                };
+                let answer = connection
+                    .call(
+                        Some(&session),
+                        "Page.createIsolatedWorld",
+                        json!({
+                            "frameId":id,"worldName":WORLD,"grantUniveralAccess":true
+                        }),
+                    )
+                    .await;
+                if let Err(error) = answer {
+                    tracing::debug!(%error,"the frame left before its utility world opened");
+                }
+            }
+        });
+        Ok(())
+    }
+
+    /// Snapshot of the full page after a browser action.
+    pub(crate) async fn snapshot(&self) -> Result<String> {
+        self.snapshot_options(None, None, false).await
+    }
+
+    /// Playwright renders the stitched tree with the same formatter it uses for a single frame.
+    pub(crate) async fn snapshot_options(
+        &self,
+        target: Option<&str>,
+        depth: Option<u64>,
+        boxes: bool,
+    ) -> Result<String> {
+        let (script, selector) = self.selection(target.unwrap_or("body,frameset")).await?;
+        let tree = self
+            .frame_snapshot(&script, &selector, depth, boxes)
+            .await?;
+        let reading = self.function(&script, RENDER, tree, true).await?;
+        Ok(field(&reading, "value")?.to_owned())
+    }
+
+    /// The hit targets for a sheet, including viewport boxes in each frame.
+    pub(crate) async fn snapshot_boxes(&self) -> Result<Value> {
+        let script = self.main_script().await?;
+        self.frame_snapshot(&script, "body,frameset", None, true)
+            .await
+    }
+
+    async fn main_script(&self) -> Result<Script> {
+        let frames = self.send("Page.getFrameTree", json!({})).await?;
+        self.injected(field(&frames["frameTree"]["frame"], "id")?)
+            .await
+    }
+
+    fn frame_snapshot<'a>(
+        &'a self,
+        script: &'a Script,
+        selector: &'a str,
+        depth: Option<u64>,
+        boxes: bool,
+    ) -> BoxFuture<'a, Result<Value>> {
+        Box::pin(async move {
+            let mut result = self
+                .function(
+                    script,
+                    SNAPSHOT,
+                    json!({
+                        "selector":selector,"options":{"mode":"ai","boxes":boxes,"depth":depth}
+                    }),
+                    true,
+                )
+                .await?;
+            let data = &mut result["value"];
+            let mut tree = data["json"].take();
+            if let Some(refs) = data["iframeRefs"].as_array() {
+                let rendered = refs
+                    .iter()
+                    .filter_map(|value| {
+                        let reference = value.as_str()?;
+                        let iframe_depth = data["iframeDepths"][reference].as_u64()?;
+                        let depth = depth.map(|limit| limit.saturating_sub(iframe_depth + 1));
+                        Some((reference.to_owned(), depth))
+                    })
+                    .collect::<Vec<_>>();
+                let mut children =
+                    stream::iter(rendered.into_iter().map(|(reference, depth)| async move {
+                        let result = self.child_snapshot(script, &reference, depth, boxes).await;
+                        (reference, result)
+                    }))
+                    .buffer_unordered(8);
+                while let Some((reference, result)) = children.next().await {
+                    match result {
+                        Ok(nodes) => {
+                            stitch(&mut tree, &reference, &mut Some(nodes));
+                        }
+                        Err(error) => {
+                            tracing::debug!(%error,"an embedded frame closed before its snapshot")
+                        }
+                    }
+                }
+            }
+            Ok(tree)
+        })
+    }
+
+    async fn child_snapshot(
+        &self,
+        parent: &Script,
+        reference: &str,
+        depth: Option<u64>,
+        boxes: bool,
+    ) -> Result<Value> {
+        let element = self
+            .element(parent, &format!("aria-ref={reference}"))
+            .await?;
+        let describe = self
+            .connection
+            .call(
+                Some(&element.session),
+                "DOM.describeNode",
+                json!({"objectId":element.object_id}),
+            )
+            .await;
+        self.connection
+            .call(
+                Some(&element.session),
+                "Runtime.releaseObject",
+                json!({"objectId":element.object_id}),
+            )
+            .await?;
+        let id = field(&describe?["node"], "frameId")?.to_owned();
+        let child = self.injected(&id).await?;
+        self.frame_snapshot(&child, "body,frameset", depth, boxes)
+            .await
+    }
+
+    async fn injected(&self, id: &str) -> Result<Script> {
+        let (session, seq, prepared) = {
+            let tree = lock(&self.snapshots().frames);
+            let frame = tree
+                .frames
+                .get(id)
+                .ok_or("The frame is no longer on the page.")?;
+            if let Some(script) = &frame.script {
+                return Ok(script.clone());
+            }
+            (
+                frame.session.clone(),
+                frame.seq,
+                tree.prepared.contains(&frame.session),
+            )
+        };
+        if !prepared {
+            self.prepare_session(&session).await?;
+        }
+        let context = tokio::time::timeout(
+            Duration::from_secs(2),
+            self.snapshots().context(id, &session),
+        )
+        .await??;
+        let reply = self
+            .connection
+            .call(
+                Some(&session),
+                "Runtime.evaluate",
+                json!({
+                    "contextId":context,"expression":format!("{INJECTED}({seq})")
+                }),
+            )
+            .await?;
+        let script = Script {
+            session,
+            object_id: field(&reply["result"], "objectId")?.to_owned(),
+        };
+        let mut tree = lock(&self.snapshots().frames);
+        let frame = tree
+            .frames
+            .get_mut(id)
+            .filter(|frame| {
+                frame.seq == seq
+                    && frame.context == Some(context)
+                    && frame.session == script.session
+            })
+            .ok_or("The frame navigated during its snapshot.")?;
+        frame.script = Some(script.clone());
+        Ok(script)
+    }
+
+    async fn selection(&self, target: &str) -> Result<(Script, String)> {
+        if let Some(captures) = REFERENCE.captures(target) {
+            let seq = captures
+                .get(1)
+                .map_or(Ok(0), |digits| digits.as_str().parse::<u64>())?;
+            let script = lock(&self.snapshots().frames)
+                .frames
+                .values()
+                .find(|frame| frame.seq == seq)
+                .and_then(|frame| frame.script.clone())
+                .ok_or("This reference is no longer in the page snapshot.")?;
+            Ok((script, format!("aria-ref={target}")))
+        } else {
+            Ok((self.main_script().await?, target.to_owned()))
+        }
+    }
+
+    /// Resolve an element in the frame that issued a reference or by its Playwright selector.
+    pub(crate) async fn resolve_selector(&self, target: &str) -> Result<ResolvedRef> {
+        let (script, selector) = self.selection(target).await?;
+        self.element(&script, &selector).await
+    }
+
+    /// The Playwright expression for reproducing an action against this element.
+    pub(crate) async fn locator(&self, target: &str) -> Result<String> {
+        let (script, selector) = self.selection(target).await?;
+        let result = self
+            .function(&script, LOCATOR, json!(selector), true)
+            .await?;
+        Ok(field(&result, "value")?.to_owned())
+    }
+
+    async fn element(&self, script: &Script, selector: &str) -> Result<ResolvedRef> {
+        let result = self
+            .function(script, SELECT, json!(selector), false)
+            .await?;
+        let id = result["objectId"]
+            .as_str()
+            .ok_or("The referenced element is no longer on the page.")?;
+        Ok(ResolvedRef {
+            object_id: id.to_owned(),
+            session: script.session.clone(),
+        })
+    }
+
+    async fn function(
+        &self,
+        script: &Script,
+        function: &str,
+        argument: Value,
+        by_value: bool,
+    ) -> Result<Value> {
+        let mut result=self.connection.call(Some(&script.session),"Runtime.callFunctionOn",json!({
+            "objectId":script.object_id,"objectGroup":"sidekicks-action","functionDeclaration":function,
+            "arguments":[{"value":argument}],"returnByValue":by_value
+        })).await?;
+        if let Some(exception) = result.get("exceptionDetails") {
+            return Err(exception["exception"]["description"]
+                .as_str()
+                .or_else(|| exception["text"].as_str())
+                .unwrap_or("The page could not provide its snapshot.")
+                .to_owned()
+                .into());
+        }
+        Ok(result["result"].take())
+    }
+}
+
+fn stitch(tree: &mut Value, reference: &str, children: &mut Option<Value>) {
+    let Some(nodes) = tree.as_array_mut() else {
+        return;
+    };
+    for node in nodes.iter_mut().filter(|node| node.is_object()) {
+        if node["role"] == "iframe" && node["ref"] == reference {
+            if let Some(value) = children.take()
+                && value.as_array().is_some_and(|nodes| !nodes.is_empty())
+            {
+                node["children"] = value;
+            }
+            return;
+        }
+        if let Some(nested) = node.get_mut("children") {
+            stitch(nested, reference, children);
+        }
+        if children.is_none() {
+            return;
+        }
+    }
+}

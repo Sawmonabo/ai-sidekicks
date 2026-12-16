@@ -7,6 +7,7 @@ use sidekicks_contracts::question::QuestionResolveState;
 
 pub(crate) mod answer_text;
 pub(crate) mod close;
+mod list;
 pub mod orphaned_answers;
 pub mod projection;
 pub(crate) mod resolve;

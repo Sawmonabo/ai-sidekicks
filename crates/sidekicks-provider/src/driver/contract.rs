@@ -49,7 +49,9 @@ use crate::driver::daemon_stop::DaemonStopIntent;
 use crate::driver::idle_sleep::{IdleSleepHolds, SessionSleepState};
 use crate::driver::mcp_server::project_servers::ProjectMcpServers;
 use crate::driver::mcp_server::read::{McpServersReadRequest, ProviderMcpServersReading};
-use crate::driver::mcp_server::resources::{McpResourceReadSource, McpResourceSource};
+use crate::driver::mcp_server::resources::{
+    McpResourceReadSource, McpResourceSource, McpServerLaunch, McpServerReach,
+};
 use crate::driver::mcp_server::session_switch::SessionMcpServers;
 use crate::driver::mcp_server::write::{
     McpServerEntry, McpServerObserved, McpServerWrite, McpServerWriteOutcome, McpServerWriteRefusal,
@@ -480,6 +482,13 @@ pub trait ProviderDriver:
         write: McpServerWrite,
         before: McpServerObserved,
     ) -> BoxFuture<'_, McpServerWriteOutcome>;
+
+    /// Resolves one server's transport inside the driver after the call is approved.
+    /// The raw values are for the session's MCP client alone.
+    fn read_mcp_server_reach(
+        &self,
+        launch: McpServerLaunch,
+    ) -> BoxFuture<'_, Result<McpServerReach, DriverError>>;
 
     /// Where the resources of `server_name`, one of `session_id`'s own servers, come from: the
     /// provider's own list, how the daemon reaches the server to list them, or the provider's own

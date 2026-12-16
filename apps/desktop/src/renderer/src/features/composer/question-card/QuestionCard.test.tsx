@@ -87,8 +87,8 @@ function renderCard(onAnswer: (answers: QuestionAnswer[]) => void): HTMLElement 
 }
 
 function questionSection(container: HTMLElement, index: number): HTMLElement {
-  const section = container.querySelectorAll<HTMLElement>(".meridian-input-ask__question")[index];
-  if (section === undefined) {
+  const section = container.querySelector<HTMLElement>(".meridian-input-ask__question");
+  if (section === null) {
     throw new Error(`the question card drew no question ${String(index)}`);
   }
   return section;
@@ -96,6 +96,10 @@ function questionSection(container: HTMLElement, index: number): HTMLElement {
 
 function fieldOf(container: HTMLElement, index: number): HTMLTextAreaElement {
   return within(questionSection(container, index)).getByRole("textbox");
+}
+
+function page(container: HTMLElement, name: "Back" | "Next"): void {
+  fireEvent.click(within(container).getByRole("button", { name }));
 }
 
 function answerButton(container: HTMLElement): HTMLButtonElement {
@@ -146,6 +150,7 @@ describe("the answers it sends", () => {
     const container = renderCard((answers) => sent.push(answers));
 
     pick(container, 0, "develop");
+    page(container, "Next");
     expect(answerButton(container).disabled).toBe(true);
     fireEvent.click(answerButton(container));
     expect(sent).toStrictEqual([]);
@@ -164,12 +169,16 @@ describe("the answers it sends", () => {
   it("takes whichever of a marked row and typed text the person touched last", () => {
     const sent: QuestionAnswer[][] = [];
     const container = renderCard((answers) => sent.push(answers));
-    type(container, 1, "none");
-
     pick(container, 0, "develop");
+    page(container, "Next");
+    type(container, 1, "none");
+    page(container, "Back");
     type(container, 0, "a release branch");
+    page(container, "Next");
     fireEvent.click(answerButton(container));
+    page(container, "Back");
     pick(container, 0, "main");
+    page(container, "Next");
     fireEvent.click(answerButton(container));
 
     expect(sent.map((answers) => answers[0])).toStrictEqual([
@@ -252,11 +261,14 @@ describe("another record", () => {
     );
     const { container, rerender } = render(card(OPEN_QUESTION));
     pick(container, 0, "develop");
+    page(container, "Next");
     type(container, 1, "the flaky test is known");
 
     rerender(card({ ...OPEN_QUESTION, questionId: "019b793b-7b60-7a21-9f14-6b0c2a7d0e12" }));
 
     expect(optionRow(container, 0, "develop").getAttribute("aria-pressed")).toBe("false");
+    pick(container, 0, "develop");
+    page(container, "Next");
     expect(fieldOf(container, 1).value).toBe("");
   });
 });
@@ -269,11 +281,13 @@ describe("what became of the answer", () => {
     });
 
     pick(container, 0, "develop");
+    page(container, "Next");
     type(container, 1, "the flaky test is known");
     fireEvent.click(answerButton(container));
 
-    expect(optionRow(container, 0, "develop").getAttribute("aria-pressed")).toBe("true");
     expect(fieldOf(container, 1).value).toBe("the flaky test is known");
+    page(container, "Back");
+    expect(optionRow(container, 0, "develop").getAttribute("aria-pressed")).toBe("true");
     expect(container.querySelector(".meridian-refusal")?.textContent).toBe(
       "The background service is not answering.",
     );

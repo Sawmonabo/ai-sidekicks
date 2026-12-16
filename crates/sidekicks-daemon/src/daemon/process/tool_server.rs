@@ -43,6 +43,7 @@ use crate::agent_tools::executor::{
 };
 use crate::agent_tools::session::list::SessionLineReads;
 use crate::agent_tools::session::read::output::LineCursorKey;
+use crate::daemon::process::providers::pricing::mount_telemetry;
 use crate::daemon::process::stop::{DaemonStopFailure, TaskStopFailure};
 use crate::orchestration::session_directory::SessionDirectory;
 
@@ -51,6 +52,11 @@ const LISTENER_TASK: &str = "tool servers' listener";
 
 /// What the tool server's start takes from the steps before it.
 pub(crate) struct ToolServerStart<'start> {
+    /// The browser shared with the preview.
+    pub(crate) browser: Arc<crate::agent_tools::browser::SessionBrowser>,
+    /// Each conversation reads the latest browser switch only at a turn boundary.
+    pub(crate) settings:
+        tokio::sync::watch::Receiver<sidekicks_contracts::machine::settings::MachineSettings>,
     /// Executes agent calls after the session's approval check.
     pub(crate) bridge: Arc<crate::agent_tools::bridge::AgentBridge>,
     /// The ports the drivers read, on which the host, the routes and the directory register.
@@ -132,11 +138,13 @@ pub(crate) async fn read_tool_server_key(
 /// Builds the daemon's tool server over `start`, fixes the session tools every spawn offers and
 /// registers the host, the in-process servers, the session directory and, where the listener bound
 /// and the key was read, the route at the listener, then serves the listener. Answers the serving,
-/// `None` with no route. Fails when a port is registered already, which only a second call does.
+/// `None` with no listener. Fails when a port is registered already, which only a second call does.
 pub(crate) fn register_tool_server(
     start: ToolServerStart<'_>,
 ) -> Result<Option<ToolServerServing>, PortRegistrationError> {
     let ToolServerStart {
+        browser,
+        settings,
         bridge,
         ports,
         providers,
@@ -159,8 +167,16 @@ pub(crate) fn register_tool_server(
         offered.set(session_tools).is_ok(),
         "the tool server is registered once"
     );
-    let entries = Arc::new(ToolServerEntries::default());
+    let entries = Arc::new(ToolServerEntries::with_browser(settings, browser.clone()));
+    let live = Arc::downgrade(&entries);
+    let drivers = Arc::downgrade(&providers);
+    browser.0.follow_tool_changes(Arc::new(move |session| {
+        if let (Some(entries), Some(providers)) = (live.upgrade(), drivers.upgrade()) {
+            entries.page_tools_changed(session, &providers);
+        }
+    }));
     let executor = SessionToolExecutor {
+        browser,
         bridge,
         directory: Arc::clone(&directory),
         line_reads,
@@ -179,6 +195,7 @@ pub(crate) fn register_tool_server(
         Some(approvals),
     ));
     let server = {
+        let providers = Arc::clone(&providers);
         let (entries, host) = (Arc::clone(&entries), Arc::clone(&host));
         move || {
             AgentToolServer::new(
@@ -200,9 +217,10 @@ pub(crate) fn register_tool_server(
     ports
         .session_directory_lookup
         .register(directory as Arc<dyn SessionDirectoryLookup>)?;
-    let (Some(mut listener), Some(key)) = (listener, key) else {
+    let Some(mut listener) = listener else {
         return Ok(None);
     };
+    mount_telemetry(&mut listener, &providers, ports)?;
     if let Some(moved_from) = listener.moved_from() {
         tracing::warn!(
             moved_from,
@@ -211,16 +229,18 @@ pub(crate) fn register_tool_server(
              the last start left loaded is loaded again at the new port as its session resumes"
         );
     }
-    ports
-        .tool_server_route
-        .register(Arc::new(AgentToolServerRoute::new(
-            Arc::clone(&entries),
-            listener.port(),
-            listener.moved_from(),
-            Arc::new(key),
-            session_tools,
-        )))?;
-    listener.mount_tool_servers(server, entries);
+    if let Some(key) = key {
+        ports
+            .tool_server_route
+            .register(Arc::new(AgentToolServerRoute::new(
+                Arc::clone(&entries),
+                listener.port(),
+                listener.moved_from(),
+                Arc::new(key),
+                session_tools,
+            )))?;
+        listener.mount_tool_servers(server, entries);
+    }
     Ok(Some(ToolServerServing {
         stop: listener_stop,
         task: tokio::spawn(listener.serve()),

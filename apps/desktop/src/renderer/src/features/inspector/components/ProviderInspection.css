@@ -1,0 +1,33 @@
+.meridian-inspection {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--meridian-space-2);
+  margin-block-start: var(--meridian-space-3);
+  font-size: var(--meridian-text-sm);
+  overflow-wrap: anywhere;
+}
+
+.meridian-inspection__switch,
+.meridian-inspection__source {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--meridian-space-2);
+  align-items: baseline;
+}
+
+.meridian-inspection__hook {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--meridian-space-1);
+}
+
+.meridian-inspection__note,
+.meridian-inspection__switch > span:last-child,
+.meridian-inspection__hook[data-disabled="true"] {
+  color: var(--meridian-text-muted);
+}
+
+.meridian-inspection__note {
+  grid-column: 1 / -1;
+  font-size: var(--meridian-text-xs);
+}

@@ -132,6 +132,7 @@ impl AgentStepRunner for ScriptedAgentRunner {
     fn run(
         &self,
         request: AgentStepRequest,
+        _scope: super::attached::AgentStepScope,
     ) -> BoxFuture<'_, Result<Box<dyn AgentStepRun>, PortError>> {
         Box::pin(async move {
             sidekicks_std::mutex_lock::lock(&self.requests).push(request);
@@ -144,6 +145,7 @@ impl AgentStepRunner for ScriptedAgentRunner {
     fn reattach<'call>(
         &'call self,
         step: &'call WorkflowStepKey,
+        _scope: super::attached::AgentStepScope,
     ) -> BoxFuture<'call, Result<Option<Box<dyn AgentStepRun>>, PortError>> {
         let is_stored = sidekicks_std::mutex_lock::lock(&self.stored).contains(step);
         Box::pin(async move { Ok(is_stored.then(|| self.made_run())) })

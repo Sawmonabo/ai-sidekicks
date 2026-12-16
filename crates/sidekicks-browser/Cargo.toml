@@ -8,27 +8,12 @@ license.workspace = true
 publish.workspace = true
 
 [package.metadata.cargo-shear]
-ignored = [
-  # The browser tools and the preview's pages over DevTools.
-  "chromiumoxide_cdp",
-  "psl",
-]
 ignored-paths = [
   # Each module's doc names what it will hold, for the browser tools and the preview.
-  "src/cdp.rs",
   "src/choosers.rs",
   "src/dev_servers.rs",
-  "src/headless.rs",
-  "src/host.rs",
   "src/input_owner.rs",
-  "src/marks.rs",
-  "src/pages.rs",
-  "src/relay.rs",
-  "src/saves.rs",
   "src/screencast.rs",
-  "src/site_data.rs",
-  "src/snapshot.rs",
-  "src/tools.rs",
 ]
 
 [lib]
@@ -38,10 +23,31 @@ doctest = false
 sidekicks-contracts.workspace = true
 thiserror.workspace = true
 
-# Resolve the DevTools and site-data dependencies until browser features use them.
-[target."cfg(false)".dependencies]
+base16ct.workspace = true
+base64.workspace = true
 chromiumoxide_cdp.workspace = true
+futures.workspace = true
+jiff.workspace = true
+jsonschema.workspace = true
 psl.workspace = true
+regex.workspace = true
+reqwest.workspace = true
+rmcp.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+sidekicks-platforms.workspace = true
+sidekicks-std.workspace = true
+sidekicks-store.workspace = true
+sidekicks-workflow.workspace = true
+sidekicks-workspace.workspace = true
+tempfile.workspace = true
+tokio.workspace = true
+tokio-util.workspace = true
+tracing.workspace = true
+url.workspace = true
+uuid.workspace = true
+zip.workspace = true
 
 [lints]
 workspace = true

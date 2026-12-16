@@ -1,8 +1,12 @@
 //! The transcript rows a Codex turn's items become: each tool call's start and end, a file change's
-//! patches with their counts, and the pieces of the reasoning, the reply and the plan. A built-in
-//! tool is named by its item type, a tool server's or a daemon tool's by the provider's own tool
-//! name.
+//! patches with their counts, and the pieces of the reasoning, the reply and the plan. The
+//! daemon's tools keep their server names on the transcript as they do on the approval card.
 
+use sidekicks_provider::mcp::tool_name::compose_tool_server_tool_name;
+use sidekicks_provider::tool_server_name::{
+    DAEMON_DEFERRED_TOOL_SERVER_NAME, DAEMON_TOOL_SERVER_NAME,
+};
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use serde_json::value::to_raw_value;
@@ -374,7 +378,7 @@ pub(crate) fn read_codex_tool_trace(
         session_id,
         provider: DESCRIPTOR.provider_id(),
         tool_call_id: tool_call_id.to_owned(),
-        tool_name: read_tool_name(item).to_owned(),
+        tool_name: read_tool_name(item).into_owned(),
         arguments: to_raw_value(read_invocation_member(item).unwrap_or(&Value::Null))
             .expect("a JSON value writes as JSON"),
         result: to_raw_value(item).expect("a JSON object writes as JSON"),
@@ -391,7 +395,7 @@ fn tool_activity(
     Some(ToolActivityPayload {
         session_id: run.session_id,
         run_id: run.run_id,
-        tool_name: event_text(read_tool_name(item))?,
+        tool_name: event_text(&read_tool_name(item))?,
         tool_call_id: Some(
             ToolCallId::new(
                 cut_to_code_points(tool_call_id, PROVIDER_WIRE_HANDLE_MAX_LEN).to_owned(),
@@ -409,15 +413,23 @@ fn tool_activity(
 }
 
 // A tool server's, a daemon tool's or a helper tool's own name, else the item's type.
-fn read_tool_name(item: &Map<String, Value>) -> &str {
+fn read_tool_name(item: &Map<String, Value>) -> Cow<'_, str> {
     let item_type = item_type(item).unwrap_or_default();
-    match item_type {
+    let name = match item_type {
         MCP_TOOL_CALL_ITEM_TYPE
         | DYNAMIC_TOOL_CALL_ITEM_TYPE
         | COLLAB_AGENT_TOOL_CALL_ITEM_TYPE => {
             read_non_empty_string(item, "tool").unwrap_or(item_type)
         }
         _ => item_type,
+    };
+    if item_type == MCP_TOOL_CALL_ITEM_TYPE
+        && let Some(server @ (DAEMON_TOOL_SERVER_NAME | DAEMON_DEFERRED_TOOL_SERVER_NAME)) =
+            read_non_empty_string(item, "server")
+    {
+        Cow::Owned(compose_tool_server_tool_name(server, name))
+    } else {
+        Cow::Borrowed(name)
     }
 }
 

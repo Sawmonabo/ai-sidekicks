@@ -22,7 +22,7 @@ use sidekicks_provider::port::usage_sink::MeteredUsageOwner;
 use sidekicks_provider::runtime_binding::store::read_binding;
 use sidekicks_provider::usage_delta_accountant::UsageAxisCounts;
 use sidekicks_store::database::stored_column::{
-    optional_text_column, safe_int_column, text_column,
+    optional_safe_int_column, optional_text_column, safe_int_column, text_column,
 };
 use sidekicks_store::events::session::read::{
     DamagedFromSequenceReader, readable_event_sql, session_read_bound,
@@ -311,8 +311,47 @@ pub(super) fn read_stored_windows(
     Ok(windows)
 }
 
+/// An explicit session change, including a switch back to Unlimited.
+pub(super) struct ChangedTokenLimit(pub(super) Option<TokensPerRun>);
+
+// A provider-native helper inherits its parent's admission, even if it started after the edit.
+static SELECT_CHANGED_TOKEN_LIMIT_SQL: LazyLock<String> = LazyLock::new(|| {
+    format!(
+        "SELECT tokens_per_run FROM session_budgets
+        WHERE session_id = @session_id AND tokens_changed_through IS NOT NULL
+          AND EXISTS (WITH RECURSIVE {}
+            SELECT 1 FROM lineage JOIN session_events queued ON queued.run_id = lineage.run_id
+            WHERE queued.session_id = @session_id AND queued.type = '{}'
+              AND queued.sequence <= tokens_changed_through)",
+        provider_lineage_sql("SELECT @run_id AS run_id"),
+        SessionEventType::AgentRunQueued.as_str()
+    )
+});
+
+/// The session change that supersedes this run's admission, absent while its own override applies.
+pub(super) fn changed_token_limit(
+    reader: &Connection,
+    session_id: SessionId,
+    run_id: RunId,
+) -> rusqlite::Result<Option<ChangedTokenLimit>> {
+    reader
+        .prepare_cached(&SELECT_CHANGED_TOKEN_LIMIT_SQL)?
+        .query_row(
+            named_params! {
+                "@session_id": session_id.text().as_str(),
+                "@run_id": run_id.text().as_str(),
+            },
+            |row| {
+                Ok(ChangedTokenLimit(
+                    optional_safe_int_column(row, 0)?.map(TokensPerRun),
+                ))
+            },
+        )
+        .optional()
+}
+
 /// `run_id`'s tally as its log stands, read at its first report: the token limit admitted with it
-/// and, under a limit, the count of its rows so far with the session's rows its sightings counted
+/// and the count of its rows so far with the session's rows its sightings counted
 /// toward it; `None` for a run that has ended or that the daemon has no row for, which no limit
 /// stops.
 pub(super) fn read_tally_seed(
@@ -338,10 +377,8 @@ pub(super) fn read_tally_seed(
         )
         .optional()?
         .map(TokensPerRun);
-    // An unlimited run is never held to a count.
-    let token_count = if token_limit.is_none() {
-        0
-    } else {
+    // A run without a limit can gain one later, including after a restart.
+    let token_count = {
         let count: i64 = reader.prepare_cached(&SELECT_TOKEN_COUNT_SQL)?.query_row(
             named_params! {
                 "@session_id": session.as_str(),

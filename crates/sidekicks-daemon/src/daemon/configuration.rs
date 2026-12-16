@@ -393,6 +393,7 @@ mod tests {
                     spend_limit: None,
                     tokens_per_run: Some(tokens(40_000)),
                 },
+                "owner",
                 &WireInstant::now(),
             )])
             .await

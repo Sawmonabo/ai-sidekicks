@@ -28,7 +28,7 @@ const CODEX_PROTOCOL_BUNDLE_SHA3_256: &str =
 const CODEX_PROTOCOL_RELEASE: &str = "rust-v0.166.0";
 
 /// The protocol types this driver sends, generated with every type they reach.
-const CODEX_SENT_TYPES: [&str; 47] = [
+const CODEX_SENT_TYPES: &[&str] = &[
     "ThreadStartParams",
     "ThreadMetadataUpdateParams",
     "ThreadRealtimeStartParams",
@@ -57,6 +57,7 @@ const CODEX_SENT_TYPES: [&str; 47] = [
     "ThreadLoadedListParams",
     "HooksListParams",
     "GetAccountParams",
+    "GetAccountTokenUsageParams",
     "ThreadDeleteParams",
     "ThreadCompactStartParams",
     "ConfigValueWriteParams",
@@ -318,7 +319,7 @@ fn point_service_tier_at_its_change(
     definitions: &mut serde_json::Map<String, Value>,
 ) -> Result<(), Box<dyn Error>> {
     let (member, change_name, _) = CODEX_SERVICE_TIER_CHANGE;
-    let generated_types = CODEX_SENT_TYPES.into_iter().filter(|type_name| {
+    let generated_types = CODEX_SENT_TYPES.iter().copied().filter(|type_name| {
         !CODEX_HAND_WRITTEN_TYPES
             .iter()
             .any(|(hand_written, _)| hand_written == type_name)
@@ -358,7 +359,11 @@ fn reached_types(
     definitions: &serde_json::Map<String, Value>,
 ) -> Result<BTreeSet<String>, Box<dyn Error>> {
     let mut reached = BTreeSet::new();
-    let mut waiting: Vec<String> = CODEX_SENT_TYPES.map(str::to_owned).to_vec();
+    let mut waiting: Vec<String> = CODEX_SENT_TYPES
+        .iter()
+        .copied()
+        .map(str::to_owned)
+        .collect();
     while let Some(type_name) = waiting.pop() {
         if !reached.insert(type_name.clone()) {
             continue;

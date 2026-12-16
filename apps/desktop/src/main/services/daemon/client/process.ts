@@ -10,6 +10,8 @@
 import type { DaemonEndingOutcome, DaemonEndingRequest } from "@ai-sidekicks/client-sdk";
 import type { DaemonRepairingDetails } from "@ai-sidekicks/contracts/daemon/recovery";
 import type { DaemonCannotStart } from "@ai-sidekicks/contracts/daemon/service-status";
+import { JsonRpcErrorCode } from "@ai-sidekicks/contracts/jsonrpc/error-code";
+import { describeFailure } from "#shared/failure-message.js";
 import type { JsonRpcError } from "@ai-sidekicks/contracts/jsonrpc/message";
 import type { ConnectionInitializeResponse } from "@ai-sidekicks/contracts/jsonrpc/negotiation";
 import type { ProcessIdentity } from "@ai-sidekicks/contracts/process-identity";
@@ -25,6 +27,10 @@ import { NOT_ANSWERING_MESSAGE } from "#shared/daemon/status-topic.js";
 import type { ClientHelperAnswer } from "#shared/daemon/port-message.js";
 
 import type {
+  PageHostRequest,
+  PageHostReply,
+  PageHostAsk,
+  PageHostAnswer,
   ClientHelperFacts,
   ClientHelperLinkState,
   ClientHelperServiceAsk,
@@ -135,6 +141,8 @@ export interface ClientHelperProcessOptions {
   readonly start: () => ClientHelperUtilityProcess;
   /** Whether the helper's handshake presents the token file's token. */
   readonly presentsToken: boolean;
+  /** Only the helper can ask the page host, which never sees a renderer request. */
+  readonly answerPageRequest: (request: PageHostRequest) => Promise<PageHostReply>;
   /** Answers a file-path ask for `window`; throws for one main cannot answer. */
   readonly answerFilePathAsk: (window: FilePathRefOwner, ask: FilePathAsk) => FilePathAnswer;
   /**
@@ -409,8 +417,32 @@ export class ClientHelperProcess implements MainDaemonClient {
     return helper;
   }
 
+  async #answerPage(
+    helper: ClientHelperUtilityProcess,
+    { askId, request }: PageHostAsk,
+  ): Promise<void> {
+    let answer: PageHostAnswer;
+    try {
+      answer = {
+        kind: "page.answered",
+        askId,
+        json: JSON.stringify(await this.#options.answerPageRequest(request)),
+      };
+    } catch (error: unknown) {
+      answer = {
+        kind: "page.answered",
+        askId,
+        error: { code: JsonRpcErrorCode.InternalError, message: describeFailure(error) },
+      };
+    }
+    if (helper === this.#helper) helper.postMessage(answer);
+  }
+
   #receive(helper: ClientHelperUtilityProcess, message: ClientHelperToMainMessage): void {
     switch (message.kind) {
+      case "page.requested":
+        void this.#answerPage(helper, message);
+        return;
       case "call.served":
       case "call.refused":
       case "call.unsendable":

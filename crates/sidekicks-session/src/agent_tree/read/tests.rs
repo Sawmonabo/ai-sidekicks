@@ -73,7 +73,8 @@ impl SessionLog {
     pub(crate) fn new() -> Self {
         let database = TestDatabase::new(
             crate::agent_tree::schema::schema_parts()
-                .with_parts(crate::agents::schema::schema_parts()),
+                .with_parts(crate::agents::schema::schema_parts())
+                .with_parts(crate::budget::schema::schema_parts()),
         );
         let connection = database.opener()().expect("the test opens its database");
         let session_id = test_session_id();

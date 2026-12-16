@@ -7,6 +7,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
+use rusqlite::OptionalExtension as _;
 use sidekicks_contracts::event::session::SessionEvent;
 use sidekicks_contracts::free_form_string::FilesystemPath;
 use sidekicks_contracts::git::shared::GitRefName;
@@ -201,11 +202,14 @@ impl SessionForks {
         self.creation
             .reads
             .read(ReadLength::Short, move |reader| {
-                let json: Option<String> = reader.prepare_cached(
-                "SELECT fork_result FROM session_create_requests WHERE client_idempotency_key = ?1"
-            )?.query_row([key.as_str()], |row| row.get(0))?;
-                let json =
-                    json.ok_or_else(|| refused("This request already created another session"))?;
+                let json: String = reader
+                    .prepare_cached(
+                        "SELECT fork_result FROM session_create_requests
+                          WHERE client_idempotency_key = ?1 AND fork_result IS NOT NULL",
+                    )?
+                    .query_row([key.as_str()], |row| row.get(0))
+                    .optional()?
+                    .ok_or_else(|| refused("This request already created another session"))?;
                 Ok::<_, ForkError>(serde_json::from_str(&json)?)
             })
             .await
@@ -350,10 +354,17 @@ impl SessionForks {
                 .as_ref()
                 .map(|_| destination.folder.to_string_lossy().into_owned()),
         };
+        // Guard the account that owns this copy. The live lead still follows the parent's
+        // account selection after the fork, even if the default has changed in the meantime.
+        history.main_agent.binding = binding.clone();
+        history.main_agent.binding.provider_account_id =
+            Some(source.binding.spawn_config.provider_account_id.clone());
+        history.main_agent.pending_switch = None;
         let (mut birth, account) = self
             .creation
-            .prepare_birth(target, session_id, None)
+            .prepare_birth(target, session_id, Some(history.main_agent))
             .await?;
+        birth.agent.binding.provider_account_id = binding.provider_account_id.clone();
         birth.place = source.session.place.clone();
         let created_at = WireInstant::now();
         let mut prelude = created_prelude(&birth, &account, &created_at);
@@ -377,13 +388,11 @@ impl SessionForks {
             runtime_metadata: handle.runtime_metadata,
         })?;
         prelude.push(binding_row);
-        history.main_agent.binding = binding.clone();
-        history.main_agent.created_at = created_at.clone();
-        history.main_agent.pending_switch = None;
+        birth.agent.created_at = created_at.clone();
         let created = SessionEvent::SessionCreated(Box::new(SessionCreatedPayload {
             session_id,
             shape: source.session.shape,
-            main_agent: Some(history.main_agent),
+            main_agent: Some(birth.agent),
             workflow_definition_id: None,
             parent: Some(SessionCreatedParent {
                 session_id: request.session_id,

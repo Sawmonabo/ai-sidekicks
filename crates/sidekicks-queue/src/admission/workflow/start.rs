@@ -4,19 +4,34 @@
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use sidekicks_agent::definition::run_start_resolution::prepare_agent_tools;
+use sidekicks_agent::definition::run_start_resolution::check_agent_tools;
+use sidekicks_contracts::agent::definition::ToolName;
 use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
+use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::run::id::RunId;
+use sidekicks_contracts::run::queue::QueueItemId;
 use sidekicks_contracts::run::queued::WorkflowAgentOpening;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::trust_statement::DeviceId;
+use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
+use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::run::posture::compose_execution_posture;
+use sidekicks_session::agent_tree::agent_queue_handle;
 use sidekicks_session::directory::provider_port::{OpeningSource, SessionProviderOpening};
+use sidekicks_session::queue_store::{
+    NewQueueItem, QueueItemBody, QueueItemRecord, QueueMessageBody,
+};
 use sidekicks_session::run::agent::SessionLead;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::stored_column::{closed_word, text_column};
+use sidekicks_workflow::engine::ports::attached::AgentStepTools;
 use sidekicks_workflow::engine::ports::{AgentStepRefusal, PortError};
 
 use super::{QueueAdmission, WorkflowTurn};
 use crate::admission::agent::AgentStart;
+use crate::recorder::{RecordedSend, SendRoute};
+use crate::send::continue_words;
 
 impl QueueAdmission {
     /// Resolves the step's own tool catalog before recording its run, including across providers.
@@ -26,6 +41,7 @@ impl QueueAdmission {
         agent: &AgentSubscribeEntry,
         account: ProviderAccountId,
         opening: &WorkflowAgentOpening,
+        tools: Option<&dyn AgentStepTools>,
     ) -> Result<SessionProviderOpening, PortError> {
         let mut prepared = self
             .deps
@@ -53,23 +69,81 @@ impl QueueAdmission {
                 .collect()
         });
         let working_folder = PathBuf::from(opening.working_folder.as_str());
-        prepare_agent_tools(&self.deps.providers, agent, session, &working_folder)
+        check_agent_tools(&self.deps.providers, agent, session, &working_folder)
             .await
             .map_err(|error| AgentStepRefusal(error.into_step_error()))?;
-        // A workflow has no session callbacks unless it explicitly lists them.
-        if agent
-            .resolved_configuration
-            .as_ref()
-            .is_none_or(|saved| saved.tool_allowlist.is_none())
-            && let Some(tools) = &mut session.callback_tools
-        {
-            tools.clear();
-        }
+        super::tools::prepare(
+            &self.deps.pool,
+            agent,
+            &mut session.callback_tools,
+            opening,
+            tools,
+        )
+        .await?;
         Ok(prepared)
     }
 }
 
 impl WorkflowTurn {
+    async fn opening_after_raise(&self) -> Result<QueueItemRecord, PortError> {
+        let session_id = self.session_id;
+        let run_id = self.run_id;
+        let deps = &self.admission.deps;
+        let _hold = deps.session_lock.hold_session(session_id).await;
+        if let Some(waiting) = self
+            .admission
+            .read_waiting(run_id)
+            .await?
+            .into_iter()
+            .next()
+        {
+            return Ok(waiting);
+        }
+        let (device_id, key) = deps
+            .pool
+            .read(ReadLength::Short, move |reader| {
+                Ok::<_, PortError>(reader.query_row(
+                    "SELECT b.spend_released_by, e.id FROM session_budgets b
+                 JOIN session_events e ON e.session_id = b.session_id
+                 WHERE b.session_id = ?1 AND e.run_id = ?2 AND e.type = ?3
+                 ORDER BY e.sequence DESC LIMIT 1",
+                    [
+                        session_id.text().as_str(),
+                        run_id.text().as_str(),
+                        SessionEventType::AgentRunInterrupted.as_str(),
+                    ],
+                    |row| {
+                        Ok((
+                            text_column(row, 0, closed_word::<DeviceId>)?,
+                            text_column(row, 1, ClientUuid::new)?,
+                        ))
+                    },
+                )?)
+            })
+            .await?;
+        let item = NewQueueItem {
+            id: QueueItemId::try_from(mint_uuid_v7())?,
+            session_id,
+            child_handle: Some(agent_queue_handle(self.agent.agent_id)),
+            target_run_id: run_id,
+            body: QueueItemBody::Message(QueueMessageBody::words(continue_words())),
+            device_id: Some(device_id),
+            client_idempotency_key: Some(key),
+            replaces_queue_item_id: None,
+            now: WireInstant::now(),
+        };
+        Ok(deps
+            .recorder
+            .record_send(RecordedSend {
+                spend_limit: None,
+                item,
+                route: SendRoute::InterruptedChild,
+                retries: None,
+                attachment_kinds: Vec::new(),
+            })
+            .await?)
+    }
+
     /// Runs setup and starts the provider before marking the opening delivered.
     pub(super) async fn start(self: &Arc<Self>, is_continue: bool) -> Result<(), PortError> {
         let prepared = self
@@ -81,22 +155,48 @@ impl WorkflowTurn {
                         &self.agent,
                         self.account.clone(),
                         &self.opening,
+                        self.scope.tools.as_deref(),
                     )
                     .await
                     .map(Arc::new)
             })
             .await?;
         let workflow_run_id = self.opening.step.workflow_run_id;
+        // Enrich only the launch copy. Tools added by the workflow never change the saved
+        // definition or become valid as allowlist entries on unrelated steps.
+        let mut agent = self.agent.clone();
+        if let Some(list) = agent
+            .resolved_configuration
+            .as_mut()
+            .and_then(|saved| saved.tool_allowlist.as_mut())
+        {
+            for tool in prepared.create_params.callback_tools.iter().flatten() {
+                if !list.iter().any(|listed| listed.as_str() == tool.name) {
+                    list.push(ToolName::new(tool.name.clone())?);
+                }
+            }
+        }
         Arc::new(AgentStart {
             admission: Arc::clone(&self.admission),
             driver: Arc::clone(&self.driver),
             session_id: self.session_id,
             run_id: self.run_id,
-            agent: self.agent.clone(),
-            message: self.message.clone(),
+            agent,
+            message: if is_continue
+                && self
+                    .admission
+                    .interrupt_trigger(self.session_id, self.run_id)
+                    .await?
+                    .as_deref()
+                    == Some("spendLimit")
+            {
+                self.opening_after_raise().await?
+            } else {
+                self.message.clone()
+            },
             prepared: Arc::clone(prepared),
             working_folder: PathBuf::from(self.opening.working_folder.as_str()),
-            parent: RunId::new(workflow_run_id.text().as_str())?,
+            parent: self.parent,
             workflow_run_id: Some(workflow_run_id),
         })
         .start(is_continue)

@@ -211,6 +211,8 @@ pub struct ProviderDescriptor {
     pub callback_tools_asked: bool,
     /// How the provider loads the daemon's agent tools up front rather than behind its tool search.
     pub agent_tool_loading: AgentToolLoading,
+    /// How a running conversation picks up changes on its tool servers.
+    pub agent_tool_changes: agent_tools::AgentToolChanges,
     /// Where the provider takes the shared rules of the daemon's agent tools.
     pub agent_tool_instructions: AgentToolInstructions,
     /// How the provider waits on another session for a call of the daemon's agent tools.

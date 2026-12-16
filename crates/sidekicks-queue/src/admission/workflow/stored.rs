@@ -20,6 +20,7 @@ use sidekicks_session::queue_store::QueueItemReader;
 use sidekicks_session::run::read::RunStateReader;
 use sidekicks_store::database::connection::read_pool::ReadLength;
 use sidekicks_store::events::session::read::{readable_event_sql, session_read_bound};
+use sidekicks_workflow::engine::ports::attached::AgentStepScope;
 use sidekicks_workflow::engine::ports::{
     AgentStepOutcome, PortError, WorkflowNodeKey, uncoded_step_error,
 };
@@ -61,6 +62,7 @@ static READ_TERMINAL: LazyLock<String> = LazyLock::new(|| {
 pub(super) async fn read_turn(
     admission: Arc<QueueAdmission>,
     step: WorkflowStepKey,
+    scope: AgentStepScope,
 ) -> Result<Option<(WorkflowTurn, RunState)>, PortError> {
     let damaged = Arc::clone(&admission.deps.read_damaged_from_sequence);
     let read = admission
@@ -129,10 +131,15 @@ pub(super) async fn read_turn(
             run_id,
             agent,
             account,
+            parent: sidekicks_contracts::run::id::RunId::new(
+                opening.step.workflow_run_id.text().as_str(),
+            )?,
+            scope,
+            cancel: tokio_util::sync::CancellationToken::new(),
             opening,
             message,
             node_key,
-            signals: Arc::default(),
+            signals: Default::default(),
             prepared: tokio::sync::OnceCell::new(),
         },
         state,

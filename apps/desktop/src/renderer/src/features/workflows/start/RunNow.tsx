@@ -19,7 +19,7 @@ import { ParamLeafField } from "../param-form/ParamLeafField.js";
 import { readPickedFolder } from "../param-form/answers.js";
 import { useWorkflowQuery } from "../hooks/useWorkflowQuery.js";
 import { useWorkflowCall } from "../hooks/useWorkflowCall.js";
-import { RepositoryField } from "./RepositoryField.js";
+import { RepositoryField } from "#renderer/components/RepositoryField/RepositoryField.js";
 
 /** A partial execution and the nodes whose prior output is stale. */
 export interface PartialExecution {

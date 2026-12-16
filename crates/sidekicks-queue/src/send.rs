@@ -50,12 +50,13 @@ use crate::delivery::{QueueDelivery, QueueWithdrawal};
 use crate::error::QueueError;
 use crate::recorder::{
     QueueRecordError, QueueRecorder, RecordSendError, RecordedSend, SendRefusal, SendRoute,
-    lead_run_queued,
+    session_agent_queued,
 };
 use crate::refusals::{
     RetryItemKind, UnreturnedReason, change_refused, left_queue_refusal, queue_item_not_found,
     retry_extras_refusal, unreturned_refusal,
 };
+use crate::run_lifecycle::ContinueCause;
 use crate::run_lifecycle::QueueRunLifecycle;
 
 /// Reads and writes of a send before a lead run that keeps moving under it is refused.
@@ -217,10 +218,11 @@ impl QueueSends {
                     let agent_id =
                         read_lead_agent_through::<QueueError>(&self.deps.pool, session_id).await?;
                     let (provider_account_id, run_config) = admitted_with(&item);
-                    let queued = lead_run_queued(
+                    let queued = session_agent_queued(
                         session_id,
                         run_id,
                         agent_id,
+                        None,
                         provider_account_id.clone(),
                         run_config.clone(),
                     );
@@ -228,7 +230,13 @@ impl QueueSends {
                 }
             };
             let continues = matches!(route, SendRoute::InterruptedRun);
+            let reached = self.deps.admission.reached_limit(session_id).await?;
             let send = RecordedSend {
+                spend_limit: if matches!(item, QueueSendItem::Message { .. }) {
+                    reached
+                } else {
+                    None
+                },
                 item: new_item(session_id, &item, run_id, None, retries.is_some()),
                 route,
                 retries: retries.clone(),
@@ -255,6 +263,7 @@ impl QueueSends {
                 Err(SendFailure::Error(error)) => return Err(*error),
             };
             let resumes = match live_run_id {
+                Some(_) if reached.is_some() => None,
                 // A review, a compaction or a plan message waits behind the live run's turn; the
                 // run's end moves it on, a review or a plan message to a run of its own, unless a
                 // review goes behind that turn now, which only the delivery reads.
@@ -284,7 +293,15 @@ impl QueueSends {
                         // continues the run.
                         self.deps
                             .lifecycle
-                            .continue_interrupted_run(hold, run_id, !is_compaction)
+                            .continue_interrupted_run(
+                                hold,
+                                run_id,
+                                if is_compaction {
+                                    ContinueCause::StateChange
+                                } else {
+                                    ContinueCause::Send
+                                },
+                            )
                             .await?;
                     } else {
                         self.deps.admission.start(session_id, run_id);
@@ -519,6 +536,11 @@ impl QueueSends {
             None
         };
         let send = RecordedSend {
+            spend_limit: if item.device_id.is_some() {
+                self.deps.admission.reached_limit(session_id).await?
+            } else {
+                None
+            },
             item,
             route,
             retries,
@@ -563,6 +585,7 @@ impl QueueSends {
             return Err(unreturned_refusal(replaces.id, reason).into());
         }
         let send = RecordedSend {
+            spend_limit: self.deps.admission.reached_limit(*hold.key()).await?,
             item,
             route: SendRoute::Edit {
                 replaces: Box::new(replaces.clone()),
@@ -853,4 +876,9 @@ fn persistence_unavailable(cause: Option<QueueRecordError>) -> DomainError {
         RefusalCode::AgentQueueItemPersistenceUnavailable,
     );
     refusal.with_optional_source(cause.map(Into::into))
+}
+
+/// A person continuing a run with no waiting message sends this instruction.
+pub(crate) fn continue_words() -> MessageContent {
+    MessageContent::new("Continue".to_owned()).expect("a continuation fits a message")
 }

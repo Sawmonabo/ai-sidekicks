@@ -1,35 +1,22 @@
-// An agent's question in its session, with the answer path it needs.
-//
-// Its own component so that only a row that is a question arms the answer dispatcher. A
-// row that is not a question renders something else and arms none of it.
-
 import type { QuestionAskedPayload } from "@ai-sidekicks/contracts/question";
-import { type QuestionReading } from "#renderer/store/session/events/question-reading.js";
 import { useQuestionAnswer, type ResolveQuestionCall } from "./hooks/useQuestionAnswer.js";
 import { QuestionCard } from "./QuestionCard.js";
 
-/** What the mount hands the session's question card. */
-export interface SessionQuestionCardProps {
-  /** The question this row is blocked on. */
-  readonly question: QuestionReading;
-  /** Every question of the record, from the row's payload. */
-  readonly questions: QuestionAskedPayload["questions"];
+/** A held question sends one reply for the record, or closes a tool form unanswered. */
+export function SessionQuestionCard(props: {
+  readonly asked: QuestionAskedPayload;
   readonly resolveQuestion: ResolveQuestionCall;
-}
-
-/**
- * One agent's question, with the answer path it needs.
- *
- * @consumedBy the composer's question card
- */
-export function SessionQuestionCard(props: SessionQuestionCardProps): React.JSX.Element {
-  const questionAnswer = useQuestionAnswer(props.question.questionId, props.resolveQuestion);
+}): React.JSX.Element {
+  const { asked } = props;
+  const answer = useQuestionAnswer(asked.questionId, props.resolveQuestion);
   return (
     <QuestionCard
-      question={props.question}
-      questions={props.questions}
-      delivery={questionAnswer.delivery}
-      onAnswer={questionAnswer.answer}
+      question={{ questionId: asked.questionId, runId: asked.runId }}
+      questions={asked.questions}
+      delivery={answer.delivery}
+      onAnswer={answer.answer}
+      onClose={asked.isToolServerForm === true ? answer.close : undefined}
+      isWaitingForRun={asked.state === "waitingForRun"}
     />
   );
 }

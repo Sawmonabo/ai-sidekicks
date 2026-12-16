@@ -3,14 +3,13 @@
 use futures::future::BoxFuture;
 use secrecy::SecretString;
 use serde_json::{Value, json};
-use sidekicks_contracts::wire::AnyValue;
+use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
+use sidekicks_std::file::real_location::resolve_real_path;
 
-use super::{
-    COMMAND_PARAM, NodeExecutor, NodeKind, StepContext, StepFailure, StepOutcome,
-    uncoded_step_error,
-};
-use crate::engine::ports::StepCommand;
+use super::items::{data_item, failed, text};
+use super::{COMMAND_PARAM, NodeExecutor, NodeKind, StepContext, StepFailure, StepOutcome};
+use crate::engine::ports::{StepCommand, StepProcessEnd};
 
 struct RunCommand;
 
@@ -23,7 +22,8 @@ pub(super) fn developer_shell() -> NodeKind {
             "icon": "terminal",
             "params": [
                 { "id": COMMAND_PARAM, "label": "Command", "type": "text", "required": true },
-                { "id": "timeoutMs", "label": "Timeout", "type": "number" },
+                working_directory_parameter(),
+                { "id": "timeoutMs", "label": "Timeout (ms)", "type": "number" },
                 { "id": "environment", "label": "Environment", "type": "collection",
                   "multiple": true, "fields": [
                     { "id": "name", "label": "Name", "type": "string", "required": true },
@@ -52,68 +52,98 @@ impl NodeExecutor for RunCommand {
         _inputs: Vec<Vec<WorkflowItem>>,
     ) -> BoxFuture<'step, Result<StepOutcome, StepFailure>> {
         Box::pin(async move {
-            let (params, fills) = context
-                .item_params_and_fills(0)
-                .await
-                .map_err(|error| failed(error.to_string()))?;
-            let template = params
-                .get(COMMAND_PARAM)
-                .and_then(Value::as_str)
-                .filter(|text| !text.trim().is_empty())
-                .ok_or_else(|| failed("A command is required."))?
-                .to_owned();
-            let mut environment = Vec::new();
-            if let Some(rows) = params.get("environment") {
-                let rows = rows
-                    .as_array()
-                    .ok_or_else(|| failed("The environment must be a list."))?;
-                for (index, row) in rows.iter().enumerate() {
-                    let name = row["name"]
-                        .as_str()
-                        .ok_or_else(|| failed("A variable needs a name."))?;
-                    let path = format!("environment[{index}].value");
-                    let value = match context
-                        .secrets
-                        .iter()
-                        .find(|secret| secret.parameter == path)
-                    {
-                        Some(secret) => secret.value.clone(),
-                        None => SecretString::from(
-                            row.get("value")
-                                .map_or(Some(""), Value::as_str)
-                                .ok_or_else(|| failed("A variable's value must be text."))?,
-                        ),
-                    };
-                    environment.push((name.to_owned(), value));
-                }
-            }
-            let timeout_ms = super::step_context::read_step_timeout(params.get("timeoutMs"))?;
-            let result = context
-                .launch_process(
-                    StepCommand::Shell { template, fills },
-                    None,
-                    environment,
-                    timeout_ms,
-                )
-                .await?;
-            let stdout = String::from_utf8_lossy(&result.stdout);
-            for line in stdout.lines() {
-                context.write_log(line);
-            }
-            Ok(StepOutcome::Outputs(vec![vec![WorkflowItem {
-                json: AnyValue(json!({
-                    "stdout": stdout,
-                    "stderr": String::from_utf8_lossy(&result.stderr),
-                    "exitCode": 0,
-                })),
-                paired_item: None,
-                error: None,
-                binary: None,
-            }]]))
+            let result = context.require_success(run(context, "").await?)?;
+            Ok(StepOutcome::Outputs(vec![vec![data_item(process_output(
+                context, &result,
+            ))]]))
         })
     }
 }
 
-fn failed(message: impl Into<String>) -> StepFailure {
-    StepFailure::Failed(Box::new(uncoded_step_error(message.into())))
+/// The starting folder for a command, relative to the run or absolute.
+pub(super) fn working_directory_parameter() -> Value {
+    json!({"id":"workingDirectory","label":"Working directory","type":"path",
+        "required":true,"default":"."})
+}
+
+/// Reports a successful command and streams its standard output into the step log.
+pub(super) fn process_output(context: &StepContext, result: &StepProcessEnd) -> Value {
+    let stdout = String::from_utf8_lossy(&result.stdout);
+    for line in stdout.lines() {
+        context.write_log(line);
+    }
+    json!({"stdout":stdout, "stderr":String::from_utf8_lossy(&result.stderr), "exitCode":0})
+}
+
+/// Resolves the command and its fills in one evaluation. Only a subfolder can narrow a sandbox.
+pub(super) async fn run(
+    context: &StepContext,
+    default_command: &str,
+) -> Result<StepProcessEnd, StepFailure> {
+    let (params, fills) = context.item_params_and_fills(0).await.map_err(failed)?;
+    let template = text(&params, COMMAND_PARAM, default_command)?;
+    if template.trim().is_empty() {
+        return Err(failed("A command is required."));
+    }
+    let directory = text(&params, "workingDirectory", ".")?;
+    if directory.trim().is_empty() {
+        return Err(failed("A working directory is required."));
+    }
+    let working_folder = if directory == "." {
+        context.working_folder.clone()
+    } else {
+        let folder = resolve_real_path(&context.working_folder.join(directory))
+            .await
+            .map_err(failed)?;
+        if context.permission_level == PermissionLevel::Sandboxed
+            && !folder.starts_with(
+                resolve_real_path(&context.working_folder)
+                    .await
+                    .map_err(failed)?,
+            )
+        {
+            return Err(failed(
+                "The working directory must be inside the run’s folder in Sandboxed mode.",
+            ));
+        }
+        folder
+    };
+    let mut environment = Vec::new();
+    if let Some(rows) = params.get("environment") {
+        let rows = rows
+            .as_array()
+            .ok_or_else(|| failed("The environment must be a list."))?;
+        for (index, row) in rows.iter().enumerate() {
+            let name = row["name"]
+                .as_str()
+                .ok_or_else(|| failed("A variable needs a name."))?;
+            let path = format!("environment[{index}].value");
+            let value = match context
+                .secrets
+                .iter()
+                .find(|secret| secret.parameter == path)
+            {
+                Some(secret) => secret.value.clone(),
+                None => SecretString::from(
+                    row.get("value")
+                        .map_or(Some(""), Value::as_str)
+                        .ok_or_else(|| failed("A variable's value must be text."))?,
+                ),
+            };
+            environment.push((name.to_owned(), value));
+        }
+    }
+    let timeout_ms = super::step_context::read_step_timeout(params.get("timeoutMs"))?;
+    context
+        .launch_process_in(
+            working_folder,
+            StepCommand::Shell {
+                template: template.to_owned(),
+                fills,
+            },
+            None,
+            environment,
+            timeout_ms,
+        )
+        .await
 }

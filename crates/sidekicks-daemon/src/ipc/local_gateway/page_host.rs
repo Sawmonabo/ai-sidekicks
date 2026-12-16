@@ -103,6 +103,10 @@ impl PageHostRole {
 }
 
 impl PageLink for PageHostRole {
+    fn transport_id(&self) -> Option<u64> {
+        lock(&self.holder).as_ref().map(|held| held.transport.0)
+    }
+
     fn call<M>(
         &self,
         params: &M::Params,

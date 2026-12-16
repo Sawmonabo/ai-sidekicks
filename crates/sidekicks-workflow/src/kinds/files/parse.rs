@@ -7,23 +7,19 @@ mod yaml;
 
 use std::io::{Cursor, Read};
 
+use crate::kinds::rows::Rows;
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_contracts::workflow::kind::WorkflowNodeSideEffects;
-use tokio_util::sync::CancellationToken;
 
 use super::{
-    Items, NodeKind, Parameters, StepContext, StepFailure, data_item, failed, item_kind,
-    read_source, text,
+    Items, NodeKind, Parameters, StepContext, StepFailure, failed, item_kind, read_source, text,
 };
 use crate::engine::ports::artifacts::ArtifactStream;
 
 const SOURCE_MIB: usize = 128;
 const SOURCE_BYTES: usize = SOURCE_MIB * 1024 * 1024;
-// A short CSV row can repeat a huge header, as a short Markdown section can repeat front matter.
-// Bound expanded data as well as the source and the overhead of keeping one item per result.
-const EXPANDED_BYTES: usize = 4 * SOURCE_BYTES;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -89,19 +85,15 @@ async fn parse(context: &StepContext, params: &Parameters, mut item: WorkflowIte
     }
     let cancel = context.cancel.clone();
     tokio::task::spawn_blocking(move || {
-        let mut rows = Rows {
-            items: Vec::new(),
-            cancel,
-            room: EXPANDED_BYTES,
-        };
-        let reader = read_source(source, rows.cancel.clone());
+        let reader = read_source(source, cancel.clone());
+        let mut rows = Rows::new(cancel);
         match format {
             Format::Csv => csv::parse(reader, &mut rows)?,
             Format::Json => parse_json(&read_text(reader)?, &mut rows)?,
             Format::Yaml => yaml::parse(&read_text(reader)?, &mut rows)?,
             Format::Markdown => markdown::parse(&read_text(reader)?, &mut rows)?,
         }
-        Ok(rows.items)
+        Ok(rows.into_items())
     })
     .await
     .map_err(failed)?
@@ -120,39 +112,6 @@ fn too_large(size: u64) -> StepFailure {
     failed(format!(
         "The source is {size} bytes. Parse accepts up to {SOURCE_MIB} MiB."
     ))
-}
-
-struct Rows {
-    items: Vec<WorkflowItem>,
-    cancel: CancellationToken,
-    room: usize,
-}
-
-impl Rows {
-    fn push(&mut self, value: Value) -> Result<(), &'static str> {
-        if self.cancel.is_cancelled() {
-            return Err("Parsing was canceled.");
-        }
-        self.room = self
-            .room
-            .checked_sub(size_of::<WorkflowItem>() + value_bytes(&value))
-            .ok_or("The parsed items are too large to hold together.")?;
-        self.items.push(data_item(value));
-        Ok(())
-    }
-}
-
-fn value_bytes(value: &Value) -> usize {
-    size_of::<Value>()
-        + match value {
-            Value::String(text) => text.len(),
-            Value::Array(items) => items.iter().map(value_bytes).sum(),
-            Value::Object(fields) => fields
-                .iter()
-                .map(|(key, value)| size_of::<String>() + key.len() + value_bytes(value))
-                .sum(),
-            Value::Null | Value::Bool(_) | Value::Number(_) => 0,
-        }
 }
 
 fn parse_json(source: &str, rows: &mut Rows) -> Result<(), StepFailure> {

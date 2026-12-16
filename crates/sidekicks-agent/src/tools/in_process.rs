@@ -68,7 +68,7 @@ struct SpawnToolServers {
     /// The connection, opened at the spawn's first message.
     connection: Mutex<Option<Connection>>,
     /// Keeps the spawn's entry in the table while the spawn holds its servers.
-    _entry: ToolServerEntryGuard,
+    entry: ToolServerEntryGuard,
 }
 
 /// One running rmcp server and the channels it reads and writes.
@@ -136,12 +136,16 @@ impl InProcessToolServers for InProcessAgentToolServers {
             route,
             client,
             connection: Mutex::new(None),
-            _entry: entry,
+            entry,
         }))
     }
 }
 
 impl SpawnInProcessToolServers for SpawnToolServers {
+    fn refresh_browser_tools(&self) {
+        self.entry.refresh_browser_tools();
+    }
+
     fn server_names(&self) -> Vec<String> {
         vec![DAEMON_TOOL_SERVER_NAME.to_owned()]
     }
@@ -497,7 +501,10 @@ mod tests {
                 conversation: ToolServerConversation::of_session(session_id),
                 provider: first_provider(),
                 dispatcher: Arc::clone(fixture.spawns[0].0.dispatcher()),
-                bridge: sidekicks_provider::driver::native_helpers::BridgeListing::default(),
+                bridge: sidekicks_provider::driver::native_helpers::BridgeListing::from_admission(
+                    fixture.spawns[0].0.admission(),
+                    None,
+                ),
                 hook_tools: None,
             })
             .expect("the system's random source reads");
@@ -554,7 +561,10 @@ mod tests {
             conversation: ToolServerConversation::of_session(session_id),
             provider: first_provider(),
             dispatcher: Arc::clone(fixture.spawns[0].0.dispatcher()),
-            bridge: sidekicks_provider::driver::native_helpers::BridgeListing::default(),
+            bridge: sidekicks_provider::driver::native_helpers::BridgeListing::from_admission(
+                fixture.spawns[0].0.admission(),
+                None,
+            ),
             hook_tools: None,
         };
         let first = servers

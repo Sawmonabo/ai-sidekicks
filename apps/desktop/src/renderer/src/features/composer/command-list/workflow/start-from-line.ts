@@ -7,12 +7,20 @@
 // permitted is the daemon's answer, not preempted here. The two calls are arguments; a call that
 // rejects rejects the whole line.
 
+import type { ComposerProps } from "#renderer/registries/composer/registry.js";
+import { RefusalError } from "#renderer/lib/refusal/contract.js";
+import type {
+  WorkflowDefinitionSummary,
+  WorkflowCommand,
+} from "@ai-sidekicks/contracts/workflow/definition/methods";
+import type { WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
+import { repositoryChoiceFor } from "./repository.js";
 import type { SessionId } from "@ai-sidekicks/contracts/session/id";
 import type { WorkflowDefinitionListCursor } from "@ai-sidekicks/contracts/workflow/definition/methods";
 import type { WorkflowRunStartRequest } from "@ai-sidekicks/contracts/workflow/run/control";
 
 import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
-import { heldIdAsWireId } from "#renderer/services/daemon/wire/identifiers.js";
+import { heldIdAsWireId, readWorkflowRunId } from "#renderer/services/daemon/wire/identifiers.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import type { CommandOutcome, ComposerCommandLine } from "../../types.js";
 import {
@@ -32,6 +40,8 @@ export interface WorkflowStartOperations {
 /** What the line handler needs to start a run, all of it the composer's own. */
 export interface WorkflowStartInput {
   readonly operations: WorkflowStartOperations;
+  /** Present when the command is attached to a session and its window. */
+  readonly target?: Pick<ComposerProps, "bridge" | "frameStore" | "sessionStore">;
   /** The session this composer is addressed within, or nothing where it has none. */
   readonly sessionId: string | undefined;
 }
@@ -60,35 +70,161 @@ export function workflowStartOperationsOver(bridge: PlatformBridge): WorkflowSta
   };
 }
 
-/**
- * Start the run a typed `/workflow run <name>` names. A line it cannot act on (no verb, a verb
- * it does not take, no name, a name no workflow here carries, no session) starts nothing
- * and is sent as typed, so the provider answers it and the console adds nothing.
- */
+const FORWARD = { status: "send-as-typed" } as const;
+const APPLIED = { status: "applied" } as const;
+
+/** Resolve a complete command against the same library that completed its name. */
 export async function startWorkflowFromLine(
   line: ComposerCommandLine,
   input: WorkflowStartInput,
 ): Promise<CommandOutcome> {
   const reading = readWorkflowCommandLine(line.text);
-  const { sessionId } = input;
-  if (
-    reading?.status !== "run" ||
-    reading.definitionName === undefined ||
-    sessionId === undefined
-  ) {
-    return { status: "send-as-typed" };
+  const verb = reading?.verb;
+  if (verb === undefined || input.sessionId === undefined) return FORWARD;
+  const sessionId = heldIdAsWireId<SessionId>(input.sessionId);
+  const argument = reading.rest.trim();
+  const { target } = input;
+  if (verb === "list") {
+    if (target === undefined || argument !== "") return FORWARD;
+    target.frameStore.navigate({ kind: "workflows" });
+    return APPLIED;
+  }
+  if (argument === "") return FORWARD;
+  if (verb === "create") return author(verb, argument);
+
+  async function control(command: WorkflowCommand): Promise<CommandOutcome> {
+    if (target === undefined) return FORWARD;
+    const reply = await callDaemon(target.bridge, "workflow.command.execute", {
+      sessionId,
+      command,
+    });
+    return reply.status === "served" ? APPLIED : reply;
+  }
+  async function results(workflowRunId: WorkflowRunId | undefined): Promise<CommandOutcome> {
+    if (target === undefined || workflowRunId === undefined) return FORWARD;
+    const reply = await callDaemon(target.bridge, "workflow.results.post", {
+      sessionId,
+      workflowRunId,
+    });
+    return reply.status === "served" ? APPLIED : reply;
+  }
+
+  if (verb === "cancel" || verb === "resume" || verb === "results") {
+    const id = readWorkflowRunId(argument);
+    if (verb !== "results")
+      return id === undefined ? FORWARD : control({ kind: verb, workflowRunId: id });
+    if (id !== undefined) return results(id);
   }
   const listed = await readWorkflowDefinitions(input.operations.readDefinitionPage);
-  const match = matchWorkflowDefinition(listed.definitions, reading.definitionName);
-  if (match.status !== "matched") {
-    return { status: "send-as-typed" };
+  if (!listed.complete) return FORWARD;
+  const match = readNamedCommand(listed.definitions, argument);
+  if (match === undefined) return FORWARD;
+  const { definition, tail } = match;
+  const definitionId = definition.id;
+  switch (verb) {
+    case "fix":
+    case "edit":
+      return tail === "" ? FORWARD : author(verb, tail, definition);
+    case "run":
+      return await run(input, sessionId, definition, tail);
+    case "results":
+      return tail === "" ? results(definition.lastRun?.workflowRunId) : FORWARD;
+    case "schedule":
+      return tail === ""
+        ? FORWARD
+        : control({
+            kind: "schedule",
+            definitionId,
+            expectedVersionNumber: definition.latestVersionNumber,
+            expression: tail,
+          });
+    case "enable":
+    case "disable":
+      return tail === ""
+        ? control({ kind: "enabled", definitionId, enabled: verb === "enable" })
+        : FORWARD;
+    case "open":
+    case "runs":
+      if (tail !== "" || target === undefined) return FORWARD;
+      target.frameStore.navigate(
+        verb === "open"
+          ? { kind: "workflows", tab: "builder", definitionId }
+          : { kind: "workflows", tab: "runs", definitionId },
+      );
+      return APPLIED;
   }
-  // The entry's own pin: the enumeration says which version a name is at.
-  await input.operations.startRun({
+}
+
+function author(
+  intent: "create" | "edit" | "fix",
+  instruction: string,
+  definition?: WorkflowDefinitionSummary,
+): CommandOutcome {
+  const hint = JSON.stringify({ intent, definitionId: definition?.id, name: definition?.name });
+  return {
+    status: "compose",
+    content: instruction + "\n\nUse the workflow tools for this request.\n" + hint,
+  };
+}
+
+// Names may include spaces. Prefer the longest exact name before reading trailing arguments.
+function readNamedCommand(
+  definitions: readonly WorkflowDefinitionSummary[],
+  line: string,
+):
+  | {
+      readonly definition: WorkflowDefinitionSummary;
+      readonly tail: string;
+    }
+  | undefined {
+  const ends = new Set(definitions.map((definition) => definition.name.length));
+  ends.add(line.length);
+  for (const end of [...ends].sort((left, right) => right - left)) {
+    if (end > line.length || (end < line.length && !/\s/u.test(line.charAt(end)))) continue;
+    const match = matchWorkflowDefinition(definitions, line.slice(0, end));
+    if (match.status === "matched")
+      return { definition: match.definition, tail: line.slice(end).trim() };
+  }
+  return undefined;
+}
+
+async function run(
+  input: WorkflowStartInput,
+  sessionId: SessionId,
+  definition: WorkflowDefinitionSummary,
+  tail: string,
+): Promise<CommandOutcome> {
+  const entries: [string, string][] = [];
+  if (tail !== "") {
+    for (const pair of tail.split(/\s+(?=[^\s=]+=)/u)) {
+      const at = pair.indexOf("=");
+      if (at <= 0 || /\s/u.test(pair.slice(0, at))) return FORWARD;
+      entries.push([pair.slice(0, at), pair.slice(at + 1)]);
+    }
+  }
+  const request: WorkflowRunStartRequest = {
     clientIdempotencyKey: crypto.randomUUID(),
-    workflowVersionId: match.definition.latestWorkflowVersionId,
-    sessionId: heldIdAsWireId<SessionId>(sessionId),
+    workflowVersionId: definition.latestWorkflowVersionId,
+    sessionId,
     mode: "chat",
-  });
-  return { status: "applied" };
+    ...(entries.length === 0 ? {} : { input: [{ json: Object.fromEntries(entries) }] }),
+  };
+  try {
+    await input.operations.startRun(request);
+  } catch (failure) {
+    if (
+      !(failure instanceof RefusalError) ||
+      failure.refusal.code !== "workflow.run.repositoryRequired" ||
+      input.target === undefined
+    )
+      throw failure;
+    const projectId = await repositoryChoiceFor(input.target.sessionStore).choose();
+    if (projectId === undefined) return { status: "not-run" };
+    await input.operations.startRun({
+      ...request,
+      projectId,
+      clientIdempotencyKey: crypto.randomUUID(),
+    });
+  }
+  return APPLIED;
 }

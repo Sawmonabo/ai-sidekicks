@@ -21,9 +21,8 @@
 
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
-use std::sync::{Arc, LazyLock, Mutex, MutexGuard, Weak};
+use std::sync::{Arc, Mutex, MutexGuard, Weak};
 
-use rusqlite::OptionalExtension as _;
 use serde_json::Value;
 use sidekicks_contracts::event::registry::SessionEventType;
 use sidekicks_contracts::run::id::RunId;
@@ -58,19 +57,18 @@ use crate::recorder::QueueRecorder;
 use crate::session_lock::QueueSessionLock;
 
 mod ends;
-pub(crate) mod hand_back;
 
-// The trigger of the newest interrupted end of a run; a person's interrupt stores none.
-static SELECT_INTERRUPT_TRIGGER_SQL: LazyLock<String> = LazyLock::new(|| {
-    let interrupted = SessionEventType::AgentRunInterrupted;
-    format!(
-        "SELECT json_extract(payload, '$.trigger') FROM session_events
-  WHERE session_id = ? AND run_id = ? AND category = '{}' AND type = '{}'
-  ORDER BY sequence DESC LIMIT 1",
-        interrupted.category().as_str(),
-        interrupted.as_str()
-    )
-});
+/// What asked for an interrupted run to take its waiting messages.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ContinueCause {
+    /// The person asked to continue, including by sending another message.
+    Send,
+    /// The spend hold lifted.
+    SpendLimitRaised,
+    /// The run's end was settled or its waiting items changed.
+    StateChange,
+}
+pub(crate) mod hand_back;
 
 /// What the run lifecycle reads, writes and calls.
 pub(crate) struct QueueRunLifecycleDeps {
@@ -318,14 +316,12 @@ impl QueueRunLifecycle {
     /// Continues the interrupted run `run_id` with the lead's messages waiting for it, once its end
     /// is settled, unless none waits, an interrupt of it is under way, an undo or a compaction
     /// holds its session's lead (the hold's release continues it), the provider's live process
-    /// keeps one, which it continues the run with itself, or the run rests from a limit and
-    /// `is_by_send` is false: only a send continues that one. Called under `hold`; fails as a read
-    /// fails.
+    /// keeps one, or its trigger requires another cause. Called under the session lock.
     pub(crate) async fn continue_interrupted_run(
         &self,
         hold: &KeyHold<'_, SessionId>,
         run_id: RunId,
-        is_by_send: bool,
+        cause: ContinueCause,
     ) -> Result<(), QueueError> {
         let session_id = *hold.key();
         if self.let_go_superseded_resting_run(session_id).await? != Some(run_id) {
@@ -341,7 +337,24 @@ impl QueueRunLifecycle {
         {
             return Ok(());
         }
-        if !is_by_send && self.rests_for_send(session_id, run_id).await? {
+        let allowed = match cause {
+            ContinueCause::Send => true,
+            ContinueCause::StateChange => self
+                .deps
+                .admission
+                .interrupt_trigger(session_id, run_id)
+                .await?
+                .is_none(),
+            ContinueCause::SpendLimitRaised => {
+                self.deps
+                    .admission
+                    .interrupt_trigger(session_id, run_id)
+                    .await?
+                    .as_deref()
+                    == Some("spendLimit")
+            }
+        };
+        if !allowed {
             return Ok(());
         }
         let has_waiting = self
@@ -364,7 +377,8 @@ impl QueueRunLifecycle {
         run_id: RunId,
     ) -> Result<(), QueueError> {
         self.hand_waiting(hold, run_id).await?;
-        self.continue_interrupted_run(hold, run_id, false).await?;
+        self.continue_interrupted_run(hold, run_id, ContinueCause::StateChange)
+            .await?;
         self.settle_ended_run(*hold.key(), run_id);
         Ok(())
     }
@@ -430,7 +444,10 @@ impl QueueRunLifecycle {
         }
         for run_id in work.continues {
             let hold = self.deps.session_lock.hold_session(session_id).await;
-            if let Err(error) = self.continue_interrupted_run(&hold, run_id, false).await {
+            if let Err(error) = self
+                .continue_interrupted_run(&hold, run_id, ContinueCause::StateChange)
+                .await
+            {
                 log_failure(session_id, &error, "continuing an interrupted run failed");
             }
         }
@@ -714,6 +731,15 @@ impl QueueRunLifecycle {
     ) -> Result<(), QueueError> {
         let session_id = *hold.key();
         let provider_sessions = &self.deps.provider_sessions;
+        if self
+            .deps
+            .admission
+            .reached_limit(session_id)
+            .await?
+            .is_some()
+        {
+            return Ok(());
+        }
         if (!provider_sessions.is_opened(session_id)
             && !self
                 .deps
@@ -820,30 +846,6 @@ impl QueueRunLifecycle {
         for run_id in ends_awaiting.into_iter().flatten() {
             self.deps.admission.release(run_id);
         }
-    }
-
-    // Whether `run_id` was interrupted at a limit, so it rests with its messages waiting until a
-    // send continues it.
-    async fn rests_for_send(
-        &self,
-        session_id: SessionId,
-        run_id: RunId,
-    ) -> Result<bool, QueueError> {
-        let trigger = self
-            .deps
-            .pool
-            .read(ReadLength::Short, move |reader| {
-                let trigger: Option<Option<String>> = reader
-                    .prepare_cached(&SELECT_INTERRUPT_TRIGGER_SQL)?
-                    .query_row(
-                        [session_id.text().as_str(), run_id.text().as_str()],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                Ok::<_, QueueError>(trigger.flatten())
-            })
-            .await?;
-        Ok(trigger.is_some())
     }
 
     async fn read_waiting(&self, run_id: RunId) -> Result<Vec<QueueItemRecord>, QueueError> {

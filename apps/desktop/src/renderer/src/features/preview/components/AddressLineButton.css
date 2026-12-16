@@ -28,3 +28,14 @@
 .meridian-preview-action:is(:disabled, [aria-disabled="true"]) {
   opacity: 0.55;
 }
+
+.meridian-preview-chrome .meridian-preview-action {
+  padding: var(--meridian-space-1);
+  border-color: transparent;
+  background: transparent;
+  color: var(--meridian-text-muted);
+}
+.meridian-preview-chrome .meridian-preview-action[aria-pressed="true"] {
+  color: var(--meridian-accent);
+  background: color-mix(in srgb, var(--meridian-accent) 10%, var(--meridian-surface));
+}

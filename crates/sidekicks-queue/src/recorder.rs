@@ -25,7 +25,7 @@ use sidekicks_contracts::run::queue::{
     QueueItemQueuedState, UserMessageSentPayload,
 };
 use sidekicks_contracts::run::queued::{
-    AgentRunQueuedNewState, AgentRunQueuedPayload, RunQueuedSessionAgentPayload,
+    AgentRunQueuedNewState, AgentRunQueuedPayload, ChildRunProvenance, RunQueuedSessionAgentPayload,
 };
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DEVICE_ID_MAX_LEN;
@@ -108,6 +108,8 @@ pub(crate) struct RecordedSend {
     pub(crate) item: NewQueueItem,
     /// Where it goes.
     pub(crate) route: SendRoute,
+    /// A held message carries its own spend notice in this same write.
+    pub(crate) spend_limit: Option<sidekicks_contracts::session::cost::UsdMicros>,
     /// The not-delivered message a retry sends again.
     pub(crate) retries: Option<QueueItemRecord>,
     /// What each file of a message of files alone is, in staging order; empty for any other send,
@@ -245,6 +247,7 @@ impl QueueRecorder {
         send: RecordedSend,
     ) -> Result<QueueItemRecord, RecordSendError> {
         let RecordedSend {
+            spend_limit,
             item,
             route,
             retries,
@@ -371,7 +374,19 @@ impl QueueRecorder {
             preceding_events,
             ..SessionEventLinkage::default()
         };
-        if let Err(error) = self.appender.append(draft, linkage).await {
+        let mut appends = vec![(draft, linkage)];
+        if let Some(spend_limit_usd_micros) = spend_limit {
+            let reached = SessionEventDraft::new(
+                sidekicks_contracts::session::controls::events::SessionSpendLimitReachedPayload {
+                    session_id: item.session_id,
+                    spend_limit_usd_micros,
+                },
+                SessionEvent::SessionSpendLimitReached,
+            )
+            .map_err(QueueRecordError::Draft)?;
+            appends.push((reached, SessionEventLinkage::default()));
+        }
+        if let Err(error) = self.appender.append_together(appends).await {
             let refusal = error
                 .refused_statement_index()
                 .and_then(|statement_index| send_refusal_at(statement_index, is_retry));
@@ -379,6 +394,11 @@ impl QueueRecorder {
                 Some(refusal) => RecordSendError::Refused(refusal),
                 None => QueueRecordError::Append(error).into(),
             });
+        }
+        if let QueueItemBody::Message(message) = &item.body {
+            for artifact in message.attachment_ids() {
+                self.signals.unstaged(item.session_id, artifact);
+            }
         }
         if !is_child || item.child_handle.is_some() {
             self.signals.raise_change(
@@ -486,7 +506,7 @@ impl QueueRecorder {
 
     /// Queues the run `queued` for the session's waiting `items`, pointing each at it, in one
     /// write with the move of each message among them. Fails as [`QueueRecordError`] says,
-    /// refused when a lead run is live or one of the items has left `queued`; nothing is written
+    /// refused when a new lead would overlap a live one or an item left `queued`; nothing is written
     /// then.
     pub(crate) async fn record_next_run(
         &self,
@@ -495,14 +515,15 @@ impl QueueRecorder {
         now: &WireInstant,
     ) -> Result<(), QueueRecordError> {
         let (session_id, run_id) = (queued.session_id(), queued.run_id());
-        let mut statements = vec![
-            no_live_lead_run_statement(&session_id),
-            insert_queued_run_statement(&queued),
-        ];
+        let mut statements = Vec::with_capacity(items.len() + 2);
+        if queued.parent_run_id().is_none() {
+            statements.push(no_live_lead_run_statement(&session_id));
+        }
+        statements.push(insert_queued_run_statement(&queued));
         statements.extend(
             items
                 .iter()
-                .map(|item| retarget_statement(&item.id, &run_id, now)),
+                .map(|item| retarget_statement(item, &run_id, now)),
         );
         let mut drafts = vec![SessionEventDraft::of_session(
             session_id,
@@ -533,7 +554,7 @@ impl QueueRecorder {
         statements.extend(
             items
                 .iter()
-                .map(|item| retarget_statement(&item.id, &run_id, now)),
+                .map(|item| retarget_statement(item, &run_id, now)),
         );
         let drafts = moved_message_drafts(items, run_id)?;
         if drafts.is_empty() {
@@ -646,13 +667,14 @@ pub(crate) fn outcome_draft_of(
     ))
 }
 
-/// The `agent.run.queued` record of the session's next lead run `run_id`, run by `agent_id` on
+/// The `agent.run.queued` record of the lead or bridge run `run_id`, run by `agent_id` on
 /// `admitted_provider_account_id`'s account under `effective_run_config`'s limits, which a send
 /// or an ended run's leftovers queue.
-pub(crate) fn lead_run_queued(
+pub(crate) fn session_agent_queued(
     session_id: SessionId,
     run_id: RunId,
     agent_id: AgentId,
+    parent_run_id: Option<RunId>,
     admitted_provider_account_id: ProviderAccountId,
     effective_run_config: Option<OrchestrationRunConfig>,
 ) -> AgentRunQueuedPayload {
@@ -664,8 +686,8 @@ pub(crate) fn lead_run_queued(
         agent_id,
         resolved_agent: None,
         provider_child: None,
-        parent_run_id: None,
-        reached_by: None,
+        parent_run_id,
+        reached_by: parent_run_id.map(|_| ChildRunProvenance::BridgeRun),
         effective_run_config,
         admitted_model_family: None,
         admitted_provider_account_id,
@@ -750,6 +772,7 @@ fn sent_message_draft(
         first_words,
         origin: None,
         answers_question_id,
+        answer_pages: None,
         plan_message,
         cloud_task: None,
     };

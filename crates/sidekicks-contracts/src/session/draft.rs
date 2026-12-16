@@ -165,6 +165,14 @@ pub struct SessionAttachmentSummary {
     pub mime_type: NonEmptyText,
     /// Its size in bytes, as measured.
     pub size_bytes: SafeInt<0>,
+    /// Number of annotations on a picture sent from Preview.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "SafeInt<1>")]
+    pub mark_count: Option<SafeInt<1>>,
 }
 
 /// One thing to stage: a file picked, dropped or pasted, by its path, or a resource a tool server

@@ -369,6 +369,14 @@ pub struct WorkflowCollectionParamSpec {
     pub param_type: WorkflowCollectionParamType,
     /// The nested fields.
     pub fields: Vec<WorkflowParamSpec>,
+    /// Whether the collection must contain at least one entry.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "bool")]
+    pub required: Option<bool>,
     /// Whether the field list repeats.
     #[serde(
         default,

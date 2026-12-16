@@ -237,21 +237,30 @@ impl StepLauncher {
     async fn start(&self, launch: StepLaunch) -> Result<Box<dyn StepProcess>, PortError> {
         let limits = read_environment_value_limits()?;
         let mut environment = self.environment(&launch)?;
-        let mut scratch = None;
         let (argv, temporary_folder) = match launch.command {
             StepCommand::Shell {
                 ref template,
                 ref fills,
-            } => {
-                let argv = self
-                    .shell(&launch, template, fills, &mut environment, limits)
-                    .await?;
+            } => (
+                self.shell(&launch, template, fills, &mut environment, limits)
+                    .await?,
+                None,
+            ),
+            StepCommand::Git(approved) => (approved.prepare(&mut environment).await?, None),
+            StepCommand::Program(approved) => {
+                let (argv, folder) = approved.into_parts();
+                (argv, Some(folder))
+            }
+        };
+        let mut scratch = None;
+        let temporary_folder = match temporary_folder {
+            Some(path) => path,
+            None => {
                 let folder = tokio::task::spawn_blocking(tempfile::tempdir).await??;
                 let path = folder.path().to_path_buf();
                 scratch = Some(folder);
-                (argv, path)
+                path
             }
-            StepCommand::Program(approved) => approved.into_parts(),
         };
         if launch.cancel.is_cancelled() {
             return Err("The step was canceled before it started.".into());

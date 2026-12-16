@@ -42,6 +42,10 @@ impl QueueAdmission {
         session_id: SessionId,
         run_id: RunId,
     ) -> Result<(), QueueError> {
+        let mut spend = self.watch_spend(session_id);
+        if !self.wait_for_spend(session_id, run_id, &mut spend).await? {
+            return Ok(());
+        }
         let pending = self.pending_reservation(run_id);
         let (provider, provider_account_id, driver) =
             self.read_run_driver(session_id, run_id).await?;
@@ -70,6 +74,10 @@ impl QueueAdmission {
             return self
                 .queue_rolled_back_run_waiting(session_id, run_id, provider_account_id)
                 .await;
+        }
+        if !self.wait_for_spend(session_id, run_id, &mut spend).await? {
+            self.release(run_id);
+            return Ok(());
         }
         let execution_posture = self
             .deps

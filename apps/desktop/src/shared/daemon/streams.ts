@@ -13,6 +13,12 @@ import type { DaemonStreamMethod } from "./method-bindings.js";
 /** `Name`, which must be a subscription of the generated tables or the declaration fails. */
 type Subscription<Name extends DaemonStreamMethod> = Name;
 
+/** The open Preview pages and the active tab in a session. */
+export const PREVIEW_PAGE_STREAM: Subscription<"preview.page.subscribe"> = "preview.page.subscribe";
+/** The development servers a session can open in Preview. */
+export const PREVIEW_SERVER_STREAM: Subscription<"preview.devServer.subscribe"> =
+  "preview.devServer.subscribe";
+
 /** The subscription name for a session's whole event stream. */
 export const SESSION_EVENT_STREAM: Subscription<"session.event.subscribe"> =
   "session.event.subscribe";
@@ -125,6 +131,8 @@ export const MACHINE_SETTINGS_STREAM: Extract<
 
 /** One daemon subscription the app opens, each a subscription of the generated method tables. */
 export type DaemonStream =
+  | typeof PREVIEW_PAGE_STREAM
+  | typeof PREVIEW_SERVER_STREAM
   | typeof SESSION_EVENT_STREAM
   | typeof RUN_STATE_EVENT_STREAM
   | typeof RUN_QUEUE_EVENT_STREAM

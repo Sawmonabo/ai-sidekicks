@@ -85,8 +85,9 @@ use crate::ipc::handlers::project::register_project_methods;
 use crate::ipc::handlers::provider_account::{
     ProviderAccountMethodSources, register_provider_account_methods,
 };
-use crate::ipc::handlers::question::register_question_resolve;
+use crate::ipc::handlers::question::register_questions;
 use crate::ipc::handlers::repo::branches::register_repo_branches;
+use crate::ipc::handlers::repo::hosting::{GitHosts, register_git_hosts};
 use crate::ipc::handlers::repo::mount::register_repo_mounts;
 use crate::ipc::handlers::run::child::register_child_run_controls;
 use crate::ipc::handlers::run::control::{RunControlServices, register_run_control};
@@ -185,6 +186,9 @@ pub(crate) struct MethodTableServices {
     pub(crate) sessions: Arc<SessionService>,
     /// Each session's draft.
     pub(crate) drafts: Arc<SessionDraftStore>,
+    /// The page snapshots used to stage marks.
+    pub(crate) browser:
+        Arc<sidekicks_browser::host::Browser<crate::ipc::local_gateway::page_host::PageHostRole>>,
     /// Each session's staged files.
     pub(crate) staged_attachments: Arc<StagedAttachmentStore>,
     /// Every session's inbox addresses, which the session read lays in.
@@ -234,6 +238,8 @@ pub(crate) struct MethodTableServices {
     pub(crate) session_max_steps: Arc<DatabaseWriter>,
     /// What a session's server methods read and act through.
     pub(crate) mcp_servers: McpServerMethods,
+    /// Hosting tools and the machine’s registered git hosts.
+    pub(crate) git_hosts: GitHosts,
     /// Lists a repository's branches.
     pub(crate) branches: Arc<BranchListReader>,
     /// Follows a session's working folder.
@@ -357,16 +363,21 @@ pub(crate) fn register_method_tables(
         services.inbox_addresses,
     )?;
     let mcp_servers = Arc::new(services.mcp_servers);
-    register_session_attachments(
+    let attachments = Arc::new(SessionAttachmentMethods {
+        turns: Default::default(),
+        signals: Arc::clone(&services.run_queue.signals),
+        store: services.staged_attachments,
+        servers: Arc::clone(&mcp_servers),
+        approvals: services.approvals,
+        questions: Arc::clone(&services.questions),
+        machine_device_id: services.machine_device_id,
+    });
+    crate::ipc::handlers::preview::marks::register(
         builder,
-        SessionAttachmentMethods {
-            store: services.staged_attachments,
-            servers: Arc::clone(&mcp_servers),
-            approvals: services.approvals,
-            questions: Arc::clone(&services.questions),
-            machine_device_id: services.machine_device_id,
-        },
+        services.browser,
+        Arc::clone(&attachments),
     )?;
+    register_session_attachments(builder, attachments)?;
     register_session_changes(builder, services.session_changes, services.mcp_client)?;
     register_session_review_notes(builder, services.review_notes)?;
     register_restore(builder, services.restore)?;
@@ -393,7 +404,7 @@ pub(crate) fn register_method_tables(
     register_session_links(builder, services.links, services.related_ranking)?;
     register_session_recovery_methods(builder, services.damaged_history)?;
     register_attention_methods(builder, services.attention, services.web_address_sender)?;
-    register_question_resolve(
+    register_questions(
         builder,
         services.questions,
         Arc::clone(&services.run_queue.queue),
@@ -401,6 +412,7 @@ pub(crate) fn register_method_tables(
     register_highlight_read(builder, services.highlighter)?;
     register_terminal_write(builder, services.shells.input_lookup())?;
     register_terminal_methods(builder, services.shells)?;
+    register_git_hosts(builder, services.git_hosts)?;
     register_repo_branches(builder, services.branches)?;
     register_session_working_folder(
         builder,

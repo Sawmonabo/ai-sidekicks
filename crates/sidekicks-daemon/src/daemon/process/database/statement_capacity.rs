@@ -1,5 +1,6 @@
 //! The read pool's statement capacity: every reading service's prepared set, summed.
 
+use crate::ipc::handlers::repo::diff::GIT_DIFF_STATEMENT_CAPACITY;
 use sidekicks_agent::definition::AGENT_DEFINITION_STORE_STATEMENT_CAPACITY;
 use sidekicks_approval::reviewer_denials::REVIEWER_DENIALS_STATEMENT_CAPACITY;
 use sidekicks_approval::rules::APPROVAL_RULES_STATEMENT_CAPACITY;
@@ -128,6 +129,7 @@ pub(super) const READ_POOL_STATEMENT_CAPACITY: usize = AGENT_DEFINITION_STORE_ST
     + BACKUP_STATEMENT_CAPACITY
     + CHECKPOINT_SWEEP_STATEMENT_CAPACITY
     + RESTORE_STATEMENT_CAPACITY
+    + GIT_DIFF_STATEMENT_CAPACITY
     + CLONE_REQUESTS_STATEMENT_CAPACITY
     + COMMAND_WINDOWS_STATEMENT_CAPACITY
     + SESSION_CONVERSATIONS_STATEMENT_CAPACITY

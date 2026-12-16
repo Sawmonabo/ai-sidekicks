@@ -40,6 +40,9 @@ The Preview pane and the machine-wide Browser page are served by two daemon JSON
 | Method | Direction | Procedure type | Request → Response | What it carries |
 | --- | --- | --- | --- | --- |
 | `preview.page.target.report` | main → daemon | `mutation` | `PreviewPageTargetReportRequest` → `PreviewReceivedResponse` | Each page view's debug target, the sign-in page's included, so the relay joins exactly the Preview pages; the first makes the connection the page host, refused with `preview.pageHost.alreadyHeld` while another holds the role, and with `auth.callerRefused` on a signed build from a connection not admitted by signature |
+| `preview.page.chromium.read` | daemon → main | `query` | `{}` → `InstalledChromiumReading` | The embedded Chromium version, including when no views are open |
+| `preview.page.view.open` | daemon → main | `mutation` | `PreviewPageRequest` → `PreviewPageTargetReportRequest` | Creates or rejoins a native view for a page id and reports its own debug target |
+| `preview.page.view.close` | daemon → main | `mutation` | `PreviewPageRequest` → `PreviewReceivedResponse` | Disposes a native view and its debugger |
 | `preview.page.debugger.send` | daemon → main | `mutation` | `PreviewPageDebuggerMessageRequest` → `PreviewReceivedResponse` | One debug-protocol command to a page, which main passes to that page view's in-process debugger |
 | `preview.page.debugger.report` | main → daemon | `mutation` | `PreviewPageDebuggerMessageRequest` → `PreviewReceivedResponse` | One debug-protocol reply or event from a page view; main carries no `Page.fileChooserOpened` where a press or key at the machine reached that page while the relayed command it followed awaited its reply, so that chooser reaches no one |
 | `preview.page.menu.report` | main → daemon | `mutation` | `PreviewPageMenuReportRequest` → `PreviewReceivedResponse` | The right-click menu a press main relayed raised, for which main pops no menu, and none where another press at that moment could have raised the same menu: the relayed message's id, the menu's point, its frame's address, the link under the press, whether the press landed in a field that takes text, whether the page allows a cut, a copy and select all there, and the selected text, left out where it allows no copy; the service hands it to the device whose press it was and drops it for an agent's |
@@ -204,7 +207,8 @@ type PreviewMark =
       rect: { x: number; y: number; width: number; height: number };
     }
   | { kind: "stroke"; points: Array<{ x: number; y: number }>; color: string };
-// The snapshot `preview.mark.snapshot` took and the daemon holds, one per page, until the send.
+// The daemon keeps one set of hit targets per page while its picture remains editable.
+// A newer generation, page closure, attachment removal or ordinary Send releases that set.
 interface PreviewMarkSnapshotResponse {
   snapshotGeneration: number;
 }
@@ -226,6 +230,9 @@ interface PreviewMarkSendRequest {
   // whose last mark was removed sends nothing and goes away instead.
   marks: PreviewMark[];
 }
+// Editing the same generation replaces its previous staged artifact in place. The caller
+// uses the returned artifact id for subsequent removal or ordinary Send. The count on the chip
+// includes strokes. Removing the final mark uses session.attachment.remove.
 interface PreviewMarkSendResponse {
   staged: SessionAttachmentSummary; // the composer's attachment chip, `<N> marks on <path>`
 }

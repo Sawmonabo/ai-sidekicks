@@ -34,11 +34,11 @@ static INSERT_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
     let new_run = <&'static str>::from(WorkflowRunStatus::New);
     format!(
         "INSERT INTO workflow_runs (
-    id, workflow_version_id, session_id, provider, status, mode, trigger_json, node_run_json,
+    id, workflow_version_id, session_id, provider, sandbox_background_browser, status, mode, trigger_json, node_run_json,
     parent_step_json, retried_run_id, started_by, chain_root_run_id, chain_from_error, chain_run_count,
     chain_kept_going, kept, started_at
   ) VALUES (
-    @id, @workflow_version_id, @session_id, @provider, '{new_run}', @mode, @trigger_json,
+    @id, @workflow_version_id, @session_id, @provider, @sandbox_background_browser, '{new_run}', @mode, @trigger_json,
     @node_run_json, @parent_step_json, @retried_run_id, @started_by, @chain_root_run_id,
     @chain_from_error,
     @chain_run_count, @chain_kept_going, 0, @started_at
@@ -53,7 +53,8 @@ static REBUILT_RUN_SQL: LazyLock<String> = LazyLock::new(|| {
         "{insert}
   ON CONFLICT(id) DO UPDATE SET
     workflow_version_id = excluded.workflow_version_id, session_id = excluded.session_id,
-    provider = excluded.provider, status = excluded.status, mode = excluded.mode,
+    provider = excluded.provider, sandbox_background_browser = excluded.sandbox_background_browser,
+    status = excluded.status, mode = excluded.mode,
     trigger_json = excluded.trigger_json, node_run_json = excluded.node_run_json,
     parent_step_json = excluded.parent_step_json,
     retried_run_id = excluded.retried_run_id, started_by = excluded.started_by,
@@ -130,6 +131,8 @@ pub(crate) struct WorkflowRunCreation {
     pub(crate) execution_context: Option<WriteStatement>,
     /// The workflow's provider as the run started; `None` when the workflow names none.
     pub(crate) provider: Option<ProviderId>,
+    /// The background-browser setting after resolving the machine default.
+    pub(crate) sandbox_background_browser: bool,
     /// When the request, fire or call that started it did so, in the stored form.
     pub(crate) started_at: WireInstant,
     /// The input its trigger step starts on; `None` on a node run that reuses its trigger's step,
@@ -316,6 +319,10 @@ fn run_row_statement(creation: &WorkflowRunCreation, sql: &'static str) -> Write
                 "@provider",
                 creation.provider.as_ref().map(ProviderId::as_str),
             ),
+            (
+                Cow::Borrowed("@sandbox_background_browser"),
+                Value::Integer(i64::from(creation.sandbox_background_browser)),
+            ),
             text_binding("@mode", <&'static str>::from(creation.mode)),
             text_binding("@trigger_json", &trigger_json),
             nullable_text_binding("@parent_step_json", parent_step_json.as_deref()),
@@ -384,6 +391,7 @@ mod tests {
             chain,
             execution_context: None,
             provider: None,
+            sandbox_background_browser: false,
             started_at: WireInstant::try_from(STARTED_AT.to_owned()).expect("an instant"),
             trigger_input: Some(WorkflowPayloadRef::Inline { items: Vec::new() }),
             node_run: None,

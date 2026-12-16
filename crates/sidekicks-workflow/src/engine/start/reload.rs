@@ -77,7 +77,8 @@ use crate::secrets::redaction::RunRedaction;
 const UNFINISHED_RUNS_SQL: &str = "SELECT run.id, run.workflow_version_id, run.provider,
     run.status, run.mode, run.trigger_json, run.node_run_json, run.retried_run_id,
     run.started_at, run.person_wait_since, run.person_wait_ms, context.execution_root,
-    workspace.repo_mount_id, mount.project_id, COALESCE(receipt.own_folder, 0)
+    workspace.repo_mount_id, mount.project_id, COALESCE(receipt.own_folder, 0),
+    run.sandbox_background_browser
   FROM workflow_runs AS run
   LEFT JOIN workflow_run_receipts AS receipt ON receipt.workflow_run_id = run.id
   LEFT JOIN run_execution_contexts AS context
@@ -280,6 +281,8 @@ pub(crate) enum RunReloadError {
 
 /// Reads a session's unfinished runs back for the tick at the restart.
 pub(crate) struct RunReloader {
+    /// Reattaches the page using the run's recorded sandbox setting.
+    pub(crate) browser: Arc<dyn crate::engine::ports::browser::WorkflowBrowser>,
     /// The read pool every read of a reload goes through.
     pub(crate) pool: Arc<DatabaseReadPool>,
     /// The kinds a run's graph is built over.
@@ -312,6 +315,7 @@ struct StopLeftovers {
 
 /// One unfinished run's row, as the reload reads it.
 struct RunRow {
+    sandbox_background_browser: bool,
     run_id: WorkflowRunId,
     workflow_version_id: WorkflowVersionId,
     provider: Option<ProviderId>,
@@ -362,11 +366,18 @@ impl RunReloader {
     ) -> Result<Vec<ReloadedRun>, RunReloadError> {
         self.delete_stop_leftovers(session_id).await?;
         let kinds = Arc::clone(&self.kinds);
+        let browser = Arc::clone(&self.browser);
         let data_folder = self.data_folder.clone();
         let mut runs = self
             .pool
             .read(ReadLength::Long, move |connection| {
-                read_session_runs(connection, session_id, &kinds, &data_folder)
+                read_session_runs(
+                    connection,
+                    session_id,
+                    &kinds,
+                    &data_folder,
+                    browser.as_ref(),
+                )
             })
             .await?;
         for (run, stored_pins) in &mut runs {
@@ -525,6 +536,7 @@ fn read_session_runs(
     session_id: SessionId,
     kinds: &NodeKindTable,
     data_folder: &std::path::Path,
+    browser: &dyn crate::engine::ports::browser::WorkflowBrowser,
 ) -> Result<Vec<(ReloadedRun, Option<WorkflowPayloadRef>)>, RunReloadError> {
     let rows = connection
         .prepare_cached(UNFINISHED_RUNS_SQL)?
@@ -645,6 +657,7 @@ fn read_session_runs(
                 .map(|(node_id, node)| (node_id.clone(), node.params.clone()))
                 .collect();
             let scope = RunScope {
+                page: browser.page(session_id, row.run_id, row.sandbox_background_browser),
                 session_id,
                 run_id: row.run_id,
                 workflow_id: version.definition_id,
@@ -654,6 +667,7 @@ fn read_session_runs(
                 retried_mode,
                 trigger: row.trigger.clone(),
                 nodes,
+                tools: Arc::clone(&graph.tools),
                 node_params: Arc::new(node_params),
                 pins,
                 run_started_at: row
@@ -728,6 +742,7 @@ fn run_version_graph(
 fn run_row(row: &Row<'_>) -> rusqlite::Result<RunRow> {
     let person_wait_ms: i64 = row.get(10)?;
     Ok(RunRow {
+        sandbox_background_browser: row.get(15)?,
         run_id: text_column(row, 0, |text| WorkflowRunId::new(&text))?,
         workflow_version_id: text_column(row, 1, |text| WorkflowVersionId::new(&text))?,
         provider: optional_text_column(row, 2, closed_word)?,

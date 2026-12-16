@@ -11,15 +11,14 @@ use std::sync::Arc;
 use futures::future::join_all;
 use sidekicks_contracts::error::ERROR_MESSAGE_MAX_LEN;
 use sidekicks_contracts::mcp::server::inventory::{
-    McpAnsweredInventoryEntry, McpOverrideOrigin, McpServerIdempotencyClass,
-    McpServerInventoryEntry, McpStoreUnavailableInventoryEntry, McpToolOverride, McpToolReading,
-    McpToolSetting,
+    McpAnsweredInventoryEntry, McpOverrideOrigin, McpServerInventoryEntry,
+    McpStoreUnavailableInventoryEntry,
 };
 use sidekicks_contracts::mcp::server::requests::{
     McpAccountReadFailure, McpConfigFileReadFailure, McpProviderReadFailure, McpRootReadFailure,
     McpServerListRequest, McpServerListResponse,
 };
-use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus, McpToolDescription};
+use sidekicks_contracts::mcp::server::{McpServerBindingRef, McpServerStatus};
 use sidekicks_contracts::place::PlacedPath;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
@@ -36,10 +35,9 @@ use sidekicks_provider::account::homes::{AccountHome, AccountHomesReadError, rea
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::mcp_server::read::{
-    McpPluginVerdict, McpProbeReading, McpProbeScope, McpServerDeclaration, McpServerToolDefaults,
-    McpServersReadRequest,
+    McpPluginVerdict, McpProbeReading, McpProbeScope, McpServerDeclaration, McpServersReadRequest,
 };
-use sidekicks_provider::driver::mcp_server::status::{McpListedTool, McpServerReading};
+use sidekicks_provider::driver::mcp_server::status::McpServerReading;
 use sidekicks_provider::driver::registry::ProviderRegistry;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 use sidekicks_workspace::project::records::{ProjectReadError, ProjectRecords};
@@ -60,6 +58,8 @@ use crate::status::machine_probe::{
 };
 
 mod provider_read_ask;
+mod tool;
+use self::tool::tool_readings;
 pub(crate) mod unread_config;
 
 /// What the inventory reads: the providers' drivers, the database the accounts are read from, the
@@ -818,69 +818,6 @@ fn unique_places(
         }
     }
     UniqueList::new(unique)
-}
-
-/// Each tool of a server with its settings in force: the tools its newest reading lists, each with
-/// the server's description where it gives one, then each tool an override names that the reading
-/// does not, with none, so a person's setting on a tool the server stopped offering still shows. A
-/// facet an override sets reads its value with the server's own beside it; every other facet
-/// reads the server's own.
-fn tool_readings(
-    tools: &[McpListedTool],
-    defaults: &McpServerToolDefaults,
-    overrides: &[McpToolOverride],
-) -> Vec<McpToolReading> {
-    let override_only = overrides
-        .iter()
-        .filter(|tool_override| {
-            !tools
-                .iter()
-                .any(|tool| tool.name == tool_override.tool_name)
-        })
-        .map(|tool_override| (&tool_override.tool_name, None::<&McpToolDescription>));
-    tools
-        .iter()
-        .map(|tool| (&tool.name, tool.description.as_ref()))
-        .chain(override_only)
-        .map(|(tool_name, description)| {
-            let tool_override = overrides
-                .iter()
-                .find(|tool_override| tool_override.tool_name == *tool_name);
-            McpToolReading {
-                tool_name: tool_name.clone(),
-                description: description.cloned(),
-                enabled: setting(
-                    tool_override.and_then(|tool_override| tool_override.enabled),
-                    defaults.is_tool_enabled(tool_name),
-                ),
-                approval_mode: setting(
-                    tool_override.and_then(|tool_override| tool_override.approval_mode),
-                    defaults.tool_approval_mode(tool_name),
-                ),
-                idempotency_class: setting(
-                    tool_override.and_then(|tool_override| tool_override.idempotency_class),
-                    McpServerIdempotencyClass::Value,
-                ),
-            }
-        })
-        .collect()
-}
-
-/// A facet's setting in force: the override's value with `server_value` beside it, else
-/// `server_value`.
-fn setting<OverrideValue, ServerValue>(
-    override_value: Option<OverrideValue>,
-    server_value: ServerValue,
-) -> McpToolSetting<OverrideValue, ServerValue> {
-    match override_value {
-        Some(value) => McpToolSetting::Override {
-            value,
-            server_value,
-        },
-        None => McpToolSetting::Server {
-            value: server_value,
-        },
-    }
 }
 
 #[cfg(test)]

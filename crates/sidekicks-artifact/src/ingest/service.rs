@@ -36,10 +36,8 @@ use sidekicks_contracts::free_form_string::FILE_PATH_MAX_LEN;
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::trust_statement::DeviceId;
-use sidekicks_contracts::wire::AnyValue;
 use sidekicks_contracts::wire::id::{ClientUuid, mint_uuid_v7};
 use sidekicks_contracts::wire::integer::SafeInt;
-use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::wire::text::{BoundedText, NonEmptyText};
 use sidekicks_platforms::WallClock;
 use sidekicks_std::keyed_lock::KeyedLock;
@@ -67,7 +65,7 @@ use crate::refusals::{
     ingest_stream_invalid,
 };
 use crate::validation::{
-    FILE_NAME_MEMBER, SpooledPayload, Utf8Check, keep_leading_bytes, normalize_file_name,
+    SpooledPayload, Utf8Check, attachment_metadata, keep_leading_bytes, normalize_file_name,
     validate_and_store,
 };
 
@@ -409,7 +407,7 @@ impl ArtifactIngestService {
                                     .expect("a stream holds no more than its declared safe size"),
                                 media_type: String::new(),
                                 natural_size: None,
-                                metadata: file_name_metadata(&stream.file_name),
+                                metadata: attachment_metadata(&stream.file_name, None),
                                 workspace_path: None,
                                 plan_id: None,
                                 created_at: manifest_created_at(self.clock.as_ref()),
@@ -745,18 +743,6 @@ fn remove_abandoned_spools(
 // An ingest id as the wire carries it.
 fn ingest_id_text(ingest_id: &str) -> NonEmptyText {
     NonEmptyText::new(ingest_id.to_owned()).expect("a minted ingest id is never empty")
-}
-
-// The metadata an ingested file's manifest keeps: its name.
-fn file_name_metadata(file_name: &BoundedText<1, FILE_PATH_MAX_LEN>) -> JsonRecord {
-    JsonRecord::new(
-        [(
-            FILE_NAME_MEMBER.to_owned(),
-            AnyValue(serde_json::Value::String(file_name.as_str().to_owned())),
-        )]
-        .into(),
-    )
-    .expect("a file name member is no __proto__")
 }
 
 #[cfg(test)]

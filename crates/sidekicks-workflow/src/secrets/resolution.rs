@@ -17,7 +17,7 @@ use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::wire::record::JsonRecord;
 use sidekicks_contracts::workflow::definition::item::WorkflowStepError;
-use sidekicks_contracts::workflow::kind::{WorkflowNodeKindSpec, WorkflowParamSpec};
+use sidekicks_contracts::workflow::kind::WorkflowNodeKindSpec;
 use sidekicks_contracts::workflow::secret::{
     WorkflowSecretId, WorkflowSecretNotFoundDetails, WorkflowSecretReference,
     WorkflowSecretReferenceNotFound, WorkflowSecretScope, WorkflowSecretStoreUnavailableDetails,
@@ -29,7 +29,7 @@ use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
 
-use crate::expressions::param_strings::{ParamPathSegment, walk_param_strings};
+use crate::expressions::param_strings::walk_param_strings;
 use crate::kinds::{coded_step_error, uncoded_step_error};
 use crate::secrets::store::WorkflowSecretStore;
 
@@ -110,7 +110,10 @@ pub(crate) async fn resolve_node_secrets(
 ) -> Result<Vec<ResolvedStepSecret>, StepSecretRefusal> {
     let mut sensitive = Vec::new();
     let Ok(()) = walk_param_strings(params, |path, text| {
-        if is_sensitive_leaf(&spec.params, &path.param, &path.segments) {
+        if path
+            .leaf(&spec.params)
+            .is_some_and(|leaf| leaf.sensitive == Some(true))
+        {
             sensitive.push((path.to_string(), text.to_owned()));
         }
         Ok::<(), Infallible>(())
@@ -207,55 +210,6 @@ impl StepSecretRefusal {
     pub(crate) fn has_failure_underneath(&self) -> bool {
         !matches!(self, Self::NotFound { .. })
     }
-}
-
-/// Whether the string at `segments` below the param `param` sits on a leaf of `specs` marked
-/// sensitive: a member enters a collection's field of its name, an entry only a repeating
-/// collection's list, and the walk must end on the leaf itself.
-fn is_sensitive_leaf(
-    specs: &[WorkflowParamSpec],
-    param: &str,
-    segments: &[ParamPathSegment],
-) -> bool {
-    let Some(mut spec) = find_param(specs, param) else {
-        return false;
-    };
-    let mut segments = segments.iter();
-    loop {
-        match spec {
-            WorkflowParamSpec::Leaf(leaf) => {
-                return segments.next().is_none() && leaf.sensitive == Some(true);
-            }
-            WorkflowParamSpec::Collection(collection) => {
-                if collection.multiple == Some(true)
-                    && !matches!(segments.next(), Some(ParamPathSegment::Index(_)))
-                {
-                    return false;
-                }
-                let Some(ParamPathSegment::Key(field)) = segments.next() else {
-                    return false;
-                };
-                let Some(field_spec) = find_param(&collection.fields, field) else {
-                    return false;
-                };
-                spec = field_spec;
-            }
-        }
-    }
-}
-
-/// The param of `specs` whose id is `id`.
-fn find_param<'spec>(
-    specs: &'spec [WorkflowParamSpec],
-    id: &str,
-) -> Option<&'spec WorkflowParamSpec> {
-    specs.iter().find(|spec| {
-        let spec_id = match spec {
-            WorkflowParamSpec::Leaf(leaf) => &leaf.id,
-            WorkflowParamSpec::Collection(collection) => &collection.id,
-        };
-        spec_id.0.as_str() == id
-    })
 }
 
 /// Finds the record of each sensitive parameter's reference, given each parameter as its name and

@@ -300,13 +300,7 @@ impl ClaudeSessionEstablishment {
         .map_err(|error| legs_failure(error, session_id))?;
         legs.agent = sources.agent.clone();
         legs.agent_settings = request.agent_settings;
-        if let Some(agent) = &mut legs.agent_settings {
-            agent
-                .apply_memory_switch(legs.auto_memory != Some(false))
-                .await
-                .map_err(ClaudeEstablishmentError::AgentMemory)?;
-        }
-        legs.set_agent_memory();
+        self.prepare_agent_memory(&mut legs).await?;
         let (legs, binding) = bind_claude_callback_tools(
             legs,
             &ClaudeCallbackToolRegistry {
@@ -352,6 +346,35 @@ impl ClaudeSessionEstablishment {
             continued_turn: request.continued_turn,
             began_at: request.began_at,
         })
+    }
+
+    // The dialog reports the effective switch, including overrides from a settings file's
+    // environment. Resolve it before giving the process any note or granting it a folder.
+    async fn prepare_agent_memory(
+        &self,
+        legs: &mut ClaudeSpawnBoundLegs,
+    ) -> Result<(), ClaudeEstablishmentError> {
+        if !legs.uses_agent_memory() {
+            return Ok(());
+        }
+        if legs.auto_memory == Some(false) || !self.starts.allows_agent_memory(legs).await? {
+            legs.disable_agent_memory();
+            return Ok(());
+        }
+        if let Some(agent) = &mut legs.agent_settings {
+            agent
+                .apply_memory_switch(true)
+                .await
+                .map_err(ClaudeEstablishmentError::AgentMemory)?;
+        }
+        if let Some(policy) = &mut legs.subagent_policy {
+            policy
+                .enable_memory()
+                .await
+                .map_err(ClaudeEstablishmentError::AgentMemory)?;
+        }
+        legs.set_agent_memory(&self.sources.data_folder);
+        Ok(())
     }
 
     // Brings the process up and adopts it, answering the build that runs it.

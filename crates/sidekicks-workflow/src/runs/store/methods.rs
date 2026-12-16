@@ -24,15 +24,25 @@ use crate::runs::spent_account::UnlabeledSpentAccount;
 use crate::runs::step_payload::{WorkflowStepPayloadError, WorkflowStepPayloadReader};
 
 /// Provider names and plan words, supplied by the owner of the installed drivers.
-pub(super) type ProviderWords =
+pub(crate) type ProviderWords =
     dyn Fn(&str) -> Option<(&'static str, Vec<ProviderPlanWord>)> + Send + Sync;
 
-/// Registers history and attention reads, failing if another handler already registered one.
+/// Registers history, attention and live reads, failing on a duplicate method.
 pub fn register_run_reads(
     builder: &mut MethodRegistryBuilder,
     pool: Arc<DatabaseReadPool>,
     provider_words: Arc<ProviderWords>,
+    engine: &Arc<crate::engine::WorkflowEngine>,
+    triggers: &crate::triggers::WorkflowTriggers,
+    session_exists: crate::subscription::SessionExists,
 ) -> Result<(), RegistrationError> {
+    crate::subscription::register(
+        builder,
+        engine,
+        &triggers.followers,
+        Arc::clone(&provider_words),
+        session_exists,
+    )?;
     let run_pool = Arc::clone(&pool);
     let run_words = Arc::clone(&provider_words);
     builder.register::<WorkflowRunRead, _>(move |request, _| {
@@ -115,22 +125,22 @@ pub fn register_run_reads(
 /// A read that could not answer from the committed rows.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ReadError {
-    /// The database could not supply a read connection.
+    /// The read pool closed or could not open a connection.
     #[error(transparent)]
     Pool(#[from] DatabaseReadError),
-    /// The requested run or page of runs could not be read.
+    /// A filtered list, run or step row could not be read.
     #[error(transparent)]
     Run(#[from] WorkflowRunStoreError),
     /// The requested step payload could not be read.
     #[error(transparent)]
     Step(#[from] WorkflowStepPayloadError),
-    /// The list of runs waiting for a person could not be read.
+    /// Pending waits could not be grouped for attention.
     #[error(transparent)]
     Attention(#[from] WorkflowRunAttentionError),
-    /// A spent account could not be labeled.
+    /// A spent account did not carry the information for its label.
     #[error(transparent)]
     Account(#[from] UnlabeledSpentAccount),
-    /// A stored value is inconsistent with the rest of the run.
+    /// A committed row omitted a value its status requires.
     #[error("inconsistent stored workflow run: {0}")]
     Invalid(&'static str),
 }

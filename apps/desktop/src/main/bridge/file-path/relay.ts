@@ -106,6 +106,13 @@ const REPLY_PATH_LOCATIONS: ReadonlyMap<string, readonly PathLocation[]> = new M
   [CLONE_PREVIEW, [["folder"]]],
   [FORM_READ, [["draft", "paths", "*", "path"]]],
   [SESSION_INSPECTOR_METHOD_DESCRIPTORS["session.memory.read"].method, [["entries", "*", "path"]]],
+  [
+    SESSION_INSPECTOR_METHOD_DESCRIPTORS["session.hook.list"].method,
+    [
+      ["folders", "*", "hooks", "*", "sourcePath"],
+      ["hooks", "*", "sourcePath"],
+    ],
+  ],
 ]);
 
 /** The stream whose frames carry the session's events, each change's `event` one of them. */

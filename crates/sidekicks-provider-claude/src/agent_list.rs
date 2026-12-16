@@ -106,7 +106,8 @@ pub(crate) async fn refresh_agents(
                 session_id,
                 DESCRIPTOR.provider_id(),
                 legs.working_directory.clone(),
-                legs.auto_memory != Some(false),
+                // A new memory request first goes through the next process's dialog.
+                legs.uses_agent_memory() && !legs.memory_folders.is_empty(),
             )
             .await?;
     }

@@ -17,7 +17,7 @@ import type {
  * would re-adopt each pass or keep the first render's.
  */
 export function useWorkflowCommandTarget(
-  act: WorkflowCommandTarget,
+  act: WorkflowCommandTarget | undefined,
   offer: WorkflowCommandOffer,
   role: WorkflowCommandRole = "control",
   isOffered = true,
@@ -26,7 +26,7 @@ export function useWorkflowCommandTarget(
   const offerRef = useLatestRef(offer);
   useEffect(
     () =>
-      isOffered
+      isOffered && act !== undefined
         ? act.adopt(
             {
               unavailable: () => offerRef.current.unavailable(),

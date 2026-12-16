@@ -32,11 +32,17 @@ pub(crate) fn register_callback_tool_list(
 fn callback_tool_entries(tools: &[AgentTool]) -> Vec<CallbackToolEntry> {
     tools
         .iter()
-        .map(|tool| CallbackToolEntry {
-            name: FreeFormText::new(tool.description.name.to_owned())
+        .map(|tool| (tool.description.name, tool.description.summary))
+        .chain(
+            crate::agent_tools::browser::BROWSER_TOOLS
+                .iter()
+                .map(|tool| (tool.name.as_str(), tool.description.as_str())),
+        )
+        .map(|(name, description)| CallbackToolEntry {
+            name: FreeFormText::new(name.to_owned())
                 .expect("a session tool's name fits a provider tool name"),
             label: None,
-            description: BoundedText::new(tool.description.summary.to_owned())
+            description: BoundedText::new(description.to_owned())
                 .expect("a session tool's summary fits a provider tool description"),
         })
         .collect()
@@ -77,7 +83,11 @@ mod tests {
         let answer: serde_json::Value =
             serde_json::from_slice(&answer.json).expect("the answer is JSON");
         let tools = answer["tools"].as_array().expect("the answer lists tools");
-        assert_eq!(tools.len(), 1, "only the offered tool is listed");
+        assert!(
+            !tools
+                .iter()
+                .any(|tool| tool["name"] == session::TOOLS[1].description.name)
+        );
         assert_eq!(tools[0]["name"], session::TOOLS[0].description.name);
         assert_eq!(
             tools[0]["description"],

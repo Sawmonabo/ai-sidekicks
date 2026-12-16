@@ -8,9 +8,7 @@ use serde_json::{Map, Value};
 use sidekicks_contracts::mcp::server::{McpServerName, McpToolName};
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_provider::port::agent_hook::AgentHookRequest;
-use sidekicks_workflow::engine::ports::tool_call::{
-    StepToolCall, StepToolCallEnd, StepToolCaller as _,
-};
+use sidekicks_workflow::engine::ports::tool_call::{StepToolCall, StepToolCallEnd, ToolCommandId};
 use tokio_util::sync::CancellationToken;
 
 use super::{Failure, HookServices, read_answer};
@@ -40,7 +38,7 @@ impl HookServices {
             server,
             tool,
             arguments,
-            command_id: mint_uuid_v7().to_string(),
+            command_id: ToolCommandId::Independent(mint_uuid_v7().to_string()),
             cancel: cancel.clone(),
         };
         match self.tools.call_tool(call).await? {

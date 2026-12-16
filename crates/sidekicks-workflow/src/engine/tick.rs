@@ -1,7 +1,7 @@
 //! The engine's tick: each turn of its loop walks what committed, admits and dispatches the
 //! steps the walk readied, and commits what they reported in one write.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -32,7 +32,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::engine::ports::{AgentStepRun, StepAdmissionTicket};
 use crate::expressions::lineage::StepOutputs;
-use crate::kinds::step_context::{StepRecords, StepRunVariable};
+use crate::kinds::records::StepRecords;
 use crate::kinds::{PersonWait, StepFailure};
 use crate::secrets::redaction::RunRedaction;
 use sidekicks_contracts::workflow::kept_values::WorkflowKeptValue;
@@ -58,6 +58,8 @@ pub(crate) use self::walk::{ReusedSeedStep, ReusedStepRecord, RunGraph, RunGraph
 /// What one run's steps share, built once by the run's start or its restart and held as an `Arc`
 /// by every step the run dispatches.
 pub(crate) struct RunScope {
+    /// The page shared by every browser step, including steps after a resume.
+    pub(crate) page: Arc<dyn super::ports::browser::WorkflowPage>,
     /// The session the run works in.
     pub(crate) session_id: SessionId,
     /// The run.
@@ -77,6 +79,8 @@ pub(crate) struct RunScope {
     pub(crate) trigger: WorkflowRunTrigger,
     /// The pinned version's nodes by id, the trigger included.
     pub(crate) nodes: HashMap<WorkflowNodeId, WorkflowNode>,
+    /// The pinned tool edges in the run graph, shared by this version's steps.
+    pub(crate) tools: Arc<HashMap<WorkflowNodeId, Vec<WorkflowNodeId>>>,
     /// Each node's params as the pinned version stores them, by node id.
     pub(crate) node_params: Arc<HashMap<WorkflowNodeId, JsonRecord>>,
     /// The test items pinned onto nodes with their hashes, by node id; empty outside a manual run
@@ -124,6 +128,7 @@ pub(crate) fn test_run_scope(mode: WorkflowRunMode, nodes: Vec<WorkflowNode>) ->
     let bindings =
         crate::expressions::bindings::test_expression_bindings(Vec::new(), StepOutputs::default());
     RunScope {
+        page: Arc::new(crate::engine::ports::RefusingPorts),
         session_id: SessionId::new("0190a2b4-7c3d-7e5f-8a1b-2c3d4e5f6a7b")
             .expect("the test's session id is a UUID"),
         run_id: bindings.run_id,
@@ -134,6 +139,7 @@ pub(crate) fn test_run_scope(mode: WorkflowRunMode, nodes: Vec<WorkflowNode>) ->
         mode,
         retried_mode: None,
         trigger: bindings.run_trigger,
+        tools: Arc::default(),
         node_params: Arc::new(
             nodes
                 .iter()
@@ -286,10 +292,8 @@ pub(crate) enum StepSettlement {
         cost: Option<WorkflowCost>,
         /// The message to publish in this step's write, if any.
         publication: Option<WorkflowStepPublication>,
-        /// The log lines it recorded, scrubbed.
-        log_lines: Vec<String>,
-        /// The run variables it set.
-        run_variables: BTreeMap<String, StepRunVariable>,
+        /// The scrubbed log, run variables and observations.
+        records: StepRecords,
     },
     /// The step failed.
     Failed {

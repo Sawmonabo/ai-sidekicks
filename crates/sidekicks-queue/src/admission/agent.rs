@@ -12,9 +12,12 @@ use sidekicks_contracts::agent::methods::AgentSubscribeEntry;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::capabilities::ExecutionPosture;
 use sidekicks_contracts::run::id::RunId;
-use sidekicks_contracts::run::queue::{QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason};
+use sidekicks_contracts::run::queue::{
+    MessageContent, QueueItemDeliveryFailureCause, QueueItemNotDeliveredReason,
+};
 use sidekicks_contracts::run::state::RunState;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_contracts::workflow::run::id::WorkflowRunId;
 use sidekicks_provider::driver::contract::ProviderDriver;
 use sidekicks_provider::driver::contract::params_and_results::{
@@ -22,10 +25,11 @@ use sidekicks_provider::driver::contract::params_and_results::{
 };
 use sidekicks_provider::driver::run_control::InterruptRunRequest;
 use sidekicks_provider::outbound_text::OutboundTextOrigin;
+use sidekicks_session::agent_tree::store::AgentTreeNode;
 use sidekicks_session::agents::entry::compose_agent_entry;
 use sidekicks_session::directory::provider_port::{OpeningSource, SessionProviderOpening};
 use sidekicks_session::driver_resolution::resolve_admitted_account;
-use sidekicks_session::queue_store::{BridgeTask, QueueItemRecord};
+use sidekicks_session::queue_store::{BridgeTask, HelperFollowup, QueueItemRecord};
 use sidekicks_session::run::agent::{RunAgentReader, SessionLead};
 use sidekicks_session::run::read::{RunStateReader, read_run_provider, read_run_through};
 use sidekicks_session::run::start_request::{RunContinueRequest, RunStartRequest, RunTurnStart};
@@ -38,6 +42,25 @@ use super::opening::{DriverOpening, read_step_bound};
 use super::{Placed, QueueAdmission, TIMED_OUT_DETAIL, opening_words};
 use crate::delivery::run_end::failed_delivery_reason;
 use crate::error::QueueError;
+
+/// Instructions for an ended helper travel on its parent's turn. Its message stays on its row.
+pub(crate) fn helper_followup(
+    driver: &dyn ProviderDriver,
+    node: &AgentTreeNode,
+    content: &MessageContent,
+) -> Box<HelperFollowup> {
+    Box::new(HelperFollowup {
+        child_handle: node.child_handle.clone(),
+        child_run_id: node.own_run_id,
+        instruction: driver
+            .helper_followup(
+                &node.subagent_id,
+                node.provider_path.as_ref().map(FreeFormText::as_str),
+                content,
+            )
+            .into(),
+    })
+}
 
 /// The resolved provider and directory of a person's run, re-read on recovery.
 pub(crate) struct Dispatch {
@@ -249,6 +272,10 @@ impl QueueAdmission {
                 }
             }
         }
+        let mut spend = self.watch_spend(session_id);
+        if !self.wait_for_spend(session_id, run_id, &mut spend).await? {
+            return Ok(());
+        }
         let Dispatch {
             agent,
             account,
@@ -307,6 +334,10 @@ impl QueueAdmission {
                     .await;
             }
             Placed::Admitted => {}
+        }
+        if !self.wait_for_spend(session_id, run_id, &mut spend).await? {
+            self.release(run_id);
+            return Ok(());
         }
         let message = {
             let _hold = self.deps.session_lock.hold_session(session_id).await;
@@ -418,7 +449,12 @@ impl AgentStart {
                 })
                 .await?;
         }
-        if !is_continue && self.workflow_run_id.is_some() {
+        if self.workflow_run_id.is_some()
+            && matches!(
+                self.message.state,
+                sidekicks_session::queue_store::RecordedQueueItemState::Queued
+            )
+        {
             self.admission
                 .record_admitted(&self.message, run_id)
                 .await?;

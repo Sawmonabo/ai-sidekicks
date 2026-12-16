@@ -55,7 +55,9 @@ impl QueueAdmission {
                 Ok::<_, QueueError>(QueueItemReader::new(reader).read_live_lead_run(&session_id)?)
             })
             .await?;
-        if let Some(live_run_id) = live_run_id {
+        if let Some(live_run_id) = live_run_id
+            && self.reached_limit(session_id).await?.is_none()
+        {
             let start = self.lock().starts.get(&live_run_id).cloned();
             if let Some(mut start) = start {
                 let waited = tokio::time::timeout(

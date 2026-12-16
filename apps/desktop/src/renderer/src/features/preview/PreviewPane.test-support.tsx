@@ -25,18 +25,6 @@ export interface PreviewPaneSubject {
   readonly fixture: FixtureBridge;
 }
 
-/**
- * The refusal banner (a plain group with the banner class), or null. The port settles a refusal
- * asynchronously, so await it through `findRefusalBanner`.
- */
-export function queryRefusalBanner(): HTMLElement | null {
-  return (
-    screen
-      .queryAllByRole("group")
-      .find((element) => element.classList.contains("meridian-refusal--banner")) ?? null
-  );
-}
-
 /** Waits until the refusal banner is present. */
 export async function findRefusalBanner(): Promise<HTMLElement> {
   return waitFor(() => {
@@ -106,6 +94,18 @@ export function chromeFor(
         />
       </LiveAnnouncerProvider>
     </FixtureBridgeProvider>
+  );
+}
+
+/**
+ * The refusal banner (a plain group with the banner class), or null. The port settles a refusal
+ * asynchronously, so await it through `findRefusalBanner`.
+ */
+function queryRefusalBanner(): HTMLElement | null {
+  return (
+    screen
+      .queryAllByRole("group")
+      .find((element) => element.classList.contains("meridian-refusal--banner")) ?? null
   );
 }
 
@@ -203,5 +203,5 @@ export async function releaseQueuedPaneFrames(fixture: FixtureBridge): Promise<v
 
 /** The address field itself, read by its label so the query names what a person sees. */
 export function addressField(): HTMLInputElement {
-  return screen.getByLabelText("Destination") as HTMLInputElement;
+  return screen.getByLabelText("Address") as HTMLInputElement;
 }

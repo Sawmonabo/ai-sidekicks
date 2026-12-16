@@ -20,6 +20,7 @@ pub fn gates_by_tool() -> HashMap<String, CallbackToolGate> {
     session::TOOLS
         .iter()
         .chain(&bridge::TOOLS)
+        .chain([&bridge::ATTACHED_TOOL])
         .map(|tool| (tool.description.name.to_owned(), tool.gate))
         .collect()
 }

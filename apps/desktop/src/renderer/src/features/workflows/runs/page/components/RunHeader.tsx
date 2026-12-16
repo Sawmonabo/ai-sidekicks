@@ -235,7 +235,7 @@ export function RunHeader(props: RunHeaderProps): React.JSX.Element {
         ) : null}
         {fixSessionId === undefined ? null : (
           <SessionHeaderLink
-            label={fixSessionLinkWords(run, props.nodeName)}
+            label="Open the fix session"
             pressedControl="run-fix-session"
             onPress={() => props.onOpenSession(fixSessionId, "run-fix-session")}
           />
@@ -356,20 +356,6 @@ function SessionHeaderLink(props: {
       {goneSessionLine.line === undefined ? null : <MissingTargetLine {...goneSessionLine.line} />}
     </span>
   );
-}
-
-/**
- * The link to the session fixing a failed step, naming the step, which is the run's latest
- * failure: a fix session is opened from a failed step, and its record stays on the run.
- */
-function fixSessionLinkWords(
-  run: WorkflowRunReadResponse,
-  nodeName: (nodeId: string) => string,
-): string {
-  const fixed = latestStepWith(run.steps, "failed");
-  return fixed === undefined
-    ? "Open the fix session"
-    : `Open the session fixing ${nodeName(fixed.nodeId)}`;
 }
 
 /**

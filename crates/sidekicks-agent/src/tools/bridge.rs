@@ -10,7 +10,7 @@ use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::method_descriptor::EmptyPayload;
 use sidekicks_contracts::run::queue::MessageContent;
 use sidekicks_provider::driver::native_helpers::{
-    AGENT_CLOSE, AGENT_LIST, AGENT_MESSAGE, AGENT_RUN, AGENT_STOP, AGENT_WAIT,
+    AGENT_CLOSE, AGENT_LIST, AGENT_MESSAGE, AGENT_RUN, AGENT_STOP, AGENT_WAIT, WORKFLOW_TOOL,
 };
 
 use super::gate::CallbackToolGate;
@@ -127,6 +127,27 @@ pub struct AgentHandleArguments {
     /// The handle `agent_run` returned.
     pub handle: String,
 }
+
+/// One tool call on a specific workflow agent's connection.
+#[derive(Deserialize, JsonSchema, garde::Validate)]
+#[serde(deny_unknown_fields)]
+#[garde(allow_unvalidated)]
+pub struct WorkflowToolArguments {
+    /// One target from this connection's list.
+    pub target: String,
+    /// An agent takes a task. A Code or MCP tool receives an item.
+    pub input: Map<String, Value>,
+}
+
+/// Only a workflow step with at least one target gets this tool.
+pub const ATTACHED_TOOL: AgentTool = AgentTool::of::<WorkflowToolArguments>(
+    ToolDescription {
+        name: WORKFLOW_TOOL,
+        summary: "Call a tool attached to this workflow step and wait for its result.",
+        body: r#"For a sidekick send {"task":"your complete request"} in input. For other tools send the input item."#,
+    },
+    CallbackToolGate::Level,
+);
 
 const HANDLE_EXAMPLE: &str = r#"{"handle": "h-3"}"#;
 

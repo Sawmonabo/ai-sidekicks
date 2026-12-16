@@ -3,7 +3,7 @@
 use std::sync::Arc;
 
 use futures::future::BoxFuture;
-use serde_json::json;
+use serde_json::{Value, json};
 use sidekicks_contracts::workflow::definition::document::WorkflowNode;
 use sidekicks_contracts::workflow::definition::item::WorkflowItem;
 use sidekicks_contracts::workflow::kind::WORKFLOW_NODE_KIND_NAMES;
@@ -14,16 +14,55 @@ use super::{
 };
 use crate::engine::ports::AgentStepRequest;
 
-/// The catalog entry and executor for one run of a saved agent or General.
-pub(super) fn agent_run() -> NodeKind {
-    let (kind, name) = WORKFLOW_NODE_KIND_NAMES
+/// The saved team, with its lead first and each member's own binding.
+const TEAM: &str = "agent.multiAgent";
+const QUESTION: &str = "agent.askQuestion";
+
+/// Agent kinds use the same queue and permissions, with different opening messages.
+pub(crate) fn kinds() -> [NodeKind; 3] {
+    let binding = json!({"id": "binding", "type": "json", "label": "Provider settings"});
+    let saved = json!({"id": "definition", "type": "agent", "label": "Sidekick", "required": true});
+    [
+        kind(
+            "agent.run",
+            "Ask a sidekick to do a task and return its answer.",
+            json!([
+                {"id": "definition", "type": "agent", "label": "Sidekick"},
+                binding,
+                {"id": "prompt", "type": "text", "label": "Prompt", "required": true},
+                {"id": "outputSchema", "type": "json", "label": "Output schema"},
+                {"id": "timeoutMs", "type": "number", "label": "Timeout in milliseconds"}
+            ]),
+        ),
+        kind(
+            TEAM,
+            "The first sidekick leads and can call the others for help.",
+            json!([
+                {"id": "agents", "type": "collection", "multiple": true, "required": true,
+                    "label": "Sidekicks", "fields": [saved, binding]},
+                {"id": "goal", "type": "text", "label": "Goal", "required": true}
+            ]),
+        ),
+        kind(
+            QUESTION,
+            "Ask one sidekick a question and return its answer.",
+            json!([
+                saved, binding,
+                {"id": "question", "type": "text", "label": "Question", "required": true}
+            ]),
+        ),
+    ]
+}
+
+fn kind(id: &'static str, description: &str, params: Value) -> NodeKind {
+    let (_, name) = WORKFLOW_NODE_KIND_NAMES
         .iter()
-        .find(|(key, _)| *key == "agent.run")
+        .find(|(key, _)| *key == id)
         .expect("the catalog names the agent kind");
     NodeKind {
         spec: serde_json::from_value(json!({
-            "kind": kind, "version": 1, "category": "agent", "displayName": name,
-            "description": "Ask a sidekick to do a task and return its answer.", "icon": "bot",
+            "kind": id, "version": 1, "category": "agent", "displayName": name,
+            "description": description, "icon": "bot",
             "inputs": [
                 {"type": "main", "id": "inputs/main/0", "label": "In"},
                 {"type": "tool", "id": "inputs/tool/0", "label": "Tools"}
@@ -33,24 +72,65 @@ pub(super) fn agent_run() -> NodeKind {
                 {"type": "tool", "id": "outputs/tool/0", "label": "As a tool"}
             ],
             "outputsDeriveFromParams": false,
-            "params": [
-                {"id": "definition", "type": "agent", "label": "Sidekick"},
-                {"id": "binding", "type": "json", "label": "Provider settings"},
-                {"id": "prompt", "type": "text", "label": "Prompt", "required": true},
-                {"id": "outputSchema", "type": "json", "label": "Output schema"},
-                {"id": "timeoutMs", "type": "number", "label": "Timeout in milliseconds"}
-            ],
+            "params": params,
             "capabilities": {
                 "cancelable": true, "resumable": true, "sideEffects": "external", "repository": false
             }
         })).expect("the agent kind's catalog entry reads"),
         shell_line_param: None,
         loop_output: None,
-        executor: Box::new(AgentRun),
+        executor: Box::new(AgentRun {kind:id}),
     }
 }
 
-struct AgentRun;
+struct AgentRun {
+    kind: &'static str,
+}
+
+impl AgentRun {
+    fn opening(
+        &self,
+        mut params: serde_json::Map<String, Value>,
+    ) -> Result<serde_json::Map<String, Value>, StepFailure> {
+        let missing =
+            |words: &str| StepFailure::Failed(Box::new(uncoded_step_error(words.to_owned())));
+        let prompt = match self.kind {
+            TEAM => {
+                let Some(Value::Array(mut members)) = params.remove("agents") else {
+                    return Err(missing("Choose a team of sidekicks."));
+                };
+                if members.is_empty() {
+                    return Err(missing("Choose a lead sidekick."));
+                }
+                let Value::Object(mut lead) = members.remove(0) else {
+                    return Err(missing("Choose a lead sidekick."));
+                };
+                let definition = lead
+                    .remove("definition")
+                    .ok_or_else(|| missing("Choose a lead sidekick."))?;
+                params.insert("definition".into(), definition);
+                if let Some(binding) = lead.remove("binding") {
+                    params.insert("binding".into(), binding);
+                }
+                params.insert("helpers".into(), Value::Array(members));
+                "goal"
+            }
+            QUESTION => {
+                if !params.contains_key("definition") {
+                    return Err(missing("Choose a sidekick to ask."));
+                }
+                "question"
+            }
+            _ => "prompt",
+        };
+        let words = params
+            .remove(prompt)
+            .filter(|value| value.as_str().is_some_and(|s| !s.trim().is_empty()))
+            .ok_or_else(|| missing("Give the sidekick a task."))?;
+        params.insert("prompt".into(), words);
+        Ok(params)
+    }
+}
 
 impl NodeExecutor for AgentRun {
     fn admission_need(&self, _node: &WorkflowNode) -> StepAdmissionNeed {
@@ -72,7 +152,7 @@ impl NodeExecutor for AgentRun {
                 node_key: context.node_key.clone(),
                 working_folder: context.working_folder.clone(),
                 permission_level: context.permission_level,
-                params: Arc::unwrap_or_clone(params),
+                params: self.opening(Arc::unwrap_or_clone(params))?,
             }))
         })
     }

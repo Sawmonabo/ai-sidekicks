@@ -13,7 +13,7 @@ use crate::engine::tick::ParkedAgentRun;
 use crate::engine::tick::live_runs::{LiveRun, LiveStep, TurnAsk};
 use crate::engine::tick::turns::EngineTick;
 use crate::engine::waits::OpenedPersonWait;
-use crate::kinds::step_context::StepRecords;
+use crate::kinds::records::StepRecords;
 
 impl EngineTick {
     /// Takes the wait of `live_step`, a waiting step of `live`, back from `row` and what its
@@ -45,7 +45,7 @@ impl EngineTick {
                 if row.wait_cause == Some(WorkflowWaitCause::Timer) {
                     return live_step.resume_at.is_some();
                 }
-                let reattached = self.dispatch.reattach_agent_run(&step).await;
+                let reattached = self.dispatch.reattach_agent_run(live, live_step).await;
                 let error = match reattached {
                     Ok(Some(run)) => {
                         live_step.parked_agent_run = Some(ParkedAgentRun {

@@ -213,6 +213,7 @@ impl CallLog for SpokenLog {
                         client_idempotency_key: None,
                         run_id: None,
                         answers_question_id: None,
+                        answer_pages: None,
                         plan_message: None,
                         cloud_task: None,
                     },
@@ -242,12 +243,18 @@ impl CallLog for SpokenLog {
                 .and_then(|row| row.input_cost_per_second);
             let cost = quote_call(per_second, rate, elapsed_ms)?.map(|price| i64::from(price.0));
             self.writer.write(vec![WriteStatement{
-                sql:Cow::Borrowed("INSERT INTO session_voice_calls (session_id,provider_name,account_id,model,elapsed_ms,usd_micros) VALUES (?,?,?,?,?,?)"),
+                sql:Cow::Borrowed("INSERT INTO session_voice_calls
+                    (session_id, provider_name, account_id, model, elapsed_ms, usd_micros, after_sequence)
+                    SELECT ?1, ?2, ?3, ?4, ?5, ?6, COALESCE(MAX(sequence),0)
+                    FROM session_events WHERE session_id=?1"),
                 bindings:StatementBindings::Positional(vec![
                     self.session.text().as_str().to_owned().into(),self.provider.as_str().to_owned().into(),self.account.as_str().to_owned().into(),
                     model.to_owned().into(),i64::try_from(elapsed_ms)?.into(),cost.into()
                 ]),expected_row_count:Some(1)
             }]).await?;
+            if cost.is_none() {
+                prices.call_unpriced();
+            }
             Ok(())
         })
     }

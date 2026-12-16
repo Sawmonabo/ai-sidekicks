@@ -129,6 +129,40 @@ pub enum AgentResolutionTarget {
     Run(Option<AgentDefinitionId>),
 }
 
+/// The name and description the lead reads when choosing a saved helper for a task.
+pub async fn helper_description(
+    pool: &DatabaseReadPool,
+    definition_id: AgentDefinitionId,
+) -> Result<(ToolName, String), AgentResolutionError> {
+    let saved = read_available(pool, definition_id).await?;
+    Ok((saved.fields.name, saved.fields.description))
+}
+
+async fn read_available(
+    pool: &DatabaseReadPool,
+    definition_id: AgentDefinitionId,
+) -> Result<super::store::StoredDefinition, AgentResolutionError> {
+    let stored = AgentDefinitionStore::read_existing(pool, definition_id)
+        .await
+        .map_err(|error| match error {
+            AgentDefinitionStoreError::Refused(reason) => AgentResolutionError::Definition(reason),
+            failure @ (AgentDefinitionStoreError::Pool(_)
+            | AgentDefinitionStoreError::Database(_)
+            | AgentDefinitionStoreError::Json(_)
+            | AgentDefinitionStoreError::Write(_)
+            | AgentDefinitionStoreError::DeleteFile { .. }) => {
+                AgentResolutionError::Unreadable(Box::new(failure))
+            }
+        })?;
+    if stored.is_orphaned {
+        return Err(AgentDefinitionRefusal::NotFound { definition_id }.into());
+    }
+    if !stored.load_errors.as_slice().is_empty() {
+        return Err(AgentDefinitionRefusal::Unreadable.into());
+    }
+    Ok(stored)
+}
+
 /// Resolves the provider, model and paying account and snapshots the instructions, goal and tool
 /// list. Check the list against the composed opening with [`prepare_agent_tools`] before writing.
 pub async fn resolve_agent(
@@ -144,26 +178,7 @@ pub async fn resolve_agent(
     let agent_id = AgentId::try_from(mint_uuid_v7()).expect("a minted UUID is an agent id");
     let saved = match definition {
         Some(definition_id) => {
-            let stored = AgentDefinitionStore::read_existing(pool, definition_id)
-                .await
-                .map_err(|error| match error {
-                    AgentDefinitionStoreError::Refused(reason) => {
-                        AgentResolutionError::Definition(reason)
-                    }
-                    failure @ (AgentDefinitionStoreError::Pool(_)
-                    | AgentDefinitionStoreError::Database(_)
-                    | AgentDefinitionStoreError::Json(_)
-                    | AgentDefinitionStoreError::Write(_)
-                    | AgentDefinitionStoreError::DeleteFile { .. }) => {
-                        AgentResolutionError::Unreadable(Box::new(failure))
-                    }
-                })?;
-            if stored.is_orphaned {
-                return Err(AgentDefinitionRefusal::NotFound { definition_id }.into());
-            }
-            if !stored.load_errors.as_slice().is_empty() {
-                return Err(AgentDefinitionRefusal::Unreadable.into());
-            }
+            let stored = read_available(pool, definition_id).await?;
             Some(stored)
         }
         None => None,
@@ -219,37 +234,38 @@ pub async fn prepare_agent_tools(
     opening: &mut CreateSessionParams,
     working_directory: &Path,
 ) -> Result<(), AgentResolutionError> {
-    let Some(saved) = &agent.resolved_configuration else {
-        return Ok(());
-    };
-    let Some(allowed) = saved.tool_allowlist.as_deref() else {
-        return Ok(());
-    };
-    if !allowed.is_empty() {
-        check_agent_tools(
-            providers,
-            &agent.binding.provider_name,
-            saved.resolved_from_definition_id,
-            opening,
-            working_directory,
-            allowed,
-        )
-        .await?;
-    }
-    if let Some(tools) = &mut opening.callback_tools {
+    check_agent_tools(providers, agent, opening, working_directory).await?;
+    if let Some(allowed) = agent
+        .resolved_configuration
+        .as_ref()
+        .and_then(|saved| saved.tool_allowlist.as_deref())
+        && let Some(tools) = &mut opening.callback_tools
+    {
         tools.retain(|tool| allowed.iter().any(|name| name.as_str() == tool.name));
     }
     Ok(())
 }
 
-async fn check_agent_tools(
+/// Checks the saved tool list against the complete opening. Workflow callers apply their
+/// pinned tool connections separately, after the definition passes this check.
+pub async fn check_agent_tools(
     providers: &ProviderRegistry,
-    provider: &sidekicks_contracts::provider::id::ProviderId,
-    definition: AgentDefinitionId,
+    agent: &AgentSubscribeEntry,
     opening: &CreateSessionParams,
     working_directory: &Path,
-    allowlist: &[ToolName],
 ) -> Result<(), AgentResolutionError> {
+    let Some(saved) = &agent.resolved_configuration else {
+        return Ok(());
+    };
+    let Some(allowlist) = saved
+        .tool_allowlist
+        .as_deref()
+        .filter(|list| !list.is_empty())
+    else {
+        return Ok(());
+    };
+    let definition = saved.resolved_from_definition_id;
+    let provider = &agent.binding.provider_name;
     let descriptor = providers.descriptor(provider).map_err(DriverError::from)?;
     let callbacks = opening.callback_tools.as_deref().unwrap_or_default();
     let mut servers = Vec::new();

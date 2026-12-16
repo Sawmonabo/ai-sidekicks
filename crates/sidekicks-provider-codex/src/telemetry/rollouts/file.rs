@@ -73,6 +73,8 @@ pub(crate) enum CodexRolloutTier {
 /// a billed hosted web search.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct CodexRolloutRequest {
+    /// The file's own turn, including when the export arrives after that turn closed.
+    pub(crate) turn_id: String,
     /// What is charged.
     pub(crate) charge: CodexRolloutCharge,
     /// The model the turn ran at.
@@ -416,6 +418,7 @@ impl CodexRolloutFile {
             CodexRolloutTier::Snapshot(self.tier.clone())
         };
         Some(CodexRolloutRequest {
+            turn_id: turn_id.to_owned(),
             charge,
             model,
             tier,

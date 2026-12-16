@@ -5,8 +5,24 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use crate::switch_variable::is_switched_on;
+use serde::{Deserialize, Serialize};
 use sidekicks_contracts::agent::definition::{AgentMemoryScope, ToolName};
+use sidekicks_platforms::PathRules;
 use tokio::io::AsyncReadExt as _;
+
+/// The environment switch for agent notes shared across providers.
+pub const DISABLE_AGENT_MEMORY: &str = "CLAUDE_CODE_DISABLE_AUTO_MEMORY";
+
+/// An explicit session switch replaces the inherited variable. A provider's own answer
+/// can still withhold notes under its managed settings.
+pub fn agent_memory_enabled(switch: Option<bool>, environment: &[(String, String)]) -> bool {
+    switch.unwrap_or_else(|| {
+        !PathRules::NATIVE
+            .environment_value(environment, DISABLE_AGENT_MEMORY)
+            .is_some_and(is_switched_on)
+    })
+}
 
 /// The notes index whose head is included in a new agent conversation.
 pub const MEMORY_FILE: &str = "MEMORY.md";
@@ -17,28 +33,51 @@ const EMPTY: &str =
     "Your MEMORY.md is currently empty. When you save new memories, they will appear here.";
 
 /// The folder captured with an agent's definition and the instructions that expose it.
-#[derive(Clone, PartialEq, Eq)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AgentMemory {
     name: ToolName,
     folder: PathBuf,
     scope: AgentMemoryScope,
-    prefix: Option<Arc<str>>,
+    native: bool,
+    // An index is private to a running conversation. A saved definition never includes it.
+    #[serde(skip)]
+    active: Option<ActiveNotes>,
+}
+
+#[derive(Clone, PartialEq, Eq)]
+enum ActiveNotes {
+    Native,
+    Index(Arc<str>),
+}
+
+impl std::fmt::Debug for AgentMemory {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AgentMemory")
+            .field("scope", &self.scope)
+            .finish_non_exhaustive()
+    }
 }
 
 impl AgentMemory {
     /// Captures the location without reading any note.
-    pub fn new(name: ToolName, folder: PathBuf, scope: AgentMemoryScope) -> Self {
+    pub fn new(name: ToolName, folder: PathBuf, scope: AgentMemoryScope, native: bool) -> Self {
         Self {
             name,
             folder,
             scope,
-            prefix: None,
+            native,
+            active: None,
         }
     }
 
     /// Reads at most one bounded head when enabled. A missing index starts empty.
     pub async fn enable(&mut self) -> io::Result<()> {
-        if self.prefix.is_some() {
+        if self.native {
+            self.active = Some(ActiveNotes::Native);
+            return Ok(());
+        }
+        if self.active.is_some() {
             return Ok(());
         }
         let path = self.folder.as_path();
@@ -75,24 +114,30 @@ A note records what was true when it was written. Before relying on one for some
             folder = path.display(),
             name = name.as_str()
         );
-        self.prefix = Some(memory.into());
+        self.active = Some(ActiveNotes::Index(memory.into()));
         Ok(())
     }
 
     /// Removes both the grant and the index without forgetting where the notes belong.
     pub fn disable(&mut self) {
-        self.prefix = None;
+        self.active = None;
     }
 
-    pub(super) fn active_folder(&self) -> Option<&Path> {
-        self.prefix.as_ref().map(|_| self.folder.as_path())
+    /// The folder to grant this agent while memory is on.
+    pub fn active_folder(&self) -> Option<&Path> {
+        self.active.as_ref().map(|_| self.folder.as_path())
+    }
+
+    /// Only a provider handling memory itself should receive a native scope.
+    pub fn native_scope(&self) -> Option<AgentMemoryScope> {
+        matches!(self.active, Some(ActiveNotes::Native)).then_some(self.scope)
     }
 
     /// Prepends the index only for a conversation allowed to use memory.
     pub fn with_instructions<'a>(&self, instructions: &'a str) -> Cow<'a, str> {
-        match self.prefix.as_deref() {
-            None => Cow::Borrowed(instructions),
-            Some(memory) => Cow::Owned(format!("{memory}\n\n{instructions}")),
+        match &self.active {
+            Some(ActiveNotes::Index(memory)) => Cow::Owned(format!("{memory}\n\n{instructions}")),
+            Some(ActiveNotes::Native) | None => Cow::Borrowed(instructions),
         }
     }
 }

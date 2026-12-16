@@ -71,8 +71,8 @@ pub(crate) enum ClaudeAttachmentError {
     },
 }
 
-/// The content blocks a message's attachments follow its words with, one per attachment in staging
-/// order. Fails with the resolver's failure, the file system's when a picture cannot be read, and
+/// The attachments in staging order, each marked picture followed by its annotation text.
+/// Fails with the resolver's failure, the file system's when a picture cannot be read, and
 /// a refusal in Claude Code's own words, naming the file, for a picture past its limit.
 pub(crate) async fn compose_claude_attachment_blocks(
     resolver: &dyn AttachmentResolver,
@@ -82,7 +82,18 @@ pub(crate) async fn compose_claude_attachment_blocks(
     let attachments = resolve_message_attachments(resolver, session_id, artifact_ids)
         .await
         .map_err(ClaudeAttachmentError::Unbound)?;
-    try_join_all(attachments.iter().map(compose_attachment_block)).await
+    let blocks = try_join_all(attachments.iter().map(compose_attachment_block)).await?;
+    Ok(blocks
+        .into_iter()
+        .zip(&attachments)
+        .flat_map(|(block, attachment)| {
+            std::iter::once(block).chain(attachment.marks_text().map(|text| {
+                ClaudeUserContentBlock::Text {
+                    text: text.to_owned(),
+                }
+            }))
+        })
+        .collect())
 }
 
 impl ClaudeAttachmentError {

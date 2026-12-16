@@ -10,15 +10,28 @@ import type {
   AgentRunRecoveryStepsAddedPayload,
   ProcessExit,
 } from "@ai-sidekicks/contracts/run/control";
-import type { AgentRunFailedPayload } from "@ai-sidekicks/contracts/run/events";
-import type { SessionNoticePostedPayload } from "@ai-sidekicks/contracts/session/controls/events";
+import type {
+  AgentRunFailedPayload,
+  AgentTurnInterruptedPayload,
+} from "@ai-sidekicks/contracts/run/events";
+import type {
+  AgentRunStepLimitReachedPayload,
+  AgentRunTokenLimitReachedPayload,
+  SessionSpendLimitReachedPayload,
+  SessionNoticePostedPayload,
+} from "@ai-sidekicks/contracts/session/controls/events";
 import type { SessionCreatedPayload } from "@ai-sidekicks/contracts/session/events";
 import type { SessionRestoreCompletedPayload } from "@ai-sidekicks/contracts/session/restore";
 import type { FilePathRef } from "#shared/preload-api.js";
 import { processEndWords, type ProcessEnd } from "#shared/signal-words.js";
 
 import { quantity } from "#renderer/components/RestorePrompt/preview.js";
-import { formatWholeDuration } from "#renderer/lib/wire/figures.js";
+import {
+  formatCompactCount,
+  formatCount,
+  formatUsdMicros,
+  formatWholeDuration,
+} from "#renderer/lib/wire/figures.js";
 import { readWireString } from "#renderer/lib/wire/strings.js";
 import { providerNameOf, providerSectionOf } from "#renderer/store/providers/name.js";
 import { projectedPayload } from "#renderer/store/session/events/wire-payload.js";
@@ -40,6 +53,9 @@ export interface SystemMessageContext {
 export interface SystemMessageContent {
   readonly label: string;
   readonly parent?: string;
+  readonly limit?:
+    | { readonly kind: "steps"; readonly event: AgentRunStepLimitReachedPayload }
+    | { readonly kind: "spend" | "tokens"; readonly sessionId: string };
   readonly detail?: string;
   readonly lastLines?: string;
   readonly summary?: string | undefined;
@@ -48,11 +64,16 @@ export interface SystemMessageContent {
 
 /** The types of system messages a transcript can show. */
 export type SystemMessageKind =
+  | "workflow-command"
   | "forked-from"
   | "provider-switch"
   | "provider-switch-failed"
   | "compaction"
   | "restore"
+  | "step-limit"
+  | "spend-limit"
+  | "token-limit"
+  | "spend-interrupted"
   | "voice-started"
   | "voice-ended"
   | "steps-added"
@@ -111,6 +132,48 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     read: (row) => {
       const label = readRestoreResult(row.payload as unknown as SessionRestoreCompletedPayload);
       return label === undefined ? undefined : { label };
+    },
+  },
+  "step-limit": {
+    wireType: "agent.run.stepLimit.reached",
+    tone: "quiet",
+    read: (row) => {
+      const event = row.payload as unknown as AgentRunStepLimitReachedPayload;
+      return {
+        label: `Step limit reached · ${formatCount(event.count)}`,
+        limit: { kind: "steps", event },
+      };
+    },
+  },
+  "spend-limit": {
+    wireType: "session.spendLimit.reached",
+    tone: "quiet",
+    read: (row) => {
+      const { spendLimitUsdMicros, sessionId } =
+        row.payload as unknown as SessionSpendLimitReachedPayload;
+      return {
+        label: `Spend limit reached · ${formatUsdMicros(spendLimitUsdMicros)}`,
+        limit: { kind: "spend", sessionId },
+      };
+    },
+  },
+  "spend-interrupted": {
+    wireType: "agent.turn.interrupted",
+    tone: "quiet",
+    read: (row) => {
+      const { cause } = row.payload as unknown as AgentTurnInterruptedPayload;
+      return cause === "spendLimit" ? { label: "Stopped at the spend limit" } : undefined;
+    },
+  },
+  "token-limit": {
+    wireType: "agent.run.tokenLimit.reached",
+    tone: "quiet",
+    read: (row) => {
+      const { tokenLimit, sessionId } = row.payload as unknown as AgentRunTokenLimitReachedPayload;
+      return {
+        label: `Token limit reached · ${formatCompactCount(tokenLimit)}`,
+        limit: { kind: "tokens", sessionId },
+      };
     },
   },
   "voice-started": {
@@ -184,6 +247,14 @@ export const SYSTEM_MESSAGE_BINDINGS: Readonly<Record<SystemMessageKind, SystemM
     read: (row) => {
       const notice = row.payload as unknown as Notice<"worktreeRebuilt">;
       return { label: `Worktree rebuilt from ${notice.branch}` };
+    },
+  },
+  "workflow-command": {
+    noticeKind: "workflowCommand",
+    tone: "quiet",
+    read: (row) => {
+      const notice = row.payload as unknown as Notice<"workflowCommand">;
+      return { label: notice.message };
     },
   },
   "captures-left-behind": {

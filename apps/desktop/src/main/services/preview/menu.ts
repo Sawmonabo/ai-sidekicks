@@ -1,0 +1,97 @@
+import { Menu, clipboard, type MenuItemConstructorOptions, type WebContents } from "electron";
+import { openExternalUrl } from "#main/windows/navigation.js";
+
+/** Only a local press may show the menu or invoke OS actions. */
+export function installPageMenu(
+  contents: WebContents,
+  isRelayed: () => boolean,
+  onFailure: (message: string) => void,
+  navigate: ((kind: "back" | "forward" | "reload") => void) | undefined,
+): void {
+  contents.on("context-menu", (event, { editFlags, linkURL, x, y, isEditable }) => {
+    event.preventDefault();
+    if (isRelayed()) return;
+    const items: MenuItemConstructorOptions[] = [];
+    if (navigate)
+      items.push(
+        {
+          label: "Back",
+          enabled: contents.navigationHistory.canGoBack(),
+          click: () => {
+            navigate("back");
+          },
+        },
+        {
+          label: "Forward",
+          enabled: contents.navigationHistory.canGoForward(),
+          click: () => {
+            navigate("forward");
+          },
+        },
+        {
+          label: "Reload",
+          click: () => {
+            navigate("reload");
+          },
+        },
+        { type: "separator" },
+      );
+    if (isEditable)
+      items.push({
+        label: "Cut",
+        enabled: editFlags.canCut,
+        click: () => {
+          contents.cut();
+        },
+      });
+    items.push({
+      label: "Copy",
+      enabled: editFlags.canCopy,
+      click: () => {
+        contents.copy();
+      },
+    });
+    if (isEditable)
+      items.push({
+        label: "Paste",
+        enabled: editFlags.canPaste,
+        click: () => {
+          contents.paste();
+        },
+      });
+    items.push({
+      label: "Select all",
+      enabled: editFlags.canSelectAll,
+      click: () => {
+        contents.selectAll();
+      },
+    });
+    if (linkURL !== "")
+      items.push({
+        label: "Copy link",
+        click: () => {
+          clipboard.writeText(linkURL);
+        },
+      });
+    const address = linkURL || contents.getURL();
+    if (["http:", "https:"].includes(URL.parse(address)?.protocol ?? ""))
+      items.push({
+        label: "Open in the default browser",
+        click: () => {
+          void openExternalUrl(address).catch(() => {
+            onFailure("Couldn’t open the address in the default browser.");
+          });
+        },
+      });
+    items.push(
+      { type: "separator" },
+      {
+        label: "Inspect",
+        click: () => {
+          contents.inspectElement(x, y);
+        },
+      },
+    );
+    Menu.buildFromTemplate(items).popup();
+  });
+}

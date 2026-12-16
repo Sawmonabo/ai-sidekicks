@@ -135,6 +135,10 @@ pub(in crate::tools) fn fixture() -> Fixture {
                     provider: provider.clone(),
                     requested_tools: TOOLS
                         .iter()
+                        .filter(|tool| {
+                            session != FIRST_SESSION
+                                || tool.description.name != group::DESCRIPTION.name
+                        })
                         .map(|tool| SessionCallbackTool {
                             name: tool.description.name.to_owned(),
                             description: tool.description.text(),
@@ -152,7 +156,10 @@ pub(in crate::tools) fn fixture() -> Fixture {
                 conversation: path.conversation,
                 provider,
                 dispatcher: Arc::clone(binding.dispatcher()),
-                bridge: sidekicks_provider::driver::native_helpers::BridgeListing::default(),
+                bridge: sidekicks_provider::driver::native_helpers::BridgeListing::from_admission(
+                    binding.admission(),
+                    None,
+                ),
                 hook_tools: None,
             };
             let guard = entries.insert(spawn, vec![(DAEMON_TOOL_SERVER_NAME, token)]);
@@ -198,6 +205,16 @@ async fn each_provider_lists_its_tools_as_it_loads_them_and_a_call_reaches_the_h
             .iter()
             .all(|tool| tool.name != remind::DESCRIPTION.name)
     );
+    assert!(
+        first_tools
+            .iter()
+            .all(|tool| tool.name != group::DESCRIPTION.name)
+    );
+    let hidden = first
+        .call_tool(CallToolRequestParams::new(group::DESCRIPTION.name))
+        .await
+        .expect_err("a tool admitted only on the other connection cannot be called here");
+    assert!(hidden.to_string().contains(group::DESCRIPTION.name));
     for tool in &first_tools {
         let meta = tool
             .meta

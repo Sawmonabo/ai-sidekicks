@@ -59,10 +59,12 @@ use crate::runs::step_rows::{
 const CLEAR_STEPS_SQL: &str = "DELETE FROM workflow_steps
   WHERE workflow_run_id IN (SELECT id FROM workflow_runs WHERE session_id = ?)";
 
-// A run a gate answer or a form draft names stays, since those rows are no projection and keep
+// A run a gate answer, form draft or tool result names stays, since those rows are no projection and keep
 // naming it; its `workflow.run.started` writes over it, and the fold's close removes it where the
 // rebuild read no such event.
 const CLEAR_RUNS_SQL: &str = "DELETE FROM workflow_runs WHERE session_id = ?
+    AND NOT EXISTS (SELECT 1 FROM workflow_tool_results AS tool
+      WHERE tool.workflow_run_id = workflow_runs.id)
     AND NOT EXISTS (SELECT 1 FROM workflow_gate_resolutions AS gate
       WHERE gate.workflow_run_id = workflow_runs.id)
     AND NOT EXISTS (SELECT 1 FROM human_phase_form_state AS form
@@ -303,6 +305,7 @@ impl SessionProjectionFold for WorkflowRunsFold {
                     &stored_output_lengths(&completed.output_item_counts),
                     &completed.log_ref,
                     completed.cost.as_ref(),
+                    completed.advisories.as_deref(),
                 ));
                 statements.extend(summary_statement(
                     step.workflow_run_id,
@@ -422,6 +425,7 @@ impl WorkflowRunsFold {
             chain: started.chain.clone(),
             execution_context: None,
             provider: started.provider.clone(),
+            sandbox_background_browser: started.sandbox_background_browser,
             started_at: at,
             trigger_input: started.input_ref.clone(),
             node_run: started.node_run.clone(),

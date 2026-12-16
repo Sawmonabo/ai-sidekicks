@@ -116,7 +116,7 @@ describe("the locked response policy", () => {
     expect(response.headers.get("content-security-policy")).toBe(RENDERER_CONTENT_SECURITY_POLICY);
   });
 
-  it("lets only the diagram and markdown workers' scripts compile WebAssembly", async () => {
+  it("lets only the diagram, markdown and stretch workers' scripts compile WebAssembly", async () => {
     const policyOf = async (url: string): Promise<string | null> => {
       electronMock.netFetch.mockResolvedValueOnce(new Response(CONSOLE_DOCUMENT));
       const response = await handleRendererRequest(rendererRoot, url, RECORD_KEPT, LOG);
@@ -129,6 +129,12 @@ describe("the locked response policy", () => {
     );
     expect(await policyOf("sidekicks-renderer://app/assets/markdown-worker-Cd_2-y.js")).toBe(
       WEBASSEMBLY_WORKER_CONTENT_SECURITY_POLICY,
+    );
+    expect(await policyOf("sidekicks-renderer://app/assets/stretch-processor-Ef_3-z.js")).toBe(
+      WEBASSEMBLY_WORKER_CONTENT_SECURITY_POLICY,
+    );
+    expect(await policyOf("sidekicks-renderer://app/assets/speech-output-Ab_1-x.js")).toBe(
+      RENDERER_CONTENT_SECURITY_POLICY,
     );
     expect(WEBASSEMBLY_WORKER_CONTENT_SECURITY_POLICY).toContain(
       "script-src 'self' 'wasm-unsafe-eval';",

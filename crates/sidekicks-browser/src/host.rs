@@ -1,1 +1,620 @@
-//! The resolver: one function handing a session its pages, over the relay or the headless browser.
+//! Resolve once per operation. A workflow keeps its tab id when a run resumes or its host
+//! changes. Session tabs and their updates are shared with Preview.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use futures::future::BoxFuture;
+use serde_json::{Map, Value, json};
+use sidekicks_contracts::browser::{BrowserChromiumFetchResponse, BrowserChromiumReadResponse};
+use sidekicks_contracts::preview::page::{
+    PreviewNavigationTarget, PreviewPage, PreviewPageActivateResponse, PreviewPageCloseResponse,
+    PreviewPageId, PreviewPageListFrame, PreviewPageLoadState, PreviewPageNavigateRequest,
+    PreviewPageNavigateResponse, PreviewPageOpenRequest, PreviewPageOpenResponse,
+    PreviewPageReorderRequest, PreviewPageReorderResponse, PreviewPageRequest, PreviewPageTarget,
+    PreviewPageZoomUpdateRequest, PreviewPageZoomUpdateResponse,
+};
+use sidekicks_contracts::preview::page_host::{
+    PreviewPageDebuggerMessageRequest, PreviewPageTargetReportRequest,
+};
+use sidekicks_contracts::session::id::SessionId;
+use sidekicks_contracts::workflow::run::id::WorkflowRunId;
+use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
+use sidekicks_store::database::writer::DatabaseWriter;
+use sidekicks_workflow::engine::ports::browser::{PageAction, WorkflowBrowser, WorkflowPage};
+use tokio::sync::watch;
+use tokio::time::Instant;
+use url::Url;
+
+use crate::cdp::{Page, Result, field};
+use crate::headless::{Browsers, Launch};
+use crate::page_link::PageLink;
+use crate::pages::{self, LivePage, Refusal, Session, Store};
+use crate::relay::Relay;
+
+/// A machine's Preview pages and their native and headless hosts.
+pub struct Browser<L> {
+    /// Runtime shared across all handles, including workflow pages.
+    pub(crate) inner: Arc<Runtime<L>>,
+}
+
+/// One set of page services per machine.
+pub(crate) struct Runtime<L> {
+    /// Headless memory pressure and idle release.
+    pub(crate) release: crate::pages::release::Release,
+    /// The machine tool-change signal and storage root.
+    pub(crate) tools: crate::tools::AgentTools,
+    /// Host handoff and sign-in pages outside sessions.
+    pub(crate) data: crate::site_data::SiteData,
+    /// Session page records and active targets.
+    pub(crate) pages: Arc<Store>,
+    /// The current desktop connection.
+    pub(crate) relay: Relay<L>,
+    /// Background processes keyed by sandbox mode.
+    pub(crate) browsers: Arc<Browsers>,
+}
+
+impl<L> Clone for Browser<L> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+type LivePages = HashMap<PreviewPageId, LivePage>;
+
+impl<L: PageLink + 'static> Browser<L> {
+    /// Keeps the page directory and both browser modes on the daemon's shared services.
+    pub fn new(
+        link: Arc<L>,
+        launch: Launch,
+        pool: Arc<DatabaseReadPool>,
+        writer: Arc<DatabaseWriter>,
+    ) -> Self {
+        let tools = crate::tools::AgentTools::new(
+            launch
+                .folder
+                .parent()
+                .expect("browser data folder")
+                .to_owned(),
+        );
+        let release = crate::pages::release::Release::new(launch.headroom, launch.stop.clone());
+        let pages = Arc::new(Store::new(pool, writer));
+        let browsers = Browsers::new(launch, Arc::clone(&pages));
+        let inner = Arc::new(Runtime {
+            release,
+            tools,
+            data: Default::default(),
+            pages,
+            relay: Relay::new(link),
+            browsers,
+        });
+        let browser = Self { inner };
+        browser.release_inactive_pages();
+        browser
+    }
+
+    /// Connects the browser's fetch progress to session notices before starting workflows.
+    pub fn attach_log(
+        &self,
+        appender: Arc<sidekicks_store::events::session::appender::SessionEventAppender>,
+    ) {
+        self.inner.browsers.appender.get_or_init(|| appender);
+    }
+
+    /// Reads the browser currently serving Preview.
+    pub async fn chromium(&self) -> Result<BrowserChromiumReadResponse> {
+        if self.inner.relay.link.transport_id().is_some() {
+            let reading = self
+                .inner
+                .relay
+                .link
+                .call::<sidekicks_contracts::preview::page_host::PreviewPageChromiumRead>(
+                    &sidekicks_contracts::method_descriptor::EmptyPayload {},
+                )
+                .await?;
+            return Ok(BrowserChromiumReadResponse::Installed(reading));
+        }
+        self.inner.browsers.reading().await
+    }
+
+    /// Installs the verified background browser, joining a concurrent fetch.
+    pub async fn fetch(&self) -> Result<BrowserChromiumFetchResponse> {
+        self.inner.browsers.fetch(None).await?;
+        Ok(BrowserChromiumFetchResponse {
+            started: Default::default(),
+        })
+    }
+
+    /// Subscribes to a session's latest committed page list.
+    pub async fn subscribe(&self, id: SessionId) -> Result<watch::Receiver<PreviewPageListFrame>> {
+        let session = self.inner.pages.session(id).await?;
+        let mut receiver = session.updates.subscribe();
+        receiver.mark_changed();
+        Ok(receiver)
+    }
+
+    /// Reattaches a surviving desktop view without reloading its document.
+    pub async fn target(&self, owner: u64, request: PreviewPageTargetReportRequest) -> Result<()> {
+        let id = request.page_id.clone();
+        self.inner.relay.target(owner, request);
+        if let Some(session_id) = self.inner.pages.owner(id.clone()).await? {
+            let browser = self.clone();
+            tokio::spawn(async move {
+                if let Err(error) = browser.rejoin(session_id, &id, owner).await {
+                    tracing::warn!(error = error.as_ref(), "Couldn't rejoin a Preview tab");
+                }
+            });
+        }
+        Ok(())
+    }
+
+    async fn rejoin(&self, id: SessionId, page_id: &PreviewPageId, owner: u64) -> Result<()> {
+        let session = self.inner.pages.session(id).await?;
+        let mut live = session.live.lock().await;
+        if self.inner.relay.link.transport_id() != Some(owner) {
+            return Ok(());
+        }
+        let mut frame = session.list();
+        let at = pages::index(&frame, page_id)?;
+        let page = self
+            .ensure(&session, &mut live, &frame.pages[at], None, false)
+            .await?;
+        page.refresh(&mut frame.pages[at]).await?;
+        self.inner.pages.save(&session, frame).await
+    }
+
+    /// Accepts one event or reply only from the connection owning this page.
+    pub fn report(&self, owner: u64, request: PreviewPageDebuggerMessageRequest) -> Result<()> {
+        self.inner.relay.report(owner, request)
+    }
+
+    /// Records a press or key on the local machine.
+    pub fn local_input(&self, owner: u64, id: &PreviewPageId) {
+        self.inner.relay.local_input(owner, id);
+    }
+
+    /// Records whether the native view is holding an agent's requested viewport.
+    pub fn size(&self, owner: u64, id: &PreviewPageId, held: bool) {
+        self.inner.relay.size(owner, id, held);
+    }
+
+    /// Opens a new tab and returns the actual address after redirects.
+    pub async fn open(&self, request: PreviewPageOpenRequest) -> Result<PreviewPageOpenResponse> {
+        let url = match request.target {
+            PreviewPageTarget::Address { address } => pages::address(address.as_str())?,
+            PreviewPageTarget::DevServer { port } => {
+                pages::address(&format!("http://localhost:{}", port.get()))?
+            }
+        };
+        let id = PreviewPageId::new(uuid::Uuid::now_v7().to_string()).expect("a page UUID");
+        let page = self.load(request.session_id, id, url, "load", None).await?;
+        let released_page_id = if self.inner.relay.link.transport_id().is_none() {
+            self.release_one(Some(&page.page_id)).await?.0
+        } else {
+            None
+        };
+        Ok(PreviewPageOpenResponse {
+            page_id: page.page_id,
+            address: page.address,
+            moved_from: None,
+            released_page_id,
+        })
+    }
+
+    /// Adds an agent's empty tab, whose internal blank page is never taken as a user address.
+    pub(crate) async fn blank(&self, session: &Arc<Session>, id: PreviewPageId) -> Result<()> {
+        let mut live = session.live.lock().await;
+        let mut frame = session.list();
+        let mut tab = pages::opening(id, Url::parse("about:blank")?)?;
+        tab.load_state = PreviewPageLoadState::Loaded {};
+        self.ensure(session, &mut live, &tab, None, true).await?;
+        frame.active_index = pages::active(Some(frame.pages.len()));
+        frame.pages.push(tab);
+        self.inner.pages.save(session, frame).await
+    }
+
+    /// Reuses the named tab or opens it on this host.
+    pub(crate) async fn load(
+        &self,
+        session_id: SessionId,
+        id: PreviewPageId,
+        url: Url,
+        wait: &str,
+        sandboxed: Option<bool>,
+    ) -> Result<PreviewPage> {
+        let session = self.inner.pages.session(session_id).await?;
+        let mut live = session.live.lock().await;
+        let mut frame = session.list();
+        let mut opening = pages::opening(id.clone(), url.clone())?;
+        let at = if let Some(at) = frame.pages.iter().position(|page| page.page_id == id) {
+            opening.zoom_factor = frame.pages[at].zoom_factor;
+            frame.pages[at] = opening;
+            at
+        } else {
+            frame.pages.push(opening);
+            frame.pages.len() - 1
+        };
+        frame.active_index = pages::active(Some(at));
+        let page = self
+            .ensure(&session, &mut live, &frame.pages[at], sandboxed, true)
+            .await?;
+        self.inner.pages.save(&session, frame.clone()).await?;
+        self.selection_changed(session.id);
+        let load = page.navigate(url.as_str(), wait).await;
+        if let Err(error) = load {
+            frame.pages[at].load_state = PreviewPageLoadState::Failed {};
+            self.inner.pages.save(&session, frame).await?;
+            return Err(error);
+        }
+        page.refresh(&mut frame.pages[at]).await?;
+        let answer = frame.pages[at].clone();
+        self.inner.pages.save(&session, frame).await?;
+        Ok(answer)
+    }
+
+    /// Makes a tab current, restoring it when its process was released.
+    pub async fn activate(
+        &self,
+        request: PreviewPageRequest,
+    ) -> Result<PreviewPageActivateResponse> {
+        let session = self.inner.pages.session(request.session_id).await?;
+        let mut live = session.live.lock().await;
+        let mut frame = session.list();
+        let at = pages::index(&frame, &request.page_id)?;
+        let page = self
+            .ensure(&session, &mut live, &frame.pages[at], None, false)
+            .await?;
+        page.send("Page.bringToFront", json!({})).await?;
+        page.refresh(&mut frame.pages[at]).await?;
+        frame.active_index = pages::active(Some(at));
+        self.inner.pages.save(&session, frame).await?;
+        self.selection_changed(session.id);
+        Ok(PreviewPageActivateResponse {
+            active_page_id: request.page_id,
+        })
+    }
+
+    /// Removes the named view and chooses its nearest neighbor when it was active.
+    pub async fn close(&self, request: PreviewPageRequest) -> Result<PreviewPageCloseResponse> {
+        let session = self.inner.pages.session(request.session_id).await?;
+        let mut live = session.live.lock().await;
+        let mut frame = session.list();
+        let at = pages::index(&frame, &request.page_id)?;
+        if let Some(view) = live.get(&request.page_id) {
+            self.dispose(&request, view).await?;
+        } else if self.inner.relay.link.transport_id().is_some() {
+            self.inner.relay.close(&request).await?;
+        }
+        live.remove(&request.page_id);
+        frame.pages.remove(at);
+        let selection = usize::try_from(frame.active_index.get()).ok();
+        frame.active_index = pages::active(selection.and_then(|index| {
+            let last = frame.pages.len().checked_sub(1)?;
+            Some(if index > at {
+                index - 1
+            } else {
+                index.min(last)
+            })
+        }));
+        self.inner.pages.save(&session, frame).await?;
+        self.selection_changed(session.id);
+        Ok(PreviewPageCloseResponse {
+            closed: Default::default(),
+        })
+    }
+
+    /// Moves a tab, keeping selection on the same page.
+    pub async fn reorder(
+        &self,
+        request: PreviewPageReorderRequest,
+    ) -> Result<PreviewPageReorderResponse> {
+        let session = self.inner.pages.session(request.session_id).await?;
+        let _held = session.live.lock().await;
+        let mut frame = session.list();
+        let at = pages::index(&frame, &request.page_id)?;
+        let selection = usize::try_from(frame.active_index.get())
+            .ok()
+            .and_then(|index| frame.pages.get(index))
+            .map(|page| page.page_id.clone());
+        let page = frame.pages.remove(at);
+        let target = usize::try_from(request.to_index.get())?.min(frame.pages.len());
+        frame.pages.insert(target, page);
+        let page_ids: Vec<_> = frame
+            .pages
+            .iter()
+            .map(|page| page.page_id.clone())
+            .collect();
+        frame.active_index = pages::active(
+            page_ids
+                .iter()
+                .position(|id| Some(id) == selection.as_ref()),
+        );
+        self.inner.pages.save(&session, frame).await?;
+        Ok(PreviewPageReorderResponse { page_ids })
+    }
+
+    /// Applies a navigation to one page.
+    pub async fn navigate(
+        &self,
+        request: PreviewPageNavigateRequest,
+    ) -> Result<PreviewPageNavigateResponse> {
+        let session = self.inner.pages.session(request.session_id).await?;
+        let mut live = session.live.lock().await;
+        let mut frame = session.list();
+        let at = pages::index(&frame, &request.page_id)?;
+        let url = match &request.to {
+            PreviewNavigationTarget::Address { address } => Some(pages::address(address.as_str())?),
+            _ => None,
+        };
+        let page = self
+            .ensure(&session, &mut live, &frame.pages[at], None, url.is_some())
+            .await?;
+        match request.to {
+            PreviewNavigationTarget::Address { .. } => {
+                page.navigate(url.as_ref().expect("an address").as_str(), "load")
+                    .await?
+            }
+            PreviewNavigationTarget::Back {} => page.history(-1).await?,
+            PreviewNavigationTarget::Forward {} => page.history(1).await?,
+            PreviewNavigationTarget::Reload {} => {
+                page.send("Page.reload", json!({})).await?;
+            }
+        }
+        let tab = &mut frame.pages[at];
+        page.refresh(tab).await?;
+        let answer = PreviewPageNavigateResponse {
+            page_id: request.page_id,
+            address: tab.address.clone(),
+            moved_from: None,
+            back_depth: tab.back_depth,
+            forward_depth: tab.forward_depth,
+        };
+        self.inner.pages.save(&session, frame).await?;
+        Ok(answer)
+    }
+
+    /// Updates the tab's zoom. Main applies the value from the committed frame.
+    pub async fn zoom(
+        &self,
+        request: PreviewPageZoomUpdateRequest,
+    ) -> Result<PreviewPageZoomUpdateResponse> {
+        let session = self.inner.pages.session(request.session_id).await?;
+        let _held = session.live.lock().await;
+        let mut frame = session.list();
+        let at = pages::index(&frame, &request.page_id)?;
+        frame.pages[at].zoom_factor = request.zoom_factor;
+        self.inner.pages.save(&session, frame).await?;
+        Ok(PreviewPageZoomUpdateResponse {
+            page_id: request.page_id,
+            zoom_factor: request.zoom_factor,
+        })
+    }
+
+    /// Restores a released tab while holding the calling session’s command lock.
+    pub(crate) async fn ensure<'a>(
+        &self,
+        session: &Arc<Session>,
+        live: &'a mut LivePages,
+        tab: &PreviewPage,
+        pin: Option<bool>,
+        navigating: bool,
+    ) -> Result<&'a Page> {
+        let id = &tab.page_id;
+        let owner = self.inner.relay.link.transport_id();
+        let sandboxed = pin
+            .or_else(|| live.get(id).map(|page| page.sandboxed))
+            .unwrap_or_else(|| self.inner.browsers.sandboxed());
+        let background = if owner.is_none() {
+            Some(
+                self.inner
+                    .browsers
+                    .connection(sandboxed, Some(session.id))
+                    .await?,
+            )
+        } else {
+            None
+        };
+        let request = PreviewPageRequest {
+            session_id: session.id,
+            page_id: id.clone(),
+        };
+        if let Some(view) = live.get(id)
+            && (view.owner != owner
+                || view.page.connection.closed()
+                || background
+                    .as_ref()
+                    .is_some_and(|connection| !Arc::ptr_eq(connection, &view.page.connection)))
+        {
+            self.dispose(&request, view).await?;
+            live.remove(id);
+        }
+        if !live.contains_key(id) {
+            let (page, rejoined) = if let Some(owner) = owner {
+                self.desktop(owner).await?;
+                self.inner.relay.open(owner, &request).await?
+            } else {
+                let connection = background.expect("a background browser");
+                let reply = connection
+                    .call(None, "Target.createTarget", json!({"url":"about:blank"}))
+                    .await?;
+                let target = field(&reply, "targetId")?.to_owned();
+                (connection.attach(target).await?, false)
+            };
+            page.own_downloads(session);
+            self.tool_events(session, &page).await?;
+            self.observe(session, id, &page);
+            live.insert(
+                id.clone(),
+                LivePage {
+                    page,
+                    owner,
+                    sandboxed,
+                    touched: Instant::now(),
+                },
+            );
+            if owner.is_none() {
+                self.inner.release.wake();
+            }
+            if !navigating && !rejoined && tab.address.as_str() != "about:blank" {
+                let url = pages::address(tab.address.as_str())?;
+                live[id].page.navigate(url.as_str(), "load").await?;
+            }
+        }
+        let view = live.get_mut(id).ok_or(Refusal::NoPage)?;
+        view.touched = Instant::now();
+        Ok(&view.page)
+    }
+
+    /// Closes a live target only through the host it came from.
+    pub(crate) async fn dispose(
+        &self,
+        request: &PreviewPageRequest,
+        view: &LivePage,
+    ) -> Result<()> {
+        if let Some(owner) = view.owner {
+            if Some(owner) == self.inner.relay.link.transport_id() {
+                self.inner.relay.close(request).await?;
+            }
+        } else if !view.page.connection.closed() {
+            view.page
+                .connection
+                .call(
+                    None,
+                    "Target.closeTarget",
+                    json!({"targetId":view.page.target}),
+                )
+                .await?;
+        }
+        Ok(())
+    }
+
+    fn observe(&self, session: &Arc<Session>, id: &PreviewPageId, page: &Page) {
+        let runtime = Arc::downgrade(&self.inner);
+        let session = Arc::downgrade(session);
+        let id = id.clone();
+        let target = page.target.clone();
+        let mut changes = page.changes();
+        tokio::spawn(async move {
+            while changes.changed().await.is_ok() {
+                let (Some(runtime), Some(session)) = (runtime.upgrade(), session.upgrade()) else {
+                    break;
+                };
+                let live = session.live.lock().await;
+                let Some(view) = live.get(&id).filter(|view| view.page.target == target) else {
+                    break;
+                };
+                changes.borrow_and_update();
+                let mut frame = session.list();
+                let Ok(at) = pages::index(&frame, &id) else {
+                    break;
+                };
+                if let Err(error) = view.page.refresh(&mut frame.pages[at]).await {
+                    tracing::debug!(error = error.as_ref(), "Couldn't read the changed page");
+                    continue;
+                }
+                if let Err(error) =
+                    async { runtime.pages.visit(view.page.origins().await?).await }.await
+                {
+                    tracing::warn!(error = error.as_ref(), "Couldn't keep the page's site list");
+                }
+                if frame != session.list()
+                    && let Err(error) = runtime.pages.save(&session, frame).await
+                {
+                    tracing::warn!(
+                        error = error.as_ref(),
+                        "Couldn't keep a Preview page change"
+                    );
+                }
+            }
+        });
+    }
+}
+
+struct RunPage<L> {
+    browser: Browser<L>,
+    session: SessionId,
+    id: PreviewPageId,
+    sandboxed: bool,
+}
+
+impl<L: PageLink + 'static> WorkflowBrowser for Browser<L> {
+    fn sandboxed_by_default(&self) -> bool {
+        self.inner.browsers.sandboxed()
+    }
+
+    fn page(
+        &self,
+        session: SessionId,
+        run: WorkflowRunId,
+        sandboxed: bool,
+    ) -> Arc<dyn WorkflowPage> {
+        Arc::new(RunPage {
+            browser: self.clone(),
+            session,
+            id: PreviewPageId::new(format!("workflow-{run}")).expect("a run id"),
+            sandboxed,
+        })
+    }
+}
+
+impl<L: PageLink + 'static> RunPage<L> {
+    async fn with<T>(&self, operation: impl AsyncFnOnce(&Page) -> Result<T>) -> Result<T> {
+        let session = self.browser.inner.pages.session(self.session).await?;
+        let mut live = session.live.lock().await;
+        let frame = session.list();
+        let at = pages::index(&frame, &self.id)
+            .or_else(|_| usize::try_from(frame.active_index.get()))?;
+        let page = self
+            .browser
+            .ensure(
+                &session,
+                &mut live,
+                &frame.pages[at],
+                Some(self.sandboxed),
+                false,
+            )
+            .await?;
+        operation(page).await
+    }
+}
+
+impl<L: PageLink + 'static> WorkflowPage for RunPage<L> {
+    fn open<'a>(&'a self, url: &'a str, wait: &'a str) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.browser
+                .load(
+                    self.session,
+                    self.id.clone(),
+                    pages::address(url)?,
+                    wait,
+                    Some(self.sandboxed),
+                )
+                .await?;
+            Ok(())
+        })
+    }
+
+    fn extract<'a>(
+        &'a self,
+        selector: &'a str,
+        fields: &'a Map<String, Value>,
+    ) -> BoxFuture<'a, Result<Vec<Value>>> {
+        Box::pin(async move {
+            self.with(async |page| page.extract(selector, fields).await)
+                .await
+        })
+    }
+
+    fn screenshot(&self, full: bool) -> BoxFuture<'_, Result<Vec<u8>>> {
+        Box::pin(async move { self.with(async |page| page.screenshot(full).await).await })
+    }
+
+    fn act<'a>(&'a self, selector: &'a str, action: PageAction<'a>) -> BoxFuture<'a, Result<()>> {
+        Box::pin(async move {
+            self.with(async move |page| page.act(selector, action).await)
+                .await
+        })
+    }
+}

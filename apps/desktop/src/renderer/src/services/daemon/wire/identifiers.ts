@@ -8,6 +8,7 @@
 // checks the whole request against its contract before it leaves, so a malformed id is refused
 // there.
 
+import { validateWorkflowRunId, type WorkflowRunId } from "@ai-sidekicks/contracts/workflow/run/id";
 import { validateRunId, type RunId } from "@ai-sidekicks/contracts/run/id";
 import { validateRunState, type RunState } from "@ai-sidekicks/contracts/run/state";
 import { validateSessionId, type SessionId } from "@ai-sidekicks/contracts/session/id";
@@ -16,6 +17,11 @@ import { validateWorkspaceId, type WorkspaceId } from "@ai-sidekicks/contracts/r
 /** The session identifier the wire admits, or `undefined` where it admits none. */
 export function readSessionId(value: string): SessionId | undefined {
   return validateSessionId(value) ? value : undefined;
+}
+
+/** The workflow run a typed verb can address directly. */
+export function readWorkflowRunId(value: string): WorkflowRunId | undefined {
+  return validateWorkflowRunId(value) ? value : undefined;
 }
 
 /** The run identifier the wire admits, or `undefined` where it admits none. */

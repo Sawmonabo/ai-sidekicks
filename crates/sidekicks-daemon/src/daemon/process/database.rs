@@ -549,6 +549,14 @@ fn session_projection_statements(
     daemon_started_at: &WireInstant,
 ) -> Result<Vec<WriteStatement>, ProjectionError> {
     let mut statements = directory_statements_for(&DirectoryEvent::from(envelope))?;
+    if envelope.event_type()
+        == sidekicks_contracts::event::registry::SessionEventType::SessionCreated
+    {
+        statements.push(sidekicks_session::budget::limits::initial_limits(
+            envelope.session_id(),
+            envelope.occurred_at.as_str(),
+        ));
+    }
     statements.extend(agents_projection_statements(envelope)?);
     statements.extend(sidekicks_provider::cloud::projection::cloud_statement(
         envelope,

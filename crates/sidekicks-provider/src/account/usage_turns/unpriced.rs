@@ -33,7 +33,7 @@ use crate::account::registry::StoredValueRefused;
 const SELECT_UNPRICED_KEYS_SQL: &str = "
   SELECT DISTINCT provider, account_id, model_id, speed, processing_region
     FROM provider_account_usage_turns
-   WHERE cost_usd_micros IS NULL";
+   WHERE cost_usd_micros IS NULL AND (billing_turn_id IS NULL OR is_held=1)";
 
 // One key's rows with no figure that are held or that another daemon start wrote, a rebuilt row's
 // NULL start among them, in request order; `IS` matches a NULL selector as a value.
@@ -44,7 +44,7 @@ const UNPRICED_ROWS_SQL: &str = "
     FROM provider_account_usage_turns
    WHERE cost_usd_micros IS NULL AND provider = @provider AND account_id = @account_id
      AND model_id IS @model_id AND speed IS @speed AND processing_region IS @processing_region
-     AND (is_held = 1 OR daemon_started_at IS NOT @daemon_started_at)";
+     AND (is_held = 1 OR (billing_turn_id IS NULL AND daemon_started_at IS NOT @daemon_started_at))";
 
 // A handed-over request's rows still unpriced; a row a removal took is simply not there.
 const MARK_HELD_SQL: &str = "

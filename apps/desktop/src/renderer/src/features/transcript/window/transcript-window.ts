@@ -177,6 +177,8 @@ class WindowAccumulation {
     (systemMessage) => systemMessage,
   );
   readonly #childRunIndex = new ChildRunIndex();
+  readonly #questions = new Map<string, number>();
+  readonly #queuedAnswers = new Map<string, number>();
   readonly #workflowStarts = new Map<string, number>();
   readonly #callOpenings = new Map<string, number>();
   readonly #replyIndex = new ReplyIndex();
@@ -297,6 +299,7 @@ class WindowAccumulation {
     projected: ProjectedTranscriptRow,
     messageContext: SystemMessageContext,
   ): string | undefined {
+    this.#pairQuestion(projected);
     const row = this.#pairWorkflow(this.#pairCommand(projected));
     const systemMessage = this.#classifier.classify(row, messageContext);
     // The group is decided here, before anything is drawn, so every stage and the window cap read
@@ -313,6 +316,48 @@ class WindowAccumulation {
       this.#growingSupersededRowIds.add(row.id);
     }
     return parentKey;
+  }
+
+  // The transcript window owns these indexes. A withdrawn pending answer reopens the
+  // question, while admission keeps the mark beside the original option.
+  #pairQuestion(row: ProjectedTranscriptRow): void {
+    if (row.type === "question.asked") {
+      const payload = projectedPayload(row);
+      const id = payload["questionId"];
+      if (payload["isAgentWaiting"] === false && typeof id === "string")
+        this.#questions.set(id, this.#rows.length);
+      return;
+    }
+    if (this.#questions.size === 0) return;
+    const payload = projectedPayload(row);
+    const item = payload["queueItemId"];
+    if (typeof item !== "string") return;
+    if (row.type === "user.message.sent") {
+      const id = payload["answersQuestionId"];
+      const text = payload["message"];
+      const index = typeof id === "string" ? this.#questions.get(id) : undefined;
+      const asked = index === undefined ? undefined : this.#rows.at(index);
+      if (asked === undefined || index === undefined || typeof text !== "string") return;
+      this.#queuedAnswers.set(item, index);
+      const split = text.indexOf("\n\n");
+      this.#rows.set(index, {
+        ...asked,
+        questionChoice: split === -1 ? text : text.slice(split + 2),
+      });
+    } else if (
+      row.type === "agent.queueItem.canceled" ||
+      row.type === "agent.queueItem.superseded"
+    ) {
+      const index = this.#queuedAnswers.get(item);
+      this.#queuedAnswers.delete(item);
+      if (index !== undefined) {
+        const asked = this.#rows.at(index);
+        if (asked !== undefined) {
+          const { questionChoice: _answer, ...rest } = asked;
+          this.#rows.set(index, rest);
+        }
+      }
+    }
   }
 
   // Only an automatic post replaces the progress row. An explicit request to post the same

@@ -61,6 +61,13 @@ impl AgentToolServerRoute {
                     .to_string()
                     .len()
             })
+            .chain(entries.browser.iter().flat_map(|group| {
+                group.builtins().iter().map(|tool| {
+                    serde_json::to_vec(&tool.input_schema)
+                        .expect("a browser schema is a JSON object")
+                        .len()
+                })
+            }))
             .max()
             .unwrap_or_default();
         Self {
@@ -89,6 +96,18 @@ impl AgentToolServerRoute {
                 .expect("agent descriptions are text")
                 .len()
         });
+        let schema_bound_bytes =
+            spawn
+                .bridge
+                .workflow
+                .as_ref()
+                .map_or(self.schema_bound_bytes, |tool| {
+                    let size = serde_json::to_vec(&tool.input_schema)
+                        .expect("a JSON object writes")
+                        .len();
+                    self.schema_bound_bytes
+                        .max(size + SCHEMA_BOUND_MARGIN_BYTES)
+                });
         let mut entries = Vec::with_capacity(server_names.len());
         let mut servers = Vec::with_capacity(server_names.len());
         for server_name in server_names {
@@ -105,7 +124,7 @@ impl AgentToolServerRoute {
                     AUTHORIZATION_HEADER.to_owned(),
                     (*token.header_value()).clone(),
                 )],
-                tool_input_schema_max_bytes: self.schema_bound_bytes + listing_bytes,
+                tool_input_schema_max_bytes: schema_bound_bytes + listing_bytes,
             });
             servers.push((*server_name, token));
         }
@@ -116,7 +135,10 @@ impl AgentToolServerRoute {
 impl ToolServerRoute for AgentToolServerRoute {
     fn open(&self, spawn: ToolServerSpawn, server_names: &[&'static str]) -> OpenedToolServerRoute {
         let (entries, guard) = self.open_entry(spawn, server_names);
-        OpenedToolServerRoute::new(entries, Box::new(guard))
+        let browser = guard.browser();
+        let mut opened = OpenedToolServerRoute::new(entries, Box::new(guard));
+        opened.browser = browser;
+        opened
     }
 
     fn adopt(
@@ -130,7 +152,10 @@ impl ToolServerRoute for AgentToolServerRoute {
             .entries
             .adopt(session_id, conversation, Arc::clone(&self.key));
         // The adoption goes first, so it never answers through an entry already let go.
-        OpenedToolServerRoute::new(entries, Box::new((adoption, guard)))
+        let browser = guard.browser();
+        let mut opened = OpenedToolServerRoute::new(entries, Box::new((adoption, guard)));
+        opened.browser = browser;
+        opened
     }
 
     fn has_moved_for(&self, session_id: SessionId) -> bool {

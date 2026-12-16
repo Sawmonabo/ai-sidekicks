@@ -45,6 +45,7 @@ function fakeDaemonClient() {
         }),
     ),
     cancelStream: vi.fn<(addonStreamId: number) => void>(),
+    answerDaemonRequests: vi.fn(),
     openShellInput: vi.fn(() => {
       throw new Error("No case of the helper's calls and streams types into a shell.");
     }),

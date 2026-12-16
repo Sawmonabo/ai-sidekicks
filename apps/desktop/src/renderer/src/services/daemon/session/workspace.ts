@@ -8,6 +8,9 @@ import { heldIdAsWireId } from "../wire/identifiers.js";
 import { callDaemon, type DaemonCallOptions, type DaemonReply } from "../reply.js";
 import { type PlatformBridge } from "#renderer/services/platform/bridge.js";
 
+/** What the inspector's act says when the session is bound to no workspace. */
+export const NO_INSPECTED_CHECKOUT_SENTENCE = "This session has no workspace to inspect.";
+
 /** The checkout the inspector opens on. */
 export type InspectedCheckout = PaneAddressOf<"inspector">["entity"];
 

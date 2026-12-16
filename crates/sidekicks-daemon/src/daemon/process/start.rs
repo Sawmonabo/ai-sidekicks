@@ -68,7 +68,9 @@ use crate::daemon::process::method_inputs::error::MethodInputsError;
 use crate::daemon::process::method_inputs::wire_forms::device_id_of;
 use crate::daemon::process::method_inputs::{MethodInputsStart, register_method_inputs};
 use crate::daemon::process::method_tables::gate_chain;
-use crate::daemon::process::providers::pricing::{PricingStart, build_pricing};
+use crate::daemon::process::providers::pricing::{
+    PricingStart, build_pricing, register_telemetry_target,
+};
 use crate::daemon::process::providers::stored_rows::apply_stored_rows;
 use crate::daemon::process::providers::{
     ProviderStart, build_providers, hydrate_capabilities, register_providers,
@@ -409,6 +411,10 @@ impl DaemonProcess {
                 keychain_turn: secret_items.keychain_turn(),
             },
         );
+        if let Some(listener) = &tool_server_listener {
+            register_telemetry_target(&providers, listener.port())
+                .map_err(DaemonStartError::ToolServer)?;
+        }
         let backups = Backups::new(BackupDeps {
             writer: Arc::clone(&writer),
             event_log: Arc::clone(&event_log),
@@ -480,8 +486,10 @@ impl DaemonProcess {
             .register(session_messages as _)
             .map_err(MethodInputsError::from)?;
         let in_flight: Arc<OnceLock<Arc<InFlightMutations>>> = Arc::default();
+        let page_host = Arc::default();
         let inputs = register_method_inputs(
             &mut builder,
+            Arc::clone(&page_host),
             MethodInputsStart {
                 database: self
                     .database
@@ -596,6 +604,11 @@ impl DaemonProcess {
         let offered_session_tools = Arc::clone(&inputs.offered_session_tools);
         // Before the socket and the recovery pass, whose resumes are the first spawns.
         self.tool_server = register_tool_server(ToolServerStart {
+            browser: inputs.browser,
+            settings: settings
+                .watch()
+                .await
+                .map_err(DaemonStartError::BrowserSettings)?,
             bridge: Arc::new(AgentBridge {
                 queue: Arc::downgrade(&session.queue),
                 interventions: Arc::downgrade(&session.interventions),
@@ -673,7 +686,7 @@ impl DaemonProcess {
                 process_state: Arc::clone(&self.process_state),
                 shells: inputs.shells,
             }),
-            page_host: Arc::default(),
+            page_host,
         };
         self.gateway = Some(
             bind_socket(

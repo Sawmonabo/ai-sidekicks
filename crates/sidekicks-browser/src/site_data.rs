@@ -1,1 +1,534 @@
-//! Site data: list, clear, forget, the sign-in page, and the login carry between hosts.
+//! Preview's origin index, registrable-domain clears and the handoff between app-owned profiles.
+
+mod storage;
+
+use std::borrow::Cow;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use sidekicks_contracts::browser::{
+    BrowserCookieClearResponse, BrowserSiteData, BrowserSiteDataClearResponse,
+    BrowserSiteDataForgetResponse, BrowserSiteDataListResponse, BrowserSiteRequest,
+    BrowserSiteSignInResponse, SiteOrigin,
+};
+use sidekicks_contracts::preview::page::{PreviewAddress, PreviewPageId};
+use sidekicks_contracts::preview::page_host::{
+    PreviewCookie, PreviewPageCookieClear, PreviewPageCookieClearRequest, PreviewPageCookieList,
+    PreviewPageCookieListRequest, PreviewPageCookieUpdate, PreviewPageCookieUpdateRequest,
+    PreviewPageSiteDataCarryResponse, PreviewPageSiteDataClear, PreviewPageSiteDataClearRequest,
+    PreviewSignInPageOpen, PreviewSignInPageOpenRequest, PreviewSiteDomain,
+};
+use sidekicks_contracts::wire::instant::WireInstant;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_contracts::wire::list::BoundedVec;
+use sidekicks_store::database::connection::read_pool::ReadLength;
+use sidekicks_store::database::statement::{StatementBindings, WriteStatement, text_binding};
+use tokio::sync::Mutex;
+use url::Url;
+
+use crate::cdp::{Connection, Page, Result, field};
+use crate::host::Browser;
+use crate::page_link::PageLink;
+use crate::pages::Store;
+
+/// The transport whose profile is current and the sign-ins outside the tab list.
+#[derive(Default)]
+pub(crate) struct SiteData {
+    owner: Mutex<Option<u64>>,
+    sign_ins: Mutex<HashMap<PreviewPageId, Page>>,
+}
+
+fn domain(host: &str) -> &str {
+    let host = host.trim_start_matches('.');
+    psl::domain_str(host).unwrap_or(host)
+}
+
+fn site(origin: &SiteOrigin) -> Result<String> {
+    let url = Url::parse(origin.as_str())?;
+    Ok(domain(url.host_str().ok_or("Missing site host.")?).to_owned())
+}
+
+async fn cookies(connection: &Connection) -> Result<Vec<Value>> {
+    let mut reply = connection
+        .call(None, "Storage.getCookies", json!({}))
+        .await?;
+    let Value::Array(cookies) = reply["cookies"].take() else {
+        return Err("Missing browser cookies.".into());
+    };
+    Ok(cookies)
+}
+
+async fn write(connection: &Connection, mut cookies: Vec<Value>) -> Result<()> {
+    for cookie in &mut cookies {
+        if let Some(fields) = cookie.as_object_mut() {
+            fields.retain(|key, _| {
+                matches!(
+                    key.as_str(),
+                    "name"
+                        | "value"
+                        | "domain"
+                        | "path"
+                        | "expires"
+                        | "httpOnly"
+                        | "secure"
+                        | "sameSite"
+                        | "priority"
+                        | "sameParty"
+                        | "sourceScheme"
+                        | "sourcePort"
+                        | "partitionKey"
+                )
+            });
+            if fields
+                .get("expires")
+                .and_then(Value::as_f64)
+                .is_some_and(|expires| expires < 0.0)
+            {
+                fields.remove("expires");
+            }
+        }
+    }
+    if !cookies.is_empty() {
+        connection
+            .call(None, "Storage.setCookies", json!({"cookies":cookies}))
+            .await?;
+    }
+    Ok(())
+}
+
+/// Copies cookies and origin storage at a sandbox-mode handoff.
+pub(crate) async fn carry(
+    source: &Arc<Connection>,
+    target: &Arc<Connection>,
+    store: &Store,
+) -> Result<()> {
+    write(target, cookies(source).await?).await?;
+    storage::between_modes(source, target, store).await
+}
+
+fn for_main(mut cookie: Value) -> Result<PreviewCookie> {
+    if cookie["sameSite"].is_null() {
+        cookie["sameSite"] = "Lax".into();
+    }
+    let fields = cookie.as_object_mut().ok_or("Invalid cookie record.")?;
+    fields.retain(|key, _| {
+        matches!(
+            key.as_str(),
+            "name" | "value" | "domain" | "path" | "expires" | "httpOnly" | "secure" | "sameSite"
+        )
+    });
+    Ok(serde_json::from_value(cookie)?)
+}
+
+#[derive(Serialize, Deserialize)]
+enum Clear {
+    Cookies { domain: PreviewSiteDomain },
+    Forget { origins: Vec<PreviewAddress> },
+    All,
+}
+
+type Visits = Vec<(SiteOrigin, WireInstant)>;
+
+impl Store {
+    /// Keeps the latest visit to each origin without storing page paths or queries.
+    pub(crate) async fn visit(&self, origins: Vec<String>) -> Result<()> {
+        if origins.is_empty() {
+            return Ok(());
+        }
+        self.writer
+            .write(vec![WriteStatement {
+                sql: Cow::Borrowed(
+                    "INSERT INTO preview_origins(origin,visited_at)
+                SELECT value,@at FROM json_each(@origins) WHERE true
+                ON CONFLICT(origin) DO UPDATE SET visited_at=excluded.visited_at",
+                ),
+                bindings: StatementBindings::Named(vec![
+                    text_binding("@at", WireInstant::now().as_str()),
+                    text_binding("@origins", &serde_json::to_string(&origins)?),
+                ]),
+                expected_row_count: None,
+            }])
+            .await?;
+        Ok(())
+    }
+
+    async fn visits(&self) -> Result<Visits> {
+        self.pool
+            .read(ReadLength::Short, |connection| -> Result<_> {
+                let mut statement = connection.prepare(
+                    "SELECT origin,visited_at FROM preview_origins ORDER BY visited_at DESC",
+                )?;
+                let mut rows = statement.query([])?;
+                let mut visits = Vec::new();
+                while let Some(row) = rows.next()? {
+                    visits.push((
+                        SiteOrigin::new(row.get(0)?).ok_or("Invalid saved origin.")?,
+                        WireInstant::try_from(row.get::<_, String>(1)?)?,
+                    ));
+                }
+                Ok(visits)
+            })
+            .await
+    }
+
+    async fn remember_clear(&self, clear: &Clear) -> Result<()> {
+        let mut statements = Vec::new();
+        if matches!(clear, Clear::All) {
+            statements.push(delete("DELETE FROM preview_pending_clears"));
+        }
+        statements.push(WriteStatement {
+            sql: Cow::Borrowed(
+                "INSERT OR IGNORE INTO preview_pending_clears(clear_json) VALUES(@clear)",
+            ),
+            bindings: StatementBindings::Named(vec![text_binding(
+                "@clear",
+                &serde_json::to_string(clear)?,
+            )]),
+            expected_row_count: None,
+        });
+        self.writer.write(statements).await?;
+        Ok(())
+    }
+
+    async fn pending(&self) -> Result<Vec<Clear>> {
+        self.pool
+            .read(ReadLength::Short, |connection| -> Result<_> {
+                let mut statement = connection
+                    .prepare("SELECT clear_json FROM preview_pending_clears ORDER BY rowid")?;
+                let mut rows = statement.query([])?;
+                let mut pending = Vec::new();
+                while let Some(row) = rows.next()? {
+                    pending.push(serde_json::from_str(&row.get::<_, String>(0)?)?);
+                }
+                Ok(pending)
+            })
+            .await
+    }
+}
+
+fn delete(sql: &'static str) -> WriteStatement {
+    WriteStatement {
+        sql: Cow::Borrowed(sql),
+        bindings: StatementBindings::Named(Vec::new()),
+        expected_row_count: None,
+    }
+}
+
+impl<L: PageLink + 'static> Browser<L> {
+    /// Replays clears before giving a new desktop access to the shared profile.
+    pub(crate) async fn desktop(&self, owner: u64) -> Result<()> {
+        let mut previous = self.inner.data.owner.lock().await;
+        if *previous == Some(owner) {
+            return Ok(());
+        }
+        let pending = self.inner.pages.pending().await?;
+        for clear in &pending {
+            self.clear_desktop(clear).await?;
+        }
+        if !pending.is_empty() {
+            self.inner
+                .pages
+                .writer
+                .write(vec![delete("DELETE FROM preview_pending_clears")])
+                .await?;
+        }
+        if let Some(connection) = self.inner.browsers.primary().await? {
+            let (partitioned, cookies): (Vec<_>, Vec<_>) = cookies(&connection)
+                .await?
+                .into_iter()
+                .partition(|cookie| !cookie["partitionKey"].is_null());
+            let cookies = cookies
+                .into_iter()
+                .map(for_main)
+                .collect::<Result<Vec<_>>>()?;
+            if !cookies.is_empty() {
+                self.inner
+                    .relay
+                    .link
+                    .call::<PreviewPageCookieUpdate>(&PreviewPageCookieUpdateRequest { cookies })
+                    .await?;
+            }
+            storage::desktop(self, owner, &connection, true, partitioned).await?;
+        }
+        *previous = Some(owner);
+        Ok(())
+    }
+
+    async fn clear_desktop(&self, clear: &Clear) -> Result<()> {
+        let link = &self.inner.relay.link;
+        match clear {
+            Clear::Cookies { domain } => {
+                link.call::<PreviewPageCookieClear>(&PreviewPageCookieClearRequest {
+                    domain: domain.clone(),
+                })
+                .await?;
+            }
+            Clear::Forget { origins } => {
+                let origins = BoundedVec::new(origins.clone()).ok_or("Missing origins.")?;
+                link.call::<PreviewPageSiteDataClear>(&PreviewPageSiteDataClearRequest {
+                    origins: Some(origins),
+                })
+                .await?;
+            }
+            Clear::All => {
+                link.call::<PreviewPageSiteDataClear>(&PreviewPageSiteDataClearRequest {
+                    origins: None,
+                })
+                .await?;
+            }
+        }
+        Ok(())
+    }
+
+    async fn desktop_cookies(&self) -> Result<Vec<PreviewCookie>> {
+        Ok(self
+            .inner
+            .relay
+            .link
+            .call::<PreviewPageCookieList>(&PreviewPageCookieListRequest { domain: None })
+            .await?
+            .cookies)
+    }
+
+    /// Copies the desktop's session cookies before its debugger link closes.
+    pub async fn carry(&self) -> Result<PreviewPageSiteDataCarryResponse> {
+        let _held = self.inner.data.owner.lock().await;
+        let cookies = self.desktop_cookies().await?;
+        let owner = self
+            .inner
+            .relay
+            .link
+            .transport_id()
+            .ok_or("The desktop closed.")?;
+        let primary = self.inner.browsers.primary().await?;
+        if !cookies.is_empty() || primary.is_some() || !self.inner.pages.visits().await?.is_empty()
+        {
+            let connection = if let Some(primary) = primary {
+                primary
+            } else {
+                self.inner
+                    .browsers
+                    .connection(self.inner.browsers.sandboxed(), None)
+                    .await?
+            };
+            connection
+                .call(None, "Storage.clearCookies", json!({}))
+                .await?;
+            write(
+                &connection,
+                cookies
+                    .iter()
+                    .map(serde_json::to_value)
+                    .collect::<std::result::Result<_, _>>()?,
+            )
+            .await?;
+            storage::desktop(self, owner, &connection, false, Vec::new()).await?;
+        }
+        Ok(PreviewPageSiteDataCarryResponse {
+            carried: Default::default(),
+        })
+    }
+
+    async fn clear_sites(&self, origin: Option<&SiteOrigin>, cookies_only: bool) -> Result<()> {
+        let _held = self.inner.data.owner.lock().await;
+        let domain = origin.map(site).transpose()?;
+        let mut origins = Vec::new();
+        for (visited, _) in self.inner.pages.visits().await? {
+            if domain.is_none() || domain.as_ref() == Some(&site(&visited)?) {
+                origins.push(visited.as_str().to_owned());
+            }
+        }
+        if let Some(origin) = origin
+            && !origins.iter().any(|value| value == origin.as_str())
+        {
+            origins.push(origin.as_str().to_owned());
+        }
+        let clear = if let Some(domain) = &domain {
+            if cookies_only {
+                Clear::Cookies {
+                    domain: PreviewSiteDomain::new(domain.clone()).ok_or("Invalid site domain.")?,
+                }
+            } else {
+                Clear::Forget {
+                    origins: origins
+                        .iter()
+                        .cloned()
+                        .filter_map(PreviewAddress::new)
+                        .collect(),
+                }
+            }
+        } else {
+            Clear::All
+        };
+        if self.inner.relay.link.transport_id().is_some() {
+            self.clear_desktop(&clear).await?;
+        } else {
+            self.inner.pages.remember_clear(&clear).await?;
+        }
+        for connection in self.inner.browsers.profiles().await? {
+            if let Some(site) = &domain {
+                let mut expired = Vec::new();
+                for mut cookie in cookies(&connection).await? {
+                    if self::domain(field(&cookie, "domain")?) == site {
+                        cookie["expires"] = 0.into();
+                        expired.push(cookie);
+                    }
+                }
+                write(&connection, expired).await?;
+            } else {
+                connection
+                    .call(None, "Storage.clearCookies", json!({}))
+                    .await?;
+            }
+            if !cookies_only {
+                for origin in &origins {
+                    connection
+                        .call(
+                            None,
+                            "Storage.clearDataForOrigin",
+                            json!({"origin":origin,"storageTypes":"all"}),
+                        )
+                        .await?;
+                }
+            }
+        }
+        if !cookies_only {
+            self.inner.pages.writer.write(vec![WriteStatement{
+                sql:Cow::Borrowed("DELETE FROM preview_origins WHERE origin IN (SELECT value FROM json_each(@origins))"),
+                bindings:StatementBindings::Named(vec![text_binding("@origins",&serde_json::to_string(&origins)?)]),
+                expected_row_count:None,
+            }]).await?;
+        }
+        Ok(())
+    }
+
+    /// Clears just the site's cookies, including cookies on its parent domain.
+    pub async fn clear_cookies(
+        &self,
+        request: BrowserSiteRequest,
+    ) -> Result<BrowserCookieClearResponse> {
+        self.clear_sites(Some(&request.origin), true).await?;
+        Ok(BrowserCookieClearResponse {
+            origin: request.origin,
+            cleared: Default::default(),
+        })
+    }
+
+    /// Clears one registrable domain's data on both hosts.
+    pub async fn forget(
+        &self,
+        request: BrowserSiteRequest,
+    ) -> Result<BrowserSiteDataForgetResponse> {
+        self.clear_sites(Some(&request.origin), false).await?;
+        Ok(BrowserSiteDataForgetResponse {
+            origin: request.origin,
+            forgotten: Default::default(),
+        })
+    }
+
+    /// Clears the machine's entire Preview site data set.
+    pub async fn clear(&self) -> Result<BrowserSiteDataClearResponse> {
+        self.clear_sites(None, false).await?;
+        Ok(BrowserSiteDataClearResponse {
+            cleared: Default::default(),
+        })
+    }
+
+    /// Lists origins that retain data, grouped by registrable domain.
+    pub async fn sites(&self) -> Result<BrowserSiteDataListResponse> {
+        let owner = self.inner.relay.link.transport_id();
+        let mut by_domain = BTreeMap::<String, BrowserSiteData>::new();
+        let mut inspector = None;
+        let cookies = if let Some(owner) = owner {
+            self.desktop(owner).await?;
+            self.desktop_cookies()
+                .await?
+                .iter()
+                .map(serde_json::to_value)
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        } else if let Some(connection) = self.inner.browsers.primary().await? {
+            let cookies = cookies(&connection).await?;
+            inspector = Some(connection);
+            cookies
+        } else {
+            Vec::new()
+        };
+        let visits = self.inner.pages.visits().await?;
+        let sizes = storage::usage(self, &visits, owner, inspector.as_ref()).await?;
+        for ((origin, last_used_at), bytes) in visits.into_iter().zip(sizes) {
+            let entry = by_domain.entry(site(&origin)?).or_insert(BrowserSiteData {
+                origin,
+                size_bytes: SafeInt::ZERO,
+                last_used_at,
+                has_cookies: false,
+            });
+            entry.size_bytes = SafeInt::new(entry.size_bytes.get().saturating_add(bytes))
+                .ok_or("Site data is too large.")?;
+        }
+        for cookie in cookies {
+            let host = field(&cookie, "domain")?.trim_start_matches('.');
+            let scheme = if cookie["secure"] == true {
+                "https"
+            } else {
+                "http"
+            };
+            if let Some(origin) = SiteOrigin::new(format!("{scheme}://{host}")) {
+                by_domain
+                    .entry(domain(host).to_owned())
+                    .or_insert_with(|| BrowserSiteData {
+                        origin,
+                        size_bytes: SafeInt::ZERO,
+                        last_used_at: WireInstant::now(),
+                        has_cookies: true,
+                    })
+                    .has_cookies = true;
+            }
+        }
+        let sites = by_domain
+            .into_values()
+            .filter(|entry| entry.has_cookies || entry.size_bytes != SafeInt::ZERO)
+            .collect();
+        Ok(BrowserSiteDataListResponse { sites })
+    }
+
+    /// Opens a sign-in page on the shared profile, outside any session.
+    pub async fn sign_in(&self, request: BrowserSiteRequest) -> Result<BrowserSiteSignInResponse> {
+        let page_id = PreviewPageId::new(uuid::Uuid::now_v7().to_string()).expect("a page UUID");
+        self.inner
+            .pages
+            .visit(vec![request.origin.as_str().to_owned()])
+            .await?;
+        if let Some(owner) = self.inner.relay.link.transport_id() {
+            self.desktop(owner).await?;
+            self.inner
+                .relay
+                .link
+                .call::<PreviewSignInPageOpen>(&PreviewSignInPageOpenRequest {
+                    page_id: page_id.clone(),
+                    origin: request.origin,
+                })
+                .await?;
+        } else {
+            let connection = self
+                .inner
+                .browsers
+                .connection(self.inner.browsers.sandboxed(), None)
+                .await?;
+            let target = connection
+                .call(None, "Target.createTarget", json!({"url":request.origin}))
+                .await?;
+            let page = connection
+                .attach(field(&target, "targetId")?.to_owned())
+                .await?;
+            self.inner
+                .data
+                .sign_ins
+                .lock()
+                .await
+                .insert(page_id.clone(), page);
+        }
+        Ok(BrowserSiteSignInResponse { page_id })
+    }
+}

@@ -70,7 +70,22 @@ impl Calls {
 }
 
 impl Active {
-    async fn frame(&self, method: &str, members: &Map<String, Value>) -> Option<End> {
+    async fn fail(self: &Arc<Self>, message: &str) {
+        if self.stopping.is_cancelled() || self.closed.is_cancelled() {
+            return;
+        }
+        *lock(&self.failure) = Some(failure(message));
+        self.stopping.cancel();
+        if let Err(error) = self.send_stop().await {
+            tracing::warn!(%error, "the failed call did not accept a stop");
+        }
+        self.finish(End::Error(failure(message))).await;
+        if let Some(route) = self.route.upgrade() {
+            route.remove(self);
+        }
+    }
+
+    async fn frame(self: &Arc<Self>, method: &str, members: &Map<String, Value>) -> Option<End> {
         match method {
             THREAD_REALTIME_SDP_METHOD => {
                 let answer = read_non_empty_text(members, "sdp")
@@ -82,7 +97,9 @@ impl Active {
                 .call
                 .started(&self.model, voices::minute_rate(&self.model)),
             THREAD_REALTIME_CLOSED_METHOD => {
-                return Some(if self.stopping.is_cancelled() {
+                return Some(if let Some(error) = lock(&self.failure).take() {
+                    End::Error(error)
+                } else if self.stopping.is_cancelled() {
                     End::Stopped
                 } else {
                     End::Closed(read_non_empty_string(members, "reason").map(str::to_owned))
@@ -122,9 +139,10 @@ impl Active {
                 };
                 if let Err(error) = self.call.settled(text.to_owned(), id.as_deref()).await {
                     tracing::error!(%error,"could not store a spoken message");
-                    return Some(End::Error(failure(
-                        "The spoken message could not be saved.",
-                    )));
+                    let active = Arc::clone(self);
+                    self.tasks.spawn(async move {
+                        active.fail("The spoken message could not be saved.").await;
+                    });
                 }
             }
             ITEM_COMPLETED_METHOD | ITEM_STARTED_METHOD | TURN_COMPLETED_METHOD => {
@@ -137,16 +155,20 @@ impl Active {
                         thread_id: self.thread.clone(),
                         text,
                     };
-                    if let Err(error) = self
-                        .connection
-                        .request(THREAD_REALTIME_APPEND_SPEECH_METHOD, &params)
-                        .await
-                    {
-                        tracing::warn!(%error,"could not speak the completed answer");
-                        return Some(End::Error(failure(
-                            "The voice service could not speak the answer.",
-                        )));
-                    }
+                    // The ordinary turn must finish even if the speech service stalls.
+                    let active = Arc::clone(self);
+                    self.tasks.spawn(async move {
+                        let response = tokio::select! {
+                            biased;
+                            _=active.stopping.cancelled()=>return,
+                            _=active.closed.cancelled()=>return,
+                            reply=active.connection.request(THREAD_REALTIME_APPEND_SPEECH_METHOD, &params)=>reply,
+                        };
+                        if let Err(error)=response {
+                            tracing::warn!(%error, "could not speak the completed answer");
+                            active.fail("The voice service could not speak the answer.").await;
+                        }
+                    });
                 }
             }
             _ => {}

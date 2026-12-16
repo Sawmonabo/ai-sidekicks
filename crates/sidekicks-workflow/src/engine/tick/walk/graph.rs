@@ -1,8 +1,10 @@
 //! A run's graph: each node of the pinned version in visiting order, with its main input slots and,
-//! for each main output, the slots it feeds. Tool edges are left out, since a node wired into a
+//! for each main output, the slots it feeds. Tool edges stay separate, since a node wired into a
 //! `tool` input runs only when its agent calls it.
 
 use std::collections::{BTreeSet, HashMap};
+
+use std::sync::Arc;
 
 use fixedbitset::FixedBitSet;
 use petgraph::algo::kosaraju_scc;
@@ -82,6 +84,8 @@ pub(crate) struct RunGraphNode {
 /// A run's graph: its nodes sorted by `(order, id)`, so a node's place is its visiting rank and no
 /// hash order reaches the walk.
 pub(crate) struct RunGraph {
+    /// Source nodes wired into each agent's tool input.
+    pub(crate) tools: Arc<HashMap<WorkflowNodeId, Vec<WorkflowNodeId>>>,
     /// The nodes in visiting order.
     nodes: Vec<RunGraphNode>,
     /// Each node's place by its id.
@@ -164,11 +168,18 @@ impl RunGraph {
             });
             node_handles.push(rules.handles);
         }
+        let mut tools = HashMap::<WorkflowNodeId, Vec<WorkflowNodeId>>::new();
         for edge in edges {
             let is_tool = |handle: &NonEmptyText| {
                 parse_workflow_handle(handle.as_str()).handle_type == WorkflowHandleType::Tool
             };
             if is_tool(&edge.source_handle) || is_tool(&edge.target_handle) {
+                if nodes[&edge.source].disabled != Some(true) {
+                    let sources = tools.entry(edge.target.clone()).or_default();
+                    if !sources.contains(&edge.source) {
+                        sources.push(edge.source.clone());
+                    }
+                }
                 continue;
             }
             let place_of = |node_id: &WorkflowNodeId| {
@@ -218,6 +229,7 @@ impl RunGraph {
             .collect();
         Ok(Self {
             nodes: graph_nodes,
+            tools: Arc::new(tools),
             places,
             trigger,
             forward_feeders,

@@ -201,6 +201,14 @@ CREATE TABLE managed_folder_holds (
 
 CREATE INDEX idx_managed_folder_holds_session ON managed_folder_holds(session_id);
 
+-- A host's tool and date are the same record Settings returns. Review looks it up by
+-- the normalized remote host, and never by a user-provided executable name.
+CREATE TABLE git_hosts (
+  record_json TEXT NOT NULL CHECK (json_valid(record_json)),
+  host TEXT GENERATED ALWAYS AS (json_extract(record_json, '$.host')) STORED
+       COLLATE NOCASE NOT NULL UNIQUE
+) STRICT;
+
 CREATE TABLE workspaces (
   id              TEXT PRIMARY KEY,
   session_id      TEXT NOT NULL,

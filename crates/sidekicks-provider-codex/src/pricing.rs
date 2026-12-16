@@ -1,7 +1,8 @@
 //! What a Codex request costs: its rule, which its live pricing and the repricing of held requests
 //! both call.
 //!
-//! - **A plan sign-in** (a subscription or a token from one) is valued at the standard rates, or
+//! - **A plan sign-in** uses the provider's turn charge. A request with no turn price available
+//!   is valued at the standard rates, or
 //!   its tier's where the row has them: a cache write at the input rate, never long context and no
 //!   region.
 //! - **An API key** takes the long-context rates once the request's input, cache reads and writes
@@ -21,7 +22,7 @@
 use std::path::Path;
 use std::sync::{Arc, LazyLock, Weak};
 
-use sidekicks_contracts::event::usage::UsageCostSource;
+use sidekicks_contracts::event::usage::{UsageBillingTurn, UsageCostSource};
 use sidekicks_contracts::event::version::EVENT_FIELD_MAX_LEN;
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
 use sidekicks_contracts::provider::driver::capabilities::ProviderModel;
@@ -150,7 +151,47 @@ impl CodexRecorderPricing {
         )> = Vec::new();
         let mut priced = Vec::with_capacity(batch.len());
         let mut stamped = Vec::with_capacity(batch.len());
+        let turns = service
+            .dependencies()
+            .exports
+            .turn_costs
+            .get()
+            .filter(|_| service.dependencies().telemetry_target.port().is_some());
+        let mut accounts = std::collections::HashMap::new();
         for mut metered in batch {
+            let account = metered
+                .provider_account_id
+                .as_ref()
+                .unwrap_or(binding_account);
+            if turns.is_some()
+                && let Some(turn) = metered.delta.attributed_turn_id.as_ref()
+                && metered.delta.request.model_id.is_some()
+                && metered.delta.request.web_search_requests.is_none()
+                && let (Some(thread_id), Some(turn_id)) = (
+                    BoundedText::new(metered.delta.thread_id.clone()),
+                    BoundedText::new(turn.clone()),
+                )
+            {
+                let plan = match accounts.get(account) {
+                    Some(plan) => *plan,
+                    None => {
+                        let observed =
+                            self.live
+                                .read_sign_in_kind(account)
+                                .await
+                                .unwrap_or_else(|error| {
+                                    report(error);
+                                    None
+                                });
+                        let plan = is_plan_sign_in(observed) == Some(true);
+                        accounts.insert(account.clone(), plan);
+                        plan
+                    }
+                };
+                if plan {
+                    metered.delta.billing_turn = Some(UsageBillingTurn { thread_id, turn_id });
+                }
+            }
             metered.delta.request.processing_region.clone_from(&region);
             priced.push((
                 metered.session_id,
@@ -170,6 +211,10 @@ impl CodexRecorderPricing {
                     let Some((model_id, delta)) = priced else {
                         continue;
                     };
+                    if let (Some(turn), Some(turns)) = (&delta.billing_turn, turns) {
+                        turns.recorded(turn.clone());
+                        continue;
+                    }
                     let row = LiveUsageRow::new(&recorded, session_id, &delta);
                     match rows_by_model
                         .iter_mut()

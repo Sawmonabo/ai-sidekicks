@@ -28,7 +28,11 @@ import { composeCommandList, filterCommandList, type CommandListEntry } from "..
 import { useProviderCommandEnumeration } from "../hooks/useProviderCommandEnumeration.js";
 import type { ComposerCommandLineHandlers } from "../line-handlers.js";
 import { type ProviderCommandEnumeration } from "../provider/enumeration.js";
-import { readWorkflowCommandLine, WORKFLOW_RUN_COMMAND_PREFILL } from "../workflow/grammar.js";
+import {
+  readWorkflowCommandLine,
+  WORKFLOW_COMMAND_VERBS,
+  WORKFLOW_COMMAND_ROOT,
+} from "../workflow/grammar.js";
 import { WorkflowStartCandidates } from "../workflow/components/WorkflowStartCandidates.js";
 import { CommandListPopover } from "./CommandListPopover.js";
 import { AccountCommand } from "./AccountCommand.js";
@@ -176,7 +180,7 @@ export function CommandChoices(
         return;
       case "console": {
         if (entry.name === "workflow") {
-          draftStore.write(draftKey, WORKFLOW_RUN_COMMAND_PREFILL);
+          draftStore.write(draftKey, "/" + WORKFLOW_COMMAND_ROOT + " ");
           return;
         }
         if (entry.name === "help" || entry.name === "skills") {
@@ -208,12 +212,38 @@ export function CommandChoices(
   };
   const navigation = { region, lineChoice, text, onPick: pick };
   const workflow = readWorkflowCommandLine(text);
-  if (workflow?.status === "run") {
+  if (workflow !== undefined && rest !== "") {
+    if (workflow.rest === "") {
+      const entries = WORKFLOW_COMMAND_VERBS.filter(([verb]) =>
+        verb.startsWith(workflow.typedVerb),
+      ).map(([name, description]) => ({
+        source: "argument" as const,
+        name,
+        key: name,
+        description,
+        text: "/" + WORKFLOW_COMMAND_ROOT + " " + name + (name === "list" ? "" : " "),
+      }));
+      return (
+        <CommandListPopover
+          {...navigation}
+          entries={entries}
+          onPick={(entry, completeOnly) => {
+            if (entry.source !== "argument") return;
+            draftStore.write(draftKey, entry.text);
+            if (entry.name === "list" && !completeOnly) void sendLine();
+          }}
+        >
+          {null}
+        </CommandListPopover>
+      );
+    }
+    if (workflow.verb === undefined || !workflow.namesWorkflow) return null;
     return (
       <WorkflowStartCandidates
         {...navigation}
         bridge={bridge}
-        typedPrefix={workflow.definitionName}
+        verb={workflow.verb}
+        typedPrefix={workflow.rest.trimStart() || undefined}
       />
     );
   }

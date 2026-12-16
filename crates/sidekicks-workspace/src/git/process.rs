@@ -31,6 +31,7 @@ use environment::{add_checkout_common_folder, git_environment};
 
 mod entries;
 pub mod environment;
+pub mod hosting;
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_repository;
 pub(crate) mod version;
@@ -428,6 +429,22 @@ impl GitRunner {
         let timeout = call.timeout.map_or(bound, |timeout| timeout.min(bound));
         let prepared = self.prepare(executable, call).await?;
         self.run_git(executable, prepared, timeout).await
+    }
+
+    /// Prepares the absolute program and arguments for an approved Git write in a workflow.
+    /// The workflow launcher supplies its filtered environment, records and fences the process.
+    pub async fn prepare_write(
+        &self,
+        arguments: Vec<OsString>,
+        environment: &mut Vec<(OsString, OsString)>,
+    ) -> Result<Vec<OsString>, GitError> {
+        let executable = self.executable_for(None)?;
+        let prepared = self.prepare(executable, GitCall::write(arguments)).await?;
+        *environment = git_environment(std::mem::take(environment), prepared.environment);
+        let mut argv = Vec::with_capacity(prepared.arguments.len() + 1);
+        argv.push(executable.as_os_str().to_owned());
+        argv.extend(prepared.arguments);
+        Ok(argv)
     }
 
     /// Starts `call` for a project at `place` and hands back its tree, its standard error piped

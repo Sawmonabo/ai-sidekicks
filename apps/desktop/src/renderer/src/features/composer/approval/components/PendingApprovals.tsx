@@ -30,6 +30,8 @@ import { subscribeToSessionEventKinds } from "#renderer/store/session/events/sig
 import type { SessionStore } from "#renderer/store/session/store.js";
 import { useApprovalCommands } from "../hooks/useApprovalCommands.js";
 import { useApprovalArrivalAnnouncement } from "../hooks/useApprovalArrivalAnnouncement.js";
+import { workflowSession } from "#renderer/registries/workflows.js";
+import { QuestionHeader } from "../../question-card/QuestionHeader.js";
 import { ApprovalCard } from "./ApprovalCard.js";
 
 const NO_APPROVALS: readonly ApprovalProjectionRow[] = [];
@@ -163,8 +165,16 @@ export function ApprovalProvider(props: {
     refusal: state.kind === "failed" ? state.refusal : undefined,
     retry: () => read.refresh("user-request"),
   };
-  useApprovalCommands(reading);
+  useApprovalCommands({
+    ...reading,
+    pending: pending.filter(({ holder }) => holder.kind !== "wait" || holder.nodeId !== undefined),
+  });
   return <Approvals value={reading}>{props.children}</Approvals>;
+}
+
+/** Another approval card takes the place of the last workflow receipt. */
+export function useHasPendingApprovals(): boolean {
+  return (useContext(Approvals)?.pending.length ?? 0) > 0;
 }
 
 /** A child's own asks, or all asks in the lead composer, including workflow gates. */
@@ -190,6 +200,7 @@ export function PendingApprovals(props: { readonly runId?: RunId }): React.JSX.E
     resolveRefusalByApprovalId,
     resolve,
   } = reading;
+  const WorkflowSession = workflowSession.renderer();
   const shown =
     props.runId === undefined
       ? pending
@@ -207,17 +218,32 @@ export function PendingApprovals(props: { readonly runId?: RunId }): React.JSX.E
           onTryAgain={retry}
         />
       )}
-      {shown.map((record) => (
-        <ApprovalCard
-          key={record.id}
-          record={record}
-          place={place}
-          askedBy={requester(record)}
-          isResolving={resolvingApprovalIds.has(record.id)}
-          refusal={resolveRefusalByApprovalId.get(record.id)}
-          onResolve={resolve}
-        />
-      ))}
+      {shown.map((record) =>
+        record.holder.kind === "wait" &&
+        record.holder.nodeId === undefined &&
+        WorkflowSession !== undefined ? (
+          <section key={record.id} className="meridian-input-ask">
+            <QuestionHeader header={record.requestedBy} />
+            <WorkflowSession
+              question={{
+                kind: "chain",
+                workflowRunId: record.holder.workflowRunId,
+                onAnswered: retry,
+              }}
+            />
+          </section>
+        ) : (
+          <ApprovalCard
+            key={record.id}
+            record={record}
+            place={place}
+            askedBy={requester(record)}
+            isResolving={resolvingApprovalIds.has(record.id)}
+            refusal={resolveRefusalByApprovalId.get(record.id)}
+            onResolve={resolve}
+          />
+        ),
+      )}
     </div>
   );
 }

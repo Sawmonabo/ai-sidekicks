@@ -237,7 +237,7 @@ impl BoundSpawn {
             conversation: ToolServerConversation::of_session(self.session_id),
             provider: self.provider.clone(),
             dispatcher: Arc::clone(self.binding.dispatcher()),
-            bridge: BridgeListing::default(),
+            bridge: BridgeListing::from_admission(self.binding.admission(), None),
             hook_tools: None,
         }
     }

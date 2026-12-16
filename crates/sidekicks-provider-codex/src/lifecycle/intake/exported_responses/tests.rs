@@ -189,6 +189,7 @@ fn rollout_response(is_root_tier: bool) -> CodexExportedResponse {
         },
         placed: None,
         rollout: Some(CodexRolloutFacts {
+            turn_id: "child-turn".to_owned(),
             line: CodexRolloutLine::Response {
                 request_key: BoundedText::new("response-1".to_owned()).expect("a key"),
             },

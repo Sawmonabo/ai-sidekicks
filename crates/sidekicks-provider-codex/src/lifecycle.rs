@@ -425,6 +425,7 @@ impl CodexDriver {
             homes as _,
             Arc::clone(&dependencies),
         ));
+        exports.start_turn_costs(services, &registry, &export_tasks);
         // One filing, so the account legs' reads and the services' pushes share what was filed.
         let rate_limits = CodexRateLimitFiling::new(Arc::clone(&services.ports.usage));
         let account_legs = CodexAccountLegs::new(

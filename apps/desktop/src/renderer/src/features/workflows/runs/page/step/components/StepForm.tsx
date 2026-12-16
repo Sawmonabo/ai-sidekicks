@@ -1,4 +1,4 @@
-import { useId } from "react";
+import { useContext, useId } from "react";
 
 import type {
   WorkflowStepKey,
@@ -14,7 +14,7 @@ import { useClock } from "#renderer/services/platform/hooks/useClock.js";
 import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
 import { ParamForm } from "#renderer/features/workflows/param-form/ParamForm.js";
 import { useWorkflowCommandTarget } from "#renderer/features/workflows/hooks/useWorkflowCommandTarget.js";
-import { useWorkflowCommandTargets } from "#renderer/features/workflows/hooks/useWorkflowCommandTargets.js";
+import { WorkflowCommandTargetsContext } from "#renderer/features/workflows/command-target.js";
 import { useStepForm } from "../hooks/useStepForm.js";
 import { ActionButton } from "#renderer/features/workflows/components/ActionButton.js";
 
@@ -34,9 +34,9 @@ export function StepForm(props: {
   const form = useStepForm(props.bridge, props.stepKey, props.onAnswered);
   const { read } = form;
   // The form is offered only once it has been read, so a press made while it loads waits for it.
-  const commandTargets = useWorkflowCommandTargets();
+  const commandTargets = useContext(WorkflowCommandTargetsContext);
   useWorkflowCommandTarget(
-    commandTargets.answerThisRun,
+    commandTargets?.answerThisRun,
     { unavailable: () => undefined, take: form.submit },
     "control",
     read.kind === "read",

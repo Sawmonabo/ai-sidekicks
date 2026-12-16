@@ -30,6 +30,13 @@ branded_text! {
 #[serde(transparent)]
 pub struct ChangeRequestNumber(SafeInt<1>);
 
+impl ChangeRequestNumber {
+    /// The number without its host's prefix.
+    pub fn get(self) -> u64 {
+        self.0.get()
+    }
+}
+
 named_scalar! {
     /// An `http:` or `https:` address on the hosting service, written with its `//` and opened in
     /// the system browser.

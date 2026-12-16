@@ -88,6 +88,7 @@ pub struct HeldPriceList {
     timer: ArmedInstant,
     // Told by the timer and by a key the copy lacks; it only wakes the task.
     wake: Notify,
+    unpriced_call: Notify,
     // Held while the held copy is read or replaced and its rows sent, so rows read from an older
     // copy never follow a newer copy's.
     held_copy: tokio::sync::Mutex<HeldCopy>,
@@ -118,6 +119,7 @@ struct FetchState {
     // A key found missing after the fetch under way was answered, which its pass's end fetches for.
     is_missed_after_answer: bool,
     are_requests_held: bool,
+    are_calls_held: bool,
     last_attempt: Option<SystemTime>,
     next_fetch: Option<SystemTime>,
 }
@@ -200,6 +202,7 @@ impl HeldPriceList {
             clock,
             timer: ArmedInstant::new(scheduler, FETCH_JOB, FETCH_RETRY_JOB),
             wake: Notify::new(),
+            unpriced_call: Notify::new(),
             held_copy: tokio::sync::Mutex::new(held_copy),
             fetch_state: Mutex::new(FetchState {
                 in_use,
@@ -293,13 +296,33 @@ impl HeldPriceList {
     /// Tells whether requests wait on a price, which brings the next fetch to an hour after the
     /// last attempt began, or puts it back at a day.
     pub fn set_requests_held(self: &Arc<Self>, are_held: bool) {
+        self.update_holds(|state| state.are_requests_held = are_held);
+    }
+
+    /// Wakes the call reader after storing a call with no duration rate.
+    pub fn call_unpriced(&self) {
+        self.unpriced_call.notify_one();
+    }
+
+    /// Waits for a new call whose duration needs a rate.
+    pub async fn wait_for_unpriced_call(&self) {
+        self.unpriced_call.notified().await;
+    }
+
+    /// Requests the same hourly fetch for a missing duration price as for a missing token price.
+    pub fn set_calls_held(self: &Arc<Self>, are_held: bool) {
+        self.update_holds(|state| state.are_calls_held = are_held);
+    }
+
+    fn update_holds(self: &Arc<Self>, change: impl FnOnce(&mut FetchState)) {
         let mut fetch_state = lock(&self.fetch_state);
-        if fetch_state.are_requests_held == are_held {
+        let was_held = fetch_state.are_requests_held || fetch_state.are_calls_held;
+        change(&mut fetch_state);
+        if was_held == (fetch_state.are_requests_held || fetch_state.are_calls_held) {
             return;
         }
-        fetch_state.are_requests_held = are_held;
         if let Some(last_attempt) = fetch_state.last_attempt {
-            let next = last_attempt + fetch_delay(are_held);
+            let next = last_attempt + fetch_delay(!was_held);
             fetch_state.next_fetch = Some(next);
             // Armed under the state's lock, so an arm from an older reading never lands last.
             ArmedInstant::arm(self, Some(next));
@@ -347,7 +370,8 @@ impl HeldPriceList {
             self.wake.notify_one();
         }
         fetch_state.last_attempt = Some(attempt);
-        let next = attempt + fetch_delay(fetch_state.are_requests_held);
+        let next =
+            attempt + fetch_delay(fetch_state.are_requests_held || fetch_state.are_calls_held);
         fetch_state.next_fetch = Some(next);
         ArmedInstant::arm(self, Some(next));
     }

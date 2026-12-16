@@ -1,0 +1,117 @@
+//! Codex's status read is cumulative. Require agreement on tokens as well as a stable
+//! positive difference: a new token group can arrive while the old total is still visible.
+
+use serde::Deserialize;
+use sidekicks_contracts::event::usage::UsageBillingTurn;
+use sidekicks_contracts::session::cost::UsdMicros;
+use sidekicks_contracts::wire::integer::SafeInt;
+use sidekicks_provider::pricing::BoxedError;
+use tokio::time::Instant;
+
+use super::{CODEX_EXPORT_HAND_OFF_DEPTH, SETTLE, Worker};
+use crate::app_server_protocol::{ACCOUNT_USAGE_READ_METHOD, GetAccountTokenUsageParams};
+use crate::auth_status::CODEX_ACCOUNT_READ_TIMEOUT;
+use crate::session::errors::CodexError;
+use crate::transport::connection::{read_codex_object, unreadable_reply};
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Reply {
+    thread_usage: Option<ThreadUsage>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThreadUsage {
+    thread_id: String,
+    estimated_usage_usd_micros: Option<u64>,
+    native_usage_usd_micros: Option<u64>,
+    groups: Vec<Group>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct Group {
+    total_tokens: Option<u64>,
+}
+
+impl Worker {
+    pub(super) async fn check(&mut self, key: &UsageBillingTurn) -> Result<(), BoxedError> {
+        let Some(charge) = self.charge(key).await?.filter(|charge| !charge.settled) else {
+            return Ok(());
+        };
+        let Some(coverage) = self
+            .coverage(key)
+            .await?
+            .filter(|coverage| coverage.tokens > 0)
+        else {
+            return Ok(());
+        };
+        let Some(registry) = self.registry.upgrade() else {
+            return Ok(());
+        };
+        let reply = registry
+            .read_on_account_home(&charge.row.provider_account_id, |service| async move {
+                let connection = service.connection()?;
+                let params = GetAccountTokenUsageParams {
+                    thread_id: Some(key.thread_id.as_str().to_owned()),
+                };
+                let reply = connection
+                    .request_within(
+                        ACCOUNT_USAGE_READ_METHOD,
+                        &params,
+                        CODEX_ACCOUNT_READ_TIMEOUT,
+                    )
+                    .await?;
+                read_codex_object::<Reply>(reply.get())
+                    .ok_or_else(|| unreadable_reply(ACCOUNT_USAGE_READ_METHOD))
+            })
+            .await;
+        let usage = match reply {
+            Ok(reply) => reply.thread_usage,
+            Err(CodexError::ProviderRequest {
+                code: -32601,
+                method,
+                ..
+            }) if method == ACCOUNT_USAGE_READ_METHOD => return self.use_list(key).await,
+            Err(error) => return Err(error.into()),
+        };
+        let Some(usage) = usage.filter(|usage| usage.thread_id == key.thread_id.as_str()) else {
+            return Ok(());
+        };
+        let tokens = usage
+            .groups
+            .iter()
+            .try_fold(0_u64, |sum, group| sum.checked_add(group.total_tokens?));
+        let cumulative = if charge.native {
+            usage.native_usage_usd_micros
+        } else {
+            usage.estimated_usage_usd_micros
+        };
+        let Some(cost) = cumulative
+            .filter(|_| tokens == Some(coverage.tokens))
+            .and_then(|total| total.checked_sub(coverage.committed))
+            .filter(|difference| *difference > 0)
+            .and_then(SafeInt::new)
+            .map(UsdMicros)
+        else {
+            self.candidates.remove(key);
+            return Ok(());
+        };
+        match self.candidates.get(key) {
+            Some((observed, amount)) if *amount == cost => {
+                if observed.elapsed() >= SETTLE
+                    && self.coverage(key).await?.as_ref() == Some(&coverage)
+                {
+                    self.commit(charge, cost).await?;
+                    self.candidates.remove(key);
+                }
+            }
+            _ if self.candidates.len() < CODEX_EXPORT_HAND_OFF_DEPTH => {
+                self.candidates.insert(key.clone(), (Instant::now(), cost));
+            }
+            _ => tracing::warn!("the thread charge will need another reading"),
+        }
+        Ok(())
+    }
+}

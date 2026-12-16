@@ -576,6 +576,9 @@ impl ClaudeRunStart {
         // `live` was read before the start's awaits; a transition that took the slot since keeps
         // the turn for the process it brings, never for this run.
         self.refuse_unless_live(live, run_id)?;
+        if let Some(servers) = &live.tool_servers {
+            servers.refresh_browser_tools();
+        }
         live.record_served_binding(binding_id);
         if let Some(params) = params {
             if let Err(error) = self.apply_turn_settings(live, params).await {

@@ -72,6 +72,9 @@ pub trait InProcessToolServers: Send + Sync {
 
 /// One spawn's open in-process tool servers.
 pub trait SpawnInProcessToolServers: Send + Sync {
+    /// Updates this spawn's tool list between turns if the switch has changed.
+    fn refresh_browser_tools(&self);
+
     /// The names of the spawn's servers, the daemon's own among them.
     fn server_names(&self) -> Vec<String>;
 

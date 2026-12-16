@@ -35,6 +35,7 @@ import type { PaintedAppearance } from "#shared/appearance.js";
 import {
   APPEARANCE_VALUE_CHANNEL,
   MACHINE_CLOCK_CHANNEL,
+  PREVIEW_CHORD_CHANNEL,
   NAVIGATION_REQUEST_CHANNEL,
   REOPEN_WINDOW_CHANNEL,
 } from "#shared/bridge-channels.js";
@@ -711,6 +712,11 @@ export class OpenWindows {
     }
     this.#pushedAppearance = painted;
     this.#sendToConsoleDocument(APPEARANCE_VALUE_CHANNEL, painted);
+  }
+
+  /** A native page passes only a claimed key to the renderer that owns its pane. */
+  public forwardPreviewChord(chord: import("#shared/preview.js").PreviewChord): void {
+    this.#sendToConsoleDocument(PREVIEW_CHORD_CHANNEL, chord);
   }
 
   #sendToConsoleDocument(channel: string, value: unknown): void {

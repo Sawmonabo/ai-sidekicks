@@ -19,6 +19,8 @@ import { MessageRow, type MessageRowProps } from "./MessageRow.js";
 import { classifyTranscriptRow } from "./kind.js";
 import { ThinkingRowWithRead } from "./thinking/ThinkingRowWithRead.js";
 import { reasoningRunIdOf } from "./thinking/reasoning-reading.js";
+import type { QuestionAskedPayload } from "@ai-sidekicks/contracts/question";
+import { findComposerRenderers } from "#renderer/registries/composer/registry.js";
 import { WorkflowRow } from "./WorkflowRow.js";
 import { ToolRow } from "./ToolRow.js";
 import {
@@ -83,6 +85,16 @@ export function TranscriptRow(props: TranscriptRowProps): React.JSX.Element {
     throw new Error(`TranscriptRow has no card for a ${props.row.type} row.`);
   }
   switch (rowKind.kind) {
+    case "question": {
+      const Options = findComposerRenderers()?.questionOptions;
+      if (Options === undefined) throw new Error("No composer is registered for this question");
+      return (
+        <Options
+          asked={projectedPayload(props.row) as unknown as QuestionAskedPayload}
+          answer={props.row.questionChoice}
+        />
+      );
+    }
     case "workflow":
       return <WorkflowRow activity={props.row.workflow!} />;
     case "tool-call":

@@ -693,6 +693,18 @@ impl Serialize for ClaudeStdioKeepOutSend {
 }
 
 impl ClaudeControlRequest {
+    /// Reads the process's own answers without installing any hooks, helpers or tools.
+    pub(crate) fn bare_initialize() -> Self {
+        Self::Initialize {
+            hooks: None,
+            agents: None,
+            supported_dialog_kinds: None,
+            per_task_stop_affordance: None,
+            sdk_mcp_servers: None,
+            sdk_mcp_server_configs: None,
+        }
+    }
+
     /// The request a capability probe named `probe_name` sends: `initialize` re-sent with nothing,
     /// which answers what the process holds, or the negative control; `None` for any other name.
     pub(crate) fn probe(probe_name: &str) -> Option<Self> {

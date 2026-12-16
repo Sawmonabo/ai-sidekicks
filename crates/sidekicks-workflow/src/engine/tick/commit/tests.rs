@@ -35,7 +35,7 @@ use crate::engine::ports::{EngineRecordSink, KeptEngineRecords, StepPayloadArtif
 use crate::engine::tick::run_status::{RunPersonWait, RunStepCounts};
 use crate::engine::tick::walk::{ReusedStepRecord, WalkReady, WalkSkip, WalkSkipReason};
 use crate::engine::tick::{StepReport, StepReportKind, StepSettlement};
-use crate::kinds::step_context::StepRunVariable;
+use crate::kinds::records::StepRunVariable;
 use crate::runs::gate_resolution::RunEventKeys;
 use crate::secrets::redaction::RunRedaction;
 use crate::test_rows::{
@@ -330,14 +330,16 @@ async fn a_replaced_kept_artifact_is_answered_once_its_write_commits(#[case] wri
         publication: None,
         outputs: vec![Vec::new()],
         cost: None,
-        log_lines: Vec::new(),
-        run_variables: BTreeMap::from([(
-            "report".to_owned(),
-            StepRunVariable {
-                value: json!("y".repeat(70 * 1024)),
-                is_kept: true,
-            },
-        )]),
+        records: crate::kinds::records::StepRecords {
+            run_variables: BTreeMap::from([(
+                "report".to_owned(),
+                StepRunVariable {
+                    value: json!("y".repeat(70 * 1024)),
+                    is_kept: true,
+                },
+            )]),
+            ..crate::kinds::records::StepRecords::default()
+        },
     });
     let mut commit = harness.commit();
     commit

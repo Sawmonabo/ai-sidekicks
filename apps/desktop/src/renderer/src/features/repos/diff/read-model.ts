@@ -7,14 +7,39 @@
 import type {
   DiffFile as WireDiffFile,
   GitDiffReadResponse,
+  GitDiffReadRequest,
 } from "@ai-sidekicks/contracts/git/local";
 import type {
   TranscriptPatchFile,
   TranscriptPatchListResponse,
 } from "@ai-sidekicks/contracts/transcript/operations";
 
+import type { Clock } from "#renderer/lib/clock.js";
+import { callDaemon, unwrapDaemonReply } from "#renderer/services/daemon/reply.js";
+import type { PlatformBridge } from "#renderer/services/platform/bridge.js";
+import { PushDrivenRead } from "#renderer/store/reads/push-driven.js";
+import type { ComposerRequests } from "#renderer/store/session/composer-requests.js";
 import type { DiffFile, DiffFileChange, DiffModel } from "./model.js";
 import { parseUnifiedPatch, type ComparedStates } from "./patch-parse.js";
+
+/** Read one comparison, consuming a command's earlier read once when it supplied one. */
+export function createComparisonRead(
+  bridge: PlatformBridge,
+  clock: Clock,
+  request: GitDiffReadRequest,
+  requests?: ComposerRequests,
+): PushDrivenRead<DiffModel> {
+  return new PushDrivenRead({
+    clock,
+    origin: "review",
+    read: async (signal) =>
+      diffModelFromRead(
+        requests?.takeReview() ??
+          unwrapDaemonReply(await callDaemon(bridge, "git.diff.read", request, { signal })),
+      ),
+    subscribe: (signal) => requests?.onReview(signal) ?? (() => undefined),
+  });
+}
 
 /** The model one `git.diff.read` reply draws, its two ends named as the daemon named them. */
 export function diffModelFromRead(response: GitDiffReadResponse): DiffModel {
@@ -43,7 +68,7 @@ export function diffModelFromPatchList(
 
 function diffFileFromWire(file: WireDiffFile, comparedStates: ComparedStates): DiffFile {
   const parsed =
-    file.patch === undefined ? undefined : parseUnifiedPatch(file.patch, comparedStates).files[0];
+    file.patch === undefined ? [] : parseUnifiedPatch(file.patch, comparedStates).files;
   return {
     path: file.path,
     change: changeOf(file),
@@ -52,7 +77,7 @@ function diffFileFromWire(file: WireDiffFile, comparedStates: ComparedStates): D
     ...(file.unreadable === undefined ? {} : { unreadable: file.unreadable }),
     ...(file.step === undefined ? {} : { stepName: file.step.nodeName }),
     ...(file.patch === undefined ? {} : { patch: file.patch }),
-    hunks: parsed?.hunks ?? [],
+    hunks: parsed.flatMap((part) => part.hunks),
   };
 }
 

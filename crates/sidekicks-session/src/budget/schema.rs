@@ -11,11 +11,15 @@ pub fn schema_parts() -> SchemaParts {
 }
 
 const BUDGET_SQL: &str = "
--- One row per session whose limits were set; a session with no row runs on the daemon's own.
+-- A new session copies the current defaults, including Unlimited.
 CREATE TABLE session_budgets (
   session_id              TEXT PRIMARY KEY,
   spend_limit_usd_micros  INTEGER,  -- whole micro-dollars across every provider; NULL unlimited
   tokens_per_run          INTEGER,  -- input and output tokens together for one run; NULL unlimited
+  spend_held              INTEGER NOT NULL DEFAULT 0 CHECK(spend_held IN (0,1)),
+  spend_released_by       TEXT, -- device to continue an interrupt still in flight at release
+  tokens_raised_by        TEXT,
+  tokens_changed_through  INTEGER,  -- run admissions at or before this sequence take the new limit
   updated_at              TEXT NOT NULL,
   CHECK(spend_limit_usd_micros IS NULL OR spend_limit_usd_micros >= 0),
   CHECK(tokens_per_run IS NULL OR tokens_per_run >= 1)
@@ -23,14 +27,17 @@ CREATE TABLE session_budgets (
 
 -- One duration and the price at the end of each call, including a plan account's list value.
 CREATE TABLE session_voice_calls (
+  call_id INTEGER PRIMARY KEY AUTOINCREMENT,
   session_id TEXT NOT NULL,
   provider_name TEXT NOT NULL,
   account_id TEXT NOT NULL,
   model TEXT NOT NULL,
+  after_sequence INTEGER NOT NULL, -- position among the session's other charges
   elapsed_ms INTEGER NOT NULL CHECK(elapsed_ms >= 0),
   usd_micros INTEGER CHECK(usd_micros IS NULL OR usd_micros >= 0)
 ) STRICT;
 CREATE INDEX idx_session_voice_calls ON session_voice_calls(session_id);
+CREATE INDEX idx_unpriced_voice_calls ON session_voice_calls(call_id) WHERE usd_micros IS NULL;
 CREATE INDEX idx_session_voice_notices ON session_events(session_id, sequence DESC)
   WHERE type='session.notice.posted' AND CASE WHEN json_valid(payload) THEN
   json_extract(payload, '$.kind') IN ('voiceStarted','voiceEnded') END;

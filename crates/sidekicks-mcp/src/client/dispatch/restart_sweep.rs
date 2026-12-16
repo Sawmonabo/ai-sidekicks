@@ -19,6 +19,7 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_store::database::connection::read_pool::{
     DatabaseReadError, DatabaseReadPool, ReadLength,
 };
+use sidekicks_workflow::engine::ports::tool_call::has_unfinished_step;
 use tokio::sync::watch;
 use tokio_util::sync::CancellationToken;
 
@@ -28,9 +29,8 @@ use crate::client::dispatch::{McpCallCompletionError, McpToolDispatch};
 use crate::client::tasks::McpTaskContact;
 use crate::command_receipts::{InFlightReceipt, read_in_flight_receipts};
 
-/// The distinct statements the sweep keeps prepared on each read connection, beside those of the
-/// session read its caller passes.
-pub const MCP_RESTART_SWEEP_STATEMENT_CAPACITY: usize = 1;
+/// The receipt scan, its workflow owner check and the step's receipt and answer reads.
+pub const MCP_RESTART_SWEEP_STATEMENT_CAPACITY: usize = 4;
 
 /// Where the run of a receipt in flight stands, as the restart's recovery reads it.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -135,6 +135,20 @@ fn receipt_to_sweep(
             return None;
         }
     };
+    // A workflow run is not an agent run. Its step resumes this same dispatch with the
+    // workflow session, its cancellation token and the run's redaction set.
+    match has_unfinished_step(connection, &receipt.command_id) {
+        Ok(true) => return None,
+        Ok(false) => {}
+        Err(error) => {
+            tracing::warn!(
+                run_id = %receipt.run_id,
+                error = &error as &(dyn Error + 'static),
+                "the workflow of a tool call receipt could not be read; it is left in flight"
+            );
+            return None;
+        }
+    }
     let (session_id, is_stopped) = match session(connection, &receipt.run_id) {
         Ok(McpReceiptSession::Continues(session_id)) => (Some(session_id), false),
         Ok(McpReceiptSession::Stopped(session_id)) => (Some(session_id), true),

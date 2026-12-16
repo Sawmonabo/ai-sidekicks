@@ -532,6 +532,7 @@ export interface DaemonPreload {
  * renderer says what failed in its own words.
  */
 export interface PreloadApi {
+  readonly browser: import("./preview.js").BrowserBridge;
   readonly daemon: DaemonPreload;
 
   readonly native: {

@@ -258,6 +258,7 @@ pub const DESCRIPTOR: ProviderDescriptor = ProviderDescriptor {
     callback_tools_asked: true,
     // A tool whose listing carries this `_meta` key set to `true` is sent in full, never deferred
     // behind its tool search.
+    agent_tool_changes: sidekicks_provider::driver::agent_tools::AgentToolChanges::Relist,
     agent_tool_loading: AgentToolLoading::MarkedOnListing {
         meta_key: "anthropic/alwaysLoad",
     },

@@ -229,7 +229,10 @@ pub use input_wait::{
     FIRST_FULL_INPUT_WAIT_GAP, FULL_INPUT_WAIT_WINDOW, FULL_INPUT_WAITS_PER_WINDOW, InputTerminal,
     InputWaitReading, cheap_input_check_delay,
 };
-pub use installed_browser::find_installed_browser;
+pub use installed_browser::{
+    BrowserLaunchIssue, browser_launch_issue, browser_uses_editing_commands,
+    find_installed_browser, headless_browser_distribution,
+};
 pub use keep_awake::{KeepAwakeHold, KeepAwakePurpose, KeepAwakeRefused};
 pub use lasting_child::{LastingChild, LastingCommand};
 #[cfg(all(target_os = "linux", any(test, feature = "test-support")))]

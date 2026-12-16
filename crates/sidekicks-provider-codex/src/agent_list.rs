@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::provider::driver::tools::SessionCallbackTool;
 use sidekicks_provider::driver::agent_run::AgentSettings;
-use sidekicks_provider::driver::native_helpers::{AGENT_RUN, BRIDGE_TOOLS, PackAgent};
+use sidekicks_provider::driver::native_helpers::{AGENT_RUN, PackAgent};
 use sidekicks_provider::driver::session_control::{SubagentDefinition, SubagentPolicy};
 
 use crate::DESCRIPTOR;
@@ -16,6 +16,8 @@ use crate::thread::settings::CodexThreadSettings;
 /// The tools to reopen when a conversation resumes or forks, including its own agent list.
 #[derive(Clone, Default)]
 pub(crate) struct CodexCallbackTools {
+    /// Whether the conversation can use dynamic tools registered by the page itself.
+    pub(crate) allows_page_tools: bool,
     /// Callback tools permitted in this conversation.
     pub(crate) tools: Vec<SessionCallbackTool>,
     /// The agent names and descriptions shown with the tool that starts them.
@@ -34,10 +36,7 @@ impl CodexCallbackTools {
         let tools: Vec<_> = tools
             .unwrap_or_default()
             .iter()
-            .filter(|tool| {
-                !BRIDGE_TOOLS.contains(&tool.name.as_str())
-                    || caller.is_none_or(|agent| agent.allows_tool(&tool.name))
-            })
+            .filter(|tool| caller.is_none_or(|agent| agent.allows_tool(&tool.name)))
             .cloned()
             .collect();
         let agents = tools
@@ -45,6 +44,7 @@ impl CodexCallbackTools {
             .any(|tool| tool.name == AGENT_RUN)
             .then(|| list_agents(agents));
         Self {
+            allows_page_tools: caller.is_none_or(|agent| agent.tool_allowlist.is_none()),
             tools,
             agents,
             agent_hooks: Arc::default(),
@@ -115,7 +115,10 @@ async fn changed_definitions(
             record.session_id,
             DESCRIPTOR.provider_id(),
             settings.working_directory.clone(),
-            settings.auto_memory != Some(false),
+            sidekicks_provider::driver::agent_run::memory::agent_memory_enabled(
+                settings.auto_memory,
+                &settings.command_environment,
+            ),
         )
         .await
         .map_err(CodexError::Driver)?;
@@ -142,11 +145,8 @@ pub(crate) async fn refresh_native_agents(
         )
         .await
         .map_err(CodexError::Driver)?;
-        settings.profile_folders.memory_folders = memory_folders(
-            settings.agent_settings.as_ref(),
-            &next,
-            settings.auto_memory,
-        );
+        settings.profile_folders.memory_folders =
+            memory_folders(settings.agent_settings.as_ref(), &next);
         *definitions = next;
     }
     Ok(())
@@ -156,19 +156,17 @@ pub(crate) async fn refresh_native_agents(
 pub(crate) fn memory_folders(
     agent: Option<&AgentSettings>,
     helpers: &[SubagentDefinition],
-    auto_memory: Option<bool>,
 ) -> Vec<std::path::PathBuf> {
-    if auto_memory == Some(false) {
-        return Vec::new();
-    }
     agent
         .into_iter()
         .filter_map(|agent| agent.memory_folder().map(std::path::Path::to_path_buf))
-        .chain(
-            helpers
-                .iter()
-                .filter_map(|helper| helper.memory_folder.clone()),
-        )
+        .chain(helpers.iter().filter_map(|helper| {
+            helper
+                .memory
+                .as_ref()?
+                .active_folder()
+                .map(std::path::Path::to_path_buf)
+        }))
         .collect()
 }
 

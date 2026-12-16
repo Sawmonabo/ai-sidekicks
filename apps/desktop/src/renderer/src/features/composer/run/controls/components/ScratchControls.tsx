@@ -10,9 +10,9 @@ import {
 } from "#renderer/store/session/hooks/useOpenSessionStore.js";
 import { selectTranscript } from "#renderer/store/session/selectors.js";
 import {
-  ApprovalProvider,
-  PendingApprovals,
-} from "#renderer/features/composer/approval/components/PendingApprovals.js";
+  QuestionProvider,
+  SessionPrompts,
+} from "#renderer/features/composer/question-card/SessionQuestions.js";
 import { useComposerAddress } from "#renderer/features/composer/hooks/useComposerAddress.js";
 import {
   dispatchRunControlCommand,
@@ -75,7 +75,7 @@ export function ScratchControls(
     };
   }, [interrupt, running, latest]);
   return (
-    <ApprovalProvider bridge={bridge} sessionStore={sessionStore}>
+    <QuestionProvider bridge={bridge} sessionStore={sessionStore}>
       {!composing && props.prompt}
       <div className="meridian-agent-inline">
         {!composing && props.renderAction(running)}
@@ -100,8 +100,8 @@ export function ScratchControls(
       </div>
       {failure !== undefined && <CatalogFailure words={failure} />}
       {props.conversation}
-      <PendingApprovals />
+      <SessionPrompts />
       {composing && props.children}
-    </ApprovalProvider>
+    </QuestionProvider>
   );
 }

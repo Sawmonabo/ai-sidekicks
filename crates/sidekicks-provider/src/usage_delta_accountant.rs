@@ -144,6 +144,8 @@ pub struct MeteredUsageDelta {
     pub thread_id: String,
     /// The turn the frame named, if any.
     pub attributed_turn_id: Option<String>,
+    /// A charge reported for the whole turn, kept out of request pricing while it settles.
+    pub billing_turn: Option<sidekicks_contracts::event::usage::UsageBillingTurn>,
     /// Per-axis deltas against the thread's stream-ordered base registers.
     pub axis_deltas: UsageAxisCounts,
     /// The input figure a usage row carries.
@@ -328,6 +330,7 @@ impl UsageDeltaAccountant {
             provider: self.provider.clone(),
             thread_id: reading.thread_id,
             attributed_turn_id: reading.named_turn_id,
+            billing_turn: None,
             axis_deltas,
             normalized_input_tokens,
             normalized_output_tokens: axis_deltas.output.unwrap_or(0),

@@ -5,7 +5,12 @@
   display: flex;
   flex-direction: column;
   gap: var(--meridian-space-2);
+  padding: var(--meridian-space-2);
   min-width: 0;
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-md);
+  max-height: 50vh;
+  overflow: auto;
 }
 
 .meridian-input-ask__question {
@@ -13,11 +18,6 @@
   flex-direction: column;
   gap: var(--meridian-space-1);
   min-width: 0;
-}
-
-.meridian-input-ask__header {
-  color: var(--meridian-text-muted);
-  font-size: var(--meridian-text-xs);
 }
 
 .meridian-input-ask__prompt {
@@ -84,18 +84,6 @@
   resize: vertical;
 }
 
-.meridian-input-ask__send {
-  background: none;
-  border-color: var(--meridian-edge);
-  color: inherit;
-  padding: var(--meridian-space-1) var(--meridian-space-2);
-}
-
-.meridian-input-ask__send:disabled {
-  cursor: default;
-  opacity: 0.5;
-}
-
 /*
  * A number question's field: the box wears the form's input edge and holds the number with its
  * unit inside, after it.
@@ -130,4 +118,70 @@
   color: var(--meridian-text);
   font-size: var(--meridian-text-xs);
   font-weight: 600;
+}
+
+.meridian-input-ask__headline,
+.meridian-input-ask__actions,
+.meridian-input-ask__choices {
+  display: flex;
+  align-items: center;
+  gap: var(--meridian-space-2);
+  flex-wrap: wrap;
+}
+.meridian-input-ask__fields {
+  display: flex;
+  flex-direction: column;
+  gap: var(--meridian-space-2);
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.meridian-input-ask__fields:disabled {
+  opacity: 0.55;
+}
+.meridian-input-ask__actions {
+  justify-content: flex-end;
+}
+.meridian-input-ask__eyebrow {
+  font-size: var(--meridian-text-xs);
+  text-transform: uppercase;
+}
+.meridian-input-ask__header {
+  color: var(--meridian-text-muted);
+  font-size: var(--meridian-text-xs);
+  min-width: 0;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  overflow: hidden;
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-sm);
+  padding-inline: var(--meridian-space-1);
+}
+.meridian-input-ask__options,
+.meridian-input-ask__preview {
+  min-width: 0;
+  flex: 1;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+.meridian-input-ask__option kbd {
+  margin-inline-start: auto;
+}
+.meridian-input-ask__radio,
+.meridian-input-ask__box {
+  width: 1em;
+  height: 1em;
+  border: 1px solid var(--meridian-edge);
+  border-radius: var(--meridian-radius-sm);
+}
+.meridian-input-ask__radio {
+  border-radius: 50%;
+}
+.meridian-input-ask__option[aria-pressed="true"]
+  :is(.meridian-input-ask__box, .meridian-input-ask__radio) {
+  background: var(--meridian-accent);
+}
+.meridian-input-ask__choices + .meridian-input-ask__free-text .meridian-input-ask__field {
+  border-style: dashed;
 }

@@ -4,6 +4,7 @@
 
 pub(crate) mod activity;
 pub(crate) mod bridge;
+pub(crate) mod browser;
 pub(crate) mod executor;
 pub(crate) mod session;
 pub(crate) mod workflow;

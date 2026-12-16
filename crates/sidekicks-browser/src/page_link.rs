@@ -5,7 +5,10 @@
 use sidekicks_contracts::method::Method;
 
 /// Sends one daemon-to-main request to the page host and awaits its typed answer.
-pub trait PageLink {
+pub trait PageLink: Send + Sync {
+    /// The current page-host connection. A replacement must never receive the previous host's calls.
+    fn transport_id(&self) -> Option<u64>;
+
     /// Sends `M` with `params` to the connection holding the page-host role and reads its answer
     /// to `M`'s contract. Fails when no connection holds the role, the connection closes before
     /// main answers, main answers with an error, or the answer breaks its contract.

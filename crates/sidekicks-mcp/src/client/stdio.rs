@@ -20,6 +20,7 @@ use std::time::Duration;
 
 use process_wrap::tokio::ChildWrapper;
 use rmcp::transport::async_rw::AsyncRwTransport;
+use secrecy::SecretString;
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
 use sidekicks_contracts::run::control::ProcessExit;
 use sidekicks_platforms::{
@@ -34,6 +35,7 @@ use sidekicks_provider::spawn_environment::{
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::output_tail::{OutputTail, read_output_chunks};
 use sidekicks_std::utf8_stream::Utf8StreamDecoder;
+use sidekicks_workflow::secrets::redaction::{RunRedaction, StreamScrubber};
 use tokio::io::AsyncRead;
 use tokio::process::Command;
 use tokio::sync::{mpsc, watch};
@@ -62,7 +64,6 @@ type ErrorOutputTail = OutputTail<PROVIDER_FAILURE_DETAIL_MAX_LEN>;
 pub(crate) type ProcessEnd = Result<ProcessExit, Arc<io::Error>>;
 
 /// A tool server the daemon starts as a child and talks to over its standard input and output.
-#[derive(Clone, Debug)]
 pub(crate) struct McpStdioServer {
     /// The program: an absolute path, or a name or relative path found as a shell finds it.
     pub(crate) program: PathBuf,
@@ -110,6 +111,17 @@ impl McpServerConnection {
     ) -> Result<Self, McpConnectionError> {
         let mut start = McpConnectionStart::stdio(server.startup_timeout, None);
         let environment = compose_server_environment(base, &server.environment)?;
+        // A server can echo its entry's values in a failure, split over several writes.
+        let scrubber = RunRedaction::new(
+            &server
+                .environment
+                .iter()
+                .map(|(_, value)| value)
+                .chain(server.arguments.iter())
+                .map(|value| SecretString::from(value.as_str()))
+                .collect::<Vec<_>>(),
+        )
+        .stream();
         let daemon_pid = std::process::id();
         let mut child = spawner
             .run(move || {
@@ -135,7 +147,7 @@ impl McpServerConnection {
             child.inner_mut().stdin().take(),
             child.inner_mut().stderr().take(),
         );
-        let process = StdioProcess::supervise(child, streams.2, &scope);
+        let process = StdioProcess::supervise(child, streams.2, &scope, scrubber);
         let (Some(output), Some(input)) = (streams.0, streams.1) else {
             drop(process);
             return Err(McpConnectionError::Start(io::Error::other(
@@ -167,6 +179,7 @@ impl StdioProcess {
         child: Box<dyn ChildWrapper>,
         error_output: Option<tokio::process::ChildStderr>,
         scope: &McpConnectionScope,
+        scrubber: StreamScrubber,
     ) -> Self {
         let tail = Arc::new(Mutex::new(ErrorOutputTail::new()));
         let reader = error_output.map(|error_output| {
@@ -174,6 +187,7 @@ impl StdioProcess {
                 error_output,
                 scope.server_name.as_str().to_owned(),
                 Arc::clone(&tail),
+                scrubber,
             ))
         });
         let (ends, asked) = mpsc::channel(2);
@@ -356,10 +370,11 @@ async fn read_error_output(
     error_output: impl AsyncRead + Unpin,
     server: String,
     tail: Arc<Mutex<ErrorOutputTail>>,
+    mut scrubber: StreamScrubber,
 ) {
     let mut line = Vec::new();
     let what = format!("the error output of tool server '{server}'");
-    read_output_chunks(error_output, &what, |chunk| {
+    let mut record = |chunk: &[u8]| {
         lock(&tail).push(chunk);
         for piece in chunk.split_inclusive(|byte| *byte == b'\n') {
             let (body, is_line_end) = match piece.split_last() {
@@ -373,15 +388,19 @@ async fn read_error_output(
                 line.clear();
             }
         }
-    })
-    .await;
+    };
+    read_output_chunks(error_output, &what, |chunk| record(&scrubber.push(chunk))).await;
+    record(&scrubber.finish());
     if !line.is_empty() {
         log_error_output_line(&server, &line);
     }
 }
 
 fn log_error_output_line(server: &str, line: &[u8]) {
-    let line = error_output_line_text(line);
+    let line = sidekicks_ipc::redaction::sanitize_failure_reason(
+        &error_output_line_text(line),
+        LOGGED_LINE_MAX_BYTES,
+    );
     tracing::info!(server, line = %line, "a tool server wrote to its error output");
 }
 
@@ -439,7 +458,8 @@ mod tests {
             .stdout()
             .take()
             .expect("the output is piped");
-        let process = StdioProcess::supervise(child, None, &scope);
+        let process =
+            StdioProcess::supervise(child, None, &scope, super::RunRedaction::new(&[]).stream());
         let (opened, _server) = start_test_server(
             scope,
             Box::new(|method, _params| match method {

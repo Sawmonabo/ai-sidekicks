@@ -27,6 +27,9 @@ impl ClaudeTurnSettlement {
         live: &LiveClaudeSession,
         compaction_end: Option<CompactionTurnEnd>,
     ) {
+        if let Some(servers) = &live.tool_servers {
+            servers.refresh_browser_tools();
+        }
         let session_id = live.session_id;
         // A turn that ended before its handshake reported settles on the state the process holds.
         if let Some(settled) = self

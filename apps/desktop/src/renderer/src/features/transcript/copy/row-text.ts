@@ -26,6 +26,7 @@ import { describeRowKind, classifyTranscriptRow, isFoldableCall } from "../rows/
 import { type TranscriptRowDensity } from "../rows/renderer.js";
 import { reasoningTailOf } from "../rows/thinking/reasoning-reading.js";
 import { toolRowHeadingOf, toolRowHeadingText } from "../rows/tool-heading.js";
+import { questionText } from "#renderer/store/session/events/question-reading.js";
 import { userMessageTextOf } from "../rows/user-message.js";
 import { runGroupHeadingOf, runGroupHeadingText } from "../runs/heading.js";
 import { systemMessageLinesOf } from "../system-messages/classifier.js";
@@ -160,6 +161,8 @@ function readRowTextAtOnce(rowKey: string, sources: RowTextSources): SelectedPar
     ]);
   }
   switch (classifyTranscriptRow(row)?.kind) {
+    case "question":
+      return { flavor: "text", text: questionText(row) };
     case "user-message": {
       const message = userMessageTextOf(row);
       return message === undefined ? undefined : { flavor: "text", text: message };

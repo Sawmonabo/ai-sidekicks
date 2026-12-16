@@ -15,6 +15,7 @@ import { keybindingOverrides } from "#renderer/registries/keybindings/overrides/
 import { KeybindingTable } from "#renderer/registries/keybindings/table.js";
 import type { CommandPaletteProps } from "#renderer/layout/CommandPalette/hooks/useCommandPalette.js";
 import { useTranscriptHoldsRunGroup } from "#renderer/features/transcript/index.js";
+import { PREVIEW_SELECTOR } from "#renderer/features/preview/index.js";
 import { useIsFocusInPane } from "#renderer/features/sessions/index.js";
 import { useCanMoveToBackground } from "#renderer/features/composer/index.js";
 
@@ -66,6 +67,7 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
   // there is a run to fold.
   const transcriptHoldsRunGroup = useTranscriptHoldsRunGroup(ownerWindow.document);
   // Whether focus is in a pane, so the pane moves' chords answer only there.
+  const previewFocused = useIsFocusInPane(ownerWindow.document, PREVIEW_SELECTOR);
   const paneFocused = useIsFocusInPane(ownerWindow.document);
   // Whether a running command can move, so Ctrl+B is bound only then.
   const commandCanMoveToBackground = useCanMoveToBackground();
@@ -80,6 +82,7 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
       onSettings: route.kind === "settings",
       transcriptHoldsRunGroup,
       paneFocused,
+      previewFocused,
       commandCanMoveToBackground,
       canInitializeGit: folder !== undefined,
     }),
@@ -88,6 +91,7 @@ export function useWindowCommands(input: WindowCommandsInput): WindowCommands {
       lastOpenedSessionId,
       transcriptHoldsRunGroup,
       paneFocused,
+      previewFocused,
       commandCanMoveToBackground,
       folder,
     ],

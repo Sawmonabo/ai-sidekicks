@@ -48,11 +48,12 @@ const INSERT_USAGE_TURN_SQL: &str = "INSERT INTO provider_account_usage_turns
   (turn_id, account_id, provider, occurred_at, session_id, run_id, model_id, input_tokens,
    output_tokens, cache_read_tokens, cache_write_tokens, reasoning_tokens, request_key, speed,
    processing_region, cache_write_extended_tokens, web_search_requests, thread_speed, subagent_id,
-   observed_credential_generation, daemon_started_at)
+   observed_credential_generation, daemon_started_at, billing_thread_id, billing_turn_id, total_tokens)
 SELECT @turn_id, account_id, provider, @occurred_at, @session_id, @run_id, @model_id,
   @input_tokens, @output_tokens, @cache_read_tokens, @cache_write_tokens, @reasoning_tokens,
   @request_key, @speed, @processing_region, @cache_write_extended_tokens, @web_search_requests,
-  @thread_speed, @subagent_id, @observed_credential_generation, @daemon_started_at
+  @thread_speed, @subagent_id, @observed_credential_generation, @daemon_started_at,
+  @billing_thread, @billing_turn, @total_tokens
 FROM provider_accounts WHERE account_id = @account_id";
 
 // A turn no session owns: no session or run, the generation the account's row holds now, the
@@ -266,6 +267,21 @@ fn insert_usage_turn_statement(
         sql: Cow::Borrowed(INSERT_USAGE_TURN_SQL),
         bindings: StatementBindings::Named(vec![
             text_binding("@turn_id", event_id),
+            count_binding("@total_tokens", recorded.token_count),
+            nullable_text_binding(
+                "@billing_thread",
+                recorded
+                    .billing_turn
+                    .as_ref()
+                    .map(|turn| turn.thread_id.as_str()),
+            ),
+            nullable_text_binding(
+                "@billing_turn",
+                recorded
+                    .billing_turn
+                    .as_ref()
+                    .map(|turn| turn.turn_id.as_str()),
+            ),
             text_binding("@account_id", recorded.provider_account_id.as_str()),
             text_binding("@occurred_at", occurred_at),
             text_binding("@session_id", session_id.text().as_str()),
@@ -452,6 +468,7 @@ pub(crate) mod tests {
             "cacheWriteTokens": cache_write,
             "reasoningTokens": reasoning,
             "containment": "confirmedSubtracted",
+            "providerName": first_provider(),
             "providerAccountId": turn.account,
             "credentialGeneration": turn.generation,
             "modelId": turn.model,

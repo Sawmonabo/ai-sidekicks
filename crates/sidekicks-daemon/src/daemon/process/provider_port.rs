@@ -166,7 +166,8 @@ pub(crate) fn build_provider_port(
             find_descriptor,
             callback_tools: {
                 let offered = Arc::clone(&offered_session_tools);
-                Arc::new(move |own_wake_up_tool| {
+                Arc::new(move |descriptor| {
+                    let own_wake_up_tool = descriptor.and_then(|driver| driver.own_wake_up_tool);
                     let offered = offered
                         .get()
                         .expect("the tool server is registered before the first spawn");
@@ -175,6 +176,11 @@ pub(crate) fn build_provider_port(
                         .tools
                         .iter()
                         .map(AgentTool::callback_tool)
+                        .chain(descriptor.into_iter().flat_map(|driver| {
+                            crate::agent_tools::browser::offered_browser_tools(
+                                driver.agent_tool_changes,
+                            )
+                        }))
                         .collect()
                 })
             },

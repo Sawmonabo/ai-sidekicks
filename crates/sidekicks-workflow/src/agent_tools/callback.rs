@@ -271,6 +271,12 @@ impl WorkflowTools {
             chain: WorkflowRunChainPlace::Starts {},
             input: None,
         };
+        let _turn = self
+            .engine
+            .starts
+            .enter()
+            .await
+            .map_err(HandlerError::from)?;
         let permit = self.engine.reserve().await?;
         if let Some(node) = node {
             let started = self

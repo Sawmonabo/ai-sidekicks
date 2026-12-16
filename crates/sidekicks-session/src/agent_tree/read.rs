@@ -403,6 +403,7 @@ pub fn read_agent_tree(
             None
         };
         let head = ChildRunHead {
+            stop_trigger: end.and_then(|end| end.stop_trigger),
             provider_name: place.map_or(run_agent.binding.provider_name, |place| {
                 tree.nodes[place].provider_name.clone()
             }),

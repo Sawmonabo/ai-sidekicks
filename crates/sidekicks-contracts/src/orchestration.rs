@@ -242,6 +242,14 @@ pub struct ChildRunFailureReason {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[garde(allow_unvalidated)]
 pub struct ChildRunHead {
+    /// Why this run stopped, when its final report named a trigger.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "crate::run::control::StopTrigger")]
+    pub stop_trigger: Option<crate::run::control::StopTrigger>,
     /// The provider the child runs on.
     pub provider_name: ProviderId,
     /// Whether the child can take a steer, including after a resumable end.

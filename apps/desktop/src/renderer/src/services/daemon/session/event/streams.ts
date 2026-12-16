@@ -16,6 +16,8 @@ import {
   AGENT_LIST_STREAM,
   ATTENTION_STREAM,
   CLOUD_TASK_STREAM,
+  PREVIEW_PAGE_STREAM,
+  PREVIEW_SERVER_STREAM,
   MCP_NOTICE_STREAM,
   PRESENCE_EVENT_STREAM,
   PROJECT_CLONE_STREAM,
@@ -133,6 +135,7 @@ export type SessionEventStream =
   | SessionDraftStream
   | ComposerOfferStream
   | SessionContextStream
+  | { readonly scope: "preview" }
   | { readonly scope: "cloud-tasks" };
 
 /** A stream that delivers the machine's notices. */
@@ -231,6 +234,8 @@ export const SESSION_EVENT_STREAMS: Readonly<Record<SessionEventStreamName, Sess
     [SESSION_MCP_SERVER_STREAM]: Object.freeze({
       scope: "composer-offers",
     } satisfies SessionEventStream),
+    [PREVIEW_PAGE_STREAM]: Object.freeze({ scope: "preview" } satisfies SessionEventStream),
+    [PREVIEW_SERVER_STREAM]: Object.freeze({ scope: "preview" } satisfies SessionEventStream),
     [CLOUD_TASK_STREAM]: Object.freeze({
       scope: "cloud-tasks",
     } satisfies SessionEventStream),

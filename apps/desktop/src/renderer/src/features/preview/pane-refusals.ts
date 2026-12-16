@@ -11,6 +11,7 @@ export const PREVIEW_PANE_REFUSAL_CODES = [
   "no-current-page",
   "file-address",
   "open-external-failed",
+  "preview-unavailable",
 ] as const;
 
 /** One code this pane may refuse with. Derived, so the set has exactly one home. */
