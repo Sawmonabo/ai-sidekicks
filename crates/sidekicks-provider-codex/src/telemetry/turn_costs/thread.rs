@@ -50,8 +50,10 @@ impl Worker {
         let Some(registry) = self.registry.upgrade() else {
             return Ok(());
         };
+        let account = &charge.row.provider_account_id;
+        let guest = registry.session_guest(charge.session, account).await?;
         let reply = registry
-            .read_on_account_home(&charge.row.provider_account_id, |service| async move {
+            .read_on_account_home(account, guest.as_ref(), |service| async move {
                 let connection = service.connection()?;
                 let params = GetAccountTokenUsageParams {
                     thread_id: Some(key.thread_id.as_str().to_owned()),

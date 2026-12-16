@@ -3,6 +3,7 @@
 //! The real conversation reports any substitution of its own newly generated profile.
 
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde_json::json;
@@ -10,6 +11,7 @@ use sidekicks_contracts::agent::definition::binding::ProviderToken;
 use sidekicks_contracts::session::controls::methods::{PermissionLevel, SessionMode};
 use sidekicks_provider::driver::contract::error::read_provider_words;
 use sidekicks_provider::driver::session_control::{StartingLevel, StartingLevelParams};
+use sidekicks_provider::wsl::GuestHome;
 use strum::VariantArray;
 
 use crate::app_server_protocol::{PERMISSION_PROFILE_LIST_METHOD, PermissionProfileListParams};
@@ -63,10 +65,11 @@ struct Profile {
 /// startup or the config read fails.
 pub(crate) async fn read_codex_session_config(
     registry: &CodexServiceRegistry,
+    guest: Option<&Arc<GuestHome>>,
     folder: Option<&Path>,
 ) -> Result<CodexConfigRead<CodexSessionConfig>, CodexError> {
     registry
-        .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
+        .read_on_personal_folder(guest, PersonalFolderRead::Config, |service| async move {
             let connection = service.connection()?;
             read_codex_config(&connection, folder, true).await
         })
@@ -79,25 +82,33 @@ pub(crate) async fn read_codex_starting_level(
     registry: &CodexServiceRegistry,
     params: StartingLevelParams,
 ) -> Result<StartingLevel, CodexError> {
+    let guest = registry
+        .session_guest(params.session_id, &params.provider_account_id)
+        .await
+        .map_err(CodexError::Driver)?;
     let folder = Some(params.working_folder.as_path());
-    let requested = match read_codex_session_config(registry, folder).await {
+    let requested = match read_codex_session_config(registry, guest.as_ref(), folder).await {
         Ok(read) => params
             .requested_level
             .unwrap_or(compose_starting_level(&read)?),
         Err(error) => return settle_refusal(error),
     };
     let level = registry
-        .read_on_account_home(&params.provider_account_id, |service| async move {
-            let connection = service.connection()?;
-            let allowed = read_allowed_levels(&connection, folder).await?;
-            let sandbox_ready = !allowed.contains(&PermissionLevel::Sandboxed)
-                || service.sandbox_unavailable_reason().await?.is_none();
-            Ok(StartingLevel::nearest_available(
-                requested,
-                &allowed,
-                sandbox_ready,
-            ))
-        })
+        .read_on_account_home(
+            &params.provider_account_id,
+            guest.as_ref(),
+            |service| async move {
+                let connection = service.connection()?;
+                let allowed = read_allowed_levels(&connection, folder).await?;
+                let sandbox_ready = !allowed.contains(&PermissionLevel::Sandboxed)
+                    || service.sandbox_unavailable_reason().await?.is_none();
+                Ok(StartingLevel::nearest_available(
+                    requested,
+                    &allowed,
+                    sandbox_ready,
+                ))
+            },
+        )
         .await;
     match level {
         Ok(level) => Ok(StartingLevel {

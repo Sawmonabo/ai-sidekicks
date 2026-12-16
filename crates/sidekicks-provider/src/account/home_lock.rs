@@ -75,6 +75,21 @@ impl AccountHomeLock {
         self.holds.acquire(provider_account_id).await
     }
 
+    /// Holds the account for a command that may refresh its sign-in. A sign-in starting as
+    /// the command wakes wins the race only if it marked the home before this hold.
+    pub async fn hold_after_sign_in(
+        &self,
+        account: &ProviderAccountId,
+    ) -> KeyHold<'_, ProviderAccountId> {
+        loop {
+            self.wait_out_sign_in(account).await;
+            let hold = self.hold(account.clone()).await;
+            if !self.is_signing_in(account) {
+                return hold;
+            }
+        }
+    }
+
     /// Marks `provider_account_id`'s home as one a sign-in's flow runs in until the answered mark
     /// drops. Taken under the home's hold, so a renewal running there has ended first.
     pub fn mark_signing_in(&self, provider_account_id: ProviderAccountId) -> SigningInMark {

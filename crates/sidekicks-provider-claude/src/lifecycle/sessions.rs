@@ -7,8 +7,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use futures::future::join_all;
-use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
+use sidekicks_provider::account::credential_home::home_path;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::SessionProcessState;
 use sidekicks_provider::driver::daemon_stop::{DaemonStopIntent, run_until};
@@ -32,7 +32,9 @@ use super::{ClaudeDriver, ClaudeSessionParts, internal};
 use crate::delivery::mcp_tasks::restore::ClaudeHeldCallSettle;
 use crate::run::rewind::ClaudeRewindTarget;
 use crate::run::rewind::fork::ClaudeForkRestart;
-use crate::session::conversation_file::{conversation_file_of, find_claude_taken_messages};
+use crate::session::conversation_file::{
+    find_claude_conversation_file, find_claude_taken_messages,
+};
 use crate::session::conversation_home::read_claude_conversation_home;
 use crate::session::errors::record_unheard_claude_failure;
 use crate::session::establishment::ClaudeResumeAnswer;
@@ -58,27 +60,46 @@ struct ClaudeSessionClose {
 
 impl ClaudeDriver {
     async fn record_file(&self, session_id: SessionId) -> Result<PathBuf, DriverError> {
-        let conversation = self.last_conversation(session_id).ok_or_else(|| {
+        let missing = || {
             DriverError::Internal(
                 format!("no Claude Code conversation of session {session_id} is known").into(),
             )
-        })?;
-        let file = conversation_file_of(
-            &conversation.spawn_environment,
-            &conversation.provider_session_id,
-        )
-        .await
-        .map_err(internal)?
-        .ok_or_else(|| {
-            DriverError::Internal(
-                format!(
-                    "the Claude Code conversation {} has no file",
-                    conversation.provider_session_id
-                )
-                .into(),
+        };
+        let (folder, handle) = if let Some(known) = self.last_conversation(session_id) {
+            (
+                known.host_config_folder().ok_or_else(missing)?,
+                known.provider_session_id,
             )
-        })?;
-        Ok(file)
+        } else {
+            // After a daemon restart a file read needs neither sign-in nor a surviving worktree.
+            let leg = self
+                .read_session_leg(session_id)
+                .await?
+                .ok_or_else(missing)?;
+            let handle = leg.resume_handle.ok_or_else(missing)?;
+            let guest = self.sources.session_files_guest(session_id).await?;
+            let recorded = read_claude_conversation_home(&leg.runtime_metadata);
+            let folder = match (guest, recorded) {
+                (Some(guest), Some(path)) => guest.host_path(&path),
+                (None, Some(path)) if path.is_absolute() => path,
+                (guest, _) => {
+                    let data = guest.as_ref().map_or_else(
+                        || self.sources.data_folder.clone(),
+                        |guest| guest.host_path(&guest.data),
+                    );
+                    home_path(&data, &leg.spawn_config.provider_account_id)
+                }
+            };
+            (folder, handle)
+        };
+        find_claude_conversation_file(&folder, &handle)
+            .await
+            .map_err(internal)?
+            .ok_or_else(|| {
+                DriverError::Internal(
+                    format!("the Claude Code conversation {handle} has no file").into(),
+                )
+            })
     }
 
     /// Reads the active record on the process that just resumed this conversation.
@@ -626,7 +647,12 @@ impl ClaudeDriver {
             .ended_conversation(session_id)
             .unwrap_or(known);
         if is_automatic
-            && has_claude_title(&ended.spawn_environment, &ended.provider_session_id).await?
+            && has_claude_title(
+                &ended.spawn_environment,
+                ended.guest.as_deref(),
+                &ended.provider_session_id,
+            )
+            .await?
         {
             return Ok(());
         }
@@ -723,6 +749,20 @@ impl ClaudeDriver {
             },
             None => None,
         };
+        // Purging must work after account removal or loss of the working folder.
+        if let Some(place) = sidekicks_workspace::wsl::distribution_place(params.place.as_ref()) {
+            let guest = sidekicks_provider::wsl::account_guest(
+                &sources.spawner,
+                &sources.command_search,
+                &crate::DESCRIPTOR,
+                place,
+                None,
+            )
+            .await?;
+            return crate::session::distribution::Request::Purge(params)
+                .send(&sources.spawner, &guest)
+                .await;
+        }
         // Claude Code's delete reads no account's settings, and its script names the home itself.
         let environment = sources.environment_without_home(&[], &[])?;
         let place = ClaudePurgePlace {
@@ -733,28 +773,12 @@ impl ClaudeDriver {
         let purged = purge_claude_conversations(
             &params,
             &place,
-            |provider_account_id| self.account_home(session_id, provider_account_id),
+            |account| async move { Ok(home_path(&sources.data_folder, &account)) },
             || self.agent_sdk.ready_for_delete(),
         )
         .await;
         drop(hold);
         purged.map_err(internal)
-    }
-
-    // The configuration home of `provider_account_id`'s account, as the session resolves it.
-    async fn account_home(
-        &self,
-        session_id: SessionId,
-        provider_account_id: ProviderAccountId,
-    ) -> Result<PathBuf, Box<dyn Error + Send + Sync>> {
-        let context = self
-            .sources
-            .ports
-            .spawn_contexts
-            .require_port()?
-            .resolve_spawn_context(session_id, provider_account_id)
-            .await?;
-        Ok(context.account_folders.configuration_folder)
     }
 
     /// The session's stored leg, as the run engine reads it; `None` for a session that never ran.

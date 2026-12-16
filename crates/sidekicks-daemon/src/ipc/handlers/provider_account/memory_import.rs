@@ -49,6 +49,7 @@ pub(super) fn register_provider_account_memory_import(
                     })?;
                 let outcome = import_memory(
                     &sources.accounts,
+                    &sources.spawner,
                     &sources.home_lock,
                     Arc::clone(legs),
                     account.account_id.clone(),

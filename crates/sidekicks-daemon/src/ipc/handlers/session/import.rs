@@ -90,7 +90,7 @@ impl SessionImports {
     ) -> Result<SessionId, HandlerError> {
         let tree = worktree.worktree_id;
         let root = worktree.fs_root.to_string_lossy().into_owned();
-        let (project_id, repo_mount_id) = self
+        let (project_id, repo_mount_id, source_place) = self
             .reads
             .read(ReadLength::Short, move |reader| {
                 let pair = reader
@@ -105,7 +105,9 @@ impl SessionImports {
                             text_column(row, 1, |text| RepoMountId::new(&text))?,
                         ))
                     })?;
-                Ok::<_, ImportReadError>(pair)
+                let place =
+                    sidekicks_store::database::session_place::read_session_place(reader, &source)?;
+                Ok::<_, ImportReadError>((pair.0, pair.1, place))
             })
             .await
             .map_err(internal)?;
@@ -115,6 +117,7 @@ impl SessionImports {
                     provider,
                     provider_session_id,
                     source: ConversationSource::Account(account),
+                    source_place,
                     project_id,
                     repo_mount_id,
                     directory: worktree.fs_root,

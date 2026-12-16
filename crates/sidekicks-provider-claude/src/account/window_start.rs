@@ -187,7 +187,10 @@ async fn run_claude_smallest_turn(
         folders,
         &CLAUDE_WINDOW_TURN_FOLDER,
         async |executable, _folder| {
-            let working_folder = legs.launcher.control_folder_for(executable).await?;
+            let working_folder = legs
+                .launcher
+                .control_folder_for(executable.guest.as_deref())
+                .await?;
             let mut arguments: Vec<String> = CLAUDE_WINDOW_TURN_ARGUMENTS
                 .into_iter()
                 .map(str::to_owned)

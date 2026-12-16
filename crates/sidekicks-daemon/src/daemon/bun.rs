@@ -261,8 +261,23 @@ pub(crate) struct GuestBun {
 }
 
 impl GuestBun {
-    /// The guest install is local to this distribution, including its download staging folder.
-    pub(crate) fn new(tools: &Path, isolated: bool) -> io::Result<Self> {
+    /// One installer per distribution, so a workflow and a provider never race to publish bun.
+    pub(crate) async fn shared(spawner: &sidekicks_platforms::Spawner) -> io::Result<Arc<Self>> {
+        static BUN: tokio::sync::OnceCell<Arc<GuestBun>> = tokio::sync::OnceCell::const_new();
+        let program = BUN
+            .get_or_try_init(|| async {
+                let folder = &sidekicks_platforms::wsl::guest_folders(spawner)?.data;
+                let home = folder
+                    .parent()
+                    .ok_or_else(|| io::Error::other("no guest home"))?;
+                let tools = sidekicks_store::data_folder::tools_folder(folder);
+                Self::new(&tools, super::wsl::isolated(home)).map(Arc::new)
+            })
+            .await?;
+        Ok(Arc::clone(program))
+    }
+
+    fn new(tools: &Path, isolated: bool) -> io::Result<Self> {
         Ok(Self {
             install: BunInstall::for_release(tools).map_err(io::Error::other)?,
             isolated,

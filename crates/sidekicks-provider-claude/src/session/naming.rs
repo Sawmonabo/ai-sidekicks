@@ -21,7 +21,6 @@ use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::record::Record;
 use sidekicks_ipc::domain_error::DomainError;
-use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::agent_run::AgentSettings;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::generation::{
@@ -79,11 +78,19 @@ impl ClaudeDriver {
         let window = if let Some(window) = target.model.context_window {
             window
         } else {
-            let environment = self.sources.account_environment(&target.account).await?;
+            let guest = self
+                .sources
+                .read_guest(Some(target.session_id), Some(&target.account))
+                .await?;
+            let environment = self
+                .sources
+                .account_read_environment(&target.account, guest.as_deref())
+                .await?;
             let model = target.model.id;
             let catalog = self
                 .starts
                 .read_model_catalog(
+                    guest,
                     environment,
                     target.account,
                     Some(ClaudeDraftRead {
@@ -116,11 +123,12 @@ impl ClaudeDriver {
             .lowest_effort()
             .cloned()
             .map(RequestedEffort::from_token);
+        let guest = self.sources.session_files_guest(target.session_id).await?;
         let mut legs = compose_resting_legs(
             &self.sources,
             target.session_id,
             target.account.clone(),
-            Some(self.launcher.control_only_folder().await?),
+            Some(self.launcher.control_folder_for(guest.as_deref()).await?),
             None,
             Some(Vec::new()),
             compose_folderless_posture(PermissionLevel::Readonly),
@@ -457,18 +465,20 @@ pub(crate) async fn observe_claude_title(
 /// changes a terminal made that the live process has not read yet. Fails on a read error.
 pub(crate) async fn has_claude_title(
     environment: &[(String, String)],
+    guest: Option<&sidekicks_provider::wsl::GuestHome>,
     conversation_id: &str,
 ) -> Result<bool, DriverError> {
-    Ok(recorded_claude_title(environment, conversation_id)
+    Ok(recorded_claude_title(environment, guest, conversation_id)
         .await?
         .is_some())
 }
 
 async fn recorded_claude_title(
     environment: &[(String, String)],
+    guest: Option<&sidekicks_provider::wsl::GuestHome>,
     conversation_id: &str,
 ) -> Result<Option<String>, DriverError> {
-    let Some(file) = conversation_file_of(environment, conversation_id)
+    let Some(file) = conversation_file_of(environment, guest, conversation_id)
         .await
         .map_err(|error| DriverError::Internal(Box::new(error)))?
     else {
@@ -491,12 +501,13 @@ pub(crate) async fn tell_live_claude_session_name(
     // until we have the spelling Claude Code saved, even when it sends no echo at all.
     let mut titles = live.titles.lock().await;
     let environment = &live.spawn_bound_legs.spawn_environment;
+    let guest = live.spawn_bound_legs.guest.as_deref();
     let conversation_id = &live.provider_session_id;
     if titles.current.as_ref() == Some(&name)
         || is_automatic
             && (titles.current.is_some()
                 || titles.startup == StartupTitle::Copy
-                || has_claude_title(environment, conversation_id).await?)
+                || has_claude_title(environment, guest, conversation_id).await?)
     {
         return Ok(());
     }
@@ -509,7 +520,7 @@ pub(crate) async fn tell_live_claude_session_name(
         .await?;
     titles.startup = StartupTitle::None;
     titles.current = Some(name);
-    if let Some(saved) = recorded_claude_title(environment, conversation_id).await? {
+    if let Some(saved) = recorded_claude_title(environment, guest, conversation_id).await? {
         titles.current = Some(saved);
     }
     Ok(())
@@ -538,6 +549,7 @@ pub(crate) async fn stored_claude_conversation(
     )
     .await?;
     Ok(ClaudeEndedConversation {
+        guest: legs.guest,
         provider_session_id,
         spawn_environment: legs.spawn_environment,
         working_directory: legs.working_directory,
@@ -615,7 +627,7 @@ async fn run_hidden_turn(
                 session_rules: &[],
                 step_bound: None,
                 in_process_servers: None,
-                path_rules: PathRules::NATIVE,
+                path_rules: legs.path_rules(),
                 // A hidden turn has no tool server.
                 config_sources: None,
             },

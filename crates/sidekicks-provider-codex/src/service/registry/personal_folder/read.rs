@@ -15,9 +15,11 @@
 use std::future::Future;
 use std::sync::Arc;
 
+use sidekicks_provider::wsl::GuestHome;
+
 use crate::service::home::{CodexHomeKind, CodexServiceHome, CodexServiceKind};
-use crate::service::registry::account_home_read::HomeHold;
-use crate::service::registry::{CodexServiceRegistry, is_terminal_reach_home};
+use crate::service::registry::account_home_read::{HeldServiceOnHome, HomeHold};
+use crate::service::registry::{CodexServiceRegistry, is_terminal_reach_home, personal_folder};
 use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 
@@ -48,15 +50,39 @@ impl CodexServiceRegistry {
     /// folder made, once the daemon is shutting down, as the start fails, and as `read` fails.
     pub(crate) async fn read_on_personal_folder<Answer, Reading>(
         &self,
+        guest: Option<&Arc<GuestHome>>,
         purpose: PersonalFolderRead,
         read: impl FnOnce(Arc<CodexService>) -> Reading,
     ) -> Result<Answer, CodexError>
     where
         Reading: Future<Output = Result<Answer, CodexError>>,
     {
-        let home = self.homes.terminal_reach_home();
-        super::check_personal_folder(&self.dependencies.data_folder, &home.codex_home)
-            .map_err(CodexError::Driver)?;
+        let held = self.hold_personal_service(guest, purpose).await?;
+        read(Arc::clone(held.service())).await
+    }
+
+    /// Holds the service across a scan and the individual conversations copied from it.
+    /// Fails if the folder or service cannot be reached.
+    pub(crate) async fn hold_personal_service(
+        &self,
+        guest: Option<&Arc<GuestHome>>,
+        purpose: PersonalFolderRead,
+    ) -> Result<HeldServiceOnHome, CodexError> {
+        let home = if let Some(guest) = guest {
+            let folder = personal_folder(guest);
+            for data in [&guest.data, &guest.mounted_data] {
+                super::check_personal_folder(data, &folder).map_err(CodexError::Driver)?;
+            }
+            CodexServiceHome {
+                codex_home: guest.host_path(&folder),
+                kind: CodexHomeKind::PersonalFolder,
+            }
+        } else {
+            let home = self.homes.terminal_reach_home();
+            super::check_personal_folder(&self.dependencies.data_folder, &home.codex_home)
+                .map_err(CodexError::Driver)?;
+            home
+        };
         let is_present = tokio::fs::try_exists(&home.codex_home)
             .await
             .map_err(|error| CodexError::Transport {
@@ -64,37 +90,29 @@ impl CodexServiceRegistry {
                 cause: Some(Box::new(error)),
             })?;
         if !is_present && purpose != PersonalFolderRead::Write {
+            let data = guest.map_or_else(
+                || self.dependencies.data_folder.clone(),
+                |guest| guest.host_path(&guest.data),
+            );
             let stand_in = CodexServiceHome {
-                codex_home: self
-                    .dependencies
-                    .data_folder
-                    .join(CODEX_ABSENT_FOLDER_READ_FOLDER),
+                codex_home: data.join(CODEX_ABSENT_FOLDER_READ_FOLDER),
                 kind: CodexHomeKind::PersonalFolder,
             };
-            let held = self
-                .hold_service(stand_in, None, HomeHold::OwnFolder)
-                .await?;
-            return read(Arc::clone(held.service())).await;
+            return self
+                .hold_service(stand_in, None, guest, HomeHold::OwnFolder)
+                .await;
         }
-        if matches!(
-            purpose,
-            PersonalFolderRead::Config | PersonalFolderRead::Write
-        ) {
-            return self.read_on_home(home, read).await;
-        }
-        if let Some(service) = self
-            .daemon_terminal_service()
-            .filter(|service| service.is_serving())
-        {
-            service
-                .ensure_started(self.dependencies.startup_timeout)
-                .await?;
-            return read(service).await;
-        }
-        let held = self
-            .hold_service(home, None, HomeHold::TransientOnly)
-            .await?;
-        read(Arc::clone(held.service())).await
+        let hold = if purpose == PersonalFolderRead::Probe {
+            if let Some(service) = self.serving_service_on(&home.codex_home)
+                && service.kind() == CodexServiceKind::Terminal
+            {
+                return self.hold_lasting(service).await;
+            }
+            HomeHold::TransientOnly
+        } else {
+            HomeHold::ServingFirst
+        };
+        self.hold_service(home, None, guest, hold).await
     }
 
     /// Runs `probe`, the machine probe, on `service`, the one a read on the person's own folder
@@ -111,24 +129,14 @@ impl CodexServiceRegistry {
     {
         let is_transient =
             service.kind() == CodexServiceKind::Transient && is_terminal_reach_home(service.home());
-        let is_terminal = self
-            .daemon_terminal_service()
-            .is_some_and(|terminal| Arc::ptr_eq(&terminal, &service));
-        if is_transient || is_terminal {
+        if is_transient || service.kind() == CodexServiceKind::Terminal {
             return probe(service).await;
         }
-        self.read_on_personal_folder(PersonalFolderRead::Probe, probe)
-            .await
-    }
-
-    // The daemon's own terminal service on the person's own folder, serving or not; `None` where
-    // the folder holds no service or a joined one, which terminal reach may still name.
-    fn daemon_terminal_service(&self) -> Option<Arc<CodexService>> {
-        let home = self.homes.terminal_reach_home();
-        self.lock()
-            .by_home
-            .get(&home.codex_home)
-            .filter(|service| service.kind() == CodexServiceKind::Terminal)
-            .cloned()
+        self.read_on_personal_folder(
+            service.dependencies().guest.as_ref(),
+            PersonalFolderRead::Probe,
+            probe,
+        )
+        .await
     }
 }

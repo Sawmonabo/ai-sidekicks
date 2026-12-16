@@ -18,15 +18,15 @@ use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_ipc::registry::HandlerError;
-use sidekicks_platforms::create_missing_private_folders;
+use sidekicks_platforms::{PathRules, Spawner, create_missing_private_folders};
 use sidekicks_std::file::tree_copy::{TreeCopyError, TreeCopyFollower, TreeCopyPolicy, copy_tree};
 use sidekicks_std::mutex_lock::lock;
 
-use crate::account::credential_home::CredentialHome;
 use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::home_lock::AccountHomeLock;
 use crate::account::registry::ProviderAccountRegistry;
 use crate::driver::contract::account::{MemoryImportStore, ProviderMemoryImportLegs};
+use crate::wsl::{GuestHome, Request};
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod test_fixture;
@@ -41,7 +41,7 @@ pub enum MemoryImportError {
     /// A memory folder could not be read, a file not copied, or the person's provider settings not
     /// read; a folder's or a file's failure names no path.
     #[error("the memory could not be copied")]
-    Copy(#[source] io::Error),
+    Copy(#[from] io::Error),
     /// The account could not be read, its home is not there, or the outcome was not stored.
     #[error(transparent)]
     Registry(#[from] ProviderAccountRegistryError),
@@ -62,6 +62,7 @@ struct CopiedFiles<'copy> {
 /// and as [`MemoryImportError`] says otherwise.
 pub async fn import_memory(
     registry: &ProviderAccountRegistry,
+    spawner: &Spawner,
     home_lock: &AccountHomeLock,
     legs: Arc<dyn ProviderMemoryImportLegs>,
     account_id: ProviderAccountId,
@@ -71,10 +72,28 @@ pub async fn import_memory(
     if account.memory_import.is_some() {
         return Err(MemoryImportError::AlreadyImported);
     }
-    let home = account.credential_home;
-    let copied = tokio::task::spawn_blocking(move || copy_memory(legs.as_ref(), &home))
+    let homes = registry.memory_import_homes(spawner, &account).await?;
+    let mut copied = 0;
+    for guest in homes {
+        let home = guest.as_ref().map_or_else(
+            || account.credential_home.path().to_owned(),
+            |guest| {
+                guest
+                    .account
+                    .as_ref()
+                    .expect("the account home was prepared")
+                    .local
+                    .clone()
+            },
+        );
+        let legs = Arc::clone(&legs);
+        let spawner = spawner.clone();
+        copied += tokio::task::spawn_blocking(move || {
+            copy_memory(legs.as_ref(), &spawner, &home, guest.as_ref())
+        })
         .await
-        .map_err(|error| MemoryImportError::Copy(io::Error::other(error)))??;
+        .map_err(io::Error::other)??;
+    }
     let outcome = SafeInt::new(copied).map_or(
         ProviderAccountMemoryImportOutcome::NothingToImport {},
         |count| ProviderAccountMemoryImportOutcome::Imported {
@@ -101,13 +120,14 @@ impl From<MemoryImportError> for HandlerError {
     }
 }
 
-// Copies every store `legs` name for `home`, a store whose folder does not stand skipped, and
-// answers how many of the person's files were copied.
 fn copy_memory(
     legs: &dyn ProviderMemoryImportLegs,
-    home: &CredentialHome,
+    spawner: &Spawner,
+    home: &Path,
+    guest: Option<&Arc<GuestHome>>,
 ) -> Result<u64, MemoryImportError> {
-    if !fs::symlink_metadata(home.path())
+    let host_home = guest.map_or_else(|| home.to_owned(), |guest| guest.host_path(home));
+    if !fs::symlink_metadata(host_home)
         .map_err(ProviderAccountRegistryError::CredentialHome)?
         .is_dir()
     {
@@ -116,14 +136,30 @@ fn copy_memory(
         )
         .into());
     }
-    let mut copied = 0;
-    for store in legs
-        .memory_import_stores(home)
-        .map_err(MemoryImportError::Copy)?
-    {
-        copied += copy_store(&store).map_err(MemoryImportError::Copy)?;
+    let mut stores = legs.memory_import_stores(home, guest)?;
+    let Some(guest) = guest else {
+        return Ok(copy_stores(&stores)?);
+    };
+    for store in &mut stores {
+        for path in std::iter::once(&mut store.source).chain(&mut store.destinations) {
+            *path = PathRules::NATIVE.posix_form(path).into();
+        }
     }
-    Ok(copied)
+    Ok(
+        tokio::runtime::Handle::current().block_on(sidekicks_platforms::wsl::request(
+            spawner,
+            &guest.place,
+            &Request::ImportMemory { stores },
+        ))?,
+    )
+}
+
+/// Copies on the machine that owns the files, keeping existing files and counting each source
+/// file once. A failed copy leaves the account eligible to retry.
+pub(crate) fn copy_stores(stores: &[MemoryImportStore]) -> io::Result<u64> {
+    stores
+        .iter()
+        .try_fold(0, |count, store| Ok(count + copy_store(store)?))
 }
 
 // Copies `store` into each of its folders and answers how many of its files at least one took.

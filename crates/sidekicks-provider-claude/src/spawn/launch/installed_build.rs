@@ -139,6 +139,7 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
     /// resolution, the start or `initialize` fails.
     fn read_session_listing(
         &self,
+        guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         environment: Vec<(String, String)>,
         working_directory: PathBuf,
         provider_account_id: ProviderAccountId,
@@ -159,6 +160,7 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
     /// `provider_account_id`'s account. A draft reads its settings in that same process.
     fn read_model_catalog(
         &self,
+        guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         environment: Vec<(String, String)>,
         provider_account_id: ProviderAccountId,
         draft: Option<ClaudeDraftRead>,
@@ -168,6 +170,7 @@ pub(crate) trait ClaudeProcessStarts: Send + Sync {
     /// that keeps nothing, started in `environment`. Fails with the driver's error.
     fn read_capabilities(
         &self,
+        guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         environment: Vec<(String, String)>,
     ) -> BoxFuture<'_, Result<GetCapabilitiesResult, DriverError>>;
 
@@ -229,8 +232,16 @@ impl ClaudeInstalledBuild {
 
     // Hands `step`, a step of a read of the build's version, back, noting its failure to the Agent
     // SDK's calls.
-    fn note_failed_version_read<T, E: Error + 'static>(&self, step: Result<T, E>) -> Result<T, E> {
-        step.inspect_err(|failure| self.agent_sdk.note_version_read_failure(failure))
+    fn note_failed_version_read<T, E: Error + 'static>(
+        &self,
+        native: bool,
+        step: Result<T, E>,
+    ) -> Result<T, E> {
+        step.inspect_err(|failure| {
+            if native {
+                self.agent_sdk.note_version_read_failure(failure);
+            }
+        })
     }
 
     // Starts `executable` with `arguments` in `working_folder` for `provider_account_id` and sends
@@ -291,6 +302,22 @@ async fn resolve_claude_build_in_folders(
     .await
 }
 
+/// Resolves the distribution's installed command with the same update policy as native reads.
+pub(crate) async fn resolve_guest_build(
+    spawner: &sidekicks_platforms::Spawner,
+    guest: &Arc<sidekicks_provider::wsl::GuestHome>,
+    environment: &[(String, String)],
+) -> Result<ResolvedProviderExecutable, DriverError> {
+    guest
+        .resolve_build(
+            spawner,
+            &DESCRIPTOR,
+            environment,
+            compose_claude_subcommand_arguments(&ClaudeSpawnSettings::export_off(), &[]),
+        )
+        .await
+}
+
 impl ClaudeProcessLauncher {
     /// Resolves the configured build where this process will run.
     pub(crate) async fn resolve_session_build(
@@ -301,17 +328,22 @@ impl ClaudeProcessLauncher {
         environment: Vec<(String, String)>,
     ) -> Result<ResolvedProviderExecutable, DriverError> {
         if let Some(guest) = guest {
-            return guest
-                .resolve_build(
-                    &self.spawner,
-                    &DESCRIPTOR,
-                    &environment,
-                    compose_claude_subcommand_arguments(&ClaudeSpawnSettings::export_off(), &[]),
-                )
-                .await;
+            return resolve_guest_build(&self.spawner, guest, &environment).await;
         }
         resolve_claude_build(search, home, environment).await
     }
+}
+
+/// Whether the selected installation has an administrator's MCP file.
+pub(super) async fn has_managed_mcp_file(executable: &ResolvedProviderExecutable) -> bool {
+    let managed_folder = match &executable.guest {
+        Some(guest) => guest
+            .managed_settings
+            .as_ref()
+            .map(|folder| guest.host_path(folder)),
+        None => DESCRIPTOR.managed_settings_folder(),
+    };
+    has_readable_managed_mcp_file(managed_folder.as_deref()).await
 }
 
 impl ClaudeProcessStarts for ClaudeInstalledBuild {
@@ -321,7 +353,9 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
     ) -> BoxFuture<'a, Result<ClaudeStartedSession, ClaudeLaunchError>> {
         async move {
             let environment = request.spawn.legs.spawn_environment.clone();
+            let native = request.spawn.legs.guest.is_none();
             let executable = self.note_failed_version_read(
+                native,
                 self.launcher
                     .resolve_session_build(
                         &self.command_search,
@@ -348,7 +382,9 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
             .await;
             match version {
                 Ok(version) => {
-                    self.agent_sdk.note_installed_version(&version.report).await;
+                    if native {
+                        self.agent_sdk.note_installed_version(&version.report).await;
+                    }
                     Ok(ClaudeStartedSession {
                         identity: process.identity(),
                         document_environment: process.document_environment().clone(),
@@ -361,7 +397,9 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     })
                 }
                 Err(error) => {
-                    self.agent_sdk.note_version_read_failure(&error);
+                    if native {
+                        self.agent_sdk.note_version_read_failure(&error);
+                    }
                     process.terminate().await;
                     Err(error.into())
                 }
@@ -387,9 +425,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     environment,
                 )
                 .await?;
-            let has_managed_mcp_file =
-                has_readable_managed_mcp_file(DESCRIPTOR.managed_settings_folder().as_deref())
-                    .await;
+            let has_managed_mcp_file = has_managed_mcp_file(&executable).await;
             super::control_only::read_agent_memory_switch(
                 &self.launcher,
                 &executable,
@@ -492,6 +528,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
 
     fn read_session_listing(
         &self,
+        guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         environment: Vec<(String, String)>,
         working_directory: PathBuf,
         provider_account_id: ProviderAccountId,
@@ -502,11 +539,10 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
             (Arc::clone(&self.launcher), Arc::clone(&self.command_search));
         let home_folder = self.home_folder.clone();
         async move {
-            let executable =
-                resolve_claude_build(&command_search, &home_folder, environment).await?;
-            let has_managed_mcp_file =
-                has_readable_managed_mcp_file(DESCRIPTOR.managed_settings_folder().as_deref())
-                    .await;
+            let executable = launcher
+                .resolve_session_build(&command_search, &home_folder, guest.as_ref(), environment)
+                .await?;
+            let has_managed_mcp_file = has_managed_mcp_file(&executable).await;
             read_claude_session_listing(
                 &launcher,
                 &executable,
@@ -527,15 +563,16 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
         title: String,
     ) -> BoxFuture<'_, Result<(), ClaudeLaunchError>> {
         async move {
-            let executable = resolve_claude_build(
-                &self.command_search,
-                &self.home_folder,
-                conversation.spawn_environment.clone(),
-            )
-            .await?;
-            let has_managed_mcp_file =
-                has_readable_managed_mcp_file(DESCRIPTOR.managed_settings_folder().as_deref())
-                    .await;
+            let executable = self
+                .launcher
+                .resolve_session_build(
+                    &self.command_search,
+                    &self.home_folder,
+                    conversation.guest.as_ref(),
+                    conversation.spawn_environment.clone(),
+                )
+                .await?;
+            let has_managed_mcp_file = has_managed_mcp_file(&executable).await;
             rename_claude_conversation(
                 &self.launcher,
                 &executable,
@@ -550,13 +587,21 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
 
     fn read_model_catalog(
         &self,
+        guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         environment: Vec<(String, String)>,
         provider_account_id: ProviderAccountId,
         draft: Option<ClaudeDraftRead>,
     ) -> BoxFuture<'_, Result<ClaudeModelCatalogReading, ClaudeLaunchError>> {
         async move {
-            let executable =
-                resolve_claude_build(&self.command_search, &self.home_folder, environment).await?;
+            let executable = self
+                .launcher
+                .resolve_session_build(
+                    &self.command_search,
+                    &self.home_folder,
+                    guest.as_ref(),
+                    environment,
+                )
+                .await?;
             read_claude_model_catalog(&self.launcher, &executable, provider_account_id, draft).await
         }
         .boxed()
@@ -564,11 +609,21 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
 
     fn read_capabilities(
         &self,
+        guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         environment: Vec<(String, String)>,
     ) -> BoxFuture<'_, Result<GetCapabilitiesResult, DriverError>> {
         async move {
+            let native = guest.is_none();
             let executable = self.note_failed_version_read(
-                resolve_claude_build(&self.command_search, &self.home_folder, environment).await,
+                native,
+                self.launcher
+                    .resolve_session_build(
+                        &self.command_search,
+                        &self.home_folder,
+                        guest.as_ref(),
+                        environment,
+                    )
+                    .await,
             )?;
             let request = ProviderVersionHandshakeRequest {
                 provider: DESCRIPTOR.provider_id(),
@@ -576,6 +631,7 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                 executable,
             };
             let short = self.note_failed_version_read(
+                native,
                 ClaudeShortProcess::start_control_only(
                     &self.launcher,
                     &request.executable,
@@ -588,10 +644,12 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
             )?;
             let read = async {
                 self.note_failed_version_read(
+                    native,
                     short.initialize().await.map_err(ClaudeLaunchError::from),
                 )?;
                 let process = Arc::clone(&short.process);
                 let version = self.note_failed_version_read(
+                    native,
                     read_spawned_version(
                         &request,
                         async move |_request: &ProviderVersionHandshakeRequest| {
@@ -600,7 +658,9 @@ impl ClaudeProcessStarts for ClaudeInstalledBuild {
                     )
                     .await,
                 )?;
-                self.agent_sdk.note_installed_version(&version.report).await;
+                if native {
+                    self.agent_sdk.note_installed_version(&version.report).await;
+                }
                 read_claude_capabilities(
                     &version,
                     &mut ClaudeProbeExchange {

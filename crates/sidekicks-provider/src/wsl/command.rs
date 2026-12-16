@@ -147,7 +147,8 @@ fn installation_environment(
     environment
 }
 
-pub(super) async fn read_build(
+/// Reads the provider's installed version using the distribution's own login environment.
+pub async fn read_build(
     spawner: &Spawner,
     provider: &ProviderDescriptor,
     command: Option<String>,

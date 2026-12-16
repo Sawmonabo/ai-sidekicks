@@ -447,6 +447,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
 
     fn read_session_listing(
         &self,
+        _guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         _environment: Vec<(String, String)>,
         _working_directory: PathBuf,
         _provider_account_id: ProviderAccountId,
@@ -466,6 +467,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
 
     fn read_model_catalog(
         &self,
+        _guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         _environment: Vec<(String, String)>,
         _provider_account_id: ProviderAccountId,
         _draft: Option<ClaudeDraftRead>,
@@ -488,6 +490,7 @@ impl ClaudeProcessStarts for ScriptedStarts {
 
     fn read_capabilities(
         &self,
+        _guest: Option<Arc<sidekicks_provider::wsl::GuestHome>>,
         _environment: Vec<(String, String)>,
     ) -> BoxFuture<'_, Result<GetCapabilitiesResult, DriverError>> {
         async { Err(DriverError::Internal("no capabilities scripted".into())) }.boxed()

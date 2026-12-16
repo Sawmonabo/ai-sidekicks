@@ -291,7 +291,7 @@ impl CloudMethods {
             .await
             .map_err(internal)?;
         let page = driver
-            .list(account, None, None)
+            .list(session, account, None, None)
             .await
             .map_err(|error| unavailable(&provider, error))?;
         for label in page.tasks.into_iter().filter_map(|task| task.environment) {

@@ -56,21 +56,44 @@ impl ClaudeDriver {
             }
             None => None,
         };
-        let environment = match self.last_conversation(session_id) {
-            Some(conversation) => conversation.spawn_environment,
-            None => {
-                self.sources
-                    .account_environment(&session.provider_account_id)
-                    .await?
-            }
+        let recorded = session
+            .runtime_metadata
+            .as_ref()
+            .and_then(crate::session::conversation_home::read_claude_conversation_home);
+        let folder = if let Some(conversation) = self.last_conversation(session_id) {
+            let rules = conversation
+                .guest
+                .as_ref()
+                .map_or(PathRules::NATIVE, |_| PathRules::Posix);
+            crate::spawn::environment::claude_config_folder(&conversation.spawn_environment, rules)
+                .expect("every Claude Code home names its config folder")
+        } else if let Some(recorded) = recorded {
+            recorded
+        } else if let Some(guest) = sidekicks_provider::wsl::session_guest(
+            &self.sources.spawner,
+            &self.sources.pool,
+            &self.sources.command_search,
+            &DESCRIPTOR,
+            session_id,
+            &session.provider_account_id,
+        )
+        .await?
+        {
+            guest
+                .account
+                .as_ref()
+                .expect("the session has an account")
+                .local
+                .clone()
+        } else {
+            let environment = self
+                .sources
+                .account_environment(&session.provider_account_id)
+                .await?;
+            claude_account_config_folder(&environment)
         };
         let auto_memory = read_claude_auto_memory(kept.as_ref(), session.auto_memory);
-        let home = FilesystemPath::new(
-            claude_account_config_folder(&environment)
-                .to_string_lossy()
-                .into_owned(),
-        )
-        .map_err(internal)?;
+        let home = FilesystemPath::new(folder.to_string_lossy().into_owned()).map_err(internal)?;
         let entries = kept
             .iter()
             .flat_map(|kept| {
@@ -141,7 +164,8 @@ impl ClaudeDriver {
                     .await?;
             }
             let legs = &live.spawn_bound_legs;
-            let inherits_switch = PathRules::NATIVE
+            let inherits_switch = legs
+                .path_rules()
                 .environment_value(&legs.spawn_environment, DISABLE_AGENT_MEMORY)
                 .is_some();
             let sandboxed = lock(&live.settings)

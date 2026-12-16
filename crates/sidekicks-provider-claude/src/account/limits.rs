@@ -91,7 +91,9 @@ async fn observe_claude_limits(
                 &legs.launcher,
                 executable,
                 arguments,
-                legs.launcher.control_folder_for(executable).await?,
+                legs.launcher
+                    .control_folder_for(executable.guest.as_deref())
+                    .await?,
                 Some(provider_account_id.clone()),
                 None,
                 None,

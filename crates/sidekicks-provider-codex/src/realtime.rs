@@ -80,8 +80,9 @@ impl VoiceCallLeg for CodexDriver {
             let account =
                 read_current_account(&parts.ports.provider_accounts, DESCRIPTOR.provider_id())
                     .await?;
+            let guest = self.registry.preferred_guest(Some(&account)).await?;
             self.registry
-                .read_on_account_home(&account, |service| async move {
+                .read_on_account_home(&account, guest.as_ref(), |service| async move {
                     let connection = service.connection()?;
                     Ok::<_, CodexError>(settings(&connection, None).await?.list)
                 })

@@ -91,6 +91,7 @@ impl ClaudeAddedFolder {
 /// Where a process resolves the folders its settings add: its working folders, which a folder
 /// inside adds nothing to, its home and its config folder.
 pub(crate) struct ClaudeAddedFolderPlaces<'a> {
+    rules: PathRules,
     working_folders: &'a [PathBuf],
     home: Option<PathBuf>,
     config_folder: Option<PathBuf>,
@@ -208,12 +209,14 @@ impl<'a> ClaudeAddedFolderPlaces<'a> {
     pub(crate) fn of(
         working_folders: &'a [PathBuf],
         spawn_environment: &[(String, String)],
+        rules: PathRules,
     ) -> Self {
         Self {
+            rules,
             working_folders,
-            home: claude_home_places(spawn_environment, PathRules::NATIVE)
+            home: claude_home_places(spawn_environment, rules)
                 .map(|places| places.config_file_folder),
-            config_folder: claude_config_folder(spawn_environment, PathRules::NATIVE),
+            config_folder: claude_config_folder(spawn_environment, rules),
         }
     }
 
@@ -234,11 +237,14 @@ impl<'a> ClaudeAddedFolderPlaces<'a> {
         {
             return None;
         }
-        if path.is_absolute() {
+        if self.rules.is_absolute(entry) {
             return Some(path.to_path_buf());
         }
         if let Some(in_home) = entry.strip_prefix("~/") {
-            return self.home.as_ref().map(|home| home.join(in_home));
+            return self
+                .home
+                .as_ref()
+                .map(|home| self.rules.join(&home.to_string_lossy(), in_home).into());
         }
         // A bare `~`, or another user's home.
         if entry.starts_with('~') {
@@ -251,7 +257,7 @@ impl<'a> ClaudeAddedFolderPlaces<'a> {
             return self
                 .config_folder
                 .as_ref()
-                .map(|folder| folder.join(in_config));
+                .map(|folder| self.rules.join(&folder.to_string_lossy(), in_config).into());
         }
         None
     }
@@ -338,6 +344,7 @@ mod tests {
     fn only_the_persons_and_the_administrators_folders_get_the_file_tools_at_sandboxed() {
         let working_folders = [PathBuf::from("/work/tree")];
         let places = ClaudeAddedFolderPlaces {
+            rules: PathRules::Posix,
             working_folders: &working_folders,
             home: Some(PathBuf::from("/home/me")),
             config_folder: Some(PathBuf::from("/home/me/.claude")),

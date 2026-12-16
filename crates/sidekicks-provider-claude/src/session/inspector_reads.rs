@@ -195,7 +195,12 @@ impl ClaudeInspectorReads {
                 let legs = &live.spawn_bound_legs;
                 // An unreadable reply is not recorded, as the context read leaves one.
                 match sources
-                    .read_settings_sources(&legs.spawn_environment, &legs.working_directory)
+                    .read_settings_sources(
+                        legs.host_config_folder()
+                            .expect("every Claude Code home names its config folder"),
+                        &legs.working_directory,
+                        legs.guest.as_deref(),
+                    )
                     .await
                 {
                     Err(refusal) => {

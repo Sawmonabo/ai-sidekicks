@@ -2,6 +2,7 @@
 //! conversation, and print mode with an environment starts only on a self-hosted pool.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 use std::time::Duration;
 
 use futures::FutureExt;
@@ -10,6 +11,7 @@ use sidekicks_contracts::cloud::{
     CloudAccountNotEntitledReason, CloudSession, CloudSessionKind, CloudSessionState, CloudTaskId,
 };
 use sidekicks_contracts::provider::account::record::{ProviderAccountId, ProviderAuthMode};
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::NonEmptyText;
 use sidekicks_provider::account::credential_home::is_account_home;
@@ -17,15 +19,15 @@ use sidekicks_provider::cloud::terminal::{CloudCommand, CloudTerminal};
 use sidekicks_provider::cloud::{CloudEntitlement, CloudPrompt, CloudSessions, CloudSubmission};
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::error_causes::ProviderFailureWords;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::output_tail::NO_OUTPUT;
 
 use crate::DESCRIPTOR;
 use crate::live_sessions::read_live_sessions;
 use crate::session::conversation_file::read_resume_state;
-use crate::session::establishment::spawn_sources::{
-    ClaudeSpawnSources, claude_account_config_folder,
-};
-use crate::spawn::launch::installed_build::resolve_claude_build;
+use crate::session::conversation_home::host_config_folder;
+use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
+use crate::spawn::launch::installed_build::{resolve_claude_build, resolve_guest_build};
 use crate::spawn::one_shot_command::{
     compose_claude_subcommand_arguments, compose_claude_subcommand_settings,
 };
@@ -63,8 +65,9 @@ impl CloudSessions for ClaudeSpawnSources {
         prompt: CloudPrompt,
     ) -> BoxFuture<'_, Result<CloudSession, DriverError>> {
         async move {
-            let environment = self.account_environment(&prompt.account).await?;
-            let mut command = self.cloud_command(terminal, environment, prompt.folder, &[
+            let guest = self.read_guest(Some(prompt.session_id), Some(&prompt.account)).await?;
+            let environment = self.account_read_environment(&prompt.account, guest.as_deref()).await?;
+            let mut command = self.cloud_command(terminal, guest.as_ref(), environment, prompt.folder, &[
                 &format!("--cloud={}", prompt.prompt.as_str()),
             ]).await?;
             // A registration or trust prompt must never be answered on the person's behalf.
@@ -96,16 +99,21 @@ impl CloudSessions for ClaudeSpawnSources {
     fn pull(
         &self,
         terminal: CloudTerminal,
+        session_id: SessionId,
         account: ProviderAccountId,
         task: CloudTaskId,
         worktree: PathBuf,
     ) -> BoxFuture<'_, Result<String, DriverError>> {
         async move {
-            let environment = self.account_environment(&account).await?;
+            let guest = self.read_guest(Some(session_id), Some(&account)).await?;
+            let environment = self
+                .account_read_environment(&account, guest.as_deref())
+                .await?;
             let requested = mint_uuid_v7().to_string();
             let mut command = self
                 .cloud_command(
                     terminal,
+                    guest.as_ref(),
                     environment.clone(),
                     worktree,
                     &[
@@ -117,7 +125,7 @@ impl CloudSessions for ClaudeSpawnSources {
                 .await?;
             let pulled = tokio::time::timeout(
                 COMMAND_DEADLINE,
-                read_pulled_id(&mut command, &environment, &requested),
+                read_pulled_id(&mut command, &environment, guest.as_deref(), &requested),
             )
             .await;
             let output = command.finish().await?;
@@ -138,15 +146,22 @@ impl ClaudeSpawnSources {
     async fn cloud_command(
         &self,
         terminal: CloudTerminal,
+        guest: Option<&Arc<GuestHome>>,
         environment: Vec<(String, String)>,
         folder: PathBuf,
         arguments: &[&str],
     ) -> Result<CloudCommand, DriverError> {
-        let executable =
-            resolve_claude_build(&self.command_search, &self.home_folder, environment).await?;
-        let folder_of_account = claude_account_config_folder(&executable.environment);
-        let home = is_account_home(&self.data_folder, &folder_of_account)
-            .then_some(folder_of_account.as_path());
+        let executable = match guest {
+            Some(guest) => resolve_guest_build(&self.spawner, guest, &environment).await?,
+            None => {
+                resolve_claude_build(&self.command_search, &self.home_folder, environment).await?
+            }
+        };
+        let account = host_config_folder(&executable.environment, executable.guest.as_deref());
+        let home = account.as_deref().filter(|folder| match guest {
+            Some(guest) => is_account_home(&guest.host_path(&guest.data), folder),
+            None => is_account_home(&self.data_folder, folder),
+        });
         let settings = compose_claude_subcommand_settings(&executable.environment, home)
             .await
             .map_err(|error| DriverError::Internal(Box::new(error)))?;
@@ -186,9 +201,11 @@ fn read_receipt(output: &str) -> Option<(NonEmptyText, CloudSubmission)> {
 async fn read_pulled_id(
     command: &mut CloudCommand,
     environment: &[(String, String)],
+    guest: Option<&GuestHome>,
     requested: &str,
 ) -> Result<Option<String>, DriverError> {
-    let folders = [claude_account_config_folder(environment)];
+    let folders = [host_config_folder(environment, guest)
+        .expect("every Claude Code home names its config folder")];
     loop {
         let check = tokio::time::sleep(Duration::from_secs(1));
         tokio::pin!(check);
@@ -204,7 +221,7 @@ async fn read_pulled_id(
             .find(|entry| Some(entry.process_id) == command.process_id)
             .and_then(|entry| entry.session_id);
         for id in std::iter::once(requested).chain(assigned.as_deref()) {
-            let state = read_resume_state(environment, id)
+            let state = read_resume_state(environment, guest, id)
                 .await
                 .map_err(|error| DriverError::Internal(Box::new(error)))?;
             if state.has_turns {

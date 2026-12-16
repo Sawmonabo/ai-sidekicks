@@ -3,7 +3,7 @@
 //! options, the mode, the commands the daemon answers, a review, and the command list a screen
 //! follows.
 
-use std::path::PathBuf;
+use sidekicks_contracts::place::Place;
 use std::sync::Arc;
 
 use crate::compaction::bound::change_claude_compaction_bound;
@@ -15,7 +15,6 @@ use sidekicks_contracts::provider::driver::capabilities::{ProviderMode, Provider
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_contracts::session::controls::methods::SessionCommandAnswer;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::ProviderCommandsSubscription;
@@ -30,7 +29,6 @@ use sidekicks_provider::driver::session_control::{
     StartingLevelParams, SubscribeProviderCommandsParams, UpdatePermissionLevelParams,
     UpdateSessionModeParams, permission_level_not_offered,
 };
-use sidekicks_std::missing_entry::MissingEntry as _;
 use sidekicks_std::mutex_lock::lock;
 
 use super::{ClaudeDriver, internal};
@@ -70,6 +68,14 @@ impl ClaudeDriver {
     ) -> Result<StartingLevel, DriverError> {
         let lead = self
             .read_lead(LeadReadParams {
+                place: sidekicks_provider::wsl::session_distribution(
+                    &self.sources.spawner,
+                    &self.sources.pool,
+                    params.session_id,
+                )
+                .await?
+                .map(Place::Wsl)
+                .or_else(sidekicks_workspace::wsl::native_place),
                 provider_account_id: params.provider_account_id,
                 working_folder: Some(params.working_folder),
                 model_id: Some(params.model),
@@ -121,7 +127,7 @@ impl ClaudeDriver {
                     &live,
                     params,
                     &session_rules,
-                    PathRules::NATIVE,
+                    live.spawn_bound_legs.path_rules(),
                 )
                 .await;
                 if moved.is_err() {
@@ -220,18 +226,8 @@ impl ClaudeDriver {
         if let Some(project_folder) = &params.project_folder {
             let guest = if let Some(live) = &live {
                 live.spawn_bound_legs.guest.clone()
-            } else if let Some(leg) = self.read_session_leg(params.session_id).await? {
-                self.sources
-                    .ports
-                    .spawn_contexts
-                    .require_port()
-                    .map_err(internal)?
-                    .resolve_spawn_context(params.session_id, leg.spawn_config.provider_account_id)
-                    .await
-                    .map_err(DriverError::Internal)?
-                    .guest
             } else {
-                None
+                self.sources.session_files_guest(params.session_id).await?
             };
             let edit = crate::session::rules::project::Edit::Revoke {
                 home_folder: guest
@@ -268,11 +264,7 @@ impl ClaudeDriver {
             rule: &params.rule,
             category: params.category,
         };
-        let rules = if live.spawn_bound_legs.guest.is_some() {
-            PathRules::Posix
-        } else {
-            PathRules::NATIVE
-        };
+        let rules = live.spawn_bound_legs.path_rules();
         resend_claude_permissions(&turn, &live, &in_force, &revoked, rules).await?;
         drop(turn);
         if let Some(parts) = parts {
@@ -300,35 +292,28 @@ impl ClaudeDriver {
                 .await?
             }
         };
-        let environment = match params.session_id {
-            Some(session_id) => {
-                let context = self
-                    .sources
-                    .ports
-                    .spawn_contexts
-                    .require_port()
-                    .map_err(internal)?
-                    .resolve_spawn_context(session_id, provider_account_id.clone())
-                    .await
-                    .map_err(DriverError::Internal)?;
-                self.sources
-                    .account_process_environment(&context.account_folders, &[], &[])?
-            }
-            None => {
-                self.sources
-                    .account_environment(&provider_account_id)
-                    .await?
-            }
-        };
+        let guest = self
+            .sources
+            .read_guest(params.session_id, Some(&provider_account_id))
+            .await?;
+        let environment = self
+            .sources
+            .account_read_environment(&provider_account_id, guest.as_deref())
+            .await?;
         let reading = self
             .starts
-            .read_model_catalog(environment.clone(), provider_account_id.clone(), None)
+            .read_model_catalog(
+                guest.clone(),
+                environment.clone(),
+                provider_account_id.clone(),
+                None,
+            )
             .await?;
         self.exports
             .pricing()
             .mark_in_use(&[CLAUDE_CLASSIFIER_MODEL])
             .await;
-        let figures = self.figures.current();
+        let figures = self.figures.for_build(guest.as_deref(), None);
         figures.record_levels(
             provider_account_id,
             ClaudeOfferedLevels::from_catalog(&reading),
@@ -376,31 +361,17 @@ impl ClaudeDriver {
                     .await?
                 }
             };
-            if let Some(session_id) = params.session_id {
-                let context = self
-                    .sources
-                    .ports
-                    .spawn_contexts
-                    .require_port()
-                    .map_err(internal)?
-                    .resolve_spawn_context(session_id, provider_account_id.clone())
-                    .await
-                    .map_err(DriverError::Internal)?;
-                let environment =
-                    self.sources
-                        .account_process_environment(&context.account_folders, &[], &[])?;
-                self.figures
-                    .read_offered_levels(&environment, provider_account_id)
-                    .await
-            } else {
-                let environment = self
-                    .sources
-                    .account_environment(&provider_account_id)
-                    .await?;
-                self.figures
-                    .read_offered_levels(&environment, provider_account_id)
-                    .await
-            }
+            let guest = self
+                .sources
+                .read_guest(params.session_id, Some(&provider_account_id))
+                .await?;
+            let environment = self
+                .sources
+                .account_read_environment(&provider_account_id, guest.as_deref())
+                .await?;
+            self.figures
+                .read_offered_levels(&environment, guest, provider_account_id)
+                .await
         };
         Ok(list_claude_modes(|level| {
             offered.offers(
@@ -420,6 +391,7 @@ impl ClaudeDriver {
             .figures
             .read_offered_levels(
                 &live.spawn_bound_legs.spawn_environment,
+                live.spawn_bound_legs.guest.clone(),
                 live.admitted_provider_account_id(),
             )
             .await;
@@ -439,33 +411,27 @@ impl ClaudeDriver {
     /// cannot be made, the environment cannot be composed, or the read fails.
     pub(crate) async fn get_capabilities(&self) -> Result<GetCapabilitiesResult, DriverError> {
         let _only_read = self.capability_read.lock().await;
-        let folder = self.capability_read_folder();
-        // A read the daemon's stop cut short left its folder behind.
-        tokio::fs::remove_dir_all(&folder)
-            .await
-            .none_if_missing()
-            .map_err(internal)?;
-        tokio::fs::create_dir_all(&folder).await.map_err(internal)?;
-        let read = async {
-            let environment = self.sources.process_environment(
-                ClaudeProcessHome::Throwaway { folder: &folder },
-                &[],
-                &[],
-            )?;
-            self.starts.read_capabilities(environment).await
-        }
-        .await;
-        // The next read removes a folder this removal leaves, so the read's answer stands.
-        if let Err(error) = tokio::fs::remove_dir_all(&folder).await.none_if_missing() {
-            record_unheard_claude_failure(
-                DriverDiagnosticKind::ControlOnlyReadFailed,
-                None,
-                "removing the capability read's configuration folder",
-                &error,
-            );
-        }
+        let guest = self.sources.read_guest(None, None).await?;
+        let folder = sidekicks_provider::account::read_folder::ReadFolder::create(
+            &self.sources.data_folder,
+            guest.as_deref(),
+            &[CLAUDE_CAPABILITY_READ_FOLDER],
+        )
+        .await?;
+        let environment = self.sources.read_environment(
+            guest.as_deref(),
+            ClaudeProcessHome::Throwaway {
+                folder: folder.path(),
+            },
+        )?;
+        let read = self
+            .starts
+            .read_capabilities(guest.clone(), environment)
+            .await;
+        folder.remove().await;
         let result = read?;
-        self.figures.note_build(&result.cli_version.raw_version);
+        self.figures
+            .for_build(guest.as_deref(), Some(&result.cli_version.raw_version));
         Ok(result)
     }
 
@@ -482,13 +448,20 @@ impl ClaudeDriver {
                 DESCRIPTOR.provider_id(),
             )
             .await?;
+            let guest = self
+                .sources
+                .read_guest(None, Some(&provider_account_id))
+                .await?;
             Ok(ClaudeSessionFolderReadRequest {
-                guest: None,
                 spawn_environment: self
                     .sources
-                    .account_environment(&provider_account_id)
+                    .account_read_environment(&provider_account_id, guest.as_deref())
                     .await?,
-                working_directory: self.sources.home_folder.clone(),
+                working_directory: guest.as_ref().map_or_else(
+                    || self.sources.home_folder.clone(),
+                    |guest| guest.user_home.clone(),
+                ),
+                guest,
                 model: CLAUDE_DEFAULT_MODEL_POINTER.to_owned(),
                 provider_account_id,
             })
@@ -653,12 +626,5 @@ impl ClaudeDriver {
                 ProviderCommandsSubscription::new(|| {})
             }
         }
-    }
-}
-
-impl ClaudeDriver {
-    // The folder the capability read makes and removes, under the daemon's data folder.
-    fn capability_read_folder(&self) -> PathBuf {
-        self.sources.data_folder.join(CLAUDE_CAPABILITY_READ_FOLDER)
     }
 }

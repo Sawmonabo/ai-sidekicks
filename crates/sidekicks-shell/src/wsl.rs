@@ -123,6 +123,32 @@ pub(crate) async fn open(
     Ok((started.program, started.nonce, stream))
 }
 
+fn runtime_program() -> io::Result<String> {
+    let RunningProgramPath::OnDisk(program) = read_running_program_path()? else {
+        return Err(io::Error::other(
+            "The terminal's runtime has been replaced.",
+        ));
+    };
+    let program = program
+        .into_os_string()
+        .into_string()
+        .map_err(|path| io::Error::other(format!("The runtime path is not text: {path:?}")))?;
+    Ok(program)
+}
+
+/// Starts the provider's command in this distribution's PTY, without loading a user's shell.
+pub async fn serve_cloud_terminal(spawner: &Spawner, stream: WslStream) -> io::Result<()> {
+    let program = runtime_program()?;
+    let terminal = sidekicks_provider::cloud::terminal::CloudTerminal {
+        terminals: Arc::new(Terminals::new(
+            spawner.clone(),
+            crate::console::command(program.clone()),
+        )),
+        shell_start: crate::mode::command(program),
+    };
+    terminal.serve(stream).await
+}
+
 /// Serve one PTY or working directory read inside a distribution. The process and its PTY are
 /// closed when the stream ends, including after an abrupt daemon disconnect.
 pub async fn serve(
@@ -163,15 +189,7 @@ pub async fn serve(
         };
     let mut base = wsl::guest_environment(spawner)?.snapshot().to_vec();
     base.extend(overrides);
-    let RunningProgramPath::OnDisk(program) = read_running_program_path()? else {
-        return Err(io::Error::other(
-            "The terminal's runtime has been replaced.",
-        ));
-    };
-    let program = program
-        .into_os_string()
-        .into_string()
-        .map_err(|path| io::Error::other(format!("The runtime path is not text: {path:?}")))?;
+    let program = runtime_program()?;
     let startup = STARTUP
         .get_or_try_init(|| async {
             tokio::task::spawn_blocking(|| {

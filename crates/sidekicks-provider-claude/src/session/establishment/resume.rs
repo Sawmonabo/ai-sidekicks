@@ -261,17 +261,22 @@ impl ClaudeSessionEstablishment {
                 };
                 // Where the conversation stood when it was resumed, read before the process adds
                 // to it.
-                let saved =
-                    match read_resume_state(&start.legs.spawn_environment, &resume_handle).await {
-                        Ok(saved) => saved,
-                        Err(source) => {
-                            start.callback_tools.roll_back();
-                            return Err(ClaudeEstablishmentError::ConversationUnreadable {
-                                resume_handle: resume_handle.clone(),
-                                source,
-                            });
-                        }
-                    };
+                let saved = match read_resume_state(
+                    &start.legs.spawn_environment,
+                    start.legs.guest.as_deref(),
+                    &resume_handle,
+                )
+                .await
+                {
+                    Ok(saved) => saved,
+                    Err(source) => {
+                        start.callback_tools.roll_back();
+                        return Err(ClaudeEstablishmentError::ConversationUnreadable {
+                            resume_handle: resume_handle.clone(),
+                            source,
+                        });
+                    }
+                };
                 start.saved_title = saved.title;
                 if saved.is_copy
                     && continued_run_id.is_none()

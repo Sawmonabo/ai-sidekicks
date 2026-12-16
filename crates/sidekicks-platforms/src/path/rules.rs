@@ -121,7 +121,7 @@ impl PathRules {
     /// process answers alike: an absolute `path` replaces `base`, and on Windows a drive-relative
     /// one (`D:foo`) takes its own drive, then `base` without its drive, then the rest of itself,
     /// and a bare drive (`D:`) is that drive's root. The result is not folded.
-    pub(crate) fn join(self, base: &str, path: &str) -> String {
+    pub fn join(self, base: &str, path: &str) -> String {
         match self {
             Self::Posix => posix::join(base, path),
             Self::Windows => windows::join(base, path),

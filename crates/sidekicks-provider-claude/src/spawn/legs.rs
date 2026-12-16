@@ -177,7 +177,13 @@ impl ClaudeSpawnContext {
     /// the home that holds the conversation a resume continues, which a switch left apart from the
     /// account's own, while the credential store stays the account's.
     pub(crate) fn in_conversation_home(mut self, conversation_home: Option<&Path>) -> Self {
-        if let Some(home) = conversation_home {
+        let rules = self
+            .guest
+            .as_ref()
+            .map_or(PathRules::NATIVE, |_| PathRules::Posix);
+        if let Some(home) = conversation_home
+            && rules.names_complete_location(&home.to_string_lossy())
+        {
             self.account_folders.config_folder = home.to_string_lossy().into_owned();
         }
         self
@@ -301,9 +307,11 @@ impl ClaudeSpawnBoundLegs {
 
     /// Grant the agent and each helper their own notes alongside both user-memory spellings.
     pub(crate) fn set_agent_memory(&mut self, data_folder: &Path) {
-        let home = crate::session::establishment::spawn_sources::claude_account_config_folder(
+        let home = crate::spawn::environment::claude_config_folder(
             &self.spawn_environment,
-        );
+            self.path_rules(),
+        )
+        .expect("every Claude Code home names its config folder");
         self.memory_folders =
             compose_claude_memory_folders(&home, data_folder, self.guest.as_deref());
         let helpers = self

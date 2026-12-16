@@ -3,9 +3,15 @@
 //! `CLAUDE.md`, and Claude Code names each by its place in the folder it runs on; a row the daemon
 //! shows names the person's own file instead.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::session::rules::CLAUDE_USER_SETTINGS_FILE;
+
+/// The spelling the provider reports for a file that the daemon reads over a distribution share.
+pub(crate) fn provider_path(path: &Path) -> PathBuf {
+    sidekicks_platforms::distribution_of(path)
+        .map_or_else(|| path.to_owned(), |file| file.linux_path.into())
+}
 
 // The person's own memory file, at the top of a config folder.
 const CLAUDE_USER_MEMORY_FILE: &str = "CLAUDE.md";
@@ -34,12 +40,11 @@ impl ClaudePersonFiles<'_> {
         let reported_path = Path::new(reported);
         [CLAUDE_USER_SETTINGS_FILE, CLAUDE_USER_MEMORY_FILE]
             .into_iter()
-            .find(|name| reported_path == self.config_folder.join(name))
+            .find(|name| reported_path == provider_path(&self.config_folder.join(name)))
             .map_or_else(
                 || reported.to_owned(),
                 |name| {
-                    self.person_settings_file
-                        .with_file_name(name)
+                    provider_path(&self.person_settings_file.with_file_name(name))
                         .to_string_lossy()
                         .into_owned()
                 },

@@ -127,6 +127,15 @@ impl ClaudeDriver {
             }
         }
         let session = request.session;
+        let guest = sidekicks_provider::wsl::session_guest(
+            &self.sources.spawner,
+            &self.sources.pool,
+            &self.sources.command_search,
+            &crate::DESCRIPTOR,
+            session,
+            account,
+        )
+        .await?;
         let folder = self
             .sources
             .pool
@@ -150,9 +159,25 @@ impl ClaudeDriver {
                     }
                 }
             }
+            let config_folder = guest.as_deref().map_or_else(
+                || {
+                    crate::session::establishment::spawn_sources::claude_account_config_folder(
+                        &environment,
+                    )
+                },
+                |guest| {
+                    guest.host_path(
+                        &guest
+                            .account
+                            .as_ref()
+                            .expect("the session has an account")
+                            .local,
+                    )
+                },
+            );
             let files = self
                 .sources
-                .read_settings_sources(&environment, path)
+                .read_settings_sources(config_folder, path, guest.as_deref())
                 .await?;
             let select = |value: &serde_json::Value| value.as_str().map(str::to_owned);
             if let Some((source, value)) =
@@ -165,7 +190,11 @@ impl ClaudeDriver {
             if let Some((ClaudeSettingsSource::Person | ClaudeSettingsSource::Managed, file)) =
                 read_claude_setting(&files.sources(), &["env", EXTRA_CA], select).await?
             {
-                extra_ca = Some(PathBuf::from(file));
+                let file = PathBuf::from(file);
+                extra_ca = Some(match &guest {
+                    Some(guest) => guest.host_path(&file),
+                    None => file,
+                });
             }
         }
         let name = folder

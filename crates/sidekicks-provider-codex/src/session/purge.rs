@@ -69,11 +69,19 @@ pub(crate) async fn purge_codex_conversations(
         failures.push(error);
     }
     for conversation in &params.conversations {
+        let account = &conversation.provider_account_id;
+        let guest = match services.account_guest(params.place.as_ref(), account).await {
+            Ok(guest) => guest,
+            Err(error) => {
+                failures.push(error);
+                continue;
+            }
+        };
         let service = match services
-            .session_service(
-                params.session_id,
-                &conversation.provider_account_id,
+            .conversation_service(
+                account,
                 CodexConversationHome::read(&conversation.runtime_metadata),
+                guest,
             )
             .await
         {

@@ -3,8 +3,10 @@
 
 use std::error::Error;
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use sidekicks_contracts::run::control::ProcessExit;
+use sidekicks_provider::wsl::GuestHome;
 
 use crate::session::process::ClaudeProcessEnd;
 use crate::session::state::LiveClaudeSession;
@@ -12,6 +14,8 @@ use crate::session::state::LiveClaudeSession;
 /// The conversation an ended process wrote, where its file is found again.
 #[derive(Clone, Debug)]
 pub(crate) struct ClaudeEndedConversation {
+    /// Where the process ran and its files remain after shutdown.
+    pub(crate) guest: Option<Arc<GuestHome>>,
     /// Claude Code's id of the conversation.
     pub(crate) provider_session_id: String,
     /// The environment the process ran in, which names its Claude Code home.
@@ -23,6 +27,7 @@ pub(crate) struct ClaudeEndedConversation {
 /// Where the file of the conversation `live`'s process wrote is found again.
 pub(crate) fn ended_conversation_of(live: &LiveClaudeSession) -> ClaudeEndedConversation {
     ClaudeEndedConversation {
+        guest: live.spawn_bound_legs.guest.clone(),
         provider_session_id: live.provider_session_id.clone(),
         spawn_environment: live.spawn_bound_legs.spawn_environment.clone(),
         working_directory: live.spawn_bound_legs.working_directory.clone(),

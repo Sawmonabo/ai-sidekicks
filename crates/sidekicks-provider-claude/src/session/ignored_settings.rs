@@ -44,7 +44,7 @@ use crate::session::ignored_settings::doctor::{
 };
 use crate::session::inspector_reads::ClaudeInspectorReads;
 use crate::session::memory::CLAUDE_AUTO_MEMORY_SETTING;
-use crate::session::person_files::ClaudePersonFiles;
+use crate::session::person_files::{ClaudePersonFiles, provider_path};
 use crate::session::settings_file::read_claude_managed_setting;
 use crate::session::transport::channel::ClaudeProcessChannel;
 use crate::session::transport::control::{
@@ -345,6 +345,7 @@ impl ClaudeIgnoredSettings {
             watch.agent_id,
             &report.dropped,
             sources.person_files(),
+            watch.executable.guest.as_deref(),
         );
         let managed_settings_folder = sources.managed_settings_folder;
         if let Some(notice) = retention_notice(
@@ -408,7 +409,7 @@ impl ClaudeIgnoredSettings {
                 settings,
                 &watch.executable,
                 sources.person_files().account_home(),
-                sources.project_folder.working_folder,
+                &provider_path(sources.project_folder.working_folder),
             )
         };
         let Some(entries) = reading.await else {
@@ -423,6 +424,7 @@ impl ClaudeIgnoredSettings {
             watch.agent_id,
             &entries,
             sources.person_files(),
+            watch.executable.guest.as_deref(),
         );
         let posts = raised.take_fresh(ClaudeSettingsReader::Doctor, notices);
         self.post_notices(watch.session_id, posts).await;
@@ -452,12 +454,19 @@ impl ClaudeIgnoredSettings {
         agent_id: AgentId,
         dropped: &[ClaudeDroppedSetting],
         person_files: ClaudePersonFiles<'_>,
+        guest: Option<&sidekicks_provider::wsl::GuestHome>,
     ) -> Vec<SettingsIgnoredAtKeyNotice> {
+        let private = guest.map(|guest| compose_claude_private_files_folder(&guest.data));
         dropped
             .iter()
             .filter(|dropped| {
                 let file = Path::new(&dropped.file);
-                file.is_absolute() && !file.starts_with(&self.daemon_private_files_folder)
+                if let Some(private) = &private {
+                    sidekicks_platforms::PathRules::Posix.is_absolute(&dropped.file)
+                        && !file.starts_with(private)
+                } else {
+                    file.is_absolute() && !file.starts_with(&self.daemon_private_files_folder)
+                }
             })
             .map(|dropped| SettingsIgnoredAtKeyNotice {
                 session_id,
@@ -576,7 +585,9 @@ async fn find_deciding_managed_file<Setting>(
     }
     read.deciding
         .filter(|setting| read.failures.is_empty() && is_in_force(&setting.value))
-        .and_then(|setting| FilesystemPath::new(setting.file.to_string_lossy().into_owned()).ok())
+        .and_then(|setting| {
+            FilesystemPath::new(provider_path(&setting.file).to_string_lossy().into_owned()).ok()
+        })
 }
 
 fn place_of(notice: &SettingsIgnoredAtKeyNotice) -> ClaudeNoticePlace {

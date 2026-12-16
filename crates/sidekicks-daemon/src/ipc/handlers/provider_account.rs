@@ -60,6 +60,8 @@ pub(crate) struct ProviderAccountMethodSources {
     pub(crate) observer: Arc<ProviderAccountObserver>,
     /// Each provider's own acts on an account's home, the reset's sign-out among them.
     pub(crate) account_legs: HashMap<ProviderId, Arc<dyn ProviderAccountLegs>>,
+    /// The distribution servers a memory import uses to copy files in their own place.
+    pub(crate) spawner: sidekicks_platforms::Spawner,
     /// Where each provider keeps the person's own memory, and where the memory import lands it.
     pub(crate) memory_import_legs: HashMap<ProviderId, Arc<dyn ProviderMemoryImportLegs>>,
     /// The lock every act in an account's home takes.

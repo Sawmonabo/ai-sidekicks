@@ -44,6 +44,7 @@ pub(crate) mod project;
 mod protected_paths;
 mod reading;
 
+pub(crate) use listing::Request as FileRequest;
 pub use listing::serve_rule_files;
 
 // The project's own settings file Claude Code keeps on this machine, from a folder, and its exclude

@@ -10,7 +10,6 @@ use sidekicks_platforms::{
 };
 use sidekicks_provider::driver::command_sandbox::GuestStepServices;
 use sidekicks_shell::orphan::guard::open_orphan_guard;
-use sidekicks_store::data_folder::tools_folder;
 use sidekicks_workflow::packages::CodePackages;
 use sidekicks_workspace::git::process::GitRunner;
 use tokio::sync::OnceCell;
@@ -36,10 +35,7 @@ impl Services {
                 .await
                 .map_err(io::Error::other)?,
         );
-        let bun = Arc::new(GuestBun::new(
-            &tools_folder(&data_folder),
-            crate::daemon::wsl::isolated(&home_folder),
-        )?);
+        let bun = GuestBun::shared(spawner).await?;
         let services = GuestStepServices {
             environment: guest_environment(spawner)?.clone(),
             home_folder,

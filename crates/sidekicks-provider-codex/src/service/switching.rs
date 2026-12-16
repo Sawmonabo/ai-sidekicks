@@ -189,6 +189,17 @@ impl CodexSwitchingAccount {
             .map(|carried| carried.provider_account_id.clone())
     }
 
+    /// Discards a removed or signed-out account's in-memory sign-in. The next launch then
+    /// resolves the current account afresh.
+    pub(crate) fn forget_account(&self, account: &ProviderAccountId) {
+        let removed =
+            lock(&self.carried).take_if(|carried| &carried.provider_account_id == account);
+        if let Some(removed) = removed {
+            self.switches.note(Some(removed.provider_account_id), None);
+            self.windows.close();
+        }
+    }
+
     /// The account the switching service carried at `at_ms`, in Unix milliseconds: the one a
     /// switch since then left, else the one it carries now.
     pub(crate) fn carried_account_at(&self, at_ms: u64) -> Option<ProviderAccountId> {

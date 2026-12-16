@@ -55,7 +55,7 @@ async fn read_lead(
         let bound = session_read_bound(sources.read_damaged_from_sequence.as_ref(), &id, None);
         (id, bound)
     });
-    let (account, working_folder, current) = sources
+    let (account, (working_folder, place), current) = sources
         .pool
         .read(
             ReadLength::Short,
@@ -79,11 +79,12 @@ async fn read_lead(
                             .ok_or_else(|| session_not_found(&id))?;
                         current = Some((lead.binding, record));
                     }
-                    workspace.working_folder
+                    (workspace.working_folder, workspace.place)
                 } else if let Some(project_id) = request.project_id {
-                    read_project_root_on(&snapshot, &project_id)?.map(|root| root.canonical_root)
+                    read_project_root_on(&snapshot, &project_id)?
+                        .map_or_default(|root| (Some(root.canonical_root), root.place))
                 } else {
-                    None
+                    (None, None)
                 };
                 let pinned = current
                     .as_ref()
@@ -100,11 +101,23 @@ async fn read_lead(
     // A detached or moved project stays draftable. Send owns the repair prompt. Never start
     // a provider with an absent working directory just to preview its settings.
     let working_folder = match working_folder {
-        Some(folder) if session.is_none() => match tokio::fs::metadata(&folder).await {
-            Ok(metadata) => metadata.is_dir().then_some(folder),
-            Err(error) if sidekicks_std::missing_entry::is_missing_entry(&error) => None,
-            Err(error) => return Err(HandlerError::Internal(Box::new(error))),
-        },
+        Some(folder) if session.is_none() => {
+            let path = match &place {
+                Some(sidekicks_contracts::place::Place::Wsl(place)) => {
+                    sidekicks_platforms::DistributionPath {
+                        distro: place.distro.as_str().to_owned(),
+                        linux_path: folder.to_string_lossy().into_owned(),
+                    }
+                    .windows_path()
+                }
+                _ => folder.clone(),
+            };
+            match tokio::fs::metadata(path).await {
+                Ok(metadata) => metadata.is_dir().then_some(folder),
+                Err(error) if sidekicks_std::missing_entry::is_missing_entry(&error) => None,
+                Err(error) => return Err(HandlerError::Internal(Box::new(error))),
+            }
+        }
         folder => folder,
     };
     let provider_account_id = account.into_required()?;
@@ -119,6 +132,7 @@ async fn read_lead(
     }
     let mut lead = driver
         .read_lead(LeadReadParams {
+            place,
             provider_account_id,
             working_folder,
             model_id,

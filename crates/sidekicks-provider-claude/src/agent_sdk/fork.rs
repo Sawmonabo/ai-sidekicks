@@ -5,9 +5,12 @@
 
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use serde::Deserialize;
-use sidekicks_platforms::Spawner;
+use sidekicks_platforms::{Spawner, distribution_of};
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::file::clone_or_copy::clone_or_copy;
 use tokio_util::task::TaskTracker;
 use uuid::Uuid;
@@ -40,6 +43,90 @@ const FORK_PROJECT_FOLDER_NAME: &str = "project";
 // names an untitled fork after.
 const TITLE_FILE_NAME: &str = "custom-title.json";
 
+/// A fork's runtime, checked before the predecessor can be stopped.
+pub(crate) enum PreparedFork {
+    /// This daemon holds the installed SDK.
+    Local(super::call::AgentSdkReady, PathBuf),
+    /// The distribution owns staging and publication.
+    Guest(Arc<GuestHome>),
+}
+
+/// The conversation and message to keep, with the name to apply to its copy.
+pub(crate) struct ForkSource {
+    /// The directory holding the source file as seen by the daemon.
+    pub(crate) project: PathBuf,
+    /// The id of the source conversation.
+    pub(crate) conversation: String,
+    /// Last message to retain.
+    pub(crate) entry: String,
+    /// The title for the copy.
+    pub(crate) title: String,
+    /// File size used to compute the deadline.
+    pub(crate) bytes: u64,
+}
+
+impl PreparedFork {
+    /// Prepares the runtime on the disk holding the conversation. Fails before a session stops.
+    pub(crate) async fn prepare(
+        sdk: &super::call::ClaudeAgentSdkCalls,
+        spawner: &Spawner,
+        guest: Option<Arc<GuestHome>>,
+    ) -> Result<Self, DriverError> {
+        use crate::lifecycle::internal;
+        if let Some(guest) = guest {
+            crate::session::distribution::Request::PrepareFork
+                .send::<()>(spawner, &guest)
+                .await?;
+            return Ok(Self::Guest(guest));
+        }
+        Ok(Self::Local(
+            sdk.ready().await.map_err(internal)?,
+            sdk.fork_work_folder().await.map_err(internal)?,
+        ))
+    }
+
+    /// Creates the copy on its source's disk and preserves the provider's refusal.
+    pub(crate) async fn run(
+        self,
+        spawner: &Spawner,
+        environment: &[(String, String)],
+        source: ForkSource,
+    ) -> Result<String, ClaudeForkError> {
+        match self {
+            Self::Local(ready, work_folder) => {
+                let request = ClaudeForkRequest {
+                    work_folder,
+                    project_folder: source.project,
+                    source_conversation_id: source.conversation,
+                    entry_id: source.entry,
+                    title: source.title,
+                    source_bytes: source.bytes,
+                    environment: environment.to_vec(),
+                };
+                fork_claude_conversation(spawner, &ready.bun, &ready.module, request).await
+            }
+            Self::Guest(guest) => {
+                let project = distribution_of(&source.project)
+                    .filter(|path| path.distro == guest.place.distro.as_str())
+                    .ok_or_else(|| ClaudeForkError::Staging(io::ErrorKind::InvalidInput.into()))?;
+                let request = crate::session::distribution::Request::Fork {
+                    project: project.linux_path.into(),
+                    source: source.conversation,
+                    entry: source.entry,
+                    title: source.title,
+                    bytes: source.bytes,
+                };
+                let result: Result<String, String> = request
+                    .send(spawner, &guest)
+                    .await
+                    .map_err(ClaudeForkError::Distribution)?;
+                result
+                    .map_err(|message| ClaudeForkError::Run(AgentSdkRunError::Refused { message }))
+            }
+        }
+    }
+}
+
 /// One fork of a Claude Code conversation: whose, up to which entry, under which title.
 pub(crate) struct ClaudeForkRequest {
     /// The session's spawn environment, which the fork runs in less every bun and Node setting.
@@ -62,6 +149,9 @@ pub(crate) struct ClaudeForkRequest {
 /// Why a fork answered no conversation.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ClaudeForkError {
+    /// The distribution could not finish the fork.
+    #[error("the distribution could not fork the conversation")]
+    Distribution(#[source] DriverError),
     /// The fork's own config folder could not be made, or the source conversation could not be
     /// copied into it.
     #[error("the source conversation could not be copied into the fork's own folder")]

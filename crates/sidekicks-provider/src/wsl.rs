@@ -22,7 +22,7 @@ mod socket;
 mod watch;
 pub use watch::wait_for_change;
 
-pub use command::{executable, inspect, run_installer};
+pub use command::{executable, inspect, read_build, run_installer};
 pub use home::{
     DistributionHomes, GuestAccount, GuestHome, account_guest, prepare_home, session_distribution,
     session_guest,
@@ -63,6 +63,11 @@ pub enum Request {
         arguments: Vec<String>,
         /// The provider's non-interactive overrides.
         environment: Vec<(String, String)>,
+    },
+    /// Copy memory within this distribution, following the local file system's link rules.
+    ImportMemory {
+        /// The driver's source and destination folders inside the distribution.
+        stores: Vec<crate::driver::contract::account::MemoryImportStore>,
     },
     /// Resolve an account's local home or a short-lived provider read.
     Prepare {
@@ -158,6 +163,13 @@ pub async fn serve(
                 refresh,
             )
             .await
+        }
+        Request::ImportMemory { stores } => {
+            let count = tokio::task::spawn_blocking(move || {
+                crate::account::memory_import::copy_stores(&stores)
+            })
+            .await??;
+            stream.reply(&count).await
         }
         Request::Prepare {
             place,

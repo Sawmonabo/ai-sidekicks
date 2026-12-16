@@ -57,7 +57,7 @@ async fn connections(
     }
     driver
         .registry
-        .read_on_account_home(&account.account_id, |service| async move {
+        .read_on_account_home(&account.account_id, None, |service| async move {
             let connection = service.connection()?;
             let mut result = Vec::new();
             let mut cursor = None::<String>;

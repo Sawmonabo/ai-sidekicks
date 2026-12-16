@@ -184,6 +184,7 @@ impl CloudPoller {
             }
             let page = driver
                 .list(
+                    first.session_id,
                     group.account.clone(),
                     Some(group.environment.clone()),
                     cursor,
@@ -200,7 +201,7 @@ impl CloudPoller {
             .any(|task| task.unlisted && unseen.contains(&task.id))
         {
             let page = driver
-                .list(group.account.clone(), None, None)
+                .list(first.session_id, group.account.clone(), None, None)
                 .await
                 .map_err(|error| unavailable(provider, error))?;
             drop(collect(page, &mut unseen, &mut reports));

@@ -275,6 +275,8 @@ pub struct ListProviderCommandsParams {
 /// Where a draft's lead will run and the picks the provider must take into account.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct LeadReadParams {
+    /// Where the project or session runs, absent for a draft without a place.
+    pub place: Option<Place>,
     /// The session's bound account or the provider's current one.
     pub provider_account_id: ProviderAccountId,
     /// The working folder when available. A new chat or pending clone has no folder yet.

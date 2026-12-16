@@ -157,6 +157,12 @@ impl AgentStepRunner for RunQueue {
             let permission_level = if request.permission_level == PermissionLevel::Reviewed
                 && !driver
                     .read_lead(LeadReadParams {
+                        place: deps.pool.read(
+                            sidekicks_store::database::connection::read_pool::ReadLength::Short,
+                            move |reader| Ok::<_, PortError>(
+                                sidekicks_store::database::session_place::read_session_place(reader, &session_id)?
+                            ),
+                        ).await?,
                         provider_account_id: account.clone(),
                         working_folder: Some(request.working_folder.clone()),
                         model_id: Some(binding.model_id.clone()),

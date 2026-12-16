@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use sidekicks_contracts::machine::settings::EnvironmentRow;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
+use sidekicks_contracts::session::id::SessionId;
 use sidekicks_ipc::domain_error::DomainError;
 use sidekicks_platforms::{PathRules, Spawner};
 use sidekicks_provider::background_work::BackgroundWorkForms;
@@ -20,6 +21,7 @@ use sidekicks_provider::process_registry::ProviderProcessRegistry;
 use sidekicks_provider::run::posture::ExecutionPostureService;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
 use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_store::database::connection::read_pool::DatabaseReadPool;
 
 use crate::DESCRIPTOR;
@@ -78,6 +80,7 @@ pub(crate) struct ClaudeSpawnSources {
 /// Where a session's Claude Code settings are read from, read once for one process's environment
 /// and working folder; `sources` lends them.
 pub(crate) struct ClaudeSettingsSourcesReading {
+    path_rules: PathRules,
     managed_settings_folder: Option<PathBuf>,
     working_folder: PathBuf,
     repository: Option<(RepositoryReading, bool)>,
@@ -175,6 +178,77 @@ impl ClaudeSpawnSources {
         self.account_process_environment(&folders, &[], &[])
     }
 
+    /// Chooses the session's own distribution, or the preferred installation for an unplaced read.
+    pub(crate) async fn read_guest(
+        &self,
+        session: Option<SessionId>,
+        account: Option<&ProviderAccountId>,
+    ) -> Result<Option<Arc<GuestHome>>, DriverError> {
+        if let (Some(session), Some(account)) = (session, account) {
+            return sidekicks_provider::wsl::session_guest(
+                &self.spawner,
+                &self.pool,
+                &self.command_search,
+                &DESCRIPTOR,
+                session,
+                account,
+            )
+            .await;
+        }
+        sidekicks_provider::account::command::preferred_guest(
+            &self.spawner,
+            &self.pool,
+            &self.command_search,
+            &DESCRIPTOR,
+            account,
+        )
+        .await
+    }
+
+    /// Builds a short process's environment on the same disk and login as its executable.
+    pub(crate) fn read_environment(
+        &self,
+        guest: Option<&GuestHome>,
+        home: ClaudeProcessHome<'_>,
+    ) -> Result<Vec<(String, String)>, DriverError> {
+        let Some(guest) = guest else {
+            return self.process_environment(home, &[], &[]);
+        };
+        crate::spawn::environment::compose_claude_process_environment(
+            crate::spawn::environment::ClaudeProcessEnvironmentRequest {
+                session: sidekicks_provider::spawn_environment::SessionEnvironment {
+                    base: &guest.environment,
+                    every_project_rows: &[],
+                    project_rows: &[],
+                    reserved_names: &self.reserved_names,
+                    rules: PathRules::Posix,
+                },
+                provider_scratch_folder: &guest.scratch,
+                home,
+                deny_env_vars: &[],
+            },
+            &[],
+        )
+        .map_err(|error| DriverError::Internal(Box::new(error)))
+    }
+
+    /// The named account's environment at the installation selected for this read.
+    pub(crate) async fn account_read_environment(
+        &self,
+        account: &ProviderAccountId,
+        guest: Option<&GuestHome>,
+    ) -> Result<Vec<(String, String)>, DriverError> {
+        let Some(guest) = guest else {
+            return self.account_environment(account).await;
+        };
+        let folders =
+            ClaudeAccountFolders::from(guest.account.as_ref().expect("an account was requested"));
+        self.read_environment(
+            Some(guest),
+            ClaudeProcessHome::Account { folders: &folders },
+        )
+    }
+
     /// The folders of `provider_account_id`'s home, read with no session. Fails with
     /// [`AccountFoldersError::NotFound`] or [`AccountFoldersError::CredentialHomeUnavailable`] as
     /// the account's folders answer, and with [`AccountFoldersError::Read`] as they or the
@@ -219,35 +293,92 @@ impl ClaudeSpawnSources {
         read_claude_repository(&**repositories, working_folder).await
     }
 
+    /// The distribution holding a session's files. A read or cleanup needs no signed-in account.
+    pub(crate) async fn session_files_guest(
+        &self,
+        session_id: SessionId,
+    ) -> Result<Option<Arc<GuestHome>>, DriverError> {
+        let Some(place) =
+            sidekicks_provider::wsl::session_distribution(&self.spawner, &self.pool, session_id)
+                .await?
+        else {
+            return Ok(None);
+        };
+        sidekicks_provider::wsl::account_guest(
+            &self.spawner,
+            &self.command_search,
+            &DESCRIPTOR,
+            &place,
+            None,
+        )
+        .await
+        .map(Some)
+    }
+
     /// The person's own user settings file, where their Claude Code reads it, which every account
     /// folder holds a copy of.
-    pub(crate) async fn person_settings_file(&self) -> PathBuf {
+    pub(crate) async fn person_settings_file(&self, guest: Option<&GuestHome>) -> PathBuf {
+        if let Some(guest) = guest {
+            return guest
+                .host_path(&crate::plugins::command::guest_plugin_folder(guest))
+                .join(crate::session::rules::CLAUDE_USER_SETTINGS_FILE);
+        }
         ClaudePersonConfigFiles::resolve(&self.base_environment.snapshot(), &self.home_folder)
             .await
             .user_settings
     }
 
-    /// Where the settings of a Claude Code process started with `environment` in
-    /// `working_folder` are read from; a folder outside git reads with no repository. Fails as
-    /// [`Self::read_repository`] does.
+    /// The settings the daemon opens for this process. A guest resolves its repository and
+    /// ownership itself, then the daemon reads the files through the distribution share.
     pub(crate) async fn read_settings_sources(
         &self,
-        environment: &[(String, String)],
+        config_folder: PathBuf,
         working_folder: &Path,
+        guest: Option<&GuestHome>,
     ) -> Result<ClaudeSettingsSourcesReading, DomainError> {
+        if let Some(guest) = guest {
+            use crate::session::distribution::Request;
+            use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
+
+            let mut repository: Option<(RepositoryReading, bool)> =
+                Request::Repository(working_folder.to_owned())
+                    .send(&self.spawner, guest)
+                    .await
+                    .map_err(|error| {
+                        DomainError::new(error.to_string(), RefusalCode::GitReadFailed)
+                            .with_source(error)
+                    })?;
+            if let Some((reading, _)) = &mut repository {
+                reading.root = guest.host_path(&reading.root);
+                reading.common_git_folder = guest.host_path(&reading.common_git_folder);
+            }
+            return Ok(ClaudeSettingsSourcesReading {
+                managed_settings_folder: guest
+                    .managed_settings
+                    .as_deref()
+                    .map(|path| guest.host_path(path)),
+                working_folder: guest.host_path(working_folder),
+                repository,
+                home_folder: guest.host_path(&guest.user_home),
+                path_rules: PathRules::Posix,
+                person_settings_file: self.person_settings_file(Some(guest)).await,
+                config_folder,
+            });
+        }
         Ok(ClaudeSettingsSourcesReading {
             managed_settings_folder: DESCRIPTOR.managed_settings_folder(),
             working_folder: working_folder.to_path_buf(),
             repository: self.read_repository(working_folder).await?,
             home_folder: self.home_folder.clone(),
-            person_settings_file: self.person_settings_file().await,
-            config_folder: claude_account_config_folder(environment),
+            path_rules: PathRules::NATIVE,
+            person_settings_file: self.person_settings_file(None).await,
+            config_folder,
         })
     }
 }
 
 impl ClaudeSettingsSourcesReading {
-    /// The settings sources this reading holds, spelled by the running system's path rules.
+    /// The settings sources this reading holds, with the provider’s rules for locating project settings.
     pub(crate) fn sources(&self) -> ClaudeSettingsSources<'_> {
         ClaudeSettingsSources {
             managed_settings_folder: self.managed_settings_folder.as_deref(),
@@ -255,7 +386,7 @@ impl ClaudeSettingsSourcesReading {
             home_folder: &self.home_folder,
             person_settings_file: &self.person_settings_file,
             config_folder: &self.config_folder,
-            path_rules: PathRules::NATIVE,
+            path_rules: self.path_rules,
         }
     }
 }

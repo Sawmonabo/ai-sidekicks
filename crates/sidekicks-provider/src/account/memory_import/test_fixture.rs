@@ -83,6 +83,8 @@ impl Fixture {
     ) -> Result<ProviderAccountMemoryImportOutcome, MemoryImportError> {
         import_memory(
             &self.registry,
+            &sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+                .expect("the spawner starts"),
             &self.home_lock,
             Arc::clone(legs),
             account.account_id.clone(),

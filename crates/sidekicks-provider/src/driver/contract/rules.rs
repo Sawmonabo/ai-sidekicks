@@ -121,11 +121,20 @@ impl From<RuleRefusal> for DriverError {
     }
 }
 
+/// The services available to a driver reading files in a distribution. The database stays
+/// on the host. The guest installs bun only when a driver asks to use it.
+pub struct GuestFileServices {
+    /// The distribution's own repository resolver.
+    pub repositories: Arc<dyn crate::port::repository_reader::RepositoryReader>,
+    /// Starts the provider's local helpers.
+    pub spawner: Spawner,
+    /// Shared with workflow steps in this distribution.
+    pub bun: Arc<dyn crate::port::bun_program::BunProgram>,
+}
+
 /// A driver's file operation over the guest's filesystem.
-pub type RuleFileHandler = fn(
-    Arc<dyn crate::port::repository_reader::RepositoryReader>,
-    Value,
-) -> BoxFuture<'static, io::Result<Result<Value, RuleRefusal>>>;
+pub type RuleFileHandler =
+    fn(GuestFileServices, Value) -> BoxFuture<'static, io::Result<Result<Value, RuleRefusal>>>;
 
 impl RuleSources {
     /// Resolves the account's existing distribution home with the same command override.

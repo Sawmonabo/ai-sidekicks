@@ -182,11 +182,22 @@ impl ClaudeAgentSdkCalls {
     /// daemon registers among `services`' ports; nothing is fetched until a version is noted, and
     /// nothing is read until then either.
     pub(crate) fn new(services: &DriverServices) -> Self {
+        Self::with_bun(
+            &services.data_folder,
+            Arc::clone(&services.ports.bun_program),
+        )
+    }
+
+    /// The SDK and private staging area on the same disk as the process running bun.
+    pub(crate) fn with_bun(
+        data: &Path,
+        bun_program: Arc<PortRegistration<Arc<dyn BunProgram>>>,
+    ) -> Self {
         Self {
-            sdk: ClaudeAgentSdk::for_registry(&tools_folder(&services.data_folder)),
-            bun_program: Arc::clone(&services.ports.bun_program),
+            sdk: ClaudeAgentSdk::for_registry(&tools_folder(data)),
+            bun_program,
             installed_version: watch::Sender::new(None),
-            private_files_folder: compose_claude_private_files_folder(&services.data_folder),
+            private_files_folder: compose_claude_private_files_folder(data),
         }
     }
 

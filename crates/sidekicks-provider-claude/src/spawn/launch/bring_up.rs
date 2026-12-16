@@ -26,7 +26,6 @@ use crate::hooks::registration::compose_claude_initialize_request;
 use crate::mcp::config::{
     list_claude_session_config_homes, mirror_claude_switch_offs, read_claude_session_tool_servers,
 };
-use crate::mcp::organization::has_readable_managed_mcp_file;
 use crate::session::added_folders::{
     ClaudeAddedFolder, ClaudeAddedFolderPlaces, ClaudeAddedFoldersError, read_claude_added_folders,
 };
@@ -174,14 +173,7 @@ pub(crate) async fn bring_up_claude_process(
     let start_permissions =
         compose_claude_session_start_permissions(&spawn, request.pre_approvals, &[])?;
     let mut settings = compose_claude_spawn_settings(legs);
-    let managed_folder = match &legs.guest {
-        Some(guest) => guest
-            .managed_settings
-            .as_ref()
-            .map(|folder| guest.host_path(folder)),
-        None => DESCRIPTOR.managed_settings_folder(),
-    };
-    let has_managed_mcp_file = has_readable_managed_mcp_file(managed_folder.as_deref()).await;
+    let has_managed_mcp_file = super::installed_build::has_managed_mcp_file(executable).await;
     let mut persons_servers = None;
     let tool_servers = match spawn.config_sources {
         // Claude Code loads only the administrator's servers and the daemon's, so nothing of the
@@ -299,7 +291,11 @@ pub(crate) async fn bring_up_claude_process(
         legs.subagent_policy.as_ref(),
         spawn.agent_pack,
         (in_process_servers, legs.command_channel.is_some()),
-        &ClaudeAddedFolderPlaces::of(&legs.working_folders, &legs.spawn_environment),
+        &ClaudeAddedFolderPlaces::of(
+            &legs.working_folders,
+            &legs.spawn_environment,
+            legs.path_rules(),
+        ),
         |added_folders| {
             compose_claude_session_start_permissions(&spawn, request.pre_approvals, added_folders)
         },

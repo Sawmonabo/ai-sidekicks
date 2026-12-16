@@ -135,17 +135,19 @@ pub trait CloudAttempts: CloudEntitlement {
         branch: Option<String>,
     ) -> BoxFuture<'_, Result<CloudSubmission, DriverError>>;
 
-    /// Reads one page with the supplied filter, returning the provider's failure on error.
+    /// Reads a filtered page from the session's installation or returns the provider's failure.
     fn list(
         &self,
+        session_id: SessionId,
         account: ProviderAccountId,
         environment: Option<CloudEnvironmentLabel>,
         cursor: Option<String>,
     ) -> BoxFuture<'_, Result<TaskPage, DriverError>>;
 
-    /// Reads one attempt's patch verbatim or returns the provider's failure.
+    /// Reads the submitting session's attempt verbatim or returns the provider's failure.
     fn diff(
         &self,
+        session_id: SessionId,
         account: ProviderAccountId,
         task: CloudTaskId,
         attempt: CloudTaskAttempt,
@@ -165,6 +167,7 @@ pub trait CloudSessions: CloudEntitlement {
     fn pull(
         &self,
         terminal: terminal::CloudTerminal,
+        session_id: SessionId,
         account: ProviderAccountId,
         task: CloudTaskId,
         worktree: PathBuf,

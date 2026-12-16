@@ -7,14 +7,14 @@
 //! the stop. A failure after it resumes the source conversation.
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_platforms::{PathRules, Spawner};
+use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::diagnostics::DriverDiagnosticKind;
 use sidekicks_provider::driver::rewind::{ForkedBinding, RewindConversationResult};
 use sidekicks_provider::driver::session_control::{DriverResumeResult, ResumeSessionParams};
@@ -23,8 +23,8 @@ use tokio::sync::watch;
 use tokio::time::timeout;
 
 use super::ClaudeConversationCuts;
-use crate::agent_sdk::call::{AgentSdkReady, ClaudeAgentSdkCalls};
-use crate::agent_sdk::fork::{ClaudeForkRequest, fork_claude_conversation};
+use crate::agent_sdk::call::ClaudeAgentSdkCalls;
+use crate::agent_sdk::fork::{ForkSource, PreparedFork};
 use crate::delivery::stream::ClaudeSessionStream;
 use crate::session::conversation_file::cut_rows::{FILE_GONE, MESSAGE_MISSING};
 use crate::session::conversation_file::find_claude_conversation_file;
@@ -38,7 +38,6 @@ use crate::session::restart::relaunch::compose_claude_relaunch;
 use crate::session::restart::{ClaudeRelaunchMark, ClaudeSessionRestarts};
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
-use crate::spawn::environment::claude_config_folder;
 
 /// What a cut needs to restart Claude Code on a fork of its conversation: the session restarts,
 /// the Agent SDK's calls and the spawner bun is started from.
@@ -61,12 +60,8 @@ enum ClaudeRestartPlan {
 
 // Everything a fork runs on.
 struct ClaudeForkPlan {
-    ready: AgentSdkReady,
-    project_folder: PathBuf,
-    source_bytes: u64,
-    entry_id: String,
-    title: String,
-    work_folder: PathBuf,
+    ready: PreparedFork,
+    source: ForkSource,
 }
 
 impl ClaudeConversationCuts {
@@ -129,22 +124,15 @@ impl ClaudeConversationCuts {
                 return undo_fallback(&failure);
             }
         };
-        let project_folder = plan.project_folder.clone();
-        let forked = fork_claude_conversation(
-            restart.spawner,
-            &plan.ready.bun,
-            &plan.ready.module,
-            ClaudeForkRequest {
-                environment: live.spawn_bound_legs.spawn_environment.clone(),
-                work_folder: plan.work_folder,
-                project_folder: plan.project_folder,
-                source_conversation_id: live.provider_session_id.clone(),
-                entry_id: plan.entry_id,
-                title: plan.title,
-                source_bytes: plan.source_bytes,
-            },
-        )
-        .await;
+        let project_folder = plan.source.project.clone();
+        let forked = plan
+            .ready
+            .run(
+                restart.spawner,
+                &live.spawn_bound_legs.spawn_environment,
+                plan.source,
+            )
+            .await;
         let failure = match forked {
             Ok(fork_id) => match restart_on(
                 restart.restarts,
@@ -176,9 +164,10 @@ async fn plan_fork(
     target_message_id: &str,
     restart: ClaudeForkRestart<'_>,
 ) -> Result<ClaudeRestartPlan, RewindConversationResult> {
-    let config_folder =
-        claude_config_folder(&live.spawn_bound_legs.spawn_environment, PathRules::NATIVE)
-            .ok_or_else(|| undo_fallback("the conversation's home is unknown"))?;
+    let config_folder = live
+        .spawn_bound_legs
+        .host_config_folder()
+        .ok_or_else(|| undo_fallback("the conversation's home is unknown"))?;
     let conversation_id = &live.provider_session_id;
     let source = find_claude_conversation_file(&config_folder, conversation_id)
         .await
@@ -202,15 +191,17 @@ async fn plan_fork(
         .parent()
         .ok_or_else(|| undo_fallback("the conversation's file has no folder"))?
         .to_path_buf();
-    let ready = timeout(CLAUDE_REQUEST_DEADLINE, restart.agent_sdk.ready())
-        .await
-        .map_err(|_elapsed| undo_fallback("bun or the Agent SDK was not ready in time"))?
-        .map_err(|error| undo_fallback(&describe_error(&error)))?;
-    let work_folder = restart
-        .agent_sdk
-        .fork_work_folder()
-        .await
-        .map_err(|error| undo_fallback(&describe_error(&error)))?;
+    let ready = timeout(
+        CLAUDE_REQUEST_DEADLINE,
+        PreparedFork::prepare(
+            restart.agent_sdk,
+            restart.spawner,
+            live.spawn_bound_legs.guest.clone(),
+        ),
+    )
+    .await
+    .map_err(|_elapsed| undo_fallback("bun or the Agent SDK was not ready in time"))?
+    .map_err(|error| undo_fallback(&describe_error(&error)))?;
     // The SDK may have taken time to arrive. Recheck the source before stopping the process.
     let source_bytes = tokio::fs::metadata(&source)
         .await
@@ -222,11 +213,13 @@ async fn plan_fork(
         .ok_or(RewindConversationResult::MessageMissing(MESSAGE_MISSING))?;
     Ok(ClaudeRestartPlan::Fork(ClaudeForkPlan {
         ready,
-        project_folder,
-        source_bytes,
-        entry_id,
-        title,
-        work_folder,
+        source: ForkSource {
+            project: project_folder,
+            conversation: conversation_id.clone(),
+            bytes: source_bytes,
+            entry: entry_id,
+            title,
+        },
     }))
 }
 

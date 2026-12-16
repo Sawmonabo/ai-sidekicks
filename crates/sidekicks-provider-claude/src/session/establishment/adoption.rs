@@ -9,7 +9,6 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use sidekicks_contracts::session::controls::methods::SessionMode;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::params_and_results::SpawnedVersionBindingCarriers;
 use sidekicks_provider::port::tool_server_route::ToolServerConversation;
 use sidekicks_provider::tool_call_arguments::ToolCallArgumentStore;
@@ -37,7 +36,6 @@ use crate::session::process::ClaudeTurnHolds;
 use crate::session::state::{ClaudeLiveSettings, ClaudeSessionRoutingBand, LiveClaudeSession};
 use crate::session::transport::control::ClaudePermissionMode;
 use crate::spawn::arguments::ClaudeConversationStart;
-use crate::spawn::environment::claude_config_folder;
 use crate::spawn::launch::bring_up::{
     ClaudeBringUpRequest, ClaudeRunVisibility, ClaudeSessionSpawn, claude_spawn_permission_mode,
     open_claude_tool_servers,
@@ -99,7 +97,7 @@ impl ClaudeSessionEstablishment {
         let (arrivals, mut receiver) = claude_session_arrivals(session_id);
         receiver.restart_fence = restart_fence;
         let titles = ClaudeSessionTitles::for_start(&conversation, saved_title);
-        let config_folder = claude_config_folder(&legs.spawn_environment, PathRules::NATIVE);
+        let config_folder = legs.host_config_folder();
         let kept_calls =
             ClaudeKeptCallsSource::new(config_folder.clone(), provider_session_id.clone());
         // Followed from before the process starts, so every goal outcome it writes is read; a fork
@@ -118,16 +116,16 @@ impl ClaudeSessionEstablishment {
             None
         };
         let settings = sources
-            .read_settings_sources(&legs.spawn_environment, &legs.working_directory)
+            .read_settings_sources(
+                legs.host_config_folder()
+                    .expect("every Claude Code home names its config folder"),
+                &legs.working_directory,
+                legs.guest.as_deref(),
+            )
             .await
             .map_err(ClaudeEstablishmentError::RepositoryUnreadable)?;
-        let (goal_file, restored_goal) = ClaudeGoalFile::open(
-            &legs.spawn_environment,
-            &provider_session_id,
-            fork,
-            &settings.sources(),
-        )
-        .await;
+        let (goal_file, restored_goal) =
+            ClaudeGoalFile::open(&provider_session_id, fork, &settings.sources()).await;
         // A process with no file yet restores none, and a fork keeps what its predecessor held,
         // unless the settings turn hooks off.
         if let Some(restored_goal) = restored_goal {
@@ -224,7 +222,7 @@ impl ClaudeSessionEstablishment {
                     step_bound: step_bound
                         .map(|bound| u32::try_from(bound.get()).unwrap_or(u32::MAX)),
                     in_process_servers: tool_servers.as_ref(),
-                    path_rules: PathRules::NATIVE,
+                    path_rules: legs.path_rules(),
                     config_sources: Some(sources.as_ref()),
                 },
                 provider_session_id: provider_session_id.clone(),
@@ -253,8 +251,10 @@ impl ClaudeSessionEstablishment {
             }
         };
         sources.processes.record(session_id, started.identity);
-        self.figures
-            .note_build(&started.spawned_version.cli_version.raw_version);
+        self.figures.for_build(
+            legs.guest.as_deref(),
+            Some(&started.spawned_version.cli_version.raw_version),
+        );
         let checked = self
             .check_started(
                 &started,

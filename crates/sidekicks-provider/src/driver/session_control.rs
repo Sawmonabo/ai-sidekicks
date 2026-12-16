@@ -410,6 +410,8 @@ pub struct RevokeRuleParams {
 /// account it runs on, which may not run every level.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct StartingLevelParams {
+    /// The provisioned session, whose place is already recorded.
+    pub session_id: SessionId,
     /// The folder the session starts in, its worktree's root or the project's checkout, absolute.
     pub working_folder: PathBuf,
     /// The session's model.
@@ -481,7 +483,7 @@ pub struct ProviderBuildChange {
 
 /// One provider conversation a session opened, by handle and account, and the recovery data kept
 /// with it, which names the home holding it where the provider keeps that apart from the account's.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionConversation {
     /// The handle the conversation was resumed from.
     pub resume_handle: String,
@@ -495,8 +497,10 @@ pub struct SessionConversation {
 /// Params of `purge_session`: every conversation the session ran on, its bindings' and the ones it
 /// left, newest first, so a fork comes before the one it was forked from. A conversation the
 /// person started in a terminal is never one of them.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PurgeSessionParams {
+    /// Where the conversations live, including a failed fork whose row never committed.
+    pub place: Option<Place>,
     /// The session.
     pub session_id: SessionId,
     /// Its conversations, newest first.

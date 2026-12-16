@@ -356,6 +356,7 @@ impl SessionForks {
         {
             let purge = driver
                 .purge_session(PurgeSessionParams {
+                    place: source.session.place.clone(),
                     session_id,
                     conversations: vec![conversation],
                     plan_file_paths: Vec::new(),

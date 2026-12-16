@@ -305,7 +305,7 @@ pub(crate) async fn installed_servers(
 impl CodexDriver {
     async fn plugin_detail(&self, id: PluginToken) -> Result<(Selection, Detail), CodexError> {
         self.registry
-            .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
+            .read_on_personal_folder(None, PersonalFolderRead::Config, |service| async move {
                 let connection = service.connection()?;
                 let selection = selection(&connection, &id).await?;
                 let detail = selection.detail(&connection).await?;
@@ -317,7 +317,7 @@ impl CodexDriver {
     async fn change_plugin(&self, method: &str, params: Value) -> Result<Value, DriverError> {
         Ok(self
             .registry
-            .read_on_personal_folder(PersonalFolderRead::Write, |service| async move {
+            .read_on_personal_folder(None, PersonalFolderRead::Write, |service| async move {
                 let connection = service.connection()?;
                 request(&connection, method, params).await
             })
@@ -351,7 +351,7 @@ impl ProviderPlugins for CodexDriver {
         async move {
             Ok(self
                 .registry
-                .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
+                .read_on_personal_folder(None, PersonalFolderRead::Config, |service| async move {
                     let connection = service.connection()?;
                     let listing = catalog(&connection, true).await?;
                     let marketplaces = listing
@@ -415,18 +415,10 @@ impl ProviderPlugins for CodexDriver {
                 let connection = service.connection()?;
                 request(&connection, PLUGIN_INSTALLED_METHOD, json!({})).await
             };
-            let listing: Listing = match &guest {
-                Some(guest) => {
-                    self.registry
-                        .read_in_distribution(guest, None, read)
-                        .await?
-                }
-                None => {
-                    self.registry
-                        .read_on_personal_folder(PersonalFolderRead::Config, read)
-                        .await?
-                }
-            };
+            let listing: Listing = self
+                .registry
+                .read_on_personal_folder(guest.as_ref(), PersonalFolderRead::Config, read)
+                .await?;
             tokio::task::spawn_blocking(move || {
                 let mut result = InstalledPlugins::default();
                 for entry in listing.selections().filter(|entry| entry.plugin.installed) {
@@ -488,7 +480,7 @@ impl ProviderPlugins for CodexDriver {
     fn install(&self, request: PluginInstallRequest) -> BoxFuture<'_, Result<(), DriverError>> {
         async move {
             self.registry
-                .read_on_personal_folder(PersonalFolderRead::Write, |service| async move {
+                .read_on_personal_folder(None, PersonalFolderRead::Write, |service| async move {
                     let connection = service.connection()?;
                     let plugin = selection(&connection, &request.id).await?;
                     connection
@@ -574,7 +566,7 @@ impl ProviderPlugins for CodexDriver {
                 let refresh = async {
                     if active || accounts::has_plugins(account.credential_home.path()).await? {
                         self.registry
-                            .read_on_account_home(&account.account_id, |service| async move {
+                            .read_on_account_home(&account.account_id, None, |service| async move {
                                 service.refresh_plugins().await
                             })
                             .await?;

@@ -12,10 +12,12 @@ use std::io;
 use std::ops::ControlFlow;
 use std::path::{Path, PathBuf};
 
-use serde::Deserialize;
 use serde::de::{self, Deserializer, SeqAccess, Visitor};
+use serde::{Deserialize, Serialize};
 use sidekicks_platforms::{PathRules, Spawner};
+use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::lenient_json::{Lenient, LenientElement, LenientList, read_lenient};
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_provider::{lenient_object, skip_other_shapes};
 use sidekicks_std::missing_entry::MissingEntry;
 
@@ -38,7 +40,7 @@ pub(crate) mod record;
 pub(crate) mod title;
 
 /// The turns of one conversation, as the Agent SDK reads its messages.
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct ClaudeConversationOutline {
     /// Index `n` is the uuid of the last entry of turn `n + 1`, so the length is the turn count.
     pub(crate) turn_end_uuids: Vec<String>,
@@ -49,6 +51,9 @@ pub(crate) struct ClaudeConversationOutline {
 /// Why a conversation's turns could not be read.
 #[derive(Debug, thiserror::Error)]
 pub(crate) enum ClaudeConversationReadError {
+    /// The distribution could not read the active conversation.
+    #[error("the distribution could not read the conversation")]
+    Distribution(#[source] DriverError),
     /// The home's project folders could not be searched for the conversation's file, or its
     /// length read.
     #[error("the conversation's file could not be found")]
@@ -177,11 +182,33 @@ pub(crate) async fn read_claude_conversation_outline(
     spawner: &Spawner,
     agent_sdk: &ClaudeAgentSdkCalls,
     spawn_environment: &[(String, String)],
+    guest: Option<&GuestHome>,
     handle: &str,
 ) -> Result<Option<ClaudeConversationOutline>, ClaudeConversationReadError> {
-    let Some(config_folder) = claude_config_folder(spawn_environment, PathRules::NATIVE) else {
+    let rules = guest.map_or(PathRules::NATIVE, |_| PathRules::Posix);
+    let Some(home) = claude_config_folder(spawn_environment, rules) else {
         return Ok(None);
     };
+    if let Some(guest) = guest {
+        return super::distribution::Request::Outline {
+            home,
+            handle: handle.to_owned(),
+        }
+        .send(spawner, guest)
+        .await
+        .map_err(ClaudeConversationReadError::Distribution);
+    }
+    read_local_outline(spawner, agent_sdk, spawn_environment, home, handle).await
+}
+
+/// Reads the chain on the same filesystem as the SDK and the conversation.
+pub(super) async fn read_local_outline(
+    spawner: &Spawner,
+    agent_sdk: &ClaudeAgentSdkCalls,
+    spawn_environment: &[(String, String)],
+    config_folder: PathBuf,
+    handle: &str,
+) -> Result<Option<ClaudeConversationOutline>, ClaudeConversationReadError> {
     let Some(file) = find_claude_conversation_file(&config_folder, handle)
         .await
         .map_err(ClaudeConversationReadError::Search)?
@@ -399,9 +426,12 @@ async fn list_project_folders(config_folder: &Path) -> io::Result<Vec<PathBuf>> 
 /// where the home names no folder or holds no such file. Fails as the home cannot be listed.
 pub(crate) async fn conversation_file_of(
     spawn_environment: &[(String, String)],
+    guest: Option<&GuestHome>,
     handle: &str,
 ) -> io::Result<Option<PathBuf>> {
-    let Some(config_folder) = claude_config_folder(spawn_environment, PathRules::NATIVE) else {
+    let Some(config_folder) =
+        super::conversation_home::host_config_folder(spawn_environment, guest)
+    else {
         return Ok(None);
     };
     find_claude_conversation_file(&config_folder, handle).await
@@ -420,6 +450,7 @@ pub(crate) struct ClaudeResumeState {
 /// Reads the conversation's title and whether it has turns. Fails if the file cannot be read.
 pub(crate) async fn read_resume_state(
     spawn_environment: &[(String, String)],
+    guest: Option<&GuestHome>,
     handle: &str,
 ) -> io::Result<ClaudeResumeState> {
     let mut state = ClaudeResumeState {
@@ -427,7 +458,7 @@ pub(crate) async fn read_resume_state(
         title: None,
         is_copy: false,
     };
-    let Some(file) = conversation_file_of(spawn_environment, handle).await? else {
+    let Some(file) = conversation_file_of(spawn_environment, guest, handle).await? else {
         return Ok(state);
     };
     let mut is_uuid_seen = false;

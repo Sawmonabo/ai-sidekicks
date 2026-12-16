@@ -601,30 +601,28 @@ impl CodexProviderCommandCache {
         provider_account_id: Option<ProviderAccountId>,
     ) -> Result<ProviderCommandListResponse, DriverError> {
         let run_folder = resolve_run_folder(&self.spawn_contexts, session_id).await?;
-        let switching = if provider_account_id.is_none() {
-            self.registry
-                .serving_switching_service()
-                .filter(|service| !service.is_coming_back())
-        } else {
-            None
-        };
+        let follows_current = provider_account_id.is_none();
         let provider_account_id = match provider_account_id {
             Some(bound) => bound,
             None => read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id()).await?,
         };
         let account = &provider_account_id;
+        let guest = self.registry.session_guest(session_id, account).await?;
         let folder = run_folder.as_deref();
         // The `skills/list` and the compose, everything the read sends to the service.
         let read = |service: Arc<CodexService>| async move {
             let source = CodexCommandSource::at_rest(session_id, service, account.clone(), folder);
             Ok::<_, DriverError>(self.compose_provider_command_list(&source).await?)
         };
-        if let Some(service) = switching {
+        if follows_current
+            && let Some(service) = self.registry.serving_switching_service(guest.as_deref())
+            && !service.is_coming_back()
+        {
             return Box::pin(read(service)).await;
         }
         Box::pin(
             self.registry
-                .read_on_account_home(account, |service| Box::pin(read(service))),
+                .read_on_account_home(account, guest.as_ref(), |service| Box::pin(read(service))),
         )
         .await
     }

@@ -55,10 +55,14 @@ impl ConversationPurge {
         &self,
         session_id: SessionId,
     ) -> Result<(), ConversationPurgeError> {
-        let (conversations, mut plan_file_paths) = self
+        let (place, conversations, mut plan_file_paths) = self
             .reads
             .read(ReadLength::Long, move |reader| {
                 Ok::<_, ConversationPurgeError>((
+                    sidekicks_store::database::session_place::read_session_place(
+                        reader,
+                        &session_id,
+                    )?,
                     super::read_session_conversations(reader, session_id)?,
                     super::read_session_plan_file_paths(reader, session_id)?,
                 ))
@@ -73,6 +77,7 @@ impl ConversationPurge {
             purges.push((
                 driver,
                 PurgeSessionParams {
+                    place: place.clone(),
                     session_id,
                     conversations,
                     plan_file_paths: plan_file_paths

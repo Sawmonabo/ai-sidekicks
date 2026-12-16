@@ -5,7 +5,7 @@
 
 use std::collections::HashMap;
 use std::io;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use futures::FutureExt;
@@ -27,6 +27,7 @@ use sidekicks_provider::driver::contract::account::{
 };
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::runtime_binding::writer::RuntimeBindingWriter;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::mutex_lock::lock;
 use sidekicks_std::port_registration::PortRegistration;
 use tokio::task::JoinHandle;
@@ -118,16 +119,15 @@ impl CodexAccountLegs {
         })
     }
 
-    /// Drops the dead renewals counted for `provider_account_id`'s account, which was removed,
-    /// and its last finished sign-in's read, and stops the service on its home, answering that
-    /// stop's task where one ran there.
+    /// Drops this account's sign-in and renewal state and retires its services in every place.
+    /// Returns a task when any service needs to stop.
     pub(crate) fn forget_account(
         &self,
         provider_account_id: &ProviderAccountId,
     ) -> Option<JoinHandle<()>> {
         lock(&self.dead_renewals).remove(provider_account_id);
         lock(&self.finished_sign_ins).remove(provider_account_id);
-        self.registry.stop_account_service(provider_account_id)
+        self.registry.stop_account_services(provider_account_id)
     }
 
     // The account registry. Fails while it is not registered.
@@ -144,7 +144,17 @@ impl ProviderAccountLegs for CodexAccountLegs {
         provider_account_id: ProviderAccountId,
         folders: ProviderAccountFolders,
     ) -> BoxFuture<'_, Result<(), DriverError>> {
-        sign_out::sign_out_codex_home(self, provider_account_id, folders).boxed()
+        async move {
+            sign_out::sign_out_codex_home(self, provider_account_id.clone(), folders).await?;
+            // No process may still be using a home when the reset empties it.
+            if let Some(stopping) = self.forget_account(&provider_account_id) {
+                stopping
+                    .await
+                    .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            }
+            Ok(())
+        }
+        .boxed()
     }
 
     // Codex keeps each sign-in in its home's own file and never moves it, so nothing is left.
@@ -294,8 +304,12 @@ impl ProviderSwitchLegs for CodexAccountLegs {
 }
 
 impl ProviderMemoryImportLegs for CodexAccountLegs {
-    fn memory_import_stores(&self, home: &CredentialHome) -> io::Result<Vec<MemoryImportStore>> {
-        memory::codex_memory_import_stores(self, home)
+    fn memory_import_stores(
+        &self,
+        home: &Path,
+        guest: Option<&Arc<GuestHome>>,
+    ) -> io::Result<Vec<MemoryImportStore>> {
+        memory::codex_memory_import_stores(self, home, guest)
     }
 }
 

@@ -10,7 +10,6 @@ use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::context_window::CompactionSetting;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::params_and_results::LeadReadParams;
-
 use sidekicks_provider::driver::session_control::StartingLevel;
 
 use super::CodexDriver;
@@ -28,17 +27,42 @@ impl CodexDriver {
         &self,
         params: LeadReadParams,
     ) -> Result<ProviderLeadReadResponse, DriverError> {
-        let folder = params.working_folder.as_deref();
-        let (read, mut refused) = match read_codex_session_config(&self.registry, folder).await {
-            Ok(read) => (Some(read), None),
-            Err(error) => (None, Some(settle_refusal(error)?)),
+        let guest = if params.place.is_none() && params.working_folder.is_none() {
+            self.registry
+                .preferred_guest(Some(&params.provider_account_id))
+                .await?
+        } else {
+            self.registry
+                .account_guest(params.place.as_ref(), &params.provider_account_id)
+                .await?
         };
+        let folder = params.working_folder.as_deref();
+        let (read, mut refused) =
+            match read_codex_session_config(&self.registry, guest.as_ref(), folder).await {
+                Ok(read) => (Some(read), None),
+                Err(error) => (None, Some(settle_refusal(error)?)),
+            };
         let requested = read
             .as_ref()
             .map(compose_starting_level)
             .transpose()?
             .unwrap_or(PermissionLevel::Readonly);
-        let worktree = folder.map(|path| PathRules::NATIVE.comparable_components(path));
+        // Compare guest paths by case, with Linux filenames escaped for host components.
+        let components = |path: &Path| {
+            let native;
+            let (rules, path) = if let Some(guest) = &guest {
+                native = guest.host_path(path);
+                (PathRules::Posix, native.as_path())
+            } else {
+                (PathRules::NATIVE, path)
+            };
+            rules
+                .comparable_components(path)
+                .into_iter()
+                .map(std::borrow::Cow::into_owned)
+                .collect::<Vec<_>>()
+        };
+        let worktree = folder.map(components);
         let mut seen = HashSet::new();
         let additional_writable_folders = read
             .as_ref()
@@ -47,15 +71,11 @@ impl CodexDriver {
             .unwrap_or_default()
             .into_iter()
             .filter(|root| {
-                let path = PathRules::NATIVE.comparable_components(Path::new(root.as_str()));
+                let path = components(Path::new(root.as_str()));
                 worktree
                     .as_ref()
                     .is_none_or(|worktree| !path.starts_with(worktree))
-                    && seen.insert(
-                        path.into_iter()
-                            .map(std::borrow::Cow::into_owned)
-                            .collect::<Vec<_>>(),
-                    )
+                    && seen.insert(path)
             })
             .collect();
         let selected = params.model_id.is_some();
@@ -68,77 +88,87 @@ impl CodexDriver {
             None => (params.model_id, None, CodexWindowConfig::default()),
         };
         self.registry
-            .read_on_account_home(&params.provider_account_id, |service| async move {
-                let connection = service.connection()?;
-                let (model_id, effort) = read_codex_lead_model(&connection, model, effort).await?;
-                let windows = self.model_windows.read(&service).await;
-                let larger_window = if selected {
-                    params.larger_window
-                } else {
-                    window.model_context_window.filter(|requested| {
-                        windows
-                            .get(model_id.as_str())
-                            .and_then(super::super::model_windows::CodexModelWindow::larger_window)
-                            == Some(requested.get())
-                    })
-                };
-                // The session runs under this account. Its window and threshold apply unless
-                // the person picked a larger window or a provider compaction setting.
-                let account_window = match read_codex_config::<CodexWindowConfig>(
-                    &connection,
-                    folder,
-                    false,
-                )
-                .await
-                {
-                    Ok(read) => read.config,
-                    Err(error) => {
-                        refused.get_or_insert(settle_refusal(error)?);
-                        CodexWindowConfig::default()
-                    }
-                };
-                let modes = if refused.is_some() {
-                    vec![PermissionLevel::Readonly]
-                } else {
-                    match read_allowed_levels(&connection, folder).await {
-                        Ok(allowed) => allowed,
-                        Err(error) => {
-                            refused = Some(settle_refusal(error)?);
-                            vec![PermissionLevel::Readonly]
+            .read_on_account_home(
+                &params.provider_account_id,
+                guest.as_ref(),
+                |service| async move {
+                    let connection = service.connection()?;
+                    let (model_id, effort) =
+                        read_codex_lead_model(&connection, model, effort).await?;
+                    let windows = self.model_windows.read(&service).await;
+                    let larger_window = if selected {
+                        params.larger_window
+                    } else {
+                        window.model_context_window.filter(|requested| {
+                            windows.get(model_id.as_str()).and_then(
+                                super::super::model_windows::CodexModelWindow::larger_window,
+                            ) == Some(requested.get())
+                        })
+                    };
+                    // The session runs under this account. Its window and threshold apply unless
+                    // the person picked a larger window or a provider compaction setting.
+                    let account_window =
+                        match read_codex_config::<CodexWindowConfig>(&connection, folder, false)
+                            .await
+                        {
+                            Ok(read) => read.config,
+                            Err(error) => {
+                                refused.get_or_insert(settle_refusal(error)?);
+                                CodexWindowConfig::default()
+                            }
+                        };
+                    let modes = if refused.is_some() {
+                        vec![PermissionLevel::Readonly]
+                    } else {
+                        match read_allowed_levels(&connection, folder).await {
+                            Ok(allowed) => allowed,
+                            Err(error) => {
+                                refused = Some(settle_refusal(error)?);
+                                vec![PermissionLevel::Readonly]
+                            }
                         }
+                    };
+                    let requested_window =
+                        account_window.requested_window(larger_window.map(SafeInt::get));
+                    let measured = self
+                        .model_windows
+                        .read_measured_limit(
+                            &service,
+                            &windows,
+                            model_id.as_str(),
+                            requested_window,
+                        )
+                        .await;
+                    let compaction = CodexCompactionSettings {
+                        config: account_window,
+                        percent: params.auto_compact_percent.map(CompactionSetting::Provider),
+                        ..CodexCompactionSettings::default()
                     }
-                };
-                let requested_window =
-                    account_window.requested_window(larger_window.map(SafeInt::get));
-                let measured = self
-                    .model_windows
-                    .read_measured_limit(&service, &windows, model_id.as_str(), requested_window)
-                    .await;
-                let compaction = CodexCompactionSettings {
-                    config: account_window,
-                    percent: params.auto_compact_percent.map(CompactionSetting::Provider),
-                    ..CodexCompactionSettings::default()
-                }
-                .bound(windows.get(model_id.as_str()), requested_window, measured);
-                let sandbox_unavailable_reason = service.sandbox_unavailable_reason().await?;
-                Ok(ProviderLeadReadResponse {
-                    model_id,
-                    larger_window,
-                    effort,
-                    permission_level: StartingLevel::nearest_available(
-                        requested,
-                        &modes,
-                        sandbox_unavailable_reason.is_none(),
-                    ),
-                    provider_warning: refused.and_then(|fallback| fallback.provider_warning),
-                    session_mode: SessionMode::Build,
-                    modes,
-                    compaction: compaction.map(|bound| bound.reading),
-                    additional_writable_folders,
-                    sandbox_unavailable_reason,
-                    waiting_changes: None,
-                })
-            })
+                    .bound(
+                        windows.get(model_id.as_str()),
+                        requested_window,
+                        measured,
+                    );
+                    let sandbox_unavailable_reason = service.sandbox_unavailable_reason().await?;
+                    Ok(ProviderLeadReadResponse {
+                        model_id,
+                        larger_window,
+                        effort,
+                        permission_level: StartingLevel::nearest_available(
+                            requested,
+                            &modes,
+                            sandbox_unavailable_reason.is_none(),
+                        ),
+                        provider_warning: refused.and_then(|fallback| fallback.provider_warning),
+                        session_mode: SessionMode::Build,
+                        modes,
+                        compaction: compaction.map(|bound| bound.reading),
+                        additional_writable_folders,
+                        sandbox_unavailable_reason,
+                        waiting_changes: None,
+                    })
+                },
+            )
             .await
     }
 }

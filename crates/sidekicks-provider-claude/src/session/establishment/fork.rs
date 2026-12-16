@@ -10,7 +10,6 @@ use sidekicks_contracts::session::id::SessionId;
 use sidekicks_contracts::wire::id::mint_uuid_v7;
 use sidekicks_contracts::wire::integer::SafeInt;
 use sidekicks_contracts::wire::text::FreeFormText;
-use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::{DriverError, bound_provider_words};
 use sidekicks_provider::driver::error_causes::ProviderFailureWords;
 use sidekicks_provider::driver::session_control::{
@@ -26,7 +25,7 @@ use super::callback_binding::ClaudeCallbackBinding;
 use super::errors::ClaudeEstablishmentError;
 use super::{ClaudeModelCheck, ClaudeSessionEstablishment, ClaudeSessionStart};
 use crate::agent_sdk::call::AgentSdkRunError;
-use crate::agent_sdk::fork::{ClaudeForkRequest, fork_claude_conversation};
+use crate::agent_sdk::fork::{ForkSource, PreparedFork};
 use crate::lifecycle::internal;
 use crate::run::routes::ClaudeBoundRun;
 use crate::run::start::claude_session_unavailable;
@@ -41,7 +40,6 @@ use crate::session::naming::stored_claude_conversation;
 use crate::session::state::{ClaudeUsageEstablishment, LiveClaudeSession};
 use crate::session::transport::spawn_legs::ClaudeSpawnBoundLegs;
 use crate::spawn::arguments::ClaudeConversationStart;
-use crate::spawn::environment::claude_config_folder;
 
 impl ClaudeSessionEstablishment {
     /// Copies the source through the selected message without resuming or stopping it. A failed
@@ -60,10 +58,11 @@ impl ClaudeSessionEstablishment {
             home.as_deref(),
         )
         .await?;
+        let folder = stored
+            .host_config_folder()
+            .ok_or_else(|| DriverError::Internal(FILE_GONE.into()))?;
         let handle = stored.provider_session_id;
         let environment = stored.spawn_environment;
-        let folder = claude_config_folder(&environment, PathRules::NATIVE)
-            .ok_or_else(|| DriverError::Internal(FILE_GONE.into()))?;
         let file = find_claude_conversation_file(&folder, &handle)
             .await
             .map_err(internal)?
@@ -84,6 +83,7 @@ impl ClaudeSessionEstablishment {
                 &self.sources.spawner,
                 &self.sources.agent_sdk,
                 &environment,
+                stored.guest.as_deref(),
                 &handle,
             )
             .await
@@ -97,34 +97,28 @@ impl ClaudeSessionEstablishment {
                 .cloned()
                 .ok_or_else(missing)?
         };
-        let ready = self.sources.agent_sdk.ready().await.map_err(internal)?;
-        let work_folder = self
-            .sources
-            .agent_sdk
-            .fork_work_folder()
-            .await
-            .map_err(internal)?;
+        let ready =
+            PreparedFork::prepare(&self.sources.agent_sdk, &self.sources.spawner, stored.guest)
+                .await?;
         let source_bytes = tokio::fs::metadata(&file).await.map_err(internal)?.len();
         let project_folder = file
             .parent()
             .expect("a conversation file has a project folder")
             .to_owned();
-        let id = fork_claude_conversation(
-            &self.sources.spawner,
-            &ready.bun,
-            &ready.module,
-            ClaudeForkRequest {
-                environment,
-                work_folder,
-                project_folder,
-                source_conversation_id: handle,
-                entry_id,
-                title: params.name.unwrap_or_default(),
-                source_bytes,
-            },
-        )
-        .await
-        .map_err(fork_failure)?;
+        let id = ready
+            .run(
+                &self.sources.spawner,
+                &environment,
+                ForkSource {
+                    project: project_folder,
+                    conversation: handle,
+                    entry: entry_id,
+                    title: params.name.unwrap_or_default(),
+                    bytes: source_bytes,
+                },
+            )
+            .await
+            .map_err(fork_failure)?;
         Ok(ProviderSessionHandle {
             provider_session_id: id.clone(),
             resume_handle: id,
@@ -174,7 +168,10 @@ impl ClaudeSessionEstablishment {
             output_style: settings.output_style.clone(),
             ..predecessor.spawn_bound_legs.clone()
         }
-        .at_auto_memory(context.auto_memory, PathRules::NATIVE);
+        .at_auto_memory(
+            context.auto_memory,
+            predecessor.spawn_bound_legs.path_rules(),
+        );
         if let Err(error) = self.prepare_agent_memory(&mut legs).await {
             return Ok(degraded("rewind-adoption-failed", &describe_error(&error)));
         }
@@ -372,6 +369,7 @@ impl ClaudeSessionEstablishment {
             &self.sources.spawner,
             &self.sources.agent_sdk,
             &predecessor.spawn_bound_legs.spawn_environment,
+            predecessor.spawn_bound_legs.guest.as_deref(),
             handle,
         )
         .await

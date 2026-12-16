@@ -17,7 +17,7 @@ use sidekicks_contracts::run::control::RunFailureCategory;
 use sidekicks_contracts::run::failure_cause::{TooLongTurnCutFailure, TooLongTurnCutFailureCause};
 use sidekicks_contracts::run::id::RunId;
 use sidekicks_contracts::session::id::SessionId;
-use sidekicks_platforms::{PathRules, Spawner};
+use sidekicks_platforms::Spawner;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::rewind::{
     RewindBoundary, RewindConversationParams, RewindConversationResult, RewindTargetPresence,
@@ -51,7 +51,6 @@ use crate::session::errors::ClaudeSessionError;
 use crate::session::state::LiveClaudeSession;
 use crate::session::transport::CLAUDE_REQUEST_DEADLINE;
 use crate::session::transport::control::ClaudeControlRequest;
-use crate::spawn::environment::claude_config_folder;
 
 use self::fork::ClaudeForkRestart;
 
@@ -181,6 +180,7 @@ impl ClaudeRewindTarget {
             spawner,
             agent_sdk,
             environment,
+            live.spawn_bound_legs.guest.as_deref(),
             &live.provider_session_id,
         )
         .await
@@ -779,9 +779,7 @@ async fn find_missing_target_entry(
     live: &LiveClaudeSession,
     message_id: &str,
 ) -> Result<Option<String>, DriverError> {
-    let Some(config_folder) =
-        claude_config_folder(&live.spawn_bound_legs.spawn_environment, PathRules::NATIVE)
-    else {
+    let Some(config_folder) = live.spawn_bound_legs.host_config_folder() else {
         return Ok(None);
     };
     let entry = resolve_claude_message(&config_folder, &live.provider_session_id, message_id)
@@ -812,14 +810,20 @@ async fn read_target_rows(
     message_id: &str,
 ) -> io::Result<RewindTargetPresence> {
     let environment = &live.spawn_bound_legs.spawn_environment;
-    let Some(file) = conversation_file_of(environment, &live.provider_session_id).await? else {
+    let Some(file) = conversation_file_of(
+        environment,
+        live.spawn_bound_legs.guest.as_deref(),
+        &live.provider_session_id,
+    )
+    .await?
+    else {
         return Ok(RewindTargetPresence::FileGone(FILE_GONE));
     };
     let presence = read_claude_cut_rows(&file, message_id).await?;
     // A fork's standing cut names its own copy, whose uuid can differ from the original.
     if matches!(presence, RewindTargetPresence::MessageMissing(_))
         && is_claude_fork(&file).await?
-        && let Some(home) = claude_config_folder(environment, PathRules::NATIVE)
+        && let Some(home) = live.spawn_bound_legs.host_config_folder()
         && let Some(entry) =
             resolve_claude_message(&home, &live.provider_session_id, message_id).await?
     {

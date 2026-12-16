@@ -228,7 +228,7 @@ pub(crate) async fn build_provider_account_plane(
     let wake_helper = wake_helper().map(|helper| {
         Arc::new(SystemWakeHelper::new(
             helper,
-            spawner,
+            spawner.clone(),
             daemon_program.with_file_name(WAKE_HELPER_PROGRAM_NAME),
         )) as Arc<dyn MachineWakeHelper>
     });
@@ -346,6 +346,7 @@ pub(crate) async fn build_provider_account_plane(
             token_custody,
             observer: Arc::clone(&observer),
             account_legs: account_legs.clone(),
+            spawner,
             memory_import_legs,
             home_lock: Arc::clone(&home_lock),
             live_turns,

@@ -5,7 +5,10 @@
 //! and the next session reads it again. A few such processes run at once, so a burst of session
 //! starts, a daemon start resuming many sleeping sessions among them, reads its figures in turn.
 
-use std::sync::{Arc, Mutex, MutexGuard};
+use sidekicks_contracts::place::WslPlace;
+use sidekicks_provider::wsl::GuestHome;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 use futures::FutureExt;
 use futures::future::{BoxFuture, Shared};
@@ -48,7 +51,7 @@ struct CreationFigures {
 pub(crate) struct ClaudeHeldFigures {
     starts: Arc<dyn ClaudeProcessStarts>,
     rules: PathRules,
-    current: Mutex<Arc<ClaudeModelFigures>>,
+    current: Mutex<HashMap<Option<WslPlace>, Arc<ClaudeModelFigures>>>,
     // Held by each figure-reading process from its start to its end.
     read_turns: Arc<Semaphore>,
 }
@@ -59,36 +62,29 @@ impl ClaudeHeldFigures {
         Self {
             starts,
             rules,
-            current: Mutex::new(Arc::new(ClaudeModelFigures::new(None, rules))),
+            current: Mutex::default(),
             read_turns: Arc::new(Semaphore::new(FIGURE_READ_TURNS)),
         }
     }
 
-    /// The store of the build read last.
-    pub(crate) fn current(&self) -> Arc<ClaudeModelFigures> {
-        Arc::clone(&self.lock())
-    }
-
-    /// Starts an empty store when `version` names another build than the one held, and answers
-    /// the store of `version`. The store held before any build was noted takes `version`: its
-    /// figures were recorded only by reads whose own process reported that build.
-    pub(crate) fn note_build(&self, version: &str) -> Arc<ClaudeModelFigures> {
-        let mut current = self.lock();
-        let is_held_build = current.build_version.get().map(|held| held == version);
-        match is_held_build {
-            Some(true) => {}
-            Some(false) => {
-                *current = Arc::new(ClaudeModelFigures::new(
-                    Some(version.to_owned()),
-                    self.rules,
-                ));
-            }
-            // Set under the lock, so no other note sets it first.
-            None => {
-                current.build_version.get_or_init(|| version.to_owned());
-            }
+    /// Each installation holds its own catalog. A new version replaces the readings from
+    /// that installation alone, even when another distribution runs the same version.
+    pub(crate) fn for_build(
+        &self,
+        guest: Option<&GuestHome>,
+        version: Option<&str>,
+    ) -> Arc<ClaudeModelFigures> {
+        let rules = guest.map_or(self.rules, |_| PathRules::Posix);
+        let mut stores = lock(&self.current);
+        let current = stores
+            .entry(guest.map(|guest| guest.place.clone()))
+            .or_insert_with(|| Arc::new(ClaudeModelFigures::new(None, rules)));
+        if let Some(version) = version
+            && current.build_version.get_or_init(|| version.to_owned()) != version
+        {
+            *current = Arc::new(ClaudeModelFigures::new(Some(version.to_owned()), rules));
         }
-        Arc::clone(&current)
+        Arc::clone(current)
     }
 
     /// The account's latest level reading, shared with catalog reads. A failed read is recorded
@@ -96,18 +92,19 @@ impl ClaudeHeldFigures {
     pub(crate) async fn read_offered_levels(
         &self,
         environment: &[(String, String)],
+        guest: Option<Arc<GuestHome>>,
         account: ProviderAccountId,
     ) -> ClaudeOfferedLevels {
         let starts = Arc::clone(&self.starts);
         let turns = Arc::clone(&self.read_turns);
         let result = self
-            .current()
+            .for_build(guest.as_deref(), None)
             .offered_levels(account.clone(), || {
                 let environment = environment.to_vec();
                 async move {
                     let _turn = take_read_turn(&turns).await;
                     let catalog = starts
-                        .read_model_catalog(environment, account, None)
+                        .read_model_catalog(guest, environment, account, None)
                         .await
                         .map_err(Arc::new)?;
                     Ok(ClaudeOfferedLevels::from_catalog(&catalog))
@@ -137,7 +134,7 @@ impl ClaudeHeldFigures {
         legs: &ClaudeSpawnBoundLegs,
         provider_account_id: &ProviderAccountId,
     ) -> ClaudeHeldCommandChoices {
-        let figures = self.current();
+        let figures = self.for_build(legs.guest.as_deref(), None);
         let place = folder_read_of(legs, &legs.model, provider_account_id);
         let session_id = legs.session_id;
         let creation = self.creation_read(&figures, &place);
@@ -179,9 +176,10 @@ impl ClaudeHeldFigures {
         self: &Arc<Self>,
         place: &ClaudeSessionFolderReadRequest,
     ) -> ClaudeFigureResult<ClaudeCommandChoices> {
-        let figures = self.current();
+        let figures = self.for_build(place.guest.as_deref(), None);
         let held = Arc::clone(self);
         let request = place.clone();
+        let guest = request.guest.clone();
         figures
             .command_choices(place, move || async move {
                 let _turn = take_read_turn(&held.read_turns).await;
@@ -190,7 +188,7 @@ impl ClaudeHeldFigures {
                     .read_settings_choices(request)
                     .await
                     .map_err(Arc::new)?;
-                held.note_build(&reading.build_version);
+                held.for_build(guest.as_deref(), Some(&reading.build_version));
                 Ok(read_claude_command_choices(&reading))
             })
             .await
@@ -205,7 +203,7 @@ impl ClaudeHeldFigures {
         running_model: &str,
         provider_account_id: &ProviderAccountId,
     ) -> ClaudeFigureResult<ClaudeReplyReserve> {
-        let figures = self.current();
+        let figures = self.for_build(legs.guest.as_deref(), None);
         let place = folder_read_of(legs, running_model, provider_account_id);
         let read = {
             let (starts, place, model) = (
@@ -244,12 +242,13 @@ impl ClaudeHeldFigures {
             let read_models = figures.context_read_models(&place.spawn_environment);
             let environment = place.spawn_environment.clone();
             let model = place.model.clone();
+            let guest = place.guest.clone();
             let mut reading = held
                 .starts
                 .read_creation_figures(place, read_models)
                 .await
                 .map_err(Arc::new)?;
-            let store = held.note_build(&reading.commands.build_version);
+            let store = held.for_build(guest.as_deref(), Some(&reading.commands.build_version));
             store.record_context_reads(&environment, std::mem::take(&mut reading.context_reads));
             Ok(CreationFigures {
                 command_choices: read_claude_command_choices(&reading.commands),
@@ -258,10 +257,6 @@ impl ClaudeHeldFigures {
         }
         .boxed()
         .shared()
-    }
-
-    fn lock(&self) -> MutexGuard<'_, Arc<ClaudeModelFigures>> {
-        lock(&self.current)
     }
 }
 

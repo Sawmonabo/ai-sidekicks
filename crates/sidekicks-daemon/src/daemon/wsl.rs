@@ -10,7 +10,7 @@ use sidekicks_platforms::wsl::{self, Operation as _, WslStream};
 use sidekicks_platforms::{
     DaemonInstance, LoginEnvironment, LoginEnvironmentSender, Spawner, contain_daemon_descendants,
 };
-use sidekicks_provider::driver::contract::rules::RuleFileRequest;
+use sidekicks_provider::driver::contract::rules::{GuestFileServices, RuleFileRequest};
 use sidekicks_session::search::files::service::{SearchFolder, search_in_distribution};
 use sidekicks_std::standard_error::write_error_line;
 use sidekicks_workspace::git::process::{GitLimits, GitRunner};
@@ -125,7 +125,12 @@ impl Guest {
                         self.git.clone(),
                     ),
                 );
-                let result = (driver.rule_files)(Arc::new(repositories), request.input).await?;
+                let services = GuestFileServices {
+                    repositories: Arc::new(repositories),
+                    spawner: self.spawner.clone(),
+                    bun: super::bun::GuestBun::shared(&self.spawner).await?,
+                };
+                let result = (driver.rule_files)(services, request.input).await?;
                 stream.reply(&result).await
             }
             sidekicks_agent::wsl::Request::<()>::SERVICE => {
@@ -160,6 +165,9 @@ impl Guest {
                     refresh,
                 )
                 .await
+            }
+            sidekicks_provider::cloud::terminal::OpenCloudTerminal::SERVICE => {
+                sidekicks_shell::wsl::serve_cloud_terminal(&self.spawner, stream).await
             }
             sidekicks_shell::wsl::Request::SERVICE => {
                 sidekicks_shell::wsl::serve(&self.spawner, arguments, stream).await

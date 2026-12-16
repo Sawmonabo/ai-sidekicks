@@ -62,13 +62,18 @@ impl CodexDriver {
         match live {
             Some(view) => Ok(Arc::clone(&view.service)),
             None => {
-                self.registry
+                let service = self
+                    .registry
                     .session_service(
                         session.session_id,
                         &session.provider_account_id,
                         CodexConversationHome::of_inspected(session),
                     )
-                    .await
+                    .await?;
+                service
+                    .ensure_started(service.dependencies().startup_timeout)
+                    .await?;
+                Ok(service)
             }
         }
     }

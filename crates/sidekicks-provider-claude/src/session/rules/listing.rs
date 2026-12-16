@@ -4,7 +4,6 @@
 use std::collections::HashSet;
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use serde::{Deserialize, Serialize};
@@ -19,7 +18,8 @@ use sidekicks_contracts::wire::text::FreeFormText;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
 use sidekicks_provider::driver::contract::rules::{
-    ProviderRules, RuleFileRequest, RuleProject, RuleReading, RuleRefusal, RuleSources,
+    GuestFileServices, ProviderRules, RuleFileRequest, RuleProject, RuleReading, RuleRefusal,
+    RuleSources,
 };
 use sidekicks_provider::port::repository_reader::RepositoryReader;
 use sidekicks_provider::standing_rule_id::mint_standing_rule_id;
@@ -41,7 +41,7 @@ use crate::session::transport::control::{
 };
 
 #[derive(Serialize, Deserialize)]
-pub(super) struct Report {
+pub(crate) struct Report {
     pub(super) home: PathBuf,
     pub(super) person: PathBuf,
     pub(super) place: Option<Place>,
@@ -52,7 +52,7 @@ pub(super) struct Report {
 
 #[derive(Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub(super) struct Rule {
+pub(crate) struct Rule {
     behavior: String,
     source: String,
     rule: String,
@@ -78,7 +78,8 @@ struct Listing {
 }
 
 #[derive(Serialize, Deserialize)]
-pub(super) enum Request {
+pub(crate) enum Request {
+    Session(crate::session::distribution::Request, Option<String>),
     Read(Report, Option<ProviderStandingRuleId>),
     Project(super::project::Edit),
 }
@@ -432,19 +433,22 @@ fn too_long(error: sidekicks_contracts::wire::text::TextError) -> RuleRefusal {
 
 /// Names settings sources and edits the same Linux files Claude Code read in the distribution.
 pub fn serve_rule_files(
-    repositories: Arc<dyn RepositoryReader>,
+    services: GuestFileServices,
     input: Value,
 ) -> BoxFuture<'static, io::Result<Result<Value, RuleRefusal>>> {
     Box::pin(async move {
         match serde_json::from_value(input)? {
+            Request::Session(request, command) => request.serve(services, command).await.map(Ok),
             Request::Read(report, revoke) => {
-                match report.list(&*repositories, revoke.as_ref()).await {
+                match report.list(&*services.repositories, revoke.as_ref()).await {
                     Ok(listing) => Ok(Ok(serde_json::to_value(listing)?)),
                     Err(error) => Ok(Err(error)),
                 }
             }
             Request::Project(edit) => {
-                edit.apply(&*repositories).await.map_err(io::Error::other)?;
+                edit.apply(&*services.repositories)
+                    .await
+                    .map_err(io::Error::other)?;
                 Ok(Ok(Value::Null))
             }
         }

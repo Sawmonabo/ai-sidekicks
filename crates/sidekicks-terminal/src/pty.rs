@@ -22,7 +22,7 @@ pub struct CommandLine {
 }
 
 /// One shell the `shell` mode may start: its program, arguments, folder and environment.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ShellCommand {
     /// The shell's program: an absolute path, or a bare name looked up on the environment's `PATH`.
     pub program: String,

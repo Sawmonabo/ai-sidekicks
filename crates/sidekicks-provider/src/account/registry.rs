@@ -33,6 +33,7 @@ use sidekicks_contracts::provider::account::record::{
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::FreeFormText;
+use sidekicks_platforms::Spawner;
 use sidekicks_std::file::run_on_blocking_thread;
 use sidekicks_std::random_hex::random_hex;
 use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLength};
@@ -51,6 +52,7 @@ use crate::account::errors::ProviderAccountRegistryError;
 use crate::account::observed_auth_modes::ObservedAuthModes;
 use crate::driver::contract::account::{ObservedAccountIdentity, ProviderAccountLegs};
 use crate::driver::{ProviderDescriptor, ProviderDescriptorLookup};
+use crate::wsl::{DistributionHomes, GuestHome};
 
 mod health;
 pub(crate) mod read_hold;
@@ -386,6 +388,46 @@ impl ProviderAccountRegistry {
             );
         }
         self.read(minted.account_id.clone()).await
+    }
+
+    /// Prepares the installed copies' account homes before copying memory, so account reset
+    /// also clears a distribution where no session has run yet. Fails if any home is unreachable.
+    pub(super) async fn memory_import_homes(
+        &self,
+        spawner: &Spawner,
+        account: &RegisteredAccount,
+    ) -> std::io::Result<Vec<Option<Arc<GuestHome>>>> {
+        let places = crate::installation::import_places(spawner, &self.reads, &account.provider)
+            .await
+            .map_err(std::io::Error::other)?;
+        if places.is_empty() {
+            // A missing installation must not consume the account's one import.
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::NotFound,
+                "No installation was available to read the provider's memory.",
+            ));
+        }
+        let homes = DistributionHomes::new(spawner.clone(), Arc::clone(&self.writer));
+        let mut destinations = Vec::with_capacity(places.len());
+        for place in places {
+            let guest = match place {
+                None => None,
+                Some(place) => Some(Arc::new(
+                    homes
+                        .prepare(
+                            &self.reads,
+                            &self.find_descriptor,
+                            &Default::default(),
+                            place,
+                            account.account_id.clone(),
+                        )
+                        .await
+                        .map_err(std::io::Error::other)?,
+                )),
+            };
+            destinations.push(guest);
+        }
+        Ok(destinations)
     }
 
     /// The daemon's data folder, which holds every home and the agents' shared memory.

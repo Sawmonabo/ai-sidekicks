@@ -32,12 +32,14 @@ use crate::delivery::rows::{
 };
 use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors};
 
+/// The part of a recorded turn that can need more pages before import or verification.
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-struct Turn {
+pub(super) struct RecordedItems {
     id: String,
     items_view: Option<TurnItemsView>,
-    items: Vec<Map<String, Value>>,
+    /// The turn's recorded items, in provider order.
+    pub(super) items: Vec<Map<String, Value>>,
 }
 
 /// Reads the history of a lead or helper, stopping once the newest shared turn has been read.
@@ -72,10 +74,9 @@ pub(crate) async fn read_codex_record_after(
             break;
         };
         for raw in page.data {
-            let mut turn: Turn = serde_json::from_str(raw.get()).map_err(internal)?;
-            if !matches!(turn.items_view, Some(TurnItemsView::Full) | None) {
-                turn.load_items(connection, thread_id, &comparison).await?;
-            }
+            let mut turn: RecordedItems = serde_json::from_str(raw.get()).map_err(internal)?;
+            turn.load_items(connection, thread_id, Some(&comparison))
+                .await?;
             let shared = turn.items.iter().any(|item| shared_item(item, &comparison));
             turns.push(turn);
             if shared {
@@ -130,24 +131,28 @@ fn shared_item(item: &Map<String, Value>, comparison: &RecordComparison<'_>) -> 
     anchor.is_some_and(|anchor| comparison.contains(&anchor))
 }
 
-impl Turn {
-    // A partially loaded turn can still name the last agreed item. Keep that item once, and
-    // ask only for the suffix of that same turn, which can include a running command.
-    async fn load_items(
+impl RecordedItems {
+    /// Completes a partial turn, reading only the suffix after an agreed item when possible.
+    /// Fails when the provider cannot supply a page.
+    pub(super) async fn load_items(
         &mut self,
         connection: &CodexAppServerConnection,
         thread_id: &str,
-        comparison: &RecordComparison<'_>,
+        comparison: Option<&RecordComparison<'_>>,
     ) -> Result<(), DriverError> {
-        let agreed = self
-            .items
-            .iter()
-            .enumerate()
-            .rev()
-            .find_map(|(index, item)| {
-                let id = item.get("id")?.as_str()?;
-                shared_item(item, comparison).then(|| (index + 1, id.to_owned()))
-            });
+        if matches!(self.items_view, Some(TurnItemsView::Full) | None) {
+            return Ok(());
+        }
+        let agreed = comparison.and_then(|comparison| {
+            self.items
+                .iter()
+                .enumerate()
+                .rev()
+                .find_map(|(index, item)| {
+                    let id = item.get("id")?.as_str()?;
+                    shared_item(item, comparison).then(|| (index + 1, id.to_owned()))
+                })
+        });
         self.items
             .truncate(agreed.as_ref().map_or(0, |(count, _)| *count));
         let mut cursor =

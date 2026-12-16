@@ -362,13 +362,7 @@ pub(crate) async fn read_codex_model_catalog_dump(
             .account_home_lock
             .require_port()
             .map_err(|error| CodexError::Driver(DriverError::Internal(Box::new(error))))?;
-        loop {
-            homes.wait_out_sign_in(account).await;
-            let hold = homes.hold(account.clone()).await;
-            if !homes.is_signing_in(account) {
-                break Some(hold);
-            }
-        }
+        Some(homes.hold_after_sign_in(account).await)
     } else {
         None
     };

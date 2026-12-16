@@ -7,7 +7,7 @@ use futures::future::BoxFuture;
 use sidekicks_ipc::domain_error::DomainError;
 
 /// A working folder's repository, as the daemon's git reads found it.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RepositoryReading {
     /// The repository's root, the main checkout's for a worktree.
     pub root: PathBuf,

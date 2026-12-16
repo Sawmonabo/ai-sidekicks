@@ -6,19 +6,20 @@
 
 use std::io;
 use std::path::Path;
+use std::sync::Arc;
 
 use serde::Deserialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::driver::contract::account::MemoryImportStore;
+use sidekicks_provider::wsl::GuestHome;
 use tokio::runtime::Handle;
 
 use crate::account::CodexAccountLegs;
 use crate::app_server_protocol::{EXPERIMENTAL_FEATURE_LIST_METHOD, ExperimentalFeatureListParams};
 use crate::config_read::read_codex_config;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
-use crate::service::registry::{CodexServiceRegistry, switching_home};
+use crate::service::registry::{CodexServiceRegistry, personal_folder, switching_home};
 use crate::session::errors::CodexError;
 use crate::thread::settings::memories::CODEX_MEMORIES_FEATURE;
 use crate::transport::connection::{
@@ -132,17 +133,26 @@ pub(crate) async fn resolve_codex_memory_store(
 /// settings, and fails as that read fails.
 pub(super) fn codex_memory_import_stores(
     legs: &CodexAccountLegs,
-    home: &CredentialHome,
+    home: &Path,
+    guest: Option<&Arc<GuestHome>>,
 ) -> io::Result<Vec<MemoryImportStore>> {
-    let personal_home = legs.registry.personal_home();
-    // The legs run on a blocking thread of the daemon's runtime.
-    let store =
-        Handle::current().block_on(read_personal_memory_store(&legs.registry, &personal_home))?;
+    let (personal, data) = match guest {
+        Some(guest) => (personal_folder(guest), &guest.data),
+        None => (
+            legs.registry.personal_home(),
+            &legs.dependencies.data_folder,
+        ),
+    };
+    let host_personal = guest.map_or_else(|| personal.clone(), |guest| guest.host_path(&personal));
+    let store = Handle::current().block_on(read_personal_memory_store(
+        &legs.registry,
+        guest,
+        &host_personal,
+    ))?;
     let folder = store.folder_name();
-    let switching_home = switching_home(&legs.dependencies.data_folder);
     Ok(vec![MemoryImportStore {
-        source: personal_home.join(folder),
-        destinations: vec![home.path().join(folder), switching_home.join(folder)],
+        source: personal.join(folder),
+        destinations: vec![home.join(folder), switching_home(data).join(folder)],
     }])
 }
 
@@ -165,10 +175,11 @@ pub(crate) fn read_effective_config<Shape: DeserializeOwned>(value: Value) -> io
 // as either read fails, and as a setting of a type Codex does not read.
 async fn read_personal_memory_store(
     registry: &CodexServiceRegistry,
+    guest: Option<&Arc<GuestHome>>,
     personal_home: &Path,
 ) -> io::Result<CodexMemoryStore> {
     let (config, is_memory_feature_on) = registry
-        .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
+        .read_on_personal_folder(guest, PersonalFolderRead::Config, |service| async move {
             let connection = service.connection()?;
             let config = read_codex_config::<Value>(&connection, None, false).await?;
             let is_memory_feature_on = read_memory_feature_switch(&connection, None).await?;

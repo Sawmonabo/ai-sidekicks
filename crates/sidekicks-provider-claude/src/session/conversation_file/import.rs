@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use futures::future::BoxFuture;
 use jiff::Timestamp;
 use serde::Deserialize;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::run::queue::MessageText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_platforms::PathRules;
@@ -15,16 +16,19 @@ use sidekicks_provider::driver::import::{
     ConversationListing, ConversationRead, ConversationReader, ConversationSource, ImportedTurn,
     StoredConversation,
 };
+use sidekicks_provider::installation::import_places;
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
+use sidekicks_provider::wsl::{GuestHome, account_guest};
 
 use super::record::{ClaudeRecordRows, active_chain};
 use super::{
-    ConversationEntry, conversation_file_of, list_project_folders, read_conversation_lines,
+    ConversationEntry, find_claude_conversation_file, list_project_folders, read_conversation_lines,
 };
+use crate::DESCRIPTOR;
 use crate::delivery::messages::ClaudeMessageFrame;
 use crate::lifecycle::ClaudeDriver;
+use crate::plugins::command::guest_plugin_folder;
 use crate::run::routes::ClaudeBoundRun;
-use crate::spawn::environment::claude_config_folder;
 
 #[derive(Deserialize)]
 struct Header {
@@ -36,40 +40,23 @@ impl ConversationReader for ClaudeDriver {
     fn list_conversations(&self) -> BoxFuture<'_, Result<ConversationListing, DriverError>> {
         Box::pin(async {
             let mut listing = ConversationListing::default();
-            let Some(home) =
-                claude_config_folder(&self.sources.base_environment.snapshot(), PathRules::NATIVE)
-            else {
-                return Ok(listing);
-            };
-            for project in list_project_folders(&home).await.map_err(internal)? {
-                let Ok(mut files) = tokio::fs::read_dir(&project).await else {
-                    listing.unreadable.push(project);
-                    continue;
-                };
-                while let Some(entry) = files.next_entry().await.map_err(internal)? {
-                    let file = entry.path();
-                    let Some(id) = file.file_stem().and_then(|name| name.to_str()) else {
-                        continue;
-                    };
-                    if id.contains(".orphaned-")
-                        || file
-                            .extension()
-                            .is_none_or(|extension| extension != "jsonl")
-                        || !entry.file_type().await.map_err(internal)?.is_file()
-                    {
-                        continue;
-                    }
-                    match read_header(&file).await {
-                        Ok(Some((directory, title))) => {
-                            listing.conversations.push(StoredConversation {
-                                provider_session_id: id.to_owned(),
-                                file,
-                                directory,
-                                title,
-                            });
-                        }
-                        Ok(None) | Err(_) => listing.unreadable.push(file),
-                    }
+            let sources = &self.sources;
+            for place in
+                import_places(&sources.spawner, &sources.pool, &DESCRIPTOR.provider_id()).await?
+            {
+                if let Some(place) = place {
+                    let guest = account_guest(
+                        &sources.spawner,
+                        &sources.command_search,
+                        &DESCRIPTOR,
+                        &place,
+                        None,
+                    )
+                    .await?;
+                    let home = guest.host_path(&guest_plugin_folder(&guest));
+                    list_home(&mut listing, &home, Some(&guest)).await?;
+                } else {
+                    list_home(&mut listing, &sources.plugin_folder(), None).await?;
                 }
             }
             Ok(listing)
@@ -84,8 +71,32 @@ impl ConversationReader for ClaudeDriver {
             let file = match request.source {
                 ConversationSource::Local(file) => file,
                 ConversationSource::Account(account) => {
-                    let environment = self.sources.account_environment(&account).await?;
-                    conversation_file_of(&environment, &request.provider_session_id)
+                    let home = match request.place {
+                        Some(Place::Wsl(place)) => {
+                            let guest = account_guest(
+                                &self.sources.spawner,
+                                &self.sources.command_search,
+                                &DESCRIPTOR,
+                                &place,
+                                Some(&account),
+                            )
+                            .await?;
+                            guest.host_path(
+                                &guest
+                                    .account
+                                    .as_ref()
+                                    .expect("an account was requested")
+                                    .local,
+                            )
+                        }
+                        _ => {
+                            self.sources
+                                .account_folders(&account)
+                                .await?
+                                .configuration_folder
+                        }
+                    };
+                    find_claude_conversation_file(&home, &request.provider_session_id)
                         .await
                         .map_err(internal)?
                         .ok_or_else(|| internal(io::Error::from(io::ErrorKind::NotFound)))?
@@ -119,7 +130,53 @@ impl ConversationReader for ClaudeDriver {
     }
 }
 
-async fn read_header(file: &Path) -> io::Result<Option<(PathBuf, Option<String>)>> {
+async fn list_home(
+    listing: &mut ConversationListing,
+    home: &Path,
+    guest: Option<&GuestHome>,
+) -> Result<(), DriverError> {
+    let rules = guest.map_or(PathRules::NATIVE, |_| PathRules::Posix);
+    for project in list_project_folders(home).await.map_err(internal)? {
+        let Ok(mut files) = tokio::fs::read_dir(&project).await else {
+            listing.unreadable.push(project);
+            continue;
+        };
+        while let Some(entry) = files.next_entry().await.map_err(internal)? {
+            let file = entry.path();
+            let Some(id) = file.file_stem().and_then(|name| name.to_str()) else {
+                continue;
+            };
+            if id.contains(".orphaned-")
+                || file
+                    .extension()
+                    .is_none_or(|extension| extension != "jsonl")
+                || !entry.file_type().await.map_err(internal)?.is_file()
+            {
+                continue;
+            }
+            match read_header(&file, rules).await {
+                Ok(Some((directory, title))) => {
+                    listing.conversations.push(StoredConversation {
+                        provider_session_id: id.to_owned(),
+                        file,
+                        directory: match guest {
+                            Some(guest) => guest.host_path(&directory),
+                            None => directory,
+                        },
+                        title,
+                    });
+                }
+                Ok(None) | Err(_) => listing.unreadable.push(file),
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn read_header(
+    file: &Path,
+    rules: PathRules,
+) -> io::Result<Option<(PathBuf, Option<String>)>> {
     let input = tokio::fs::File::open(file).await?;
     let mut directory = None;
     let mut title = None;
@@ -127,7 +184,9 @@ async fn read_header(file: &Path) -> io::Result<Option<(PathBuf, Option<String>)
         if directory.is_none()
             && let Ok(header) = serde_json::from_str::<Header>(line.text)
         {
-            directory = header.cwd.filter(|path| path.is_absolute());
+            directory = header
+                .cwd
+                .filter(|path| rules.names_complete_location(&path.to_string_lossy()));
         }
         if let Some(name) = line.entry.custom_title {
             title = Some(name);

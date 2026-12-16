@@ -1,0 +1,221 @@
+//! Claude Code file operations that must run beside the provider, using the distribution's
+//! login, repository resolver, SDK and bun. The database and account sign-in stay on the host.
+
+use std::io;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
+use serde_json::Value;
+use sidekicks_platforms::Spawner;
+use sidekicks_platforms::wsl::{guest_environment, guest_folders};
+use sidekicks_provider::account::credential_home::home_path;
+use sidekicks_provider::driver::contract::error::DriverError;
+use sidekicks_provider::driver::contract::rules::{GuestFileServices, RuleFileRequest};
+use sidekicks_provider::driver::session_control::PurgeSessionParams;
+use sidekicks_provider::scratch_folder::provider_scratch_folder;
+use sidekicks_provider::spawn_environment::ReservedEnvironmentNames;
+use sidekicks_provider::spawned_version::parse_cli_version_report;
+use sidekicks_provider::wsl::{GuestHome, read_build};
+use sidekicks_std::error_description::describe_error;
+use sidekicks_std::port_registration::PortRegistration;
+use tokio::sync::OnceCell;
+
+use super::conversation_file::read_local_outline;
+use super::purge::{ClaudePurgePlace, purge_claude_conversations};
+use super::rules::FileRequest;
+use crate::DESCRIPTOR;
+use crate::agent_sdk::call::{AgentSdkRunError, ClaudeAgentSdkCalls};
+use crate::agent_sdk::fork::{ClaudeForkError, ClaudeForkRequest, fork_claude_conversation};
+use crate::delivery::requests::answers::read_claude_repository;
+use crate::spawn::environment::ClaudeEnvironmentSources;
+
+/// A read or edit against the distribution's own paths. No host environment travels with it.
+#[derive(Serialize, Deserialize)]
+pub(crate) enum Request {
+    /// Resolve the project and worktree that supply settings.
+    Repository(PathBuf),
+    /// Carry deny and ask rules with their original, absolute Linux anchors.
+    Deny { working: PathBuf, config: PathBuf },
+    /// Read the conversation's active chain with the installed SDK.
+    Outline { home: PathBuf, handle: String },
+    /// Ensure the SDK and its staging area before stopping a live session.
+    PrepareFork,
+    /// Copy one conversation through a provider message.
+    Fork {
+        project: PathBuf,
+        source: String,
+        entry: String,
+        title: String,
+        bytes: u64,
+    },
+    /// Delete the session's conversations and their side files, including saved plan paths.
+    Purge(PurgeSessionParams),
+}
+
+impl Request {
+    /// Runs this operation through the server for this home, returning its answer or failure.
+    pub(crate) async fn send<T: DeserializeOwned>(
+        self,
+        spawner: &Spawner,
+        guest: &GuestHome,
+    ) -> Result<T, DriverError> {
+        RuleFileRequest::send(
+            spawner,
+            guest,
+            DESCRIPTOR.provider_id(),
+            &FileRequest::Session(self, guest.command.clone()),
+        )
+        .await
+    }
+
+    /// Opens no SDK for a repository read or an empty purge.
+    pub(crate) async fn serve(
+        self,
+        services: GuestFileServices,
+        command: Option<String>,
+    ) -> io::Result<Value> {
+        let spawner = &services.spawner;
+        let data = &guest_folders(spawner)?.data;
+        let scratch = provider_scratch_folder(data);
+        let environment = || {
+            ClaudeEnvironmentSources {
+                base_environment: guest_environment(spawner)?.snapshot(),
+                reserved_names: &ReservedEnvironmentNames::of_providers(&[&DESCRIPTOR]),
+                provider_scratch_folder: &scratch,
+            }
+            .compose_without_home(&[], &[])
+            .map_err(io::Error::other)
+        };
+        match self {
+            Self::Repository(folder) => {
+                let reading = read_claude_repository(&*services.repositories, &folder)
+                    .await
+                    .map_err(io::Error::other)?;
+                Ok(serde_json::to_value(reading)?)
+            }
+            Self::Deny { working, config } => {
+                use crate::delivery::requests::answers::claude_project_folder;
+                use crate::mcp::config::ClaudePersonConfigFiles;
+                use crate::session::rules::deny_list::read_claude_deny_list;
+                use crate::session::settings_file::ClaudeSettingsSources;
+
+                let home = data.parent().ok_or(io::ErrorKind::NotFound)?;
+                let person =
+                    ClaudePersonConfigFiles::resolve(&guest_environment(spawner)?.snapshot(), home)
+                        .await;
+                let repository = read_claude_repository(&*services.repositories, &working)
+                    .await
+                    .map_err(io::Error::other)?;
+                let rules = read_claude_deny_list(&ClaudeSettingsSources {
+                    managed_settings_folder: DESCRIPTOR.managed_settings_folder().as_deref(),
+                    project_folder: claude_project_folder(&working, repository.as_ref()),
+                    home_folder: home,
+                    person_settings_file: &person.user_settings,
+                    config_folder: &config,
+                    path_rules: sidekicks_platforms::PathRules::NATIVE,
+                })
+                .await
+                .map_err(described)?;
+                Ok(serde_json::to_value(rules)?)
+            }
+            Self::Outline { home, handle } => {
+                let sdk = guest_sdk(&services).await?;
+                note_build(sdk, spawner, command).await;
+                let outline = read_local_outline(spawner, sdk, &environment()?, home, &handle)
+                    .await
+                    .map_err(described)?;
+                Ok(serde_json::to_value(outline)?)
+            }
+            Self::PrepareFork => {
+                let sdk = guest_sdk(&services).await?;
+                note_build(sdk, spawner, command).await;
+                sdk.ready().await.map_err(described)?;
+                sdk.fork_work_folder().await?;
+                Ok(Value::Null)
+            }
+            Self::Fork {
+                project,
+                source,
+                entry,
+                title,
+                bytes,
+            } => {
+                let sdk = guest_sdk(&services).await?;
+                note_build(sdk, spawner, command).await;
+                let ready = sdk.ready().await.map_err(described)?;
+                let fork = ClaudeForkRequest {
+                    environment: environment()?,
+                    work_folder: sdk.fork_work_folder().await?,
+                    project_folder: project,
+                    source_conversation_id: source,
+                    entry_id: entry,
+                    title,
+                    source_bytes: bytes,
+                };
+                let answer = match fork_claude_conversation(
+                    spawner,
+                    &ready.bun,
+                    &ready.module,
+                    fork,
+                )
+                .await
+                {
+                    Ok(id) => Ok(id),
+                    Err(ClaudeForkError::Run(AgentSdkRunError::Refused { message })) => {
+                        Err(message)
+                    }
+                    Err(error) => return Err(described(error)),
+                };
+                Ok(serde_json::to_value(answer)?)
+            }
+            Self::Purge(params) => {
+                let sdk = guest_sdk(&services).await?;
+                let place = ClaudePurgePlace {
+                    spawner,
+                    environment: &environment()?,
+                    provider_scratch_folder: &scratch,
+                };
+                purge_claude_conversations(
+                    &params,
+                    &place,
+                    |account| async move { Ok(home_path(data, &account)) },
+                    || async {
+                        note_build(sdk, spawner, command.clone()).await;
+                        sdk.ready_for_delete().await
+                    },
+                )
+                .await
+                .map_err(described)?;
+                Ok(Value::Null)
+            }
+        }
+    }
+}
+
+fn described(error: impl std::error::Error + 'static) -> io::Error {
+    io::Error::other(describe_error(&error))
+}
+
+async fn guest_sdk(services: &GuestFileServices) -> io::Result<&'static ClaudeAgentSdkCalls> {
+    static SDK: OnceCell<ClaudeAgentSdkCalls> = OnceCell::const_new();
+    SDK.get_or_try_init(|| async {
+        let data = &guest_folders(&services.spawner)?.data;
+        let bun = Arc::new(PortRegistration::new("guest bun"));
+        bun.register(Arc::clone(&services.bun))
+            .map_err(io::Error::other)?;
+        Ok(ClaudeAgentSdkCalls::with_bun(data, bun))
+    })
+    .await
+}
+
+async fn note_build(sdk: &ClaudeAgentSdkCalls, spawner: &Spawner, command: Option<String>) {
+    match read_build(spawner, &DESCRIPTOR, command).await {
+        Ok(Some(build)) => {
+            sdk.note_installed_version(&parse_cli_version_report(&build.version_output))
+                .await
+        }
+        Ok(None) => sdk.note_version_read_failure(&io::Error::from(io::ErrorKind::NotFound)),
+        Err(error) => sdk.note_version_read_failure(&error),
+    }
+}

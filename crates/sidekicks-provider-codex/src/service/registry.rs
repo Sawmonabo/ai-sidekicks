@@ -180,8 +180,15 @@ impl CodexServiceRegistry {
 
     /// The switching service while it serves, never made or started here; `None` while it does
     /// not.
-    pub(crate) fn serving_switching_service(&self) -> Option<Arc<CodexService>> {
-        self.serving_service_on(&switching_home(&self.dependencies.data_folder))
+    pub(crate) fn serving_switching_service(
+        &self,
+        guest: Option<&sidekicks_provider::wsl::GuestHome>,
+    ) -> Option<Arc<CodexService>> {
+        let data = guest.map_or_else(
+            || self.dependencies.data_folder.clone(),
+            |guest| guest.host_path(&guest.data),
+        );
+        self.serving_service_on(&switching_home(&data))
     }
 
     /// The service of the home that holds a conversation of `provider_account_id`'s, as `home`
@@ -292,41 +299,48 @@ impl CodexServiceRegistry {
         )
     }
 
-    /// Takes the service on `provider_account_id`'s own home off it and stops it on the driver's
-    /// tracked tasks, for an account that was removed, so nothing runs on its home afterward, with
-    /// every transient service a read or an account act holds there, which is no longer shared and
-    /// whose holders fail. Answers the stops' task; `None` where no service of the driver is on
-    /// that home.
-    pub(crate) fn stop_account_service(
+    /// Retires every service using this account, including replacements and switching services
+    /// in other places. Returns the tracked stop task when any service still holds the account.
+    pub(crate) fn stop_account_services(
         &self,
-        provider_account_id: &ProviderAccountId,
+        account: &ProviderAccountId,
     ) -> Option<JoinHandle<()>> {
-        let codex_home = self
-            .lock()
-            .by_home
-            .iter()
-            .find(|(_, service)| match &service.home().kind {
-                CodexHomeKind::Account(owner) | CodexHomeKind::ApiKeyAccount(owner) => {
-                    owner == provider_account_id
-                }
-                CodexHomeKind::PersonalFolder
-                | CodexHomeKind::Switching
-                | CodexHomeKind::CapabilityRead
-                | CodexHomeKind::McpSignIn
-                | CodexHomeKind::TokenStatusRead => false,
-            })
-            .map(|(codex_home, _)| codex_home.clone());
-        let lasting = codex_home.and_then(|codex_home| self.leave_home(&codex_home));
-        let transients = self.withdraw_account_transients(provider_account_id);
-        if lasting.is_none() && transients.is_empty() {
+        let lasting = {
+            let mut registered = self.lock();
+            let removed: Vec<_> = registered
+                .by_home
+                .extract_if(|_, service| service.provider_account_id().as_ref() == Some(account))
+                .map(|(_, service)| service)
+                .collect();
+            registered.replaced.extend(removed);
+            registered
+                .replaced
+                .iter()
+                .filter(|service| service.provider_account_id().as_ref() == Some(account))
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        let transients = self.withdraw_account_transients(account);
+        // Native launches reuse this sign-in holder even after the service has stopped.
+        self.dependencies.switching.forget_account(account);
+        for service in lasting.iter().chain(&transients) {
+            if service.dependencies().guest.is_some() {
+                service.dependencies().switching.forget_account(account);
+            }
+        }
+        if lasting.is_empty() && transients.is_empty() {
             return None;
         }
         let services = Arc::clone(&self.services);
         Some(self.dependencies.tasks.spawn(async move {
-            if let Some(service) = &lasting {
-                retire_service(&services, service).await;
-            }
-            join_all(transients.iter().map(|transient| transient.stop())).await;
+            tokio::join!(
+                join_all(
+                    lasting
+                        .iter()
+                        .map(|service| retire_service(&services, service))
+                ),
+                join_all(transients.iter().map(|service| service.stop())),
+            );
         }))
     }
 

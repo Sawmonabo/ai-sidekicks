@@ -3,13 +3,16 @@
 
 use std::fs;
 use std::io;
+use std::path::{Path, PathBuf};
 
 use sidekicks_platforms::PathRules;
-use sidekicks_provider::account::credential_home::CredentialHome;
 use sidekicks_provider::driver::contract::account::MemoryImportStore;
+use sidekicks_provider::wsl::GuestHome;
 use sidekicks_store::data_folder::agent_memory_folder;
 
 use crate::account::ClaudeAccountLegs;
+use crate::plugins::command::guest_plugin_folder;
+use crate::session::person_files::provider_path;
 use crate::spawn::environment::claude_config_folder;
 
 // The folder of a Claude Code home that holds one folder per project.
@@ -26,13 +29,32 @@ const AGENT_MEMORY_FOLDER: &str = "agent-memory";
 /// Fails when the person's projects folder cannot be listed.
 pub(super) fn claude_memory_import_stores(
     legs: &ClaudeAccountLegs,
-    home: &CredentialHome,
+    home: &Path,
+    guest: Option<&GuestHome>,
 ) -> io::Result<Vec<MemoryImportStore>> {
-    let Some(own_folder) = claude_config_folder(
-        &legs.sources.0.base_environment.snapshot(),
-        PathRules::NATIVE,
-    ) else {
-        return Ok(Vec::new());
+    let (own_folder, account, data) = match guest {
+        Some(guest) => (
+            guest.host_path(&guest_plugin_folder(guest)),
+            guest.host_path(home),
+            guest.host_path(&guest.mounted_data),
+        ),
+        None => {
+            let sources = &legs.sources.0;
+            let Some(folder) =
+                claude_config_folder(&sources.base_environment.snapshot(), PathRules::NATIVE)
+            else {
+                return Ok(Vec::new());
+            };
+            (folder, home.to_owned(), sources.data_folder.clone())
+        }
+    };
+    // Enumerate through the share and pass the provider's original names to the copy operation.
+    let path = |path: PathBuf| {
+        if guest.is_some() {
+            provider_path(&path)
+        } else {
+            path
+        }
     };
     let mut stores = Vec::new();
     match fs::read_dir(own_folder.join(PROJECTS_FOLDER)) {
@@ -41,13 +63,13 @@ pub(super) fn claude_memory_import_stores(
                 let project = project?;
                 if project.file_type()?.is_dir() {
                     stores.push(MemoryImportStore {
-                        source: project.path().join(PROJECT_MEMORY_FOLDER),
-                        destinations: vec![
-                            home.path()
+                        source: path(project.path().join(PROJECT_MEMORY_FOLDER)),
+                        destinations: vec![path(
+                            account
                                 .join(PROJECTS_FOLDER)
                                 .join(project.file_name())
                                 .join(PROJECT_MEMORY_FOLDER),
-                        ],
+                        )],
                     });
                 }
             }
@@ -56,8 +78,8 @@ pub(super) fn claude_memory_import_stores(
         Err(error) => return Err(error),
     }
     stores.push(MemoryImportStore {
-        source: own_folder.join(AGENT_MEMORY_FOLDER),
-        destinations: vec![agent_memory_folder(&legs.sources.0.data_folder)],
+        source: path(own_folder.join(AGENT_MEMORY_FOLDER)),
+        destinations: vec![path(agent_memory_folder(&data))],
     });
     Ok(stores)
 }

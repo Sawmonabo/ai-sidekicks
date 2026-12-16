@@ -63,15 +63,21 @@ impl CodexServiceRegistry {
     pub(crate) async fn read_on_account_home<Answer, Failure, Reading>(
         &self,
         provider_account_id: &ProviderAccountId,
+        guest: Option<&Arc<GuestHome>>,
         read: impl FnOnce(Arc<CodexService>) -> Reading,
     ) -> Result<Answer, Failure>
     where
         Reading: Future<Output = Result<Answer, Failure>>,
         Failure: From<CodexError>,
     {
-        let home = self.resolve_home(provider_account_id).await?;
+        let home = self.resolve_home(provider_account_id, guest).await?;
         let held = self
-            .hold_service(home, Some(provider_account_id), HomeHold::ServingFirst)
+            .hold_service(
+                home,
+                Some(provider_account_id),
+                guest,
+                HomeHold::ServingFirst,
+            )
             .await?;
         read(Arc::clone(held.service())).await
     }
@@ -107,7 +113,8 @@ impl CodexServiceRegistry {
         &self,
         home: CodexServiceHome,
     ) -> Result<HeldServiceOnHome, CodexError> {
-        self.hold_service(home, None, HomeHold::ServingFirst).await
+        self.hold_service(home, None, None, HomeHold::ServingFirst)
+            .await
     }
 
     /// Holds a service for account commands, using the mounted sign-in only if Codex is
@@ -116,7 +123,8 @@ impl CodexServiceRegistry {
         &self,
         home: CodexServiceHome,
     ) -> Result<HeldServiceOnHome, CodexError> {
-        self.hold_service(home, None, HomeHold::Credentials).await
+        self.hold_service(home, None, None, HomeHold::Credentials)
+            .await
     }
 
     /// Holds a private service in a pasted key's temporary folder. The key stays in memory.
@@ -134,14 +142,18 @@ impl CodexServiceRegistry {
         self.hold_transient(Arc::new(transient)).await
     }
 
-    /// Chooses the provider's installation for a sign-in, status check or renewal.
-    pub(crate) async fn credential_guest(&self) -> Result<Option<Arc<GuestHome>>, DriverError> {
+    /// Selects an installation for a read with no project, failing when it cannot be reached.
+    /// A sign-in needs only the command and uses the mounted home.
+    pub(crate) async fn preferred_guest(
+        &self,
+        account: Option<&ProviderAccountId>,
+    ) -> Result<Option<Arc<GuestHome>>, DriverError> {
         preferred_guest(
             &self.dependencies.spawner,
             &self.dependencies.pool,
             &self.dependencies.command_search,
             &crate::DESCRIPTOR,
-            None,
+            account,
         )
         .await
     }
@@ -161,6 +173,7 @@ impl CodexServiceRegistry {
         &self,
         mut home: CodexServiceHome,
         provider_account_id: Option<&ProviderAccountId>,
+        guest: Option<&Arc<GuestHome>>,
         hold: HomeHold,
     ) -> Result<HeldServiceOnHome, CodexError> {
         let may_take_serving = matches!(hold, HomeHold::ServingFirst | HomeHold::Credentials);
@@ -185,8 +198,8 @@ impl CodexServiceRegistry {
             };
             if let Some(provider_account_id) = provider_account_id {
                 // The account may have been removed or signed in another way while it waited.
-                let resolved = self.resolve_home(provider_account_id).await?;
-                let has_moved = resolved.codex_home != home.codex_home;
+                let resolved = self.resolve_home(provider_account_id, guest).await?;
+                let has_moved = resolved != home;
                 home = resolved;
                 if has_moved {
                     continue;
@@ -202,12 +215,14 @@ impl CodexServiceRegistry {
                 // Emptied first, since a service the daemon's stop ended left what it wrote.
                 remake_own_folder(&home.codex_home).await?;
             }
-            let guest = if hold == HomeHold::Credentials {
-                self.credential_guest().await.map_err(CodexError::Driver)?
+            let mounted = if hold == HomeHold::Credentials {
+                self.preferred_guest(None)
+                    .await
+                    .map_err(CodexError::Driver)?
             } else {
                 None
             };
-            let mounted = if let Some(guest) = &guest {
+            let sqlite = if let Some(guest) = &mounted {
                 let sqlite = ReadFolder::create(
                     &self.dependencies.data_folder,
                     Some(guest),
@@ -215,11 +230,16 @@ impl CodexServiceRegistry {
                 )
                 .await
                 .map_err(CodexError::Driver)?;
-                Some((guest, sqlite))
+                Some(sqlite)
             } else {
                 None
             };
-            let transient = self.share_transient_service(home_hold, is_own_folder, mounted)?;
+            let transient = self.share_transient_service(
+                home_hold,
+                is_own_folder,
+                mounted.as_ref().or(guest),
+                sqlite,
+            )?;
             return self.hold_transient(transient).await;
         }
     }
@@ -228,17 +248,26 @@ impl CodexServiceRegistry {
     async fn resolve_home(
         &self,
         provider_account_id: &ProviderAccountId,
+        guest: Option<&Arc<GuestHome>>,
     ) -> Result<CodexServiceHome, CodexError> {
-        self.homes
+        let mut home = self
+            .homes
             .codex_home_for(provider_account_id)
             .await
-            .map_err(CodexError::Driver)
+            .map_err(CodexError::Driver)?;
+        if let Some(guest) = guest {
+            let account = guest
+                .account
+                .as_ref()
+                .expect("an account read resolves its local home");
+            home.codex_home = guest.host_path(&account.local);
+        }
+        Ok(home)
     }
 
-    // Holds `service`, the account's lasting one, which the caller leaves running. A service that
-    // serves may still be starting or coming back, which the start waits for. Fails as the start
-    // fails.
-    async fn hold_lasting(
+    /// Waits for a lasting service to start or reconnect and leaves it running after the read.
+    /// Fails when the service cannot be started.
+    pub(super) async fn hold_lasting(
         &self,
         service: Arc<CodexService>,
     ) -> Result<HeldServiceOnHome, CodexError> {

@@ -89,7 +89,7 @@ impl StepCommands for ClaudeDriver {
             self.sandbox
                 .wrap(
                     request,
-                    self.sources.person_settings_file().await,
+                    self.sources.person_settings_file(None).await,
                     self.sources.base_environment.snapshot(),
                     self.sources.spawner.clone(),
                     program.as_ref(),

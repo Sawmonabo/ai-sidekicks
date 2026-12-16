@@ -55,7 +55,7 @@ use crate::model_windows::join_codex_model_windows;
 use crate::pricing::CODEX_REVIEWER_MODELS;
 use crate::rules::read_codex_rule_folders;
 use crate::run::turn_end_waiters::{CodexTurnEndDeadline, CodexTurnWait};
-use crate::service::home::CodexServiceKind;
+use crate::service::home::{CodexConversationHome, CodexServiceKind};
 use crate::service::supervisor::CodexService;
 use crate::session::calls::wait_for_codex_turns;
 use crate::session::errors::CodexError;
@@ -299,20 +299,15 @@ impl CodexDriver {
             return Ok(());
         };
         let account = &leg.spawn_config.provider_account_id;
-        if let Some(resolver) = self.spawn_contexts.port()
-            && let Some(guest) = resolver
-                .resolve_spawn_context(params.session_id, account.clone())
-                .await
-                .map_err(DriverError::Internal)?
-                .guest
-        {
-            return Box::pin(
-                self.registry
-                    .read_in_distribution(&guest, Some(account), read),
-            )
-            .await;
-        }
-        Box::pin(self.registry.read_on_account_home(account, read)).await
+        let guest = self
+            .registry
+            .session_guest(params.session_id, account)
+            .await?;
+        Box::pin(
+            self.registry
+                .read_on_account_home(account, guest.as_ref(), read),
+        )
+        .await
     }
 
     /// The models of the account the params name, else of Codex's current account, each with its
@@ -332,6 +327,10 @@ impl CodexDriver {
             None => read_current_account(&self.provider_accounts, DESCRIPTOR.provider_id()).await?,
         };
         let account = &provider_account_id;
+        let guest = match params.session_id {
+            Some(session) => self.registry.session_guest(session, account).await?,
+            None => self.registry.preferred_guest(Some(account)).await?,
+        };
         // The catalog and its windows, everything the list reads on the service.
         let read = |mut service: Arc<CodexService>| async move {
             let models = match read_service_models(&service).await {
@@ -350,7 +349,14 @@ impl CodexDriver {
                         .restart_and_wait(&service, CodexServiceRestart::Beside(None))
                         .await?;
                     // The home's service is now the one started beside the first.
-                    service = self.registry.service_for(account).await?;
+                    service = self
+                        .registry
+                        .conversation_service(
+                            account,
+                            CodexConversationHome::Account,
+                            service.dependencies().guest.clone(),
+                        )
+                        .await?;
                     read_service_models(&service).await?
                 }
                 read => read?,
@@ -358,10 +364,11 @@ impl CodexDriver {
             let windows = self.model_windows.refresh(&service, Some(&models)).await;
             Ok::<_, DriverError>((models, windows))
         };
-        let (models, windows) = Box::pin(
-            self.registry
-                .read_on_account_home(account, |service| Box::pin(read(service))),
-        )
+        let (models, windows) = Box::pin(self.registry.read_on_account_home(
+            account,
+            guest.as_ref(),
+            |service| Box::pin(read(service)),
+        ))
         .await?;
         self.pricing.mark_in_use(&CODEX_REVIEWER_MODELS).await;
         Ok(join_codex_model_windows(models, &windows))

@@ -150,7 +150,11 @@ pub(crate) async fn compose_live_claude_permissions(
     let legs = &live.spawn_bound_legs;
     let added_folders = ask_claude_added_folders(
         &*live.channel,
-        &ClaudeAddedFolderPlaces::of(&legs.working_folders, &legs.spawn_environment),
+        &ClaudeAddedFolderPlaces::of(
+            &legs.working_folders,
+            &legs.spawn_environment,
+            legs.path_rules(),
+        ),
     )
     .await
     .map_err(ClaudePermissionsError::AddedFolders)?;

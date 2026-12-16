@@ -1,19 +1,32 @@
 //! A short-lived provider command on the daemon's terminal. Dropping a pending request still
 //! closes the terminal and its process tree.
 
+use std::io;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use sidekicks_contracts::provider::driver::length_limits::PROVIDER_FAILURE_DETAIL_MAX_LEN;
+use sidekicks_platforms::wsl::{self, Operation, WslStream};
 use sidekicks_std::output_tail::OutputTail;
 use sidekicks_terminal::raw::{KeepAllOutput, NoListener};
 use sidekicks_terminal::{
-    CommandLine, ShellCommand, SpawnRequest, TerminalEvent, TerminalHandle, TerminalOutput,
-    Terminals,
+    CommandLine, ShellCommand, SpawnRequest, SpawnedTerminal, TerminalEvent, TerminalHandle,
+    TerminalOutput, Terminals,
 };
 
 use crate::driver::contract::error::DriverError;
 use crate::spawned_version::ResolvedProviderExecutable;
+
+const ROWS: u16 = 40;
+const COLUMNS: u16 = 240;
+
+/// Opens a cloud command's terminal. Its arguments and environment travel on the private stream.
+#[derive(serde::Serialize)]
+pub struct OpenCloudTerminal;
+
+impl Operation for OpenCloudTerminal {
+    const SERVICE: &'static str = "cloud-terminal";
+}
 
 /// The daemon's terminals and the program that starts their shells.
 #[derive(Clone)]
@@ -52,33 +65,65 @@ impl CloudTerminal {
                 .map(|path| path.to_string_lossy().into_owned())
                 .chain(arguments)
                 .collect(),
-            folder: folder.clone(),
+            folder,
             environment: executable.environment,
             raw_command_tail: None,
         };
-        let terminal = self
-            .terminals
-            .spawn(
-                SpawnRequest {
-                    shell: command.clone(),
-                    fallback: command,
-                    working_directory: folder,
-                    rows: 40,
-                    columns: 240,
-                    shell_start: self.shell_start,
-                },
-                |_| NoListener,
-                KeepAllOutput,
-            )
-            .await
-            .map_err(|error| DriverError::Internal(Box::new(error)))?;
+        let internal = |error: io::Error| DriverError::Internal(Box::new(error));
+        let (terminal, process_id) = if let Some(guest) = executable.guest {
+            let mut stream = wsl::open(self.terminals.spawner(), &guest.place, &OpenCloudTerminal)
+                .await
+                .map_err(internal)?;
+            stream.reply(&command).await.map_err(internal)?;
+            let process_id = stream.read_reply().await.map_err(internal)?;
+            let terminal = self
+                .terminals
+                .attach(stream, ROWS, COLUMNS, |_| NoListener, KeepAllOutput)
+                .map_err(|error| DriverError::Internal(Box::new(error)))?;
+            (terminal, process_id)
+        } else {
+            let terminal = self.start(command).await.map_err(internal)?;
+            let process_id = terminal.process_id;
+            (terminal, process_id)
+        };
         Ok(CloudCommand {
             terminals: self.terminals,
             handle: Some(terminal.handle),
             output: terminal.output,
             tail: OutputTail::new(),
-            process_id: terminal.process_id,
+            process_id,
         })
+    }
+
+    async fn start(&self, command: ShellCommand) -> io::Result<SpawnedTerminal<NoListener>> {
+        self.terminals
+            .spawn(
+                SpawnRequest {
+                    working_directory: command.folder.clone(),
+                    shell: command.clone(),
+                    fallback: command,
+                    rows: ROWS,
+                    columns: COLUMNS,
+                    shell_start: self.shell_start.clone(),
+                },
+                |_| NoListener,
+                KeepAllOutput,
+            )
+            .await
+            .map_err(io::Error::other)
+    }
+
+    /// Owns the PTY in the distribution until the daemon closes it or the stream disappears.
+    pub async fn serve(&self, mut stream: WslStream) -> io::Result<()> {
+        let terminal = self.start(stream.read_reply().await?).await?;
+        if let Err(error) = stream.reply(&terminal.process_id).await {
+            self.terminals
+                .close(terminal.handle)
+                .await
+                .map_err(io::Error::other)?;
+            return Err(error);
+        }
+        sidekicks_terminal::wsl::serve(&self.terminals, terminal, stream).await
     }
 }
 

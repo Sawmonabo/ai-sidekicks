@@ -34,7 +34,7 @@ impl CodexService {
     pub(crate) async fn sandbox_unavailable_reason(
         &self,
     ) -> Result<Option<FreeFormText<PROVIDER_FAILURE_DETAIL_MAX_LEN>>, CodexError> {
-        if PathRules::NATIVE != PathRules::Windows {
+        if self.dependencies().guest.is_some() || PathRules::NATIVE != PathRules::Windows {
             return Ok(None);
         }
         let reply = self

@@ -245,24 +245,24 @@ impl ProjectService {
     }
 
     /// Resolve a folder as attach would, leaving every project unchanged. Fails on the same
-    /// unreadable folders, broken repositories and managed chat folders as attach.
+    /// unreadable folders, broken repositories and managed chat folders as attach. Returns
+    /// the requested folder in the target place's spelling, including translated drive paths.
     pub async fn preview_attachment(
         &self,
         request: &RepoMountAttachRequest,
-    ) -> Result<AttachmentPreview, ProjectServiceError> {
+    ) -> Result<(PathBuf, AttachmentPreview), ProjectServiceError> {
         let resolved = self.mounts.resolve_folder(request).await?;
-        match self.mounts.attach_target_of(&resolved).await {
-            Ok(_) => Ok(AttachmentPreview::New(resolved)),
-            Err(error) => self
-                .found_or_fail(error)
-                .await
-                .map(AttachmentPreview::Existing),
-        }
+        let directory = PathBuf::from(resolved.local_path.as_str());
+        let preview = match self.mounts.attach_target_of(&resolved).await {
+            Ok(_) => AttachmentPreview::New(resolved),
+            Err(error) => AttachmentPreview::Existing(self.found_or_fail(error).await?),
+        };
+        Ok((directory, preview))
     }
 
     /// Attaches the folder at `request`'s path as a new project named for the folder, its row and
     /// mount in one write, or answers the project that already holds the folder's repository with
-    /// nothing written. Refuses a WSL place, an unreadable folder, damaged Git metadata or
+    /// nothing written. Refuses an unreadable folder, damaged Git metadata or
     /// `repoMount.alreadyAttached` when a chat's own workspace holds it.
     pub async fn attach_or_find(
         &self,

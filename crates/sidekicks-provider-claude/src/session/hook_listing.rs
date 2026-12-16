@@ -197,8 +197,14 @@ pub(crate) async fn read_claude_hook_listing(
             // A plugin's or a session's hook, or another tier, has no file to name.
             _ => None,
         };
-        listed.hook.source_path =
-            file.and_then(|file| FilesystemPath::new(file.to_string_lossy().into_owned()).ok());
+        listed.hook.source_path = file.and_then(|file| {
+            FilesystemPath::new(
+                crate::session::person_files::provider_path(file)
+                    .to_string_lossy()
+                    .into_owned(),
+            )
+            .ok()
+        });
     }
 
     Some(ClaudeHookListing {

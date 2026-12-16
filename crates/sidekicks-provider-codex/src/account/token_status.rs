@@ -25,7 +25,7 @@ pub(super) async fn read_codex_token_status(
     legs: &CodexAccountLegs,
     token: &SecretString,
 ) -> Result<Option<ProviderAuthMode>, DriverError> {
-    let guest = legs.registry.credential_guest().await?;
+    let guest = legs.registry.preferred_guest(None).await?;
     run_in_read_folder(
         &legs.dependencies.data_folder,
         guest.as_deref(),

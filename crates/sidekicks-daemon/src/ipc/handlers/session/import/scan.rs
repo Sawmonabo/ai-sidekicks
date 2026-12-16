@@ -4,7 +4,7 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 
 use sidekicks_contracts::free_form_string::FilesystemPath;
-use sidekicks_contracts::place::PlacedPath;
+use sidekicks_contracts::place::{DistroName, Place, PlacedPath, WslPlace};
 use sidekicks_contracts::provider::id::ProviderId;
 use sidekicks_contracts::provider::import::{
     PROVIDER_IMPORT_LIST_MAX, PROVIDER_IMPORT_REASON_MAX_LEN, ProviderImportFailure,
@@ -30,7 +30,7 @@ use tokio_util::sync::CancellationToken;
 use super::{ImportReadError, SessionImports, internal};
 
 type Reason = FreeFormText<PROVIDER_IMPORT_REASON_MAX_LEN>;
-type Target = Result<AttachmentPreview, Reason>;
+type Target = Result<(PathBuf, AttachmentPreview), Reason>;
 
 pub(super) struct ImportScan {
     pub(super) preview: SessionImportPreviewResponse,
@@ -86,18 +86,20 @@ impl SessionImports {
                 continue;
             }
             let target = self.resolve_target(folder).await;
-            if let Ok(AttachmentPreview::New(resolved)) = &target {
-                repositories.insert(resolved.repository_key().to_owned());
-                approvals.insert((
-                    resolved.repository_key().to_owned(),
-                    resolved.canonical_root.clone(),
-                ));
+            if let Ok((_, AttachmentPreview::New(resolved))) = &target {
+                let key = repository_key(resolved);
+                repositories.insert(key.clone());
+                approvals.insert((key, resolved.canonical_root.clone()));
             }
             folders.insert(folder.clone(), target);
         }
         let mut digest = blake3::Hasher::new();
         digest.update(provider.as_str().as_bytes());
-        for (repository, root) in approvals {
+        for ((distro, repository), root) in approvals {
+            digest.update(&[0]);
+            if let Some(distro) = distro {
+                digest.update(distro.as_bytes());
+            }
             for path in [repository, root] {
                 digest.update(&[0]);
                 digest.update(path.as_os_str().as_encoded_bytes());
@@ -108,12 +110,7 @@ impl SessionImports {
         let unreadable = listing
             .unreadable
             .iter()
-            .map(|path| {
-                Ok(PlacedPath {
-                    path: wire_path(path)?,
-                    place: None,
-                })
-            })
+            .map(|path| wire_path(path))
             .collect::<Result<_, HandlerError>>()?;
         Ok(ImportScan {
             preview: SessionImportPreviewResponse {
@@ -130,11 +127,11 @@ impl SessionImports {
     }
 
     async fn resolve_target(&self, directory: &Path) -> Target {
-        let local_path = wire_path(directory).map_err(|error| reason(&error))?;
+        let folder = wire_path(directory).map_err(|error| reason(&error))?;
         self.projects
             .preview_attachment(&RepoMountAttachRequest {
-                local_path,
-                place: None,
+                local_path: folder.path,
+                place: folder.place,
             })
             .await
             .map_err(|error| reason(&error))
@@ -170,7 +167,7 @@ impl SessionImports {
         }
         let total = SafeInt::from_usize(scan.conversations.len());
         let mut failures = Vec::new();
-        let mut projects: HashMap<PathBuf, ProjectAttachment> = HashMap::new();
+        let mut projects: HashMap<_, ProjectAttachment> = HashMap::new();
         let mut attached_projects = Vec::new();
         let mut leads = ImportLeads::default();
         let mut imported = 0;
@@ -184,9 +181,9 @@ impl SessionImports {
             };
             let target = &scan.folders[&conversation.directory];
             let project = match target {
-                Ok(AttachmentPreview::New(folder)) => {
-                    let key = folder.repository_key();
-                    if let Some(existing) = projects.get(key) {
+                Ok((directory, AttachmentPreview::New(folder))) => {
+                    let key = repository_key(folder);
+                    let project = if let Some(existing) = projects.get(&key) {
                         Ok(existing.clone())
                     } else {
                         self.projects
@@ -200,25 +197,33 @@ impl SessionImports {
                                     FreeFormText::new(name.as_str().to_owned())
                                         .expect("project names fit the import line"),
                                 );
-                                projects.insert(key.to_owned(), project.clone());
+                                projects.insert(key, project.clone());
                             })
                             .map_err(|error| reason(&error))
-                    }
+                    };
+                    project.map(|project| (project, directory))
                 }
-                Ok(AttachmentPreview::Existing(project)) => Ok(project.clone()),
+                Ok((directory, AttachmentPreview::Existing(project))) => {
+                    Ok((project.clone(), directory))
+                }
                 Err(reason) => Err(reason.clone()),
             };
             let result = match project {
-                Ok(project) => self
+                Ok((project, directory)) => self
                     .creation
                     .import_conversation(
                         SessionImport {
                             provider: provider.clone(),
                             provider_session_id: conversation.provider_session_id,
                             source: ConversationSource::Local(conversation.file),
+                            source_place: source
+                                .place
+                                .clone()
+                                .map(Place::Wsl)
+                                .or_else(sidekicks_workspace::wsl::native_place),
                             project_id: project.project_id,
                             repo_mount_id: project.mount.repo_mount_id,
-                            directory: conversation.directory,
+                            directory: directory.clone(),
                             title: conversation.title,
                         },
                         &mut leads,
@@ -230,8 +235,8 @@ impl SessionImports {
             match result {
                 Ok(_) => imported += 1,
                 Err(reason) => failures.push(ProviderImportFailure {
-                    source,
-                    place: None,
+                    source: source.path,
+                    place: source.place,
                     reason,
                 }),
             }
@@ -255,8 +260,29 @@ impl SessionImports {
     }
 }
 
-fn wire_path(path: &Path) -> Result<FilesystemPath, HandlerError> {
-    FilesystemPath::new(path.to_string_lossy().into_owned()).map_err(internal)
+fn repository_key(
+    folder: &sidekicks_workspace::repo::mount::service::ResolvedFolder,
+) -> (Option<String>, PathBuf) {
+    let distro = sidekicks_workspace::wsl::distribution_place(folder.place.as_ref())
+        .map(|place| place.distro.as_str().to_owned());
+    (distro, folder.repository_key().to_owned())
+}
+
+fn wire_path(path: &Path) -> Result<PlacedPath, HandlerError> {
+    if sidekicks_platforms::PathRules::NATIVE.has_drive_letters()
+        && let Some(path) = sidekicks_platforms::distribution_of(path)
+    {
+        return Ok(PlacedPath {
+            path: FilesystemPath::new(path.linux_path).map_err(internal)?,
+            place: Some(WslPlace {
+                distro: DistroName::new(path.distro).map_err(internal)?,
+            }),
+        });
+    }
+    Ok(PlacedPath {
+        path: FilesystemPath::new(path.to_string_lossy().into_owned()).map_err(internal)?,
+        place: None,
+    })
 }
 
 fn reason(error: &impl std::fmt::Display) -> Reason {

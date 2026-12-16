@@ -33,7 +33,7 @@ pub struct StoredConversation {
     pub provider_session_id: String,
     /// The record to name if the read fails.
     pub file: PathBuf,
-    /// Where the provider ran.
+    /// Where the provider ran, in the daemon’s spelling, like the record path.
     pub directory: PathBuf,
     /// A name the provider gave it.
     pub title: Option<String>,
@@ -49,6 +49,8 @@ pub enum ConversationSource {
 
 /// The identifiers the driver's ordinary transcript row mapper needs for its new destination.
 pub struct ConversationRead {
+    /// Where the original conversation is stored, independent of the destination folder.
+    pub place: Option<sidekicks_contracts::place::Place>,
     /// The new session.
     pub session_id: SessionId,
     /// Its lead.

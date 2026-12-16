@@ -252,7 +252,7 @@ pub struct ResolvedFolder {
     /// The top level, each link resolved, of the working tree the folder sits in.
     pub working_tree_root: PathBuf,
     /// The path as entered.
-    local_path: FilesystemPath,
+    pub(crate) local_path: FilesystemPath,
     /// The repository's resolved git common folder.
     common_folder: Option<PathBuf>,
 }

@@ -163,10 +163,14 @@ impl CodexDriver {
             let result = async {
                 let service = self
                     .registry
-                    .service_for_conversation(
+                    .session_service(
+                        params.session.session_id,
                         &conversation.provider_account_id,
                         CodexConversationHome::read(&conversation.runtime_metadata),
                     )
+                    .await?;
+                service
+                    .ensure_started(service.dependencies().startup_timeout)
                     .await?;
                 let mode = ChangedMode {
                     service,

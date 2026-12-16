@@ -339,25 +339,12 @@ pub(crate) async fn read_codex_personal_permissions(
     let read_personal = |service| {
         read_selected_permissions_on(service, working_directory, PermissionsHome::Personal)
     };
-    let (account, mut personal) = if let Some(guest) = guest {
-        (
-            services
-                .read_in_distribution(guest, Some(provider_account_id), read_account)
-                .await?,
-            services
-                .read_in_distribution(guest, None, read_personal)
-                .await?,
-        )
-    } else {
-        (
-            services
-                .read_on_account_home(provider_account_id, read_account)
-                .await?,
-            services
-                .read_on_personal_folder(PersonalFolderRead::Config, read_personal)
-                .await?,
-        )
-    };
+    let account = services
+        .read_on_account_home(provider_account_id, guest, read_account)
+        .await?;
+    let mut personal = services
+        .read_on_personal_folder(guest, PersonalFolderRead::Config, read_personal)
+        .await?;
     personal.compaction = account.compaction;
     for deny in account.denies {
         if !personal.denies.contains(&deny) {

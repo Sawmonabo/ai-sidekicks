@@ -197,9 +197,9 @@ impl ClaudeProcessLauncher {
     /// Creates the empty working folder where the executable runs, in its path spelling.
     pub(crate) async fn control_folder_for(
         &self,
-        executable: &ResolvedProviderExecutable,
+        guest: Option<&sidekicks_provider::wsl::GuestHome>,
     ) -> Result<PathBuf, ClaudeLaunchError> {
-        let Some(guest) = &executable.guest else {
+        let Some(guest) = guest else {
             return self.control_only_folder().await;
         };
         let folder = super::CLAUDE_CONTROL_ONLY_FOLDER
@@ -315,7 +315,11 @@ impl ClaudeShortProcess {
     ) -> Result<Self, ClaudeLaunchError> {
         let working_folder = match working_folder {
             Some(folder) => folder,
-            None => launcher.control_folder_for(executable).await?,
+            None => {
+                launcher
+                    .control_folder_for(executable.guest.as_deref())
+                    .await?
+            }
         };
         Self::start(
             launcher,
@@ -538,7 +542,11 @@ pub(crate) async fn read_claude_model_catalog(
 ) -> Result<ClaudeModelCatalogReading, ClaudeLaunchError> {
     let working_folder = match draft.as_ref().and_then(|read| read.folder.clone()) {
         Some(folder) => folder,
-        None => launcher.control_folder_for(executable).await?,
+        None => {
+            launcher
+                .control_folder_for(executable.guest.as_deref())
+                .await?
+        }
     };
     let arguments = compose_claude_catalog_arguments(
         draft

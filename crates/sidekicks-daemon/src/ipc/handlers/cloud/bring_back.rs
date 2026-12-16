@@ -104,7 +104,7 @@ impl CloudMethods {
         };
         let task_id = request.task_id;
         let diff = driver
-            .diff(account, task_id.clone(), attempt)
+            .diff(task.session_id, account, task_id.clone(), attempt)
             .await
             .map_err(|error| unavailable(&task.provider, error))?;
         Ok(CloudTaskDiffReadResponse {
@@ -335,6 +335,7 @@ impl CloudMethods {
             let local_id = driver
                 .pull(
                     self.terminal.clone(),
+                    session.session_id,
                     account.clone(),
                     session.task_id,
                     worktree.fs_root.clone(),

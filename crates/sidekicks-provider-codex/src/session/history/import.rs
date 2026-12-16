@@ -1,10 +1,11 @@
 //! Copy the person's active and archived conversations through the app-server's paged reads.
 
 use std::path::PathBuf;
+use std::sync::Arc;
 
 use futures::future::BoxFuture;
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::Value;
 use sidekicks_contracts::run::queue::MessageText;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -13,8 +14,10 @@ use sidekicks_provider::driver::import::{
     StoredConversation,
 };
 use sidekicks_provider::runtime_binding::store::mint_runtime_binding_id;
+use sidekicks_provider::wsl::GuestHome;
+use sidekicks_workspace::wsl::distribution_place;
 
-use super::record::recorded_codex_item;
+use super::record::{RecordedItems, recorded_codex_item};
 use super::{CODEX_TURNS_PAGE_LIMIT, read_turns_page};
 use crate::app_server_protocol::{
     THREAD_LIST_METHOD, THREAD_TURNS_LIST_METHOD, TurnItemsView, USER_MESSAGE_ITEM_TYPE,
@@ -22,10 +25,16 @@ use crate::app_server_protocol::{
 use crate::delivery::rows::{CodexRowRun, item_type};
 use crate::lifecycle::CodexDriver;
 use crate::service::registry::personal_folder::read::PersonalFolderRead;
+use crate::service::supervisor::CodexService;
 use crate::session::errors::CodexError;
 use crate::thread::ancestry::{ThreadListing, read_thread_list_page};
 use crate::transport::connection::{CodexAppServerConnection, CodexPageCursors};
 use crate::turn_evidence::recorded_codex_turn_end;
+
+#[derive(Deserialize)]
+struct ConversationFile {
+    path: PathBuf,
+}
 
 #[derive(Deserialize)]
 struct ListedConversation {
@@ -38,7 +47,8 @@ struct ListedConversation {
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct RecordedTurn {
-    items: Vec<Map<String, Value>>,
+    #[serde(flatten)]
+    recorded: RecordedItems,
     started_at: Option<i64>,
     status: String,
     error: Option<Value>,
@@ -47,49 +57,28 @@ struct RecordedTurn {
 impl ConversationReader for CodexDriver {
     fn list_conversations(&self) -> BoxFuture<'_, Result<ConversationListing, DriverError>> {
         Box::pin(async move {
-            Ok(self
-                .registry
-                .read_on_personal_folder(PersonalFolderRead::Config, |service| async move {
-                    let connection = service.connection()?;
-                    let mut listing = ConversationListing::default();
-                    for archived in [false, true] {
-                        let mut cursor = None;
-                        let mut cursors = CodexPageCursors::default();
-                        loop {
-                            let page = read_thread_list_page(
-                                &connection,
-                                cursor,
-                                ThreadListing::Interactive { archived },
-                            )
-                            .await?;
-                            for raw in page.data {
-                                let thread: ListedConversation =
-                                    serde_json::from_str(raw.get()).map_err(internal)?;
-                                if let Some(file) = thread.path {
-                                    listing.conversations.push(StoredConversation {
-                                        provider_session_id: thread.id,
-                                        directory: thread.cwd,
-                                        title: thread.name,
-                                        file,
-                                    });
-                                }
-                            }
-                            cursor = cursors.next(THREAD_LIST_METHOD, page.next_cursor)?;
-                            if cursor.is_none() {
-                                break;
-                            }
-                        }
-                    }
-                    if !listing.conversations.is_empty() {
-                        let hold = self
-                            .registry
-                            .hold_service_on_home(service.home().clone())
-                            .await?;
-                        listing.service_hold = Some(Box::new(hold));
-                    }
-                    Ok(listing)
-                })
-                .await?)
+            let mut listing = ConversationListing::default();
+            let mut holds = Vec::new();
+            for place in self.registry.import_places().await? {
+                let guest = match place {
+                    Some(place) => Some(self.registry.personal_guest(&place).await?),
+                    None => None,
+                };
+                let held = self
+                    .registry
+                    .hold_personal_service(guest.as_ref(), PersonalFolderRead::Config)
+                    .await?;
+                let before = listing.conversations.len();
+                let connection = held.service().connection()?;
+                list_personal_threads(&connection, guest.as_deref(), &mut listing).await?;
+                if listing.conversations.len() > before {
+                    holds.push(held);
+                }
+            }
+            if !holds.is_empty() {
+                listing.service_hold = Some(Box::new(holds));
+            }
+            Ok(listing)
         })
     }
 
@@ -99,21 +88,81 @@ impl ConversationReader for CodexDriver {
     ) -> BoxFuture<'_, Result<Vec<ImportedTurn>, DriverError>> {
         Box::pin(async move {
             let request = &request;
-            let read = |service: std::sync::Arc<crate::service::supervisor::CodexService>| async move {
+            let read = |service: Arc<CodexService>| async move {
                 let connection = service.connection()?;
                 self.read_import_turns(&connection, request).await
             };
             match &request.source {
-                ConversationSource::Local(_) => Ok(self
-                    .registry
-                    .read_on_personal_folder(PersonalFolderRead::Config, read)
-                    .await?),
+                ConversationSource::Local(file) => {
+                    let guest = match distribution_place(request.place.as_ref()) {
+                        Some(place) => Some(match self.registry.import_guest(file) {
+                            Some(guest) if &guest.place == place => guest,
+                            _ => self.registry.personal_guest(place).await?,
+                        }),
+                        None => None,
+                    };
+                    Ok(self
+                        .registry
+                        .read_on_personal_folder(guest.as_ref(), PersonalFolderRead::Config, read)
+                        .await?)
+                }
                 ConversationSource::Account(account) => {
-                    Ok(self.registry.read_on_account_home(account, read).await?)
+                    let guest = self
+                        .registry
+                        .account_guest(request.place.as_ref(), account)
+                        .await?;
+                    Ok(self
+                        .registry
+                        .read_on_account_home(account, guest.as_ref(), read)
+                        .await?)
                 }
             }
         })
     }
+}
+
+async fn list_personal_threads(
+    connection: &CodexAppServerConnection,
+    guest: Option<&GuestHome>,
+    listing: &mut ConversationListing,
+) -> Result<(), CodexError> {
+    let host_path = |path: PathBuf| match guest {
+        Some(guest) => guest.host_path(&path),
+        None => path,
+    };
+    for archived in [false, true] {
+        let mut cursor = None;
+        let mut cursors = CodexPageCursors::default();
+        loop {
+            let page =
+                read_thread_list_page(connection, cursor, ThreadListing::Interactive { archived })
+                    .await?;
+            for raw in page.data {
+                let thread: ListedConversation = match serde_json::from_str(raw.get()) {
+                    Ok(thread) => thread,
+                    Err(error) => {
+                        let file: ConversationFile =
+                            serde_json::from_str(raw.get()).map_err(|_| internal(error))?;
+                        listing.unreadable.push(host_path(file.path));
+                        continue;
+                    }
+                };
+                if let Some(file) = thread.path {
+                    listing.conversations.push(StoredConversation {
+                        provider_session_id: thread.id,
+                        directory: host_path(thread.cwd),
+                        title: thread.name,
+                        file: host_path(file),
+                    });
+                }
+            }
+            cursor = cursors.next(THREAD_LIST_METHOD, page.next_cursor)?;
+            if cursor.is_none() {
+                break;
+            }
+        }
+    }
+    Ok(())
 }
 
 impl CodexDriver {
@@ -137,7 +186,12 @@ impl CodexDriver {
         .await?
         {
             for raw in page.data {
-                let source: RecordedTurn = serde_json::from_str(raw.get()).map_err(internal)?;
+                let mut source: RecordedTurn = serde_json::from_str(raw.get()).map_err(internal)?;
+                source
+                    .recorded
+                    .load_items(connection, &request.provider_session_id, None)
+                    .await
+                    .map_err(CodexError::Driver)?;
                 let at = source
                     .started_at
                     .and_then(|seconds| jiff::Timestamp::from_second(seconds).ok())
@@ -151,7 +205,7 @@ impl CodexDriver {
                     run_id: turn.run_id,
                     binding_id: binding_id.clone(),
                 };
-                for item in source.items {
+                for item in source.recorded.items {
                     if item_type(&item) == Some(USER_MESSAGE_ITEM_TYPE) {
                         if let Some(inputs) = item.get("content").and_then(Value::as_array) {
                             let words = inputs

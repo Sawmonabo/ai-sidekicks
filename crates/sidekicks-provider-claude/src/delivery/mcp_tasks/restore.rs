@@ -13,7 +13,6 @@ use std::sync::Arc;
 
 use serde::Deserialize;
 use sidekicks_contracts::event::declared_variants::ToolCallEndCause;
-use sidekicks_platforms::PathRules;
 use sidekicks_provider::inbound_json::decode_inbound_json;
 use sidekicks_provider::lenient_json::{Lenient, read_lenient};
 use sidekicks_provider::lenient_object;
@@ -25,7 +24,6 @@ use crate::delivery::messages::{ClaudeOpenToolCall, ClaudeToolCallOutcome};
 use crate::session::conversation_file::find_claude_conversation_file;
 use crate::session::process::CLAUDE_OUTPUT_LINE_MAX_BYTES;
 use crate::session::restart::ended_process::ClaudeEndedConversation;
-use crate::spawn::environment::claude_config_folder;
 
 /// The start of each kept file's name.
 const KEPT_FILE_PREFIX: &str = "mcp-task-";
@@ -221,7 +219,7 @@ impl ClaudeKeptCallsSource {
     /// The calls `conversation` keeps, in the config folder its process's environment names.
     pub(crate) fn of_conversation(conversation: &ClaudeEndedConversation) -> Self {
         Self::new(
-            claude_config_folder(&conversation.spawn_environment, PathRules::NATIVE),
+            conversation.host_config_folder(),
             conversation.provider_session_id.clone(),
         )
     }

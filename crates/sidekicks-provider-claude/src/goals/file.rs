@@ -14,7 +14,7 @@ use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_std::mutex_lock::lock;
 
 use super::records::{GoalStatusRecord, goal_status_uuids_through, read_goal_status_tail};
-use crate::session::conversation_file::conversation_file_of;
+use crate::session::conversation_file::find_claude_conversation_file;
 use crate::session::settings_file::{ClaudeSettingsSources, read_claude_setting};
 
 // The settings key that turns off every hook, the goal's own check among them.
@@ -43,7 +43,7 @@ pub(crate) struct ClaudeGoalFork<'fork> {
 /// no read has passed over yet.
 #[derive(Debug)]
 pub(crate) struct ClaudeGoalFile {
-    spawn_environment: Vec<(String, String)>,
+    config_folder: PathBuf,
     provider_session_id: String,
     path: Option<PathBuf>,
     end: u64,
@@ -58,7 +58,7 @@ pub(crate) struct RestoredGoal {
 }
 
 impl ClaudeGoalFile {
-    /// The file of conversation `provider_session_id` in the Claude Code home `spawn_environment`
+    /// The file of conversation `provider_session_id` in the Claude Code home `config_folder`
     /// names, followed from its length as the process comes up, so what an earlier process wrote
     /// is never read again; one not yet written is followed from its start once it appears. A
     /// home that cannot be listed is logged, and the file looked for again at the next read.
@@ -70,7 +70,6 @@ impl ClaudeGoalFile {
     /// predecessor's file that cannot be found or read is logged, and its copies are read as they
     /// come.
     pub(crate) async fn open(
-        spawn_environment: &[(String, String)],
         provider_session_id: &str,
         fork: Option<ClaudeGoalFork<'_>>,
         settings: &ClaudeSettingsSources<'_>,
@@ -94,18 +93,19 @@ impl ClaudeGoalFile {
         // `disableAllHooks`, and nothing known where they could not be read.
         let restored_by_settings =
             || (disables_all_hooks == Some(true)).then_some(RestoredGoal { condition: None });
+        let config_folder = settings.config_folder;
         let copied_records = match fork {
-            Some(fork) => read_copied_records(spawn_environment, fork).await,
+            Some(fork) => read_copied_records(config_folder, fork).await,
             None => HashSet::new(),
         };
         let mut file = Self {
-            spawn_environment: spawn_environment.to_vec(),
+            config_folder: config_folder.to_path_buf(),
             provider_session_id: provider_session_id.to_owned(),
             path: None,
             end: 0,
             copied_records,
         };
-        let found = match conversation_file_of(spawn_environment, provider_session_id).await {
+        let found = match find_claude_conversation_file(config_folder, provider_session_id).await {
             Ok(found) => found,
             Err(error) => {
                 report_unlocated(provider_session_id, &error);
@@ -146,18 +146,18 @@ impl ClaudeGoalFile {
 pub(crate) async fn read_new_records(
     file: &Mutex<ClaudeGoalFile>,
 ) -> io::Result<Vec<GoalStatusRecord>> {
-    let (path, from, spawn_environment, provider_session_id) = {
+    let (path, from, config_folder, provider_session_id) = {
         let file = lock(file);
         (
             file.path.clone(),
             file.end,
-            file.spawn_environment.clone(),
+            file.config_folder.clone(),
             file.provider_session_id.clone(),
         )
     };
     let path = match path {
         Some(path) => path,
-        None => match conversation_file_of(&spawn_environment, &provider_session_id).await? {
+        None => match find_claude_conversation_file(&config_folder, &provider_session_id).await? {
             Some(path) => path,
             None => return Ok(Vec::new()),
         },
@@ -180,10 +180,10 @@ pub(crate) async fn read_new_records(
 // The uuids of the records `fork` copies, read from its predecessor's file through the fork
 // point; Claude Code keeps each copy's uuid. None where that file cannot be found or read.
 async fn read_copied_records(
-    spawn_environment: &[(String, String)],
+    config_folder: &std::path::Path,
     fork: ClaudeGoalFork<'_>,
 ) -> HashSet<String> {
-    let predecessor = conversation_file_of(spawn_environment, fork.resume_handle)
+    let predecessor = find_claude_conversation_file(config_folder, fork.resume_handle)
         .await
         .and_then(|found| {
             found.ok_or_else(|| {
@@ -260,10 +260,6 @@ mod tests {
         let home = tempfile::tempdir().expect("a scratch home");
         let project = home.path().join("projects/work");
         std::fs::create_dir_all(&project).expect("the project folder is made");
-        let spawn_environment = vec![(
-            "CLAUDE_CONFIG_DIR".to_owned(),
-            home.path().display().to_string(),
-        )];
         let set = goal_status_line(
             "set",
             json!({"met": false, "sentinel": true, "condition": "c"}),
@@ -287,8 +283,7 @@ mod tests {
         };
         let settings_file = home.path().join("settings.json");
         let settings = person_settings_only(home.path(), &project, &settings_file);
-        let (file, restored) =
-            ClaudeGoalFile::open(&spawn_environment, "after", Some(fork), &settings).await;
+        let (file, restored) = ClaudeGoalFile::open("after", Some(fork), &settings).await;
         assert_eq!(restored, None);
         let file = Mutex::new(file);
         let forked = project.join("after.jsonl");

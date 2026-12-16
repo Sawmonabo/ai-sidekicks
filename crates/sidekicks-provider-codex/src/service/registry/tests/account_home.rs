@@ -280,7 +280,7 @@ async fn a_read_with_no_session_leaves_no_service_but_the_lasting_one_serving(
     };
 
     let (read_on, process_id) = daemon
-        .read_on_account_home(&test_provider_account_id(), |service| async move {
+        .read_on_account_home(&test_provider_account_id(), None, |service| async move {
             let process_id = service.process_id();
             Ok::<_, CodexError>((service, process_id))
         })

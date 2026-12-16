@@ -106,10 +106,23 @@ async fn lock_down(
     sources: Arc<ClaudeSpawnSources>,
 ) -> Result<ClaudeSideQuestionCopy, Box<dyn Error + Send + Sync>> {
     let copy = copy.await?;
-    let settings_sources = sources
-        .read_settings_sources(&copy.legs.spawn_environment, &copy.legs.working_directory)
-        .await?;
-    let person_deny_rules = read_claude_deny_list(&settings_sources.sources()).await?;
+    let legs = &copy.legs;
+    let config =
+        crate::spawn::environment::claude_config_folder(&legs.spawn_environment, legs.path_rules())
+            .expect("every Claude Code home names its config folder");
+    let person_deny_rules = if let Some(guest) = &legs.guest {
+        crate::session::distribution::Request::Deny {
+            working: legs.working_directory.clone(),
+            config,
+        }
+        .send(&sources.spawner, guest)
+        .await?
+    } else {
+        let settings = sources
+            .read_settings_sources(config, &legs.working_directory, None)
+            .await?;
+        read_claude_deny_list(&settings.sources()).await?
+    };
     Ok(ClaudeSideQuestionCopy {
         reach: ClaudeOneTurnReach::LockedDown { person_deny_rules },
         ..copy
@@ -155,6 +168,7 @@ async fn compose_resting_side_question_copy(
     .await?;
     let catalog = starts
         .read_model_catalog(
+            legs.guest.clone(),
             legs.spawn_environment.clone(),
             resume.provider_account_id.clone(),
             None,

@@ -100,18 +100,22 @@ impl CodexDriver {
             return read(source).await;
         }
         let run_folder = resolve_run_folder(&self.spawn_contexts, session_id).await?;
-        let account = provider_account_id.clone();
-        Box::pin(
-            self.registry
-                .read_on_account_home(&provider_account_id, |service| {
-                    read(CodexCommandSource::at_rest(
-                        session_id,
-                        service,
-                        account,
-                        run_folder.as_deref(),
-                    ))
-                }),
-        )
+        let guest = self
+            .registry
+            .session_guest(session_id, &provider_account_id)
+            .await?;
+        Box::pin(self.registry.read_on_account_home(
+            &provider_account_id,
+            guest.as_ref(),
+            |service| {
+                read(CodexCommandSource::at_rest(
+                    session_id,
+                    service,
+                    provider_account_id.clone(),
+                    run_folder.as_deref(),
+                ))
+            },
+        ))
         .await
     }
 

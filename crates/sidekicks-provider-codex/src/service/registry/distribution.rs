@@ -1,16 +1,16 @@
 //! Distributions have independent sockets and local configuration. The daemon keys them by
 //! their Windows path so equal paths in two distributions cannot share a service.
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
+use sidekicks_contracts::place::{Place, WslPlace};
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::session::id::SessionId;
 use sidekicks_platforms::PathRules;
 use sidekicks_provider::driver::contract::error::DriverError;
-use sidekicks_provider::wsl::GuestHome;
+use sidekicks_provider::wsl::{GuestHome, account_guest};
 
-use super::transient::TRANSIENT_HOLDS;
 use super::{CodexServiceRegistry, home_config_overrides, home_socket_path, switching_home};
 use crate::service::home::{
     CODEX_PERSONAL_HOME_FOLDER_NAME, CodexConversationHome, CodexHomeKind, CodexServiceHome,
@@ -22,10 +22,11 @@ use crate::session::errors::CodexError;
 use crate::shells::CodexShellKind;
 
 impl CodexServiceRegistry {
-    /// The personal configuration and command search path for an MCP project in a distribution.
-    pub(crate) async fn mcp_home(
+    /// The user's own configuration and command search path in a distribution.
+    /// Fails when the distribution cannot supply its login environment.
+    pub(crate) async fn personal_guest(
         &self,
-        place: &sidekicks_contracts::place::WslPlace,
+        place: &WslPlace,
     ) -> Result<Arc<GuestHome>, CodexError> {
         sidekicks_provider::wsl::prepare_home(
             &self.dependencies.spawner,
@@ -41,41 +42,68 @@ impl CodexServiceRegistry {
         })
     }
 
-    /// Reads the personal configuration in the same place as the process loading that entry.
-    pub(crate) async fn read_personal_config<T, F>(
+    /// Returns the distribution environment of the scan holding this personal conversation.
+    /// A direct copy without the scan resolves its environment independently.
+    pub(crate) fn import_guest(&self, file: &Path) -> Option<Arc<GuestHome>> {
+        let services = self.lock();
+        services
+            .by_home
+            .values()
+            .chain(&services.transient)
+            .chain(&services.replaced)
+            .find(|service| {
+                service.home().kind == CodexHomeKind::PersonalFolder
+                    && file.starts_with(&service.home().codex_home)
+            })
+            .and_then(|service| service.dependencies().guest.clone())
+    }
+
+    /// Installed copies whose own conversations an import can list. A distribution lookup
+    /// failure reaches the caller so its conversations are never silently skipped.
+    pub(crate) async fn import_places(&self) -> Result<Vec<Option<WslPlace>>, DriverError> {
+        sidekicks_provider::installation::import_places(
+            &self.dependencies.spawner,
+            &self.dependencies.pool,
+            &crate::DESCRIPTOR.provider_id(),
+        )
+        .await
+    }
+
+    /// Resolves the account in the given place. Fails if the selected place cannot be reached.
+    pub(crate) async fn account_guest(
         &self,
-        guest: Option<&Arc<GuestHome>>,
-        read: impl FnOnce(Arc<CodexService>) -> F,
-    ) -> Result<T, CodexError>
-    where
-        F: Future<Output = Result<T, CodexError>>,
-    {
-        match guest {
-            Some(guest) => self.read_in_distribution(guest, None, read).await,
-            None => {
-                self.read_on_personal_folder(
-                    super::personal_folder::read::PersonalFolderRead::Config,
-                    read,
-                )
-                .await
-            }
+        place: Option<&Place>,
+        account: &ProviderAccountId,
+    ) -> Result<Option<Arc<GuestHome>>, DriverError> {
+        let dependencies = &self.dependencies;
+        match place {
+            Some(Place::Windows(_)) | None => Ok(None),
+            Some(Place::Wsl(place)) => account_guest(
+                &dependencies.spawner,
+                &dependencies.command_search,
+                &crate::DESCRIPTOR,
+                place,
+                Some(account),
+            )
+            .await
+            .map(Some),
         }
     }
 
     /// The daemon's data folder used for mapping its child files into a guest.
-    pub(crate) fn data_folder(&self) -> &std::path::Path {
+    pub(crate) fn data_folder(&self) -> &Path {
         &self.dependencies.data_folder
     }
 
-    /// The service holding a resting session, even after its worktree has been removed.
-    pub(crate) async fn session_service(
+    /// Resolves the account where the session runs, including when its worktree is gone.
+    /// Fails if the session's place or account home cannot be read.
+    pub(crate) async fn session_guest(
         &self,
         session_id: SessionId,
         account: &ProviderAccountId,
-        home: CodexConversationHome,
-    ) -> Result<Arc<CodexService>, DriverError> {
+    ) -> Result<Option<Arc<GuestHome>>, DriverError> {
         let dependencies = &self.dependencies;
-        let guest = sidekicks_provider::wsl::session_guest(
+        sidekicks_provider::wsl::session_guest(
             &dependencies.spawner,
             &dependencies.pool,
             &dependencies.command_search,
@@ -83,7 +111,18 @@ impl CodexServiceRegistry {
             session_id,
             account,
         )
-        .await?;
+        .await
+    }
+
+    /// The service holding a resting session, even after its worktree has been removed.
+    /// Fails when the place or the account cannot be resolved.
+    pub(crate) async fn session_service(
+        &self,
+        session_id: SessionId,
+        account: &ProviderAccountId,
+        home: CodexConversationHome,
+    ) -> Result<Arc<CodexService>, DriverError> {
+        let guest = self.session_guest(session_id, account).await?;
         self.conversation_service(account, home, guest).await
     }
 
@@ -189,56 +228,6 @@ impl CodexServiceRegistry {
             switching: Arc::new(self.dependencies.switching.in_distribution()),
             ..(*self.dependencies).clone()
         })
-    }
-
-    /// Reads the distribution's account settings or, with no account, the user's own settings.
-    /// The temporary service ends with the read, including cancellation.
-    pub(crate) async fn read_in_distribution<T, E, F>(
-        &self,
-        guest: &Arc<GuestHome>,
-        account: Option<&ProviderAccountId>,
-        read: impl FnOnce(Arc<CodexService>) -> F,
-    ) -> Result<T, E>
-    where
-        F: Future<Output = Result<T, E>>,
-        E: From<CodexError>,
-    {
-        let (linux_home, kind) = match account {
-            Some(account) => (
-                guest
-                    .account
-                    .as_ref()
-                    .expect("the account's local home was resolved")
-                    .local
-                    .clone(),
-                self.homes
-                    .codex_home_for(account)
-                    .await
-                    .map_err(CodexError::Driver)?
-                    .kind,
-            ),
-            None => {
-                let folder = personal_folder(guest);
-                for data in [&guest.data, &guest.mounted_data] {
-                    super::personal_folder::check_personal_folder(data, &folder)
-                        .map_err(CodexError::Driver)?;
-                }
-                (folder, CodexHomeKind::PersonalFolder)
-            }
-        };
-        let codex_home = guest.host_path(&linux_home);
-        if let Some(service) = self.serving_service_on(&codex_home) {
-            service
-                .ensure_started(self.dependencies.startup_timeout)
-                .await?;
-            return read(service).await;
-        }
-        let hold = TRANSIENT_HOLDS
-            .acquire(CodexServiceHome { codex_home, kind })
-            .await;
-        let transient = self.transient_service(hold, Some((guest, &linux_home)), None)?;
-        self.start_transient(transient.service()).await?;
-        read(Arc::clone(transient.service())).await
     }
 }
 

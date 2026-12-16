@@ -7,6 +7,7 @@ use std::path::PathBuf;
 
 use sidekicks_contracts::agent::definition::AgentId;
 use sidekicks_contracts::event::session::SessionEvent;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::project::ProjectId;
 use sidekicks_contracts::provider::account::record::ProviderAccountId;
 use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
@@ -51,6 +52,8 @@ pub struct SessionImport {
     pub provider_session_id: String,
     /// The provider store the record belongs to.
     pub source: ConversationSource,
+    /// Where the original transcript was written, which can differ from the project's disk.
+    pub source_place: Option<Place>,
     /// The project already attached for this import.
     pub project_id: ProjectId,
     /// Its attached folder.
@@ -87,7 +90,8 @@ pub enum SessionImportError {
 /// The provider's lead settings for each distinct folder and account within one import.
 #[derive(Default)]
 pub struct ImportLeads {
-    readings: HashMap<(ProviderId, ProviderAccountId, PathBuf), ProviderLeadReadResponse>,
+    readings:
+        HashMap<(ProviderId, ProviderAccountId, Option<Place>, PathBuf), ProviderLeadReadResponse>,
 }
 
 /// The new session's lead identifies each turn.
@@ -122,7 +126,13 @@ impl SessionCreation {
             .bind_import(session_id, import.repo_mount_id, &import.directory)
             .await
             .map_err(SessionCreateError::Workspace)?;
-        let folder_key = (provider.clone(), account.clone(), import.directory.clone());
+        let place = self.read_project_place(import.project_id).await?;
+        let folder_key = (
+            provider.clone(),
+            account.clone(),
+            place.clone(),
+            import.directory.clone(),
+        );
         let reading = if let Some(reading) = leads.readings.get(&folder_key) {
             reading.clone()
         } else {
@@ -134,6 +144,7 @@ impl SessionCreation {
             let knobs = settings.provider_knobs.knobs_of(provider);
             let reading = driver
                 .read_lead(LeadReadParams {
+                    place: place.clone(),
                     provider_account_id: account.clone(),
                     working_folder: Some(import.directory.clone()),
                     model_id: None,
@@ -169,6 +180,7 @@ impl SessionCreation {
         }
         let mut turns = reader
             .read_conversation(ConversationRead {
+                place: import.source_place,
                 session_id,
                 agent_id: session.agent.agent_id,
                 provider_session_id: import.provider_session_id.clone(),
@@ -189,7 +201,7 @@ impl SessionCreation {
                 })
         });
         session.name = title.as_deref().map(session_name_of).transpose()?.flatten();
-        session.place = self.read_project_place(import.project_id).await?;
+        session.place = place;
         let (_, draft, mut linkage) = created_event(&session, &resolved)?;
         linkage.transactional_prelude.push(WriteStatement {
             sql: Cow::Borrowed(

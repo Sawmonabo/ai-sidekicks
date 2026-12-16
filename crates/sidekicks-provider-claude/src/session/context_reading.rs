@@ -50,9 +50,7 @@ use crate::delivery::stream::ClaudeSessionStreams;
 use crate::run::routes::ClaudeBoundRun;
 use crate::session::arrivals::deliver_in_session_order;
 use crate::session::errors::record_unheard_claude_failure;
-use crate::session::establishment::spawn_sources::{
-    ClaudeSpawnSources, claude_account_config_folder,
-};
+use crate::session::establishment::spawn_sources::ClaudeSpawnSources;
 use crate::session::inspector_reads::ClaudeInspectorReads;
 use crate::session::person_files::ClaudePersonFiles;
 use crate::session::state::LiveClaudeSession;
@@ -411,8 +409,14 @@ impl ClaudeContextReadings {
                 return;
             }
         };
-        let config_folder = claude_account_config_folder(&live.spawn_bound_legs.spawn_environment);
-        let person_settings_file = self.sources.person_settings_file().await;
+        let config_folder = live
+            .spawn_bound_legs
+            .host_config_folder()
+            .expect("every Claude Code home names its config folder");
+        let person_settings_file = self
+            .sources
+            .person_settings_file(live.spawn_bound_legs.guest.as_deref())
+            .await;
         let person_files = ClaudePersonFiles {
             config_folder: &config_folder,
             person_settings_file: &person_settings_file,

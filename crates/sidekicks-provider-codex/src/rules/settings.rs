@@ -21,7 +21,8 @@ use sidekicks_platforms::PathRules;
 use sidekicks_policy::ask_rule::ProviderAskRule;
 use sidekicks_provider::driver::contract::error::{DriverError, read_provider_words};
 use sidekicks_provider::driver::contract::rules::{
-    ProviderRules, RuleFileRequest, RuleProject, RuleReading, RuleRefusal, RuleSources,
+    GuestFileServices, ProviderRules, RuleFileRequest, RuleProject, RuleReading, RuleRefusal,
+    RuleSources,
 };
 use sidekicks_provider::wsl::GuestHome;
 use sidekicks_std::port_registration::PortRegistration;
@@ -272,18 +273,21 @@ impl CodexDriver {
             }
             Ok::<_, CodexError>((home, projects, requirements))
         };
-        let result = if let Some(distribution) = &sources.guest {
-            let guest = sources
-                .guest_for_account(distribution, &DESCRIPTOR, account)
-                .await?;
+        let guest = match &sources.guest {
+            Some(distribution) => Some(
+                sources
+                    .guest_for_account(distribution, &DESCRIPTOR, account)
+                    .await?,
+            ),
+            None => None,
+        };
+        let result = if let Some(id) = account {
             self.registry
-                .read_in_distribution(&guest, account, read)
+                .read_on_account_home(id, guest.as_ref(), read)
                 .await
-        } else if let Some(id) = account {
-            self.registry.read_on_account_home(id, read).await
         } else {
             self.registry
-                .read_on_personal_folder(PersonalFolderRead::Config, read)
+                .read_on_personal_folder(guest.as_ref(), PersonalFolderRead::Config, read)
                 .await
         };
         let mut skipped = |error: CodexError| -> Result<(), DriverError> {
@@ -356,7 +360,7 @@ impl Files {
 
 /// Reads or revokes only in folders reported by the distribution's own Codex service.
 pub fn serve_rule_files(
-    repositories: Arc<dyn sidekicks_provider::port::repository_reader::RepositoryReader>,
+    services: GuestFileServices,
     input: Value,
 ) -> BoxFuture<'static, io::Result<Result<Value, RuleRefusal>>> {
     Box::pin(async move {
@@ -367,7 +371,8 @@ pub fn serve_rule_files(
                 edit,
             } => {
                 let port = Arc::new(PortRegistration::new("repository reader"));
-                port.register(repositories).map_err(io::Error::other)?;
+                port.register(services.repositories)
+                    .map_err(io::Error::other)?;
                 let files = CodexProjectRuleFiles {
                     home_folder,
                     repositories: port,

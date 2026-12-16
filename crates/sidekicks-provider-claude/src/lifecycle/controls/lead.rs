@@ -2,6 +2,7 @@
 //! initialize reply decides whether that model can run Reviewed on this account.
 
 use sidekicks_contracts::agent::definition::binding::ProviderToken;
+use sidekicks_contracts::place::Place;
 use sidekicks_contracts::provider::driver::methods::ProviderLeadReadResponse;
 use sidekicks_contracts::session::controls::methods::PermissionLevel;
 use sidekicks_provider::driver::contract::error::DriverError;
@@ -26,12 +27,31 @@ impl ClaudeDriver {
         &self,
         params: LeadReadParams,
     ) -> Result<ProviderLeadReadResponse, DriverError> {
+        let guest = match &params.place {
+            Some(Place::Wsl(place)) => Some(
+                sidekicks_provider::wsl::account_guest(
+                    &self.sources.spawner,
+                    &self.sources.command_search,
+                    &DESCRIPTOR,
+                    place,
+                    Some(&params.provider_account_id),
+                )
+                .await?,
+            ),
+            Some(Place::Windows(_)) => None,
+            None => {
+                self.sources
+                    .read_guest(None, Some(&params.provider_account_id))
+                    .await?
+            }
+        };
         let environment = self
             .sources
-            .account_environment(&params.provider_account_id)
+            .account_read_environment(&params.provider_account_id, guest.as_deref())
             .await?;
         let (catalog, repository) = tokio::join!(
             self.starts.read_model_catalog(
+                guest.clone(),
                 environment.clone(),
                 params.provider_account_id.clone(),
                 Some(ClaudeDraftRead {
@@ -41,7 +61,18 @@ impl ClaudeDriver {
             ),
             async {
                 match params.working_folder.as_deref() {
-                    Some(folder) => self.sources.read_repository(folder).await,
+                    Some(folder) => match &guest {
+                        Some(guest) => {
+                            crate::session::distribution::Request::Repository(folder.to_owned())
+                                .send(&self.sources.spawner, guest)
+                                .await
+                        }
+                        None => self
+                            .sources
+                            .read_repository(folder)
+                            .await
+                            .map_err(DriverError::from),
+                    },
                     None => Ok(None),
                 }
             },
@@ -86,7 +117,7 @@ impl ClaudeDriver {
             .map(ProviderToken::new)
             .transpose()
             .map_err(|_invalid| unreadable("get_settings", "unreadable applied effort"))?;
-        let figures = self.figures.current();
+        let figures = self.figures.for_build(guest.as_deref(), None);
         figures.record_context_reads(
             &environment,
             vec![ClaudeModelContextRead {
@@ -113,7 +144,12 @@ impl ClaudeDriver {
         if let Some((repository, _)) = repository? {
             folders.push(repository.common_git_folder);
         }
-        let places = ClaudeAddedFolderPlaces::of(&folders, &environment);
+        let rules = guest
+            .as_ref()
+            .map_or(sidekicks_platforms::PathRules::NATIVE, |_| {
+                sidekicks_platforms::PathRules::Posix
+            });
+        let places = ClaudeAddedFolderPlaces::of(&folders, &environment, rules);
         let additional_writable_folders = read_claude_added_folders(&settings, &places)
             .map_err(internal)?
             .into_iter()

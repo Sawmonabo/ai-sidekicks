@@ -39,7 +39,7 @@ pub(super) async fn start(
     let task = tokio::spawn(async move {
         let guest = &guest;
         registry
-            .read_in_distribution(guest, Some(&account), |service| async move {
+            .read_on_account_home(&account, Some(guest), |service| async move {
                 run_in_read_folder(
                     &dependencies.data_folder,
                     Some(guest),

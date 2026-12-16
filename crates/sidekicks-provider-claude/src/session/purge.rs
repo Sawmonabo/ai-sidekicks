@@ -126,6 +126,7 @@ where
     for conversation in &params.conversations {
         let account = &conversation.provider_account_id;
         let home = if let Some(home) = read_claude_conversation_home(&conversation.runtime_metadata)
+            .filter(|path| path.is_absolute())
         {
             home
         } else {
@@ -402,6 +403,7 @@ mod tests {
             environment: &environment,
         };
         let params = |handles: &[&str]| PurgeSessionParams {
+            place: None,
             session_id: SessionId::try_from(sidekicks_contracts::wire::id::mint_uuid_v7())
                 .expect("a minted UUID is a session id"),
             conversations: handles

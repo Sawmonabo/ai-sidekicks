@@ -145,16 +145,22 @@ impl CodexServiceRegistry {
         &self,
         hold: KeyHold<'static, CodexServiceHome>,
         is_own_folder: bool,
-        guest: Option<(&Arc<GuestHome>, ReadFolder)>,
+        guest: Option<&Arc<GuestHome>>,
+        sqlite: Option<ReadFolder>,
     ) -> Result<Arc<HeldTransientService>, CodexError> {
-        let mut made = if let Some((guest, sqlite)) = guest {
-            let home = guest
-                .mounted_path(&self.dependencies.data_folder, &hold.key().codex_home)
-                .map_err(|error| CodexError::Transport {
-                    detail: "The Codex sign-in folder could not be reached.".to_owned(),
-                    cause: Some(Box::new(error)),
-                })?;
-            self.transient_service(hold, Some((guest, &home)), Some(sqlite))?
+        let mut made = if let Some(guest) = guest {
+            let folder = &hold.key().codex_home;
+            let home = if sqlite.is_some() {
+                guest
+                    .mounted_path(&self.dependencies.data_folder, folder)
+                    .map_err(|error| CodexError::Transport {
+                        detail: "The Codex sign-in folder could not be reached.".to_owned(),
+                        cause: Some(Box::new(error)),
+                    })?
+            } else {
+                PathBuf::from(sidekicks_platforms::wsl::process_path(folder))
+            };
+            self.transient_service(hold, Some((guest, &home)), sqlite)?
         } else {
             self.transient_service(hold, None, None)?
         };

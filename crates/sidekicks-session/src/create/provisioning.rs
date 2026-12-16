@@ -335,6 +335,7 @@ impl SessionCreation {
         let lead = &session.lead;
         let starting = driver
             .read_starting_level(StartingLevelParams {
+                session_id: session.session_id,
                 working_folder,
                 model: lead.model_id.clone(),
                 provider_account_id: session.provider_account_id.clone(),

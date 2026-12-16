@@ -548,6 +548,8 @@ impl MethodInputs {
                 token_custody,
                 observer,
                 account_legs: HashMap::new(),
+                spawner: sidekicks_platforms::Spawner::new(tokio::runtime::Handle::current())
+                    .expect("the spawner starts"),
                 memory_import_legs: HashMap::new(),
                 home_lock,
                 live_turns: Arc::new(NoLiveTurns),

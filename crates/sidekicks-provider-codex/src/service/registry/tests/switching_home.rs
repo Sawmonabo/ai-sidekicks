@@ -72,6 +72,7 @@ async fn a_purge_deletes_an_unpinned_conversation_from_the_switching_home_alone(
     let mut runtime_metadata = Map::new();
     CodexConversationHome::Switching.keep_in(&mut runtime_metadata);
     let params = PurgeSessionParams {
+        place: None,
         session_id: new_session_id(),
         conversations: vec![SessionConversation {
             resume_handle: SWITCHING_THREAD.to_owned(),

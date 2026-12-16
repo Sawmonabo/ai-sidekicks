@@ -54,7 +54,11 @@ impl ClaudeSessionEstablishment {
                 // after initialize, so the account's sandbox-enabled catalog checks availability.
                 let mut levels = self
                     .figures
-                    .read_offered_levels(&legs.spawn_environment, provider_account_id.clone())
+                    .read_offered_levels(
+                        &legs.spawn_environment,
+                        legs.guest.clone(),
+                        provider_account_id.clone(),
+                    )
                     .await;
                 if legs.continues_interrupted_turn {
                     levels.sandbox_enabled = false;
