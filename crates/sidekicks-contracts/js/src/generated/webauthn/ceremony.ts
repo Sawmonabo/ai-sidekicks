@@ -5,7 +5,7 @@
 //
 // Each issue leg records a single-use challenge and hands back the transaction id its verify leg quotes; a sign-in's verify reply carries a freshly issued token pair bound to the caller's DPoP key.
 
-import type { EmptyPayload } from "../method-descriptor.js";
+import type { OAuthRequestUri } from "../account/oauth.js";
 import type { UserId } from "../session/id.js";
 import type { CoseAlgorithm, PasskeyPublicKey, TrustStatementHash } from "../trust-statement.js";
 
@@ -47,6 +47,22 @@ export type AuthenticatorAttachment = "platform" | "cross-platform";
  * A hint about which authenticator to offer first; the relying party sends none.
  */
 export type PublicKeyCredentialHint = "security-key" | "client-device" | "hybrid";
+/**
+ * A registration options issue: a passkey added to the signed-in account, or account creation's
+ * arm on the sign-in page.
+ */
+export type WebAuthnRegistrationOptionsIssueRequest =
+  | WebAuthnAccountCreationOptionsIssueRequest
+  | WebAuthnPasskeyAdditionOptionsIssueRequest;
+/**
+ * A sign-in options issue: for a statement, for account creation's first passkey, or for a
+ * sign-in on the sign-in page. An arm reads only its own members, so `{requestUri}` never reads as
+ * the first passkey's arm and `{}` never as a sign-in page's.
+ */
+export type WebAuthnAuthenticationOptionsIssueRequest =
+  | WebAuthnFirstPasskeyOptionsIssueRequest
+  | WebAuthnRequestOptionsIssueRequest
+  | WebAuthnStatementOptionsIssueRequest;
 
 /**
  * The relying party the options name.
@@ -274,8 +290,7 @@ export interface RegistrationOptions {
   hints: PublicKeyCredentialHint[];
 }
 /**
- * The options a client passes to `navigator.credentials.get()`, in `WebAuthn`'s JSON form: no
- * `allowCredentials`, so the authenticator offers any passkey it holds for the relying party.
+ * The options a client passes to `navigator.credentials.get()`, in `WebAuthn`'s JSON form.
  */
 export interface AuthenticationOptions {
   /**
@@ -294,6 +309,38 @@ export interface AuthenticationOptions {
    * User verification.
    */
   userVerification: "required";
+  /**
+   * The one passkey that may answer, for account creation's first passkey; absent elsewhere, so
+   * the authenticator offers any passkey it holds for the relying party.
+   */
+  allowCredentials?: CredentialDescriptor[];
+}
+/**
+ * Account creation's registration options issue on the sign-in page, which needs no sign-in: the
+ * pushed request the page was opened with and the name the person typed.
+ */
+export interface WebAuthnAccountCreationOptionsIssueRequest {
+  /**
+   * The pushed request.
+   */
+  requestUri: OAuthRequestUri;
+  /**
+   * The new account's name.
+   */
+  displayName: string;
+}
+/**
+ * A passkey added to the signed-in account: `{}`, since the caller's sign-in names the account.
+ */
+export interface WebAuthnPasskeyAdditionOptionsIssueRequest {
+  /**
+   * Never on this arm: a pushed request is the sign-in page's.
+   */
+  requestUri?: never;
+  /**
+   * Never on this arm: the account already has its name.
+   */
+  displayName?: never;
 }
 /**
  * The reply to a registration options issue: the options and the transaction the verify quotes.
@@ -309,14 +356,58 @@ export interface WebAuthnRegistrationOptionsIssueResponse {
   options: RegistrationOptions;
 }
 /**
- * A sign-in options issue: with a `statementHash`, the challenge binds the statement the passkey
- * is to sign.
+ * A sign-in options issue for a statement: with a `statementHash`, the challenge binds the
+ * statement the passkey is to sign.
  */
-export interface WebAuthnAuthenticationOptionsIssueRequest {
+export interface WebAuthnStatementOptionsIssueRequest {
   /**
    * The hash of the statement the passkey is to sign.
    */
   statementHash?: TrustStatementHash;
+  /**
+   * Never on this arm: a pushed request is the sign-in page's.
+   */
+  requestUri?: never;
+  /**
+   * Never on this arm: only the first passkey's arm names the passkey that may answer.
+   */
+  credentialId?: never;
+}
+/**
+ * Account creation's first passkey on the sign-in page: the challenge is made from the pushed
+ * request's PKCE challenge, and only the passkey just made may answer it.
+ */
+export interface WebAuthnFirstPasskeyOptionsIssueRequest {
+  /**
+   * The pushed request.
+   */
+  requestUri: OAuthRequestUri;
+  /**
+   * The passkey just made.
+   */
+  credentialId: string;
+  /**
+   * Never on this arm: the challenge is made from the pushed request, not a statement.
+   */
+  statementHash?: never;
+}
+/**
+ * A sign-in on the sign-in page: for a machine new to the account, the control plane builds its
+ * `machine.added` from the pushed request, so the page never supplies what the passkey signs.
+ */
+export interface WebAuthnRequestOptionsIssueRequest {
+  /**
+   * The pushed request.
+   */
+  requestUri: OAuthRequestUri;
+  /**
+   * Never on this arm: any passkey of the account may answer.
+   */
+  credentialId?: never;
+  /**
+   * Never on this arm: the control plane builds the statement from the pushed request.
+   */
+  statementHash?: never;
 }
 /**
  * The reply to a sign-in options issue.
@@ -615,6 +706,64 @@ export interface WebAuthnAuthenticationVerifyResponse {
    */
   refreshToken: RefreshToken;
 }
+/**
+ * The sign-in page's approval: the pushed request and a passkey's assertion under the
+ * transaction its options named. It issues no token; the reply sends the browser on with a code.
+ */
+export interface SignInPageApprovalRequest {
+  /**
+   * The pushed request.
+   */
+  requestUri: OAuthRequestUri;
+  /**
+   * The transaction the options named.
+   */
+  transactionId: WebAuthnTransactionId;
+  /**
+   * The assertion.
+   */
+  response: AuthenticationResponse;
+}
+/**
+ * The sign-in page's account creation: the new passkey's registration and its assertion over the
+ * sign-in's PKCE challenge, each under its own transaction, and the browser it was made in.
+ */
+export interface SignInPageAccountCreationRequest {
+  /**
+   * The pushed request.
+   */
+  requestUri: OAuthRequestUri;
+  /**
+   * The transaction the registration options named.
+   */
+  registrationTransactionId: WebAuthnTransactionId;
+  /**
+   * The new passkey.
+   */
+  attestation: RegistrationResponse;
+  /**
+   * The transaction the first passkey's options named.
+   */
+  authenticationTransactionId: WebAuthnTransactionId;
+  /**
+   * The new passkey's assertion.
+   */
+  assertion: AuthenticationResponse;
+  /**
+   * The browser the passkey was made in.
+   */
+  browser: string;
+}
+/**
+ * Where the sign-in page sends the browser once the request is approved: the pushed request's
+ * redirect address with `code`, `state` and `iss`.
+ */
+export interface SignInPageRedirect {
+  /**
+   * The address.
+   */
+  redirectTo: string;
+}
 
 /** The methods of {@link WEBAUTHN_CEREMONY_METHOD_DESCRIPTORS}, each with its kind. */
 export interface WebauthnCeremonyMethodDescriptors {
@@ -642,7 +791,7 @@ export interface WebauthnCeremonyMethodDescriptors {
 /** The params, result and emission types of each method of {@link WEBAUTHN_CEREMONY_METHOD_DESCRIPTORS}. */
 export interface WebauthnCeremonyMethodTypes {
   readonly "webauthn.registrationOptions.issue": {
-    readonly params: EmptyPayload;
+    readonly params: WebAuthnRegistrationOptionsIssueRequest;
     readonly result: WebAuthnRegistrationOptionsIssueResponse;
   };
   readonly "webauthn.registration.verify": {

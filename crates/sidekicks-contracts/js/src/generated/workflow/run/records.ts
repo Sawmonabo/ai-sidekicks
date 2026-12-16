@@ -30,8 +30,8 @@ import type { WorkflowCost, WorkflowStep } from "./step/record.js";
 import type { WorkflowRunMode, WorkflowStartedBy, WorkflowTriggerKind } from "./trigger.js";
 
 /**
- * `Delete run` on a new, running or waiting run or a failed run parked on its failed step, or
- * on a chain's first run while a later run of its chain is one of those; nothing is deleted
+ * `Delete run` on a new, running or waiting run or a run parked on a failed or stopped step,
+ * or on a chain's first run while a later run of its chain is one of those; nothing is deleted
  * (`Cancel it first.`).
  */
 export const WORKFLOW_RUN_NOT_DELETABLE_CODE = "workflow.run.notDeletable" as const;
@@ -327,6 +327,54 @@ export type WorkflowRun =
        * Why it failed: the run cap or the retry bound, where one failed it.
        */
       error?: WorkflowStepError;
+    }
+  | {
+      status: "stopped";
+      /**
+       * The run.
+       */
+      workflowRunId: WorkflowRunId;
+      /**
+       * The session it lives in: the chat that started it, the session the workflow owns
+       * for a run nobody started from a chat, or a sub-workflow's parent's.
+       */
+      sessionId: SessionId;
+      /**
+       * The workflow it came from; a run whose definition was deleted still reads.
+       */
+      definitionId: WorkflowDefinitionId;
+      /**
+       * The version it pins.
+       */
+      workflowVersionId: WorkflowVersionId;
+      /**
+       * How it was started.
+       */
+      mode: WorkflowRunMode;
+      /**
+       * The kind of trigger node that started it.
+       */
+      triggerKind: WorkflowTriggerKind;
+      /**
+       * Who or what started it.
+       */
+      startedBy: WorkflowStartedBy;
+      /**
+       * The Keep mark, which `Delete runs older than…` leaves.
+       */
+      keep: boolean;
+      /**
+       * When it started.
+       */
+      startedAt: WireInstant;
+      /**
+       * Never present: a stopped run has not ended.
+       */
+      finishedAt?: never;
+      /**
+       * Never present: nothing failed.
+       */
+      error?: never;
     }
   | {
       status: "canceled";
@@ -870,6 +918,94 @@ export type WorkflowRunReadResponse =
        * Why it failed: the run cap or the retry bound, where one failed it.
        */
       error?: WorkflowStepError;
+    }
+  | {
+      status: "stopped";
+      /**
+       * The run.
+       */
+      workflowRunId: WorkflowRunId;
+      /**
+       * The session it lives in: the chat that started it, the session the workflow owns
+       * for a run nobody started from a chat, or a sub-workflow's parent's.
+       */
+      sessionId: SessionId;
+      /**
+       * The workflow it came from; a run whose definition was deleted still reads.
+       */
+      definitionId: WorkflowDefinitionId;
+      /**
+       * The version it pins.
+       */
+      workflowVersionId: WorkflowVersionId;
+      /**
+       * How it was started.
+       */
+      mode: WorkflowRunMode;
+      /**
+       * The kind of trigger node that started it.
+       */
+      triggerKind: WorkflowTriggerKind;
+      /**
+       * Who or what started it.
+       */
+      startedBy: WorkflowStartedBy;
+      /**
+       * The Keep mark, which `Delete runs older than…` leaves.
+       */
+      keep: boolean;
+      /**
+       * When it started.
+       */
+      startedAt: WireInstant;
+      /**
+       * The first run of the run's chain; its own id on a first run.
+       */
+      chainRoot: WorkflowChainRoot;
+      /**
+       * True for a run in a project's repository, which records its checkout and
+       * snapshot points so `Open in Review` opens its changes; false for a chat's run in
+       * the chat's own folder and a `None` run.
+       */
+      executionContextCaptured: boolean;
+      /**
+       * The session a failed step was opened in to be fixed, linked for the life of the
+       * run.
+       */
+      fixSessionId?: SessionId;
+      /**
+       * Every step, one per execution of one node, from which the page draws its graph
+       * and its step panel.
+       */
+      steps: WorkflowStep[];
+      /**
+       * Summed from the steps' stored amounts; absent where no provider was billed.
+       */
+      cost?: WorkflowCost;
+      /**
+       * Every edge items went through.
+       */
+      edgeItemCounts: WorkflowEdgeItemCount[];
+      /**
+       * On the chain's first run, the chain's question once one has been asked.
+       */
+      chainQuestion?: WorkflowChainQuestion;
+      /**
+       * Never present: only a going run has a live step.
+       */
+      liveStep?: never;
+      /**
+       * Never present: only a finished run is reviewed.
+       */
+      review?: never;
+      /**
+       * Never present: a stopped run has not ended.
+       */
+      finishedAt?: never;
+      /**
+       * Never present: nothing failed.
+       */
+      error?: never;
     }
   | {
       status: "canceled";

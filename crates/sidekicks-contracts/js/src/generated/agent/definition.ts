@@ -33,6 +33,9 @@ export const AGENT_ACCENT_HUES = [
   "hue11",
 ] as const;
 
+/** The `effort` value of the effort control's automatic level: the model's own default level. */
+export const AUTO_EFFORT = "auto" as const;
+
 /**
  * A saved definition's daemon-minted id, never its name, so a rename orphans no stored
  * reference.
@@ -346,6 +349,20 @@ export interface AgentHooks {
   [k: string]: AgentHookGroup[] | undefined;
 }
 /**
+ * One provider's failure to load a definition's file or a skill's folder, with the reason, so the
+ * entry grays on that provider alone.
+ */
+export interface ProviderLoadError {
+  /**
+   * The provider whose load fails.
+   */
+  provider: ProviderId;
+  /**
+   * Why it fails.
+   */
+  reason: string;
+}
+/**
  * One saved definition, as our own agent files hold it.
  */
 export interface AgentDefinition {
@@ -512,9 +529,10 @@ export interface AgentDefinitionListEntry {
    */
   disabledInProvider: boolean;
   /**
-   * Why the file failed the daemon's own parse.
+   * Each provider whose load of the file fails, with the reason; empty when every provider
+   * loads it.
    */
-  loadError: string | null;
+  loadErrors: ProviderLoadError[];
 }
 /**
  * What a running agent was started with, echoed on whichever reply started it: a record of the

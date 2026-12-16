@@ -5,6 +5,7 @@
 
 import type { WireInstant } from "./internal/wire-scalars.js";
 import type { EmptyPayload } from "./method-descriptor.js";
+import type { PreviewPageId } from "./preview/methods.js";
 
 /**
  * A site's origin: an http(s) origin, scheme://host[:port].
@@ -15,12 +16,32 @@ export type SiteOrigin = string;
  */
 export type BrowserInstalledChromiumSource = "desktop" | "chrome" | "edge";
 /**
- * Why the daemon's headless Chromium cannot start on this machine.
+ * Why the daemon's headless Chromium cannot start on this machine, tagged on `reason`. Where a
+ * command fixes it, `installStep` is that command, shown as text and never run, because it needs
+ * an administrator. It is `browser.chromium.read`'s reading and the details of
+ * `preview.browser.cannotStart`.
  */
-export type BrowserChromiumCannotStartReason = "missingSystemLibraries";
+export type BrowserChromiumCannotStart =
+  | {
+      reason: "missingSystemLibraries";
+      /**
+       * The command that installs them.
+       */
+      installStep: string;
+    }
+  | {
+      reason: "sandboxRefused";
+      /**
+       * The command that installs a profile allowing it for the fetched browser's path.
+       */
+      installStep: string;
+    }
+  | {
+      reason: "sandboxAsRoot";
+    };
 /**
- * The Chromium in use, its version, and when it was fetched; `fetchedAt` is set exactly when the
- * source is the fetched one.
+ * The Chromium in use, its version, when it was fetched, and the version a running fetch is
+ * fetching; `fetchedAt` is set exactly when the source is the fetched one.
  */
 export type BrowserChromiumReadResponse =
   | {
@@ -40,6 +61,11 @@ export type BrowserChromiumReadResponse =
        * Why the headless Chromium cannot start here, or `null`.
        */
       cannotStart: BrowserChromiumCannotStart | null;
+      /**
+       * The version a fetch is fetching now, whoever started it, a sign-in included;
+       * absent when no fetch runs.
+       */
+      fetchingVersion?: string;
     }
   | {
       /**
@@ -58,6 +84,11 @@ export type BrowserChromiumReadResponse =
        * Why the headless Chromium cannot start here, or `null`.
        */
       cannotStart: BrowserChromiumCannotStart | null;
+      /**
+       * The version a fetch is fetching now, whoever started it, a sign-in included;
+       * absent when no fetch runs.
+       */
+      fetchingVersion?: string;
     };
 
 /**
@@ -104,13 +135,16 @@ export interface BrowserSiteRequest {
 }
 /**
  * The site opened in a page of its own that belongs to no session, over the machine's site data,
- * showing the address line and nothing else. What the site saves there is kept for every browser.
+ * showing the address line and nothing else: in a window of the desktop's own where a desktop is
+ * open, else on the headless host, where a device watches it through
+ * `preview.screencast.subscribe` with no session. `preview.signInPage.close` closes it. What the
+ * site saves there is kept for every browser.
  */
 export interface BrowserSiteSignInResponse {
   /**
-   * Always true.
+   * The sign-in page.
    */
-  opened: true;
+  pageId: PreviewPageId;
 }
 /**
  * The site's cookies are gone across its registrable domain, and nothing else: its storage, cache
@@ -147,21 +181,6 @@ export interface BrowserSiteDataClearResponse {
    * Always true.
    */
   cleared: true;
-}
-/**
- * The headless Chromium cannot start. `installStep` is the command that installs what it needs
- * for the version the service carries, shown as text and never run, because it needs an
- * administrator.
- */
-export interface BrowserChromiumCannotStart {
-  /**
-   * Why.
-   */
-  reason: BrowserChromiumCannotStartReason;
-  /**
-   * The command that fixes it.
-   */
-  installStep: string;
 }
 /**
  * The fetch started; its progress is a flow row. A fetch asked for during one joins it.

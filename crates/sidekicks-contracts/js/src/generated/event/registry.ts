@@ -23,6 +23,7 @@ export type SessionEventType =
   | "agent.run.failed"
   | "agent.run.rolledBack"
   | "agent.run.providerInitialized"
+  | "agent.run.effortReported"
   | "agent.turn.started"
   | "agent.turn.steered"
   | "agent.turn.completed"
@@ -150,6 +151,7 @@ export type SessionEventType =
   | "workflow.run.started"
   | "workflow.gate.reached"
   | "workflow.run.failed"
+  | "workflow.run.stopped"
   | "workflow.run.completed"
   | "workflow.run.resumed"
   | "workflow.run.canceling"
@@ -179,6 +181,7 @@ export type SessionEventType =
   | "workflow.step.completed"
   | "workflow.step.failed"
   | "workflow.step.canceled"
+  | "workflow.step.stopped"
   | "workflow.step.skipped"
   | "workflow.parallelJoin.branchesCanceled"
   | "workflow.gate.resolved";

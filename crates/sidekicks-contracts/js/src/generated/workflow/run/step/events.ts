@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The step events a workflow run appends: a step started, finished, failed, skipped or canceled, a phase admitted, started, progressed, canceling, retried, suspended, resumed, completed, failed or held for memory, a join's siblings canceled, and a gate resolved, each naming its step by the step record's key.
+// The step events a workflow run appends: a step started, finished, failed, skipped, canceled or stopped by the daemon's stop, a phase admitted, started, progressed, canceling, retried, suspended, resumed, completed, failed or held for memory, a join's siblings canceled, and a gate resolved, each naming its step by the step record's key.
 
 import type { ApprovalDecision } from "../../../approval.js";
 import type { WireInstant } from "../../../internal/wire-scalars.js";
@@ -326,6 +326,7 @@ export type WorkflowPhaseSuspendedPayload =
  */
 export type WorkflowPhaseCancellationReason =
   | "siblingFailure"
+  | "siblingStopped"
   | "runCanceled"
   | "mergeFirstToArrive";
 /**
@@ -387,8 +388,9 @@ export interface WorkflowStepCanceledPayload {
    */
   sessionId: SessionId;
   /**
-   * Why it was canceled: `siblingFailure`, `runCanceled` or `mergeFirstToArrive`; `null`
-   * where no cause is recorded, as for a retry's attempt a stopping run never started.
+   * Why it was canceled: `siblingFailure`, `siblingStopped`, `runCanceled` or
+   * `mergeFirstToArrive`; `null` where no cause is recorded, as for a retry's attempt a
+   * stopping run never started.
    */
   cancellationReason: WorkflowPhaseCancellationReason | null;
   /**
@@ -396,6 +398,33 @@ export interface WorkflowStepCanceledPayload {
    * where it readied none.
    */
   readied: WorkflowReadiedStep[];
+}
+/**
+ * `workflow.step.stopped`: a step that was running when the daemon stopped, or waiting on a
+ * wait the restart could not take back, settled by the next start's sweep with no error and
+ * no log; its run parks and its Resume runs it again.
+ */
+export interface WorkflowStepStoppedPayload {
+  /**
+   * The run.
+   */
+  workflowRunId: WorkflowRunId;
+  /**
+   * The node.
+   */
+  nodeId: WorkflowNodeId;
+  /**
+   * Which attempt at the step, counted from 1: each retry is a new attempt.
+   */
+  attempt: number;
+  /**
+   * Which execution of the node, increasing through the run.
+   */
+  executionIndex: number;
+  /**
+   * The session the run lives in.
+   */
+  sessionId: SessionId;
 }
 /**
  * `workflow.step.started`: the input the step ran on, for an agent step whose account could
@@ -998,5 +1027,6 @@ export {
   validateWorkflowStepSkipReason,
   validateWorkflowStepSkippedPayload,
   validateWorkflowStepStartedPayload,
+  validateWorkflowStepStoppedPayload,
   validateWorkflowWaveDecidingStep,
 } from "../../../checks/workflow/run/step/events.js";

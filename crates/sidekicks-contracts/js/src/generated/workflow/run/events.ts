@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The events a workflow run appends about the run as a whole: it started, joined a chain, was gated, waited, began winding down on a cancel or a failure, failed, completed, was canceled, resumed, kept or deleted, and its results were posted into a session.
+// The events a workflow run appends about the run as a whole: it started, joined a chain, was gated, waited, began winding down on a cancel or a failure, failed, parked on a step the daemon's stop cut, completed, was canceled, resumed, kept or deleted, and its results were posted into a session.
 
 import type { ProviderId } from "../../provider/id.js";
 import type { SessionId } from "../../session/id.js";
@@ -216,10 +216,9 @@ export interface WorkflowRunCanceledPayload {
 }
 /**
  * `workflow.run.crashed`: the daemon stopped while the run went on, and its next start's sweep
- * found nothing for it to go on with: a `new` run with no held step, a run whose only
- * unsettled steps are `pending`, a run whose version holds a kind this daemon lacks, or a
- * state the restart cannot decide. Written with the status in one step, so a rebuild ends it
- * too. `error` says why, where the sweep knows.
+ * found nothing of it left to run, or a version or log that no longer reads: a run whose
+ * version holds a kind this daemon lacks, or a state the restart cannot decide. Written with
+ * the status in one step, so a rebuild ends it too. `error` says why, where the sweep knows.
  */
 export interface WorkflowRunCrashedPayload {
   /**
@@ -417,6 +416,29 @@ export interface WorkflowRunFailedPayload {
   error?: WorkflowStepError;
 }
 /**
+ * `workflow.run.stopped`: the run parked on a step the daemon's stop cut, with no failed step
+ * beside it; it holds with no end instant until it is resumed, canceled or deleted, and the
+ * stopped step's own `workflow.step.stopped` names it.
+ */
+export interface WorkflowRunStoppedPayload {
+  /**
+   * The session the run lives in.
+   */
+  sessionId: SessionId;
+  /**
+   * The run.
+   */
+  workflowRunId: WorkflowRunId;
+  /**
+   * The definition it came from.
+   */
+  definitionId: WorkflowDefinitionId;
+  /**
+   * The version it pins.
+   */
+  workflowVersionId: WorkflowVersionId;
+}
+/**
  * `workflow.run.completed`: the run reached its last steps and succeeded.
  */
 export interface WorkflowRunCompletedPayload {
@@ -579,6 +601,7 @@ export {
   validateWorkflowRunKeepChangedPayload,
   validateWorkflowRunResumedPayload,
   validateWorkflowRunStartedPayload,
+  validateWorkflowRunStoppedPayload,
   validateWorkflowRunWaitingPayload,
   validateWorkflowStartedReusedStep,
 } from "../../checks/workflow/run/events.js";

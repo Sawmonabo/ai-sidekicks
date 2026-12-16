@@ -218,18 +218,23 @@ export interface ChildRunFailureReason {
   providerFailureDetail?: string;
 }
 /**
- * What a child's row and head read: its name and the ask it was dispatched with, then the model,
- * the effort as one word, the agent that was asked where the child was a peer call, its tool
- * calls, tokens and spend, when it started and ended, what it is doing, its result and why it
- * failed, and its ancestry from the lead down to its parent. Whether it waits on an approval is
- * its link's state.
+ * What a child's row and head read: its name, a helper's nickname, the ask it was dispatched
+ * with, then the model, the effort as one word, its tool calls, tokens and spend, when it started
+ * and ended, what it is doing, its result and why it failed, and its ancestry from the lead down
+ * to its parent. Whether it waits on an approval is its link's state.
  */
 export interface ChildRunHead {
   /**
-   * The name the row draws: a run's agent's, a provider helper's own name, else the role its
-   * provider started it in; `null` where nothing names it.
+   * The name the row starts with: a run's agent's name, or for a provider's helper the role its
+   * provider started it in, as the provider wrote it, never its nickname; `null` where neither
+   * is stored.
    */
   agentName: string | null;
+  /**
+   * The nickname a provider gave its helper, apart from its name; absent on a run and where the
+   * provider named none.
+   */
+  nickname?: string;
   /**
    * The ask it was dispatched with, whole, or for a helper whose provider's start carries no
    * ask, the task name it was spawned under, in words; `null` where its start recorded none.
@@ -243,10 +248,6 @@ export interface ChildRunHead {
    * The effort, as one word.
    */
   effort?: string;
-  /**
-   * The agent that was asked, where the child was a peer call.
-   */
-  viaAgentName?: string;
   /**
    * The tool calls it made.
    */

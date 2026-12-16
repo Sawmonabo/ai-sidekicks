@@ -243,7 +243,11 @@ export interface VoiceDictationStartRequest {
  */
 export interface VoiceDictationWriteRequest {
   /**
-   * The frame; an odd length would end mid-sample.
+   * The frame's place in the recording, counted from 0.
+   */
+  sequenceNumber: number;
+  /**
+   * The frame, at least one whole sample; an odd length would end mid-sample.
    */
   audio: Uint8Array;
 }
@@ -278,6 +282,15 @@ export interface VoiceCallStartResponse {
    * The answer.
    */
   answerSdp: string;
+}
+/**
+ * `voice.list`: the provider whose voices are asked for; its driver answers.
+ */
+export interface VoiceListRequest {
+  /**
+   * The provider.
+   */
+  provider: ProviderId;
 }
 /**
  * The voices the provider offers a call, and the one it uses until the person picks another.
@@ -381,7 +394,7 @@ export interface VoiceMethodTypes {
     readonly result: SubscribeAcknowledgmentResponse;
     readonly emission: VoiceCallFrame;
   };
-  readonly "voice.list": { readonly params: EmptyPayload; readonly result: VoiceListResponse };
+  readonly "voice.list": { readonly params: VoiceListRequest; readonly result: VoiceListResponse };
 }
 /** The `voice.*` methods. */
 export const VOICE_METHOD_DESCRIPTORS: VoiceMethodDescriptors = /* @__PURE__ */ Object.freeze({

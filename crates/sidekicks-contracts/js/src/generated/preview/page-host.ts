@@ -1,8 +1,9 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The Preview page host's link between the daemon and the desktop's main process: debug targets, debugger traffic, menus, input at the machine, downloads, staged files, menu acts, cookies and site data.
+// The Preview page host's link between the daemon and the desktop's main process: debug targets, debugger traffic, held sizes, menus and what raises them, input at the machine, downloads, staged files, menu acts, cookies, site data and its carry at quit, and the sign-in page.
 
+import type { SiteOrigin } from "../browser.js";
 import type { EmptyPayload } from "../method-descriptor.js";
 import type {
   PreviewInputMessageId,
@@ -17,93 +18,54 @@ import type {
 export const PREVIEW_STAGED_FILE_ID_MAX_LEN = 256 as const;
 
 /**
- * A debug-protocol session id: the child session a message rides on.
+ * The free space, in bytes, a download leaves on the staging folder's volume; main cancels
+ * one that would leave less and reports it `lowDiskSpace`.
  */
-export type PreviewDebuggerSessionId = string & { readonly __brand: "PreviewDebuggerSessionId" };
+export const PREVIEW_STAGING_FREE_SPACE_FLOOR_BYTES = 2147483648 as const;
+
+/** The inputs that raise a page's menu, keyed by operating system. */
+export const PREVIEW_MENU_TRIGGER_SETS = {
+  darwin: {
+    rightButton: "press",
+    hasControlLeftPress: true,
+    contextMenuKey: "press",
+    hasShiftF10Press: false,
+  },
+  linux: {
+    rightButton: "press",
+    hasControlLeftPress: false,
+    contextMenuKey: "press",
+    hasShiftF10Press: true,
+  },
+  win32: {
+    rightButton: "release",
+    hasControlLeftPress: false,
+    contextMenuKey: "release",
+    hasShiftF10Press: true,
+  },
+} as const;
+
+/** A second connection asked to be the page host while another holds the role. */
+export const PREVIEW_PAGE_HOST_ALREADY_HELD_CODE = "preview.pageHost.alreadyHeld" as const;
+
 /**
  * A debug-protocol target id: the target behind one page's view.
  */
 export type PreviewDebuggerTargetId = string & { readonly __brand: "PreviewDebuggerTargetId" };
 /**
- * One debug-protocol message between the daemon's relay and a page's debugger in main: a command,
- * its result or error, or an event.
+ * When a press, a release or a key raises a page's menu.
  */
-export type PreviewDebuggerMessage =
-  | {
-      /**
-       * The command's id, which its reply repeats.
-       */
-      id: number;
-      /**
-       * The protocol method.
-       */
-      method: string;
-      /**
-       * Its parameters.
-       */
-      params?: {
-        [k: string]: unknown | undefined;
-      };
-      /**
-       * The child session it rides on; absent for the page's own session.
-       */
-      sessionId?: PreviewDebuggerSessionId;
-    }
-  | {
-      /**
-       * The command's id.
-       */
-      id: number;
-      /**
-       * The result.
-       */
-      result: {
-        [k: string]: unknown | undefined;
-      };
-      /**
-       * The child session it rides on; absent for the page's own session.
-       */
-      sessionId?: PreviewDebuggerSessionId;
-    }
-  | {
-      /**
-       * The command's id.
-       */
-      id: number;
-      /**
-       * The error.
-       */
-      error: PreviewDebuggerError;
-      /**
-       * The child session it rides on; absent for the page's own session.
-       */
-      sessionId?: PreviewDebuggerSessionId;
-    }
-  | {
-      /**
-       * The protocol method.
-       */
-      method: string;
-      /**
-       * Its parameters.
-       */
-      params?: {
-        [k: string]: unknown | undefined;
-      };
-      /**
-       * The child session it rides on; absent for the page's own session.
-       */
-      sessionId?: PreviewDebuggerSessionId;
-    };
+export type PreviewMenuTriggerPhase = "press" | "release";
 /**
  * A random id naming one file staged in a folder: a download main wrote, or a file the
  * daemon sets or drops on a page. It is never a path.
  */
 export type PreviewStagedFileId = string & { readonly __brand: "PreviewStagedFileId" };
 /**
- * The state a relayed download ended in, as Electron's download item reports it when done.
+ * The state a relayed download ended in: Electron's download item's own when done, or the one main
+ * reports for a download it canceled at the free-space floor.
  */
-export type PreviewDownloadState = "completed" | "cancelled" | "interrupted";
+export type PreviewDownloadState = "completed" | "cancelled" | "interrupted" | "lowDiskSpace";
 /**
  * What the daemon did with a reported download.
  */
@@ -113,19 +75,6 @@ export type PreviewDownloadVerdict = "accepted" | "refused";
  */
 export type PreviewCookieSameSite = "Strict" | "Lax" | "None";
 
-/**
- * A debug-protocol error.
- */
-export interface PreviewDebuggerError {
-  /**
-   * The protocol's error code.
-   */
-  code: number;
-  /**
-   * What went wrong.
-   */
-  message: string;
-}
 /**
  * Main reports the debug target behind one page's view, once the view exists.
  */
@@ -141,7 +90,8 @@ export interface PreviewPageTargetReportRequest {
 }
 /**
  * One debugger message for one page, in either direction: the daemon sends a command to main, and
- * main returns the results and events to the daemon.
+ * main returns the results and events to the daemon. The message is the debug protocol's own JSON
+ * text, carried verbatim, so its keys keep their order and no member a page sends is refused.
  */
 export interface PreviewPageDebuggerMessageRequest {
   /**
@@ -149,9 +99,9 @@ export interface PreviewPageDebuggerMessageRequest {
    */
   pageId: PreviewPageId;
   /**
-   * The message.
+   * The message's JSON text.
    */
-  message: PreviewDebuggerMessage;
+  message: string;
 }
 /**
  * The receiving end took the report or the message.
@@ -161,6 +111,67 @@ export interface PreviewReceivedResponse {
    * Always `true`.
    */
   received: true;
+}
+/**
+ * Main reports whether it holds an agent's size for a page, sent when it starts or stops holding
+ * one (`Fill pane`, the session's end), so the relay refuses the scroll and pinch gestures only
+ * while a size is held.
+ */
+export interface PreviewPageSizeReportRequest {
+  /**
+   * The page.
+   */
+  pageId: PreviewPageId;
+  /**
+   * Whether main holds a size for it.
+   */
+  isHeld: boolean;
+}
+/**
+ * Main's orderly quit carried its site data to the background browser: the daemon has read main's
+ * cookies and storage before answering, so a login made on the desktop survives its close.
+ */
+export interface PreviewPageSiteDataCarryResponse {
+  /**
+   * Always `true`.
+   */
+  carried: true;
+}
+/**
+ * The daemon has main open the sign-in page, which belongs to no session, in a window of its own
+ * showing the address line and nothing else; main reports its target as any page's.
+ */
+export interface PreviewSignInPageOpenRequest {
+  /**
+   * The page the daemon minted for it.
+   */
+  pageId: PreviewPageId;
+  /**
+   * The site it opens on.
+   */
+  origin: SiteOrigin;
+}
+/**
+ * The inputs that raise a page's menu on one operating system, as Chromium reads them there; main
+ * marks each one it relays and the headless host numbers each one a device sends.
+ */
+export interface PreviewMenuTriggerSet {
+  /**
+   * When the right button raises it.
+   */
+  rightButton: PreviewMenuTriggerPhase;
+  /**
+   * Whether a left press with Control raises it.
+   */
+  hasControlLeftPress: boolean;
+  /**
+   * When the context-menu key alone raises it.
+   */
+  contextMenuKey: PreviewMenuTriggerPhase;
+  /**
+   * Whether Shift+F10 at its press raises it.
+   */
+  hasShiftF10Press: boolean;
 }
 /**
  * The right-click menu a press main relayed raised, for which main pops no menu, as the view's
@@ -435,17 +446,17 @@ export interface PreviewPageLinkMethodDescriptors {
   readonly "preview.page.target.report": {
     readonly method: "preview.page.target.report";
     readonly procedureType: "mutation";
-    readonly mutating: true;
+    readonly mutating: false;
   };
   readonly "preview.page.debugger.report": {
     readonly method: "preview.page.debugger.report";
     readonly procedureType: "mutation";
-    readonly mutating: true;
+    readonly mutating: false;
   };
   readonly "preview.page.menu.report": {
     readonly method: "preview.page.menu.report";
     readonly procedureType: "mutation";
-    readonly mutating: true;
+    readonly mutating: false;
   };
   readonly "preview.page.stagingFolder.read": {
     readonly method: "preview.page.stagingFolder.read";
@@ -454,6 +465,16 @@ export interface PreviewPageLinkMethodDescriptors {
   };
   readonly "preview.page.localInput.report": {
     readonly method: "preview.page.localInput.report";
+    readonly procedureType: "mutation";
+    readonly mutating: false;
+  };
+  readonly "preview.page.size.report": {
+    readonly method: "preview.page.size.report";
+    readonly procedureType: "mutation";
+    readonly mutating: false;
+  };
+  readonly "preview.page.siteData.carry": {
+    readonly method: "preview.page.siteData.carry";
     readonly procedureType: "mutation";
     readonly mutating: true;
   };
@@ -490,6 +511,14 @@ export interface PreviewPageLinkMethodTypes {
     readonly params: PreviewPageLocalInputReportRequest;
     readonly result: PreviewReceivedResponse;
   };
+  readonly "preview.page.size.report": {
+    readonly params: PreviewPageSizeReportRequest;
+    readonly result: PreviewReceivedResponse;
+  };
+  readonly "preview.page.siteData.carry": {
+    readonly params: EmptyPayload;
+    readonly result: PreviewPageSiteDataCarryResponse;
+  };
   readonly "preview.page.download.report": {
     readonly params: PreviewPageDownloadReportRequest;
     readonly result: PreviewPageDownloadReportResponse;
@@ -505,17 +534,17 @@ export const PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS: PreviewPageLinkMethodDescript
     "preview.page.target.report": /* @__PURE__ */ Object.freeze({
       method: "preview.page.target.report",
       procedureType: "mutation",
-      mutating: true,
+      mutating: false,
     }),
     "preview.page.debugger.report": /* @__PURE__ */ Object.freeze({
       method: "preview.page.debugger.report",
       procedureType: "mutation",
-      mutating: true,
+      mutating: false,
     }),
     "preview.page.menu.report": /* @__PURE__ */ Object.freeze({
       method: "preview.page.menu.report",
       procedureType: "mutation",
-      mutating: true,
+      mutating: false,
     }),
     "preview.page.stagingFolder.read": /* @__PURE__ */ Object.freeze({
       method: "preview.page.stagingFolder.read",
@@ -524,6 +553,16 @@ export const PREVIEW_PAGE_LINK_METHOD_DESCRIPTORS: PreviewPageLinkMethodDescript
     }),
     "preview.page.localInput.report": /* @__PURE__ */ Object.freeze({
       method: "preview.page.localInput.report",
+      procedureType: "mutation",
+      mutating: false,
+    }),
+    "preview.page.size.report": /* @__PURE__ */ Object.freeze({
+      method: "preview.page.size.report",
+      procedureType: "mutation",
+      mutating: false,
+    }),
+    "preview.page.siteData.carry": /* @__PURE__ */ Object.freeze({
+      method: "preview.page.siteData.carry",
       procedureType: "mutation",
       mutating: true,
     }),
@@ -571,6 +610,11 @@ export interface PreviewPageHostMethodDescriptors {
     readonly procedureType: "mutation";
     readonly mutating: true;
   };
+  readonly "preview.signInPage.open": {
+    readonly method: "preview.signInPage.open";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+  };
 }
 /** The params, result and emission types of each method of {@link PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS}. */
 export interface PreviewPageHostMethodTypes {
@@ -597,6 +641,10 @@ export interface PreviewPageHostMethodTypes {
   readonly "preview.page.siteData.clear": {
     readonly params: PreviewPageSiteDataClearRequest;
     readonly result: PreviewClearedResponse;
+  };
+  readonly "preview.signInPage.open": {
+    readonly params: PreviewSignInPageOpenRequest;
+    readonly result: PreviewReceivedResponse;
   };
 }
 /**
@@ -632,6 +680,11 @@ export const PREVIEW_PAGE_HOST_METHOD_DESCRIPTORS: PreviewPageHostMethodDescript
     }),
     "preview.page.siteData.clear": /* @__PURE__ */ Object.freeze({
       method: "preview.page.siteData.clear",
+      procedureType: "mutation",
+      mutating: true,
+    }),
+    "preview.signInPage.open": /* @__PURE__ */ Object.freeze({
+      method: "preview.signInPage.open",
       procedureType: "mutation",
       mutating: true,
     }),

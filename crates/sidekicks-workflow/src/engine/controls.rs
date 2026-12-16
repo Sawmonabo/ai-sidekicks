@@ -15,7 +15,7 @@ use serde_json::json;
 use sidekicks_contracts::jsonrpc::refusal::RefusalCode;
 use sidekicks_contracts::wire::instant::WireInstant;
 use sidekicks_contracts::wire::text::ComposedText;
-use sidekicks_contracts::workflow::definition::document::{WorkflowNodeId, WorkflowVersionId};
+use sidekicks_contracts::workflow::definition::document::WorkflowVersionId;
 use sidekicks_contracts::workflow::run::control::{
     WorkflowCancelReason, WorkflowRunCancelResponse, WorkflowRunCanceledStatus,
     WorkflowRunResumeVersionRepin,
@@ -444,17 +444,9 @@ fn repin_refused(workflow_run_id: WorkflowRunId, refusal: RepinRefusal) -> Domai
             RefusalCode::WorkflowRunRepairVersionUnaccountable,
         )
         .with_detail(json!({ "workflowRunId": workflow_run_id })),
-        RepinRefusal::FailedNodesMissing(node_ids) => DomainError::new(
-            format!(
-                "Workflow run {workflow_run_id} cannot move to that version: it lacks the failed \
-                 step's node {}, which the Resume would run again. Pick a version that has it, or \
-                 cancel the run.",
-                node_ids
-                    .iter()
-                    .map(WorkflowNodeId::as_str)
-                    .collect::<Vec<_>>()
-                    .join(", ")
-            ),
+        RepinRefusal::ResumeNodesMissing(node_ids) => DomainError::new(
+            "This version is missing a step needed to resume. Pick a version with all the \
+             required steps or cancel the run.",
             RefusalCode::WorkflowRunRepairFailedNodeMissing,
         )
         .with_detail(json!({ "workflowRunId": workflow_run_id, "nodeIds": node_ids })),

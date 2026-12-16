@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// What a driver offers a client: its models and modes, and the execution posture a run starts under.
+// What a driver offers a client: its models and modes, the legs it may withhold, and the execution posture a run starts under.
 
 import { type CompiledSchemaCheck, ucs2length } from "../../../../schema-check.js";
 import type { ExecutionPosture } from "../../../provider/driver/capabilities.js";

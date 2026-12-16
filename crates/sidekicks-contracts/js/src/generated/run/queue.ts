@@ -8,9 +8,11 @@ import type {
   AttachmentReferenceList,
   MessageAttachmentSummary,
 } from "../artifacts/attachment-reference.js";
+import type { CloudTaskLink } from "../cloud.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { PlanId } from "../plan.js";
 import type { CompactionNotApplied } from "../provider/driver/compaction.js";
+import type { ProviderId } from "../provider/id.js";
 import type { QuestionId } from "../question.js";
 import type { WorkspaceId } from "../repo/mount.js";
 import type { SessionReviewTarget } from "../session/controls/methods.js";
@@ -47,6 +49,12 @@ export const AGENT_QUEUE_ITEM_NOT_FOUND_CODE = "agent.queueItem.notFound" as con
 export const AGENT_QUEUE_ITEM_CHANGE_REFUSED_CODE = "agent.queueItem.changeRefused" as const;
 
 /**
+ * The refusal of a send whose session's provider the daemon stopped restarting and whose
+ * start for the send ended again: nothing is queued.
+ */
+export const PROVIDER_PROCESS_ENDED_CODE = "provider.process.ended" as const;
+
+/**
  * Identifies one queued message.
  */
 export type QueueItemId = string & { readonly __brand: "QueueItemId" };
@@ -75,8 +83,9 @@ export type QueueItemDeliveryFailureCause =
 /**
  * Why a taken message was never delivered, tagged on `kind`: it waited past the daemon's own
  * delivery timeout, its delivery failed outright, the person's own `UserPromptSubmit` hook
- * refused it after the provider was handed it, with the hook's words, or a held compaction was
- * refused or failed, as the compaction's own answer says it. Either way it can be sent again.
+ * refused it after the provider was handed it, with the hook's words where it gave any, or a held
+ * compaction was refused or failed, as the compaction's own answer says it. Either way it can be
+ * sent again.
  */
 export type QueueItemNotDeliveredReason =
   | {
@@ -96,7 +105,7 @@ export type QueueItemNotDeliveredReason =
   | {
       kind: "refusedByHook";
       /**
-       * The hook's own words, where it gave any.
+       * The hook's own answer, absent where it gave none.
        */
       words?: string;
     }
@@ -1281,8 +1290,8 @@ export interface PlanMessage {
 /**
  * The `user.message.sent` payload: the person's message as a transcript row, written when the
  * daemon accepts the send. `origin` marks the words a voice call heard, `answers_question_id` is
- * the answered mark of the question a message answers, and `plan_message` marks a message the
- * daemon sent for a plan's verdict.
+ * the answered mark of the question a message answers, `plan_message` marks a message the daemon
+ * sent for a plan's verdict, and `cloud_task` marks a message sent to the provider's cloud.
  */
 export interface UserMessageSentPayload {
   /**
@@ -1327,6 +1336,11 @@ export interface UserMessageSentPayload {
    * other message.
    */
   planMessage?: PlanMessage;
+  /**
+   * The cloud work it started and the account that runs it, on a message sent to the provider's
+   * cloud, which the agent never received; absent on every other message.
+   */
+  cloudTask?: CloudTaskLink;
 }
 /**
  * The `user.message.moved` payload: a message the person sent waits now for `run_id`, not the run
@@ -1614,6 +1628,15 @@ export interface SessionMessageTooLargeDetails {
    * The characters the refused message held.
    */
   observed: number;
+}
+/**
+ * The details a `provider.process.ended` refusal carries: the provider whose process ended.
+ */
+export interface ProviderProcessEndedDetails {
+  /**
+   * The provider whose process ended.
+   */
+  provider: ProviderId;
 }
 
 export {

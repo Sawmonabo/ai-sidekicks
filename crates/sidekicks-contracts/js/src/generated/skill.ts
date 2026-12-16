@@ -3,7 +3,11 @@
 
 // Skills: every skill folder, file reads and saves, call forms, availability per provider, the scan a widening runs, and their refusals.
 
-import type { AgentDefinitionOrigin, AgentDefinitionScope } from "./agent/definition.js";
+import type {
+  AgentDefinitionOrigin,
+  AgentDefinitionScope,
+  ProviderLoadError,
+} from "./agent/definition.js";
 import type { NonBlankText } from "./internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "./jsonrpc/streaming.js";
 import type { EmptyPayload } from "./method-descriptor.js";
@@ -219,9 +223,10 @@ export interface SkillListEntry {
    */
   disabledInProvider: ProviderId[];
   /**
-   * The daemon's own parse failed, with the reason; `null` otherwise.
+   * Each provider whose load of the folder fails, with the reason; empty when every provider
+   * loads it.
    */
-  loadError: string | null;
+  loadErrors: ProviderLoadError[];
 }
 /**
  * Every skill folder across the four origins, orphaned records included. A file the daemon

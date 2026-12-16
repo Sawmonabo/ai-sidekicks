@@ -5,8 +5,10 @@
 
 import type { NonBlankText } from "./internal/wire-scalars.js";
 import type { SubscribeAcknowledgmentResponse } from "./jsonrpc/streaming.js";
+import type { ProviderAccountId } from "./provider/account/record.js";
 import type { ProviderId } from "./provider/id.js";
 import type { SessionId } from "./session/id.js";
+import type { SessionTargetRequest } from "./session/methods.js";
 
 /** The longest cloud task id the daemon accepts. */
 export const CLOUD_TASK_ID_MAX_LEN = 256 as const;
@@ -18,20 +20,16 @@ export const CLOUD_ENVIRONMENT_LABEL_MAX_LEN = 256 as const;
 export const CLOUD_TASK_ATTEMPTS_MAX = 4 as const;
 
 /** Every reason an account is not entitled to the cloud, for the session menu that shows why. */
-export const CLOUD_ACCOUNT_NOT_ENTITLED_REASONS = [
-  "signInKindNotEntitled",
-  "subscriptionRequired",
-] as const;
+export const CLOUD_ACCOUNT_NOT_ENTITLED_REASONS = ["signInKindNotEntitled"] as const;
 
 /**
  * The id the provider gave its cloud work: a task's id, or a cloud session's id.
  */
 export type CloudTaskId = string & { readonly __brand: "CloudTaskId" };
 /**
- * Why the account is not entitled to the provider's cloud: it is signed in a way that lacks it,
- * or it lacks the subscription it needs.
+ * Why the account is not entitled to the provider's cloud: it is signed in a way that lacks it.
  */
-export type CloudAccountNotEntitledReason = "signInKindNotEntitled" | "subscriptionRequired";
+export type CloudAccountNotEntitledReason = "signInKindNotEntitled";
 /**
  * What the provider reported when a task's attempt was applied to the session's folder: all of
  * it, part of it with the paths it skipped and the paths in conflict, or an error in the
@@ -85,6 +83,10 @@ export type CloudWork =
        */
       provider: ProviderId;
       /**
+       * Its address on the provider's site, as the start printed it.
+       */
+      url: string;
+      /**
        * The environment it runs in.
        */
       environment: string;
@@ -119,6 +121,10 @@ export type CloudWork =
        */
       provider: ProviderId;
       /**
+       * Its address on the provider's site, as the start printed it.
+       */
+      url: string;
+      /**
        * The environment it runs in.
        */
       environment: string;
@@ -135,9 +141,10 @@ export type CloudWork =
        */
       state: "error";
       /**
-       * The provider's own message.
+       * The provider's own message, or `null` where the provider's route returns none; the
+       * task's page at `url` shows it.
        */
-      errorMessage: string;
+      errorMessage: string | null;
     }
   | {
       /**
@@ -164,6 +171,31 @@ export type CloudWork =
        * Its address on the provider's site.
        */
       url: string;
+    };
+/**
+ * Whether the session can send to its provider's cloud, read from stored data with no process:
+ * absent, unavailable for one of two reasons, or available.
+ */
+export type CloudTaskAvailability =
+  | {
+      state: "absent";
+    }
+  | {
+      state: "accountNotEntitled";
+      /**
+       * Why.
+       */
+      reason: CloudAccountNotEntitledReason;
+      /**
+       * The session's provider, whose own sentence the row draws.
+       */
+      provider: ProviderId;
+    }
+  | {
+      state: "githubRemoteRequired";
+    }
+  | {
+      state: "available";
     };
 /**
  * What bringing cloud work back did: for a task, what the apply reported; for a cloud session,
@@ -232,13 +264,32 @@ export interface CloudTaskStartResponse {
   taskId: CloudTaskId;
 }
 /**
- * `cloud.task.subscribe`: the session whose cloud work the subscription follows.
+ * The mark on a message sent to the provider's cloud, the one link between the message and its
+ * work: the work it started and the start's one record of the account every later read and
+ * bring-back of that work runs under.
  */
-export interface CloudTaskSubscribeRequest {
+export interface CloudTaskLink {
   /**
-   * The session.
+   * The work.
    */
-  sessionId: SessionId;
+  taskId: CloudTaskId;
+  /**
+   * The account it runs under.
+   */
+  providerAccountId: ProviderAccountId;
+}
+/**
+ * The environment labels the composer offers.
+ */
+export interface CloudEnvironmentListResponse {
+  /**
+   * The label of the project's newest task, offered first, or `null` before its first.
+   */
+  projectLabel: string | null;
+  /**
+   * Every label this account's tasks already name, each once.
+   */
+  labels: string[];
 }
 /**
  * The session's whole set of cloud work, sent first on subscribing and again on each change, so a
@@ -309,6 +360,7 @@ export interface CloudTaskUpdatedPayload {
 export {
   validateCloudBringBack,
   validateCloudTaskId,
+  validateCloudTaskLink,
   validateCloudTaskState,
   validateCloudTaskUpdatedPayload,
   validateCloudWork,
@@ -320,6 +372,16 @@ export interface CloudMethodDescriptors {
     readonly method: "cloud.task.start";
     readonly procedureType: "mutation";
     readonly mutating: true;
+  };
+  readonly "cloud.task.availability.read": {
+    readonly method: "cloud.task.availability.read";
+    readonly procedureType: "query";
+    readonly mutating: false;
+  };
+  readonly "cloud.environment.list": {
+    readonly method: "cloud.environment.list";
+    readonly procedureType: "query";
+    readonly mutating: false;
   };
   readonly "cloud.task.subscribe": {
     readonly method: "cloud.task.subscribe";
@@ -348,8 +410,16 @@ export interface CloudMethodTypes {
     readonly params: CloudTaskStartRequest;
     readonly result: CloudTaskStartResponse;
   };
+  readonly "cloud.task.availability.read": {
+    readonly params: SessionTargetRequest;
+    readonly result: CloudTaskAvailability;
+  };
+  readonly "cloud.environment.list": {
+    readonly params: SessionTargetRequest;
+    readonly result: CloudEnvironmentListResponse;
+  };
   readonly "cloud.task.subscribe": {
-    readonly params: CloudTaskSubscribeRequest;
+    readonly params: SessionTargetRequest;
     readonly result: SubscribeAcknowledgmentResponse;
     readonly emission: CloudTaskSubscribeFrame;
   };
@@ -369,6 +439,16 @@ export const CLOUD_METHOD_DESCRIPTORS: CloudMethodDescriptors = /* @__PURE__ */ 
     method: "cloud.task.start",
     procedureType: "mutation",
     mutating: true,
+  }),
+  "cloud.task.availability.read": /* @__PURE__ */ Object.freeze({
+    method: "cloud.task.availability.read",
+    procedureType: "query",
+    mutating: false,
+  }),
+  "cloud.environment.list": /* @__PURE__ */ Object.freeze({
+    method: "cloud.environment.list",
+    procedureType: "query",
+    mutating: false,
   }),
   "cloud.task.subscribe": /* @__PURE__ */ Object.freeze({
     method: "cloud.task.subscribe",

@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// MCP server bindings: what a binding is, what the daemon reports about it, what a mutation did to the live sessions behind it, and each `mcp.*` method's request and reply.
+// MCP server bindings: what a binding is, what the daemon reports about it, the policies that keep a server out of a provider's sessions, what a mutation did to the live sessions behind it, and each `mcp.*` method's request and reply.
 
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { PlacedPath, WslPlace } from "../place.js";
@@ -755,8 +755,9 @@ export type McpDeclaredConfigMember =
  */
 export type McpServerFailedReason = "commandNotRunnable";
 /**
- * Where a provider's own configuration takes a declaration's place or switches it off: a project
- * root or settings file at a path, or an administrator's layer the provider reads from no file.
+ * Where a provider's own configuration takes a declaration's place, switches it off or keeps it
+ * out: a project root or settings file at a path, or an administrator's layer the provider reads
+ * from no file.
  */
 export type McpOverrideOrigin = PlacedPath | McpManagedLayer;
 /**
@@ -1871,13 +1872,22 @@ export type McpStoreUnavailableInventoryEntry =
  */
 export type McpServerInventoryEntry = McpAnsweredInventoryEntry | McpStoreUnavailableInventoryEntry;
 /**
+ * The policy that keeps a server out of a provider's sessions.
+ */
+export type McpKeepOutPolicy =
+  | "deniedMcpServers"
+  | "allowedMcpServers"
+  | "strictPluginOnlyCustomization"
+  | "mcpServersRequirement"
+  | "pluginMcpServersRequirement";
+/**
+ * A policy that bears on every server a provider runs.
+ */
+export type McpProviderPolicyKind = "managedMcpFile" | "serviceToolsRefused";
+/**
  * Why a project root's MCP config could not be read.
  */
 export type McpRootReadFailureCause = "noAccess";
-/**
- * Which part of a provider account's MCP config could not be read.
- */
-export type McpAccountReadFailureCause = "serversUnread" | "configNoAccess";
 /**
  * A provider-wide file that declares MCP servers, apart from any project's own.
  */
@@ -3074,6 +3084,12 @@ export interface McpToolReading {
    */
   toolName: string;
   /**
+   * The tool's description in its server's words, from the newest list of the server's tools,
+   * cut to its cap; absent where the server gives none or only blank text, or where that list
+   * does not name the tool.
+   */
+  description?: string;
+  /**
    * Whether it is on.
    */
   enabled:
@@ -3141,6 +3157,48 @@ export interface McpToolReading {
       };
 }
 /**
+ * Why a provider's policy keeps a server out of its sessions and where that policy is set; with
+ * neither `projectRoot` nor `providerAccountId`, it keeps the server out of every session.
+ */
+export interface McpPolicyKeepOut {
+  /**
+   * The policy.
+   */
+  policy: McpKeepOutPolicy;
+  /**
+   * Where the policy is set.
+   */
+  origin: McpOverrideOrigin;
+  /**
+   * The project whose own settings set it, keeping the server out of that project's sessions
+   * alone.
+   */
+  projectRoot?: PlacedPath;
+  /**
+   * The account whose organization sets it, keeping the server out of that account's sessions
+   * alone.
+   */
+  providerAccountId?: ProviderAccountId;
+}
+/**
+ * One policy a provider applies to every server it runs. Every layer it is read from is
+ * machine-wide, so it names no account.
+ */
+export interface McpProviderPolicy {
+  /**
+   * The provider.
+   */
+  provider: ProviderId;
+  /**
+   * The policy.
+   */
+  policy: McpProviderPolicyKind;
+  /**
+   * Where the policy is set, where the provider's reading names it.
+   */
+  origin?: McpOverrideOrigin;
+}
+/**
  * Reads the whole inventory; `refresh` asks the daemon to probe before answering.
  */
 export interface McpServerListRequest {
@@ -3181,8 +3239,8 @@ export interface McpRootReadFailure {
   cause?: McpRootReadFailureCause;
 }
 /**
- * A provider account part of whose MCP config could not be read. It carries no system error
- * text; the daemon's log keeps that.
+ * A provider account whose servers, its connectors and its organization's servers, did not read,
+ * so the list leaves them out. It carries no system error text; the daemon's log keeps that.
  */
 export interface McpAccountReadFailure {
   /**
@@ -3193,10 +3251,6 @@ export interface McpAccountReadFailure {
    * The account.
    */
   providerAccountId: ProviderAccountId;
-  /**
-   * Which part could not be read.
-   */
-  cause: McpAccountReadFailureCause;
 }
 /**
  * A provider-wide MCP config file the system refused a provider access to. It carries no system
@@ -3234,8 +3288,8 @@ export interface McpServerListResponse {
    */
   failedRoots: McpRootReadFailure[];
   /**
-   * One entry per provider account part of whose MCP config could not be read, with which
-   * part. Empty when every account answered whole.
+   * One entry per provider account whose servers (its connectors and its organization's
+   * servers) did not read, so `servers` leaves them out. Empty when every account answered.
    */
   failedAccounts: McpAccountReadFailure[];
   /**

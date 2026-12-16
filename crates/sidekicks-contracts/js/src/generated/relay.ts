@@ -14,6 +14,11 @@ export type Hostname = string;
  * The first 8 bytes of a key hash: 16 lowercase hex characters.
  */
 export type SpkiPrefix = string;
+/**
+ * Why the service could not get an answer from the relay: no connection was made, or one was
+ * made and no answer came in time.
+ */
+export type RelayConnectionFailureReason = "unreachable" | "timedOut";
 
 /**
  * The `relay.pin.refused` event's payload, recorded on the service's own sentinel session: the
@@ -32,6 +37,16 @@ export interface RelayPinRefusedPayload {
    * The start of the presented key's hash.
    */
   presentedSpkiPrefix: SpkiPrefix;
+}
+/**
+ * The `data.fields` of a `relay.connectionFailed` refusal, which a sign-in's pushed request and a
+ * call forwarded to the control plane both fill.
+ */
+export interface RelayConnectionFailedDetails {
+  /**
+   * Why no answer came.
+   */
+  reason: RelayConnectionFailureReason;
 }
 /**
  * `sidekicks relay repin --force`: the new key hash the person pasted becomes the pin.

@@ -32,6 +32,9 @@ export const PREVIEW_ADDRESS_REFUSED_CODE = "preview.addressRefused" as const;
 /** Every reason an address is refused. */
 export const PREVIEW_ADDRESS_REFUSED_REASONS = ["scheme", "notAnAddress"] as const;
 
+/** The headless browser a page needed cannot start here; the refusal's details say why. */
+export const PREVIEW_BROWSER_CANNOT_START_CODE = "preview.browser.cannotStart" as const;
+
 /** The longest note a comment or a box carries. */
 export const PREVIEW_MARK_NOTE_MAX_LEN = 4096 as const;
 
@@ -148,12 +151,9 @@ export type PreviewNavigationTarget =
  */
 export type PreviewDevServerListFrame = PreviewDevServer[];
 /**
- * A page snapshot's reference to one element, valid only for the snapshot that minted it.
- */
-export type PreviewElementRef = string & { readonly __brand: "PreviewElementRef" };
-/**
- * One mark on the frozen picture, tagged on `kind`: a numbered comment pin, a numbered box,
- * or an unnumbered freehand stroke.
+ * One mark on the frozen picture, tagged on `kind`: a numbered comment pin, a numbered box, or an
+ * unnumbered freehand stroke. It carries no element: the daemon finds the one it landed on in the
+ * snapshot its send names.
  */
 export type PreviewMark =
   | {
@@ -170,10 +170,6 @@ export type PreviewMark =
        * Where it is pinned, in viewport CSS pixels.
        */
       point: PreviewPoint;
-      /**
-       * The element it landed on; `null` where it hit none.
-       */
-      element: PreviewMarkElement | null;
     }
   | {
       kind: "box";
@@ -189,10 +185,6 @@ export type PreviewMark =
        * The box.
        */
       rect: PreviewRect;
-      /**
-       * The element it landed on; `null` where it hit none.
-       */
-      element: PreviewMarkElement | null;
     }
   | {
       kind: "stroke";
@@ -206,10 +198,6 @@ export type PreviewMark =
        * Its sRGB color.
        */
       color: HexColor;
-      /**
-       * The element it landed on; `null` where it hit none.
-       */
-      element: PreviewMarkElement | null;
     };
 /**
  * The token a watcher returns to acknowledge one frame.
@@ -834,29 +822,22 @@ export interface PreviewRect {
   height: number;
 }
 /**
- * The element a mark landed on, as the page snapshot taken when the mark was made names it: the
- * snapshot's element reference and that element's box. A reference holds only for the snapshot
- * that minted it, so its generation rides with it.
+ * The page snapshot `preview.mark.snapshot` took, which the daemon holds, one per page, until the
+ * send that names it.
  */
-export interface PreviewMarkElement {
+export interface PreviewMarkSnapshotResponse {
   /**
-   * The snapshot's reference to the element.
-   */
-  elementRef: PreviewElementRef;
-  /**
-   * The element's box.
-   */
-  box: PreviewRect;
-  /**
-   * The snapshot that minted the reference.
+   * The snapshot's generation, which the send of the marks drawn on the frozen picture names.
    */
   snapshotGeneration: number;
 }
 /**
  * Sends the marks on one page to the session's provider: the daemon stages one attachment in
  * the session's composer, the frozen picture with the marks drawn on it, the marks that exist
- * now, the page's address and its width in CSS pixels, and it goes with the ordinary Send. An
- * attachment whose last mark was removed is not sent, so `marks` is never empty.
+ * now, each with the element the daemon found for it in the snapshot the send names, the page's
+ * address and its width in CSS pixels, and it goes with the ordinary Send. A snapshot the daemon
+ * no longer holds is refused with `preview.mark.snapshotNotHeld`. An attachment whose last mark
+ * was removed is not sent, so `marks` is never empty.
  */
 export interface PreviewMarkSendRequest {
   /**
@@ -882,6 +863,11 @@ export interface PreviewMarkSendRequest {
    */
   width: number;
   /**
+   * The snapshot `preview.mark.snapshot` took when the picture froze, which every mark is
+   * resolved against.
+   */
+  snapshotGeneration: number;
+  /**
    * The marks.
    *
    * @minItems 1
@@ -898,15 +884,26 @@ export interface PreviewMarkSendResponse {
   staged: SessionAttachmentSummary;
 }
 /**
- * The page whose live picture another device watches while it has the pane open.
+ * The page whose live picture another device watches while it has the pane open: a page of the
+ * named session, or, with no session, the sign-in page `browser.site.signIn` opened, which a
+ * device with no desktop watches by its page alone.
  */
 export interface PreviewScreencastSubscribeRequest {
   /**
-   * The session.
+   * The session; absent for the sign-in page, which belongs to no session.
    */
-  sessionId: SessionId;
+  sessionId?: SessionId;
   /**
    * The page.
+   */
+  pageId: PreviewPageId;
+}
+/**
+ * Names the sign-in page `browser.site.signIn` opened, which belongs to no session, to close it.
+ */
+export interface PreviewSignInPageCloseRequest {
+  /**
+   * The sign-in page.
    */
   pageId: PreviewPageId;
 }
@@ -945,9 +942,9 @@ export interface PreviewScreencastFrameMetadata {
  */
 export interface PreviewScreencastAcknowledgeRequest {
   /**
-   * The session.
+   * The session; absent for the sign-in page, which belongs to no session.
    */
-  sessionId: SessionId;
+  sessionId?: SessionId;
   /**
    * The page.
    */
@@ -979,9 +976,9 @@ export interface PreviewTouchPoint {
  */
 export interface PreviewScreencastInputSendRequest {
   /**
-   * The session.
+   * The session; absent for the sign-in page, which belongs to no session.
    */
-  sessionId: SessionId;
+  sessionId?: SessionId;
   /**
    * The page.
    */
@@ -1006,9 +1003,9 @@ export interface PreviewScreencastInputSendResponse {
  */
 export interface PreviewScreencastEditRequest {
   /**
-   * The session.
+   * The session; absent for the sign-in page, which belongs to no session.
    */
-  sessionId: SessionId;
+  sessionId?: SessionId;
   /**
    * The page.
    */
@@ -1053,9 +1050,9 @@ export interface PreviewChosenFile {
  */
 export interface PreviewScreencastFileChooseRequest {
   /**
-   * The session.
+   * The session; absent for the sign-in page, which belongs to no session.
    */
-  sessionId: SessionId;
+  sessionId?: SessionId;
   /**
    * The page.
    */
@@ -1088,9 +1085,9 @@ export interface PreviewScreencastFileChooseResponse {
  */
 export interface PreviewScreencastSaveAcknowledgeRequest {
   /**
-   * The session.
+   * The session; absent for the sign-in page, which belongs to no session.
    */
-  sessionId: SessionId;
+  sessionId?: SessionId;
   /**
    * The page.
    */
@@ -1143,6 +1140,11 @@ export interface PreviewMethodDescriptors {
     readonly procedureType: "subscription";
     readonly mutating: false;
   };
+  readonly "preview.mark.snapshot": {
+    readonly method: "preview.mark.snapshot";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+  };
   readonly "preview.mark.send": {
     readonly method: "preview.mark.send";
     readonly procedureType: "mutation";
@@ -1175,6 +1177,11 @@ export interface PreviewMethodDescriptors {
   };
   readonly "preview.screencast.save.acknowledge": {
     readonly method: "preview.screencast.save.acknowledge";
+    readonly procedureType: "mutation";
+    readonly mutating: true;
+  };
+  readonly "preview.signInPage.close": {
+    readonly method: "preview.signInPage.close";
     readonly procedureType: "mutation";
     readonly mutating: true;
   };
@@ -1215,6 +1222,10 @@ export interface PreviewMethodTypes {
     readonly result: SubscribeAcknowledgmentResponse;
     readonly emission: PreviewDevServerListFrame;
   };
+  readonly "preview.mark.snapshot": {
+    readonly params: PreviewPageRequest;
+    readonly result: PreviewMarkSnapshotResponse;
+  };
   readonly "preview.mark.send": {
     readonly params: PreviewMarkSendRequest;
     readonly result: PreviewMarkSendResponse;
@@ -1243,6 +1254,10 @@ export interface PreviewMethodTypes {
   readonly "preview.screencast.save.acknowledge": {
     readonly params: PreviewScreencastSaveAcknowledgeRequest;
     readonly result: EmptyPayload;
+  };
+  readonly "preview.signInPage.close": {
+    readonly params: PreviewSignInPageCloseRequest;
+    readonly result: PreviewPageCloseResponse;
   };
 }
 /** The `preview.*` page, dev-server, marks and live-picture methods the daemon answers. */
@@ -1287,6 +1302,11 @@ export const PREVIEW_METHOD_DESCRIPTORS: PreviewMethodDescriptors = /* @__PURE__
     procedureType: "subscription",
     mutating: false,
   }),
+  "preview.mark.snapshot": /* @__PURE__ */ Object.freeze({
+    method: "preview.mark.snapshot",
+    procedureType: "mutation",
+    mutating: true,
+  }),
   "preview.mark.send": /* @__PURE__ */ Object.freeze({
     method: "preview.mark.send",
     procedureType: "mutation",
@@ -1319,6 +1339,11 @@ export const PREVIEW_METHOD_DESCRIPTORS: PreviewMethodDescriptors = /* @__PURE__
   }),
   "preview.screencast.save.acknowledge": /* @__PURE__ */ Object.freeze({
     method: "preview.screencast.save.acknowledge",
+    procedureType: "mutation",
+    mutating: true,
+  }),
+  "preview.signInPage.close": /* @__PURE__ */ Object.freeze({
+    method: "preview.signInPage.close",
     procedureType: "mutation",
     mutating: true,
   }),

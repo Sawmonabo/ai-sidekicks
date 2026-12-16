@@ -5,6 +5,7 @@
 
 import type { WireInstant } from "../../internal/wire-scalars.js";
 import type { KeychainRefusalCause } from "../../keychain.js";
+import type { SignInAttemptCancelStatus, SignInCodeSubmitStatus } from "../../sign-in-attempt.js";
 import type { ProviderId } from "../id.js";
 import type {
   BillingMode,
@@ -46,12 +47,6 @@ export const PROVIDER_ACCOUNT_TOKEN_NOT_ACCEPTED_CODE =
  */
 export const PROVIDER_ACCOUNT_DISPLAY_LABEL_TAKEN_CODE =
   "provider.account.displayLabelTaken" as const;
-
-/** Every way a cancel ends, in declaration order. */
-export const PROVIDER_SIGN_IN_CANCEL_STATUSES = ["canceled", "notFound"] as const;
-
-/** Every way a code submit ends, in declaration order. */
-export const PROVIDER_SIGN_IN_CODE_SUBMIT_STATUSES = ["submitted", "notFound"] as const;
 
 /**
  * Wire members a request-logging transport redacts before writing a record, listed once so
@@ -174,16 +169,6 @@ export type ProviderAccountSignInRequest =
        */
       arm?: ProviderSignInArm;
     };
-/**
- * How a cancel ended. `notFound` covers an attempt that already ended or never existed; it is
- * no error, so a client racing a completion sees no refusal for losing.
- */
-export type ProviderSignInCancelStatus = "canceled" | "notFound";
-/**
- * How a code submit ended. `notFound` covers an attempt that is not waiting for a code; it is
- * no error, as a cancel's is not.
- */
-export type ProviderSignInCodeSubmitStatus = "submitted" | "notFound";
 
 /**
  * The registered, or token-replaced, account.
@@ -275,7 +260,7 @@ export interface ProviderAccountSignInAttemptCancelResponse {
   /**
    * The outcome.
    */
-  status: ProviderSignInCancelStatus;
+  status: SignInAttemptCancelStatus;
 }
 /**
  * Sends the code a Claude Code sign-in page shows to the sign-in waiting for it, after
@@ -299,7 +284,7 @@ export interface ProviderAccountSignInCodeSubmitResponse {
   /**
    * The outcome.
    */
-  status: ProviderSignInCodeSubmitStatus;
+  status: SignInCodeSubmitStatus;
 }
 
 export { validateProviderAccountSignInResponse } from "../../checks/provider/account/sign-in.js";

@@ -754,32 +754,24 @@ refusal_codes! {
     WorkflowDefinitionRefused = "workflow.definition.refused" (InvalidArgument, 422);
     /// A form draft save or a form submit carrying a revision that is no longer current.
     WorkflowHumanFormRevisionStale = "workflow.humanForm.revisionStale" (Aborted, 409);
-    /// A run or step move its status does not allow: retrying from a step that did not fail,
-    /// posting the results of an unfinished run, or opening a fix session on a step that did not
-    /// fail.
+    /// A retry requires a failed or stopped step, a results post requires a finished run,
+    /// and a fix session requires a failed step.
     WorkflowInvalidTransition = "workflow.invalidTransition" (FailedPrecondition, 409);
     /// A node run naming a node its version does not hold.
     WorkflowNodeNotFound = "workflow.node.notFound" (NotFound, 404);
-    /// A start, or a node run, of a version with an edge naming a main handle its node's kind does
-    /// not declare, so nothing runs.
+    /// An edge names a main handle its node kind does not declare, blocking the run.
     WorkflowRunHandleUndeclared = "workflow.run.handleUndeclared" (FailedPrecondition, 409);
-    /// A `workflow.run.start`, `workflow.run.retry`, `workflow.run.rerun` or
-    /// `workflow.node.execute` reused a `clientIdempotencyKey` with a differing payload; the run
-    /// the key first answered is untouched. A resend with the same payload is not refused: it
-    /// answers that run.
+    /// A start, retry, rerun or node execution reused a `clientIdempotencyKey` with a different
+    /// payload. Resending the original payload returns the original run unchanged.
     WorkflowRunIdempotencyConflict = "workflow.run.idempotencyConflict" (InvalidArgument, 422);
-    /// A start, or a node run, that leaves a required input its workflow declares unfilled, or
-    /// gives an input a value that does not fit it.
+    /// A workflow or node run lacks a required input or supplies an invalid value.
     WorkflowRunInputRequired = "workflow.run.inputRequired" (InvalidArgument, 422);
-    /// A start, or a node run, of a version holding a node whose kind the daemon does not list at
-    /// the version the node records, so nothing runs.
+    /// The daemon lacks the requested version of a node kind, blocking the run.
     WorkflowRunNodeKindUnavailable = "workflow.run.nodeKindUnavailable" (FailedPrecondition, 409);
-    /// `workflow.run.cancel` refused because the run has ended, so there is nothing to cancel and
-    /// reporting success would misinform the person about what their action did.
+    /// The run is ending or has ended. Repeating a successful cancel returns its first result.
     WorkflowRunNotCancelable = "workflow.run.notCancelable" (FailedPrecondition, 409);
-    /// `Delete run` on a run that is `new`, `running` or `waiting` or is a failed run parked on its
-    /// failed step, or on a chain's first run while a later run of its chain is one of those, drawn
-    /// `Cancel it first.`.
+    /// Cancel a new, running, waiting or parked run before deleting it or its chain's first run.
+    /// A failed or stopped step can keep the run parked.
     WorkflowRunNotDeletable = "workflow.run.notDeletable" (FailedPrecondition, 409);
     /// A workflow run that does not exist.
     WorkflowRunNotFound = "workflow.run.notFound" (NotFound, 404);
@@ -787,18 +779,15 @@ refusal_codes! {
     /// session's run works in the session's own repository, so nothing runs.
     WorkflowRunProjectOnProjectSession = "workflow.run.projectOnProjectSession"
         (InvalidArgument, 422);
-    /// A start, or a node run (`workflow.node.execute`), of a workflow that holds a step running in
-    /// a provider's sandbox and names no provider.
+    /// A workflow or node run needs a provider sandbox but names no provider.
     WorkflowRunProviderRequired = "workflow.run.providerRequired" (InvalidArgument, 422);
     /// Frozen-definition re-pin refused: a step of the run is still in flight.
     WorkflowRunRepairAttemptInFlight = "workflow.run.repairAttemptInFlight"
         (FailedPrecondition, 409);
-    /// Frozen-definition re-pin refused: the target version lacks the node of a failed step the
-    /// resume would run again.
+    /// The target version lacks a node that Resume would run again after a failure or stop.
     WorkflowRunRepairFailedNodeMissing = "workflow.run.repairFailedNodeMissing"
         (FailedPrecondition, 409);
-    /// Frozen-definition re-pin refused: the target version cannot account for the nodes the run
-    /// has already completed.
+    /// The target version lacks a completed node or can no longer reach it.
     WorkflowRunRepairVersionUnaccountable = "workflow.run.repairVersionUnaccountable"
         (FailedPrecondition, 409);
     /// A start, or a node run (`workflow.node.execute`), that names no project's repository.
@@ -825,9 +814,6 @@ refusal_codes! {
     WorkflowSecretNotFound = "workflow.secret.notFound" (NotFound, 404);
     /// The keychain is locked or unavailable.
     WorkflowSecretStoreUnavailable = "workflow.secret.storeUnavailable" (Unavailable, 503);
-    /// A step that was running when the daemon stopped, failed by the next start's sweep, which
-    /// parks its run for a Resume whatever its node's `onError` says.
-    WorkflowStepCrashed = "workflow.step.crashed" (Unavailable, 503);
     /// A step key that does not exist in its run.
     WorkflowStepNotFound = "workflow.step.notFound" (NotFound, 404);
     /// A form submitted, an approval answered or a form read on a step that is no longer waiting.

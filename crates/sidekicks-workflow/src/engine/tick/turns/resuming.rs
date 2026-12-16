@@ -193,12 +193,9 @@ impl EngineTick {
     }
 }
 
-/// Moves the run of `live`, parked on its `parked_steps`, to `repin`'s version: its scope names
-/// the version and holds its nodes, its walk is rebuilt on the version's graph, settling again the
-/// steps the run keeps, whose outputs it holds, its outputs read by the version's labels, and each
-/// failed step and each step the park canceled whose node the version holds runs again as its
-/// next attempt when the walk readies it, as does each of `park_canceled`, the steps the park
-/// canceled. The run is no longer stopped.
+/// Rebuilds the run on the target graph, relabeling saved outputs for the new version.
+/// Failed and stopped steps get a new attempt when ready, as do steps the park canceled
+/// whose nodes still exist.
 pub(super) fn move_run(
     live: &mut LiveRun,
     repin: RepinTarget,

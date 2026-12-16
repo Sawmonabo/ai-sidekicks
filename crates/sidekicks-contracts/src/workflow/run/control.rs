@@ -60,8 +60,8 @@ ts_constants! {
     /// A start of a version whose Code steps' packages are not locked; a later save that locks them
     /// makes the version runnable. Nothing runs.
     WORKFLOW_CODE_PACKAGES_NOT_LOCKED_CODE = RefusalCode::WorkflowCodePackagesNotLocked;
-    /// A cancel on a run that has ended. A failed run waiting on Resume has not ended and is
-    /// canceled; a run already canceled is not refused, the cancel returns the first's outcome.
+    /// Cancellation arrived too late. Parked runs can still be canceled, and canceling an
+    /// already canceled run returns the first result.
     WORKFLOW_RUN_NOT_CANCELABLE_CODE = RefusalCode::WorkflowRunNotCancelable;
     /// A resume on a run that is not waiting: there is no wait to lift.
     WORKFLOW_RUN_RESUME_NOT_PARKED_CODE = RefusalCode::WorkflowRunResumeNotParked;
@@ -70,16 +70,15 @@ ts_constants! {
     WORKFLOW_RUN_RESUME_AWAITS_ANSWER_CODE = RefusalCode::WorkflowRunResumeAwaitsAnswer;
     /// A version re-pin while one of the run's steps is still in flight.
     WORKFLOW_RUN_REPAIR_ATTEMPT_IN_FLIGHT_CODE = RefusalCode::WorkflowRunRepairAttemptInFlight;
-    /// A version re-pin whose target lacks the node of a failed step the resume would run again;
-    /// the refusal names the nodes.
+    /// The target version lacks nodes needed to resume failed or stopped steps.
+    /// The refusal names each missing node.
     WORKFLOW_RUN_REPAIR_FAILED_NODE_MISSING_CODE =
         RefusalCode::WorkflowRunRepairFailedNodeMissing;
     /// A version re-pin whose target cannot account for the steps the run already finished.
     WORKFLOW_RUN_REPAIR_VERSION_UNACCOUNTABLE_CODE =
         RefusalCode::WorkflowRunRepairVersionUnaccountable;
-    /// A run or step move its status does not allow: retrying from a step that did not fail,
-    /// posting the results of an unfinished run, or opening a fix session on a step that did not
-    /// fail.
+    /// A retry requires a failed or stopped step, a results post requires a finished run,
+    /// and a fix session requires a failed step.
     WORKFLOW_INVALID_TRANSITION_CODE = RefusalCode::WorkflowInvalidTransition;
     /// A retry from a step refused while its source run is still going.
     WORKFLOW_RUN_STILL_RUNNING_CODE = RefusalCode::WorkflowRunStillRunning;
@@ -732,7 +731,7 @@ methods! {
             result: WorkflowRunCancelResponse,
             refusals: [WorkflowRunNotFound, WorkflowRunNotCancelable],
         },
-        /// Resumes a waiting run, moving it to another version where a re-pin is asked for.
+        /// Resumes a parked run on its pinned version or the requested version.
         WorkflowRunResume = mutation "workflow.run.resume" {
             mutating: true,
             params: WorkflowRunResumeRequest,

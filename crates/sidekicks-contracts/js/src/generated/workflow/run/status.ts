@@ -10,6 +10,7 @@ export const WORKFLOW_RUN_STATUSES = [
   "waiting",
   "succeeded",
   "failed",
+  "stopped",
   "canceled",
   "crashed",
 ] as const;
@@ -25,6 +26,7 @@ export const WORKFLOW_STEP_STATUSES = [
   "waitingMemory",
   "succeeded",
   "failed",
+  "stopped",
   "skipped",
   "canceled",
 ] as const;
@@ -35,7 +37,8 @@ export const WORKFLOW_WAIT_CAUSES = ["approval", "form", "reply", "account", "ch
 /**
  * A run's status; no screen shows any other. `waiting` covers a run held by a person, a chain's
  * question or a spent provider account; it is never swept to `crashed` when the daemon starts and
- * never pruned, so a waiting run survives a restart.
+ * never pruned, so a waiting run survives a restart. `stopped` is a run parked on a step the
+ * daemon's stop cut, with no failure and no end instant, until it is resumed or canceled.
  */
 export type WorkflowRunStatus =
   | "new"
@@ -43,13 +46,16 @@ export type WorkflowRunStatus =
   | "waiting"
   | "succeeded"
   | "failed"
+  | "stopped"
   | "canceled"
   | "crashed";
 /**
  * The status of one step, meaning one execution of one node. `waiting` is a step held for a
  * person, a chain's question or a spent account; `waitingMemory` is a step the memory gate has
  * not started yet, which needs nobody. `canceled` is a step that was running or waiting when its
- * run ended failed or canceled, or a branch a first-to-arrive merge stopped.
+ * run ended failed or canceled, or a branch a first-to-arrive merge stopped. `stopped` is a step
+ * that was running when the daemon stopped: it carries no error, is never retried by itself, its
+ * node's `onError` does not apply, and its run's Resume runs it again.
  */
 export type WorkflowStepStatus =
   | "pending"
@@ -58,6 +64,7 @@ export type WorkflowStepStatus =
   | "waitingMemory"
   | "succeeded"
   | "failed"
+  | "stopped"
   | "skipped"
   | "canceled";
 /**

@@ -123,6 +123,12 @@ export interface ProjectListEntry {
    * cannot run and the row offers `Remove`.
    */
   isDistributionRemoved?: true;
+  /**
+   * Present when the service's last read of the project's mount found its folder out of reach,
+   * so a list of folders to start a session in leaves the project out; absent while the folder
+   * is there or not yet read, and while the project is cloning.
+   */
+  isFolderGone?: true;
 }
 /**
  * One `project.subscribe` emission: every project, sent once on subscribe and again on each

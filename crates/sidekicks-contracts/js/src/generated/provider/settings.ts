@@ -368,6 +368,11 @@ export interface ProviderSection {
    */
   commandWord: string;
   /**
+   * The provider's own word for its settings file, such as `config file`, which the
+   * conversation's ignored-settings line names when the provider's report names no file.
+   */
+  settingsFileWord: string;
+  /**
    * The words its plan ids read as, unique by plan id; may be empty.
    */
   planWords: ProviderPlanWord[];

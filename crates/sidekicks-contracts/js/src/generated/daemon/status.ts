@@ -3,12 +3,14 @@
 
 // `daemon.status.read`: the service's own facts in one reply, and `daemon.crashReport.list`: the crash reports this machine keeps.
 
+import type { AccountSignOutCause } from "../account/sign-in.js";
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { EmptyPayload } from "../method-descriptor.js";
 import type { DistroName } from "../place.js";
 import type { ProcessIdentity } from "../process-identity.js";
 import type { ProviderWakeHelperState } from "../provider/account/methods.js";
 import type { ReleaseVersion } from "../release-manifest.js";
+import type { UserId } from "../session/id.js";
 import type { DaemonRecoveryStatus } from "./recovery.js";
 
 /** The longest free-form text the status carries, in code points. */
@@ -105,6 +107,25 @@ export type DaemonMachineKeyCause =
   | "random"
   | "database"
   | "storedPin";
+/**
+ * This machine's sign-in to the hosted account, as the status reports it.
+ */
+export type DaemonHostedAccount =
+  | {
+      state: "signedIn";
+      /**
+       * The account.
+       */
+      userId: UserId;
+    }
+  | {
+      state: "signedOut";
+      /**
+       * Why the relay signed this machine out; absent where the person signed out or never
+       * signed in.
+       */
+      cause?: AccountSignOutCause;
+    };
 /**
  * A stack frame's module: its file name, never its path, so no user folder leaks; it holds no
  * `/` or `\`.
@@ -291,6 +312,11 @@ export interface DaemonStatusReadResponse {
    * helper.
    */
   wakeHelper?: ProviderWakeHelperState;
+  /**
+   * Whom this machine is signed in to the hosted account as, or that it is signed out and,
+   * where the relay signed it out, why.
+   */
+  hostedAccount: DaemonHostedAccount;
 }
 /**
  * One frame of the crashing thread's stack: the module's file name, never its path, and the

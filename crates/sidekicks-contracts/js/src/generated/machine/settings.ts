@@ -278,6 +278,10 @@ export type MachineSettingsChange =
  * Why a settings file was found broken.
  */
 export type SettingsFileRepairCause = "unparsable" | "schemaRefused";
+/**
+ * What a repair put back in place of a broken settings file.
+ */
+export type SettingsFileRepairSource = "lastGoodCopy" | "defaults";
 
 /**
  * The refused name and why, so the page marks the row it was typed into.
@@ -609,9 +613,10 @@ export interface MachineSettings {
   voice: VoiceSettings;
 }
 /**
- * A settings file's repair: its owner found the file broken, read the defaults in its place and
- * wrote them back. Carried until the next change is written, so the page can say both happened.
- * The machine settings file and the keyboard map both carry one.
+ * A settings file's repair: its owner found the file broken and put back what it records, the
+ * file's last good copy or the defaults. Carried until the next change is written, so the window
+ * can say it happened. Every settings file the app keeps carries one: the machine settings file,
+ * the keyboard map and the appearance record.
  */
 export interface SettingsFileRepair {
   /**
@@ -622,6 +627,10 @@ export interface SettingsFileRepair {
    * Why it was broken.
    */
   cause: SettingsFileRepairCause;
+  /**
+   * What was put back in its place.
+   */
+  restoredFrom: SettingsFileRepairSource;
 }
 /**
  * The file as the service last read or wrote it, and the repair it made, if any.

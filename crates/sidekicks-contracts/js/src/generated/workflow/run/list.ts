@@ -20,7 +20,7 @@ export type WorkflowRunListCursor = string & { readonly __brand: "WorkflowRunLis
 /**
  * One row of the runs table, told apart by its `status`, carrying no version (the run's own page
  * reads it). A going run carries its live step and no duration, an ended one its duration, and a
- * failed run parked on its failed step neither.
+ * run parked on a failed or stopped step neither.
  */
 export type WorkflowRunSummary =
   | {
@@ -606,6 +606,74 @@ export type WorkflowRunSummary =
        * How long it ran, in milliseconds; absent while it is parked on its failed step.
        */
       durationMs?: number;
+      /**
+       * Never present: only a going run has a live step.
+       */
+      liveStep?: never;
+      /**
+       * Never present: only a waiting run names a cause.
+       */
+      waitCause?: never;
+      /**
+       * Never present: only an account wait resumes itself.
+       */
+      resumeAt?: never;
+    }
+  | {
+      status: "stopped";
+      /**
+       * The run.
+       */
+      workflowRunId: WorkflowRunId;
+      /**
+       * The session it lives in, which the row opens.
+       */
+      sessionId: SessionId;
+      /**
+       * The workflow it came from, since a list answers with runs nobody named.
+       */
+      definitionId: WorkflowDefinitionId;
+      /**
+       * That workflow's name.
+       */
+      definitionName: string;
+      /**
+       * How it was started.
+       */
+      mode: WorkflowRunMode;
+      /**
+       * The kind of trigger node that started it, which the trigger column reads.
+       */
+      triggerKind: WorkflowTriggerKind;
+      /**
+       * Who or what started it.
+       */
+      startedBy: WorkflowStartedBy;
+      /**
+       * When it started.
+       */
+      startedAt: WireInstant;
+      /**
+       * How many steps it has run.
+       */
+      stepCount: number;
+      /**
+       * What it cost, with the account that paid; absent where no provider was billed.
+       */
+      cost?: WorkflowCost;
+      /**
+       * The Keep mark the row shows.
+       */
+      keep: boolean;
+      /**
+       * The run's own summary line, which a `Write a summary` step writes; absent until one
+       * does.
+       */
+      summary?: string;
+      /**
+       * Never present: a stopped run has not ended.
+       */
+      durationMs?: never;
       /**
        * Never present: only a going run has a live step.
        */

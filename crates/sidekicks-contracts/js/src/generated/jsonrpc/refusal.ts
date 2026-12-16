@@ -13,6 +13,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "account.passkey.verificationFailed": "invalidArgument",
   "account.relay.addressInvalid": "invalidArgument",
   "account.relay.notConfigured": "failedPrecondition",
+  "account.signIn.requestExpired": "invalidArgument",
   "agent.childRun.controlRefused": "failedPrecondition",
   "agent.childRun.notFound": "notFound",
   "agent.command.notInForeground": "failedPrecondition",
@@ -64,6 +65,12 @@ export const REFUSAL_CODE_CATEGORIES = {
   "channel.noCommonProfile": "unimplemented",
   "cloud.accountNotEntitled": "permissionDenied",
   "cloud.githubRemoteRequired": "failedPrecondition",
+  "cloud.task.attemptMissing": "notFound",
+  "cloud.task.diffUnsupported": "invalidArgument",
+  "cloud.task.environmentRequired": "invalidArgument",
+  "cloud.task.notFound": "notFound",
+  "cloud.task.notReady": "failedPrecondition",
+  "cloud.task.sessionKindUnsupported": "failedPrecondition",
   "connection.call.limitReached": "resourceExhausted",
   "connection.handshake.alreadyCompleted": "failedPrecondition",
   "connection.handshake.required": "failedPrecondition",
@@ -84,6 +91,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "daemon.limitExceeded": "resourceExhausted",
   "daemon.repairing": "unavailable",
   "daemon.writeRefused": "unavailable",
+  "device.statement.notFound": "notFound",
   "git.generateFailed": "unavailable",
   "git.generateRefused": "failedPrecondition",
   "git.host.invalid": "invalidArgument",
@@ -94,6 +102,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "machine.permissionDenied": "permissionDenied",
   "mcp.bindingStoreUnavailable": "unavailable",
   "mcp.registry.noNetwork": "unavailable",
+  "mcp.server.blockedByPolicy": "permissionDenied",
   "mcp.server.configFileInvalid": "failedPrecondition",
   "mcp.server.configInvalid": "invalidArgument",
   "mcp.server.configUnreadable": "failedPrecondition",
@@ -107,8 +116,12 @@ export const REFUSAL_CODE_CATEGORIES = {
   "plan.handOffUnfinished": "failedPrecondition",
   "plan.notFound": "notFound",
   "preview.addressRefused": "invalidArgument",
+  "preview.browser.cannotStart": "failedPrecondition",
   "preview.editRefused": "aborted",
   "preview.filePathRefused": "invalidArgument",
+  "preview.mark.snapshotNotHeld": "notFound",
+  "preview.page.notFound": "notFound",
+  "preview.pageHost.alreadyHeld": "failedPrecondition",
   "preview.port.notShared": "permissionDenied",
   "preview.portShare.alreadyExists": "alreadyExists",
   "project.branchPattern.refused": "invalidArgument",
@@ -142,6 +155,7 @@ export const REFUSAL_CODE_CATEGORIES = {
   "provider.notInstalled": "failedPrecondition",
   "provider.place.notOffered": "invalidArgument",
   "provider.place.required": "invalidArgument",
+  "provider.process.ended": "unavailable",
   "provider.row.notFound": "notFound",
   "provider.row.notRunning": "failedPrecondition",
   "provider.row.notStoppable": "failedPrecondition",
@@ -220,11 +234,14 @@ export const REFUSAL_CODE_CATEGORIES = {
   "terminal.control.notHeld": "failedPrecondition",
   "terminal.notFound": "notFound",
   "terminal.output.subscriptionNotFound": "notFound",
+  "terminal.paste.ended": "failedPrecondition",
+  "terminal.paste.interrupted": "failedPrecondition",
   "terminal.write.limitReached": "resourceExhausted",
   "transcript.body.offsetInvalid": "invalidArgument",
   "transcript.row.notFound": "notFound",
   "voice.accountNotEntitled": "permissionDenied",
   "voice.call.startFailed": "unavailable",
+  "voice.notOn": "failedPrecondition",
   "workflow.code.installFailed": "internal",
   "workflow.code.overBudget": "resourceExhausted",
   "workflow.code.packagesNotLocked": "failedPrecondition",
@@ -257,7 +274,6 @@ export const REFUSAL_CODE_CATEGORIES = {
   "workflow.secret.nameTaken": "alreadyExists",
   "workflow.secret.notFound": "notFound",
   "workflow.secret.storeUnavailable": "unavailable",
-  "workflow.step.crashed": "unavailable",
   "workflow.step.notFound": "notFound",
   "workflow.step.notWaiting": "failedPrecondition",
   "workflow.step.shellUnknown": "failedPrecondition",
@@ -291,6 +307,7 @@ export type RefusalCode =
   | "account.passkey.verificationFailed"
   | "account.relay.addressInvalid"
   | "account.relay.notConfigured"
+  | "account.signIn.requestExpired"
   | "agent.childRun.controlRefused"
   | "agent.childRun.notFound"
   | "agent.command.notInForeground"
@@ -342,6 +359,12 @@ export type RefusalCode =
   | "channel.noCommonProfile"
   | "cloud.accountNotEntitled"
   | "cloud.githubRemoteRequired"
+  | "cloud.task.attemptMissing"
+  | "cloud.task.diffUnsupported"
+  | "cloud.task.environmentRequired"
+  | "cloud.task.notFound"
+  | "cloud.task.notReady"
+  | "cloud.task.sessionKindUnsupported"
   | "connection.call.limitReached"
   | "connection.handshake.alreadyCompleted"
   | "connection.handshake.required"
@@ -352,8 +375,8 @@ export type RefusalCode =
   | "connection.version.floorExceeded"
   | "connection.version.mismatch"
   | "daemon.backup.notFound"
-  | "daemon.data.storeUnavailable"
   | "daemon.data.eraseRunning"
+  | "daemon.data.storeUnavailable"
   | "daemon.dataExport.alreadyRunning"
   | "daemon.dataExport.destination.alreadyExists"
   | "daemon.dataExport.destination.notWritable"
@@ -362,6 +385,7 @@ export type RefusalCode =
   | "daemon.limitExceeded"
   | "daemon.repairing"
   | "daemon.writeRefused"
+  | "device.statement.notFound"
   | "git.generateFailed"
   | "git.generateRefused"
   | "git.host.invalid"
@@ -372,6 +396,7 @@ export type RefusalCode =
   | "machine.permissionDenied"
   | "mcp.bindingStoreUnavailable"
   | "mcp.registry.noNetwork"
+  | "mcp.server.blockedByPolicy"
   | "mcp.server.configFileInvalid"
   | "mcp.server.configInvalid"
   | "mcp.server.configUnreadable"
@@ -385,8 +410,12 @@ export type RefusalCode =
   | "plan.handOffUnfinished"
   | "plan.notFound"
   | "preview.addressRefused"
+  | "preview.browser.cannotStart"
   | "preview.editRefused"
   | "preview.filePathRefused"
+  | "preview.mark.snapshotNotHeld"
+  | "preview.pageHost.alreadyHeld"
+  | "preview.page.notFound"
   | "preview.port.notShared"
   | "preview.portShare.alreadyExists"
   | "project.branchPattern.refused"
@@ -416,10 +445,11 @@ export type RefusalCode =
   | "provider.distributionNeedsWsl2"
   | "provider.distributionNotFound"
   | "provider.noBuildForSystem"
-  | "provider.notInstalled"
   | "provider.notFound"
+  | "provider.notInstalled"
   | "provider.place.notOffered"
   | "provider.place.required"
+  | "provider.process.ended"
   | "provider.row.notFound"
   | "provider.row.notRunning"
   | "provider.row.notStoppable"
@@ -428,13 +458,13 @@ export type RefusalCode =
   | "provider.standingRule.uneditable"
   | "provider.timeout"
   | "provider.unavailable"
-  | "question.answersIncomplete"
   | "question.answerInvalid"
+  | "question.answersIncomplete"
   | "question.notClosable"
   | "question.notFound"
   | "question.notWaiting"
-  | "question.waitingForRun"
   | "question.waitNotHeld"
+  | "question.waitingForRun"
   | "relay.authenticationFailed"
   | "relay.connectionFailed"
   | "relay.forwardingObject.moved"
@@ -481,8 +511,8 @@ export type RefusalCode =
   | "session.rebuilding"
   | "session.recovery.refused"
   | "session.reviewNote.notFound"
-  | "session.sideQuestion.refused"
   | "session.search.cursorUnresolvable"
+  | "session.sideQuestion.refused"
   | "session.workingFolder.identityMismatch"
   | "session.workingFolder.missing"
   | "session.worktree.branchGone"
@@ -498,11 +528,14 @@ export type RefusalCode =
   | "terminal.control.notHeld"
   | "terminal.notFound"
   | "terminal.output.subscriptionNotFound"
+  | "terminal.paste.ended"
+  | "terminal.paste.interrupted"
   | "terminal.write.limitReached"
   | "transcript.body.offsetInvalid"
   | "transcript.row.notFound"
   | "voice.accountNotEntitled"
   | "voice.call.startFailed"
+  | "voice.notOn"
   | "workflow.code.installFailed"
   | "workflow.code.overBudget"
   | "workflow.code.packagesNotLocked"
@@ -538,7 +571,6 @@ export type RefusalCode =
   | "workflow.step.notFound"
   | "workflow.step.notWaiting"
   | "workflow.step.shellUnknown"
-  | "workflow.step.crashed"
   | "workflow.step.threadFailed"
   | "workflow.step.timedOut"
   | "workflow.step.valueTooLarge"

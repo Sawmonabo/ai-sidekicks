@@ -58,6 +58,9 @@ export const TOOL_CALL_OPENING_EVENT_TYPE = "agent.toolCall.invoked" as const;
  */
 export const MESSAGE_MOVED_EVENT_TYPE = "user.message.moved" as const;
 
+/** The payload key a person's sent message and its move name the message's queue item by. */
+export const QUEUE_ITEM_ID_PAYLOAD_KEY = "queueItemId" as const;
+
 /**
  * Where every run starts: the first epoch, before the first of the person's messages it
  * takes.
@@ -257,8 +260,8 @@ export type TranscriptReadRow =
        */
       payload: {
         runId?: unknown;
-        targetRunId?: unknown;
         holder?: unknown;
+        targetRunId?: unknown;
         sourceEpoch?: unknown;
         sourcePosition?: unknown;
         [k: string]: unknown | undefined;
@@ -319,8 +322,8 @@ export type TranscriptReadRow =
        */
       payload: {
         runId?: unknown;
-        targetRunId?: unknown;
         holder?: unknown;
+        targetRunId?: unknown;
         [k: string]: unknown | undefined;
       };
     };

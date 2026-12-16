@@ -64,6 +64,7 @@ import type {
   AgentInterventionRequestedPayload,
   AgentRunCompletedPayload,
   AgentRunContextWindowExceededPayload,
+  AgentRunEffortReportedPayload,
   AgentRunFailedPayload,
   AgentRunInterruptedPayload,
   AgentRunParentCorrectedPayload,
@@ -145,6 +146,7 @@ import type {
   WorkflowRunKeepChangedPayload,
   WorkflowRunResumedPayload,
   WorkflowRunStartedPayload,
+  WorkflowRunStoppedPayload,
   WorkflowRunWaitingPayload,
 } from "../workflow/run/events.js";
 import type {
@@ -165,6 +167,7 @@ import type {
   WorkflowStepFailedPayload,
   WorkflowStepSkippedPayload,
   WorkflowStepStartedPayload,
+  WorkflowStepStoppedPayload,
 } from "../workflow/run/step/events.js";
 import type {
   SessionBranchChangedPayload,
@@ -217,6 +220,7 @@ export const SESSION_EVENT_TYPES = [
   "agent.subagent.backgrounded",
   "agent.subagent.foregrounded",
   "agent.run.providerInitialized",
+  "agent.run.effortReported",
   "agent.turn.started",
   "agent.turn.steered",
   "agent.turn.completed",
@@ -321,11 +325,13 @@ export const SESSION_EVENT_TYPES = [
   "workflow.step.completed",
   "workflow.step.failed",
   "workflow.step.canceled",
+  "workflow.step.stopped",
   "workflow.step.skipped",
   "workflow.gate.resolved",
   "workflow.version.created",
   "workflow.gate.reached",
   "workflow.run.failed",
+  "workflow.run.stopped",
   "workflow.run.completed",
   "workflow.run.waiting",
   "workflow.schedule.armed",
@@ -472,6 +478,10 @@ export type SessionEvent =
   | {
       type: "agent.run.providerInitialized";
       payload: AgentRunProviderInitializedPayload;
+    }
+  | {
+      type: "agent.run.effortReported";
+      payload: AgentRunEffortReportedPayload;
     }
   | {
       type: "agent.turn.started";
@@ -890,6 +900,10 @@ export type SessionEvent =
       payload: WorkflowStepCanceledPayload;
     }
   | {
+      type: "workflow.step.stopped";
+      payload: WorkflowStepStoppedPayload;
+    }
+  | {
       type: "workflow.step.skipped";
       payload: WorkflowStepSkippedPayload;
     }
@@ -908,6 +922,10 @@ export type SessionEvent =
   | {
       type: "workflow.run.failed";
       payload: WorkflowRunFailedPayload;
+    }
+  | {
+      type: "workflow.run.stopped";
+      payload: WorkflowRunStoppedPayload;
     }
   | {
       type: "workflow.run.completed";

@@ -6,6 +6,7 @@
 import type { AgentId } from "../../agent/definition.js";
 import type { ApprovalCategory, RememberedScope } from "../../approval.js";
 import type { WireInstant } from "../../internal/wire-scalars.js";
+import type { VoiceMode } from "../../machine/settings.js";
 import type { DistroName, Place } from "../../place.js";
 import type { ProviderId } from "../../provider/id.js";
 import type { RunId } from "../../run/id.js";
@@ -45,6 +46,10 @@ export type SessionNoticePostedPayload =
        */
       provider: ProviderId;
       /**
+       * The agent whose provider process reported it, in whose transcript it is drawn.
+       */
+      agentId: AgentId;
+      /**
        * The settings file.
        */
       file: string;
@@ -74,6 +79,10 @@ export type SessionNoticePostedPayload =
        * The provider whose settings were ignored.
        */
       provider: ProviderId;
+      /**
+       * The agent whose provider process reported it, in whose transcript it is drawn.
+       */
+      agentId: AgentId;
       /**
        * The settings file, where one is known.
        */
@@ -112,6 +121,24 @@ export type SessionNoticePostedPayload =
         }
       | {
           kind: "reviewFinished";
+          /**
+           * The session.
+           */
+          sessionId: SessionId;
+        }
+      | {
+          kind: "voiceStarted";
+          /**
+           * The session.
+           */
+          sessionId: SessionId;
+          /**
+           * How the person speaks: held while talking, or tapped to start and stop.
+           */
+          mode: VoiceMode;
+        }
+      | {
+          kind: "voiceEnded";
           /**
            * The session.
            */
@@ -214,21 +241,6 @@ export type SessionNoticePostedPayload =
            */
           provider: ProviderId;
         }
-      | {
-          kind: "settingsLoaded";
-          /**
-           * The session.
-           */
-          sessionId: SessionId;
-          /**
-           * The provider whose settings were read.
-           */
-          provider: ProviderId;
-          /**
-           * The settings file that now loads cleanly, where the reading is of one file.
-           */
-          file?: string;
-        }
       | ((
           | {
               exitCode: unknown;
@@ -294,13 +306,13 @@ export type SessionNoticePostedPayload =
           reason?: string;
         }
       | {
-          kind: "helperMoveNoteBlocked";
+          kind: "steeredWordsBlocked";
           /**
            * The session.
            */
           sessionId: SessionId;
           /**
-           * The run whose waiting turn took the note.
+           * The run whose turn took the steered words.
            */
           runId: RunId;
           /**
@@ -366,6 +378,17 @@ export type SessionNoticePostedPayload =
            * The branch the tree was rebuilt from.
            */
           branch: string;
+        }
+      | {
+          kind: "chromiumFetching";
+          /**
+           * The session whose call needed the browser.
+           */
+          sessionId: SessionId;
+          /**
+           * The version being fetched.
+           */
+          version: string;
         }
     );
 /**

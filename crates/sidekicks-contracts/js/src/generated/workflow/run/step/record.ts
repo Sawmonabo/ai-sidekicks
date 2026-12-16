@@ -1141,6 +1141,108 @@ export type WorkflowStep =
       resolution?: WorkflowStepResolution;
     }
   | {
+      status: "stopped";
+      /**
+       * The run.
+       */
+      workflowRunId: WorkflowRunId;
+      /**
+       * The node.
+       */
+      nodeId: WorkflowNodeId;
+      /**
+       * Which attempt at the step, counted from 1: each retry is a new attempt.
+       */
+      attempt: number;
+      /**
+       * Which execution of the node, increasing through the run.
+       */
+      executionIndex: number;
+      /**
+       * Per input slot, the feed that actually fed it, or `null` for a slot nothing fed.
+       */
+      source: (WorkflowStepSource | null)[];
+      /**
+       * When it started.
+       */
+      startedAt: WireInstant;
+      /**
+       * When it finished; absent while it has not.
+       */
+      finishedAt?: WireInstant;
+      /**
+       * The input it ran on.
+       */
+      inputRef: WorkflowPayloadRef;
+      /**
+       * The output it produced.
+       */
+      outputRef: WorkflowPayloadRef;
+      /**
+       * Its log.
+       */
+      logRef: WorkflowPayloadRef;
+      /**
+       * What it cost; absent where no provider was billed.
+       */
+      cost?: WorkflowCost;
+      /**
+       * Its error.
+       */
+      error?: WorkflowStepError;
+      /**
+       * Non-fatal hints the step attached; never errors.
+       */
+      advisories?: string[];
+      /**
+       * Every field of the agent it ran as actually applied, where it ran one.
+       */
+      resolvedConfiguration?: AgentResolvedConfiguration;
+      /**
+       * Present on an approval step of a run that captured its checkout: its pause's
+       * snapshot.
+       */
+      reviewPause?: WorkflowStepReviewPause;
+      /**
+       * Present on an `Execute workflow` step once it started its child run, which it
+       * links to.
+       */
+      childWorkflowRunId?: WorkflowRunId;
+      /**
+       * The milliseconds the memory gate held the step before it started, summed over
+       * every hold; `0` where it was never held.
+       */
+      totalMemoryWaitMs: number;
+      /**
+       * Never present: only a waiting step names a cause.
+       */
+      waitCause?: never;
+      /**
+       * Never present: only a waiting step names a spent account.
+       */
+      waitAccount?: never;
+      /**
+       * Never present: only a waiting step resumes itself.
+       */
+      resumeAt?: never;
+      /**
+       * Never present: only a waiting step gives up.
+       */
+      waitDeadlineAt?: never;
+      /**
+       * Never present: only a waiting step holds a question.
+       */
+      question?: never;
+      /**
+       * Never present: only a failed step names a process exit.
+       */
+      processExit?: never;
+      /**
+       * Present once a person has answered this step.
+       */
+      resolution?: WorkflowStepResolution;
+    }
+  | {
       status: "skipped";
       /**
        * The run.

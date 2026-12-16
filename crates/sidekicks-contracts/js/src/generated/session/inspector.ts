@@ -69,6 +69,58 @@ export type SessionContextBreakdown =
  */
 export type SessionMemoryEntryKind = "file" | "folder";
 /**
+ * The provider's own answer behind the `Auto memory` switch: `read` with whether it is on,
+ * whether the provider lets it change and the provider's words for its state;
+ * `listedAtNextStart` for a session whose provider has answered nothing since the daemon started;
+ * `unread` where the provider's answer could not be read.
+ */
+export type SessionAutoMemoryReading =
+  | {
+      state: "read";
+      /**
+       * Whether it is on.
+       */
+      enabled: boolean;
+      /**
+       * Whether the provider takes a change of it.
+       */
+      canChange: boolean;
+      /**
+       * The provider's words for its state, where it gives any.
+       */
+      status?: string;
+    }
+  | {
+      state: "listedAtNextStart";
+      /**
+       * Never present: no answer carries it.
+       */
+      enabled?: never;
+      /**
+       * Never present: no answer carries it.
+       */
+      canChange?: never;
+      /**
+       * Never present: no answer carries it.
+       */
+      status?: never;
+    }
+  | {
+      state: "unread";
+      /**
+       * Never present: no answer carries it.
+       */
+      enabled?: never;
+      /**
+       * Never present: no answer carries it.
+       */
+      canChange?: never;
+      /**
+       * Never present: no answer carries it.
+       */
+      status?: never;
+    };
+/**
  * Whether the store is shared across the provider's accounts.
  */
 export type SessionMemoryHomeScope = "account" | "sharedAcrossAccounts";
@@ -557,14 +609,14 @@ export interface SessionMemoryEntry {
   kind: SessionMemoryEntryKind;
 }
 /**
- * The `Auto memory` switch, with the value it takes from the session's next turn while a change
- * waits for it.
+ * The `Auto memory` switch: the provider's answer, with the value it takes from the session's
+ * next turn while a change waits for it.
  */
 export interface SessionAutoMemory {
   /**
-   * Whether it is on now.
+   * The provider's answer.
    */
-  enabled: boolean;
+  reading: SessionAutoMemoryReading;
   /**
    * The value it takes from the session's next turn, while a change waits for it.
    */
@@ -761,6 +813,7 @@ export interface ProviderHookPolicy {
 
 export {
   validateSessionAutoMemory,
+  validateSessionAutoMemoryReading,
   validateSessionMemoryEntry,
   validateSessionMemoryEntryKind,
   validateSessionMemoryHomeScope,

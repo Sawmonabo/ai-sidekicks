@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// Caps on what a provider sends, in code points. A value past its cap is refused, never cut, so unbounded provider output stays out of the daemon's tables.
+// Caps on what a provider sends, in code points. A value past its cap is refused unless its cap says it is cut, so unbounded provider output stays out of the daemon's tables.
 
 /**
  * The longest tool name, shared by a declared tool and a callback tool invocation, so a name
@@ -11,7 +11,7 @@ export const PROVIDER_TOOL_NAME_MAX_LEN = 128 as const;
 
 /**
  * The longest tool description; generous because a tool server's description can embed its
- * parameters' docs past 8 KiB.
+ * parameters' docs past 8 KiB. A tool server's listed description past it is cut to it.
  */
 export const PROVIDER_TOOL_DESCRIPTION_MAX_LEN = 16384 as const;
 

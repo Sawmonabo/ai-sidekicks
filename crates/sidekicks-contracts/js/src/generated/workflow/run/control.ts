@@ -69,8 +69,8 @@ export const WORKFLOW_RUN_INPUT_REQUIRED_CODE = "workflow.run.inputRequired" as 
 export const WORKFLOW_CODE_PACKAGES_NOT_LOCKED_CODE = "workflow.code.packagesNotLocked" as const;
 
 /**
- * A cancel on a run that has ended. A failed run waiting on Resume has not ended and is
- * canceled; a run already canceled is not refused, the cancel returns the first's outcome.
+ * Cancellation arrived too late. Parked runs can still be canceled, and canceling an
+ * already canceled run returns the first result.
  */
 export const WORKFLOW_RUN_NOT_CANCELABLE_CODE = "workflow.run.notCancelable" as const;
 
@@ -88,8 +88,8 @@ export const WORKFLOW_RUN_REPAIR_ATTEMPT_IN_FLIGHT_CODE =
   "workflow.run.repairAttemptInFlight" as const;
 
 /**
- * A version re-pin whose target lacks the node of a failed step the resume would run again;
- * the refusal names the nodes.
+ * The target version lacks nodes needed to resume failed or stopped steps.
+ * The refusal names each missing node.
  */
 export const WORKFLOW_RUN_REPAIR_FAILED_NODE_MISSING_CODE =
   "workflow.run.repairFailedNodeMissing" as const;
@@ -99,9 +99,8 @@ export const WORKFLOW_RUN_REPAIR_VERSION_UNACCOUNTABLE_CODE =
   "workflow.run.repairVersionUnaccountable" as const;
 
 /**
- * A run or step move its status does not allow: retrying from a step that did not fail,
- * posting the results of an unfinished run, or opening a fix session on a step that did not
- * fail.
+ * A retry requires a failed or stopped step, a results post requires a finished run,
+ * and a fix session requires a failed step.
  */
 export const WORKFLOW_INVALID_TRANSITION_CODE = "workflow.invalidTransition" as const;
 
@@ -203,7 +202,7 @@ export interface WorkflowRunCancelRequest {
 }
 /**
  * The `workflow.run.cancel` result. Cancel is offered on a new, running or waiting run, and on a
- * failed run parked on its failed step; `alreadyCanceled` is true when the run was already
+ * run parked on a failed or stopped step; `alreadyCanceled` is true when the run was already
  * canceled and this call returned the first cancel's saved result, `canceledEventId` naming the
  * original event and no second one written.
  */

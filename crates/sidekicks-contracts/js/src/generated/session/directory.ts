@@ -83,6 +83,12 @@ export type SessionListEntry =
        */
       lastActivityAt: WireInstant;
       /**
+       * When the session's current work started: present from its move to `running` from
+       * `done`, `failed` or `idle` until it next reads one of those, unchanged across a
+       * `waiting` reading inside it.
+       */
+      workStartedAt?: WireInstant;
+      /**
        * The project.
        */
       projectId: ProjectId;
@@ -137,6 +143,12 @@ export type SessionListEntry =
        * The age the row shows.
        */
       lastActivityAt: WireInstant;
+      /**
+       * When the session's current work started: present from its move to `running` from
+       * `done`, `failed` or `idle` until it next reads one of those, unchanged across a
+       * `waiting` reading inside it.
+       */
+      workStartedAt?: WireInstant;
       /**
        * The files in the chat's folder; absent while the folder is being made.
        */

@@ -1,8 +1,13 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// What a driver offers a client: its models and modes, and the execution posture a run starts under.
+// What a driver offers a client: its models and modes, the legs it may withhold, and the execution posture a run starts under.
 
+/**
+ * A part of the product a provider serves from its own service and its driver may withhold. A
+ * call to a withheld one is refused `provider.capability.unsupported` naming it as `leg`.
+ */
+export type ProviderLeg = "cloudTasks" | "dictation" | "voiceCall";
 /**
  * How a run may touch the machine, tagged on `mode`, the permission level: `readonly` and
  * `yolo` carry no writable roots, so only `ask`, `reviewed` and `sandboxed` name the folders a

@@ -1,8 +1,5 @@
-//! Whether a parked run may move to another version of its workflow on Resume: any attempt still
-//! in flight or settled in the turn ahead of the Resume, a target that cannot account for what the
-//! run already did, or one lacking a failed step's node refuses the move, each before anything is
-//! written; and the target as a move the Resume takes reads it: its graph, checked as a start
-//! checks one, and the run's steps it keeps.
+//! Checks whether a parked run can resume on a different workflow version before writing
+//! anything. Builds the target graph and identifies which completed steps the run can keep.
 
 #![cfg_attr(not(test), expect(dead_code, reason = "the daemon's workflow engine"))]
 
@@ -86,8 +83,8 @@ pub(crate) enum RepinRefusal {
     AttemptInFlight(WorkflowStepKey),
     /// The target lacks a node whose outputs the run holds, or cannot reach a step it completed.
     VersionUnaccountable,
-    /// The target lacks the nodes of these failed steps, which the Resume would run again.
-    FailedNodesMissing(Vec<WorkflowNodeId>),
+    /// The target lacks nodes that Resume needs to rerun failed or stopped steps.
+    ResumeNodesMissing(Vec<WorkflowNodeId>),
 }
 
 impl EngineTick {
@@ -182,11 +179,9 @@ fn read_held_nodes(
         .collect()
 }
 
-/// Why the run, whose live steps are `live_steps`, may not move to `target` on Resume, `None` where
-/// it may: no attempt of it may be in flight, the earliest named where one is, nor settled in the
-/// Resume's turn ahead of it (`settled_in_turn`); `target` must hold every node in `held_nodes`,
-/// the nodes whose outputs the run holds, each reached from its trigger; and it must hold the node
-/// of every failed step, each named where it lacks one.
+/// Refuses a move while an attempt is in flight or its settlement is still pending in this turn.
+/// The target must reach every node whose outputs the run holds and include each failed or
+/// stopped step's node.
 pub(crate) fn repin_refusal<'tick>(
     live_steps: impl IntoIterator<Item = RunLiveStep<'tick>>,
     settled_in_turn: Option<&WorkflowStepKey>,
@@ -224,7 +219,7 @@ pub(crate) fn repin_refusal<'tick>(
         .collect();
     missing.sort();
     missing.dedup();
-    (!missing.is_empty()).then_some(RepinRefusal::FailedNodesMissing(missing))
+    (!missing.is_empty()).then_some(RepinRefusal::ResumeNodesMissing(missing))
 }
 
 /// Whether `live` is an attempt still in flight: running, held for memory, pending, or waiting on

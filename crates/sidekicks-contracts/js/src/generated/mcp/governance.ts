@@ -1,7 +1,7 @@
 // Generated from the Rust contracts by `pnpm --filter @ai-sidekicks/contracts generate`.
 // Change the Rust source and regenerate; never edit this file.
 
-// The `mcp.*` method table, the sign-in event payload, the status notice, the refusal codes, a write conflict's reason, a refused sign-in's reason, the binding store's cause and a config file refusal's details.
+// The `mcp.*` method table, the sign-in event payload, the status notice, the refusal codes, a write conflict's reason, a refused sign-in's reason, the binding store's cause, a config file refusal's details and a policy refusal's details.
 
 import type { WireInstant } from "../internal/wire-scalars.js";
 import type { KeychainRefusalCause } from "../keychain.js";
@@ -11,6 +11,8 @@ import type { ProviderId } from "../provider/id.js";
 import type { SessionId } from "../session/id.js";
 import type {
   McpBindingScope,
+  McpKeepOutPolicy,
+  McpOverrideOrigin,
   McpRegistrySearchRequest,
   McpRegistrySearchResponse,
   McpServerBindingId,
@@ -64,6 +66,9 @@ export const MCP_SERVER_CONFIG_FILE_INVALID_CODE = "mcp.server.configFileInvalid
  * after it started arrives as an event.
  */
 export const MCP_SERVER_SIGN_IN_FAILED_CODE = "mcp.server.signInFailed" as const;
+
+/** The daemon cannot sign in to the server, or sign out of it; `data.fields.reason` says why. */
+export const MCP_SERVER_SIGN_IN_UNSUPPORTED_CODE = "mcp.server.signInUnsupported" as const;
 
 /**
  * The keychain refused to delete the sign-in, so the server stays signed in; the refusal
@@ -292,7 +297,8 @@ export interface McpServerSignInCompletedPayload {
 }
 /**
  * The `mcp.server.configFileInvalid` refusal's `data.fields`: the binding the write was for and
- * the provider's config files. It is the one MCP refusal detail that names a path on this machine.
+ * the provider's config files. It is the one MCP refusal detail whose paths leave the daemon
+ * unredacted.
  */
 export interface McpServerConfigFileInvalidDetails {
   /**
@@ -313,6 +319,33 @@ export interface McpServerConfigFileInvalidDetails {
    * in.
    */
   configFiles: string[];
+}
+/**
+ * The `mcp.server.blockedByPolicy` refusal's `data.fields`: the server, the policy that keeps it
+ * out and where that policy is set, and the provider's own words where it gave any. A path in
+ * `origin` leaves the daemon redacted, as in every refusal but a config file's.
+ */
+export interface McpServerBlockedByPolicyDetails {
+  /**
+   * The provider.
+   */
+  provider: ProviderId;
+  /**
+   * The server's name.
+   */
+  serverName: string;
+  /**
+   * The policy that keeps the server out.
+   */
+  policy: McpKeepOutPolicy;
+  /**
+   * Where the policy is set.
+   */
+  origin: McpOverrideOrigin;
+  /**
+   * The provider's own words, where its own command refused the server.
+   */
+  providerFailureDetail?: string;
 }
 
 export {

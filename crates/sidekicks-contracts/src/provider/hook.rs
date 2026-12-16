@@ -7,7 +7,7 @@ use serde_json::{Map, Value};
 
 use crate::method::methods;
 use crate::provider::id::ProviderId;
-use crate::typescript::{TypeScriptModule, ts_constants};
+use crate::typescript::{Definition, TypeScriptModule, ts_constants};
 use crate::wire::text::{FreeFormText, NulFreeText};
 
 ts_constants! {
@@ -57,7 +57,10 @@ methods! {
 pub(crate) const TYPESCRIPT_MODULE: TypeScriptModule = TypeScriptModule {
     path: "provider/hook",
     doc: "The `provider.hook.call` method: a provider's hook answered through its driver.",
-    definitions: &[],
+    definitions: &[
+        Definition::read::<ProviderHookCallParams>(),
+        Definition::sent::<ProviderHookCallResult>(),
+    ],
     constants: TS_CONSTANTS,
     method_tables: &[&PROVIDER_HOOK_METHOD_DESCRIPTORS],
 };

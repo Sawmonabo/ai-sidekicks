@@ -402,7 +402,8 @@ export interface AgentRunStoppedPayload {
 }
 /**
  * The `agent.run.failed` payload, with its typed cause, the provider's own words, and its
- * process's own exit with the provider whose process it was.
+ * process's own exit with the provider whose process it was, which a `processExit` always
+ * names.
  */
 export interface AgentRunFailedPayload {
   /**
@@ -451,8 +452,8 @@ export interface AgentRunFailedPayload {
    */
   processExit?: ProcessExit;
   /**
-   * The provider whose process ended under the turn, on every end of a lead by that end,
-   * with or without `processExit`.
+   * The provider whose process ended under the turn, beside every `processExit`; a helper
+   * whose lead's process ended carries neither.
    */
   provider?: ProviderId;
 }
@@ -481,6 +482,29 @@ export interface AgentRunProviderInitializedPayload {
    * The model it runs.
    */
   model?: string;
+}
+/**
+ * The `agent.run.effortReported` payload: the reasoning effort the provider reported the run
+ * working at, in the provider's own word, after any change the provider made for its model.
+ */
+export interface AgentRunEffortReportedPayload {
+  /**
+   * The session.
+   */
+  sessionId: SessionId;
+  /**
+   * The run.
+   */
+  runId: RunId;
+  /**
+   * The run version when the event was recorded.
+   */
+  runVersion: number;
+  /**
+   * The effort, as the provider spells it; absent where the run's model works at no effort
+   * level.
+   */
+  effort?: string;
 }
 /**
  * The `agent.turn.started` payload: a turn opened within the run, at the run position its
@@ -929,6 +953,7 @@ export {
   validateAgentInterventionRequestedPayload,
   validateAgentRunCompletedPayload,
   validateAgentRunContextWindowExceededPayload,
+  validateAgentRunEffortReportedPayload,
   validateAgentRunFailedPayload,
   validateAgentRunInterruptedPayload,
   validateAgentRunParentCorrectedPayload,

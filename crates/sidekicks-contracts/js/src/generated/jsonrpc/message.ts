@@ -17,14 +17,15 @@ export const JSON_RPC_ID_MAX_BYTES = 256 as const;
 /**
  * The most calls one connection holds in flight; a call past it is refused at once with
  * `connection.call.limitReached`, and a client holds its calls past it, sending each as a
- * slot frees. A subscription cancel, a stop and a terminal write take no slot. It changes only
- * with a new dated protocol version, so a conforming client is never refused.
+ * slot frees. A subscription cancel, a stop, a ping, a terminal write and main's per-event
+ * Preview reports take no slot. It changes only with a new dated protocol version, so a
+ * conforming client is never refused.
  */
 export const MAX_CALLS_IN_FLIGHT = 100 as const;
 
 /**
  * The refusal a client reports when the daemon cannot be reached: nothing listens on its
- * socket, or the link to it is down; `fields.reason` says why.
+ * socket, no link stands, or the link to it dropped; `fields.reason` says which.
  */
 export const CONNECTION_UNAVAILABLE_CODE = "connection.unavailable" as const;
 
@@ -45,9 +46,14 @@ export type JsonRpcMessage = JsonRpcRequest | JsonRpcNotification | JsonRpcRespo
  */
 export type JsonRpcServerMessage = JsonRpcResponse | JsonRpcErrorResponse | JsonRpcNotification;
 /**
- * Why a socket cannot reach the daemon, the `fields.reason` of `connection.unavailable`.
+ * Why a call cannot reach the daemon, the `fields.reason` of `connection.unavailable`; only
+ * `unreachable` says the request left, the others that it was never sent.
  */
-export type ConnectionUnavailableReason = "notListening" | "accessDenied" | "unreachable";
+export type ConnectionUnavailableReason =
+  | "notListening"
+  | "accessDenied"
+  | "notConnected"
+  | "unreachable";
 /**
  * Why a request's `protocolVersion` is refused, the `fields.reason` of
  * `request.protocolVersion.invalid`.
