@@ -355,7 +355,7 @@ impl DaemonProcess {
                 keychain_turn: secret_items.keychain_turn(),
             },
         );
-        if let Some(listener) = &tool_server_listener {
+        if let Ok(listener) = &tool_server_listener {
             register_telemetry_target(&providers, listener.port())
                 .map_err(DaemonStartError::ToolServer)?;
         }
@@ -618,8 +618,8 @@ impl DaemonProcess {
         .map_err(DaemonStartError::ToolServer)?;
         let offered_session_tools = offered_session_tools
             .get()
-            .copied()
-            .expect("the tool server's registration fixes the offered session tools");
+            .expect("the tool server's registration fixes the offered session tools")
+            .tools;
         register_callback_tool_list(&mut builder, offered_session_tools)?;
         let queue = Arc::clone(&session.queue);
         let bridge = Bridge::register(

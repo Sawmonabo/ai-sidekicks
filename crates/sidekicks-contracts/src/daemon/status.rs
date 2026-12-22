@@ -239,6 +239,14 @@ pub struct DaemonStatusReadResponse {
     )]
     #[schemars(with = "DaemonMachineKey")]
     pub machine_key: Option<DaemonMachineKey>,
+    /// Why the app's tools could not start. Absent when all routes are ready.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::wire::present"
+    )]
+    #[schemars(with = "StatusText")]
+    pub app_tools_failure: Option<StatusText>,
     /// The machine's one wake helper, `installed`, `turnedOff` or `missing`: present on a system
     /// that uses the helper while any account's wake switch is on, and absent on one with no
     /// helper.

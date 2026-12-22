@@ -17,11 +17,12 @@ use std::time::Duration;
 
 use sidekicks_agent::tools::entries::ToolServerEntries;
 use sidekicks_agent::tools::in_process::InProcessAgentToolServers;
-use sidekicks_agent::tools::listener::ToolServerListener;
+use sidekicks_agent::tools::listener::{ToolServerListener, ToolServerListenerError};
 use sidekicks_agent::tools::route::AgentToolServerRoute;
-use sidekicks_agent::tools::secret_key::ToolServerSecretKey;
+use sidekicks_agent::tools::secret_key::{ToolServerSecretKey, ToolServerSecretKeyError};
 use sidekicks_agent::tools::server::AgentToolServer;
 use sidekicks_approval::callback_tool_approvals::CallbackToolApprovals;
+use sidekicks_contracts::keychain::KeychainRefusalCause;
 use sidekicks_provider::callback_tools::host::CallbackToolHost;
 use sidekicks_provider::driver::ports::DriverPorts;
 use sidekicks_provider::driver::registry::ProviderRegistry;
@@ -39,7 +40,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::agent_tools::activity::CallbackToolActivityLog;
 use crate::agent_tools::executor::{
-    OfferedSessionTools, SessionToolExecutor, offered_session_tools,
+    OfferedSessionTools, SessionToolExecutor, SessionToolOffer, offered_session_tools,
 };
 use crate::agent_tools::session::list::SessionLineReads;
 use crate::agent_tools::session::read::output::LineCursorKey;
@@ -73,12 +74,12 @@ pub(crate) struct ToolServerStart<'start> {
     pub(crate) ports: &'start DriverPorts,
     /// Every driver, whose descriptors say how each provider loads its tools.
     pub(crate) providers: Arc<ProviderRegistry>,
-    /// The listener bound before the drivers were built; `None` where it did not bind.
-    pub(crate) listener: Option<ToolServerListener>,
+    /// The listener bound before the drivers were built or the reason it could not bind.
+    pub(crate) listener: Result<ToolServerListener, &'static str>,
     /// The listener's own stop, which it was bound with.
     pub(crate) listener_stop: CancellationToken,
-    /// The key every spawn's secret is derived from; `None` where it could not be read.
-    pub(crate) key: Option<ToolServerSecretKey>,
+    /// The derivation key or the reason the store could not supply it.
+    pub(crate) key: Result<ToolServerSecretKey, &'static str>,
     /// The session tools every spawn offers, fixed here by whether the key was read.
     pub(crate) offered: OfferedSessionTools,
     /// The session directory, the one the driver methods read.
@@ -109,40 +110,53 @@ pub(crate) struct ToolServerServing {
     task: JoinHandle<io::Result<()>>,
 }
 
-/// Binds the tool servers' listener on loopback at the port kept in `data_folder`, its serving
-/// ended by `stop`; `None` where it did not bind, which is logged.
+/// Binds the loopback listener, returning a public explanation on failure.
 pub(crate) async fn bind_tool_server_listener(
     data_folder: &Path,
     stop: CancellationToken,
-) -> Option<ToolServerListener> {
+) -> Result<ToolServerListener, &'static str> {
     ToolServerListener::bind(data_folder, stop)
         .await
-        .inspect_err(|error| {
+        .map_err(|error| {
             tracing::error!(
-                error = error as &(dyn Error + 'static),
-                "the tool servers' listener did not bind, so a Codex session starts with no \
-                 daemon tools"
+                error = &error as &(dyn Error + 'static),
+                "could not bind the app tool listener"
             );
+            match error {
+                ToolServerListenerError::ReadPort { .. } => "The saved port could not be read.",
+                ToolServerListenerError::Bind(cause)
+                    if cause.kind() == io::ErrorKind::AddrInUse =>
+                {
+                    "Another program is using the port."
+                }
+                ToolServerListenerError::Bind(_) => "The local connection could not be opened.",
+                ToolServerListenerError::KeepPort(_) => "The new port could not be saved.",
+            }
         })
-        .ok()
 }
 
-/// The tool-server key the credential store keeps, made there on the first start; `None` where
-/// the store could not read or keep it, which is logged.
+/// Reads or creates the tool-server key, returning only the cause the person can act on.
 pub(crate) async fn read_tool_server_key(
     secret_items: Arc<SecretItems>,
-) -> Option<ToolServerSecretKey> {
+) -> Result<ToolServerSecretKey, &'static str> {
     let keychain = secret_items.keychain(KeychainService::ToolServerKey);
     ToolServerSecretKey::read_or_create(&keychain)
         .await
-        .inspect_err(|error| {
+        .map_err(|error| {
             tracing::error!(
-                error = error as &(dyn Error + 'static),
-                "the tool-server key could not be read, so a Codex session starts with no daemon \
-                 tools and no session is offered session_read"
+                error = &error as &(dyn Error + 'static),
+                "could not load the app tool key"
             );
+            match error {
+                ToolServerSecretKeyError::Keychain(refusal) => match refusal.cause() {
+                    KeychainRefusalCause::Locked => "The credential store is locked.",
+                    KeychainRefusalCause::Unavailable => "The credential store is unavailable.",
+                },
+                ToolServerSecretKeyError::Random(_) => {
+                    "This computer could not create the app tool key."
+                }
+            }
         })
-        .ok()
 }
 
 /// Builds the daemon's tool server over `start`, fixes the session tools every spawn offers and
@@ -178,9 +192,20 @@ pub(crate) fn register_tool_server(
         workflows,
         approvals,
     } = start;
+    let failure = match (&listener, &key) {
+        (Ok(_), Ok(_)) => None,
+        (Err(first), Err(second)) => Some(format!("{first} {second}")),
+        (Err(reason), _) | (_, Err(reason)) => Some((*reason).to_owned()),
+    };
+    let key = key.ok();
     let session_tools = offered_session_tools(key.is_some());
     assert!(
-        offered.set(session_tools).is_ok(),
+        offered
+            .set(SessionToolOffer {
+                tools: session_tools,
+                failure
+            })
+            .is_ok(),
         "the tool server is registered once"
     );
     let proxy = sidekicks_mcp::client::proxy::McpProxy::new(
@@ -248,7 +273,7 @@ pub(crate) fn register_tool_server(
     ports
         .session_directory_lookup
         .register(directory as Arc<dyn SessionDirectoryLookup>)?;
-    let Some(mut listener) = listener else {
+    let Ok(mut listener) = listener else {
         return Ok(None);
     };
     mount_telemetry(&mut listener, &providers, ports)?;

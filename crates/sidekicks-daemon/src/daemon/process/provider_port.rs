@@ -175,7 +175,7 @@ pub(crate) fn build_provider_port(
                         .get()
                         .expect("the tool server is registered before the first spawn");
                     // The filter the listing applies, so a spawn offers what its server lists.
-                    AgentToolGroup::session(offered, descriptor)
+                    AgentToolGroup::session(offered.tools, descriptor)
                         .tools
                         .iter()
                         .map(AgentTool::callback_tool)

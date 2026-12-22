@@ -147,7 +147,7 @@ pub(crate) struct DaemonProcess {
     pub(crate) tool_server: Option<ToolServerServing>,
     /// The tool-server key's read until the tool server takes the key, aborted by a failed
     /// start's release.
-    pub(crate) tool_server_key_read: Option<JoinHandle<Option<ToolServerSecretKey>>>,
+    pub(crate) tool_server_key_read: Option<JoinHandle<Result<ToolServerSecretKey, &'static str>>>,
     /// The MCP attribution table's fills, ended by the stop before the drivers.
     pub(crate) mcp_attribution_fills: Option<McpAttributionFills>,
     /// The tool servers' client, stopped before the queue and the drivers.

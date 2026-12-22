@@ -155,6 +155,9 @@ interface DaemonStatusReadResponse {
   // `daemon.lock` taken at start. A second daemon cannot hold it, so the status read says which
   // directory is held, not merely that something is.
   dataDirectory: string;
+  // A public reason when the local tool listener or its credential could not be prepared.
+  // Runtime shows this only while app tools are unavailable.
+  appToolsFailure?: string;
   // The file the daemon keeps its secrets in, mode 0600, present ONLY on Linux while the file
   // holds an item or cannot be opened, and on a Mac while its secrets are in `secrets.json`:
   // from the logged-out service's takeover until `sidekicks daemon uninstall` moves them back,

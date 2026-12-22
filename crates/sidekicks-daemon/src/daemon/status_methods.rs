@@ -37,10 +37,13 @@ use sidekicks_store::database::connection::read_pool::{DatabaseReadPool, ReadLen
 use sidekicks_store::database::stored_column::{place_column, unsigned_integer_column};
 use sidekicks_store::machine::identity_key::MachineIdentity;
 
+use crate::agent_tools::executor::OfferedSessionTools;
 use crate::daemon::process_tree_usage::ProcessTreeUsageReader;
 
 /// The running daemon's facts the status read reports.
 pub(crate) struct StatusMethodsDeps {
+    /// The same offer used by the provider ports, fixed before opening the socket.
+    pub(crate) session_tools: OfferedSessionTools,
     /// The live distribution connections, observed without starting any of them.
     pub(crate) spawner: Spawner,
     /// The daemon's own process as the system knows it, read once at its start.
@@ -151,6 +154,16 @@ async fn read_status(deps: &StatusMethodsDeps) -> Result<DaemonStatusReadRespons
         wsl: read_distributions(deps).await?,
         secrets_file,
         machine_key: deps.machine_identity.machine_key().await,
+        app_tools_failure: deps
+            .session_tools
+            .get()
+            .expect("the tool offer is registered before the socket opens")
+            .failure
+            .as_ref()
+            .map(|cause| {
+                BoundedText::new(cause.clone())
+                    .expect("the app tools startup messages fit the status line")
+            }),
         wake_helper: read_wake_helper(deps).await?,
         hosted_account: DaemonHostedAccount::SignedOut { cause: None },
     })

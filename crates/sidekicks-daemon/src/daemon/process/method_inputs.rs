@@ -654,6 +654,7 @@ pub(crate) async fn register_method_inputs(
         builder,
         MethodTableServices {
             status: StatusMethodsDeps {
+                session_tools: Arc::clone(&port.offered_session_tools),
                 spawner: resource_copy_spawner.clone(),
                 process_identity,
                 read_process_state: Arc::new(move || process_state.read()),

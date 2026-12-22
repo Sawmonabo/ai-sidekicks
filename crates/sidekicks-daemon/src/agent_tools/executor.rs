@@ -49,7 +49,15 @@ static ANSWERED_SESSION_TOOLS_WITHOUT_KEY: LazyLock<Vec<AgentTool>> = LazyLock::
 
 /// The session tools a daemon's life offers every session, fixed by its start once the
 /// tool-server key's read ended, before the first spawn, which reads it.
-pub(crate) type OfferedSessionTools = Arc<OnceLock<&'static [AgentTool]>>;
+pub(crate) type OfferedSessionTools = Arc<OnceLock<SessionToolOffer>>;
+
+/// The provider-facing tools and the startup failure behind any missing capability.
+pub(crate) struct SessionToolOffer {
+    /// The tools a session can call in this process.
+    pub(crate) tools: &'static [AgentTool],
+    /// A cause safe to show in Runtime, without paths or credential store details.
+    pub(crate) failure: Option<String>,
+}
 
 /// The session tools every session is offered in a daemon life where `has_key` says the
 /// tool-server key was read: each one a handler answers, in the tools' order, but `session_read`
